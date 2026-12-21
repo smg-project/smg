@@ -9,7 +9,9 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tracing::warn;
 
-use super::{dp_rank_token_loads, LoadConsumer, MergedPoll, PushedFile, WorkerLoadManager};
+use super::{
+    dp_rank_token_loads, LoadConsumer, MergedPoll, PollStamp, PushedFile, WorkerLoadManager,
+};
 use crate::{
     health::overload::{log_overload_edge, OverloadReading},
     identity::basic::Worker,
@@ -22,7 +24,7 @@ pub(super) struct ClassicLoadSink<G> {
     worker_registry: Arc<WorkerRegistry<G>>,
     load_consumer: Arc<dyn LoadConsumer>,
     worker_load_manager: Arc<WorkerLoadManager>,
-    pushed_at: Mutex<FxHashMap<String, BTreeMap<i32, Instant>>>,
+    pushed_at: Mutex<FxHashMap<String, BTreeMap<i32, PollStamp>>>,
 }
 
 impl<G: Generation> ClassicLoadSink<G> {
@@ -54,12 +56,14 @@ impl<G: Generation> ClassicLoadSink<G> {
         let url = worker.url();
         // The receipt proves the stream works regardless of the engine's clock.
         // Copy the key only for the first record.
+        let stamp = (version, received_at);
         {
             let mut receipts = self.pushed_at.lock();
             if let Some(ranks) = receipts.get_mut(url) {
-                ranks.insert(rank, received_at);
+                let slot = ranks.entry(rank).or_insert(stamp);
+                *slot = (*slot).max(stamp);
             } else {
-                receipts.insert(url.to_string(), BTreeMap::from([(rank, received_at)]));
+                receipts.insert(url.to_string(), BTreeMap::from([(rank, stamp)]));
             }
         }
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
@@ -121,7 +125,7 @@ impl<G: Generation> ClassicLoadSink<G> {
             Some(ranks) if !ranks.is_empty() => {
                 let fresh = ranks
                     .values()
-                    .all(|&at| now.saturating_duration_since(at) < interval);
+                    .all(|&(_, at)| now.saturating_duration_since(at) < interval);
                 if fresh {
                     PollMode::Suppressed
                 } else {
@@ -137,7 +141,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         url: &str,
         load: &WorkerLoadResponse,
         on_file: Option<&WorkerLoadResponse>,
-        polled_at: Instant,
+        polled_at: PollStamp,
         ranks: &mut PolledRanks,
     ) {
         // A rollup from a gateway registered as a worker is keyed by downstream worker, not by
@@ -158,7 +162,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         for row in &report.loads {
             let pushed_since = receipts
                 .and_then(|times| times.get(&row.dp_rank))
-                .is_some_and(|&at| at >= polled_at);
+                .is_some_and(|&stamp| stamp >= polled_at);
             if pushed_since {
                 ranks.newer.push(row.dp_rank);
             } else if lists_ranks && !load.loads.iter().any(|entry| entry.dp_rank == row.dp_rank) {
@@ -202,11 +206,11 @@ impl<G: Generation> ClassicLoadSink<G> {
         false
     }
 
-    pub(super) fn receipts_since(&self, url: &str, since: Instant) -> u64 {
+    pub(super) fn receipts_since(&self, url: &str, since: PollStamp) -> u64 {
         self.pushed_at.lock().get(url).map_or(0, |times| {
             times
                 .iter()
-                .filter(|(_, &at)| at >= since)
+                .filter(|(_, &stamp)| stamp >= since)
                 .fold(0, |mask, (&rank, _)| mask | super::rank_bit(rank))
         })
     }
@@ -224,7 +228,8 @@ impl<G: Generation> ClassicLoadSink<G> {
         let url = worker.url();
         match member.answer {
             Some(load) => {
-                self.merge(url, load, member.on_file, polled_at, ranks);
+                let at = (self.version(), polled_at);
+                self.merge(url, load, member.on_file, at, ranks);
                 if !load.loads.is_empty() {
                     return;
                 }
