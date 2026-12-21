@@ -433,6 +433,11 @@ async fn a_decode_call_between_an_applys_two_stores_keeps_a_waiting_ticket_pendi
         matches!(still_held, Err(Unplaced::Held(again)) if again.id == ticket.id),
         "waiting ticket must stay held while both original pairs remain live"
     );
+    assert_eq!(
+        held(engine),
+        (vec![2.0, 2.0], 1),
+        "gen-3 decoder keeps both requests charged with only pair_a's booking remaining"
+    );
 
     drop(pair_a);
     assert_eq!(
@@ -521,6 +526,11 @@ async fn a_direct_decode_call_between_an_applys_two_stores_keeps_a_waiting_ticke
     assert!(
         matches!(still_held, Err(Unplaced::Held(again)) if again.id == ticket.id),
         "waiting ticket must stay held while both original pairs remain live"
+    );
+    assert_eq!(
+        held(engine),
+        (vec![2.0, 2.0], 1),
+        "gen-3 decoder keeps both requests charged with only pair_a's booking remaining"
     );
 
     drop(pair_a);
