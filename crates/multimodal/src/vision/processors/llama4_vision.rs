@@ -681,13 +681,12 @@ impl VisionPreProcessor for Llama4VisionProcessor {
             target_arch = "x86_64",
             not(all(target_feature = "avx2", target_feature = "f16c"))
         ))]
-        let road = if dtype == EncoderDtype::Float16 {
-            match self.f16_road.get_or_init(&steps) {
-                Some(formula) => Road::F16(formula),
-                None => Road::Steps(StepsWriter::new(&steps, dtype)?),
-            }
-        } else {
-            Road::Steps(StepsWriter::new(&steps, dtype)?)
+        let road = match (dtype == EncoderDtype::Float16)
+            .then(|| self.f16_road.get_or_init(&steps))
+            .flatten()
+        {
+            Some(formula) => Road::F16(formula),
+            None => Road::Steps(StepsWriter::new(&steps, dtype)?),
         };
         #[cfg(not(all(
             target_arch = "x86_64",
