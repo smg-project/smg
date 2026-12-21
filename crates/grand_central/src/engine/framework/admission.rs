@@ -60,12 +60,11 @@ pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
 pub(crate) use worker::Verdicts;
 
-/// Highest level (full mark). Bands under a reserve use their own bit in [`crossed_for`].
+/// Highest level (full mark). Queues with `limit_percent < 100` use their own bit in [`crossed_for`].
 const CROSSED: u64 = 1;
 /// Held bands seeing this bit must enter the queue without passing any waiting ticket.
 const WAITS: u64 = 1 << BandEntries::LEVELS;
-/// A reserve or a right to evict keeps this bit set for the limits' lifetime, so bands are checked
-/// even when every level is open.
+/// A lowered `limit_percent` or eviction right keeps this bit set so bands are checked even when open.
 const BANDED: u64 = WAITS << 1;
 const BEFORE_COUNT: u64 = BANDED << 1;
 /// Each publication advances the high bits, even a close over an already closed level.
@@ -2022,6 +2021,8 @@ struct Kept {
     workers: FxHashMap<Key, Held>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
+    /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
+    unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     share_changed: bool,
 }
@@ -2072,6 +2073,29 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
+type Unobservable = FxHashMap<u64, FxHashMap<Key, Arc<Since>>>;
+
+fn unindex_unobservable(map: &mut Unobservable, room: u64, key: Key) {
+    let empty = map
+        .get_mut(&room)
+        .is_some_and(|m| m.remove(&key).is_some() && m.is_empty());
+    if empty {
+        map.remove(&room);
+    }
+}
+
+fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
+    for m in held.of.iter().filter(|m| m.pool == 0) {
+        let room = m.load_limits.number();
+        if m.unobservable {
+            let members = map.entry(room).or_default();
+            members.insert(key, Arc::clone(&m.since));
+        } else {
+            unindex_unobservable(map, room, key);
+        }
+    }
+}
+
 /// Registrations a whole pass replaced or retired. Declare it before the `kept` guard and drop
 /// it after ticket wakes so destructors run unlocked and cannot skip wakes.
 #[derive(Default)]
@@ -2115,6 +2139,8 @@ fn rebind_held(
 ) -> Arc<dyn Worker> {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
+    #[cfg(test)]
+    tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
     if held.filed != incoming.filed {
@@ -2624,6 +2650,7 @@ impl Admitted {
             known,
             workers: held,
             by_url,
+            unobservable,
             expiries,
             ..
         } = &mut *kept;
@@ -2651,6 +2678,7 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        sync_unobservable(unobservable, key, held);
                         deferred.0.push(old);
                     }
                     held
@@ -2662,6 +2690,9 @@ impl Admitted {
                 }
             };
             held.join(load_limits, pool, key, wake);
+            if held.of.last().is_some_and(|m| m.unobservable) {
+                sync_unobservable(unobservable, key, held);
+            }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -2678,18 +2709,19 @@ impl Admitted {
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
-        let _kept = self.kept.lock();
+        let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
-        for members in self.senders.load().values() {
-            for since in &**members {
-                if !std::ptr::eq(&*since.load_limits, load_limits) {
-                    continue;
-                }
-                if since.unobservable {
-                    reopened |= since.recheck_unobservable();
-                } else if stale_gen != 0 {
-                    reopened |= since.rejudged();
+        if let Some(members) = kept.unobservable.get(&load_limits.number()) {
+            for since in members.values() {
+                reopened |= since.recheck_unobservable();
+            }
+        }
+        if stale_gen != 0 {
+            let stale = |m: &&Member| !m.unobservable && std::ptr::eq(&*m.load_limits, load_limits);
+            for held in kept.workers.values() {
+                for m in held.of.iter().filter(stale) {
+                    reopened |= m.since.rejudged();
                 }
             }
         }
@@ -2832,6 +2864,7 @@ impl Admitted {
             known,
             workers,
             by_url,
+            unobservable,
             expiries,
             share_changed,
         } = kept;
@@ -2879,7 +2912,12 @@ impl Admitted {
                     let at = at_of(&member.load_limits);
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
-                let leave = held.leaving(stands);
+                for member in held.leaving(stands) {
+                    if member.unobservable {
+                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
+                    }
+                    member.since.gone();
+                }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -2895,13 +2933,11 @@ impl Admitted {
                             by_url,
                             expiries,
                         ));
+                        sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
                         }
                     }
-                }
-                for member in leave {
-                    member.since.gone();
                 }
             }
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {

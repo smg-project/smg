@@ -51,6 +51,11 @@ pub(crate) fn booked(admitted: &Admitted) -> usize {
     parts
 }
 
+pub(crate) fn with_kept_locked<R>(admitted: &Admitted, f: impl FnOnce() -> R) -> R {
+    let _kept = admitted.kept.lock();
+    f()
+}
+
 pub(crate) fn worker_on_reader(admitted: &Admitted, pool: usize) -> Box<dyn Fn() -> i64> {
     let kept = admitted.kept.lock();
     let loads: Vec<_> = kept
