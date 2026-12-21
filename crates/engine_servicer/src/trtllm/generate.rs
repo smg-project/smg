@@ -36,7 +36,7 @@ pub(super) async fn generate(
         .as_ref()
         .map_or(1, |config| config.num_return_sequences.max(1));
     let subs = client.generate_trtllm_streams(req, trace_headers).await?;
-    let at = Instant::now();
+    let at = tokio::time::Instant::now();
     let rank = subs
         .iter()
         .find(|sub| sub.index() == 0)

@@ -491,3 +491,77 @@ fn every_write_bumps_the_load_signal_and_a_read_does_not() {
         "a read, a cache hit and no tokens write nothing"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn paused_clock_expires_prefill_capacity_and_throughput() {
+    let tracker = LoadTracker::default();
+    tracker.prefill_computed(0, 1_000, 10.0, 12.0);
+    tracker.prefill_computed(0, 2_000, 11.0, 13.0);
+    assert_eq!(tracker.estimate(0, 0).prefill_throughput, Some(1_000.0));
+
+    tokio::time::advance(PREFILL_SAMPLE_TTL).await;
+    assert_eq!(tracker.estimate(0, 0).prefill_throughput, Some(1_000.0));
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(tracker.estimate(0, 0).prefill_throughput, None);
+
+    let probe = tracker.submit(Submission {
+        request_id: &Arc::from("r1"),
+        rank: 0,
+        prompt_tokens: 1_000,
+        at: Instant::now(),
+    });
+    let mut first = ChoiceLoad::new(0, 0, probe);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    first.count_prompt(&tracker, "r1", 1_000, 0, Instant::now());
+    first.generated(&tracker, 200, Instant::now());
+
+    let probe = tracker.submit(Submission {
+        request_id: &Arc::from("r2"),
+        rank: 0,
+        prompt_tokens: 1_000,
+        at: Instant::now(),
+    });
+    let mut second = ChoiceLoad::new(0, 0, probe);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    second.count_prompt(&tracker, "r2", 1_000, 0, Instant::now());
+
+    let live = tracker.estimate(0, 0);
+    let rate = live
+        .prefill_throughput
+        .expect("servicer-clock prefill rate");
+    assert!((rate - 1_000.0).abs() < 1e-6, "{rate}");
+    assert_eq!(live.gen_throughput, 100.0);
+
+    tokio::time::advance(THROUGHPUT_WINDOW + Duration::from_millis(1)).await;
+    assert_eq!(tracker.estimate(0, 0).gen_throughput, 0.0);
+
+    tokio::time::advance(PREFILL_SAMPLE_TTL).await;
+    assert_eq!(tracker.estimate(0, 0).prefill_throughput, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn outside_tokio_runtime_falls_back_after_clock_pause() {
+    std::thread::spawn(|| {
+        let tracker = LoadTracker::new(LoadSignal::default());
+        tracker.prefill_computed(0, 1_000, 10.0, 12.0);
+        tracker.prefill_computed(0, 2_000, 11.0, 13.0);
+        tracker.generated_at(0, 10, Instant::now());
+        let estimate = tracker.estimate(0, 0);
+        assert_eq!(estimate.prefill_throughput, Some(1_000.0));
+        assert_eq!(estimate.gen_throughput, 5.0);
+    })
+    .join()
+    .expect("sync thread does not panic");
+}
+
+#[test]
+fn load_tracker_runs_synchronously_without_a_tokio_runtime() {
+    let tracker = LoadTracker::new(LoadSignal::default());
+    tracker.prefill_computed(0, 1_000, 10.0, 12.0);
+    tracker.prefill_computed(0, 2_000, 11.0, 13.0);
+    tracker.generated_at(0, 10, Instant::now());
+    let estimate = tracker.estimate(0, 0);
+    assert_eq!(estimate.prefill_throughput, Some(1_000.0));
+    assert_eq!(estimate.gen_throughput, 5.0);
+}

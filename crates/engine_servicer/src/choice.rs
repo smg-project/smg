@@ -3,7 +3,6 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Instant,
 };
 
 use engine_zmq_adapter::{
@@ -13,6 +12,7 @@ use engine_zmq_adapter::{
 use futures::Stream;
 use llm_tokenizer::stop::StopSequenceDecoder;
 use smg_grpc_client::vllm_proto as vllm;
+use tokio::time::Instant;
 use tonic::Status;
 
 use crate::{
@@ -128,10 +128,10 @@ impl<S: Shape> Plain<S> {
         match item.response.as_ref() {
             Some(vllm::generate_response::Response::Chunk(chunk)) => {
                 let tokens = u32::try_from(chunk.token_ids.len()).unwrap_or(u32::MAX);
-                let at = self
+                let _ = self
                     .metrics
-                    .chunk(tokens, chunk.prompt_tokens, chunk.cached_tokens)
-                    .unwrap_or_else(Instant::now);
+                    .chunk(tokens, chunk.prompt_tokens, chunk.cached_tokens);
+                let at = Instant::now();
                 self.load.count_prompt(
                     loads,
                     &self.request_id,

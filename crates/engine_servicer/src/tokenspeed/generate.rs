@@ -62,7 +62,7 @@ pub(super) async fn generate(
     // Prefill is sampled on the servicer's clock because this wire carries no engine timing.
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
-            let at = Instant::now();
+            let at = tokio::time::Instant::now();
             let first = subs
                 .iter()
                 .find(|sub| sub.index() == 0)

@@ -130,7 +130,7 @@ pub(super) async fn generate(
         .await?;
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
-            let at = Instant::now();
+            let at = tokio::time::Instant::now();
             let rank = subs
                 .iter()
                 .find(|sub| sub.index() == 0)
