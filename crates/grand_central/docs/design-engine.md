@@ -183,9 +183,10 @@ Three such facts stand today:
 `PublishedList` is a list, its cell and its facts as one value, and lends the three together.
 A host builds one with the list at hand.
 One built with facts reads its workers there.
-To let a nonempty list stand (rest, drawn picks, and counted states), the host builds a `PoolRoutingSummary::from_workers` over the same workers and passes it to `PublishedList::with_summary` or `PublishedList::stating_with_summary`; a list published with no summary is read object by object.
 So a host whose registry makes a generation's value under its own guard builds it behind the guard, at the list's first lending, in a once-cell of that value, and a lending reads that one cell.
 The controller's holder keeps each role's list so.
+To let a nonempty list stand (rest, drawn picks, and counted states), the host passes a `PoolRoutingSummary` over exactly its workers to `PublishedList::with_summary` or `PublishedList::stating_with_summary`; a list published with no summary is read object by object.
+The host builds those summaries with the generation, under its guard, by `PoolRoutingSummary::by_worker_type`, which blocks on nothing, so no request builds one.
 
 The fill makes the list's records.
 
