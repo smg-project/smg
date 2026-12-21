@@ -351,11 +351,11 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
             return WireEvent("malformed", "block_size", **tail_parsed)
+        if bad_group:
+            return WireEvent("malformed", "group_idx", **tail_parsed)
         parent = fold_hash(raw.get("parent_block_hash"))
         if raw.get("parent_block_hash") is not None and parent is None:
             return WireEvent("malformed", "parent_block_hash", **tail_parsed)
-        if bad_group:
-            return WireEvent("malformed", "group_idx", **tail_parsed)
         return WireEvent(
             kind,
             block_hashes=hashes,
@@ -486,7 +486,6 @@ class _GroupInfo:
     main: bool
     kind: str
     sliding_window: int | None = None
-    shown: bool = False
 
 
 class _RankState:
@@ -502,13 +501,16 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, _GroupInfo] = {}
-        self.default_main_copies: dict[tuple[int, int, int], int] = {}
+        self.default_main_copies: dict[tuple[int, int], list[int]] = {}
 
-    def _take(self, key: tuple[int, int, int]) -> bool:
-        copies = self.default_main_copies.pop(key, 0)
-        if copies > 1:
-            self.default_main_copies[key] = copies - 1
-        return copies > 0
+    def _take(self, group: int, tier: int, block_hash: int) -> bool:
+        groups = self.default_main_copies.get((tier, block_hash))
+        if not groups or group not in groups:
+            return False
+        groups.remove(group)
+        if not groups:
+            del self.default_main_copies[(tier, block_hash)]
+        return True
 
 
 class Normalizer:
@@ -618,7 +620,7 @@ class Normalizer:
                 if info:
                     kind, win = info.kind, info.sliding_window if win is None else win
             if not learn_group and state.default_main_copies:
-                kept = [h for h in hashes if state._take((g, tier, h))]
+                kept = [h for h in hashes if state._take(g, tier, h)]
                 hashes = hashes if main else kept
             elif not main:
                 hashes = []
@@ -669,11 +671,13 @@ class Normalizer:
                 # A second physical copy: the digest stays, one more copy counted.
                 blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
         if (g := event.group_idx) is not None and default_main:
-            copies = self.ranks[rank].default_main_copies
             for h in event.block_hashes:
-                copies[(g, tier, h)] = min(copies.get((g, tier, h), 0) + 1, COPIES_CAP)
+                groups = self.ranks[rank].default_main_copies.setdefault((tier, h), [])
+                if groups.count(g) < COPIES_CAP:
+                    groups.append(g)
         elif (g := event.group_idx) is not None and spec_kind is not None:
-            self.ranks[rank].groups[g] = _GroupInfo(True, spec_kind, sliding_window, True)
+            main = spec_kind in MAIN_ATTENTION_KINDS
+            self.ranks[rank].groups[g] = _GroupInfo(main, spec_kind, sliding_window)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
@@ -734,6 +738,13 @@ class Normalizer:
                         del blocks_state[block_hash]
                     else:
                         blocks_state[block_hash] = (record[0], record[1], record[2] - 1)
+            if state.default_main_copies:
+                for block_hash in hashes:
+                    if (groups := state.default_main_copies.get((tier, block_hash))) is not None:
+                        record = blocks_state.get(block_hash) if blocks_state else None
+                        del groups[record[2] if record else 0 :]
+                        if not groups:
+                            del state.default_main_copies[(tier, block_hash)]
         removed = common_pb2.KvBlocksRemoved(block_hashes=hashes, tier=tier, locality=locality)
         cache_level = _CACHE_LEVEL[tier]
         if cache_level is not None:

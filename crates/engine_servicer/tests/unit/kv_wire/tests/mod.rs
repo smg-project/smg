@@ -1384,6 +1384,16 @@ fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
     assert_eq!(removed(&batches[0].events[2]).group_idx, None);
     assert_eq!(removed(&batches[0].events[3]).group_idx, Some(u32::MAX));
     assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 10);
+
+    let both_bad = batch_from(one(vec![with(
+        with(store(&[12], None, &[1, 2, 3, 4]), "group_idx", json!("bad")),
+        "parent_block_hash",
+        json!("bad"),
+    )]));
+    assert!(matches!(
+        both_bad.events.as_slice(),
+        [WireEvent::MalformedStored("group_idx", _)]
+    ));
 }
 
 #[test]
@@ -1517,27 +1527,31 @@ fn default_main_copies_honor_removals_after_malformed_non_main_store() {
             json!(salt),
         )
     };
-    let (batches, normalizer) = normalize_all(vec![one(vec![
-        kindless_group1(10, "s1"),
-        with(store(&[20], None, &[1, 2, 3, 4]), "cache_salt", json!("s0")),
-        with(
-            window(&[10], None, &[1, 2, 3, 4]),
-            "parent_block_hash",
-            json!("bad"),
-        ),
-        with(remove_in(&[10, 20], 1), "medium", json!("CPU")),
-        remove_in(&[10, 20], 1),
-        remove_in(&[10, 20], 1),
-        store(&[11], Some(10), &[5, 6, 7, 8]),
-        store(&[21], Some(20), &[5, 6, 7, 8]),
-    ])]);
-    let events = &batches[0].events;
-    assert_eq!(events.len(), 5, "{events:?}");
-    let honored = removed(&events[2]);
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![
+            kindless_group1(10, "s1"),
+            with(store(&[20], None, &[1, 2, 3, 4]), "cache_salt", json!("s0")),
+        ]),
+        one(vec![
+            with(
+                window(&[10], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            with(remove_in(&[10, 20], 1), "medium", json!("CPU")),
+            remove_in(&[10, 20], 1),
+            remove_in(&[10, 20], 1),
+            store(&[11], Some(10), &[5, 6, 7, 8]),
+            store(&[21], Some(20), &[5, 6, 7, 8]),
+        ]),
+    ]);
+    let events = &batches[1].events;
+    assert_eq!(events.len(), 3, "{events:?}");
+    let honored = removed(&events[0]);
     assert_eq!(honored.block_hashes, vec![10]);
-    assert_eq!(honored.group_idx, Some(1));
-    assert_eq!(stored(&events[3]).cache_salt, None);
-    assert_eq!(stored(&events[4]).cache_salt.as_deref(), Some("s0"));
+    assert_eq!(honored.group_idx, None);
+    assert_eq!(stored(&events[1]).cache_salt, None);
+    assert_eq!(stored(&events[2]).cache_salt.as_deref(), Some("s0"));
     assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 1);
     assert_eq!(
         normalizer
@@ -1549,26 +1563,31 @@ fn default_main_copies_honor_removals_after_malformed_non_main_store() {
     assert_eq!(normalizer.counts().group_removals, 0);
 
     // Removing a default-main block before the group is learned (or clearing) leaves no stale copy.
-    let (cleaned, cleaned_norm) = normalize_all(vec![one(vec![
-        kindless_group1(30, "s3"),
-        remove_in(&[30], 1),
-        kindless_group1(40, "s4"),
-        json!({"type": "AllBlocksCleared"}),
-        with(
-            store(&[30, 40], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
-            "cache_salt",
-            json!("main"),
-        ),
-        with(
-            window(&[30], None, &[1, 2, 3, 4]),
-            "parent_block_hash",
-            json!("bad"),
-        ),
-        remove_in(&[30, 40], 1),
-        store(&[31], Some(30), &[9, 10, 11, 12]),
-        store(&[41], Some(40), &[9, 10, 11, 12]),
-    ])]);
-    let last_two = &cleaned[0].events[cleaned[0].events.len() - 2..];
+    let (cleaned, cleaned_norm) = normalize_all(vec![
+        one(vec![
+            kindless_group1(30, "s3"),
+            remove_in(&[30], 1),
+            kindless_group1(40, "s4"),
+            json!({"type": "AllBlocksCleared"}),
+            with(
+                store(&[30, 40], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+                "cache_salt",
+                json!("main"),
+            ),
+        ]),
+        one(vec![
+            with(
+                window(&[30], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            remove_in(&[30, 40], 1),
+            store(&[31], Some(30), &[9, 10, 11, 12]),
+            store(&[41], Some(40), &[9, 10, 11, 12]),
+        ]),
+    ]);
+    let last_two = &cleaned[1].events;
+    assert_eq!(last_two.len(), 2, "{last_two:?}");
     assert_eq!(stored(&last_two[0]).cache_salt.as_deref(), Some("main"));
     assert_eq!(stored(&last_two[1]).cache_salt.as_deref(), Some("main"));
     assert_eq!(
@@ -1762,4 +1781,325 @@ fn malformed_kvcr_events_preserve_residency_agent_ownership() {
         json!("bad"),
     )]));
     assert!(!unowned.events.iter().any(is_residency_agent_event));
+}
+
+#[test]
+fn removal_preceding_groups_first_typed_store_preserves_main_parent_namespace() {
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        with(
+            store(&[10], None, &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("tenant-a"),
+        ),
+        remove_in(&[10], 1),
+        window(&[10], None, &[1, 2, 3, 4]),
+        store(&[11], Some(10), &[5, 6, 7, 8]),
+    ])]);
+    assert_eq!(batches[0].events.len(), 3, "{:?}", batches[0].events);
+    assert!(stored(&batches[0].events[1]).blocks[0].token_ids.is_empty());
+    assert_eq!(
+        stored(&batches[0].events[2]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+    assert_eq!(normalizer.counts().forwarded_removed, 0);
+}
+
+#[test]
+fn lookahead_sees_preceding_malformed_main_hint_for_kindless_recovery() {
+    let kindless_group0 = |hash: i64| {
+        with(
+            store(&[hash], None, &[1, 2, 3, 4]),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        with(
+            store(&[1], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        window(&[2], None, &[]),
+        kindless_group0(3),
+    ])]);
+    assert_eq!(batches[0].events.len(), 2, "{:?}", batches[0].events);
+    let win = stored(&batches[0].events[0]);
+    assert_eq!(win.group_idx, Some(1));
+    assert!(win.blocks[0].token_ids.is_empty());
+    assert_eq!(
+        stored(&batches[0].events[1]).kv_cache_spec_kind.as_deref(),
+        Some("full_attention")
+    );
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 1);
+    assert_eq!(normalizer.counts().dropped(DropReason::Placeholder), 0);
+    assert_eq!(
+        (
+            normalizer.counts().group_stores,
+            normalizer.counts().window_only_stores
+        ),
+        (1, 0)
+    );
+
+    let (no_main, no_main_norm) = normalize_all(vec![one(vec![
+        with(
+            store(&[1], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        window(&[2], None, &[1, 2, 3, 4]),
+    ])]);
+    assert_eq!(
+        stored(&no_main[0].events[0]).blocks[0].token_ids,
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        (
+            no_main_norm.counts().group_stores,
+            no_main_norm.counts().window_only_stores
+        ),
+        (0, 1)
+    );
+}
+
+#[test]
+fn default_main_removal_after_shown_non_main_group_splits_to_main_lane() {
+    use crate::kv_state::LiveState;
+
+    let kindless_group1 = |hash: i64, salt: Option<&str>| {
+        let ev = with(
+            with(store(&[hash], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        );
+        match salt {
+            Some(s) => with(ev, "cache_salt", json!(s)),
+            None => ev,
+        }
+    };
+
+    let (valid_batches, valid_norm) = normalize_all(vec![
+        one(vec![
+            store(&[1], None, &[1, 2, 3, 4]),
+            kindless_group1(40, Some("s1")),
+        ]),
+        one(vec![window(&[41], None, &[1, 2, 3, 4])]),
+        one(vec![
+            remove_in(&[40, 41], 1),
+            store(&[42], Some(40), &[5, 6, 7, 8]),
+        ]),
+    ]);
+    assert_eq!(
+        valid_batches[2].events.len(),
+        3,
+        "{:?}",
+        valid_batches[2].events
+    );
+    let main_rm = removed(&valid_batches[2].events[0]);
+    assert_eq!(
+        (main_rm.block_hashes.as_slice(), main_rm.group_idx),
+        (&[40][..], None)
+    );
+    let grp_rm = removed(&valid_batches[2].events[1]);
+    assert_eq!(
+        (grp_rm.block_hashes.as_slice(), grp_rm.group_idx),
+        (&[41][..], Some(1))
+    );
+    assert_eq!(stored(&valid_batches[2].events[2]).cache_salt, None);
+    assert_eq!(valid_norm.counts().group_removals, 1);
+    let mut state = LiveState::new();
+    for batch in &valid_batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 40), 0);
+    assert_eq!(state.group_copies(Some(0), KvCacheTier::Device, 1, 41), 0);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 1), 1);
+
+    let (malformed_batches, malformed_norm) = normalize_all(vec![
+        one(vec![
+            store(&[1], None, &[1, 2, 3, 4]),
+            kindless_group1(50, Some("s5")),
+        ]),
+        one(vec![
+            with(
+                window(&[99], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            kindless_group1(51, None),
+        ]),
+        one(vec![remove_in(&[50], 1)]),
+    ]);
+    assert_eq!(malformed_batches[2].events.len(), 1);
+    let only_main = removed(&malformed_batches[2].events[0]);
+    assert_eq!(
+        (only_main.block_hashes.as_slice(), only_main.group_idx),
+        (&[50][..], None)
+    );
+    assert_eq!(malformed_norm.counts().group_removals, 0);
+    let mut state = LiveState::new();
+    for batch in &malformed_batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 50), 0);
+    assert_eq!(state.group_copies(Some(0), KvCacheTier::Device, 1, 51), 1);
+}
+
+#[test]
+fn ungrouped_removal_reconciles_default_main_copies() {
+    let kindless_group1 = |hash: i64, salt: &str| {
+        with(
+            with(
+                with(store(&[hash], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+                "kv_cache_spec_kind",
+                Value::Null,
+            ),
+            "cache_salt",
+            json!(salt),
+        )
+    };
+    let ungrouped_remove =
+        |hashes: &[i64]| json!({"type": "BlockRemoved", "block_hashes": hashes, "medium": "GPU"});
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![kindless_group1(10, "s1"), ungrouped_remove(&[10])]),
+        one(vec![
+            with(
+                store(&[10], None, &[1, 2, 3, 4]),
+                "cache_salt",
+                json!("main"),
+            ),
+            with(
+                window(&[10], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            remove_in(&[10], 1),
+            store(&[11], Some(10), &[5, 6, 7, 8]),
+        ]),
+    ]);
+    assert_eq!(batches[1].events.len(), 2, "{:?}", batches[1].events);
+    assert_eq!(
+        stored(&batches[1].events[1]).cache_salt.as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+
+    let (partial, partial_norm) = normalize_all(vec![
+        one(vec![
+            kindless_group1(20, "s2"),
+            kindless_group1(20, "s2"),
+            ungrouped_remove(&[20]),
+        ]),
+        one(vec![
+            with(
+                store(&[20], None, &[1, 2, 3, 4]),
+                "cache_salt",
+                json!("main2"),
+            ),
+            with(
+                window(&[20], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            remove_in(&[20], 1),
+            remove_in(&[20], 1),
+            store(&[21], Some(20), &[5, 6, 7, 8]),
+        ]),
+    ]);
+    assert_eq!(partial[1].events.len(), 3, "{:?}", partial[1].events);
+    assert_eq!(
+        stored(&partial[1].events[2]).cache_salt.as_deref(),
+        Some("main2")
+    );
+    assert_eq!(
+        partial_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+}
+
+#[test]
+fn window_only_removal_without_owned_copy_preserves_other_groups_block() {
+    let window_in = |group: u32, hashes: &[i64], parent: Option<i64>, tokens: &[u32]| {
+        with(window(hashes, parent, tokens), "group_idx", json!(group))
+    };
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        with(
+            window_in(1, &[10], None, &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("g1-salt"),
+        ),
+        window_in(2, &[20], None, &[1, 2, 3, 4]),
+        with(
+            window_in(2, &[10], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        remove_in(&[10], 2),
+        window_in(1, &[11], Some(10), &[5, 6, 7, 8]),
+        remove_in(&[10, 20], 2),
+        window_in(1, &[12], Some(10), &[9, 10, 11, 12]),
+    ])]);
+    assert_eq!(batches[0].events.len(), 5, "{:?}", batches[0].events);
+    assert_eq!(
+        stored(&batches[0].events[2]).cache_salt.as_deref(),
+        Some("g1-salt")
+    );
+    let partial = removed(&batches[0].events[3]);
+    assert_eq!(
+        (partial.block_hashes.as_slice(), partial.group_idx),
+        (&[20][..], Some(2))
+    );
+    assert_eq!(
+        stored(&batches[0].events[4]).cache_salt.as_deref(),
+        Some("g1-salt")
+    );
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+
+    let root = engine_hash::sglang_chain(&[1, 2, 3, 4], 4, None)[0].1;
+    let other = engine_hash::sglang_chain(&[9, 10, 11, 12], 4, None)[0].1;
+    let child = engine_hash::sglang_chain(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)[1].1;
+    let mut checked = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut event_id = 0;
+    normalize(
+        &mut checked,
+        one(vec![
+            window_in(1, &[root], None, &[1, 2, 3, 4]),
+            window_in(2, &[other], None, &[9, 10, 11, 12]),
+            with(
+                window_in(2, &[root], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            remove_in(&[root], 2),
+            window_in(1, &[child], Some(root), &[5, 6, 7, 8]),
+        ]),
+        1,
+        &mut event_id,
+    );
+    assert_eq!(
+        (
+            checked.counts().hash_checked,
+            checked.counts().hash_mismatch,
+            checked.counts().hash_unverifiable
+        ),
+        (3, 0, 0)
+    );
 }
