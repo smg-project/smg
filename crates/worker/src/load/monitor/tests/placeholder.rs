@@ -749,3 +749,181 @@ async fn overlap_ranks_exclude_verdict_excluded_busy_rank() {
     assert_eq!(ranks[0].waiting_tokens, 1_500);
     assert_eq!(ranks[0].observe_at, t_next - Duration::from_millis(10));
 }
+
+#[tokio::test]
+async fn stale_busy_push_with_fresh_idle_push_demotes_to_admission_only_on_failure() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    let t_fresh = t0 + Duration::from_millis(100);
+    let expected_fresh = t_fresh - PUSHED_ONE_WAY_MARGIN;
+    let t_stale_recv = t_fresh + Duration::from_millis(1);
+    let expected_stale = t_stale_recv - Duration::from_millis(31_000) - PUSHED_ONE_WAY_MARGIN;
+    let poll_asked = t0 + Duration::from_millis(50);
+    let poll_late = t0 + Duration::from_millis(500);
+
+    let idle4 = common::EngineLoad {
+        dp_rank_count: Some(4),
+        ..Default::default()
+    };
+    let fresh_busy4 = common::EngineLoad {
+        running_requests: 1,
+        dp_rank_count: Some(4),
+        ..Default::default()
+    };
+    let stale_busy4 = common::EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(1_000),
+        dp_rank_count: Some(4),
+        age_ms: 31_000,
+        ..Default::default()
+    };
+    let idle_poll = || WorkerLoadResponse {
+        dp_rank_count: 4,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(poll_late),
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                sampled_at: Some(poll_late),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    let mixed_stale = worker_with_mode(
+        "grpc://mixed-stale-busy.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry
+        .register(Arc::clone(&mixed_stale))
+        .expect("register");
+    for rank in 0..4 {
+        monitor.apply_pushed_load(&mixed_stale, rank, &idle4, t0);
+    }
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&mixed_stale, 0, &idle4, t_fresh);
+    monitor.apply_pushed_load(&mixed_stale, 1, &stale_busy4, t_stale_recv);
+    publish_poll_at(&monitor, &mixed_stale, poll_asked, idle_poll());
+
+    let snap = monitor.load_snapshot();
+    let (report, at) = snap
+        .report(mixed_stale.url())
+        .expect("mixed poll with fresh idle + stale busy push published");
+    assert_eq!(report.source, LoadReportSource::Poll);
+    assert_eq!(
+        report.sampled_at,
+        Some(expected_fresh),
+        "mixed poll must preserve fresh retained push report timestamp"
+    );
+    assert_eq!(at, expected_fresh);
+    assert_eq!(report.loads[1].sampled_at, Some(expected_stale));
+    assert!(snap.scored_for(mixed_stale.as_ref()).is_some());
+
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&mixed_stale), LoadOutcome::Failed)]);
+    let after = monitor.load_snapshot();
+    assert!(after.report(mixed_stale.url()).is_none());
+    assert!(
+        after.scored_for(mixed_stale.as_ref()).is_none(),
+        "stale busy push must demote to AdmissionOnly on failure despite fresh idle push"
+    );
+    assert!(after.report_or_kept(mixed_stale.url()).is_none());
+    assert_eq!(
+        after.report_for(&mixed_stale).map(|(_, ts)| ts),
+        Some(expected_fresh),
+        "AdmissionOnly sample must remain available with preserved report timestamp"
+    );
+
+    let mixed_polled_busy = worker_with_mode(
+        "grpc://mixed-polled-fresh-busy.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry
+        .register(Arc::clone(&mixed_polled_busy))
+        .expect("register");
+    for rank in 0..4 {
+        monitor.apply_pushed_load(&mixed_polled_busy, rank, &idle4, t0);
+    }
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&mixed_polled_busy, 0, &idle4, t_fresh);
+    monitor.apply_pushed_load(&mixed_polled_busy, 1, &stale_busy4, t_stale_recv);
+    let mut polled_busy = idle_poll();
+    polled_busy.loads[2].num_running_reqs = 1;
+    publish_poll_at(&monitor, &mixed_polled_busy, poll_asked, polled_busy);
+    assert_eq!(
+        monitor
+            .load_snapshot()
+            .report(mixed_polled_busy.url())
+            .map(|(_, ts)| ts),
+        Some(expected_fresh)
+    );
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&mixed_polled_busy), LoadOutcome::Failed)]);
+    let after = monitor.load_snapshot();
+    assert!(after.report(mixed_polled_busy.url()).is_none());
+    assert!(
+        after.scored_for(mixed_polled_busy.as_ref()).is_some(),
+        "fresh polled busy rank must keep KeptForScoring on failure"
+    );
+
+    let flush_stale = worker_with_mode(
+        "grpc://flush-stale-busy.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry
+        .register(Arc::clone(&flush_stale))
+        .expect("register");
+    monitor.apply_pushed_load(&flush_stale, 0, &idle4, t_fresh);
+    monitor.apply_pushed_load(&flush_stale, 1, &stale_busy4, t_stale_recv);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor
+            .load_snapshot()
+            .report(flush_stale.url())
+            .map(|(_, ts)| ts),
+        Some(expected_fresh)
+    );
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&flush_stale), LoadOutcome::Failed)]);
+    let after = monitor.load_snapshot();
+    assert!(
+        after.scored_for(flush_stale.as_ref()).is_none(),
+        "flushed fresh idle + stale busy push must also demote to AdmissionOnly on failure"
+    );
+    assert_eq!(
+        after.report_for(&flush_stale).map(|(_, ts)| ts),
+        Some(expected_fresh)
+    );
+
+    let mixed_pushed_busy = worker_with_mode(
+        "grpc://mixed-pushed-fresh-busy.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry
+        .register(Arc::clone(&mixed_pushed_busy))
+        .expect("register");
+    for rank in 0..4 {
+        monitor.apply_pushed_load(&mixed_pushed_busy, rank, &idle4, t0);
+    }
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&mixed_pushed_busy, 0, &fresh_busy4, t_fresh);
+    monitor.apply_pushed_load(&mixed_pushed_busy, 1, &stale_busy4, t_stale_recv);
+    publish_poll_at(&monitor, &mixed_pushed_busy, poll_asked, idle_poll());
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&mixed_pushed_busy), LoadOutcome::Failed)]);
+    let after = monitor.load_snapshot();
+    assert!(after.report(mixed_pushed_busy.url()).is_none());
+    assert!(
+        after.scored_for(mixed_pushed_busy.as_ref()).is_some(),
+        "fresh pushed busy rank must keep KeptForScoring on failure"
+    );
+}

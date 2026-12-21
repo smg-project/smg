@@ -876,9 +876,7 @@ impl PushedFile {
         for (row, sample) in load.loads.iter_mut().zip(&self.samples) {
             row.verdict_excluded = sample.is_excluded();
             if !row.verdict_excluded && row.is_placeholder {
-                if let Some(obs) = sample.observe_at {
-                    observe.push((row.dp_rank, obs));
-                }
+                observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
             }
         }
         self.stamp(&mut load, timestamp);
@@ -944,18 +942,37 @@ impl PushedFile {
     }
 
     fn sync_sampled_at(&mut self, fallback: Instant) {
-        let (mut rep, mut ph) = (None, None);
+        let mut newest = NewestSample::default();
         for (row, s) in self.report.loads.iter().zip(&self.samples) {
-            if let Some(at) = (!s.is_excluded()).then_some(row.sampled_at).flatten() {
-                let slot = if row.is_placeholder {
-                    &mut ph
-                } else {
-                    &mut rep
-                };
-                *slot = Some(slot.map_or(at, |prev: Instant| prev.max(at)));
+            if !s.is_excluded() {
+                newest.note(row);
             }
         }
-        self.report.sampled_at = rep.or(ph).or(Some(fallback));
+        self.report.sampled_at = newest.get().or(Some(fallback));
+    }
+}
+
+/// Newest sample instant among current rows: reported ranks', else placeholders'.
+#[derive(Default)]
+struct NewestSample {
+    reported: Option<Instant>,
+    placeholder: Option<Instant>,
+}
+
+impl NewestSample {
+    fn note(&mut self, row: &SchedulerLoadSnapshot) {
+        if let Some(at) = row.sampled_at {
+            let slot = if row.is_placeholder {
+                &mut self.placeholder
+            } else {
+                &mut self.reported
+            };
+            *slot = Some(slot.map_or(at, |prev| prev.max(at)));
+        }
+    }
+
+    fn get(&self) -> Option<Instant> {
+        self.reported.or(self.placeholder)
     }
 }
 
@@ -1692,7 +1709,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut replayed_push = true;
         let mut excluded = false;
-        let (mut retained_rep, mut retained_ph) = (None, None);
+        let mut cutoff = NewestSample::default();
         let mut placeholder_observe = Vec::new();
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -1742,18 +1759,9 @@ impl<G: Generation> WorkerMonitor<G> {
             sample.unpublished = false;
             row.verdict_excluded = sample.is_excluded();
             if !row.verdict_excluded {
-                if let Some(at) = row.sampled_at {
-                    let slot = if row.is_placeholder {
-                        &mut retained_ph
-                    } else {
-                        &mut retained_rep
-                    };
-                    *slot = Some(slot.map_or(at, |prev: Instant| prev.max(at)));
-                }
+                cutoff.note(row);
                 if row.is_placeholder {
-                    if let Some(obs) = sample.observe_at {
-                        placeholder_observe.push((row.dp_rank, obs));
-                    }
+                    placeholder_observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
                 }
             }
             if let Some(i) = slot {
@@ -1833,9 +1841,8 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         if pushed > 0 {
-            let retained_cutoff = retained_rep.or(retained_ph);
             load.dp_rank_count_unverified = true;
-            load.sampled_at = Some(retained_cutoff.map_or(received, |at| at.min(received)));
+            load.sampled_at = Some(cutoff.get().map_or(received, |at| at.min(received)));
             for row in &mut load.loads {
                 row.sampled_at.get_or_insert(received);
             }

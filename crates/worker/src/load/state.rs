@@ -96,7 +96,7 @@ pub(super) struct Reading {
     /// `None` when unknown or built from synthetic test fixtures without live workers.
     local_at_sample: Option<usize>,
     state: SampleState,
-    busy: bool,
+    busy_sampled_at: Option<Instant>,
     placeholder_waiting: bool,
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
@@ -116,10 +116,14 @@ impl Reading {
         placeholder_observe: &[(i32, Instant)],
     ) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
-        let busy = state == SampleState::Live
-            && load
-                .current_ranks()
-                .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
+        let busy_sampled_at = (state == SampleState::Live)
+            .then(|| {
+                load.current_ranks()
+                    .filter(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0)
+                    .map(|row| row.sampled_at.unwrap_or(sampled_at))
+                    .max()
+            })
+            .flatten();
         let placeholder_waiting = load.current_ranks().any(|r| r.is_placeholder)
             && load.current_ranks().any(|r| {
                 r.num_waiting_uncached_tokens > 0 || (!r.is_placeholder && r.num_waiting_reqs > 0)
@@ -153,7 +157,7 @@ impl Reading {
             sampled_at,
             local_at_sample: None,
             state,
-            busy,
+            busy_sampled_at,
             placeholder_waiting,
             replayed: false,
             decode_slot: None,
@@ -182,8 +186,11 @@ impl Reading {
             return None;
         }
         let recent = failed_at
-            .is_some_and(|now| now.saturating_duration_since(self.sampled_at) < KEPT_REPORT_LIFE);
-        let next = if recent && self.busy {
+            .zip(self.busy_sampled_at)
+            .is_some_and(|(now, busy_at)| {
+                now.saturating_duration_since(self.sampled_at.min(busy_at)) < KEPT_REPORT_LIFE
+            });
+        let next = if recent {
             SampleState::KeptForScoring
         } else {
             SampleState::AdmissionOnly
@@ -1239,6 +1246,7 @@ impl<G: Generation> LoadState<G> {
                 return;
             };
             sample.sampled_at -= by;
+            sample.busy_sampled_at = sample.busy_sampled_at.map(|at| at - by);
             changed.record(key);
         });
     }
