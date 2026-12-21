@@ -606,10 +606,9 @@ mod tests {
         .expect("a completion request");
         let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
             .expect("a channel to nowhere");
-        let client = TrtllmServiceClient::from_connected(
-            proto::trtllm_service_client::TrtllmServiceClient::new(channel.clone()),
-            std::sync::Arc::new(crate::NoopTraceInjector),
+        let client = TrtllmServiceClient::from_channel(
             channel,
+            std::sync::Arc::new(crate::NoopTraceInjector),
         );
         let error = client
             .build_generate_request_from_completion(

@@ -3,14 +3,13 @@
 //! the TCP keep-alive flag set, the idle time the kernel's), the HTTP/2
 //! handshake with the channel's profile, and the one task that drives the
 //! socket and keeps the connection alive with pings. `connect_io` takes any
-//! socket, so a TLS connector would slot in under it without touching the
+//! socket, so TLS streams slot in under it without touching the
 //! calls.
 
 use std::{
     fmt,
     future::{poll_fn, Future},
     io,
-    net::SocketAddr,
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -24,16 +23,21 @@ use h2::{
     client::{self, SendRequest},
     Ping, PingPong,
 };
+use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::watch,
-    time::{sleep, Instant},
+    time::{sleep, sleep_until, timeout_at, Instant},
 };
+use tokio_rustls::TlsConnector;
 use tonic::codegen::{http::Uri, Bytes};
 use tracing::{debug, info, warn};
 
 use super::{keep_alive_timeout_status, BoxError};
+
+pub(super) const ALPN_H2: &[u8] = b"h2";
+#[derive(Clone)]
+pub(super) struct TlsDial(pub(super) TlsConnector, pub(super) ServerName<'static>);
 
 /// HTTP/2 keepalive: a ping every 30 seconds, answered within 10. The
 /// interval is bounded from below by the engines' gRPC servers, not by how
@@ -60,11 +64,11 @@ pub(super) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 
 /// Dedicated KV-event channels carry snapshot chunks isolated from `Generate` streams.
-/// At most three streams share one connection and gRPC `KvEventBatch` frames are >= 16 bytes
-/// (5-byte gRPC prefix plus header fields), keeping all three stalled streams inside h2's budget.
+/// Every gRPC frame is >= 5 bytes (a `load_only` `KvEventBatch` is 9 bytes); 1.5 GiB sizes h2's
+/// auto small-frame budget (768 MiB) above three full 4 MiB streams.
 pub(super) const KV_EVENT_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
-
-pub(super) const KV_MIN_FRAME_BYTES: usize = 16;
+pub(super) const KV_EVENT_CONNECTION_WINDOW: u32 = 1536 * 1024 * 1024;
+pub(super) const KV_MIN_FRAME_BYTES: usize = 5;
 
 /// It sizes h2's small-DATA-frame budget, which is half of this window.
 pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
@@ -72,9 +76,10 @@ pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 // A stream window of 1-byte DATA frames costs `STREAM_WINDOW * 255` budget units; room for four
 // keeps a few stalled streams from tearing down the connection.
 const _: () = assert!((STREAM_WINDOW as usize) * 255 * 4 <= (CONNECTION_WINDOW as usize) / 2);
+const _: () = assert!(KV_EVENT_STREAM_WINDOW <= KV_EVENT_CONNECTION_WINDOW);
 const _: () = assert!(
-    (KV_EVENT_STREAM_WINDOW as usize / KV_MIN_FRAME_BYTES) * (256 - KV_MIN_FRAME_BYTES) * 3
-        <= (CONNECTION_WINDOW as usize) / 2
+    (KV_EVENT_STREAM_WINDOW as usize).div_ceil(KV_MIN_FRAME_BYTES) * (256 - KV_MIN_FRAME_BYTES) * 3
+        <= (KV_EVENT_CONNECTION_WINDOW as usize) / 2
 );
 
 pub(super) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
@@ -89,7 +94,6 @@ pub(super) const INITIAL_MAX_SEND_STREAMS: usize = 100;
 pub(super) struct Connection {
     pub(super) requests: SendRequest<Bytes>,
     pub(super) end: Arc<End>,
-    pub(super) peer_addr: Option<SocketAddr>,
 }
 
 /// How a connection ended, as the calls on it read their failures. h2
@@ -166,7 +170,17 @@ impl DialFailure {
         )
     }
 
-    pub(super) fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
+    fn tls(peer: &str, kind: io::ErrorKind, detail: impl fmt::Display, public: &str) -> io::Error {
+        io::Error::new(
+            kind,
+            Self {
+                with_peer: format!("{peer}: TLS: {detail}"),
+                without_peer: public.into(),
+            },
+        )
+    }
+
+    fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
             Self {
@@ -213,9 +227,9 @@ impl std::error::Error for DialFailure {}
 pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
+    tls: Option<&TlsDial>,
     stream_window: u32,
-    addresses: Option<Vec<SocketAddr>>,
-    peer_watch: Option<PeerWatch>,
+    connection_window: u32,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -225,26 +239,40 @@ pub(super) async fn connect(
         .unwrap_or_default()
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let port = origin.port_u16().unwrap_or(80);
+    let port = super::port_of(origin);
     let peer = super::peer_of(origin);
-    let (socket, address) = tokio::time::timeout(
-        connect_timeout,
-        connect_tcp(host, port, connect_timeout, addresses),
-    )
-    .await
-    .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
-    connect_io(socket, peer, stream_window, Some(address), peer_watch).await
+    let deadline = crate::RequestDeadline::after(connect_timeout).at();
+    let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout))
+        .await
+        .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
+    if let Some(TlsDial(connector, server_name)) = tls {
+        return Box::pin(async {
+            let stream = timeout_at(deadline, connector.connect(server_name.clone(), socket))
+                .await
+                .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))?
+                .map_err(|e| DialFailure::tls(&peer, e.kind(), e, "TLS handshake failed"))?;
+            if stream.get_ref().1.alpn_protocol() != Some(ALPN_H2) {
+                let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
+                return Err(DialFailure::at(&peer, &err).into());
+            }
+            connect_io(
+                stream,
+                peer,
+                Some(deadline),
+                stream_window,
+                connection_window,
+            )
+            .await
+        })
+        .await;
+    }
+    connect_io(socket, peer, None, stream_window, connection_window).await
 }
 
-async fn connect_tcp(
-    host: &str,
-    port: u16,
-    within: Duration,
-    addresses: Option<Vec<SocketAddr>>,
-) -> io::Result<(TcpStream, SocketAddr)> {
+async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
     // The keep-alive idle time stays the kernel's: setting it needs socket2, kept out of this
     // crate.
-    fn socket_for(address: SocketAddr) -> io::Result<tokio::net::TcpSocket> {
+    fn socket_for(address: std::net::SocketAddr) -> io::Result<tokio::net::TcpSocket> {
         let socket = if address.is_ipv4() {
             tokio::net::TcpSocket::new_v4()?
         } else {
@@ -254,13 +282,10 @@ async fn connect_tcp(
         socket.set_nodelay(true)?;
         Ok(socket)
     }
-    let addresses = match addresses {
-        Some(addresses) => addresses,
-        None => tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
-            .collect(),
-    };
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| DialFailure::at(&format_args!("{host}:{port}"), &e))?
+        .collect();
     let each = within / u32::try_from(addresses.len()).unwrap_or(u32::MAX).max(1);
     let mut last = DialFailure::no_address(host);
     for address in addresses {
@@ -272,7 +297,7 @@ async fn connect_tcp(
             }
         };
         match tokio::time::timeout(each, socket.connect(address)).await {
-            Ok(Ok(socket)) => return Ok((socket, address)),
+            Ok(Ok(socket)) => return Ok(socket),
             Ok(Err(e)) => last = DialFailure::at(&address, &e),
             Err(_) => last = DialFailure::timed_out(&address, each),
         }
@@ -280,35 +305,40 @@ async fn connect_tcp(
     Err(last)
 }
 
-pub(super) type PeerWatch = watch::Receiver<Option<SocketAddr>>;
-
-pub(super) async fn wait_peer_change(rx: &mut PeerWatch, bound: SocketAddr) {
-    let closed = rx
-        .wait_for(|p| p.is_some_and(|a| a != bound))
-        .await
-        .is_err();
-    if closed {
-        std::future::pending::<()>().await;
-    }
-}
-
 /// `io` as a connection of the channel's profile: the handshake, then one
 /// task for the connection's socket and keep-alive pings, for as long as it
-/// lives. Generic over the socket: a TLS stream would enter here.
+/// lives. Generic over the socket: plaintext TCP and TLS streams enter here.
 pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
+    verify_by: Option<Instant>,
     stream_window: u32,
-    peer_addr: Option<SocketAddr>,
-    peer_watch: Option<PeerWatch>,
+    connection_window: u32,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (requests, mut driver) = open(io, stream_window, CONNECTION_WINDOW).await?;
-    let pings = driver
+    let (requests, mut driver) = open(io, stream_window, connection_window).await?;
+    let mut pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
+    if let Some(deadline) = verify_by {
+        let res = match pings.send_ping(Ping::opaque()) {
+            Err(e) => Err(e.to_string()),
+            Ok(()) => tokio::select! {
+                r = &mut driver => Err(format!("peer closed before answering: {r:?}")),
+                p = poll_fn(|cx| pings.poll_pong(cx)) => p.map(drop).map_err(|e| e.to_string()),
+                () = sleep_until(deadline) => {
+                    let err = io::Error::new(io::ErrorKind::TimedOut, "HTTP/2 ping timed out");
+                    return Err(DialFailure::at(&peer, &err).into());
+                }
+            },
+        };
+        if let Err(w) = res {
+            let k = io::ErrorKind::ConnectionAborted;
+            return Err(DialFailure::tls(&peer, k, w, "TLS verification failed").into());
+        }
+    }
     let end = Arc::new(End::default());
     let ended = Arc::clone(&end);
     #[expect(
@@ -316,19 +346,7 @@ where
         reason = "the connection's task lives as long as the connection, not as long as a request"
     )]
     tokio::spawn(async move {
-        let driven = drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended);
-        let outcome = match (peer_watch, peer_addr) {
-            (Some(mut rx), Some(bound)) => tokio::select! {
-                biased;
-                () = wait_peer_change(&mut rx, bound) => {
-                    info!("closing connection to {peer} ({bound}): primary peer changed");
-                    return;
-                }
-                outcome = driven => outcome,
-            },
-            _ => driven.await,
-        };
-        match outcome {
+        match drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await {
             Ok(()) => debug!("the connection to {peer} closed"),
             Err(e) if ended.keep_alive_timed_out.load(Ordering::Acquire) => {
                 warn!("the connection to {peer} was dropped: {e}");
@@ -336,11 +354,7 @@ where
             Err(e) => info!("the connection to {peer} ended: {e}"),
         }
     });
-    Ok(Connection {
-        requests,
-        end,
-        peer_addr,
-    })
+    Ok(Connection { requests, end })
 }
 
 /// The HTTP/2 handshake over `io` with the given receive windows and the

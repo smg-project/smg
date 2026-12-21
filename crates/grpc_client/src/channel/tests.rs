@@ -5,7 +5,6 @@ mod policy;
 use std::{
     future::{poll_fn, Future},
     io,
-    net::SocketAddr,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -20,7 +19,7 @@ use smg_worker::worker::EngineDial;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch},
+    sync::oneshot,
     task::coop::{consume_budget, has_budget_remaining},
 };
 use tonic::codegen::{http, Body as _, Bytes, Service};
@@ -29,8 +28,8 @@ use super::{
     bearer,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
-        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, KV_EVENT_STREAM_WINDOW, KV_MIN_FRAME_BYTES,
-        STREAM_WINDOW,
+        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, KV_EVENT_CONNECTION_WINDOW, KV_EVENT_STREAM_WINDOW,
+        KV_MIN_FRAME_BYTES, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
@@ -62,6 +61,243 @@ fn an_endpoint_without_a_plain_http_origin_is_refused_before_any_dial() {
         !refused.contains("secret"),
         "the refusal carries the userinfo: {refused}"
     );
+    let default_port = Channel::unconnected("grpcs://worker", DEFAULT_CONNECT_TIMEOUT)
+        .err()
+        .expect("default https port")
+        .to_string();
+    assert!(default_port.starts_with("worker:443: "), "{default_port}");
+}
+
+#[test]
+fn grpc_tls_config_validates_pem_and_sni_without_leaking_key_material() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    use super::GrpcTlsConfig;
+
+    assert!(GrpcTlsConfig::from_pem(&[], None).is_err());
+    assert!(GrpcTlsConfig::from_pem(&[Vec::new()], None).is_err());
+    assert!(GrpcTlsConfig::from_pem(&[b"not a pem".to_vec()], None).is_err());
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_pem = ca_cert.pem().into_bytes();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let cfg = GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), None).expect("ca only");
+    assert_eq!(format!("{cfg:?}"), "GrpcTlsConfig");
+    assert!(cfg.clone().with_sni_hostname("engine.internal").is_ok());
+    assert!(cfg.clone().with_sni_hostname("127.0.0.1").is_err());
+    assert!(cfg.with_sni_hostname("bad host!").is_err());
+
+    let marker = "TOP_SECRET_KEY_BYTES_12345";
+    let begin_key = concat!("-----BEGIN ", "PRIVATE KEY-----");
+    let end_key = concat!("-----END ", "PRIVATE KEY-----");
+    let bad_key = format!("{}\n{begin_key}\n{marker}\n{end_key}\n", ca_cert.pem());
+    let err = GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), Some(bad_key.as_bytes()))
+        .expect_err("malformed private key")
+        .to_string();
+    assert!(!err.contains(marker), "error leaked key bytes: {err}");
+
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let other_key = KeyPair::generate().expect("other key");
+    let leaf_cert = CertificateParams::default()
+        .signed_by(&leaf_key, &issuer)
+        .expect("leaf cert");
+
+    // Cert without private key.
+    assert!(GrpcTlsConfig::from_pem(
+        std::slice::from_ref(&ca_pem),
+        Some(leaf_cert.pem().as_bytes())
+    )
+    .is_err());
+    // Private key without cert.
+    assert!(GrpcTlsConfig::from_pem(
+        std::slice::from_ref(&ca_pem),
+        Some(leaf_key.serialize_pem().as_bytes()),
+    )
+    .is_err());
+    // Mismatched cert and key.
+    let mismatch = format!("{}{}", leaf_cert.pem(), other_key.serialize_pem());
+    assert!(
+        GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), Some(mismatch.as_bytes())).is_err()
+    );
+    // Multiple private keys.
+    let two_keys = format!(
+        "{}{}{}",
+        leaf_cert.pem(),
+        leaf_key.serialize_pem(),
+        other_key.serialize_pem()
+    );
+    assert!(
+        GrpcTlsConfig::from_pem(std::slice::from_ref(&ca_pem), Some(two_keys.as_bytes())).is_err()
+    );
+    // Matching cert + key succeeds and accepts grpcs:// origin with userinfo stripped.
+    let valid_id = format!("{}{}", leaf_cert.pem(), leaf_key.serialize_pem());
+    let mtls = GrpcTlsConfig::from_pem(&[ca_pem.clone(), ca_pem], Some(valid_id.as_bytes()))
+        .expect("valid mTLS config with repeated CA bundle");
+    let shared = super::Shared::unconnected_tls(
+        "grpcs://user:secret@worker:8443",
+        DEFAULT_CONNECT_TIMEOUT,
+        None,
+        Some(mtls.clone()),
+    )
+    .expect("grpcs origin with tls");
+    assert_eq!(shared.origin.scheme_str(), Some("https"));
+    assert_eq!(
+        shared.origin.authority().map(|a| a.as_str()),
+        Some("worker:8443")
+    );
+    let ipv6 = super::Shared::unconnected_tls(
+        "grpcs://[::1]:8443",
+        DEFAULT_CONNECT_TIMEOUT,
+        None,
+        Some(mtls),
+    )
+    .expect("grpcs IPv6 origin with tls");
+    assert_eq!(
+        ipv6.origin.authority().map(|a| a.as_str()),
+        Some("[::1]:8443")
+    );
+}
+
+#[test]
+fn grpc_tls_config_rejects_mixed_valid_and_malformed_pem_bundles() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    use super::GrpcTlsConfig;
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+    let ca_pem = ca_cert.pem();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_cert = CertificateParams::default()
+        .signed_by(&leaf_key, &issuer)
+        .expect("leaf cert");
+    let valid_id = format!("{}{}", leaf_cert.pem(), leaf_key.serialize_pem());
+
+    let begin_cert = concat!("-----BEGIN ", "CERTIFICATE-----");
+    let end_cert = concat!("-----END ", "CERTIFICATE-----");
+    let cases = [
+        (
+            "indented begin",
+            format!("{ca_pem}  {begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        (
+            "indented end",
+            format!("{ca_pem}{begin_cert}\nAAAA\n  {end_cert}\n"),
+        ),
+        (
+            "both boundaries indented",
+            format!("{ca_pem}  {begin_cert}\n!!!not-base64!!!\n  {end_cert}\n"),
+        ),
+        (
+            "nested begin",
+            format!("{ca_pem}{begin_cert}\n{begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        ("unclosed begin", format!("{ca_pem}{begin_cert}\nAAAA\n")),
+        (
+            "mismatched end",
+            format!("{ca_pem}{begin_cert}\nAAAA\n-----END OTHER-----\n"),
+        ),
+    ];
+    for (name, malformed_ca) in &cases {
+        assert!(
+            GrpcTlsConfig::from_pem(&[malformed_ca.as_bytes().to_vec()], None).is_err(),
+            "CA bundle with {name} must be rejected"
+        );
+    }
+    for (name, suffix) in [
+        (
+            "indented begin",
+            format!("  {begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        (
+            "both boundaries indented",
+            format!("  {begin_cert}\n!!!not-base64!!!\n  {end_cert}\n"),
+        ),
+        (
+            "nested begin",
+            format!("{begin_cert}\n{begin_cert}\nAAAA\n{end_cert}\n"),
+        ),
+        ("unclosed begin", format!("{begin_cert}\nAAAA\n")),
+    ] {
+        let malformed_id = format!("{valid_id}{suffix}");
+        assert!(
+            GrpcTlsConfig::from_pem(&[ca_pem.as_bytes().to_vec()], Some(malformed_id.as_bytes()))
+                .is_err(),
+            "client identity with {name} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn grpc_tls_config_validates_client_intermediate_certificates() {
+    use rcgen::{BasicConstraints, CertificateParams, CustomExtension, IsCa, Issuer, KeyPair};
+
+    use super::GrpcTlsConfig;
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let root_issuer = Issuer::new(ca_params, ca_key);
+
+    let mut inter_params = CertificateParams::default();
+    inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    // Critical inhibitAnyPolicy (2.5.29.54 = INTEGER 0) that EndEntityCert rejects.
+    let mut inhibit_any =
+        CustomExtension::from_oid_content(&[2, 5, 29, 54], vec![0x02, 0x01, 0x00]);
+    inhibit_any.set_criticality(true);
+    inter_params.custom_extensions.push(inhibit_any);
+    let inter_key = KeyPair::generate().expect("inter key");
+    let inter_pem = inter_params
+        .signed_by(&inter_key, &root_issuer)
+        .expect("inter cert")
+        .pem();
+    let inter_issuer = Issuer::new(inter_params, inter_key);
+
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_pem = CertificateParams::default()
+        .signed_by(&leaf_key, &inter_issuer)
+        .expect("leaf cert")
+        .pem();
+    let leaf_id = format!("{leaf_pem}{}", leaf_key.serialize_pem());
+
+    let valid_chain = format!("{leaf_id}{inter_pem}");
+    assert!(
+        GrpcTlsConfig::from_pem(&[ca_pem.as_bytes().to_vec()], Some(valid_chain.as_bytes()))
+            .is_ok(),
+        "valid intermediate CA with critical inhibitAnyPolicy must be accepted"
+    );
+
+    let begin_cert = concat!("-----BEGIN ", "CERTIFICATE-----");
+    let end_cert = concat!("-----END ", "CERTIFICATE-----");
+    for bad_b64 in ["AQIDBA==", "MAIwAA=="] {
+        let bad_chain = format!("{leaf_id}\n{begin_cert}\n{bad_b64}\n{end_cert}\n");
+        let Err(err) =
+            GrpcTlsConfig::from_pem(&[ca_pem.as_bytes().to_vec()], Some(bad_chain.as_bytes()))
+        else {
+            panic!("malformed intermediate ({bad_b64}) must be rejected");
+        };
+        assert!(!err.to_string().contains(bad_b64), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn connect_channel_handles_oversized_connect_timeout_without_panicking() {
+    let refused = testing::refused_endpoint();
+    for timeout in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+        let err = super::connect_channel_with_timeout(&refused.url, timeout)
+            .await
+            .err()
+            .expect("refused endpoint fails without panicking on oversized timeout");
+        assert!(!err.to_string().is_empty());
+    }
 }
 
 /// The origin's authority, the `:authority` of every call, is the host and
@@ -202,34 +438,8 @@ where
         .shared
         .live
         .lock()
-        .expect("the test channel's connection lock") = Some(Connection {
-        requests,
-        end,
-        peer_addr: None,
-    });
+        .expect("the test channel's connection lock") = Some(Connection { requests, end });
     channel
-}
-
-impl Channel {
-    fn with_test_resolver(
-        endpoint: &str,
-        connect_timeout: Duration,
-        resolver: super::TestResolver,
-    ) -> Result<Self, BoxError> {
-        let shared = Arc::new(super::Shared {
-            origin: super::origin_of(endpoint)?,
-            authorization: None,
-            connect_timeout,
-            stream_window: STREAM_WINDOW,
-            primary: None,
-            peer: watch::Sender::new(None),
-            live: Mutex::new(None),
-            dial: Arc::new(tokio::sync::Mutex::new(())),
-            dialing: Mutex::new(None),
-            resolver: Some(resolver),
-        });
-        Ok(Self::from_shared(shared, &EngineDial::default()))
-    }
 }
 
 fn request(path: &str, body: tonic::body::Body) -> http::Request<tonic::body::Body> {
@@ -275,18 +485,14 @@ async fn serve_grpc_ok(io: TcpStream, on_request: impl Fn(&http::Request<h2::Rec
             .header("content-type", "application/grpc")
             .body(())
             .expect("response");
-        let Ok(mut send) = respond.send_response(response, false) else {
-            continue;
-        };
-        if send
-            .send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
-            .is_err()
-        {
-            continue;
-        }
+        let mut send = respond
+            .send_response(response, false)
+            .expect("send headers");
+        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+            .expect("send the message");
         let mut trailers = http::HeaderMap::new();
         trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-        let _ = send.send_trailers(trailers);
+        send.send_trailers(trailers).expect("send trailers");
         // The request's body, unread, outlives the answer: no reset
         // for a body that arrives after the answer went out.
         drop(request);
@@ -536,6 +742,46 @@ fn the_key_is_made_once_a_channel_and_marked_sensitive() {
         let refused = channel(Some(key)).err().expect("invalid header");
         assert!(!refused.to_string().contains("made-up"));
     }
+}
+
+#[tokio::test]
+async fn connect_channel_rejects_malformed_key_before_dialing() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let tls = super::GrpcTlsConfig::from_pem(&[ca_pem.into_bytes()], None).expect("tls");
+
+    for bad_key in ["made-up-key ", "made-up\nkey"] {
+        let dial = EngineDial::for_key(Some(bad_key));
+        let plain =
+            super::connect_channel_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+                .await
+                .err()
+                .expect("connect_channel_with rejects malformed key");
+        assert!(!plain.to_string().contains("made-up"), "{plain}");
+
+        let secure = super::connect_channel_with_tls(
+            &format!("grpcs://{addr}"),
+            DEFAULT_CONNECT_TIMEOUT,
+            &dial,
+            Some(tls.clone()),
+        )
+        .await
+        .err()
+        .expect("connect_channel_with_tls rejects malformed key");
+        assert!(!secure.to_string().contains("made-up"), "{secure}");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err(),
+        "malformed key must fail before dialing the peer"
+    );
 }
 
 #[test]
@@ -898,7 +1144,7 @@ async fn kv_event_sibling_advertises_4mib_stream_window_and_preserves_auth() {
     let dial = EngineDial::for_key(Some("kv-secret"))
         .with_policy_guard(Some(Guard(AtomicBool::new(false))));
 
-    let accept_settings = || async {
+    let accept_windows = || async {
         let (mut sock, _) = listener.accept().await.expect("accept");
         let mut preface = [0u8; 24];
         sock.read_exact(&mut preface).await.expect("read preface");
@@ -906,36 +1152,37 @@ async fn kv_event_sibling_advertises_4mib_stream_window_and_preserves_auth() {
         let (kind, _flags, _id, payload) = read_frame(&mut sock).await.expect("settings");
         assert_eq!(kind, 0x4);
         let (entries, _) = payload.as_chunks::<6>();
-        entries
+        let stream_window = entries
             .iter()
             .find(|e| u16::from_be_bytes([e[0], e[1]]) == 0x4)
-            .map(|e| u32::from_be_bytes([e[2], e[3], e[4], e[5]]))
+            .map(|e| u32::from_be_bytes([e[2], e[3], e[4], e[5]]));
+        let (wu_kind, _wu_flags, wu_id, wu_payload) =
+            read_frame(&mut sock).await.expect("window update");
+        assert_eq!(wu_kind, 0x8);
+        assert_eq!(wu_id, 0);
+        let conn_window = u32::from_be_bytes(wu_payload[..4].try_into().unwrap()) + 65_535;
+        (stream_window, conn_window)
     };
 
-    let (main_window, main_res) = tokio::join!(
-        accept_settings(),
+    let ((main_window, main_conn_window), main_res) = tokio::join!(
+        accept_windows(),
         super::connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
     );
     let main = main_res.expect("main channel");
     assert_eq!(main_window, Some(STREAM_WINDOW));
+    assert_eq!(main_conn_window, CONNECTION_WINDOW);
 
     let mut kv = main.kv_event_sibling();
-    assert_eq!(
-        kv.shared.authorization, main.shared.authorization,
-        "sibling keeps bearer auth"
-    );
-    assert!(kv.policy.is_some(), "sibling keeps send policy");
-    assert!(
-        kv.shared.live.lock().unwrap().is_none(),
-        "sibling stays unconnected until first call"
-    );
+    assert_eq!(kv.shared.authorization, main.shared.authorization);
+    assert!(kv.policy.is_some());
+    assert!(kv.shared.live.lock().unwrap().is_none());
 
-    let (kv_res, kv_window) = tokio::join!(
+    let (kv_res, (kv_window, kv_conn_window)) = tokio::join!(
         call(
             &mut kv,
             request("/kv/Subscribe", tonic::body::Body::empty())
         ),
-        accept_settings()
+        accept_windows()
     );
     let err = kv_res.expect_err("denied policy rejects call");
     assert_eq!(
@@ -944,6 +1191,66 @@ async fn kv_event_sibling_advertises_4mib_stream_window_and_preserves_auth() {
     );
     assert_eq!(kv_window, Some(KV_EVENT_STREAM_WINDOW));
     assert_eq!(KV_EVENT_STREAM_WINDOW, 4 * 1024 * 1024);
+    assert_eq!(kv_conn_window, KV_EVENT_CONNECTION_WINDOW);
+}
+
+#[test]
+fn kv_event_sibling_retains_primary_for_hostnames_and_preserves_tls_for_ips() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    for hostname in [
+        "grpc://smg-worker-vllm:50051",
+        "http://worker.default.svc.cluster.local:50051",
+        "http://localhost:50051",
+    ] {
+        let ch = Channel::unconnected(hostname, DEFAULT_CONNECT_TIMEOUT).expect("hostname channel");
+        let kv = ch.kv_event_sibling();
+        assert!(
+            Arc::ptr_eq(&ch.shared, &kv.shared),
+            "hostname {hostname} must retain primary channel"
+        );
+    }
+
+    for ip in ["grpc://127.0.0.1:50051", "grpc://[::1]:50051"] {
+        let ch = Channel::unconnected(ip, DEFAULT_CONNECT_TIMEOUT).expect("ip channel");
+        let kv = ch.kv_event_sibling();
+        assert!(!Arc::ptr_eq(&ch.shared, &kv.shared), "ip {ip} gets sibling");
+        assert_eq!(kv.shared.stream_window, KV_EVENT_STREAM_WINDOW);
+        assert_eq!(kv.shared.connection_window, KV_EVENT_CONNECTION_WINDOW);
+    }
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let tls = super::GrpcTlsConfig::from_pem(&[ca_pem.into_bytes()], None)
+        .expect("tls config")
+        .with_sni_hostname("engine.internal")
+        .expect("sni");
+
+    let tls_host = Channel::unconnected_with_tls(
+        "grpcs://smg-worker-vllm:50051",
+        DEFAULT_CONNECT_TIMEOUT,
+        &EngineDial::default(),
+        Some(tls.clone()),
+    )
+    .expect("tls hostname channel");
+    assert!(Arc::ptr_eq(
+        &tls_host.shared,
+        &tls_host.kv_event_sibling().shared
+    ));
+
+    let tls_ip = Channel::unconnected_with_tls(
+        "grpcs://127.0.0.1:50051",
+        DEFAULT_CONNECT_TIMEOUT,
+        &EngineDial::default(),
+        Some(tls),
+    )
+    .expect("tls ip channel");
+    let tls_kv = tls_ip.kv_event_sibling();
+    assert!(!Arc::ptr_eq(&tls_ip.shared, &tls_kv.shared));
+    assert!(tls_kv.shared.tls.is_some());
+    assert_eq!(tls_kv.shared.stream_window, KV_EVENT_STREAM_WINDOW);
 }
 
 #[derive(Debug)]
@@ -952,67 +1259,198 @@ enum BlastOutcome {
     StillOpen,
 }
 
+struct CountingRead {
+    io: DuplexStream,
+    read: Arc<AtomicUsize>,
+}
+
+impl tokio::io::AsyncRead for CountingRead {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.io).poll_read(cx, buf);
+        let delta = buf.filled().len() - before;
+        if delta > 0 {
+            self.read.fetch_add(delta, Ordering::Release);
+        }
+        poll
+    }
+}
+
+impl tokio::io::AsyncWrite for CountingRead {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 async fn blast_unread_data_frames(
     stream_window: u32,
     connection_window: u32,
+    streams: usize,
     frames: usize,
-    frame: &'static [u8],
+    frame: Bytes,
 ) -> BlastOutcome {
     // Keep the HTTP/2 exchange in memory: closing TCP with unread DATA can surface as a connection
     // reset on macOS instead of the GOAWAY.
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let bytes_read = Arc::new(AtomicUsize::new(0));
+    let client_io = CountingRead {
+        io: client_io,
+        read: Arc::clone(&bytes_read),
+    };
+    let wire_target = streams * (stream_window as usize / frame.len()) * (9 + frame.len());
 
     #[expect(clippy::disallowed_methods, reason = "test-only h2 peer, joined below")]
     let server = tokio::spawn(async move {
         let mut conn = h2::server::handshake(server_io)
             .await
             .expect("h2 handshake");
-        let (_request, mut respond) = conn
-            .accept()
-            .await
-            .expect("client opened a stream")
-            .expect("valid request");
-        let response = http::Response::builder()
-            .status(200)
-            .header("content-type", "application/grpc")
-            .body(())
-            .expect("response");
-        let mut send = respond
-            .send_response(response, false)
-            .expect("send headers");
-        send.reserve_capacity(frames * frame.len());
-        for sent in 0..frames {
-            // Every frame must be queued; a short blast would let `StillOpen` below pass vacuously.
-            send.send_data(Bytes::from_static(frame), false)
-                .unwrap_or_else(|err| panic!("send_data failed after {sent} frames: {err}"));
+        let mut sends = Vec::with_capacity(streams);
+        for _ in 0..streams {
+            let (_request, mut respond) = conn
+                .accept()
+                .await
+                .expect("client opened a stream")
+                .expect("valid request");
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("response");
+            sends.push(
+                respond
+                    .send_response(response, false)
+                    .expect("send headers"),
+            );
         }
-        match tokio::time::timeout(Duration::from_secs(5), conn.accept()).await {
+        for send in &mut sends {
+            send.reserve_capacity(frames * frame.len());
+            for sent in 0..frames {
+                // Every frame must be queued; a short blast would let `StillOpen` below pass vacuously.
+                send.send_data(frame.clone(), false)
+                    .unwrap_or_else(|err| panic!("send_data failed after {sent} frames: {err}"));
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(30), conn.accept()).await {
+            Ok(Some(Ok((_req, mut respond)))) => {
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(())
+                    .expect("probe response");
+                let _ = respond.send_response(response, true);
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.accept()).await;
+                BlastOutcome::StillOpen
+            }
             Ok(Some(Err(err))) if err.is_go_away() && err.is_remote() => {
                 BlastOutcome::ClientGoAway(err.reason().expect("go_away reason"))
             }
+            Ok(Some(Err(err))) if err.is_io() => BlastOutcome::StillOpen,
             Ok(Some(Err(err))) => panic!("unexpected h2 error: {err}"),
-            Ok(Some(Ok(_))) => panic!("client opened a second stream"),
-            Ok(None) => panic!("client closed mid-blast"),
-            Err(_elapsed) => BlastOutcome::StillOpen,
+            Ok(None) => BlastOutcome::StillOpen,
+            Err(_elapsed) => panic!("blast timed out before delivering windows or GOAWAY"),
         }
     });
 
-    let mut channel = channel_over(client_io, stream_window, connection_window).await;
-    let response = call(
-        &mut channel,
-        request("/smg.test.Blast/Stream", tonic::body::Body::empty()),
-    )
-    .await
-    .expect("response headers");
-    let _unread_body = response.into_body();
+    let (requests, mut driver) = open(client_io, stream_window, connection_window)
+        .await
+        .expect("h2 handshake");
+    let pings = driver.ping_pong().expect("the connection's pings");
+    let end = Arc::new(End::default());
+    let ended = Arc::clone(&end);
+    let (driver_tx, mut driver_rx) = oneshot::channel();
+    #[expect(clippy::disallowed_methods, reason = "test-only connection task")]
+    tokio::spawn(async move {
+        let res = drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await;
+        let _ = driver_tx.send(res);
+    });
+    let mut channel = Channel::unconnected("http://unused.invalid", DEFAULT_CONNECT_TIMEOUT)
+        .expect("a plain origin");
+    *channel
+        .shared
+        .live
+        .lock()
+        .expect("the test channel's connection lock") = Some(Connection { requests, end });
 
-    server.await.expect("server task")
+    let mut unread_bodies = Vec::with_capacity(streams);
+    for _ in 0..streams {
+        let response = call(
+            &mut channel,
+            request("/smg.test.Blast/Stream", tonic::body::Body::empty()),
+        )
+        .await
+        .expect("response headers");
+        unread_bodies.push(response.into_body());
+    }
+
+    let go_away_reason = |res: Result<(), BoxError>| match res {
+        Err(err) => err
+            .downcast_ref::<h2::Error>()
+            .filter(|e| e.is_go_away())
+            .and_then(h2::Error::reason)
+            .unwrap_or_else(|| panic!("unexpected client driver exit: {err:?}")),
+        Ok(()) => panic!("client driver exited cleanly during blast"),
+    };
+
+    let client_outcome = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(res) = driver_rx.try_recv() {
+                return BlastOutcome::ClientGoAway(go_away_reason(res));
+            }
+            if bytes_read.load(Ordering::Acquire) >= wire_target {
+                let probe = call(
+                    &mut channel,
+                    request("/smg.test.Blast/Probe", tonic::body::Body::empty()),
+                )
+                .await;
+                return match probe {
+                    Ok(resp) => {
+                        assert_eq!(resp.status(), http::StatusCode::OK);
+                        BlastOutcome::StillOpen
+                    }
+                    Err(_) => BlastOutcome::ClientGoAway(go_away_reason(
+                        driver_rx.await.expect("client driver result"),
+                    )),
+                };
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("client observed full unread windows or GOAWAY");
+
+    drop(unread_bodies);
+    drop(channel);
+    let server_outcome = server.await.expect("server task");
+    match (client_outcome, server_outcome) {
+        (BlastOutcome::ClientGoAway(r), _) | (_, BlastOutcome::ClientGoAway(r)) => {
+            BlastOutcome::ClientGoAway(r)
+        }
+        (BlastOutcome::StillOpen, BlastOutcome::StillOpen) => BlastOutcome::StillOpen,
+    }
 }
 
 #[tokio::test]
 async fn oversized_stream_window_goaways_on_unread_token_frames() {
     const MIB: u32 = 1024 * 1024;
-    let outcome = blast_unread_data_frames(16 * MIB, 32 * MIB, 70_000, b"x").await;
+    let outcome =
+        blast_unread_data_frames(16 * MIB, 32 * MIB, 1, 70_000, Bytes::from_static(b"x")).await;
     assert!(
         matches!(
             outcome,
@@ -1027,8 +1465,9 @@ async fn the_profile_survives_unread_token_frames() {
     let outcome = blast_unread_data_frames(
         STREAM_WINDOW,
         CONNECTION_WINDOW,
+        1,
         STREAM_WINDOW as usize + 1_024,
-        b"x",
+        Bytes::from_static(b"x"),
     )
     .await;
     assert!(
@@ -1038,18 +1477,54 @@ async fn the_profile_survives_unread_token_frames() {
 }
 
 #[tokio::test]
-async fn kv_event_profile_survives_unread_batch_frames() {
-    static MIN_BATCH_FRAME: [u8; KV_MIN_FRAME_BYTES] = [b'x'; KV_MIN_FRAME_BYTES];
-    let outcome = blast_unread_data_frames(
+async fn kv_event_profile_survives_three_concurrent_unread_load_only_streams() {
+    use prost::Message as _;
+
+    let batch = crate::common_proto::KvEventBatch {
+        load: Some(crate::common_proto::EngineLoad {
+            load_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut payload = Vec::new();
+    batch.encode(&mut payload).expect("encode load_only batch");
+    let mut grpc_frame = Vec::with_capacity(5 + payload.len());
+    grpc_frame.push(0);
+    grpc_frame.extend_from_slice(&(u32::try_from(payload.len()).unwrap()).to_be_bytes());
+    grpc_frame.extend_from_slice(&payload);
+    assert_eq!(grpc_frame.len(), 9);
+    assert!(grpc_frame.len() >= KV_MIN_FRAME_BYTES);
+    let frame = Bytes::from(grpc_frame);
+    let frames_per_stream = (KV_EVENT_STREAM_WINDOW as usize / frame.len()) + 64;
+
+    let too_small = blast_unread_data_frames(
         KV_EVENT_STREAM_WINDOW,
         CONNECTION_WINDOW,
-        (KV_EVENT_STREAM_WINDOW as usize / KV_MIN_FRAME_BYTES) + 64,
-        &MIN_BATCH_FRAME,
+        3,
+        frames_per_stream,
+        frame.clone(),
     )
     .await;
     assert!(
-        matches!(outcome, BlastOutcome::StillOpen),
-        "expected KV-event connection to survive unread 16-byte frames, got {outcome:?}"
+        matches!(
+            too_small,
+            BlastOutcome::ClientGoAway(h2::Reason::ENHANCE_YOUR_CALM)
+        ),
+        "512 MiB connection window should exhaust h2 budget on three 9-byte streams, got {too_small:?}"
+    );
+
+    let ok = blast_unread_data_frames(
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+        3,
+        frames_per_stream,
+        frame,
+    )
+    .await;
+    assert!(
+        matches!(ok, BlastOutcome::StillOpen),
+        "KV-event connection should survive three unread 9-byte load_only streams, got {ok:?}"
     );
 }
 
@@ -1114,220 +1589,6 @@ async fn cancelled_caller_does_not_abort_in_flight_sibling_dial() {
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
 }
 
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn kv_event_sibling_skips_black_hole_and_retries_complete_multi_addr_dial() {
-    let black_hole = testing::black_hole_endpoint().await;
-    let black_hole_addr: SocketAddr = black_hole
-        .url
-        .trim_start_matches("grpc://")
-        .parse()
-        .expect("black hole addr");
-    let healthy = OkPeer::start("127.0.0.1:0").await;
-    let healthy_addr: SocketAddr = healthy
-        .url
-        .trim_start_matches("http://")
-        .parse()
-        .expect("healthy addr");
-
-    let resolutions = Arc::new(AtomicUsize::new(0));
-    let resolver: super::TestResolver = Arc::new({
-        let resolutions = Arc::clone(&resolutions);
-        move |_| {
-            resolutions.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![black_hole_addr, healthy_addr])
-        }
-    });
-    let main = Channel::with_test_resolver(
-        "http://engine.invalid:8080",
-        Duration::from_millis(600),
-        Arc::clone(&resolver),
-    )
-    .expect("channel");
-    main.shared
-        .ready()
-        .await
-        .expect("primary reaches healthy address");
-    assert_eq!(resolutions.load(Ordering::SeqCst), 1);
-
-    let mut kv = main.kv_event_sibling();
-    let response = tokio::time::timeout(
-        Duration::from_millis(150),
-        call(
-            &mut kv,
-            request("/kv/Subscribe", tonic::body::Body::empty()),
-        ),
-    )
-    .await
-    .expect("sibling dials primary peer directly under short deadline")
-    .expect("sibling request ok");
-    assert_eq!(response.status(), http::StatusCode::OK);
-    assert_eq!(resolutions.load(Ordering::SeqCst), 1);
-    assert_eq!(healthy.connections(), 2);
-
-    let retry_resolutions = Arc::new(AtomicUsize::new(0));
-    let retry_resolver: super::TestResolver = Arc::new({
-        let retry_resolutions = Arc::clone(&retry_resolutions);
-        move |_| {
-            retry_resolutions.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![black_hole_addr, healthy_addr])
-        }
-    });
-    let unconnected = Channel::with_test_resolver(
-        "http://engine.invalid:8080",
-        Duration::from_millis(600),
-        retry_resolver,
-    )
-    .expect("unconnected channel");
-    let mut kv_retry = unconnected.kv_event_sibling();
-
-    let mut timeouts = 0usize;
-    let mut succeeded = false;
-    for _ in 0..10 {
-        match tokio::time::timeout(
-            Duration::from_millis(120),
-            call(
-                &mut kv_retry,
-                request("/kv/Subscribe", tonic::body::Body::empty()),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(resp)) => {
-                assert_eq!(resp.status(), http::StatusCode::OK);
-                succeeded = true;
-                break;
-            }
-            Ok(Err(err)) => panic!("unexpected dial failure: {err}"),
-            Err(_) => timeouts += 1,
-        }
-    }
-    assert!(succeeded, "bounded dial should complete across retries");
-    assert!(timeouts >= 1, "at least one short-deadline retry cancelled");
-    assert_eq!(retry_resolutions.load(Ordering::SeqCst), 1);
-    healthy.stop().await;
-}
-
-#[tokio::test]
-async fn kv_event_sibling_binds_to_primary_peer_and_closes_when_primary_moves() {
-    let listener_a = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind server a");
-    let addr_a = listener_a.local_addr().expect("addr a");
-    let (drop_primary_tx, drop_primary_rx) = oneshot::channel::<()>();
-    let (primary_dropped_tx, primary_dropped_rx) = oneshot::channel::<()>();
-
-    #[expect(clippy::disallowed_methods, reason = "test-only server a")]
-    tokio::spawn(async move {
-        let (primary_io, _) = listener_a.accept().await.expect("accept primary on a");
-        #[expect(clippy::disallowed_methods, reason = "test-only primary task")]
-        let primary_task = tokio::spawn(serve_grpc_ok(primary_io, |_| {}));
-
-        let (kv_io, _) = listener_a.accept().await.expect("accept kv on a");
-        #[expect(clippy::disallowed_methods, reason = "test-only kv stream task")]
-        tokio::spawn(async move {
-            let mut conn = h2::server::handshake(kv_io).await.expect("h2 handshake");
-            let (_req, mut respond) = conn
-                .accept()
-                .await
-                .expect("kv request")
-                .expect("valid request");
-            let head = http::Response::builder()
-                .status(200)
-                .header("content-type", "application/grpc")
-                .body(())
-                .expect("response");
-            let mut send = respond.send_response(head, false).expect("send headers");
-            send.send_data(Bytes::from_static(b"from-a"), false)
-                .expect("send first chunk");
-            while let Some(Ok(_)) = conn.accept().await {}
-        });
-
-        let _ = drop_primary_rx.await;
-        primary_task.abort();
-        let _ = primary_task.await;
-        let _ = primary_dropped_tx.send(());
-    });
-
-    let server_b = OkPeer::start("127.0.0.1:0").await;
-    let addr_b: SocketAddr = server_b
-        .url
-        .trim_start_matches("http://")
-        .parse()
-        .expect("addr b");
-
-    let dns = Arc::new(Mutex::new(vec![addr_a]));
-    let resolver: super::TestResolver = Arc::new({
-        let dns = Arc::clone(&dns);
-        move |_| Ok(dns.lock().unwrap().clone())
-    });
-
-    let mut main = Channel::with_test_resolver(
-        "http://engine.invalid:8080",
-        DEFAULT_CONNECT_TIMEOUT,
-        resolver,
-    )
-    .expect("channel");
-    main.shared
-        .ready()
-        .await
-        .expect("primary connects to server a");
-    let mut kv = main.kv_event_sibling();
-
-    // Flip DNS to server_b while primary stays connected to server_a.
-    *dns.lock().unwrap() = vec![addr_b];
-
-    let mut kv_body = call(
-        &mut kv,
-        request("/kv/Subscribe", tonic::body::Body::empty()),
-    )
-    .await
-    .expect("kv opens on server a")
-    .into_body();
-    let first = poll_fn(|cx| Pin::new(&mut kv_body).poll_frame(cx))
-        .await
-        .expect("first frame")
-        .expect("valid frame")
-        .into_data()
-        .expect("data frame");
-    assert_eq!(first, Bytes::from_static(b"from-a"));
-    assert_eq!(server_b.connections(), 0);
-
-    // Drop primary on server_a; primary reconnects to server_b.
-    drop_primary_tx.send(()).expect("drop primary");
-    primary_dropped_rx.await.expect("primary dropped");
-    for _ in 0..2 {
-        if call(&mut main, request("/health", tonic::body::Body::empty()))
-            .await
-            .is_ok()
-        {
-            break;
-        }
-    }
-    assert_eq!(server_b.connections(), 1);
-
-    let ended = tokio::time::timeout(
-        Duration::from_secs(5),
-        poll_fn(|cx| Pin::new(&mut kv_body).poll_frame(cx)),
-    )
-    .await
-    .expect("open kv stream terminates when primary moves");
-    assert!(
-        matches!(ended, Some(Err(_)) | None),
-        "expected stream termination, got {ended:?}"
-    );
-
-    let reopened = call(
-        &mut kv,
-        request("/kv/Subscribe", tonic::body::Body::empty()),
-    )
-    .await
-    .expect("kv reopens on server b");
-    assert_eq!(reopened.status(), http::StatusCode::OK);
-    assert_eq!(server_b.connections(), 2);
-    server_b.stop().await;
-}
-
 #[tokio::test]
 async fn kv_event_sibling_connects_with_duration_max_timeout() {
     let peer = OkPeer::start("127.0.0.1:0").await;
@@ -1346,160 +1607,63 @@ async fn kv_event_sibling_connects_with_duration_max_timeout() {
     peer.stop().await;
 }
 
-#[tokio::test]
-async fn in_flight_sibling_dial_does_not_pin_primary_shared() {
-    let main = Channel::unconnected("http://127.0.0.1:1", Duration::from_secs(30))
-        .expect("unconnected channel");
-    let main_dial = Arc::clone(&main.shared.dial);
-    let _held = main_dial.lock().await;
-    let primary_weak = Arc::downgrade(&main.shared);
-    let kv = main.kv_event_sibling();
-    let mut kv_rx = kv.shared.start_dial().expect_err("starts sibling dial");
+#[test]
+fn unpolled_cancelled_dial_task_does_not_wedge_surviving_channel() {
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+    let peer = rt2.block_on(OkPeer::start("127.0.0.1:0"));
+    let mut channel =
+        Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while main.shared.dialing.lock().unwrap().is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("sibling kicked off primary dial");
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt1");
+    rt1.block_on(async {
+        let _started = channel.shared.start_dial();
+    });
+    drop(rt1);
 
-    drop(main);
-    let outcome = tokio::time::timeout(Duration::from_secs(2), kv_rx.wait_for(Option::is_some))
-        .await
-        .expect("dropping primary aborts its dial promptly")
-        .expect("watch channel remained open");
-    assert!(matches!(outcome.as_ref(), Some(Err(_))));
-    assert_eq!(
-        primary_weak.strong_count(),
-        0,
-        "in-flight sibling dial awaiting primary must not pin primary Shared"
+    {
+        let guard = channel.shared.dialing.lock().unwrap();
+        let (rx, task) = guard
+            .as_ref()
+            .expect("unpolled task left stale slot without running ClearDialing");
+        assert!(task.is_finished());
+        assert!(rx.is_closed());
+    }
+
+    rt2.block_on(async {
+        let resp = call(&mut channel, request("/health", tonic::body::Body::empty()))
+            .await
+            .expect("surviving channel discards dead dial slot and connects on new runtime");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+    });
+
+    let ch2 = Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("second channel");
+    let rt_polled = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt_polled");
+    rt_polled.block_on(async {
+        let _held = ch2.shared.dial.lock().await;
+        let _started = ch2.shared.start_dial();
+        tokio::task::yield_now().await;
+        drop(super::ClearDialing(Some(Arc::downgrade(&ch2.shared))));
+        assert!(
+            ch2.shared.dialing.lock().unwrap().is_some(),
+            "ClearDialing must not clear an active live slot"
+        );
+    });
+    drop(rt_polled);
+    assert!(
+        ch2.shared.dialing.lock().unwrap().is_none(),
+        "ClearDialing clears the slot when a polled dial task is cancelled"
     );
 
-    #[cfg(target_os = "linux")]
-    {
-        let black_hole = testing::black_hole_endpoint().await;
-        let bh_addr: SocketAddr = black_hole
-            .url
-            .trim_start_matches("grpc://")
-            .parse()
-            .expect("black hole addr");
-        let peer = OkPeer::start("127.0.0.1:0").await;
-        let main = super::connect_channel_with_timeout(&peer.url, Duration::from_secs(30))
-            .await
-            .expect("main channel");
-        main.shared.peer.send_replace(Some(bh_addr));
-        let primary_weak = Arc::downgrade(&main.shared);
-        let kv = main.kv_event_sibling();
-        let _kv_rx = kv.shared.start_dial().expect_err("starts sibling connect");
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while main.shared.peer.receiver_count() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("sibling entered connect select loop");
-
-        drop(main);
-        assert_eq!(
-            primary_weak.strong_count(),
-            0,
-            "in-flight sibling connect must not pin primary Shared"
-        );
-        drop(kv);
-        peer.stop().await;
-    }
-}
-
-#[tokio::test]
-async fn panicking_dial_clears_single_flight_slot_for_next_call() {
-    let healthy = OkPeer::start("127.0.0.1:0").await;
-    let healthy_addr: SocketAddr = healthy
-        .url
-        .trim_start_matches("http://")
-        .parse()
-        .expect("healthy addr");
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let resolver: super::TestResolver = Arc::new({
-        let attempts = Arc::clone(&attempts);
-        move |_| {
-            assert!(
-                attempts.fetch_add(1, Ordering::SeqCst) != 0,
-                "simulated dial panic"
-            );
-            Ok(vec![healthy_addr])
-        }
-    });
-    let mut channel = Channel::with_test_resolver(
-        "http://engine.invalid:8080",
-        DEFAULT_CONNECT_TIMEOUT,
-        resolver,
-    )
-    .expect("channel");
-
-    let first = call(&mut channel, request("/health", tonic::body::Body::empty())).await;
-    assert!(first.is_err(), "panicking dial fails the first call");
-
-    let second = call(&mut channel, request("/health", tonic::body::Body::empty()))
-        .await
-        .expect("subsequent call recovers instead of wedging");
-    assert_eq!(second.status(), http::StatusCode::OK);
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    healthy.stop().await;
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn sibling_dial_retries_new_peer_when_primary_moves_during_connect() {
-    let black_hole = testing::black_hole_endpoint().await;
-    let bh_addr: SocketAddr = black_hole
-        .url
-        .trim_start_matches("grpc://")
-        .parse()
-        .expect("black hole addr");
-    let server_a = OkPeer::start("127.0.0.1:0").await;
-    let server_b = OkPeer::start("127.0.0.1:0").await;
-    let addr_b: SocketAddr = server_b
-        .url
-        .trim_start_matches("http://")
-        .parse()
-        .expect("addr b");
-
-    let main = super::connect_channel_with_timeout(&server_a.url, Duration::from_secs(30))
-        .await
-        .expect("primary connects to server a");
-    main.shared.peer.send_replace(Some(bh_addr));
-    let mut kv = main.kv_event_sibling();
-
-    #[expect(clippy::disallowed_methods, reason = "test-only concurrent call")]
-    let kv_call = tokio::spawn(async move {
-        call(
-            &mut kv,
-            request("/kv/Subscribe", tonic::body::Body::empty()),
-        )
-        .await
-    });
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while main.shared.peer.receiver_count() < 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("sibling started dialing black hole");
-
-    main.shared.peer.send_replace(Some(addr_b));
-
-    let response = tokio::time::timeout(Duration::from_secs(5), kv_call)
-        .await
-        .expect("sibling finishes on new peer")
-        .expect("kv task joined")
-        .expect("sibling retries onto server b");
-    assert_eq!(response.status(), http::StatusCode::OK);
-    assert_eq!(server_b.connections(), 1);
-    server_a.stop().await;
-    server_b.stop().await;
+    rt2.block_on(peer.stop());
 }
 
 /// Serve `io` at the frame level: the server preface, SETTINGS and
