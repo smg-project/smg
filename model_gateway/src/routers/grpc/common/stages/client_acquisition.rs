@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::{http::StatusCode, response::Response};
+use axum::response::Response;
 use smg_grand_central::tracking::Placed;
 use smg_worker::{
     connection::{engine::NO_ENGINE_CONNECTOR, http_client::STALE_POOL_TLS_POLICY},
@@ -11,21 +11,39 @@ use smg_worker::{
 };
 use tracing::error;
 
-use crate::{
-    observability::metrics::metrics_labels,
-    routers::{
-        common::{
-            attempt_ledger::AttemptLedger, overload, prefill_admission::PrefillAhead,
-            retry::mark_non_retryable,
-        },
-        error,
-        grpc::{
-            backend_client::{get_backend_client, BackendClient, FRONTED_CONNECT_FAILED},
-            context::{ClientSelection, WorkerSelection},
-            utils::mark_error_reason,
-        },
+use crate::routers::{
+    common::{
+        attempt_ledger::{failed_side_type, AttemptLedger},
+        overload, placement,
+        prefill_admission::PrefillAhead,
+        retry::mark_non_retryable,
+    },
+    error,
+    grpc::{
+        backend_client::{get_backend_client, BackendClient, FRONTED_CONNECT_FAILED, NOT_A_BACK},
+        context::{ClientSelection, WorkerSelection},
+        utils::mark_error_reason,
     },
 };
+
+#[derive(Clone)]
+struct FailedEngine(String);
+
+pub(crate) fn note_failed_engines(
+    tried: &mut Vec<String>,
+    workers: Option<&WorkerSelection>,
+    failure: &Response,
+) {
+    if let Some(failed) = failure.extensions().get::<FailedEngine>() {
+        return placement::note_tried(tried, &failed.0);
+    }
+    let side = failed_side_type(failure);
+    for worker in workers.into_iter().flat_map(WorkerSelection::workers) {
+        if side.is_none_or(|failed| *worker.worker_type() == failed) {
+            placement::note_tried(tried, worker.base_url());
+        }
+    }
+}
 
 /// Re-checks overload at dispatch, closing the window between selection and dispatch in which a
 /// load report can flip the veto.
@@ -37,17 +55,14 @@ pub(crate) async fn acquire_clients(
     pd_prefill_guard: &mut Option<PrefillAhead>,
 ) -> Result<ClientSelection, Response> {
     match workers {
-        WorkerSelection::Single { worker: placed } => {
-            let worker = placed.worker();
+        WorkerSelection::Single { worker } => {
+            let placed = worker;
+            let worker = worker.worker();
             if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), model_id, shed)
             {
                 return Err(shed);
             }
-            let client = get_backend_client_from_worker(worker, |status| {
-                workers.record_outcome(ledger, status);
-                tell_placed_end(placed, status);
-            })
-            .await?;
+            let client = acquire_one(worker, ledger, |s| tell_placed_end(placed, s)).await?;
             Ok(ClientSelection::Single { client })
         }
         WorkerSelection::Disaggregated {
@@ -72,16 +87,14 @@ pub(crate) async fn acquire_clients(
             {
                 return Err(shed);
             }
-            let prefill_client = get_backend_client_from_worker(prefill, |status| {
-                workers.record_outcome_prefill(ledger, status);
-                tell_prefill_end(pd_prefill_guard, status);
+            let prefill_client = acquire_one(prefill, ledger, |s| {
+                if let Some(ahead) = pd_prefill_guard.take() {
+                    ahead.sent().0.end().report(s, || false);
+                }
             })
             .await?;
-            let decode_client = get_backend_client_from_worker(decode.worker(), |status| {
-                workers.record_outcome_decode(ledger, status);
-                tell_placed_end(decode, status);
-            })
-            .await?;
+            let decode_client =
+                acquire_one(decode.worker(), ledger, |s| tell_placed_end(decode, s)).await?;
 
             Ok(ClientSelection::Disaggregated {
                 prefill: prefill_client,
@@ -98,65 +111,50 @@ fn tell_placed_end(placed: &Placed, status: u16) {
     }
 }
 
-fn tell_prefill_end(pd_prefill_guard: &mut Option<PrefillAhead>, status: u16) {
-    if let Some(ahead) = pd_prefill_guard.take() {
-        let (guard, _) = ahead.sent();
-        guard.end().report(status, || false);
-    }
-}
-
 fn internal_non_retryable(code: &str, message: impl Into<String>) -> Response {
     let mut response = error::internal_error(code, message);
     mark_non_retryable(&mut response);
     response
 }
 
-fn classify_worker_error(e: &WorkerError, on_breaker: impl FnOnce(u16)) -> Response {
+fn classify_worker_error(e: &WorkerError, engine: &str, on_breaker: impl FnOnce(u16)) -> Response {
+    use crate::observability::metrics::metrics_labels as l;
+    const CODE: &str = "get_backend_client_failed";
+    const ERR: &str = "Failed to get backend client";
+    const DIAL: &str = "Failed to get backend client: backend connection failed";
     let dial = matches!(e, WorkerError::NetworkError { .. })
         || matches!(
             e,
-            WorkerError::ConnectionFailed { reason, .. }
-                if (reason.starts_with(GRPC_CONNECT_FAILED)
-                    && !reason.contains(NO_ENGINE_CONNECTOR))
-                    || reason.starts_with(FRONTED_CONNECT_FAILED)
+            WorkerError::ConnectionFailed { reason: r, .. }
+                if r.strip_prefix(GRPC_CONNECT_FAILED)
+                    .is_some_and(|d| d != NO_ENGINE_CONNECTOR && d != NOT_A_BACK)
+                    || r.starts_with(FRONTED_CONNECT_FAILED)
         );
-    let (message, reason) = match e {
-        WorkerError::ConnectionFailed { reason, .. }
-            if reason == STALE_POOL_TLS_POLICY || reason == ZMQ_HANDSHAKE_PENDING =>
+    let (msg, label) = match e {
+        WorkerError::ConnectionFailed { reason: r, .. }
+            if r == STALE_POOL_TLS_POLICY || r == ZMQ_HANDSHAKE_PENDING =>
         {
-            (
-                format!("Failed to get backend client: {reason}"),
-                metrics_labels::REASON_ENGINE_UNAVAILABLE,
-            )
+            (format!("{ERR}: {r}"), l::REASON_ENGINE_UNAVAILABLE)
         }
         _ if dial => {
-            on_breaker(StatusCode::SERVICE_UNAVAILABLE.as_u16());
-            (
-                "Failed to get backend client: backend connection failed".to_string(),
-                metrics_labels::REASON_TRANSPORT_DISCONNECT,
-            )
+            on_breaker(503);
+            (DIAL.into(), l::REASON_TRANSPORT_DISCONNECT)
         }
-        WorkerError::ConnectionFailed { reason, .. } => {
-            return internal_non_retryable(
-                "get_backend_client_failed",
-                format!("Failed to get backend client: {reason}"),
-            );
+        WorkerError::ConnectionFailed { reason: r, .. } => {
+            return internal_non_retryable(CODE, format!("{ERR}: {r}"));
         }
-        _ => {
-            return internal_non_retryable(
-                "get_backend_client_failed",
-                "Failed to get backend client",
-            );
-        }
+        _ => return internal_non_retryable(CODE, ERR),
     };
-    let mut response = error::service_unavailable("get_backend_client_failed", message);
-    mark_error_reason(&mut response, reason);
-    response
+    let mut res = error::service_unavailable(CODE, msg);
+    mark_error_reason(&mut res, label);
+    res.extensions_mut().insert(FailedEngine(engine.to_owned()));
+    res
 }
 
-async fn get_backend_client_from_worker(
+async fn acquire_one(
     worker: &Arc<dyn Worker>,
-    on_breaker: impl FnOnce(u16),
+    ledger: &AttemptLedger,
+    on_end: impl FnOnce(u16),
 ) -> Result<BackendClient, Response> {
     let client_arc = get_backend_client(worker.as_ref())
         .await
@@ -166,7 +164,10 @@ async fn get_backend_client_from_worker(
                 error = %e,
                 "Failed to get backend client from worker"
             );
-            classify_worker_error(&e, on_breaker)
+            classify_worker_error(&e, worker.base_url(), |status| {
+                ledger.record_outcome(worker.as_ref(), status);
+                on_end(status);
+            })
         })?
         .ok_or_else(|| {
             error!(

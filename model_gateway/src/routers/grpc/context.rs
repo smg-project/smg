@@ -1447,6 +1447,7 @@ impl WorkerSelection {
 
     /// The engines (base URLs) this selection dispatches to: the one worker, or the prefill and
     /// decode sides.
+    #[cfg(test)]
     pub fn engines(&self) -> impl Iterator<Item = &str> {
         self.workers().map(|worker| worker.base_url())
     }

@@ -34,7 +34,7 @@ use crate::{
             retry::is_retryable_response,
         },
         grpc::{
-            backend_client::{get_backend_client, tests::without_connector, Fronting},
+            backend_client::{get_backend_client, tests::without_connector, Fronted, Fronting},
             utils::error_reason_for_response,
         },
     },
@@ -86,6 +86,14 @@ fn hearing_deterministic_pairs_on(
     profile_name: &str,
     after_prefill: bool,
 ) -> Heard {
+    hearing_deterministic_pairs_on_sides(policies, &[profile_name], after_prefill)
+}
+
+fn hearing_deterministic_pairs_on_sides(
+    policies: &PolicyRegistry,
+    profile_names: &[&str],
+    after_prefill: bool,
+) -> Heard {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
     let mut stages = StageRegistry::builtin();
@@ -97,9 +105,11 @@ fn hearing_deterministic_pairs_on(
     if after_prefill {
         doc.plans.pd_pair.decode = DecodePick::AfterPrefill;
     }
-    let profile = doc.profiles.get_mut(profile_name).expect("pair profile");
-    profile.score = vec!["hear".into()];
-    profile.pick = "best".into();
+    for profile_name in profile_names {
+        let profile = doc.profiles.get_mut(*profile_name).expect("pair profile");
+        profile.score = vec!["hear".into()];
+        profile.pick = "best".into();
+    }
     let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid pair spec");
     engine_on(policies, spec);
     heard
@@ -1058,16 +1068,38 @@ impl EngineConnector for StubHostConnector {
 }
 
 #[derive(Debug)]
+struct InvalidFrontedConnector;
+
+#[async_trait]
+impl EngineConnector for InvalidFrontedConnector {
+    async fn connect_grpc(
+        &self,
+        _: &str,
+        _: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        Fronted::over(Arc::new(NoEngine), Arc::new(NoEngine))
+    }
+
+    async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        std::future::pending().await
+    }
+
+    async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 struct FrontedWithDial(EngineDial);
 
-struct RevokeAfterPreCheck(AtomicUsize);
+struct RevokeSecondCheckOnly(Arc<AtomicUsize>);
 
-impl GrpcSendPolicy for RevokeAfterPreCheck {
+impl GrpcSendPolicy for RevokeSecondCheckOnly {
     fn check(&self) -> Result<(), &'static str> {
-        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            Ok(())
-        } else {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 1 {
             Err(STALE_POOL_TLS_POLICY)
+        } else {
+            Ok(())
         }
     }
 }
@@ -1287,8 +1319,9 @@ async fn fronted_stale_tls_policy_during_lazy_back_make_does_not_charge_breaker(
     );
 
     // Also prove a refusal raised inside Channel::call during asked(health_check) stays typed.
+    let checks = Arc::new(AtomicUsize::new(0));
     let mid_dial =
-        EngineDial::default().with_policy_guard(Some(RevokeAfterPreCheck(AtomicUsize::new(0))));
+        EngineDial::default().with_policy_guard(Some(RevokeSecondCheckOnly(Arc::clone(&checks))));
     let mid_registry = Arc::new(WorkerRegistry::new());
     let mid_worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{healthy_port}"))
@@ -1326,6 +1359,7 @@ async fn fronted_stale_tls_policy_during_lazy_back_make_does_not_charge_breaker(
         error_reason_for_response(&mid_response),
         metrics_labels::REASON_ENGINE_UNAVAILABLE
     );
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
     assert_eq!(mid_worker.circuit_breaker_state(), CircuitState::Closed);
     assert_eq!(breaker_failures(&mid_worker), 0);
     assert!(
@@ -1377,6 +1411,28 @@ async fn local_config_refusals_return_terminal_500_without_breaker_charge() {
             .runtime_type(RuntimeType::TokenSpeed)
             .model(ModelCard::new(MODEL))
             .engine_connector(Arc::new(StubHostConnector))
+            .circuit_breaker_config(cb.clone())
+            .health_config(no_hc.clone())
+            .build(),
+    );
+    let invalid_fronted_direct: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .engine_connector(Arc::new(InvalidFrontedConnector))
+            .circuit_breaker_config(cb.clone())
+            .health_config(no_hc.clone())
+            .build(),
+    );
+    let invalid_fronted_wrapped: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .engine_connector(Fronting::around(Arc::new(InvalidFrontedConnector)))
             .circuit_breaker_config(cb)
             .health_config(no_hc)
             .build(),
@@ -1386,6 +1442,8 @@ async fn local_config_refusals_return_terminal_500_without_breaker_charge() {
         ("key_check_refusal", keyed_non_grpc),
         ("no_engine_connector", no_connector),
         ("not_gateways_client", not_gateway_client),
+        ("fronted_invalid_back_direct", invalid_fronted_direct),
+        ("fronted_invalid_back_wrapped", invalid_fronted_wrapped),
     ] {
         let registry = Arc::new(WorkerRegistry::new());
         registry.register(Arc::clone(&worker)).expect("register");
@@ -1474,4 +1532,230 @@ async fn zmq_pending_handshake_returns_retryable_503_without_breaker_charge() {
         ends_from(&heard)
     );
     worker.abort_background_tasks();
+}
+
+#[tokio::test]
+async fn pd_pair_lenient_dead_lazy_decode_retries_same_prefill_with_healthy_decode() {
+    for (label, runtime, after_prefill, use_gc) in [
+        (
+            "gc_parallel_tokenspeed",
+            RuntimeType::TokenSpeed,
+            false,
+            true,
+        ),
+        (
+            "gc_sequential_vllm_after_prefill",
+            RuntimeType::Vllm,
+            true,
+            true,
+        ),
+        (
+            "classic_parallel_tokenspeed",
+            RuntimeType::TokenSpeed,
+            false,
+            false,
+        ),
+    ] {
+        let p1_sched = GatedScheduler::default();
+        let p2_sched = GatedScheduler::default();
+        let d2_sched = GatedScheduler::default();
+        let (p1_port, p2_port, d2_port) = if runtime == RuntimeType::Vllm {
+            (
+                spawn_vllm_stub(p1_sched.clone()).await,
+                spawn_vllm_stub(p2_sched.clone()).await,
+                spawn_vllm_stub(d2_sched.clone()).await,
+            )
+        } else {
+            (
+                spawn_stub(p1_sched.clone()).await,
+                spawn_stub(p2_sched.clone()).await,
+                spawn_stub(d2_sched.clone()).await,
+            )
+        };
+        let dead_d1 = RefusedAddress::reserve();
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let (p1, p2, d1, d2) = if use_gc {
+            // HearScorer picks the last row: register P2 before P1 and D2 before D1 so attempt 0 picks P1/D1.
+            let p2 = register_paired_worker(
+                &registry,
+                format!("grpc://127.0.0.1:{p2_port}"),
+                WorkerType::Prefill,
+                runtime,
+                "pair-a",
+                1,
+            );
+            let p1 = register_worker_with_config(
+                &registry,
+                format!("grpc://127.0.0.1:{p1_port}"),
+                WorkerType::Prefill,
+                runtime,
+                None,
+                1,
+            );
+            let d2 = register_paired_worker(
+                &registry,
+                format!("grpc://127.0.0.1:{d2_port}"),
+                WorkerType::Decode,
+                runtime,
+                "pair-b",
+                1,
+            );
+            let d1 = register_paired_worker(
+                &registry,
+                format!("grpc://{}", dead_d1.addr()),
+                WorkerType::Decode,
+                runtime,
+                "pair-a",
+                3,
+            );
+            (p1, p2, d1, d2)
+        } else {
+            // Classic RoundRobin picks index 0 first: register P1 before P2 and D1 before D2.
+            let p1 = register_worker_with_config(
+                &registry,
+                format!("grpc://127.0.0.1:{p1_port}"),
+                WorkerType::Prefill,
+                runtime,
+                None,
+                1,
+            );
+            let p2 = register_paired_worker(
+                &registry,
+                format!("grpc://127.0.0.1:{p2_port}"),
+                WorkerType::Prefill,
+                runtime,
+                "pair-a",
+                1,
+            );
+            let d1 = register_paired_worker(
+                &registry,
+                format!("grpc://{}", dead_d1.addr()),
+                WorkerType::Decode,
+                runtime,
+                "pair-a",
+                3,
+            );
+            let d2 = register_paired_worker(
+                &registry,
+                format!("grpc://127.0.0.1:{d2_port}"),
+                WorkerType::Decode,
+                runtime,
+                "pair-b",
+                1,
+            );
+            (p1, p2, d1, d2)
+        };
+
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let heard = use_gc.then(|| {
+            hearing_deterministic_pairs_on_sides(&policies, &["prefill", "decode"], after_prefill)
+        });
+        let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+        let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+            .expect("pd pipeline");
+        let comps = components(registry).await;
+        // Budget of 2 attempts: attempt 0 hits P1/D1 (or P2/D1 under RR), attempt 1 must pick P1/D2.
+        let retry = fast_retry_config(2);
+        let requests = if use_gc { 3 } else { 4 };
+
+        for i in 1..=requests {
+            let response =
+                complete(&pipeline, &comps, completion_request(false), Some(&retry)).await;
+            assert_eq!(
+                response.status(),
+                http::StatusCode::OK,
+                "{label} request {i} must fail over from P1/D1 to healthy P1/D2 within 2 attempts"
+            );
+        }
+
+        assert_eq!(d1.circuit_breaker_state(), CircuitState::Open, "{label}");
+        assert_eq!(breaker_failures(&p1), 0, "{label}");
+        assert_eq!(breaker_failures(&p2), 0, "{label}");
+        assert_eq!(breaker_failures(&d2), 0, "{label}");
+        assert_eq!(p1_sched.started.load(Ordering::SeqCst), requests, "{label}");
+        assert_eq!(p2_sched.started.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(d2_sched.started.load(Ordering::SeqCst), requests, "{label}");
+        assert_eq!(
+            (p1.load(), d1.load(), p2.load(), d2.load()),
+            (0, 0, 0, 0),
+            "{label}"
+        );
+        if let Some(heard) = heard {
+            let ends = ends_from(&heard);
+            assert!(
+                ends.iter()
+                    .any(|w| w == "completed Decode ConnectFailed 503"),
+                "{label}: expected Decode ConnectFailed 503 in {ends:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn pd_pair_dead_lazy_prefill_leaves_untouched_decode_untried() {
+    let p2_sched = GatedScheduler::default();
+    let d1_sched = GatedScheduler::default();
+    let d2_sched = GatedScheduler::default();
+    let p2_port = spawn_stub(p2_sched.clone()).await;
+    let d1_port = spawn_stub(d1_sched.clone()).await;
+    let d2_port = spawn_stub(d2_sched.clone()).await;
+    let dead_p1 = RefusedAddress::reserve();
+
+    let registry = Arc::new(WorkerRegistry::new());
+    // Register P2 before dead P1 and D2 before D1 so attempt 0 deterministically picks P1/D1.
+    let p2 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{p2_port}"),
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        None,
+        1,
+    );
+    let p1 = register_worker_with_config(
+        &registry,
+        format!("grpc://{}", dead_p1.addr()),
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        None,
+        3,
+    );
+    let d2 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{d2_port}"),
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+        None,
+        1,
+    );
+    let d1 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{d1_port}"),
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+        None,
+        1,
+    );
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let _heard = hearing_deterministic_pairs_on_sides(&policies, &["prefill", "decode"], false);
+    let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+    let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+        .expect("pd pipeline");
+    let comps = components(registry).await;
+    let retry = fast_retry_config(2);
+
+    let response = complete(&pipeline, &comps, completion_request(false), Some(&retry)).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(p2_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        d1_sched.started.load(Ordering::SeqCst),
+        1,
+        "untouched decode D1 must remain untried after P1 fails acquisition"
+    );
+    assert_eq!(d2_sched.started.load(Ordering::SeqCst), 0);
+    assert_eq!(breaker_failures(&p1), 1);
+    assert_eq!(breaker_failures(&p2), 0);
+    assert_eq!(breaker_failures(&d1), 0);
+    assert_eq!(breaker_failures(&d2), 0);
 }

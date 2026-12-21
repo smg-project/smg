@@ -1295,15 +1295,13 @@ impl WorkerSelectionStage {
                 let policies = &self.policy_registry;
                 let caller = ctx.caller.as_ref();
                 let restated = move || {
-                    let kept = decode_stated
-                        .or_else(|| {
-                            before
-                                .as_ref()
-                                .and_then(WorkerSelection::decode)
-                                .map(Placed::stated)
-                        })
-                        .unwrap_or_else(placement::Stated::nothing);
-                    policies.callers().states(kept, caller)
+                    let kept = before
+                        .as_ref()
+                        .and_then(WorkerSelection::decode)
+                        .map_or_else(placement::Stated::nothing, Placed::stated);
+                    policies
+                        .callers()
+                        .states(decode_stated.unwrap_or(kept), caller)
                 };
                 let (pair, guard) = self
                     .admit_pd_pair(

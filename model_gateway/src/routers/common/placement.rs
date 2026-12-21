@@ -2866,6 +2866,31 @@ fn with_pair_request<'e, R>(
         inputs.tried,
         &mut decodes_tried,
     );
+    if !decodes_tried.is_empty() {
+        let ok = |w: &dyn Worker| {
+            WireConstraint::admits(wire, w) && inputs.candidate_filter.is_none_or(|f| f(w))
+        };
+        let shed = registry.overload_shed_enabled();
+        let lift = |p: &[Arc<dyn Worker>]| !shed && !p.iter().any(|w| ok(&**w) && w.is_available());
+        let (lp, ld) = (lift(&pairs.prefill), lift(&pairs.decode_pool));
+        let open = |w: &dyn Worker, l| {
+            ok(w) && (w.is_available() || (l && overload::vetoed_by_overload_alone(w)))
+        };
+        let untried = |ps: &[Arc<dyn Worker>]| {
+            ps.iter()
+                .any(|d| open(&**d, ld) && !was_tried(&**d, inputs.tried))
+        };
+        if pairs.prefill.iter().zip(&pairs.partners).any(|(p, ps)| {
+            open(&**p, lp) && prefill_capacity.is_none_or(|c| c.has_capacity(p)) && untried(ps)
+        }) {
+            for (p, ps) in pairs.prefill.iter().zip(&pairs.partners) {
+                let id = smg_grand_central::engine::worker_id(&**p);
+                if !untried(ps) && !tried.contains(&id) {
+                    tried.push(id);
+                }
+            }
+        }
+    }
     tried.append(&mut decodes_tried);
     let ring;
     let lacking = Cell::new(None);
@@ -3665,6 +3690,17 @@ fn pair_pass(
                 WorkerRole::Prefill,
                 PlacementFailure::PrefillAtCapacity,
             ));
+        }
+    }
+    if !inputs.tried.is_empty() && !strict_target(decode_policy.as_ref(), inputs.headers) {
+        let untried = |&i: &usize| {
+            let rt = on_own_runtime.then(|| pairs.prefill[i].metadata().spec.runtime_type);
+            pairs.partners[i]
+                .iter()
+                .any(|d| partner_open(d, rt) && !was_tried(d.as_ref(), inputs.tried))
+        };
+        if open.iter().any(untried) {
+            open.retain(untried);
         }
     }
     let mut prefill = Narrowed::at(&pairs.prefill, open);

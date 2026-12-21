@@ -676,9 +676,8 @@ impl Fronted {
             return Ok(self.standing().flatten());
         };
         let check_policy = || {
-            dial.policy_guard().map_or(Ok(()), |guard| {
-                guard.check().map_err(BackError::PolicyRefused)
-            })
+            dial.policy_guard()
+                .map_or(Ok(()), |g| g.check().map_err(BackError::PolicyRefused))
         };
         let failed_before = failed.count();
         let made = client.get_or_try_init(|| async {
@@ -724,7 +723,8 @@ enum BackError {
     Connect(String),
 }
 
-const NOT_A_BACK: &str = "the back of a fronted connection is not the gateway's backend client";
+pub(crate) const NOT_A_BACK: &str =
+    "the back of a fronted connection is not the gateway's backend client";
 
 /// The bound of the back's one health ask: the gateway's bound for asking
 /// an engine whether it speaks a wire. A request may carry no deadline, and
@@ -744,15 +744,16 @@ enum Asked {
 /// an ask still pending at the bound reads as an engine that speaks the wire.
 async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked {
     match tokio::time::timeout(ASK_BOUND, ask).await {
-        Ok(Err(status)) if policy_refusal(&status).is_some() => {
-            Asked::PolicyRefused(policy_refusal(&status).unwrap_or_default())
-        }
-        Ok(Err(status)) if status.is_no_answer() => {
-            let reason = status.client_message();
-            Asked::Lost(format!("the engine's health call got no answer: {reason}"))
-        }
-        Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => Asked::NoWire,
-        Ok(_) | Err(_) => Asked::Speaks,
+        Ok(Err(status)) => match policy_refusal(&status) {
+            Some(reason) => Asked::PolicyRefused(reason),
+            None if status.is_no_answer() => {
+                let reason = status.client_message();
+                Asked::Lost(format!("the engine's health call got no answer: {reason}"))
+            }
+            None if status.code() == tonic::Code::Unimplemented => Asked::NoWire,
+            None => Asked::Speaks,
+        },
+        Ok(Ok(_)) | Err(_) => Asked::Speaks,
     }
 }
 
@@ -922,13 +923,12 @@ async fn made(worker: &dyn Worker, fronted: &Fronted) -> WorkerResult<Arc<Backen
     match Box::pin(fronted.make()).await {
         Ok(Some(client)) => Ok(client),
         Ok(None) => Err(not_the_gateways(worker)),
-        Err(BackError::PolicyRefused(reason)) => Err(WorkerError::ConnectionFailed {
+        Err(err) => Err(WorkerError::ConnectionFailed {
             url: worker.url().to_string(),
-            reason: reason.to_string(),
-        }),
-        Err(BackError::Connect(reason)) => Err(WorkerError::ConnectionFailed {
-            url: worker.url().to_string(),
-            reason: format!("{FRONTED_CONNECT_FAILED}{reason}"),
+            reason: match err {
+                BackError::PolicyRefused(reason) => reason.to_string(),
+                BackError::Connect(reason) => format!("{FRONTED_CONNECT_FAILED}{reason}"),
+            },
         }),
     }
 }
