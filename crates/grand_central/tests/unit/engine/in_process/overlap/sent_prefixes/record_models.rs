@@ -276,7 +276,7 @@ fn a_shared_models_record_keeps_the_block_size_its_own_head_asked_with() {
 fn two_lists_that_size_a_shared_record_at_once_leave_it_at_the_smallest_size() {
     for round in 0..10_000 {
         let affinity = Affinity::default();
-        drop(affinity.record_of(MODEL, 128, 64, false, None));
+        drop(affinity.record_of(MODEL, 128, 64, false, 1, None));
         let (ready, go) = (AtomicUsize::new(0), AtomicBool::new(false));
         thread::scope(|scope| {
             for size in [32, 16] {
@@ -286,7 +286,7 @@ fn two_lists_that_size_a_shared_record_at_once_leave_it_at_the_smallest_size() {
                     while !go.load(Ordering::Relaxed) {
                         std::hint::spin_loop();
                     }
-                    drop(affinity.record_of(MODEL, 128, size, true, None));
+                    drop(affinity.record_of(MODEL, 128, size, true, 1, None));
                 });
             }
             while ready.load(Ordering::Relaxed) < 2 {
