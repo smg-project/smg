@@ -1002,8 +1002,6 @@ async fn a_transient_http1_health_failure_is_retried_during_discovery_registrati
 
 #[tokio::test(start_paused = true)]
 async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url() {
-    use std::sync::atomic::AtomicUsize;
-
     use axum::{
         extract::Request,
         http::{StatusCode, Version},
@@ -1011,19 +1009,166 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
         Json, Router,
     };
     use smg_worker::jobs::WorkerJobs as _;
+    use tokio::sync::Notify;
+    use wfaas::{StateStore as _, WorkflowStatus};
 
     let h1_calls = Arc::new(AtomicUsize::new(0));
+    let attempt2_entered = Arc::new(Notify::new());
+    let release_attempt2 = Arc::new(Notify::new());
     let calls = Arc::clone(&h1_calls);
+    let entered = Arc::clone(&attempt2_entered);
+    let release = Arc::clone(&release_attempt2);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let addr = listener.local_addr().expect("the port's address");
     let url = format!("http://{addr}");
     let bare = addr.to_string();
     let routes = Router::new().fallback(move |request: Request| {
         let calls = Arc::clone(&calls);
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
         async move {
             if request.uri().path() == "/health" && request.version() != Version::HTTP_2 {
                 let seen = calls.fetch_add(1, Relaxed);
-                if seen < 2 {
+                if seen == 0 {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                if seen == 1 {
+                    entered.notify_one();
+                    release.notified().await;
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+            match request.uri().path() {
+                "/health" => StatusCode::OK.into_response(),
+                "/v1/models" => Json(models_of("served")).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let mut engine_task = JoinSet::new();
+    engine_task.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+
+    let timing = StartTiming {
+        timeout_secs: 20,
+        delay_secs: 0,
+        check_interval_secs: 40,
+    };
+    let (store, jobs) = host_stating(
+        true,
+        ENDED_RUN_KEPT,
+        (Config::DEFAULT_WORKER_OVERLOAD, timing),
+    );
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
+    let mut submit = JoinSet::new();
+    submit.spawn({
+        let queue = Arc::clone(&queue);
+        let bare = bare.clone();
+        async move {
+            queue
+                .submit_and_wait(found(&bare), Duration::from_secs(180))
+                .await
+        }
+    });
+
+    attempt2_entered.notified().await;
+    let mut cancelled = false;
+    for _ in 0..150 {
+        let states = jobs
+            .registration
+            .state_store()
+            .list_all()
+            .await
+            .expect("workflow states");
+        if states
+            .iter()
+            .any(|state| state.status == WorkflowStatus::Cancelled)
+        {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(cancelled, "timed-out registration must cancel its workflow");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        queue.job_in_flight(&bare),
+        "URL must remain in flight until the cancelled attempt exits"
+    );
+    assert!(
+        submit.try_join_next().is_none(),
+        "timed-out registration must wait for the cancelled attempt to exit"
+    );
+
+    release_attempt2.notify_one();
+    let err = submit
+        .join_next()
+        .await
+        .expect("submit task")
+        .expect("submit join")
+        .expect_err("registration must fail after timeout cancellation");
+    assert!(
+        err.to_string().contains("Workflow timeout")
+            && err.to_string().contains("its run was cancelled"),
+        "expected cancelled workflow timeout error: {err}"
+    );
+    assert!(!queue.job_in_flight(&bare));
+    assert!(
+        jobs.owed.take_free(|_| false).is_empty(),
+        "a non-recovery timeout must not arm owed"
+    );
+
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    assert!(
+        jobs.objects.told_row_under(&store, &url).is_none(),
+        "timed-out registration must not publish a worker after returning failure"
+    );
+    assert_eq!(
+        h1_calls.load(Relaxed),
+        2,
+        "cancelled registration must not run a third detection attempt"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_recovery_registration_rearms_owed_only_while_discovery_owns_the_endpoint() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+
+    let http1_only = Arc::new(AtomicBool::new(false));
+    let fail_budget = Arc::new(AtomicUsize::new(0));
+    let mode_flag = Arc::clone(&http1_only);
+    let budget = Arc::clone(&fail_budget);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let url = format!("http://{addr}");
+    let bare = addr.to_string();
+    let routes = Router::new().fallback(move |request: Request| {
+        let mode_flag = Arc::clone(&mode_flag);
+        let budget = Arc::clone(&budget);
+        async move {
+            if mode_flag.load(Ordering::Acquire) && request.version() == Version::HTTP_2 {
+                return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+            }
+            if request.uri().path() == "/health" && request.version() != Version::HTTP_2 {
+                let remaining = budget.load(Ordering::Acquire);
+                if remaining > 0
+                    && budget
+                        .compare_exchange(
+                            remaining,
+                            remaining - 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
             }
@@ -1050,25 +1195,96 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
         (Config::DEFAULT_WORKER_OVERLOAD, timing),
     );
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
+    queue
+        .submit_and_wait(found(&bare), Duration::from_secs(120))
+        .await
+        .expect("initial dual-protocol registration");
+    let row = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("registered row");
+    assert_eq!(row.facts.http_version, HttpVersion::Http2);
+
+    http1_only.store(true, Ordering::Release);
+    fail_budget.store(2, Ordering::Release);
+    assert!(jobs.owed.owe(&url));
+    assert_eq!(jobs.owed.take_free(|_| false).len(), 1);
     let err = queue
         .submit_and_wait(found(&bare), Duration::from_secs(120))
         .await
-        .expect_err("registration must time out before the 60 s third attempt");
-    assert!(
-        err.to_string().contains("Workflow timeout"),
-        "expected workflow timeout error: {err}"
-    );
-    assert!(!queue.job_in_flight(&bare));
-
-    tokio::time::sleep(Duration::from_secs(40)).await;
-    assert!(
-        jobs.objects.told_row_under(&store, &url).is_none(),
-        "timed-out registration must not publish a worker after returning failure"
+        .expect_err("recovery registration must cancel on timeout after two transient failures");
+    assert_eq!(
+        jobs.objects
+            .told_row_under(&store, &url)
+            .expect("standing row")
+            .facts
+            .http_version,
+        HttpVersion::Http2
     );
     assert_eq!(
-        h1_calls.load(Relaxed),
-        2,
-        "cancelled registration must not run a third detection attempt"
+        jobs.owed.take_free(|_| false).len(),
+        1,
+        "cancelled recovery registration must re-arm owed while discovery still owns the endpoint"
+    );
+    assert!(
+        err.to_string().contains("Workflow timeout")
+            && err.to_string().contains("its run was cancelled"),
+        "expected cancelled workflow timeout error: {err}"
+    );
+
+    queue
+        .submit_and_wait(found(&bare), Duration::from_secs(120))
+        .await
+        .expect("next pass recovery registration must succeed and update HTTP version");
+    let updated = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("updated row");
+    assert_eq!(updated.facts.http_version, HttpVersion::Http11);
+    assert!(
+        jobs.owed.take_free(|_| false).is_empty(),
+        "successful recovery registration must not re-arm owed"
+    );
+
+    fail_budget.store(2, Ordering::Release);
+    assert!(jobs.owed.owe(&url));
+    assert_eq!(jobs.owed.take_free(|_| false).len(), 1);
+    let mut submit = JoinSet::new();
+    submit.spawn({
+        let queue = Arc::clone(&queue);
+        let bare = bare.clone();
+        async move {
+            queue
+                .submit_and_wait(found(&bare), Duration::from_secs(120))
+                .await
+        }
+    });
+    while fail_budget.load(Ordering::Acquire) == 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let standing = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("standing row before removal");
+    assert!(
+        jobs.objects
+            .remove(&store, standing.id, standing.revision)
+            .is_some(),
+        "remove standing discovery row while recovery is in flight"
+    );
+    let err = submit
+        .join_next()
+        .await
+        .expect("submit task")
+        .expect("submit join")
+        .expect_err("recovery registration must still time out and cancel");
+    assert!(
+        err.to_string().contains("its run was cancelled"),
+        "expected cancelled workflow timeout error: {err}"
+    );
+    assert!(
+        jobs.owed.take_free(|_| false).is_empty(),
+        "cancelled recovery registration must not re-arm owed once discovery no longer owns the endpoint"
     );
 }
 

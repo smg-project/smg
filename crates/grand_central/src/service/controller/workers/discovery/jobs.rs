@@ -388,7 +388,7 @@ impl JobHost for Jobs {
             WorkerJob::Add {
                 spec, mode, asker, ..
             } => {
-                // What a pass asked for the address is answered by this job, however it ends.
+                // Re-armed below only if a timeout cancels this recovery run before it writes.
                 let behind_a_return = self.owed.answer(&spec.url);
                 if let Some(why) = self.held_by_another(&spec.url, asker) {
                     return Err(format!("the registration ended ahead of its dial: {why}"));
@@ -413,8 +413,12 @@ impl JobHost for Jobs {
                     Err(timeout) => match eng.cancel_workflow_if_active(run).await {
                         Ok(true) => {
                             let ended = eng.wait_for_terminal_state(run, &label, wait).await;
+                            let wrote = matches!(&ended, Ok(s) if s.context.data.workers.is_some());
+                            if behind_a_return && !wrote && self.found_here(&spec.url) {
+                                self.owed.owe(&spec.url);
+                            }
                             return Err(match ended {
-                                Ok(_) => timeout,
+                                Ok(_) => format!("{timeout}; its run was cancelled"),
                                 Err(err) => format!("{timeout}; cancelled run did not end: {err}"),
                             });
                         }
