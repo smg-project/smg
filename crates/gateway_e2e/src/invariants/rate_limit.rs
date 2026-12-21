@@ -30,10 +30,12 @@ struct TenantConfig<'a> {
     restates_request_id: bool,
     request_id_headers: Vec<String>,
     sent_ids: HashMap<(&'a str, u32), &'a str>,
+    replaced_steps: BTreeMap<&'a str, Vec<usize>>,
 }
 
 impl<'a> TenantConfig<'a> {
-    fn new(args: &'a [String], spec: &Value, seen: &'a Seen) -> Self {
+    fn new(cell: &'a Cell, spec: &Value, seen: &'a Seen) -> Self {
+        let args = &cell.gateway.args;
         let sent_ids = seen
             .receipts
             .sent
@@ -41,12 +43,25 @@ impl<'a> TenantConfig<'a> {
             .filter(|sent| sent.to.is_none())
             .map(|sent| ((sent.send.as_str(), sent.number), sent.id.as_str()))
             .collect();
+        let mut replaced_steps: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        for (index, step) in cell.script.iter().enumerate() {
+            if let Step::Replace(name) = step {
+                replaced_steps.entry(name.as_str()).or_default().push(index);
+            }
+        }
         Self {
             header: trusted_tenant_header(args),
             restates_request_id: spec_restates_request_id(spec),
             request_id_headers: request_id_headers(args),
             sent_ids,
+            replaced_steps,
         }
+    }
+
+    fn host_gen(&self, gw: &str, step_index: usize) -> usize {
+        self.replaced_steps
+            .get(gw)
+            .map_or(0, |steps| steps.partition_point(|&s| s < step_index))
     }
 }
 
@@ -241,7 +256,7 @@ fn check_with_specs(
         })
         .collect();
     let gw_limit = gateway_rate_limit(&cell.gateway.args);
-    let tenant_cfg = TenantConfig::new(&cell.gateway.args, initial_spec, seen);
+    let tenant_cfg = TenantConfig::new(cell, initial_spec, seen);
     if accepted_edits.is_empty() {
         let policy_limits = policy_rate_limits(initial_spec);
         if policy_limits.is_empty() && gw_limit.is_none() {
@@ -250,28 +265,32 @@ fn check_with_specs(
         let all_steps = 0..cell.script.len();
         let traffic = script_traffic(cell, all_steps.clone(), seen, &tenant_cfg, fill);
         let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
-        let routed = |steps| routed_intervals(cell, steps, seen, &tenant_cfg, fill);
-        let by_process: Vec<_> = steps_by_process(cell).into_iter().map(routed).collect();
+        let process_steps = steps_by_process(cell);
+        let by_process: Vec<_> = process_steps
+            .iter()
+            .map(|s| routed_intervals(cell, s.iter().copied(), seen, &tenant_cfg, fill))
+            .collect();
         for limit in &policy_limits {
             check_policy_limit(
+                (cell, seen, &tenant_cfg, fill),
                 limit,
                 gateways,
                 window,
                 controller,
                 &traffic,
-                &by_process,
+                (&process_steps, &by_process),
                 &by_gateway,
                 &mut findings,
             );
         }
         if let Some(gw) = gw_limit {
             check_gateway_limits(
+                (cell, seen),
                 gw,
                 gateways,
                 window,
-                seen,
-                &traffic,
-                &by_gateway,
+                &tenant_cfg,
+                fill,
                 &mut findings,
             );
         }
@@ -292,29 +311,83 @@ fn check_with_specs(
         &mut findings,
     );
     if let Some(gw) = gw_limit {
-        let all_steps = 0..cell.script.len();
-        let traffic = script_traffic(cell, all_steps.clone(), seen, &tenant_cfg, fill);
-        let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
         check_gateway_limits(
+            (cell, seen),
             gw,
             gateways,
             window,
-            seen,
-            &traffic,
-            &by_gateway,
+            &tenant_cfg,
+            fill,
             &mut findings,
         );
     }
     findings
 }
 
+fn gateway_lifetimes(cell: &Cell, gw_name: &str) -> Vec<Range<usize>> {
+    let (mut ranges, mut start, mut alive) = (Vec::new(), 0, true);
+    for (i, step) in cell.script.iter().enumerate() {
+        match step {
+            Step::Kill(Kill::Process(n)) if n == gw_name => {
+                ranges.push(start..i);
+                alive = false;
+                start = i + 1;
+            }
+            Step::Restart(n) | Step::Replace(n) if n == gw_name => {
+                if alive {
+                    ranges.push(start..i);
+                }
+                alive = true;
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    ranges.push(start..cell.script.len());
+    ranges
+}
+
+fn lifetime_snapshot<'a>(
+    seen: &'a Seen,
+    gw_name: &str,
+    range: &Range<usize>,
+    is_last: bool,
+    gw_page: &'a [Sample],
+    full_window: Duration,
+) -> (Option<&'a [Sample]>, Duration) {
+    let born = if range.start == 0 {
+        Duration::ZERO
+    } else {
+        seen.gateway_started_at
+            .get(gw_name)
+            .and_then(|s| {
+                s.iter()
+                    .rev()
+                    .find(|&&(i, _)| i < range.start)
+                    .map(|&(_, t)| t)
+            })
+            .unwrap_or(Duration::ZERO)
+    };
+    if is_last {
+        return (Some(gw_page), full_window.saturating_sub(born));
+    }
+    match seen
+        .stopped_gateways
+        .iter()
+        .find(|sg| sg.name == gw_name && sg.step == range.end)
+    {
+        Some(sg) => (Some(sg.page.as_slice()), sg.scraped_at.saturating_sub(born)),
+        None => (None, full_window.saturating_sub(born)),
+    }
+}
+
 fn check_gateway_limits(
+    (cell, seen): (&Cell, &Seen),
     gw: GatewayRateLimit,
     gateways: &[(&str, &[Sample])],
     window: Duration,
-    seen: &Seen,
-    traffic: &ScriptTraffic,
-    by_gateway: &BTreeMap<String, Routed>,
+    tenant_cfg: &TenantConfig<'_>,
+    fill: &dyn Fn(&str, u32) -> String,
     findings: &mut Vec<String>,
 ) {
     let many = gateways.len() > 1;
@@ -325,12 +398,27 @@ fn check_gateway_limits(
         } else {
             String::new()
         };
-        let routed = by_gateway
-            .get(gw_name)
-            .map_or(&[][..], |entry| entry.all.as_slice());
-        let placed_here =
-            !routed.is_empty() || traffic.open_placed.contains(gw_name) || (!many && any_placed);
-        check_gateway_limit(gw, gw_page, window, placed_here, routed, &prefix, findings);
+        let ranges = gateway_lifetimes(cell, gw_name);
+        let last = ranges.len() - 1;
+        for (idx, range) in ranges.into_iter().enumerate() {
+            let is_last = idx == last;
+            let (_, life) = routed_intervals(cell, range.clone(), seen, tenant_cfg, fill);
+            let routed = life.get(gw_name).map_or(&[][..], |e| e.all.as_slice());
+            let (snap, life_window) =
+                lifetime_snapshot(seen, gw_name, &range, is_last, gw_page, window);
+            let active = !routed.is_empty()
+                || script_traffic(cell, range, seen, tenant_cfg, fill)
+                    .open_placed
+                    .contains(gw_name);
+            let (page, placed) = match snap {
+                Some(page) => (
+                    page,
+                    active || (is_last && last == 0 && !many && any_placed),
+                ),
+                None => (&[][..], false),
+            };
+            check_gateway_limit(gw, page, life_window, placed, routed, &prefix, findings);
+        }
     }
 }
 
@@ -849,20 +937,74 @@ fn worst_window(intervals: &[Span], allowed: impl Fn(f64) -> u64) -> Option<Wind
     worst
 }
 
+type PolicyCtx<'a> = (
+    &'a Cell,
+    &'a Seen,
+    &'a TenantConfig<'a>,
+    &'a dyn Fn(&str, u32) -> String,
+);
+type ProcessRouted = (Routed, BTreeMap<String, Routed>);
+type GatewayLife<'a> = (Range<usize>, Option<&'a [Sample]>, Option<f64>, bool);
+
+fn check_gw_policy_metrics<'a>(
+    (cell, seen, tenant_cfg, fill): PolicyCtx<'a>,
+    limit: &PolicyRateLimit,
+    (gw_name, gw_page, prefix): (&str, &'a [Sample], &str),
+    (window, all_tenants): (Duration, u64),
+    all_gw_zero: &mut bool,
+    findings: &mut Vec<String>,
+) -> Vec<GatewayLife<'a>> {
+    let ranges = gateway_lifetimes(cell, gw_name);
+    let last = ranges.len() - 1;
+    let mut lives = Vec::with_capacity(ranges.len());
+    for (idx, range) in ranges.into_iter().enumerate() {
+        let (snap, life_window) =
+            lifetime_snapshot(seen, gw_name, &range, idx == last, gw_page, window);
+        let (share, zero) = match snap {
+            Some(page) => {
+                let s = limit.share.resolve(page).map_or_else(
+                    |err| {
+                        push_unique(findings, format!("{prefix}{err}"));
+                        None
+                    },
+                    Some,
+                );
+                let tenants = if last == 0 {
+                    all_tenants
+                } else {
+                    script_traffic(cell, range.clone(), seen, tenant_cfg, fill)
+                        .by_gateway_tenants
+                        .get(gw_name)
+                        .map_or(0, BTreeSet::len) as u64
+                };
+                check_policy_metric(limit, None, page, s, life_window, tenants, prefix, findings);
+                let z = reported_zero_admissions(page, limit);
+                *all_gw_zero &= z;
+                (s, z)
+            }
+            None => (limit.share.resolve(gw_page).ok(), false),
+        };
+        lives.push((range, snap, share, zero));
+    }
+    lives
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "checks policy counters and sliding windows across gateways and controller"
+    reason = "checks policy rate-limit metrics and windows across controller and gateway lifetimes"
 )]
 fn check_policy_limit(
+    ctx @ (cell, seen, tenant_cfg, fill): PolicyCtx<'_>,
     limit: &PolicyRateLimit,
     gateways: &[(&str, &[Sample])],
     window: Duration,
     controller: Option<(&str, &[Sample])>,
     traffic: &ScriptTraffic,
-    by_process: &[(Routed, BTreeMap<String, Routed>)],
+    (process_steps, by_process): (&[Vec<usize>], &[ProcessRouted]),
     by_gateway: &BTreeMap<String, Routed>,
     findings: &mut Vec<String>,
 ) {
+    let no_ctl_steps = &process_steps[0];
     let many = gateways.len() > 1;
     let gw_prefix = |name: &str| {
         if many {
@@ -881,41 +1023,38 @@ fn check_policy_limit(
     match controller {
         Some((ctl_name, ctl_page)) => {
             let ctl_prefix = format!("`{ctl_name}`: ");
+            let ctl_tenants = cell
+                .script
+                .iter()
+                .rposition(|s| matches!(s, Step::Restart(n) if n == ctl_name))
+                .map_or(traffic.combined_tenants.len(), |i| {
+                    script_traffic(cell, (i + 1)..cell.script.len(), seen, tenant_cfg, fill)
+                        .combined_tenants
+                        .len()
+                }) as u64;
             check_policy_metric(
                 limit,
                 None,
                 ctl_page,
                 Some(1.0),
                 window,
-                traffic.combined_tenants.len() as u64,
+                ctl_tenants,
                 &ctl_prefix,
                 findings,
             );
             let mut all_gw_zero = true;
-            let mut gw_resolved = Vec::with_capacity(gateways.len());
+            let mut gw_lives = Vec::with_capacity(gateways.len());
             for &(gw_name, gw_page) in gateways {
                 let prefix = gw_prefix(gw_name);
-                let gw_share = match limit.share.resolve(gw_page) {
-                    Ok(share) => Some(share),
-                    Err(err) => {
-                        push_unique(findings, format!("{prefix}{err}"));
-                        None
-                    }
-                };
-                check_policy_metric(
+                let lives = check_gw_policy_metrics(
+                    ctx,
                     limit,
-                    None,
-                    gw_page,
-                    gw_share,
-                    window,
-                    gw_tenants(gw_name),
-                    &prefix,
+                    (gw_name, gw_page, &prefix),
+                    (window, gw_tenants(gw_name)),
+                    &mut all_gw_zero,
                     findings,
                 );
-                if !reported_zero_admissions(gw_page, limit) {
-                    all_gw_zero = false;
-                }
-                gw_resolved.push((gw_name, gw_page, gw_share, prefix));
+                gw_lives.push((gw_name, prefix, lives));
             }
             if limit.all_bindings {
                 if all_gw_zero {
@@ -924,6 +1063,36 @@ fn check_policy_limit(
                         let page = if back == 0 { ctl_page } else { &[] };
                         check_policy_windows(limit, None, page, 1.0, routed, "", findings);
                     }
+                } else {
+                    let default_gw = gateways.first().map_or("gateway", |&(name, _)| name);
+                    for (back, steps) in process_steps[1..].iter().rev().enumerate() {
+                        let known: Vec<usize> = steps
+                            .iter()
+                            .copied()
+                            .filter(|&s| {
+                                let Step::Send(send) = &cell.script[s] else {
+                                    return false;
+                                };
+                                if send.to.is_some() {
+                                    return false;
+                                }
+                                let gw = send
+                                    .via
+                                    .as_ref()
+                                    .and_then(Option::as_deref)
+                                    .unwrap_or(default_gw);
+                                gw_lives.iter().any(|(name, _, lives)| {
+                                    *name == gw
+                                        && lives.iter().any(|(r, _, _, z)| *z && r.contains(&s))
+                                })
+                            })
+                            .collect();
+                        if !known.is_empty() {
+                            let (routed, _) = routed_intervals(cell, known, seen, tenant_cfg, fill);
+                            let page = if back == 0 { ctl_page } else { &[] };
+                            check_policy_windows(limit, None, page, 1.0, &routed, "", findings);
+                        }
+                    }
                 }
                 // With no controller a gateway decides alone, as under one that passed none.
                 let alone = !all_gw_zero
@@ -931,11 +1100,28 @@ fn check_policy_limit(
                     && reported_zero_admissions(ctl_page, limit);
                 let own = if alone { by_gateway } else { &by_process[0].1 };
                 if !own.is_empty() {
-                    for (gw_name, gw_page, gw_share, prefix) in gw_resolved {
-                        if let Some(share) = gw_share {
-                            let routed = own.get(gw_name).unwrap_or(&empty);
+                    for (gw_name, prefix, lives) in gw_lives {
+                        for (range, snap, share, _) in lives {
+                            let Some(share) = share else { continue };
+                            let steps: Vec<usize> = if alone {
+                                range.collect()
+                            } else {
+                                no_ctl_steps
+                                    .iter()
+                                    .copied()
+                                    .filter(|s| range.contains(s))
+                                    .collect()
+                            };
+                            let (_, life) = routed_intervals(cell, steps, seen, tenant_cfg, fill);
+                            let routed = life.get(gw_name).unwrap_or(&empty);
                             check_policy_windows(
-                                limit, None, gw_page, share, routed, &prefix, findings,
+                                limit,
+                                None,
+                                snap.unwrap_or(&[]),
+                                share,
+                                routed,
+                                &prefix,
+                                findings,
                             );
                         }
                     }
@@ -1361,7 +1547,7 @@ fn request_tenant(
         return format!("ip:{HOST}");
     };
     let first_id = cfg.request_id_headers.iter().find_map(|name| {
-        effective_header(send, step_index, name, via, number, &cfg.sent_ids, fill)
+        effective_header(send, step_index, name, via, number, cfg, fill)
             .map(|value| (name.as_str(), value))
     });
     if header.eq_ignore_ascii_case(OWN_REQUEST_ID_HEADER) && cfg.restates_request_id {
@@ -1370,7 +1556,7 @@ fn request_tenant(
     if let Some((_, value)) = first_id.filter(|(name, _)| name.eq_ignore_ascii_case(header)) {
         return inbound_id_tenant(Some(value), step_index, number);
     }
-    match effective_header(send, step_index, header, via, number, &cfg.sent_ids, fill) {
+    match effective_header(send, step_index, header, via, number, cfg, fill) {
         Some(EffectiveHeader::DefaultHost(gw)) => format!("default-host:{gw}"),
         Some(EffectiveHeader::GeneratedRequestId(step, num)) => format!("generated:{step}:{num}"),
         // Mirrors `extract_trusted_tenant_id` in `model_gateway/src/middleware/tenant_resolution.rs`:
@@ -1403,7 +1589,7 @@ fn effective_header(
     header: &str,
     via: Option<&str>,
     number: u32,
-    sent_ids: &HashMap<(&str, u32), &str>,
+    cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> Option<EffectiveHeader> {
     if header.eq_ignore_ascii_case("content-length")
@@ -1416,7 +1602,7 @@ fn effective_header(
         return Some(EffectiveHeader::Value(trim_http_ows(&filled).to_string()));
     }
     if header.eq_ignore_ascii_case(REQUEST_ID_HEADER) {
-        return Some(match sent_ids.get(&(send.name.as_str(), number)) {
+        return Some(match cfg.sent_ids.get(&(send.name.as_str(), number)) {
             Some(&id) => EffectiveHeader::Value(trim_http_ows(id).to_string()),
             None => EffectiveHeader::GeneratedRequestId(step_index, number),
         });
@@ -1432,9 +1618,14 @@ fn effective_header(
         return Some(EffectiveHeader::Value(len.to_string()));
     }
     if header.eq_ignore_ascii_case("host") {
-        return Some(EffectiveHeader::DefaultHost(
-            via.unwrap_or_default().to_string(),
-        ));
+        let gw = via.unwrap_or_default();
+        let gen = cfg.host_gen(gw, step_index);
+        let key = if gen == 0 {
+            gw.to_string()
+        } else {
+            format!("{gw}:{gen}")
+        };
+        return Some(EffectiveHeader::DefaultHost(key));
     }
     None
 }

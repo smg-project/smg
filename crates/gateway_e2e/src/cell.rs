@@ -557,7 +557,8 @@ impl Cell {
         let mut read: BTreeMap<&str, &SendStep> = BTreeMap::new();
         let mut open = BTreeSet::new();
         let mut send_at: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut marks: BTreeMap<&str, (usize, Option<u32>)> = BTreeMap::new();
+        type MarkState<'m> = (usize, Option<u32>, BTreeMap<&'m str, Option<u32>>);
+        let mut marks: BTreeMap<&str, MarkState<'_>> = BTreeMap::new();
         // The first held send: its requests may reach a worker at any step after it.
         let mut held_at = None;
         for (index, step) in self.script.iter().enumerate() {
@@ -698,7 +699,14 @@ impl Cell {
                     );
                     ensure!(
                         marks
-                            .insert(name.as_str(), (index, membership.controller_generation()))
+                            .insert(
+                                name.as_str(),
+                                (
+                                    index,
+                                    membership.controller_generation(),
+                                    membership.gateway_generations(),
+                                ),
+                            )
                             .is_none(),
                         "{}: two marks are named `{name}`",
                         at()
@@ -756,6 +764,7 @@ impl Cell {
             }
         }
         let end_gen = membership.controller_generation();
+        let end_gw_gen = membership.gateway_generations();
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
         let mut unread: BTreeSet<&str> = read.keys().copied().collect();
         for (index, entry) in self.expect.iter().enumerate() {
@@ -924,7 +933,7 @@ impl Cell {
                                 "{}: the header `{name}` names `less_seconds_since` without `min`",
                                 at()
                             );
-                            let Some(&(mark_at, _)) = marks.get(mark.as_str()) else {
+                            let Some(&(mark_at, _, _)) = marks.get(mark.as_str()) else {
                                 bail!("{}: no mark is named `{mark}`", at());
                             };
                             ensure!(
@@ -975,34 +984,59 @@ impl Cell {
                         );
                     }
                     metric.check(&filled, &known_page).with_context(at)?;
-                    let ctl =
-                        leader.is_some() && metric.of.as_ref().and_then(Option::as_deref) == leader;
+                    let of = metric.of.as_ref().and_then(Option::as_deref);
+                    let ctl = leader.is_some() && of == leader;
+                    let gw_targets: Vec<&str> = if ctl {
+                        Vec::new()
+                    } else if of == Some(EACH_GATEWAY) {
+                        gateways.iter().map(String::as_str).collect()
+                    } else {
+                        of.or_else(|| gateways.first().map(String::as_str))
+                            .into_iter()
+                            .collect()
+                    };
                     let u_at = (|| -> Result<Option<(usize, &str)>> {
                         let mut pos = [None, None];
                         for (i, m) in metric.marks().into_iter().enumerate() {
                             let Some(m) = m else { continue };
-                            let &(p, g) = marks
+                            let (p, g, gw_g) = marks
                                 .get(m)
                                 .with_context(|| format!("no mark is named `{m}`"))?;
                             ensure!(
                                 g.is_some() || !ctl,
                                 "the controller replica is not running at mark `{m}`"
                             );
-                            pos[i] = Some((p, m, g));
+                            for &gw in &gw_targets {
+                                ensure!(
+                                    gw_g.get(gw).copied().flatten().is_some(),
+                                    "the gateway `{gw}` is not running at mark `{m}`"
+                                );
+                            }
+                            pos[i] = Some((*p, m, *g, gw_g));
                         }
-                        if let [Some((sa, s, _)), Some((ua, u, _))] = pos {
+                        if let [Some((sa, s, _, _)), Some((ua, u, _, _))] = pos {
                             ensure!(ua != sa, "`since` and `until` both name the mark `{s}`");
                             ensure!(ua > sa, "the mark `{u}` stands before `{s}`");
                         }
-                        if let Some((_, s, sg)) = pos[0].filter(|_| ctl) {
-                            let ug = pos[1].map_or(end_gen, |(_, _, g)| g);
-                            ensure!(
-                                sg == ug,
-                                "the controller replica restarted after mark `{s}`: `rose` cannot \
-                                 span a restart"
-                            );
+                        if let Some((_, s, sg, s_gw)) = pos[0] {
+                            if ctl {
+                                let ug = pos[1].map_or(end_gen, |(_, _, g, _)| g);
+                                ensure!(
+                                    sg == ug,
+                                    "the controller replica restarted after mark `{s}`: `rose` cannot \
+                                     span a restart"
+                                );
+                            }
+                            let u_gw = pos[1].map_or(&end_gw_gen, |(_, _, _, g)| g);
+                            for &gw in &gw_targets {
+                                ensure!(
+                                    s_gw.get(gw) == u_gw.get(gw),
+                                    "the gateway `{gw}` restarted or was replaced after mark `{s}`: \
+                                     `rose` cannot span a restart"
+                                );
+                            }
                         }
-                        Ok(pos[1].map(|(p, u, _)| (p, u)))
+                        Ok(pos[1].map(|(p, u, _, _)| (p, u)))
                     })()
                     .with_context(at)?;
                     let name = metric.name.as_str();
@@ -1248,6 +1282,18 @@ pub(crate) fn selected_request_id_header<'a>(
         }
     }
     None
+}
+
+pub(crate) fn selects_request_id_header(send: &SendStep, id_headers: &[String]) -> bool {
+    match selected_request_id_header(send, id_headers) {
+        Some(SelectedRequestId::Known { name, .. }) => {
+            name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)
+        }
+        Some(SelectedRequestId::Transport(_)) => false,
+        None => id_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)),
+    }
 }
 
 struct IdTemplate<'a> {
