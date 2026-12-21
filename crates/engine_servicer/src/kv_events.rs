@@ -2064,9 +2064,10 @@ impl Subscriber {
                 continue;
             }
             // The record read for the change check is the one sent: one build per rank and tick.
-            let record = self.record(Some(rank), current, true, tick_due, now);
+            let rank_now = tokio::time::Instant::now();
+            let record = self.record(Some(rank), current, true, tick_due, rank_now);
             if let Some(clock) = self.clocks.get_mut(index) {
-                clock.sent(&record, sampled_at, now);
+                clock.sent(&record, sampled_at, rank_now);
             }
             let batch = common::KvEventBatch {
                 sequence_number,

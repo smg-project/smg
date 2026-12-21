@@ -65,9 +65,10 @@ message KvEventBatch {
 // its stream; the servicer sends one on a trailing refresh, when the record
 // changed without a KV event (an admission served from cache, a completion),
 // coalesced per stream, and as a heartbeat while the engine is idle; the
-// subscriber reads the load and admits nothing. A trailing refresh can arrive
-// between another rank's snapshot chunks or replayed batches, so a `load_only`
-// batch does not mean the stream has caught up.
+// subscriber reads the load and admits nothing. A trailing refresh may carry
+// only the routing core between telemetry intervals, and can arrive between
+// another rank's snapshot chunks or replayed batches, so a `load_only` batch
+// does not mean the stream has caught up.
 message EngineLoad {
   uint32 running_requests = 1;
   uint32 waiting_requests = 2;
@@ -93,8 +94,11 @@ message EngineLoad {
   // with what its engine reports and left unset otherwise (absent is
   // distinct from zero): what the gateway's smg_engine_* gauges and GET
   // /loads show under pushes exactly as under a GetLoads poll. Sent on the
-  // heartbeat cadence (load_only batches, each rank's first record, and
-  // periodic refreshes during continuous event streams), not on every step.
+  // heartbeat cadence (tick-driven `load_only` change/heartbeat batches, each
+  // rank's first record, and periodic refreshes during continuous event
+  // streams), not on every step; trailing `load_only` refreshes may carry only
+  // the routing core between telemetry intervals, and omitted telemetry retains
+  // its previous value.
   optional double cache_hit_rate = 10;
   optional int32 num_used_tokens = 11;
   optional int32 max_total_num_tokens = 12;

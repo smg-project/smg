@@ -2943,8 +2943,13 @@ async fn every_rank_of_a_quiet_publisher_keeps_its_own_heartbeat() {
     lab.publish(1, 1, &store_payload(1.0, &[12], Some(1))).await;
     wait_relayed(&lab.relay, 4).await;
     let mut stream = lab.subscribe(0).expect("both windows");
+    let mut replayed = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let batch = read_event(&mut stream, "replayed multi-rank batch").await;
+        replayed.push((batch.dp_rank, batch.sequence_number));
+    }
     assert_eq!(
-        tagged(&mut stream, 4).await,
+        replayed,
         vec![(Some(0), 0), (Some(0), 1), (Some(1), 0), (Some(1), 1)]
     );
     let mut beats: BTreeMap<Option<i32>, Vec<(u64, u32)>> = BTreeMap::new();
@@ -5739,6 +5744,49 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
     assert!(
         age_ms < 75,
         "rank 1 due age_ms must not include rank 0's 100ms read delay (got {age_ms})"
+    );
+
+    let t0 = SlowRank0
+        .load_sample(Some(1))
+        .expect("rank 1 sample")
+        .measured_at
+        .expect("measured instant");
+    let (_tx, rx) = broadcast::channel(16);
+    let mut subscriber = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        rx,
+        generation: 0,
+        sent: BTreeMap::new(),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&lab.relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source: Some(Arc::new(SlowRank0)),
+        records_before_first_batch: true,
+        load_tick: Duration::from_millis(20),
+        heartbeat_interval: Duration::from_millis(100),
+        heartbeat_backoff: Duration::from_millis(300),
+        clocks: vec![RankClock::new(), RankClock::new()],
+        next_tick: t0 + Duration::from_millis(20),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+    };
+    subscriber.queue_due_records(t0, true, None);
+    assert_eq!(subscriber.due.len(), 2);
+    assert_eq!(
+        subscriber.clocks[1].stamp_gate(t0 + Duration::from_millis(95)),
+        StampGate::Skip,
+        "rank 0's slow read must not skew rank 1's stamp floor"
+    );
+    assert!(
+        subscriber
+            .last_telemetry_at
+            .get(&Some(1))
+            .is_some_and(|&at| at >= t0 + Duration::from_millis(95)),
+        "rank 0's slow read must not skew rank 1's telemetry timestamp"
     );
 }
 
