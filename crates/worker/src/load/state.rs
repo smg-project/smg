@@ -1435,7 +1435,7 @@ fn resolve_local_at_sample(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Barrier;
+    use std::sync::{atomic::AtomicUsize, Barrier};
 
     use tokio::time;
 
@@ -1446,8 +1446,8 @@ mod tests {
     use crate::{
         model_card::ModelCard,
         test_support::{
-            no_health_check, ready_worker, render_with_recorder, BasicWorkerBuilder, Members,
-            WorkerRegistry,
+            counting_url_reads, no_health_check, ready_worker, render_with_recorder,
+            BasicWorkerBuilder, Members, WorkerRegistry,
         },
     };
 
@@ -3450,6 +3450,41 @@ mod tests {
         let cleared = state.snapshot();
         assert!(cleared.local_baseline_pages().is_empty());
         assert!(cleared.decode_pages().is_empty());
+
+        let (reg_registry, reg_state) = setup();
+        let regular = ready_worker("http://r-evict-clear:8080", "m");
+        regular.enable_load_timeline();
+        adjust_load(&regular, 2);
+        reg_registry.register(Arc::clone(&regular)).unwrap();
+
+        let tr = tick();
+        let mut reg_rep = one_rank_load_reqs_only(0, 0.5, 10.0);
+        reg_rep.sampled_at = Some(tr);
+        reg_state.publish(vec![(
+            Arc::clone(&regular),
+            LoadOutcome::report(Arc::new(reg_rep)),
+        )]);
+        let reg_slot = reg_state
+            .snapshot()
+            .scored_with_baseline_for(regular.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("regular baseline slot");
+        assert!(!reg_state.snapshot().local_baseline_pages().is_empty());
+        assert!(reg_state.snapshot().decode_pages().is_empty());
+
+        regular.set_status(WorkerStatus::NotReady);
+        reg_state.enqueue_eviction(Arc::clone(&regular));
+        reg_state.apply_pending_evictions();
+        let reg_evicted = reg_state.snapshot();
+        assert!(reg_evicted.is_empty());
+        assert_eq!(reg_evicted.local_baseline(reg_slot), None);
+        assert!(!reg_evicted.local_baseline_pages().is_empty());
+        assert!(reg_evicted.decode_pages().is_empty());
+
+        reg_state.clear();
+        let reg_cleared = reg_state.snapshot();
+        assert!(reg_cleared.local_baseline_pages().is_empty());
+        assert!(reg_cleared.decode_pages().is_empty());
     }
 
     #[test]
@@ -3573,5 +3608,58 @@ mod tests {
                 .map(|b| b.local_at_sample),
             Some(9)
         );
+    }
+
+    #[test]
+    fn wrapper_exposing_runtime_state_with_default_timeline_hooks_keeps_baselines() {
+        let (registry, state) = setup();
+        let inner = ready_worker("http://wrap-poll:8080", "m");
+        let wrapped = counting_url_reads(inner, Arc::new(AtomicUsize::new(0)));
+        registry.register(Arc::clone(&wrapped)).unwrap();
+
+        let t0 = tick();
+        state.publish(vec![(
+            Arc::clone(&wrapped),
+            LoadOutcome::report(dp_report(Some(t0), &[(0, 1, Some(t0))])),
+        )]);
+        adjust_load(&wrapped, 4);
+        let t1 = tick();
+        adjust_load(&wrapped, 3);
+        assert_eq!(
+            publish_scored_baseline(&state, &wrapped, dp_report(Some(t1), &[(0, 1, Some(t1))])),
+            Some(LocalBaseline {
+                local_at_sample: 4,
+                sampled_at: t1,
+            }),
+            "poll path must enable the exposed runtime timeline through default Worker hooks"
+        );
+
+        let feed_inner = ready_worker("http://wrap-feed:8080", "m");
+        let feed_wrapped = counting_url_reads(feed_inner, Arc::new(AtomicUsize::new(0)));
+        let mut rx = None;
+        let feed = TestFeed::attached_to(|r| rx = r);
+        let rx = rx.expect("receiver");
+        feed.publish_with_workers(&[Arc::clone(&feed_wrapped)], &HashMap::new());
+        adjust_load(&feed_wrapped, 2);
+        let tf = tick();
+        adjust_load(&feed_wrapped, 3);
+        let loads = HashMap::from([(
+            feed_wrapped.url().to_string(),
+            Arc::unwrap_or_clone(dp_report(Some(tf), &[(0, 1, Some(tf))])),
+        )]);
+        feed.publish_with_workers(&[Arc::clone(&feed_wrapped)], &loads);
+        let snap = rx.borrow().clone();
+        let slot = snap
+            .scored_with_baseline_for(feed_wrapped.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("TestFeed::publish_with_workers must populate a baseline slot");
+        assert_eq!(
+            snap.local_baseline(slot),
+            Some(LocalBaseline {
+                local_at_sample: 2,
+                sampled_at: tf,
+            })
+        );
+        assert_eq!(feed_wrapped.load_at_window(tf, tf), Some(2));
     }
 }
