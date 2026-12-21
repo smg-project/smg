@@ -285,7 +285,7 @@ impl Room for Pool {
         false
     }
 
-    fn put_out_checked(&self, _: Part, _: u8, band: i32) -> PutOut {
+    fn put_out_checked(&self, _: Part, _: u8, band: i32, _: bool) -> PutOut {
         if self.unbooking.get() {
             return PutOut::Deferred;
         }

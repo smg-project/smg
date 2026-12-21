@@ -445,3 +445,155 @@ fn a_worker_whose_restate_is_under_way_takes_no_arrival_for_a_put_out() {
         assert_eq!(paired.put_out(3, DECODES), None, "{under_way}");
     }
 }
+
+#[test]
+fn lost_first_byte_race_returns_none_not_turns_out_despite_unrelated_turn() {
+    use crate::engine::framework::admission::put_out::PutOut;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let room = room_holding(putting_out(), |_| vec![rule], 3);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0), (1, 0), (2, 0)], start);
+    let (admitted, limits) = (&room.admitted, &room.load_limits);
+    let workers = (&room.workers, &*room.ids, None);
+    admitted.staffed(limits, 0, workers, Some(&loads), &room.clock, start);
+
+    let one = Part {
+        tokens: 1,
+        uncached: 0,
+    };
+    let target0 = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let target1 = Target {
+        id: room.ids[1],
+        ..Target::default()
+    };
+    assert!(admitted.record(Key::Seed(1), limits, one, FIRST, &target0));
+    let v0 = admitted
+        .list_placed(limits, (one, FIRST, -50), &target0, Carried::default())
+        .expect("v0 listed");
+    assert!(admitted.record(Key::Seed(2), limits, one, FIRST, &target1));
+    let _v1 = admitted
+        .list_placed(limits, (one, FIRST, -50), &target1, Carried::default())
+        .expect("v1 listed");
+    assert!(limits.book(one, FIRST));
+
+    let list_limits = Arc::clone(limits);
+    let race_victim = Arc::clone(&v0);
+    let race_victim2 = Arc::clone(&_v1);
+    at_the_look(move || {
+        let list = list_limits.put_out_list().expect("list");
+        let _ = list.first_byte(&race_victim);
+        let _ = list.first_byte(&race_victim2);
+    });
+    let res = limits.put_out_at(0, false, None);
+    drop(AT_THE_LOOK.with(RefCell::take));
+    assert_eq!(
+        res,
+        PutOut::None,
+        "lost first-byte CAS must return PutOut::None, not PutOut::TurnsOut"
+    );
+    limits.unbook(FIRST);
+}
+
+#[test]
+fn lacking_checked_reports_turns_out_and_pd_turn_release_retries() {
+    use crate::engine::framework::admission::put_out::PutOut;
+
+    let paired = Paired::of(None);
+    let limits = &paired.room.load_limits;
+    let one = Part {
+        tokens: 1,
+        uncached: 0,
+    };
+    let nine = Part {
+        tokens: 9,
+        uncached: 0,
+    };
+    let prefill_target = Target {
+        id: paired.room.ids[0],
+        ..Target::default()
+    };
+
+    assert_eq!(limits.lacking_checked(0), (0, false, false));
+    assert!(limits.book(one, FIRST | DECODES));
+    assert_eq!(limits.lacking_checked(0), (FIRST | DECODES, false, true));
+
+    assert!(paired
+        .room
+        .admitted
+        .record(Key::Seed(2), limits, nine, FIRST, &prefill_target));
+    paired.send(1, 9);
+
+    let admitted_ref = &paired.room.admitted;
+    let fill_limits = Arc::clone(limits);
+    at_the_look(move || {
+        admitted_ref.unbook(Key::Seed(2), FIRST);
+        fill_limits.unbook(FIRST | DECODES);
+    });
+    let first = limits.put_out_at(0, false, None);
+    drop(AT_THE_LOOK.with(RefCell::take));
+    assert_eq!(
+        first,
+        PutOut::TurnsOut,
+        "turn release during look must still report PutOut::TurnsOut from observed saw_turns"
+    );
+    assert!(
+        !limits.has_turns_out(),
+        "turn already released so seek_with retries immediately"
+    );
+    assert_eq!(
+        limits.put_out_at(0, false, None),
+        PutOut::Evicted(-50),
+        "immediate retry after turn release evicts the victim"
+    );
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let open = room_holding(putting_out(), |_| vec![rule], 3);
+    let start = Instant::now();
+    let loads = open.loads(&[(0, 0), (1, 0), (2, 0)], start);
+    let workers = (&open.workers, &*open.ids, None);
+    open.admitted.staffed(
+        &open.load_limits,
+        0,
+        workers,
+        Some(&loads),
+        &open.clock,
+        start,
+    );
+    let t0 = Target {
+        id: open.ids[0],
+        ..Target::default()
+    };
+    assert!(open
+        .admitted
+        .record(Key::Seed(9), &open.load_limits, one, FIRST, &t0));
+    let _v = open
+        .admitted
+        .list_placed(
+            &open.load_limits,
+            (one, FIRST, -50),
+            &t0,
+            Carried::default(),
+        )
+        .expect("listed");
+    assert!(open.load_limits.book(one, FIRST));
+    assert_eq!(open.load_limits.lacking_checked(0), (0, false, true));
+    assert_eq!(
+        open.load_limits.put_out_at(0, false, None),
+        PutOut::TurnsOut,
+        "lacking == 0 while a turn is out must return PutOut::TurnsOut so an Arrived caller does not consume the deferred head"
+    );
+    open.load_limits.unbook(FIRST);
+    assert_eq!(open.load_limits.put_out_at(0, false, None), PutOut::None);
+}

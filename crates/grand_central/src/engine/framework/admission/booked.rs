@@ -257,8 +257,7 @@ impl LoadLimits {
 
     pub(crate) fn has_turns_out(&self) -> bool {
         let on = self.enforced_queue_pools() & (FIRST | DECODES);
-        let out = |p: usize| on & (1 << p) != 0 && self.pools[p].turns_out.load(SeqCst) != 0;
-        (0..self.pools.len()).any(out)
+        (0..2).any(|p| on & (1 << p) != 0 && self.pools[p].turns_out.load(SeqCst) != 0)
     }
 }
 

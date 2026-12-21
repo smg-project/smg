@@ -993,7 +993,8 @@ Decision 57 gave the block these three parts.
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.
 
-- An arrival looks once, right behind its ticket's filing in the same ask, and only where its ticket stands first in its order.
+- An arrival looks right behind its ticket's filing in the same ask when its ticket stands first in its order; one filed behind another ticket looks when it first reaches the front (after the ticket ahead takes a turn, gives up, or times out).
+  A look blocked only by an outstanding turn retries when the turn ends, and a ticket puts out at most one request.
 
 - The 32 are read from the lowest queue up and from the newest, and a request that left meanwhile counts among them.
   An arrival tries one request: where its first byte or its end comes first, nobody is put out.
@@ -1035,8 +1036,8 @@ Decision 57 gave the block these three parts.
   Each pass of the upkeep, once a second, offers it again, and a room that no ticket waits for is forgiven.
 
 - **One ticket puts out one request, and one wait can put out more.**
-  A ticket looks once, at its filing.
-  Where it gives up before the room went on, the next arrival that stands first looks too, and can put a second request out.
+  A ticket tries one eviction when it first stands first, retrying only if an outstanding turn blocked the look.
+  Where it gives up before the room went on, the next waiting ticket promoted to the front looks too, and can put a second request out.
 
 - **A request can be put out for nothing.**
   Under load limits of `sent.` metrics alone, a request whose send a report already let go frees no room at its end.

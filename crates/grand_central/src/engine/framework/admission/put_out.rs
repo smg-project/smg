@@ -918,7 +918,7 @@ impl LoadLimits {
 
     /// [`PutOut::Deferred`] means an unobservable `sent.in_flight` unbook hold or stale refresh is
     /// active: defer eviction until the post-unbook refresh completes.
-    pub(crate) fn put_out_checked(&self, band: i32, arrival: Option<(Part, u8)>) -> PutOut {
+    pub(crate) fn put_out_at(&self, band: i32, aged: bool, arrival: Option<(Part, u8)>) -> PutOut {
         let Some(list) = self.outs.as_deref() else {
             return PutOut::None;
         };
@@ -928,15 +928,17 @@ impl LoadLimits {
         if self.waiting_for_count() || !list.any_under(floor) {
             return PutOut::None;
         }
-        let level = self.hold.entries.level_of(band);
-        let (lacking, saw_unbooking) = self.lacking_checked(level);
+        let level = usize::from(!aged) * self.hold.entries.level_of(band);
+        let (lacking, saw_unbooking, saw_turns) = self.lacking_checked(level);
         if saw_unbooking {
             return PutOut::Deferred;
+        }
+        if lacking == 0 && (saw_turns || self.has_turns_out()) {
+            return PutOut::TurnsOut;
         }
         if lacking == 0 || lacking & !(FIRST | DECODES) != 0 {
             return PutOut::None;
         }
-        let had_turns = self.has_turns_out();
         // Read anew at each look: a dispatch between the two can take the room it saw.
         let untaken = || {
             arrival.map_or(0, |(part, pools)| {
@@ -949,23 +951,27 @@ impl LoadLimits {
         let first = untaken();
         let serves = |listed: &Listed| self.gives(listed, (lacking, first), level, arrival);
         let deferred = Cell::new(false);
+        let (turns, tried) = (Cell::new(saw_turns), Cell::new(false));
         let holds = |listed: &Listed| {
             #[cfg(test)]
             super::tests::look::run_the_look_step();
             if self.waiting_for_count() {
                 return false;
             }
-            let (now_lacking, now_unbooking) = self.lacking_checked(level);
+            let (now_lacking, now_unbooking, now_turns) = self.lacking_checked(level);
+            turns.set(turns.get() | now_turns);
             if now_unbooking {
                 deferred.set(true);
                 return false;
             }
-            now_lacking == lacking && self.gives(listed, (lacking, untaken()), level, arrival)
+            let ok = now_lacking == lacking;
+            tried.set(ok && self.gives(listed, (lacking, untaken()), level, arrival));
+            tried.get()
         };
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {
             return if deferred.get() {
                 PutOut::Deferred
-            } else if had_turns || self.has_turns_out() {
+            } else if !tried.get() && (turns.get() || self.has_turns_out()) {
                 PutOut::TurnsOut
             } else {
                 PutOut::None
@@ -978,7 +984,7 @@ impl LoadLimits {
     }
 
     pub(crate) fn put_out(&self, band: i32, arrival: Option<(Part, u8)>) -> Option<i32> {
-        match self.put_out_checked(band, arrival) {
+        match self.put_out_at(band, false, arrival) {
             PutOut::Evicted(band) => Some(band),
             PutOut::None | PutOut::Deferred | PutOut::TurnsOut => None,
         }

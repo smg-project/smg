@@ -843,20 +843,22 @@ impl LoadLimits {
 
     /// Read `turns_out`, `unbooking_closed`, then `free` in `SeqCst` order; a stale refresh seen
     /// also reports the hold so eviction defers.
-    pub(super) fn lacking_checked(&self, level: usize) -> (u8, bool) {
+    pub(super) fn lacking_checked(&self, level: usize) -> (u8, bool, bool) {
         let mut lacking = 0;
         let mut saw_unbooking = false;
+        let mut saw_turns = false;
         for (pool, room) in self.pools.iter().enumerate() {
             if self.enforced_queue_pools() & (1 << pool) == 0 {
                 continue;
             }
-            let (closed, unbooking) = self.closed_by_pool_checked(room);
+            let (closed, unbooking, turns) = self.closed_by_pool_checked(room);
             saw_unbooking |= unbooking;
+            saw_turns |= turns && (FIRST | DECODES) & (1 << pool) != 0;
             if closed & crossed_for(level) != 0 {
                 lacking |= 1 << pool;
             }
         }
-        (lacking, saw_unbooking)
+        (lacking, saw_unbooking, saw_turns)
     }
 
     fn closed_by(&self, room: &PoolRoom) -> u64 {
@@ -879,7 +881,7 @@ impl LoadLimits {
         free.enumerate().map(closed).fold(0, |all, bit| all | bit)
     }
 
-    fn closed_by_pool_checked(&self, room: &PoolRoom) -> (u64, bool) {
+    fn closed_by_pool_checked(&self, room: &PoolRoom) -> (u64, bool, bool) {
         let out = i64::from(room.turns_out.load(SeqCst));
         let unbooking = self.unbooking_closed();
         let free = room.free.iter().take(self.hold.entries.levels());
@@ -893,6 +895,7 @@ impl LoadLimits {
         (
             free.enumerate().map(closed).fold(0, |all, bit| all | bit),
             unbooking,
+            out != 0,
         )
     }
 

@@ -3143,3 +3143,164 @@ async fn promoted_head_preempts_second_victim_sharing_one_worker_after_first_tur
         .expect("second ticket takes the room freed by the co-located victim");
     drop((placed_first, placed_second));
 }
+
+#[tokio::test]
+async fn aged_promoted_head_evicts_by_whole_ceiling_without_sizing() {
+    let load_limits = json!({
+        "single": [{ "limit": 10, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 80 }],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits.clone(), 8);
+    let queues = json!([
+        { "priority": -1, "size": 4, "timeout_ms": 5000 },
+        { "priority": -5, "size": 4, "timeout_ms": 5000, "order": "first-fit", "starvation_threshold_ms": 20, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(document, queues));
+    let members = PublishedList::new(pool(1));
+    let ids = [7_u32; 10];
+    let place = |priority: i32, tokens: usize, ticket: Option<Ticket>, waits: bool| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let request = PlaceRequest {
+            prompt,
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        };
+        if waits {
+            engine.preemptible(|| engine.place(&request))
+        } else {
+            (engine.place(&request), None)
+        }
+    };
+    let held_back = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected Held: {other:?}"),
+    };
+
+    let (v_old, w_old) = place(-100, 8, None, true);
+    let (v_old, w_old) = (v_old.expect("old victim"), w_old.expect("old listed"));
+    let (v_new, w_new) = place(-100, 2, None, true);
+    let (v_new, w_new) = (v_new.expect("new victim"), w_new.expect("new listed"));
+
+    let t_top = held_back(place(-1, 1, None, false).0);
+    let t_aged = held_back(place(-5, 3, None, false).0);
+    assert_eq!(counted_out(engine), None);
+
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    drop(engine.turn(t_top));
+    assert_eq!(counted_out(engine), Some(1));
+    assert!(
+        put_out(&w_new).is_some(),
+        "aged promoted head must skip sizing and evict the newer 2-token victim"
+    );
+    assert!(
+        put_out(&w_old).is_none(),
+        "older 8-token victim must stay when the newer 2-token victim reopens the 80% ceiling"
+    );
+    drop((v_new, w_new));
+    assert_eq!(engine.turn(t_aged).await, Turn::Now);
+    drop((v_old, w_old));
+
+    let document2 = holding(stock("round_robin"), 1, load_limits, 8);
+    let queues2 = json!([
+        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
+        { "priority": -5, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let engine2 = hosted(&queued(document2, queues2));
+    let members2 = PublishedList::new(pool(1));
+    let place2 = |priority: i32, tokens: usize, ticket: Option<Ticket>, waits: bool| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let request = PlaceRequest {
+            prompt,
+            ..request(priority, 0, ticket, WorkerLists::Single(members2.lent()))
+        };
+        if waits {
+            engine2.preemptible(|| engine2.place(&request))
+        } else {
+            (engine2.place(&request), None)
+        }
+    };
+    let (v_res, w_res) = place2(-100, 2, None, true);
+    let (v_res, w_res) = (v_res.expect("victim"), w_res.expect("listed"));
+    let (top_fill, _) = place2(-1, 8, None, false);
+    let top_fill = top_fill.expect("top fills remaining 8 tokens");
+    let t_top2 = held_back(place2(-1, 1, None, false).0);
+    let t_aged2 = held_back(place2(-5, 1, None, false).0);
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    drop(engine2.turn(t_top2));
+    assert_eq!(
+        counted_out(engine2),
+        Some(1),
+        "aged promoted head must use whole ceiling (reopen 8) rather than reserved level ceiling (reopen 4)"
+    );
+    assert!(put_out(&w_res).is_some());
+    drop((v_res, w_res, top_fill, engine2.turn(t_aged2)));
+}
+
+#[tokio::test]
+async fn starved_exit_with_reserved_capacity_arrived_caller_evicts_for_promoted_lower_band() {
+    let load_limits = json!({
+        "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 8);
+    let queues = json!([
+        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
+        { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
+        { "priority": -5, "size": 4, "timeout_ms": 5000, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(document, queues));
+    let members = PublishedList::new(pool(2));
+    let place = |priority: i32, ticket: Option<Ticket>, waits: bool| {
+        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
+        if waits {
+            engine.preemptible(|| engine.place(&request))
+        } else {
+            (engine.place(&request), None)
+        }
+    };
+    let held_back = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected Held: {other:?}"),
+    };
+
+    let (v0, w0) = place(-100, None, true);
+    let (v0, w0) = (v0.expect("v0"), w0.expect("w0"));
+    let (v1, w1) = place(-100, None, true);
+    let (v1, w1) = (v1.expect("v1"), w1.expect("w1"));
+    let (v2, w2) = place(-100, None, true);
+    let (v2, w2) = (v2.expect("v2"), w2.expect("w2"));
+    let (v3, w3) = place(-100, None, true);
+    let (v3, w3) = (v3.expect("v3"), w3.expect("w3"));
+
+    let s = held_back(place(-3, None, false).0);
+    let h = held_back(place(-5, None, false).0);
+    assert_eq!(counted_out(engine), None, "head -3 has no preemption right");
+
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let (arrived, _) = place(-1, None, false);
+    let arrived = arrived.expect("top-band arrival passes into reserved capacity");
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "promoted lower-band head must evict immediately when top-band Arrived promotes it via starved_ahead while lower band is full"
+    );
+    drop((
+        arrived,
+        engine.turn(s),
+        engine.turn(h),
+        v0,
+        w0,
+        v1,
+        w1,
+        v2,
+        w2,
+        v3,
+        w3,
+    ));
+}

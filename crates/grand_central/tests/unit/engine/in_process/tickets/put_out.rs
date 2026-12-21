@@ -374,8 +374,8 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.put_out(part, pools, band)
         }
-        fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
-            let res = self.pool.put_out_checked(part, pools, band);
+        fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
+            let res = self.pool.put_out_checked(part, pools, band, aged);
             if !matches!(res, PutOut::Deferred) {
                 (self.on_put_out)(self.model);
             }
@@ -681,8 +681,8 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.put_out(part, pools, band)
         }
-        fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
-            let res = self.pool.put_out_checked(part, pools, band);
+        fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
+            let res = self.pool.put_out_checked(part, pools, band, aged);
             if !matches!(res, PutOut::Deferred) {
                 (self.on_put_out)(self.model);
             }
@@ -1055,7 +1055,7 @@ fn promoted_head_past_its_own_starvation_threshold_still_seeks() {
 }
 
 #[test]
-fn starved_exit_with_arrived_caller_keeps_deferred_head_for_next_wake() {
+fn starved_exit_with_arrived_caller_seeks_unblocked_deferred_head() {
     let entries = BandEntries::of([
         BandTerms {
             bands: (-10, -1),
@@ -1101,17 +1101,10 @@ fn starved_exit_with_arrived_caller_keeps_deferred_head_for_next_wake() {
         matches!(answer, Admitted::Arrived { .. }),
         "higher arrival takes the second free slot: {answer:?}"
     );
-    assert!(
-        seekers(&spec).is_empty(),
-        "deferred head must stay Deferred while the Arrived caller's slot is unrecorded"
-    );
-
-    spec.pool().free.set(0);
-    tickets.reported(&spec, later);
     assert_eq!(
         seekers(&spec),
         [-15],
-        "deferred head seeks on the next wake once the room is full"
+        "starved_ahead unblocking seeks the deferred head even on Admitted::Arrived"
     );
     assert!(tickets.give_up(mid, &spec, later));
 }
@@ -1220,4 +1213,171 @@ fn non_fifo_lines_up_and_full_queue_starved_exit_promote_deferred_head_once() {
         "woke_starved at end of admit_with_aged seeks the unblocked deferred head"
     );
     assert!(tickets.give_up(high, &spec, later));
+}
+
+#[test]
+fn non_fifo_and_ageing_arrivals_behind_turns_out_head_do_not_rescan() {
+    struct TurnsOutRoom<'a> {
+        pool: &'a Pool,
+        turns_out: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for TurnsOutRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn has_turns_out(&self) -> bool {
+            self.turns_out.get()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+            self.calls.set(self.calls.get() + 1);
+            if self.turns_out.get() {
+                PutOut::TurnsOut
+            } else {
+                PutOut::Evicted(-50)
+            }
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct TurnsOutRooms<'a> {
+        spec: &'a Spec,
+        turns_out: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Rooms for TurnsOutRooms<'_> {
+        type Room<'a>
+            = TurnsOutRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let (_, pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(TurnsOutRoom {
+                pool,
+                turns_out: self.turns_out,
+                calls: self.calls,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.1
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    for order in [QueueOrder::BestFit, QueueOrder::Fifo] {
+        let entries = BandEntries::of([
+            BandTerms {
+                bands: (-10, -1),
+                queue_timeout_ms: 10_000,
+                starvation_threshold_ms: 10_000,
+                queue_size: 8,
+                queue_order: order,
+                reserved_share: 0.0,
+            },
+            BandTerms {
+                bands: (-100, -11),
+                queue_timeout_ms: 10_000,
+                starvation_threshold_ms: 5_000,
+                queue_size: 8,
+                queue_order: QueueOrder::Fifo,
+                reserved_share: 0.0,
+            },
+        ])
+        .putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]);
+        let spec = full(entries);
+        let turns_out = Cell::new(true);
+        let calls = Cell::new(0);
+        let rooms = TurnsOutRooms {
+            spec: &spec,
+            turns_out: &turns_out,
+            calls: &calls,
+        };
+        let room = TurnsOutRoom {
+            pool: spec.pool(),
+            turns_out: &turns_out,
+            calls: &calls,
+        };
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let t1 = held(tickets.admit(&asked(-5, 1), &room, &rooms, now));
+        assert_eq!(calls.get(), 1, "{order:?}: head seeks once at filing");
+        let t2 = held(tickets.admit(&asked(-5, 2), &room, &rooms, now));
+        let t3 = held(tickets.admit(&asked(-5, 3), &room, &rooms, now));
+        let t4 = held(tickets.admit(&asked(-5, 4), &room, &rooms, now));
+        assert_eq!(
+            calls.get(),
+            1,
+            "{order:?}: arrivals behind a TurnsOut-deferred head must not rescan it"
+        );
+        turns_out.set(false);
+        tickets.reported(&rooms, now);
+        assert_eq!(
+            calls.get(),
+            2,
+            "{order:?}: head retries once when the turn-release wake runs"
+        );
+        for id in [t1, t2, t3, t4] {
+            assert!(tickets.give_up(id, &rooms, now));
+        }
+    }
 }
