@@ -912,17 +912,16 @@ mod tests {
                         let (words, _) = bytes.as_chunks::<4>();
                         words.iter().map(|word| f32::from_le_bytes(*word)).collect()
                     };
-                    let written = two_pass.encoder_input.write_as(dtype);
-                    let gap = floats(&written)
-                        .iter()
-                        .zip(floats(&expected))
-                        .map(|(two_pass, wire)| (two_pass - wire).abs())
-                        .fold(0.0, f32::max);
-                    assert!(
-                        gap <= f32::EPSILON / 2.0,
-                        "{} images: the two-pass float32 values differ by {gap}",
-                        refs.len()
-                    );
+                    let written = floats(&two_pass.encoder_input.write_as(dtype));
+                    let expected = floats(&expected);
+                    assert_eq!(written.len(), expected.len());
+                    for (two_pass, wire) in written.iter().zip(&expected) {
+                        assert!(
+                            (two_pass - wire).abs() <= f32::EPSILON / 2.0,
+                            "{} images: the two-pass float32 value {two_pass} is not within 2^-24 of {wire}",
+                            refs.len()
+                        );
+                    }
                 }
                 assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
                 assert_eq!(wire.item_sizes, two_pass.item_sizes);
