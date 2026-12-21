@@ -3289,8 +3289,10 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
 
     let _window = window();
     assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
-    let mut processor = LlavaNextProcessor::default();
-    processor.image_grid_pinpoints = vec![(336, 336), (1 << 30, 1 << 30)];
+    let processor = LlavaNextProcessor {
+        image_grid_pinpoints: vec![(336, 336), (1 << 30, 1 << 30)],
+        ..Default::default()
+    };
     let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, image::Rgb([9, 18, 27])));
     let (pre_res, pre_count) = counted(|| processor.preprocess(&[&image]));
     assert!(matches!(pre_res, Err(TransformError::ReserveRefused(_))));
