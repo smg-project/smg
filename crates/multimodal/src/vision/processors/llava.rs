@@ -2275,7 +2275,10 @@ mod tests {
     use image::{GrayImage, Rgb, RgbImage};
 
     use super::*;
-    use crate::test_support::{create_test_image, gradient_rgb, hex, lcg_bytes, lcg_rgb_image};
+    use crate::{
+        test_support::{create_test_image, gradient_rgb, hex, lcg_bytes, lcg_rgb_image},
+        vision::execution::on_caller,
+    };
 
     #[test]
     fn test_llava_processor_default() {
@@ -3008,10 +3011,9 @@ mod tests {
         buffer_pool::with_pool(&PILLARBOX_POOL, || {
             let _ = PILLARBOX_POOL.trim_if_quiet() + PILLARBOX_POOL.trim_if_quiet();
             assert_eq!(PILLARBOX_POOL.held(), 0);
-            let canvas = crate::vision::execution::on_caller(|| {
-                resize_and_pad_canvas(&img, (336, 672), FilterType::CatmullRom)
-            })
-            .unwrap();
+            let canvas =
+                on_caller(|| resize_and_pad_canvas(&img, (336, 672), FilterType::CatmullRom))
+                    .unwrap();
             drop(canvas);
             assert_eq!(
                 PILLARBOX_POOL.held(),
