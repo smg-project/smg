@@ -3413,7 +3413,7 @@ impl WorkerSelectionStage {
                 demand,
                 prefill_capacity,
                 || stated,
-                Some(if refused || matches!(miss, EngineMiss::Saturated) {
+                Some(if refused || matches!(miss, EngineMiss::Saturated(_)) {
                     Err(miss)
                 } else {
                     Ok(&ask)
@@ -3498,7 +3498,8 @@ impl WorkerSelectionStage {
                 );
             }
         }
-        let check_availability = needs_encode && !matches!(again, Some(Err(EngineMiss::Saturated)));
+        let check_availability =
+            needs_encode && !matches!(again, Some(Err(EngineMiss::Saturated(_))));
         let mut available_encode = if check_availability {
             Self::available_workers(&snapshot, RoutingPool::GrpcEncode)
         } else {
@@ -3564,7 +3565,7 @@ impl WorkerSelectionStage {
             return Err(EpdSelectionFailure::CachePartitionUnsupported(partition));
         }
         if no_encoder {
-            if let Some(Err(miss @ EngineMiss::Saturated)) = again {
+            if let Some(Err(miss @ EngineMiss::Saturated(_))) = again {
                 return Err(EpdSelectionFailure::Placement(miss.into_failure(model_id)));
             }
             return Err(if registered_encode.iter().any(capable) {

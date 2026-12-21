@@ -41,6 +41,7 @@ use openai_protocol::{
 };
 use reqwest::multipart::{Form, Part};
 use smg_external_router::worker::ExternalWorker;
+use smg_grand_central::engine::RefusalBlock;
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
@@ -1154,7 +1155,7 @@ impl Router {
         let shedding = self.worker_registry.overload_shed_enabled();
         let (slice, sum) = (pool.as_slice(), pool.summary());
         let failure = match placement::classify_miss(miss, slice, sum, named, shedding) {
-            MissVerdict::AllOverloaded => return SelectionRefusal::AllOverloaded,
+            MissVerdict::AllOverloaded(block) => return SelectionRefusal::AllOverloaded(block),
             MissVerdict::Other(failure) => failure,
         };
         let answer = placement_response(model_id, scope, failure);
@@ -1175,9 +1176,11 @@ impl Router {
             SelectionRefusal::Ready(response) | SelectionRefusal::OfModel(response) => {
                 self.report_refusal(function, model, response)
             }
-            SelectionRefusal::AllOverloaded => {
-                self.report_refusal(function, model, overload::selection_shed(model))
-            }
+            SelectionRefusal::AllOverloaded(block) => self.report_refusal(
+                function,
+                model,
+                overload::selection_shed_with(model, block.as_ref()),
+            ),
         }
     }
 
@@ -2677,8 +2680,8 @@ const STREAMED_SITE: &str = "Router::route_streaming_request";
 
 enum SelectionRefusal {
     Ready(Response),
-    /// Building the 503 counts a shed, so it waits until the body's model is known.
-    AllOverloaded,
+    /// Building the overload response counts a shed, so it waits until the body's model is known.
+    AllOverloaded(Option<RefusalBlock>),
     OfModel(Response),
 }
 
