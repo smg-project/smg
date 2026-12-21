@@ -1242,3 +1242,58 @@ fn a_cache_aware_request_placed_at_the_dispatch_leaves_the_outer_pick_its_class(
     );
     assert_eq!(class_of(&mut outer), Some(HIT));
 }
+
+#[test]
+fn place_request_selection_cell_reports_miss_hit_and_none_for_non_affinity_or_shed() {
+    let (engine, _tree) = lent("cache_aware", Also::Nothing);
+    let engine = hosted(engine);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..256).collect();
+
+    let first_cell = Cell::new(None);
+    let entry = Entry::of(&tokens);
+    let first_req = PlaceRequest {
+        selection_kept: Some(&first_cell),
+        ..stating(&members, &entry, None)
+    };
+    let first = engine.place(&first_req).expect("first placement");
+    assert_eq!(
+        first_req.selection(),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+
+    let second_cell = Cell::new(None);
+    let second_entry = Entry::of(&tokens);
+    let second_req = PlaceRequest {
+        selection_kept: Some(&second_cell),
+        ..stating(&members, &second_entry, None)
+    };
+    let second = engine.place(&second_req).expect("second placement");
+    assert_eq!(second.id(), first.id());
+    assert_eq!(
+        second_req.selection(),
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+    );
+
+    let shed_cell = Cell::new(None);
+    let shed_entry = Entry::of(&tokens);
+    let denies = |_: &dyn Worker| false;
+    let shed_req = PlaceRequest {
+        selection_kept: Some(&shed_cell),
+        ..stating(&members, &shed_entry, Some(&denies))
+    };
+    assert!(engine.place(&shed_req).is_err());
+    assert_eq!(shed_req.selection(), None);
+
+    let (p2_engine, _) = lent("power_of_two", Also::Nothing);
+    let p2_engine = hosted(p2_engine);
+    let p2_cell = Cell::new(None);
+    let p2_entry = Entry::of(&tokens);
+    let p2_req = PlaceRequest {
+        selection_kept: Some(&p2_cell),
+        ..stating(&members, &p2_entry, None)
+    };
+    let _ = p2_engine.place(&p2_req).expect("power_of_two placement");
+    assert_eq!(p2_req.selection(), None);
+}

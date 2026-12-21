@@ -32,7 +32,8 @@ use smg_grand_central::{
         Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
         IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
         PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
-        RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
+        RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
+        Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -64,8 +65,10 @@ use crate::{
         as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_misses_only_on_availability,
-        policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry,
-        PrefillImagePrefix, SelectWorkerInfo, UnderController, WorkerRole,
+        policy_reads_hash_ring,
+        selection_tag::{self, PickClass},
+        CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry, PrefillImagePrefix,
+        SelectWorkerInfo, UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -576,6 +579,17 @@ fn observe_match_ratio(blocks: u16, of: u16) {
     }
 }
 
+#[inline(never)]
+fn observe_selection(worker: &Arc<dyn Worker>, class: SelectionClass) {
+    let pick = PickClass {
+        selection: BY_ENGINE,
+        outcome: class.outcome.as_str(),
+    };
+    Metrics::record_worker_cache_aware_policy_branch(BY_ENGINE, class.branch.as_str());
+    Metrics::record_selection_decision(pick);
+    selection_tag::note(worker, pick);
+}
+
 #[inline]
 fn count_key_read(read: KeyRead) {
     if read != KeyRead::NONE {
@@ -648,7 +662,14 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                     SingleMiss::from_held_call(miss, details, lost)
                 },
             )
-            .inspect(|_| count_fallback(request.lifted_veto()))
+            .inspect(|placed| {
+                count_fallback(request.lifted_veto());
+                if COUNTED {
+                    if let Some(class) = request.selection() {
+                        observe_selection(placed.worker(), class);
+                    }
+                }
+            })
         }
     };
     let says = |placed: Result<Placed, SingleMiss>, issued: &IssuedSession<'_>| {
@@ -703,6 +724,7 @@ fn with_single_request<const REALTIME: bool, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let selection = Cell::new(None);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -718,6 +740,7 @@ fn with_single_request<const REALTIME: bool, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
+    request.selection_kept = Some(&selection);
     request.ticket = inputs.hold.and_then(RequestHold::stated);
     if !REALTIME && engine.issues_session_ids() {
         let own_id = request.explain_id_header.unwrap_or_default();

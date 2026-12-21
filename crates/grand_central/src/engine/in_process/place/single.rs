@@ -893,6 +893,7 @@ where
             match taken {
                 Ok(Some(mut placement)) => {
                     request.note_lifted(decided.decision.trace().lifted);
+                    request.note_selection(placement.overlap.of, &decided.decision);
                     placement.routing_key = key;
                     Ok(placement)
                 }
@@ -1051,6 +1052,7 @@ fn try_pin_ahead<'a>(
     match taken? {
         Some(mut placement) => {
             request.note_lifted(decided.decision.trace().lifted);
+            request.note_selection(placement.overlap.of, &decided.decision);
             placement.routing_key = key;
             Ok(Some(placement))
         }

@@ -2690,6 +2690,90 @@ async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
 }
 
 #[tokio::test]
+async fn a_streamed_answer_under_grand_central_files_its_first_token_under_engine_selection() {
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
+
+    use crate::routers::common::placement::tests::lending_engine_on;
+
+    let config = grpc_config(regular_routing_mode())
+        .policy(crate::config::PolicyConfig::cache_aware(
+            0.5, 32, 1.1, 0, 4096,
+        ))
+        .build_unchecked();
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+        MockTokenizer::new()
+            .with_chat_template(CHAT_TEMPLATE)
+            .expect("chat template")
+            .with_deferred_chat_ids((1..=64).collect())
+            .with_tokens(&[(TABLE_OUTPUT, TABLE_OUTPUT_ID)]),
+    );
+    ctx.tokenizer_registry
+        .load(
+            KNOWN_MODEL,
+            KNOWN_MODEL,
+            "mock",
+            || async move { Ok(tokenizer) },
+        )
+        .await
+        .expect("register tokenizer");
+    for _ in 0..2 {
+        let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+        register_worker(
+            &ctx,
+            &format!("grpc://127.0.0.1:{port}"),
+            WorkerType::Regular,
+            ModelCard::new(KNOWN_MODEL),
+        );
+    }
+    let document = config.policy_document().expect("policy document");
+    lending_engine_on(&ctx.policy_registry, &document, &ctx.worker_registry);
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let prompt = "hello world repeated prompt tokens for cache aware tree match ".repeat(4);
+    for _ in 0..2 {
+        let body: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": KNOWN_MODEL, "stream": true,
+            "messages": [{"role": "user", "content": prompt}]
+        }))
+        .expect("chat request");
+        let response = router
+            .route_chat(None, &tenant_meta, Arc::new(body), KNOWN_MODEL)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+    }
+    let rendered = handle.render();
+    drop(guard);
+    for expected in [
+        r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
+        r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
+        r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+        r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+    for outcome in ["miss", "deepest_holder"] {
+        let expected = format!(
+            "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
+             selection=\"engine\",outcome=\"{outcome}\"}} 1"
+        );
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_grpc_routers_of_one_context_hold_one_media_connector() {
     let ctx = grpc_ctx(regular_routing_mode()).await;
     let connector = |mode| {
