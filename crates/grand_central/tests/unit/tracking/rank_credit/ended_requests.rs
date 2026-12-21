@@ -312,7 +312,7 @@ fn an_older_publication_that_waited_for_the_locks_keeps_the_newer_count() {
             });
             20_000
         },
-        (2, 5_000),
+        (3, 5_000),
         20_100,
     );
     assert_eq!(row.release_counting(30_000, 9, 0), 1);
@@ -321,6 +321,9 @@ fn an_older_publication_that_waited_for_the_locks_keeps_the_newer_count() {
     assert_eq!(row.release_counting(30_000, 9, 0), 2);
     // The stale call leaves pub 9's 0 ms delay in place, so a 5 ms reader takes no count.
     assert_eq!(row.release_counting(30_000, 9, 5_000), 0);
+    // Stale pub 8 also leaves told_gen at 1, so a gen-2 refresh of pub 9 resets the count.
+    row.count_behind(9, || 25_000, (2, 5_000), 30_700);
+    assert_eq!(row.release_counting(25_000, 9, 0), 0);
 }
 
 #[test]
