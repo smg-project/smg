@@ -1905,12 +1905,19 @@ where
     Err(bytes)
 }
 
+#[cfg(all(feature = "axum", test))]
+thread_local! {
+    static STOCK_FALLBACK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "axum")]
 #[cold]
 #[inline(never)]
 pub(crate) fn poll_stock_ready<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    #[cfg(test)]
+    STOCK_FALLBACK_CALLS.with(|calls| calls.set(calls.get() + 1));
     std::task::Poll::Ready(stock(bytes))
 }
 
@@ -1930,13 +1937,16 @@ fn direct_poll_chat_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
     out
 }
 
-/// In-place `Poll::Ready` fill path for request types exposing `wire_default` and
-/// `deserialize_into`, eliminating intermediate `Result<T, serde_json::Error>` struct copies.
+/// Direct `Poll::Ready` fill path for `ChatCompletionRequest` (via `typed_poll_chat`) and
+/// `GenerateRequest` (in-place `wire_default` + `deserialize_into`).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    if let Some(poll_fn) = direct_poll_chat_fn::<T>() {
+        return poll_fn(bytes);
+    }
     let mut out: std::task::Poll<Result<ValidatedJson<T>, Response>> = std::task::Poll::Pending;
     if let Some(gen_out) = (&mut out as &mut dyn std::any::Any)
         .downcast_mut::<std::task::Poll<Result<ValidatedJson<crate::generate::GenerateRequest>, Response>>>(
@@ -6093,7 +6103,7 @@ mod pool_tests {
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"lora_path":"a","rid":"r1","extra_b":2}"#,
             br#"{"extra_a":1,"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"extra_b":2}"#,
             br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
-            br#"{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"hi"}]}"#,
             br#"{"model":"kimi-k2","messages":[{"role":"user","content":"hi"}]}"#,
         ];
         for body in accepted {
@@ -6111,6 +6121,15 @@ mod pool_tests {
                     String::from_utf8_lossy(body)
                 );
             };
+            if direct.model == "deepseek-v4-pro" {
+                assert_eq!(
+                    direct
+                        .chat_template_kwargs
+                        .as_ref()
+                        .and_then(|kw| kw.get("thinking")),
+                    Some(&Value::Bool(true))
+                );
+            }
             assert_eq!(
                 serde_json::to_value(&direct).expect("serialize direct"),
                 serde_json::to_value(&stock_req).expect("serialize stock"),
@@ -6122,6 +6141,7 @@ mod pool_tests {
         let rejected: &[&[u8]] = &[
             br#"{"model":"m","messages":[]}"#,
             br#"{"model":"m","messages":[{"role":"root","content":"hi"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"messages":[{"role":"user","content":"hi"}]}"#,
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":2.5}"#,
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":true}}"#,
             br#"{"extra_a":1,"model":"m","messages":[{"role":"user","content":"hi"}],"model":"dup"}"#,
@@ -6158,5 +6178,115 @@ mod pool_tests {
                 String::from_utf8_lossy(body)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pending_and_multiframe_chat_bodies_use_direct_poll_path() {
+        use crate::chat::ChatCompletionRequest;
+
+        struct PendingFrames(std::collections::VecDeque<Option<Bytes>>);
+
+        impl http_body::Body for PendingFrames {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                match self.0.pop_front() {
+                    Some(None) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Some(Some(data)) => {
+                        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(data))))
+                    }
+                    None => std::task::Poll::Ready(None),
+                }
+            }
+        }
+
+        let run_frames = |frames: &[Option<&'static [u8]>]| {
+            let queued: std::collections::VecDeque<Option<Bytes>> = frames
+                .iter()
+                .map(|frame| frame.map(Bytes::from_static))
+                .collect();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::new(PendingFrames(queued)))
+                    .expect("request builds");
+                ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+            }
+        };
+
+        type FrameCase<'a> = (&'static [u8], &'a [Option<&'static [u8]>]);
+        const PLAIN: &[u8] = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        const COLD: &[u8] =
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.5}"#;
+        let cases: &[FrameCase<'_>] = &[
+            (PLAIN, &[Some(&PLAIN[..16]), None, Some(&PLAIN[16..])]),
+            (COLD, &[Some(&COLD[..16]), None, Some(&COLD[16..])]),
+            (
+                PLAIN,
+                &[
+                    Some(&PLAIN[..12]),
+                    Some(&PLAIN[12..28]),
+                    None,
+                    Some(&PLAIN[28..]),
+                ],
+            ),
+            (
+                COLD,
+                &[
+                    Some(&COLD[..12]),
+                    Some(&COLD[12..32]),
+                    None,
+                    Some(&COLD[32..]),
+                ],
+            ),
+        ];
+
+        for (full, frames) in cases {
+            STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+            let Ok(ValidatedJson(direct)) = run_frames(frames).await else {
+                panic!("pending/multi-frame chat read must succeed");
+            };
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                0,
+                "valid plain-JSON chat body must not fall through to poll_stock_ready"
+            );
+            let Ok(ValidatedJson(stock_req)) =
+                stock::<ChatCompletionRequest>(Bytes::from_static(full))
+            else {
+                panic!("stock chat read must succeed");
+            };
+            assert_eq!(
+                serde_json::to_value(&direct).expect("serialize direct"),
+                serde_json::to_value(&stock_req).expect("serialize stock")
+            );
+        }
+
+        const BAD: &[u8] = br#"{"model":"m","messages":[{"role":"user","content":]}"#;
+        STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+        let Err(direct_err) = run_frames(&[Some(&BAD[..16]), None, Some(&BAD[16..])]).await else {
+            panic!("invalid pending-frame chat body must fail");
+        };
+        assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 1);
+        let Err(stock_err) = stock::<ChatCompletionRequest>(Bytes::from_static(BAD)) else {
+            panic!("stock read of invalid chat body must fail");
+        };
+        assert_eq!(direct_err.status(), stock_err.status());
+        let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        assert_eq!(db, sb);
     }
 }

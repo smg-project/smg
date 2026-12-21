@@ -1994,31 +1994,36 @@ pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
                     ..
                 } = slot;
                 let provider = ProviderProfile::for_model(&model);
-                if !matches!(provider, ProviderProfile::Generic | ProviderProfile::OpenAi) {
-                    return finish_chat_with_provider(messages, model, provider);
-                }
-                crate::profile::strip_foreign_chat_extensions_parts(
-                    &model,
-                    &mut messages,
-                    provider,
-                );
-                let openai_ok = provider != ProviderProfile::OpenAi
-                    || !messages.iter().any(|m| {
-                        matches!(
-                            m,
-                            ChatMessage::Tool { .. }
-                                | ChatMessage::Assistant {
-                                    tool_calls: Some(_),
-                                    ..
-                                }
-                        )
-                    });
-                if !openai_ok
-                    || messages.is_empty()
-                    || messages
-                        .iter()
-                        .any(|m| matches!(m, ChatMessage::Root { .. }))
-                {
+                let fast_ok = match provider {
+                    ProviderProfile::Generic => {
+                        let has_root = crate::profile::normalize_generic_chat_and_check_root_parts(
+                            &model,
+                            &mut messages,
+                        );
+                        !has_root && !messages.is_empty()
+                    }
+                    ProviderProfile::OpenAi => {
+                        crate::profile::strip_foreign_chat_extensions_parts(
+                            &model,
+                            &mut messages,
+                            ProviderProfile::OpenAi,
+                        );
+                        !messages.is_empty()
+                            && !messages.iter().any(|m| {
+                                matches!(
+                                    m,
+                                    ChatMessage::Root { .. }
+                                        | ChatMessage::Tool { .. }
+                                        | ChatMessage::Assistant {
+                                            tool_calls: Some(_),
+                                            ..
+                                        }
+                                )
+                            })
+                    }
+                    _ => false,
+                };
+                if !fast_ok {
                     return finish_chat_with_provider(messages, model, provider);
                 }
                 let other = Map::new();
@@ -3010,6 +3015,7 @@ impl ChatCompletionRequest {
         self.normalize_and_validate_with(provider)
     }
 
+    // Keep in sync with `typed_poll_chat`, which mirrors this method's two-field Generic/OpenAi subset.
     #[cfg(feature = "axum")]
     #[inline]
     fn normalize_and_validate_with(
