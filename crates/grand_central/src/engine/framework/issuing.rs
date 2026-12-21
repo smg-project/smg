@@ -1,7 +1,7 @@
 //! The words an engine hears, and how it tells them to its session table and stages.
 
 #[cfg(feature = "in-process")]
-use super::admission::booked::pool_of;
+use super::admission::booked::{pool_of, BookingKey};
 use super::{Engine, StagePlace, Tells};
 #[cfg(feature = "in-process")]
 use crate::engine::decision_engine::HeldDecision;
@@ -129,6 +129,17 @@ impl Engine {
         present: impl Fn() -> bool,
     ) {
         self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decode_issued_booked(
+        &self,
+        decode: &Lease,
+        target: &Target,
+        present: impl Fn() -> bool,
+        booked: (BookingKey, bool),
+    ) {
+        self.dispatched_held(decode, target, Side::Decode, 0, present, booked);
     }
 
     /// Any load limit, even a report-only one, sets `ends_sends` so a later push to a send-reading
@@ -282,11 +293,10 @@ impl Engine {
         let whole = side == Side::Decode;
         let held = held.filter(|_| admitted.sized());
         let held = held.map(|held| if whole { 0 } else { held });
-        if admitted.holds() {
-            if let Some(key) = stated.booked() {
-                if admitted.sent_booked(key, pool_of(side), (worker, rank), (part, held)) {
-                    return;
-                }
+        if let Some(key) = stated.booked() {
+            let pool = (pool_of(side), stated.keeps_booking());
+            if admitted.sent_booked(key, pool, (worker, rank), (part, held)) {
+                return;
             }
         }
         match held {
@@ -600,8 +610,13 @@ pub(crate) trait Stated {
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    fn booked(&self) -> Option<super::admission::booked::Key> {
+    fn booked(&self) -> Option<BookingKey> {
         None
+    }
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn keeps_booking(&self) -> bool {
+        false
     }
 }
 
@@ -609,6 +624,19 @@ impl<F: Fn() -> u32> Stated for F {
     #[inline(always)]
     fn holding(&self) -> u32 {
         self()
+    }
+}
+
+#[cfg(feature = "in-process")]
+impl Stated for (BookingKey, bool) {
+    fn holding(&self) -> u32 {
+        0
+    }
+    fn booked(&self) -> Option<BookingKey> {
+        Some(self.0)
+    }
+    fn keeps_booking(&self) -> bool {
+        self.1
     }
 }
 
@@ -750,6 +778,7 @@ impl Issuing for Apart<'_> {
 // of. A word's stages are the ones that take it and whose profile stood.
 #[cfg(feature = "in-process")]
 impl Issuing for Stood<'_> {
+    const BOOKS: bool = true;
     #[inline]
     fn dispatched_table(self, lease: &Lease, target: &Target, side: Side) {
         self.engine.dispatched_table(lease, target, side);

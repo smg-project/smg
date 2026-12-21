@@ -2,7 +2,8 @@ use std::{borrow::Cow, collections::HashMap};
 
 use serde::{
     de::{self, SeqAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
+    ser::SerializeStruct,
+    Deserialize, Deserializer, Serialize, Serializer,
 };
 use serde_json::{Map, Value};
 use validator::{Validate, ValidateArgs, ValidationErrors};
@@ -1060,7 +1061,7 @@ impl<'de> Deserialize<'de> for CompletionPrompt {
 /// The complete (non-streamed) answer of the completions route, object
 /// `text_completion`: the choices with their texts, and the usage.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct CompletionResponse {
     pub id: String,
     pub object: String, // "text_completion"
@@ -1074,7 +1075,7 @@ pub struct CompletionResponse {
 /// One generated alternative of a completion: its text, its index, the log
 /// probabilities when requested, the reason generation stopped and the stop
 /// condition it matched.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct CompletionChoice {
     pub text: String,
     pub index: u32,
@@ -1089,7 +1090,7 @@ pub struct CompletionChoice {
 
 /// One chunk of a streamed completion, object `text_completion`: the choices'
 /// text pieces and, on the last chunk when requested, the usage.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct CompletionStreamResponse {
     pub id: String,
     pub object: String, // "text_completion"
@@ -1105,7 +1106,7 @@ pub struct CompletionStreamResponse {
 /// One alternative's part of a streamed completion chunk: the text since the
 /// previous chunk, its index, the log probabilities when requested, and the
 /// finish reason once it stops.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct CompletionStreamChoice {
     pub text: String,
     pub index: u32,
@@ -1113,6 +1114,177 @@ pub struct CompletionStreamChoice {
     /// the OpenAI API sends it.
     pub logprobs: Option<LogProbs>,
     pub finish_reason: Option<String>,
+}
+
+// Distinct `const SLOT` wrappers give each hot `SerializeStruct::serialize_field`
+// call its own single-caller monomorphization so LLVM inlines field framing and
+// folds `State::First`/`State::Rest` away without touching `serde_json`.
+struct InlineStr<'a, const SLOT: u8>(&'a str);
+
+impl<const SLOT: u8> Serialize for InlineStr<'_, SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0)
+    }
+}
+
+struct InlineU64<const SLOT: u8>(u64);
+
+impl<const SLOT: u8> Serialize for InlineU64<SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.0)
+    }
+}
+
+struct InlineU32<const SLOT: u8>(u32);
+
+impl<const SLOT: u8> Serialize for InlineU32<SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.0)
+    }
+}
+
+struct InlineNone<const SLOT: u8>;
+
+impl<const SLOT: u8> Serialize for InlineNone<SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_none()
+    }
+}
+
+struct InlineSome<'a, T: Serialize + ?Sized, const SLOT: u8>(&'a T);
+
+impl<T: Serialize + ?Sized, const SLOT: u8> Serialize for InlineSome<'_, T, SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(self.0)
+    }
+}
+
+impl Serialize for CompletionResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            object,
+            created,
+            model,
+            choices,
+            usage,
+            system_fingerprint,
+        } = self;
+        let len = 5 + usize::from(usage.is_some()) + usize::from(system_fingerprint.is_some());
+        let mut s = serializer.serialize_struct("CompletionResponse", len)?;
+        s.serialize_field("id", &InlineStr::<0>(id.as_str()))?;
+        s.serialize_field("object", &InlineStr::<1>(object.as_str()))?;
+        s.serialize_field("created", &InlineU64::<2>(*created))?;
+        s.serialize_field("model", &InlineStr::<3>(model.as_str()))?;
+        s.serialize_field("choices", choices.as_slice())?;
+        if usage.is_some() {
+            s.serialize_field("usage", usage)?;
+        } else {
+            s.skip_field("usage")?;
+        }
+        if let Some(fp) = system_fingerprint {
+            s.serialize_field("system_fingerprint", &InlineSome::<_, 4>(fp.as_str()))?;
+        } else {
+            s.skip_field("system_fingerprint")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for CompletionChoice {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            text,
+            index,
+            logprobs,
+            finish_reason,
+            matched_stop,
+        } = self;
+        let len = 4 + usize::from(matched_stop.is_some());
+        let mut s = serializer.serialize_struct("CompletionChoice", len)?;
+        s.serialize_field("text", &InlineStr::<10>(text.as_str()))?;
+        s.serialize_field("index", &InlineU32::<11>(*index))?;
+        match logprobs {
+            Some(lp) => s.serialize_field("logprobs", &InlineSome::<_, 12>(lp))?,
+            None => s.serialize_field("logprobs", &InlineNone::<12>)?,
+        }
+        match finish_reason {
+            Some(reason) => {
+                s.serialize_field("finish_reason", &InlineSome::<_, 13>(reason.as_str()))?;
+            }
+            None => s.serialize_field("finish_reason", &InlineNone::<14>)?,
+        }
+        if let Some(stop) = matched_stop {
+            s.serialize_field("matched_stop", &InlineSome::<_, 15>(stop))?;
+        } else {
+            s.skip_field("matched_stop")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for CompletionStreamResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            object,
+            created,
+            choices,
+            model,
+            system_fingerprint,
+            usage,
+        } = self;
+        let len = 5 + usize::from(system_fingerprint.is_some()) + usize::from(usage.is_some());
+        let mut s = serializer.serialize_struct("CompletionStreamResponse", len)?;
+        s.serialize_field("id", &InlineStr::<20>(id.as_str()))?;
+        s.serialize_field("object", &InlineStr::<21>(object.as_str()))?;
+        s.serialize_field("created", &InlineU64::<22>(*created))?;
+        s.serialize_field("choices", choices.as_slice())?;
+        s.serialize_field("model", &InlineStr::<23>(model.as_str()))?;
+        if let Some(fp) = system_fingerprint {
+            s.serialize_field("system_fingerprint", &InlineSome::<_, 24>(fp.as_str()))?;
+        } else {
+            s.skip_field("system_fingerprint")?;
+        }
+        if usage.is_some() {
+            s.serialize_field("usage", usage)?;
+        } else {
+            s.skip_field("usage")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for CompletionStreamChoice {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            text,
+            index,
+            logprobs,
+            finish_reason,
+        } = self;
+        let mut s = serializer.serialize_struct("CompletionStreamChoice", 4)?;
+        s.serialize_field("text", &InlineStr::<30>(text.as_str()))?;
+        s.serialize_field("index", &InlineU32::<31>(*index))?;
+        match logprobs {
+            Some(lp) => s.serialize_field("logprobs", &InlineSome::<_, 32>(lp))?,
+            None => s.serialize_field("logprobs", &InlineNone::<32>)?,
+        }
+        match finish_reason {
+            Some(reason) => {
+                s.serialize_field("finish_reason", &InlineSome::<_, 33>(reason.as_str()))?;
+            }
+            None => s.serialize_field("finish_reason", &InlineNone::<34>)?,
+        }
+        s.end()
+    }
 }
 
 #[cfg(test)]

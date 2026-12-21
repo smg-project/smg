@@ -422,9 +422,9 @@ fn ruled_pair_plan_under(
         r#"{{
               "apiVersion": "smg.policy/v1",
               "generation": 1,
-              "view": {{ "headers": ["x-session-id"] }},
+              "view": {{ "headers": ["x-session-id"], "routing_key": {{ "sources": [{{ "header": "x-session-id" }}] }} }},
               "profiles": {{ "p": {{ "pick": "{pick}" }} }},
-              "sessions": {{ "sticky": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
+              "sessions": {{ "sticky": {{ "inflight_cap": 65535 }} }},
               "bindings": [
                 {{ "plan": "pd-pair",
                   "profile": {{ "prefill": "p", "decode": "p" }},
