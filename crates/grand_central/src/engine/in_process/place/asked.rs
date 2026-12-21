@@ -462,6 +462,7 @@ fn frame<G: Generation>(
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
     let made = Made {
         budget_micros,
+        asking: Some(link),
         ..Made::new(engine, request, &[])
     };
     let again;
@@ -469,7 +470,10 @@ fn frame<G: Generation>(
     stated.facts.tried = &rows;
     let places = &mut stated.facts.ring_positions;
     if names_profile {
-        again = Made::new(engine, request, &[]);
+        again = Made {
+            asking: Some(link),
+            ..Made::new(engine, request, &[])
+        };
         *places = named_places(engine, &document, request, name, &again, places);
     } else if !places.is_empty() {
         let engine = spec.engine();
