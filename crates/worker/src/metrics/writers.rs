@@ -85,7 +85,7 @@ pub fn is_interned(s: &str) -> bool {
 /// The handles a worker's request, circuit-breaker and engine-load records go through, held by what
 /// writes them (the worker, its breaker, its routing-key load), so a record hashes no address.
 pub struct WorkerHandles {
-    url: String,
+    url: Arc<str>,
     kept: ArcSwap<handles::Kept>,
     pd_window_published: AtomicBool,
 }
@@ -95,7 +95,7 @@ impl WorkerHandles {
     /// so the series that exist are the ones written.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
-            url: url.into(),
+            url: Arc::from(url.into()),
             kept: ArcSwap::new(handles::Kept::none()),
             pd_window_published: AtomicBool::new(false),
         }
@@ -874,7 +874,7 @@ impl Metrics {
             || {
                 gauge!(
                     "smg_worker_requests_active",
-                    "worker" => intern_string(&worker.url)
+                    "worker" => Arc::clone(&worker.url)
                 )
             },
         );
@@ -910,7 +910,7 @@ impl Metrics {
             || {
                 gauge!(
                     "smg_worker_routing_keys_active",
-                    "worker" => intern_string(&worker.url)
+                    "worker" => Arc::clone(&worker.url)
                 )
             },
         );
@@ -1422,7 +1422,7 @@ impl Metrics {
         let build = || {
             counter!(
                 "smg_worker_cb_outcomes_total",
-                "worker" => intern_string(&worker.url),
+                "worker" => Arc::clone(&worker.url),
                 "outcome" => outcome
             )
         };
@@ -1482,14 +1482,14 @@ impl Metrics {
     fn worker_cb_failures_gauge(worker: &WorkerHandles) -> metrics::Gauge {
         gauge!(
             "smg_worker_cb_consecutive_failures",
-            "worker" => intern_string(&worker.url)
+            "worker" => Arc::clone(&worker.url)
         )
     }
 
     fn worker_cb_successes_gauge(worker: &WorkerHandles) -> metrics::Gauge {
         gauge!(
             "smg_worker_cb_consecutive_successes",
-            "worker" => intern_string(&worker.url)
+            "worker" => Arc::clone(&worker.url)
         )
     }
 

@@ -89,7 +89,7 @@ fn keyed_request(worker: &Arc<dyn Worker>) {
 async fn a_keyed_request_with_its_key_in_flight_allocates_the_guards_copy_alone() {
     install_recorder();
     let worker = worker();
-    // Warm the shard table, intern the gauge label, register the series and cache its handle.
+    // Warm the shard table, register the series and cache its handle.
     keyed_request(&worker);
     let handles = WorkerHandles::new(WORKER_URL);
     Metrics::set_worker_routing_keys_active(&handles, 1);

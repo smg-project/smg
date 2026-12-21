@@ -889,6 +889,28 @@ fn a_removal_or_the_registration_after_it_drops_the_kept_worker_counters() {
 }
 
 #[test]
+fn active_gauges_and_breaker_handles_built_after_removal_leave_the_address_out_of_the_interner() {
+    const URL: &str = "http://removed-handle-set";
+    let worker = WorkerHandles::new(URL);
+    let write_each = || {
+        Metrics::set_worker_requests_active(&worker, 1);
+        Metrics::set_worker_routing_keys_active(&worker, 1);
+        Metrics::record_worker_cb_outcome(&worker, "success");
+        Metrics::record_worker_cb_outcome(&worker, "failure");
+        Metrics::set_worker_cb_consecutive_failures(&worker, 1);
+        Metrics::set_worker_cb_consecutive_successes(&worker, 1);
+    };
+    for keep in [true, false] {
+        handles::force_on_this_thread(Some(keep));
+        write_each();
+        Metrics::remove_worker_metrics(URL, gone(URL));
+        write_each();
+        assert!(!is_interned(URL), "handles kept: {keep}");
+    }
+    handles::reset();
+}
+
+#[test]
 fn kept_worker_outcome_counters_follow_the_workers_registrations() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
     let recorder = WorkerSeriesRecorder::new(
