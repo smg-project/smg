@@ -237,6 +237,7 @@ pub(crate) fn issue_pair(
         decode_session,
         tokens,
         prefill_row,
+        held_tokens,
     } = booked;
     let named = decision.pick().and_then(|pick| {
         let first = pick.targets.first()?;
@@ -320,7 +321,11 @@ pub(crate) fn issue_pair(
         stages.on_decision_issued(lease, decision);
     };
     let _wake = stages.ends_sends().then(|| WakeOwed(world));
-    let words = (chosen.decode_placing.under_canary(), prefill_row);
+    let words = (
+        chosen.decode_placing.under_canary(),
+        prefill_row,
+        held_tokens,
+    );
     let filed = both.and_then(|()| store.issue_decided_pair(record, side, words, told));
     if filed.is_err() && keeps() {
         refiled(stages, booked, pick.trace.seed, None);
@@ -365,10 +370,11 @@ pub(crate) fn issue_decode(
     (session, tokens, said): DecodeBooked,
 ) -> Result<Option<(Lease, DecodeIssue)>, DecodeUnissued> {
     let front = world.front();
-    let named = decision
-        .pick()
-        .and_then(|pick| Some((pick, pick.targets.first()?.pair?)));
-    let Some((pick, chosen)) = named else {
+    let named = decision.pick().and_then(|pick| {
+        let first = pick.targets.first()?;
+        Some((pick, first, first.pair?))
+    });
+    let Some((pick, first, chosen)) = named else {
         debug_assert!(
             decision.pick().is_none(),
             "a decode call's pick: {decision:?}"
@@ -433,7 +439,7 @@ pub(crate) fn issue_decode(
     }
     if let Some(admitted) = stages.admitted().filter(|_| issued.is_ok()) {
         if hears && stages.puts_out() {
-            admitted.counted_side(lease.0, Side::Decode, Some((tokens, 0)));
+            admitted.counted_decode(lease.0, first, tokens);
         }
         // Under a limit of tokens the charge waits for the pair's next word.
         // No word of the lease is told between the issue and this move: a decode call runs on its

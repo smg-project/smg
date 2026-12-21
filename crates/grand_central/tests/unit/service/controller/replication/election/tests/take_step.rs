@@ -21,6 +21,7 @@ use crate::{
         controller::{
             decision_slots::{tests as slot_tests, Part},
             frame_decision::{self, filing, FrameBuffers},
+            frame_loads::tests::silent,
             gateways::{tests::lease, Gateways},
             lifecycle,
             policy::generations::Generations,
@@ -437,7 +438,7 @@ fn holding_replica(
 ) -> (Arc<MemoryStore>, Arc<Objects<Members>>, Elector) {
     let (store, _, _) = journaled_at(&LeasePlace::File(PathBuf::new()), 0, 1);
     let objects = slot_tests::holder(&store);
-    assert!(lifecycle::tells(&store, &objects));
+    assert!(lifecycle::tells(&store, &objects, silent()));
     slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
     store
         .apply(slot_tests::holding_requests(1))

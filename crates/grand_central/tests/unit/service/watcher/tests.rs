@@ -1008,7 +1008,7 @@ async fn a_lay_tells_the_link_the_key_of_each_row_that_enters_the_list_or_leaves
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_watched_overload_veto_reaches_the_table_and_not_the_object() {
+async fn a_watched_overload_veto_reaches_both_the_table_and_the_object() {
     let (_, mut watcher, _, [id, _]) = lifting(false).await;
     let ready = proto::WorkerStatus::Ready as i32;
     let status = Event::Status(proto::StatusChanged {
@@ -1022,5 +1022,22 @@ async fn a_watched_overload_veto_reaches_the_table_and_not_the_object() {
     assert_eq!(watcher.take(&event, Instant::now()), Ok(()));
     let told = watcher.store().told().health(id);
     assert_eq!(told, Some((WorkerStatus::Ready, true)));
+    assert!(object_of(&watcher, id).is_overloaded());
+    assert_eq!(watcher.objects().registry().overloaded_worker_count("m"), 1);
+
+    let clear = Event::Status(proto::StatusChanged {
+        worker_id: id.0,
+        old: ready,
+        new: ready,
+        health: proto::HealthFlag::Healthy as u32,
+    });
+    let seq = watcher.at().expect("a status").seq + 1;
+    let event = worker_wire::event(clear, seq, watcher.store().epoch() + 1, TERM);
+    assert_eq!(watcher.take(&event, Instant::now()), Ok(()));
+    assert_eq!(
+        watcher.store().told().health(id),
+        Some((WorkerStatus::Ready, false))
+    );
     assert!(!object_of(&watcher, id).is_overloaded());
+    assert_eq!(watcher.objects().registry().overloaded_worker_count("m"), 0);
 }

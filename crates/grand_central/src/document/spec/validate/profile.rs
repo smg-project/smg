@@ -3,7 +3,9 @@ use std::{cmp::Ordering, sync::Arc};
 use super::{
     above_zero,
     admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET, WINDOW_ELSEWHERE},
-    at_least_one, at_or_above_zero, named_term, unit_interval, At, Named, NamedHold, StageInputs,
+    at_least_one, at_or_above_zero, named_term,
+    refusal::{check_capacity_refusals, check_refusal},
+    unit_interval, At, Named, NamedHold, StageInputs,
 };
 use crate::{
     document::spec::{
@@ -393,16 +395,8 @@ fn picker_of(
                 mut params: serde_json::Map<String, serde_json::Value>,
                 sent: &mut SentSlot| {
         in_key_order(&mut params);
-        let picker = StageBuild::built(
-            &params,
-            settings,
-            sent,
-            from.reports,
-            from.signals,
-            build,
-            Picker::needs,
-        )
-        .map_err(|error| error.at(&path()))?;
+        let picker = StageBuild::built(&params, settings, sent, from.signals, build, Picker::needs)
+            .map_err(|error| error.at(&path()))?;
         let answers = picker.name();
         if answers != named {
             return Err(misnamed(path(), StageKind::Picker, named, answers));
@@ -562,16 +556,8 @@ fn filtered<'a>(
                 mut params: serde_json::Map<String, serde_json::Value>,
                 sent: &mut SentSlot| {
         in_key_order(&mut params);
-        let filter = StageBuild::built(
-            &params,
-            settings,
-            sent,
-            from.reports,
-            from.signals,
-            build,
-            Filter::needs,
-        )
-        .map_err(|error| error.at(&path()))?;
+        let filter = StageBuild::built(&params, settings, sent, from.signals, build, Filter::needs)
+            .map_err(|error| error.at(&path()))?;
         let answers = filter.name();
         if answers != name {
             return Err(misnamed(path(), StageKind::Filter, name, answers));
@@ -648,7 +634,10 @@ fn filter_of(
 ) -> Result<Box<dyn Filter>, SpecError> {
     match stage {
         FilterStage::HasRoom(p) => has_room_of(p, from.signals, sent, at),
-        FilterStage::HasCapacity(_) => Ok(Box::new(HasCapacity)),
+        FilterStage::HasCapacity(p) => {
+            check_refusal(&p.refusal, at)?;
+            Ok(Box::new(HasCapacity))
+        }
     }
 }
 
@@ -835,16 +824,9 @@ fn scored(
                 None => 1.0,
             };
             in_key_order(&mut params);
-            let scorer = StageBuild::built(
-                &params,
-                settings,
-                sent,
-                from.reports,
-                from.signals,
-                build,
-                Scorer::needs,
-            )
-            .map_err(|error| error.at(&at.0))?;
+            let scorer =
+                StageBuild::built(&params, settings, sent, from.signals, build, Scorer::needs)
+                    .map_err(|error| error.at(&at.0))?;
             let answers = scorer.name();
             if answers != name {
                 return Err(misnamed(at.0, StageKind::Scorer, name, answers));
@@ -960,6 +942,7 @@ pub(super) fn check_profile(
         };
         filters.push(filter);
     }
+    check_capacity_refusals(p, &at)?;
     let backend_queue = has_backend_queue(&p.score);
     let mut scorers = Vec::with_capacity(p.score.len());
     let mut by_key = false;
