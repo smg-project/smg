@@ -167,8 +167,11 @@ fn deepseek_v41_image_fallback_clones_json_schema_once() {
                 .expect("text json_schema")
         });
         assert!(img_out.text.contains("field_39") && text_out.text.contains("field_39"));
-        // Resolving a 40-property `json_schema` twice on the image fallback adds a full
-        // second deep-clone's worth of map and string allocations above the direct road.
+        assert!(
+            text_calls <= 360 && img_calls <= 360,
+            "40-property json_schema must be cloned at most once per request \
+             (img={img_calls}, direct={text_calls})"
+        );
         assert!(
             img_calls <= text_calls + 40,
             "image fallback cloned 40-property json_schema twice ({img_calls} vs direct {text_calls})"
@@ -257,12 +260,10 @@ fn deepseek_v41_marked_road_tool_calls_reuse_scratch() {
                 .expect("big img tc")
         });
         assert!(big_img_out.text.len() > 16_000);
-        // Without `marked_buf()`, a nested empty `PromptScratchHold` allocates and doubles
-        // a fresh buffer on every marked tool_calls render; writing into the warm prompt
-        // buffer holds exact counts for both `encode_messages` and the image fallback.
+        assert_eq!(plain_calls, 5, "warm plain encode_messages allocs");
         assert_eq!(
             tc_calls, 26,
-            "warm encode_messages with tool_calls must write into marked_buf() (plain={plain_calls})"
+            "warm encode_messages with tool_calls must write into marked_buf()"
         );
         assert_eq!(
             small_img_calls, 124,

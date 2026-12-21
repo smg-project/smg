@@ -1717,14 +1717,17 @@ pub(crate) mod tests {
     #[test]
     fn text_part_type_lists_stay_in_sync_across_guard_and_flatten() {
         let src = include_str!("deepseek_v41.rs");
-        let prod = src.split("#[cfg(test)]").next().expect("product section");
+        let prod = src
+            .split("\n#[cfg(test)]\npub(crate) mod tests")
+            .next()
+            .expect("product section");
         let extract_literals = |fn_name: &str| -> Vec<String> {
             let body = prod
                 .split(&format!("fn {fn_name}"))
                 .nth(1)
                 .unwrap_or_else(|| panic!("missing fn {fn_name}"));
             let region = body.split("\nfn ").next().unwrap_or(body);
-            let needle = "\"text\"";
+            let needle = "\"text\" |";
             let pos = region
                 .find(needle)
                 .unwrap_or_else(|| panic!("missing text list in {fn_name}"));
@@ -1732,21 +1735,21 @@ pub(crate) mod tests {
             let end = tail
                 .find([')', '='])
                 .unwrap_or_else(|| panic!("unterminated list in {fn_name}"));
-            let mut lits: Vec<String> = tail[..end]
+            let mut names: Vec<String> = tail[..end]
                 .split('|')
                 .map(|s| s.trim().trim_matches('"').to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            lits.sort();
-            lits
+            names.sort();
+            names
         };
-        let guard_lits = extract_literals("may_carry_image");
-        let owned_lits = extract_literals("flatten_content_parts_owned");
-        let flat_lits = extract_literals("flatten_content_parts(");
-        assert_eq!(guard_lits, owned_lits, "may_carry_image vs flatten_owned");
-        assert_eq!(guard_lits, flat_lits, "may_carry_image vs flatten");
-        assert_eq!(guard_lits, vec!["input_text", "output_text", "text"]);
-        for ty in &guard_lits {
+        let guard_names = extract_literals("may_carry_image");
+        let owned_names = extract_literals("flatten_content_parts_owned");
+        let flat_names = extract_literals("flatten_content_parts(");
+        assert_eq!(guard_names, owned_names, "may_carry_image vs flatten_owned");
+        assert_eq!(guard_names, flat_names, "may_carry_image vs flatten");
+        assert_eq!(guard_names, vec!["input_text", "output_text", "text"]);
+        for ty in &guard_names {
             let msg = [json!({"role": "user", "content": [{"type": ty, "text": "ok"}]})];
             assert!(!may_carry_image(&msg), "{ty} must take direct spans");
         }
