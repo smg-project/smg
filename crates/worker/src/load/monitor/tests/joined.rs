@@ -559,10 +559,10 @@ async fn an_unflushed_push_omitted_by_a_partial_poll_carries_its_exclusion() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replaying_a_push_preserves_the_engines_wedged_veto() {
+async fn a_poll_preserves_the_engines_wedged_veto() {
     let now = time::Instant::now().into_std();
     let later = now + Duration::from_millis(1);
-    for (answered_rank, asked, wedged) in [(0, now, true), (1, now, true), (1, later, false)] {
+    for (answered_rank, asked, replayed) in [(0, now, true), (1, now, true), (1, later, false)] {
         let (registry, monitor) = build_monitor();
         let worker = overload_member("http://engine:8000", Some(1));
         registry.register(Arc::clone(&worker)).expect("registered");
@@ -574,15 +574,152 @@ async fn replaying_a_push_preserves_the_engines_wedged_veto() {
         let members = std::slice::from_ref(&worker);
         let poll = open_poll(&monitor, members, asked, Some(answer_of(answered_rank, 2)));
         finish_poll(&monitor, poll).await;
-        assert_eq!(worker.stall_reason(), wedged.then_some(StallReason::Wedged));
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(worker.runtime_state().unwrap().engine_stalled());
         let snapshot = monitor.load_snapshot();
         let report = snapshot.get(worker.url()).expect("rank 1");
-        assert_eq!(rows(report), vec![(1, if wedged { 7 } else { 2 })]);
-        if wedged {
+        assert_eq!(rows(report), vec![(1, if replayed { 7 } else { 2 })]);
+        if replayed {
             assert_pushed(report);
         }
         monitor.flush_pushed();
         assert!(Arc::ptr_eq(&monitor.load_snapshot(), &snapshot));
+        record.engine_silence = Some(Duration::ZERO);
+        monitor.apply_pushed_load(&worker, 1, &record, later + Duration::from_millis(1));
+        assert_eq!(worker.stall_reason(), None);
+        assert!(!worker.runtime_state().unwrap().engine_stalled());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_preserves_the_engines_wedged_veto_with_a_fresh_tracked_dispatch() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let worker = overload_member("http://engine:8000", Some(1));
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let mut record = pushed(7);
+    record.engine_silence = Some(Duration::from_secs(5));
+    record.reports_every_step = true;
+    monitor.apply_pushed_load(&worker, 1, &record, now);
+    assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+    worker.increment_load();
+    worker.runtime_state().unwrap().note_tracked_started();
+    let members = std::slice::from_ref(&worker);
+    let poll = open_poll(&monitor, members, later, Some(answer_of(1, 2)));
+    finish_poll(&monitor, poll).await;
+    assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+    assert!(worker.runtime_state().unwrap().engine_stalled());
+    liveness::on_token_progress_at(&worker, liveness::now_ms());
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!worker.runtime_state().unwrap().engine_stalled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grpc_to_http_replacement_retires_the_predecessors_engine_wedge() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let make = |mode: ConnectionMode| -> Arc<dyn Worker> {
+        let worker = BasicWorkerBuilder::new("grpc://engine:8000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(mode)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .dp_config(1, 2)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    let grpc = make(ConnectionMode::Grpc);
+    registry.register(Arc::clone(&grpc)).expect("registered");
+    let mut record = pushed(7);
+    record.engine_silence = Some(Duration::from_secs(5));
+    record.reports_every_step = true;
+    monitor.apply_pushed_load(&grpc, 1, &record, now);
+    assert_eq!(grpc.stall_reason(), Some(StallReason::Wedged));
+    assert!(grpc.runtime_state().unwrap().engine_stalled());
+
+    let same_grpc = make(ConnectionMode::Grpc);
+    registry.register_or_replace(Arc::clone(&same_grpc));
+    assert_eq!(same_grpc.stall_reason(), Some(StallReason::Wedged));
+    assert!(same_grpc.runtime_state().unwrap().engine_stalled());
+
+    let http = make(ConnectionMode::Http);
+    registry.register_or_replace(Arc::clone(&http));
+    assert!(Arc::ptr_eq(
+        &same_grpc.runtime_state().unwrap(),
+        &http.runtime_state().unwrap(),
+    ));
+    monitor.apply_pushed_load(&grpc, 1, &record, later);
+    let members = std::slice::from_ref(&http);
+    let poll = open_poll(&monitor, members, later, Some(answer_of(1, 2)));
+    finish_poll(&monitor, poll).await;
+    liveness::sweep_with(
+        &http,
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+        Duration::from_secs(15),
+    );
+    assert_eq!(http.stall_reason(), None);
+    assert!(!http.runtime_state().unwrap().engine_stalled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeating_upsert_of_the_same_worker_keeps_liveness_reports_active() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let worker = overload_member("grpc://engine:8000", Some(1));
+    registry.register_or_replace(Arc::clone(&worker));
+    registry.register_or_replace(Arc::clone(&worker));
+
+    let mut record = pushed(7);
+    record.engine_silence = Some(Duration::from_secs(5));
+    record.reports_every_step = true;
+    monitor.apply_pushed_load(&worker, 1, &record, now);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Wedged),
+        "re-upserting the current Arc must not suppress load liveness reports"
+    );
+    assert!(worker.runtime_state().unwrap().engine_stalled());
+
+    record.engine_silence = Some(Duration::ZERO);
+    monitor.apply_pushed_load(&worker, 1, &record, later);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!worker.runtime_state().unwrap().engine_stalled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresher_poll_calls_liveness_while_a_replayed_push_skips_it() {
+    let now = time::Instant::now().into_std();
+    let later = now + Duration::from_millis(1);
+    for (asked, replayed) in [(now, true), (later, false)] {
+        let (registry, monitor) = build_monitor();
+        let worker = overload_member("http://engine:8000", Some(1));
+        registry.register(Arc::clone(&worker)).expect("registered");
+        monitor.apply_pushed_load(&worker, 1, &pushed(7), now);
+        assert!(worker.set_stall(Some(StallReason::Wedged)));
+        worker
+            .runtime_state()
+            .unwrap()
+            .note_token_progress_at(liveness::now_ms());
+        let poll = open_poll(
+            &monitor,
+            std::slice::from_ref(&worker),
+            asked,
+            Some(answer_of(1, 2)),
+        );
+        finish_poll(&monitor, poll).await;
+        assert_eq!(
+            worker.stall_reason(),
+            replayed.then_some(StallReason::Wedged)
+        );
     }
 }
 
