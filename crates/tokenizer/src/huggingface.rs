@@ -5011,9 +5011,8 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
     }
 }
 
-/// Whether the conversation ends on an assistant message: the shape after
-/// which the V3.2 encoder writes no generation header (it closes the message
-/// with EOS), and the only one the V4.1 encoder continues.
+/// Whether the conversation ends on an assistant message: the only shape the
+/// V4.1 encoder continues.
 fn final_message_is_assistant(messages: &[serde_json::Value]) -> bool {
     messages
         .last()
