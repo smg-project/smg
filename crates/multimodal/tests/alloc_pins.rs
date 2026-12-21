@@ -3816,6 +3816,23 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
     }
 }
 
+fn pixtral_f16_one_pass_expected() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )))]
+    {
+        false
+    }
+}
+
 #[test]
 fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
     use llm_multimodal::vision::processors::PixtralProcessor;
@@ -3829,13 +3846,18 @@ fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
     let processor = PixtralProcessor::new();
     let image = DynamicImage::ImageRgb8(RgbImage::new(1024, 768));
 
-    assert!(
-        processor
-            .preprocess_wire(&[&image], EncoderDtype::Float16)
-            .is_none(),
-        "1024x768 (float16): declined to two-pass road"
-    );
-    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+    let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
+    if pixtral_f16_one_pass_expected() {
+        dtypes.push(EncoderDtype::Float16);
+    } else {
+        assert!(
+            processor
+                .preprocess_wire(&[&image], EncoderDtype::Float16)
+                .is_none(),
+            "1024x768 (float16): declined when runtime F16Formula is unavailable"
+        );
+    }
+    for dtype in dtypes {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let (inputs, count) = std::thread::scope(|scope| {
             scope
@@ -3843,7 +3865,7 @@ fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
                     counted(|| {
                         processor
                             .preprocess_wire(&[&image], dtype)
-                            .expect("float dtype returns Some")
+                            .expect("served float dtype returns Some")
                             .expect("1024x768 passthrough succeeds")
                     })
                 })
@@ -3878,22 +3900,21 @@ fn small_pixtral_wires_allocate_no_heap_table() {
     };
     let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
 
-    for (proc, side, dtypes) in [
-        (
-            &unit_proc,
-            8u32,
-            &[EncoderDtype::BFloat16, EncoderDtype::Float32][..],
-        ),
-        (
-            &unit_proc,
-            17u32,
-            &[EncoderDtype::BFloat16, EncoderDtype::Float32][..],
-        ),
-        (
-            &default_proc,
-            32u32,
-            &[EncoderDtype::BFloat16, EncoderDtype::Float32][..],
-        ),
+    let f16_served = pixtral_f16_one_pass_expected();
+    let dtypes: &[EncoderDtype] = if f16_served {
+        &[
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float32,
+            EncoderDtype::Float16,
+        ]
+    } else {
+        &[EncoderDtype::BFloat16, EncoderDtype::Float32]
+    };
+
+    for (proc, side) in [
+        (&unit_proc, 8u32),
+        (&unit_proc, 17u32),
+        (&default_proc, 32u32),
     ] {
         let image = DynamicImage::ImageRgb8(RgbImage::new(side, side));
         for &dtype in dtypes {
@@ -3919,6 +3940,101 @@ fn small_pixtral_wires_allocate_no_heap_table() {
             );
         }
     }
+}
+
+#[test]
+fn small_write_u8_float16_wires_allocate_no_heap_table() {
+    use llm_multimodal::vision::processors::{
+        Glm53FlashProcessor, MiniMaxM3VisionProcessor, MuseSparkVisionProcessor, PixtralProcessor,
+        Qwen2VLProcessor, Qwen3OmniVisionProcessor, Qwen3VLProcessor,
+    };
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let image = DynamicImage::ImageRgb8(RgbImage::new(32, 32));
+    let procs: [(&str, Box<dyn VisionPreProcessor>); 7] = [
+        ("pixtral", Box::new(PixtralProcessor::new())),
+        ("minimax_m3", Box::new(MiniMaxM3VisionProcessor::default())),
+        ("muse_spark", Box::new(MuseSparkVisionProcessor::new())),
+        ("glm53_flash", Box::new(Glm53FlashProcessor::default())),
+        ("qwen2_vl", Box::new(Qwen2VLProcessor::new())),
+        ("qwen3_vl", Box::new(Qwen3VLProcessor::new())),
+        ("qwen3_omni", Box::new(Qwen3OmniVisionProcessor::default())),
+    ];
+    for (name, proc) in procs {
+        let inputs = proc.preprocess(&[&image]).expect("small image");
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (wire, count) = std::thread::scope(|s| {
+            s.spawn(|| {
+                counted(|| {
+                    inputs
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::Float16)
+                        .unwrap()
+                })
+            })
+            .join()
+            .expect("wire thread")
+        });
+        let wire_cap = wire.capacity();
+        buffer_pool::recycle(wire);
+        assert!(
+            count.bytes < wire_cap + 1_536,
+            "{name} write_u8 f16 allocated {} B for {wire_cap} B wire cap",
+            count.bytes
+        );
+    }
+}
+
+#[test]
+fn u8_into_bytes_as_uint8_moves_below_pool_floor_without_copy_or_retention() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let raw: Vec<u8> = (0..256 * 256 * 3)
+        .map(|i| ((i * 23 + 7) % 251) as u8)
+        .collect();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_raw(256, 256, raw).expect("rgb"));
+    let proc = PixtralProcessor::new();
+
+    let warm = proc.preprocess(&[&image]).expect("warm pixtral");
+    let expected = warm.encoder_input.write_as(EncoderDtype::Uint8);
+    buffer_pool::recycle(
+        warm.encoder_input
+            .into_bytes_as(EncoderDtype::Uint8)
+            .unwrap(),
+    );
+
+    let inputs = proc.preprocess(&[&image]).expect("pixtral 256");
+    let (wire, count) = std::thread::scope(|s| {
+        s.spawn(|| {
+            counted(|| {
+                inputs
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Uint8)
+                    .unwrap()
+            })
+        })
+        .join()
+        .expect("u8 wire thread")
+    });
+    assert_eq!(
+        count.calls, 0,
+        "u8->Uint8 must move without allocating: {count:?}"
+    );
+    assert_eq!(
+        count.bytes, 0,
+        "u8->Uint8 must move without allocating: {count:?}"
+    );
+    assert_eq!(wire.len(), 256 * 256 * 3);
+    assert_eq!(wire.capacity(), 256 * 256 * 3);
+    assert_eq!(wire, expected);
+    buffer_pool::recycle(wire);
+    assert_eq!(
+        buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+        0,
+        "pool retained bytes below floor"
+    );
 }
 
 #[test]
@@ -3953,12 +4069,21 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
         ("pooled-scale trailing 0x0", &big_proc, vec![&big, &empty]),
     ] {
         let expected = proc.preprocess(&batch).expect_err("preprocess refuses");
-        assert!(
-            proc.preprocess_wire(&batch, EncoderDtype::Float16)
-                .is_none(),
-            "{label} (float16): declined"
-        );
-        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
+        if pixtral_f16_one_pass_expected() {
+            dtypes.push(EncoderDtype::Float16);
+        } else {
+            assert!(
+                proc.preprocess_wire(&batch, EncoderDtype::Float16)
+                    .is_none(),
+                "{label} (float16): declined when runtime F16Formula is unavailable"
+            );
+        }
+        // Smallest image plane across these cases is 16x16x3 = 768 B (1,536 B wire);
+        // clean refusal bookkeeping allocates only the error string (< 512 B).
+        const REFUSAL_MAX_BYTES: usize = 512;
+        const _: () = assert!(REFUSAL_MAX_BYTES < 16 * 16 * 3);
+        for dtype in dtypes {
             let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
             let (err, baseline, after, count) = std::thread::scope(|scope| {
                 scope
@@ -3977,6 +4102,10 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
             });
             assert_eq!(err.to_string(), expected.to_string(), "{label} ({dtype})");
             assert_eq!(count.large, 0, "{label} ({dtype}): {count:?}");
+            assert!(
+                count.bytes <= REFUSAL_MAX_BYTES,
+                "{label} ({dtype}): expected <= {REFUSAL_MAX_BYTES} B on refusal, got {count:?}"
+            );
             assert_eq!(
                 after,
                 baseline,
@@ -3984,6 +4113,43 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
                 after.saturating_sub(baseline)
             );
         }
+    }
+
+    // Overflowing layout refusal (2x 1x1 with patch_size = 1<<30 -> 12 EiB f16/bf16 wire)
+    // must return ReserveRefused before resizing or reserving any buffer.
+    if pixtral_f16_one_pass_expected() {
+        let huge_cfg = PreProcessorConfig {
+            patch_size: Some(PatchSize {
+                height: Some(1 << 30),
+                width: Some(1 << 30),
+            }),
+            ..Default::default()
+        };
+        let huge_proc = PixtralProcessor::from_preprocessor_config(&huge_cfg);
+        let one = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        let (err, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    counted(|| {
+                        huge_proc
+                            .preprocess_wire(&[&one, &one], EncoderDtype::Float16)
+                            .expect("overflowing f16 returns Some")
+                            .expect_err("overflowing f16 refuses")
+                    })
+                })
+                .join()
+                .expect("overflow thread")
+        });
+        assert!(
+            matches!(err, TransformError::ReserveRefused(_)),
+            "expected ReserveRefused, got {err:?}"
+        );
+        assert_eq!(count.large, 0, "overflow refusal: {count:?}");
+        assert!(
+            count.bytes <= 512,
+            "overflow refusal allocated {} B (> 512 B)",
+            count.bytes
+        );
     }
 }
 
@@ -4001,7 +4167,11 @@ fn pixtral_one_pass_wire_resizes_first_image_before_taking_wire() {
     let processor = PixtralProcessor::new();
     let gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 1536));
     let rgb_bytes = 2048 * 1536 * 3;
-    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+    let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
+    if pixtral_f16_one_pass_expected() {
+        dtypes.push(EncoderDtype::Float16);
+    }
+    for dtype in dtypes {
         let wire_bytes = 1024 * 768 * 3 * dtype.element_size();
         let wire_cap = wire_bytes.next_power_of_two();
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -4040,11 +4210,17 @@ fn pixtral_append_wire_keeps_thread_scratch_within_24_kib() {
     );
     let processor = PixtralProcessor::new();
     const SCRATCH_CAP_BYTES: usize = 3 * 8_192;
-    for (w, h, dtype) in [
+    let mut cases = vec![
         (160u32, 128u32, EncoderDtype::BFloat16),
         (160, 128, EncoderDtype::Float32),
         (256, 160, EncoderDtype::BFloat16),
-    ] {
+    ];
+    if pixtral_f16_one_pass_expected() {
+        cases.push((128, 64, EncoderDtype::Float16));
+        cases.push((160, 128, EncoderDtype::Float16));
+        cases.push((256, 160, EncoderDtype::Float16));
+    }
+    for (w, h, dtype) in cases {
         let img = DynamicImage::ImageRgb8(RgbImage::new(w, h));
         let wire_bytes = 3 * w as usize * h as usize * dtype.element_size();
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -4109,7 +4285,11 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
         ("rgb then gray 2048x2048", [&rgb, &gray]),
         ("2x 3840x2160 rgb", [&rgb4k, &rgb4k]),
     ] {
-        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
+        if pixtral_f16_one_pass_expected() {
+            dtypes.push(EncoderDtype::Float16);
+        }
+        for dtype in dtypes {
             let two_pass_peak = measure_peak(&|| {
                 processor
                     .preprocess(&batch)
