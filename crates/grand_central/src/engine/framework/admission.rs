@@ -1557,6 +1557,7 @@ struct Held {
     valid_through: u64,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
+    rebind_warned: bool,
     of: Vec<Member>,
 }
 
@@ -1576,6 +1577,7 @@ impl Held {
             cells: SignalCells::default(),
             valid_through: u64::MAX,
             usage_panic_state: AtomicU8::new(0),
+            rebind_warned: false,
             of: Vec::new(),
         }
     }
@@ -2013,18 +2015,11 @@ struct Known {
 type ParkedKey = (u64, usize, Key, usize);
 type Parked = FxHashMap<ParkedKey, (Weak<dyn Worker>, Weak<Since>)>;
 
-fn park_member(parked: &mut Parked, worker: &Arc<dyn Worker>, key: Key, member: &Member) {
-    if member.pool < 2 && member.load_limits.prices_sends() {
-        let park = (
-            member.load_limits.number(),
-            member.pool,
-            key,
-            object(worker).addr(),
-        );
-        parked.insert(
-            park,
-            (Arc::downgrade(worker), Arc::downgrade(&member.since)),
-        );
+fn park_member(parked: &mut Parked, worker: &Arc<dyn Worker>, key: Key, m: &Member) {
+    if m.pool < 2 && m.load_limits.prices_sends() {
+        let park = (m.load_limits.number(), m.pool, key, object(worker).addr());
+        let pair = (Arc::downgrade(worker), Arc::downgrade(&m.since));
+        parked.insert(park, pair);
     }
 }
 
@@ -3090,6 +3085,8 @@ impl Admitted {
                         park_member(parked, &held.worker, *key, member);
                     }
                     unnamed.push(*key);
+                } else {
+                    held.rebind_warned = false;
                 }
             }
             for key in &unnamed {
@@ -3100,16 +3097,17 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        mark_dirty(dirty, *key, held.ranks);
-                        deferred.0.push(rebind_held(
-                            held,
-                            stands,
-                            *key,
-                            self.in_flight_wake.get(),
-                            by_url,
-                            expiries,
-                            parked,
-                        ));
+                        let (old_ranks, wake) = (held.ranks, self.in_flight_wake.get());
+                        let run = AssertUnwindSafe(|| {
+                            rebind_held(held, stands, *key, wake, by_url, expiries, parked)
+                        });
+                        let Ok(old) = catch_unwind(run).map_err(|p| {
+                            worker::rebind_failed(&**stands, &mut held.rebind_warned, p);
+                        }) else {
+                            continue;
+                        };
+                        mark_dirty(dirty, *key, old_ranks);
+                        deferred.0.push(old);
                         sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
@@ -3909,7 +3907,7 @@ pub struct AdmissionLoadLimitUse<'a> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::load_panics::on_worker_load;
+pub(crate) use tests::{at_the_rebind, load_panics::on_worker_load, on_join_runtime_state};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]

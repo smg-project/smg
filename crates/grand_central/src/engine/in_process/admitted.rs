@@ -7,6 +7,7 @@ use std::{
         atomic::Ordering::{Acquire, Relaxed, Release},
         Arc,
     },
+    thread,
     time::Instant,
 };
 
@@ -27,11 +28,13 @@ use super::{
 use crate::{
     engine::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
+        decision_engine::DecisionRefused,
         framework::{
             admission::{
                 self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts,
                 DECODES, ENCODERS, FIRST,
             },
+            contained,
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
         },
@@ -45,57 +48,79 @@ use crate::{
 pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
 
 /// Defers capacity wakes and outgoing-worker drops until every pool in a batch has joined.
-#[must_use]
-#[derive(Default)]
-pub(super) struct Staffed {
+struct Staffed<'e, 'd> {
+    on: (Loaded<'e, 'd>, Instant),
     reopened: bool,
     drops: admission::DeferredDrops,
 }
 
-impl Staffed {
-    #[inline]
-    pub(super) fn finish(self, own: Loaded<'_, '_>, now: Instant) {
-        if self.reopened {
-            own.object.tickets.reported(own.document, now);
+impl<'e, 'd> Staffed<'e, 'd> {
+    fn new(own: Loaded<'e, 'd>, now: Instant) -> Self {
+        let drops = admission::DeferredDrops::default();
+        Self {
+            on: (own, now),
+            reopened: false,
+            drops,
         }
-        drop(self.drops);
     }
 
-    #[inline]
-    pub(super) fn finish_now(self, own: Loaded<'_, '_>) {
-        if self.reopened {
-            own.object.tickets.reported(own.document, Instant::now());
+    #[cold]
+    #[inline(never)]
+    fn report(&self) {
+        let (own, now) = self.on;
+        let tell = || own.object.tickets.reported(own.document, now);
+        if thread::panicking() {
+            contained(tell);
+        } else {
+            tell();
         }
-        drop(self.drops);
+    }
+}
+
+impl Drop for Staffed<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.reopened {
+            self.report();
+        }
     }
 }
 
 #[cold]
 #[inline(never)]
-pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: &str) -> Staffed {
+pub(super) fn encoders_asked(
+    own: Loaded<'_, '_>,
+    pools: &[&PoolMembers; 3],
+    model: &str,
+) -> Result<(), DecisionRefused> {
+    let members = pools[LoadLimits::ENCODERS];
     let word = members.load_limits.get(LoadLimits::ENCODERS);
     if word.is_some_and(|word| word.get().is_some()) {
-        return Staffed::default();
+        return Ok(());
     }
     let newest = own.loads.newest_if(own.document.reads_loads);
     let read = super::task::LoadsRead::Kept(newest);
     let place = (model, Phase::Prefill);
-    encoders_asked_over(own, members, place, read.snapshot(), Instant::now())
+    own.caught(|| {
+        encoders_asked_over(own, pools, place, read.snapshot(), Instant::now());
+        Ok(())
+    })
 }
 
 #[cold]
 #[inline(never)]
 pub(super) fn encoders_asked_over(
     own: Loaded<'_, '_>,
-    members: &PoolMembers,
+    pools: &[&PoolMembers; 3],
     place: (&str, Phase),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-) -> Staffed {
+) {
     let loads = loads.map(|loads| &**loads);
-    let mut staffed = Staffed::default();
-    let _word = members.load_limits(own, place, LoadLimits::ENCODERS, loads, now, &mut staffed);
-    staffed
+    let mut staffed = Staffed::new(own, now);
+    for (pool, members) in pools.iter().enumerate() {
+        let _word = members.load_limits(own, place, pool, loads, now, &mut staffed);
+    }
 }
 
 impl PoolMembers {
@@ -141,7 +166,7 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
-        staffed: &mut Staffed,
+        staffed: &mut Staffed<'_, '_>,
     ) -> Option<(&Arc<LoadLimits>, bool)> {
         let (named, word) = match self.load_limits.get(pool)?.get() {
             Some(found) => found,
@@ -160,7 +185,7 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
-        staffed: &mut Staffed,
+        staffed: &mut Staffed<'_, '_>,
     ) -> Option<&(Box<str>, LoadLimitsWord)> {
         let mut find = || {
             let (found, woke) =
@@ -336,7 +361,7 @@ impl<'d> Loaded<'_, 'd> {
         let place = (facts.model, facts.phase);
         // Every list is asked: a list's first ask enters its workers.
         let mut found = None;
-        let mut staffed = Staffed::default();
+        let mut staffed = Staffed::new(self, now);
         for (pool, members) in pools.iter().enumerate() {
             if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
                 break;
@@ -344,7 +369,7 @@ impl<'d> Loaded<'_, 'd> {
             let word = members.load_limits(self, place, pool, loads, now, &mut staffed);
             found = found.or(word);
         }
-        staffed.finish(self, now);
+        drop(staffed);
         let (limits, every) = found?;
         if !every {
             let at = engine.binding_position_of(facts, facts.phase)?;

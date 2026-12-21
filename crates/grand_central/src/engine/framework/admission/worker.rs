@@ -957,6 +957,17 @@ pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn
 }
 
 #[cold]
+#[inline(never)]
+pub(super) fn rebind_failed(worker: &dyn Worker, warned: &mut bool, panic: Box<dyn Any + Send>) {
+    release(panic);
+    if !std::mem::replace(warned, true) {
+        contained(|| {
+            warn!(worker = %worker.redacted_url(), "a worker's automatic rebind panicked");
+        });
+    }
+}
+
+#[cold]
 pub(super) fn warn_of_no_window(admission: &str, rule: &LoadLimitRule, worker: &str) {
     let (role, load_limit) = (rule.role, rule.index);
     warn!(

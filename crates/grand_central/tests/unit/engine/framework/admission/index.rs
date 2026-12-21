@@ -974,6 +974,19 @@ pub(in crate::engine::framework::admission) fn run_the_rebind_step(worker: &Arc<
     }
 }
 
+pub(crate) struct RebindHookGuard;
+
+impl Drop for RebindHookGuard {
+    fn drop(&mut self) {
+        REBIND_STEP.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+pub(crate) fn at_the_rebind(step: impl FnOnce(&Arc<dyn Worker>) + 'static) -> RebindHookGuard {
+    REBIND_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+    RebindHookGuard
+}
+
 #[test]
 fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
     let mut admitted = Admitted::new(2);
@@ -999,13 +1012,17 @@ fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
 
     // Drop `plain` and old `other` lists while `w_new` still stands in `other` and `w_old` stays alive.
     drop((list_a_old, list_b_old));
-    REBIND_STEP.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(|_| panic_any("simulated rebind metadata panic")));
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let _hook = at_the_rebind(move |_| {
+        fired_cb.store(true, SeqCst);
+        panic_any("simulated rebind metadata panic");
     });
-    let unwound = catch_unwind(AssertUnwindSafe(|| {
-        admitted.swept(&clock, now + Duration::from_secs(1));
-    }));
-    assert!(unwound.is_err(), "sweep must unwind on panicking rebind");
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert!(
+        fired.load(SeqCst),
+        "panicking automatic rebind must be attempted and isolated"
+    );
 
     // A subsequent sweep after `other` also clears cannot see the already-drained `plain` member.
     drop(list_b_new);
@@ -1082,13 +1099,17 @@ fn rebind_panic_during_sweep_keeps_parked_unsent_booking() {
 
     drop(token_a);
     drop(list_x_old);
-    REBIND_STEP.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(|_| panic_any("simulated rebind metadata panic")));
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let _hook = at_the_rebind(move |_| {
+        fired_cb.store(true, SeqCst);
+        panic_any("simulated rebind metadata panic");
     });
-    let unwound = catch_unwind(AssertUnwindSafe(|| {
-        admitted.swept(&clock, now + Duration::from_secs(1));
-    }));
-    assert!(unwound.is_err(), "sweep must unwind on panicking rebind");
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert!(
+        fired.load(SeqCst),
+        "panicking automatic rebind must be attempted and isolated"
+    );
 
     admitted.swept(&clock, now + Duration::from_secs(2));
     let token_a2 = Arc::new(());

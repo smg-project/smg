@@ -55,6 +55,7 @@ mod shared;
 mod signals;
 mod starting;
 mod window;
+pub(crate) use index::at_the_rebind;
 pub(super) use index::run_the_rebind_step;
 pub(super) use interleaved::run_the_crossing_step;
 
@@ -3614,7 +3615,7 @@ pub(super) fn count_sender_probe() {
     SENDER_PROBES.with(|count| count.set(count.get() + 1));
 }
 
-struct JoinHookGuard;
+pub(crate) struct JoinHookGuard;
 
 impl Drop for JoinHookGuard {
     fn drop(&mut self) {
@@ -3622,7 +3623,7 @@ impl Drop for JoinHookGuard {
     }
 }
 
-fn on_join_runtime_state(step: impl Fn(&dyn Worker) + 'static) -> JoinHookGuard {
+pub(crate) fn on_join_runtime_state(step: impl Fn(&dyn Worker) + 'static) -> JoinHookGuard {
     AT_THE_JOIN.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
     JoinHookGuard
 }
