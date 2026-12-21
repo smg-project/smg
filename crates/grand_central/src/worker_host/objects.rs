@@ -1219,9 +1219,8 @@ impl Objects<Members> {
                 MembersRing::carry_or_over(lists, prev.as_ref().or(fit))
             };
             let ring = members.warm_ring(|m| self.fixed_facts(m), build);
-            if !reused && (built || collect) {
-                seen.insert(Arc::clone(ring));
-            }
+            let seed = (collect && !is_fleet).then_some(model);
+            seen.record(ring, !reused && (built || collect), seed);
             if is_fleet || built {
                 let mut rings = self.rings.lock();
                 if is_fleet {

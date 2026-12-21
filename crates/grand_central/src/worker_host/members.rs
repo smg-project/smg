@@ -26,8 +26,8 @@ use crate::engine::{FixedFacts, LentList, ListCell, Role};
 /// The registry constructs a generation under its guard: take no lock there. With `in-process`
 /// the worker crate builds role summaries without blocking, and [`Members::of`] cuts lists, facts
 /// and reach before publication from row data staged on the writer thread (lazy fallback for stray
-/// writes and uncarried [`Members::of_fleet`]; under `controller` staged carry rings also cut
-/// [`Members::of_fleet`] and seed rings). [`Generation::again`] shares summaries and cut.
+/// writes and uncarried [`Members::of_fleet`]; under `controller`, [`Generation::of_model`] and
+/// carried [`Members::of_fleet`] cut and seed rings). [`Members::again`] shares summaries and cut.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
@@ -71,10 +71,10 @@ impl Generation for Members {
     }
 
     #[cfg(feature = "controller")]
-    fn of_model(model_id: &str, members: Arc<[Arc<dyn Worker>]>) -> Self {
-        let this = Self::uninitialized(members);
+    fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        let this = Self::uninitialized(Arc::clone(members));
         this.init_staged(Some(model_id));
-        this
+        Some(this)
     }
 
     fn of_fleet(
@@ -101,6 +101,10 @@ impl Generation for Members {
                 .map(|by_role| self.with_cells(Arc::clone(&by_role.cut)))
                 .map_or_else(OnceLock::new, OnceLock::from),
         }
+    }
+
+    fn again_model(&self, _: &str) -> Option<Self> {
+        None
     }
 
     fn again_fleet(&self, _: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
@@ -143,8 +147,7 @@ impl CarriedRings {
         if k.0 == 0 {
             return;
         }
-        let strong = self.find(k, &l);
-        let ring = strong.as_ref().cloned().unwrap_or_else(|| {
+        let ring = self.find(k, &l).unwrap_or_else(|| {
             let mut hit = None;
             if self.weak.get_mut(&k).is_some_and(|b| {
                 b.retain(|w| {
@@ -167,18 +170,26 @@ impl CarriedRings {
         if let Some(m) = model {
             if let Some(s) = self.last.get_mut(m) {
                 *s = Arc::downgrade(&ring);
-            } else if strong.is_none() {
+            } else {
                 self.last.insert(m.to_owned(), Arc::downgrade(&ring));
             }
         }
         let _ = by_role.cut.ring.set(ring);
     }
 
-    pub(super) fn insert(&mut self, ring: Arc<MembersRing>) {
-        let b = self.strong.entry(ring.key()).or_default();
-        let same = |k: &Arc<MembersRing>| Arc::ptr_eq(k, &ring) || k.same_ring(&ring);
-        if !b.iter().any(same) {
-            b.push(ring);
+    pub(super) fn record(&mut self, ring: &Arc<MembersRing>, add: bool, model: Option<&str>) {
+        let mut kept = None;
+        if add {
+            let b = self.strong.entry(ring.key()).or_default();
+            let same = |k: &&Arc<MembersRing>| Arc::ptr_eq(k, ring) || k.same_ring(ring);
+            match b.iter().find(same) {
+                Some(k) => kept = model.map(|_| Arc::downgrade(k)),
+                None => b.push(Arc::clone(ring)),
+            }
+        }
+        if let Some(m) = model {
+            self.last
+                .insert(m.to_owned(), kept.unwrap_or_else(|| Arc::downgrade(ring)));
         }
     }
 

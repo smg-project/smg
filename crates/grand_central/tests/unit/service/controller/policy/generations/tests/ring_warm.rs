@@ -1295,7 +1295,7 @@ fn overload_switch_flip_deduplicates_alternating_dropped_card_pools() {
     let _ = Members::take_ring_counts();
     let laid = holder.state_overload_switch(&store, false, &|| true);
     assert_eq!(laid, 1, "only shared inherits overload defaults");
-    let [_, hashed, _] = Members::take_ring_counts();
+    let [carried, hashed, _] = Members::take_ring_counts();
 
     let a0 = model_gen(&holder, &a_models[0]);
     let b0 = model_gen(&holder, &b_models[0]);
@@ -1322,8 +1322,13 @@ fn overload_switch_flip_deduplicates_alternating_dropped_card_pools() {
         );
     }
     assert_eq!(
-        hashed, 6,
-        "two distinct 3-worker remaining pools must hash each worker once across all 32 dropped cards"
+        hashed, 0,
+        "remaining pools must carry from their pre-flip rings with zero hashes across all 32 dropped cards"
+    );
+    assert_eq!(
+        carried,
+        2 * 4 * 150,
+        "each distinct remaining pool scans its 4-worker pre-flip ring once across all 32 dropped cards"
     );
 }
 
@@ -1379,8 +1384,8 @@ fn overload_switch_flip_refreshed_from_model_to_explicit_unknown_hashes_linearly
     let [_, hashed, _] = Members::take_ring_counts();
 
     assert_eq!(
-        hashed, 5,
-        "refreshing 6 workers from m to explicit [\"unknown\"] must hash linearly (5), not quadratically"
+        hashed, 0,
+        "refreshing 6 workers from m to explicit [\"unknown\"] must carry from pre-flip ring with zero hashes"
     );
     assert!(
         warm_u.lock().is_empty(),
@@ -1457,8 +1462,8 @@ fn overload_switch_flip_refreshed_between_named_models_hashes_linearly() {
     let [_, hashed, _] = Members::take_ring_counts();
 
     assert_eq!(
-        hashed, 10,
-        "refreshing 6 workers from m to m2 must hash linearly (5 shrinking m + 5 growing m2; size 6 reuses fleet)"
+        hashed, 5,
+        "refreshing 6 workers from m to m2 must carry shrinking m with zero hashes and hash only growing m2 (5; size 6 reuses fleet)"
     );
     let mut m_sizes = seen_m.lock().clone();
     m_sizes.sort_unstable();
@@ -1471,4 +1476,103 @@ fn overload_switch_flip_refreshed_between_named_models_hashes_linearly() {
     assert_eq!(final_m2.members().len(), 6);
     assert!(final_m2.has_ring());
     assert!(ptr::eq(holder.ring(&final_m2, SECOND_MODEL), fleet_before));
+}
+
+#[test]
+fn overload_switch_flip_overlapping_multi_model_drops_hash_zero_workers() {
+    let explicit = Overload {
+        kv_usage_permille: Some(900),
+        waiting_requests: Some(16),
+    };
+    let write_worker = |store: &MemoryStore,
+                        holder: &Objects<Members>,
+                        name: &str,
+                        models: Vec<String>,
+                        overload: Overload| {
+        let key = format!("http://{name}:8000");
+        written_ready(
+            store,
+            holder,
+            WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                models,
+                dp_size: 1,
+                max_running: Some(4),
+                overload,
+                ..WorkerFacts::default()
+            },
+        )
+    };
+
+    let cards: Vec<String> = (0..100).map(|i| format!("ov_{i}")).collect();
+    let mut shared_models = vec!["keep".to_owned()];
+    shared_models.extend(cards.iter().cloned());
+
+    let (store, holder, door) = stating();
+    let common: Vec<WorkerId> = (0..4)
+        .map(|i| write_worker(&store, &holder, &format!("c{i}"), cards.clone(), explicit))
+        .collect();
+    let unique: Vec<WorkerId> = cards
+        .iter()
+        .enumerate()
+        .map(|(i, m)| write_worker(&store, &holder, &format!("u{i}"), vec![m.clone()], explicit))
+        .collect();
+    write_worker(
+        &store,
+        &holder,
+        "shared",
+        shared_models,
+        Overload::default(),
+    );
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+
+    let registry = holder.registry();
+    let shared_obj = registry
+        .get_id_by_url("http://shared:8000")
+        .expect("shared object");
+    let shared_worker = registry.get(&shared_obj).expect("shared worker");
+    let card = openai_protocol::model_card::ModelCard::new;
+    assert!(registry.refresh_models(&shared_worker, vec![card("keep")]));
+    holder.warm_rings();
+
+    let _ = Members::take_ring_counts();
+    let laid = holder.state_overload_switch(&store, false, &|| true);
+    assert_eq!(laid, 1, "only shared inherits overload defaults");
+    let [carried, hashed, _] = Members::take_ring_counts();
+    assert_eq!(
+        hashed, 0,
+        "dropping 100 overlapping distinct model pools must carry every model from its pre-flip ring with zero hashes"
+    );
+    assert_eq!(
+        carried,
+        100 * 6 * 150,
+        "each of the 100 distinct overlapping pools carries from its 6-worker pre-flip ring once"
+    );
+
+    let g0 = model_gen(&holder, &cards[0]);
+    let g1 = model_gen(&holder, &cards[1]);
+    assert!(!ptr::eq(
+        holder.ring(&g0, &cards[0]),
+        holder.ring(&g1, &cards[1]),
+    ));
+    for m in &cards {
+        let g = model_gen(&holder, m);
+        assert_eq!(g.members().len(), 5);
+        assert!(g.has_ring(), "shrunk overlapping model {m} must stay warm");
+    }
+    let _ = Members::take_ring_counts();
+    for &idx in &[0_usize, 99] {
+        let g = model_gen(&holder, &cards[idx]);
+        let walked = walk_ids(holder.ring(&g, &cards[idx]), 0);
+        assert_eq!(walked.len(), 5);
+        for id in &common {
+            assert!(walked.contains(id));
+        }
+        assert!(walked.contains(&unique[idx]));
+    }
+    assert_eq!(Members::take_ring_counts()[..2], [0, 0]);
 }
