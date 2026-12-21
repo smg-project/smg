@@ -238,12 +238,8 @@ impl Sizing {
     }
     fn refresh_load(&self, slot: u32, load: &WorkerLoad) {
         let turn = load.restating.load(SeqCst);
-        if turn & 1 != 0 {
-            // Store rejudge before re-reading restating so the turn's end sees it.
-            load.rejudge.store(true, SeqCst);
-            if load.restating.load(SeqCst) == turn {
-                self.dirty.mark(slot);
-            }
+        if turn & 1 != 0 && load.leave_to_restate(turn) {
+            self.dirty.mark(slot);
         }
     }
     fn drain_dirty(&self, g: &Inner) {
