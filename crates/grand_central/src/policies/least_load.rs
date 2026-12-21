@@ -5,7 +5,10 @@ use crate::{
     engine::{
         decision::Target,
         framework::{ScoreFront, Scorer, TieBand},
-        view::{Candidate, DecodeKv, LoadRow, RequestFacts, Role, WorkerId, DECODE_PAGE},
+        view::{
+            Candidate, DecodeKv, LoadRow, RequestFacts, Role, WorkerId, DECODE_DENOM_CLEAN_BIT,
+            DECODE_DENOM_MASK,
+        },
     },
     policies::standard_filters,
     stages::{
@@ -64,6 +67,44 @@ const SINGLE_RUNNING_SHARE: f32 = 0.25;
 /// Flat cap on active KV share (~32.3x weight, 4.85 s at default 0.15) so owed
 /// work orders saturated workers instead of the pole near 1.0.
 const KV_PRESSURE_CLAMP: f32 = 0.97;
+
+#[derive(Clone, Copy, Default)]
+struct DecodeMeanAccum {
+    clean_tokens: u128,
+    clean_requests: u64,
+    all_tokens: u128,
+    all_requests: u64,
+}
+
+impl DecodeMeanAccum {
+    #[inline(always)]
+    fn record(&mut self, active_tokens: u32, packed_denom: u32) {
+        let denom = u64::from(packed_denom & DECODE_DENOM_MASK);
+        if denom == 0 {
+            return;
+        }
+        let tokens = u128::from(active_tokens);
+        if (packed_denom & DECODE_DENOM_CLEAN_BIT) != 0 {
+            self.clean_tokens += tokens;
+            self.clean_requests += denom;
+        }
+        self.all_tokens += tokens;
+        self.all_requests += denom;
+    }
+
+    #[inline(always)]
+    fn mean_active_tokens(&self) -> u32 {
+        let (tokens, reqs) = if self.clean_requests > 0 {
+            (self.clean_tokens, self.clean_requests)
+        } else if self.all_requests > 0 {
+            (self.all_tokens, self.all_requests)
+        } else {
+            return 0;
+        };
+        let reqs = u128::from(reqs);
+        u32::try_from((tokens + reqs / 2) / reqs).unwrap_or(u32::MAX)
+    }
+}
 
 #[derive(Default)]
 struct Walked {
@@ -311,28 +352,19 @@ impl LeastLoad {
         r: &LoadRow,
         sends: &impl ReportedSends,
         kv: Option<&DecodeKv<'_>>,
+        pool_mean: u32,
     ) -> f32 {
         let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        let active = kv
+            .filter(|_| c.role == Role::Decode)
+            .and_then(|view| Some((view.slot_tokens(c.decode_slot?)?, pool_mean)));
         self.owed_row(
             r,
             facts.in_flight(c),
             sends.reported(c),
             running_mean,
-            Self::decode_tokens(c, kv),
+            active,
         )
-    }
-
-    #[inline(always)]
-    fn decode_tokens(c: &Candidate, kv: Option<&DecodeKv<'_>>) -> Option<(u32, u32)> {
-        let view = kv?;
-        if c.role != Role::Decode {
-            return None;
-        }
-        let i = (c.decode_slot?.get() - 1) as usize;
-        Some((
-            view.pages.get(i / DECODE_PAGE)?[i % DECODE_PAGE],
-            view.mean_active_tokens,
-        ))
     }
 
     #[inline(never)]
@@ -353,6 +385,10 @@ impl LeastLoad {
         let prefill_mean = self.mean_prefill_tokens as f32;
         let single_mean = prefill_mean * SINGLE_RUNNING_SHARE;
         let mut kv = if KV { facts.decode_kv } else { None };
+        let scoped_mean = SUMS && kv.is_some_and(|v| !v.denom_pages.is_empty());
+        let mut accum = DecodeMeanAccum::default();
+        let mut unaccounted_places: Option<[u32; LISTED]> = None;
+        let mut unaccounted_count = 0usize;
         // A reporting pair took the shortcut. A smaller whole comparison
         // here has at most one report, so it needs no alternative price.
         let mixed =
@@ -367,11 +403,33 @@ impl LeastLoad {
                     } else {
                         prefill_mean
                     };
+                    let in_flight = facts.in_flight(c);
                     let sent = sends.reported(c);
-                    let price = |active| {
-                        self.owed_row(report, facts.in_flight(c), sent, running_mean, active)
+                    let price =
+                        |active| self.owed_row(report, in_flight, sent, running_mean, active);
+                    let active = if KV {
+                        kv.filter(|_| c.role == Role::Decode).and_then(|view| {
+                            let decode_slot = c.decode_slot?;
+                            let tokens = view.slot_tokens(decode_slot)?;
+                            if scoped_mean {
+                                accum.record(tokens, view.slot_denom(decode_slot));
+                                let reported = u64::from(report.running) + u64::from(report.queued);
+                                if u64::from(in_flight) > reported + u64::from(sent.requests) {
+                                    let places = unaccounted_places.get_or_insert([0; LISTED]);
+                                    if let Some(place) = places.get_mut(unaccounted_count) {
+                                        *place = at as u32;
+                                    }
+                                    unaccounted_count += 1;
+                                }
+                                Some((tokens, 0))
+                            } else {
+                                Some((tokens, view.mean_active_tokens))
+                            }
+                        })
+                    } else {
+                        None
                     };
-                    let owed = price(Self::decode_tokens(c, kv));
+                    let owed = price(active);
                     if mixed && kv.is_some() && c.role == Role::Decode {
                         let waits = fallback.get_or_insert_with(|| COUNT_WAITS.take());
                         if c.decode_slot.is_none() {
@@ -416,6 +474,44 @@ impl LeastLoad {
             }
             waits.clear();
             COUNT_WAITS.set(waits);
+        }
+        if scoped_mean && unaccounted_count > 0 {
+            if let Some(view) = kv {
+                let pool_mean = accum.mean_active_tokens();
+                if pool_mean > self.mean_prefill_tokens {
+                    let update_row = |slot: &mut f32, c: &Candidate| {
+                        if c.role != Role::Decode {
+                            return;
+                        }
+                        let (Some(report), Some(decode_slot)) = (load(c), c.decode_slot) else {
+                            return;
+                        };
+                        let Some(tokens) = view.slot_tokens(decode_slot) else {
+                            return;
+                        };
+                        let owed = self.owed_row(
+                            report,
+                            facts.in_flight(c),
+                            sends.reported(c),
+                            prefill_mean,
+                            Some((tokens, pool_mean)),
+                        );
+                        *slot = self.wait_of(report, owed, self.default_throughput);
+                    };
+                    if let Some(places) = &unaccounted_places {
+                        for &at in &places[..unaccounted_count.min(LISTED)] {
+                            let i = rows[at as usize];
+                            update_row(&mut out[at as usize], &candidates[i as usize]);
+                        }
+                        if unaccounted_count > LISTED {
+                            let behind = places[LISTED - 1] as usize + 1;
+                            for (slot, &i) in out[behind..].iter_mut().zip(&rows[behind..]) {
+                                update_row(slot, &candidates[i as usize]);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -466,7 +562,24 @@ impl LeastLoad {
         let kv = facts
             .decode_kv
             .filter(|_| c0.decode_comparable() && c1.decode_comparable());
-        let owed = |c, r| self.owed_of(facts, c, r, sends, kv);
+        let pool_mean = kv.map_or(0, |view| {
+            if view.denom_pages.is_empty() {
+                view.mean_active_tokens
+            } else {
+                let mut accum = DecodeMeanAccum::default();
+                for c in [c0, c1] {
+                    if c.role == Role::Decode {
+                        if let Some(slot) = c.decode_slot {
+                            if let Some(active) = view.slot_tokens(slot) {
+                                accum.record(active, view.slot_denom(slot));
+                            }
+                        }
+                    }
+                }
+                accum.mean_active_tokens()
+            }
+        });
+        let owed = |c, r| self.owed_of(facts, c, r, sends, kv, pool_mean);
         Self::normalize_pair(
             self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
             self.wait_of(r1, owed(c1, r1), drain(c1, s1, s0)),

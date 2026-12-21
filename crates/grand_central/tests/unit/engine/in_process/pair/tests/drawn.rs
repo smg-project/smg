@@ -1036,8 +1036,31 @@ fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
 
 #[test]
 fn a_drawn_decode_pair_matches_the_whole_pass_with_off_list_reports_and_unaccounted_load() {
-    let host = drawing(8, 8);
-    let off_list = worker("grpc://off-list-decode:9000".to_owned(), WorkerType::Decode);
+    use openai_protocol::model_card::ModelCard;
+
+    let make_decode = |url: String| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .models(vec![ModelCard::new(MODEL)])
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let prefills: Arc<[Arc<dyn Worker>]> = (0..8)
+        .map(|at| worker(format!("grpc://prefill-{at}:9000"), WorkerType::Prefill))
+        .collect();
+    let decodes: Arc<[Arc<dyn Worker>]> = (0..8)
+        .map(|at| make_decode(format!("grpc://decode-{at}:9000")))
+        .collect();
+    let host = Host::over(
+        (presets("power_of_two", "power_of_two"), Arc::default()),
+        prefills,
+        decodes,
+    );
+    let off_list = make_decode("grpc://off-list-decode:9000".to_owned());
     for (i, w) in host.decodes.iter().enumerate() {
         let n = if i % 2 == 0 { 2 } else { 3 };
         for _ in 0..n {
@@ -1075,6 +1098,11 @@ fn a_drawn_decode_pair_matches_the_whole_pass_with_off_list_reports_and_unaccoun
             host.decodes.iter().find(|w| w.url() == url).cloned()
         }
     });
+    assert_eq!(
+        loads.decode_active_kv_mean(MODEL),
+        106_250,
+        "off-list report moves model-a bucket mean from 200,000 to (1,600,000 + 100,000) / 16"
+    );
     let classes = every(8, 8);
     let every_prefill: Vec<u32> = (0..8).collect();
     let every_decode: Vec<u32> = (0..8).collect();

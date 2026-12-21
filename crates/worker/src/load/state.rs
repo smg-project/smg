@@ -87,7 +87,7 @@ struct DecodeContribution {
 /// High bit of a `denom_pages` entry marks a clean sample (`reported > 0` with a known
 /// `local_at_sample <= reported`); the low 31 bits hold the request denominator (`0` when idle,
 /// unscored, or retired).
-const DECODE_DENOM_CLEAN_BIT: u32 = 1 << 31;
+pub const DECODE_DENOM_CLEAN_BIT: u32 = 1 << 31;
 const DECODE_DENOM_MASK: u32 = !DECODE_DENOM_CLEAN_BIT;
 
 #[cfg_attr(test, derive(Debug))]
@@ -698,6 +698,13 @@ impl LoadSnapshot {
         &self.counts.pages
     }
 
+    /// Per-slot packed request denominators aligned with [`Self::decode_pages`]. High bit
+    /// ([`DECODE_DENOM_CLEAN_BIT`]) marks clean samples; low 31 bits hold the denominator (`0`
+    /// when idle, unscored, or retired).
+    pub fn decode_denom_pages(&self) -> &[Arc<[u32; 256]>] {
+        &self.counts.denom_pages
+    }
+
     /// A sufficient condition for any subset to have comparable decoder
     /// reports. Retired reports awaiting eviction can only make this conservative.
     pub fn all_decodes_measured(&self) -> bool {
@@ -720,10 +727,8 @@ impl LoadSnapshot {
 
     /// Mean active KV tokens per decode request across the given one-based `slots` in
     /// [`Self::decode_pages`], preferring clean samples just like [`Self::decode_active_kv_mean`].
-    pub fn decode_active_kv_mean_for_slots(
-        &self,
-        slots: impl IntoIterator<Item = NonZeroU32>,
-    ) -> u32 {
+    #[cfg(test)]
+    fn decode_active_kv_mean_for_slots(&self, slots: impl IntoIterator<Item = NonZeroU32>) -> u32 {
         let mut totals = DecodeModelTotals::default();
         for slot in slots {
             let i = (slot.get() - 1) as usize;
@@ -2332,10 +2337,22 @@ mod tests {
             Arc::clone(&d1),
             LoadOutcome::report(report_at(2, 0.45, now)),
         )]);
+        let unclean_snap = state.snapshot();
         assert_eq!(
-            state.snapshot().decode_active_kv_mean("long-model"),
+            unclean_snap.decode_active_kv_mean("long-model"),
             150_000,
             "all-unclean fallback uses effective requests (4 + 3) so transfers do not inflate mean"
+        );
+        let slot_of = |w: &Arc<dyn Worker>| {
+            unclean_snap
+                .decode_report(w.as_ref())
+                .and_then(|(_, _, slot)| slot)
+                .expect("scored decode slot")
+        };
+        assert_eq!(
+            unclean_snap.decode_active_kv_mean_for_slots([slot_of(&d0), slot_of(&d1)]),
+            150_000,
+            "unclean slots pack effective requests (4 + 3), not reported requests (1 + 2)"
         );
 
         // Withdrawing every worker for a model prunes its bucket back to 0.
@@ -2543,6 +2560,7 @@ mod tests {
             ModelCard::new("same-arc-b"),
         ]);
         registry.register_or_replace(Arc::clone(&same_arc));
+        let _held_before_evict = state.snapshot();
         state.enqueue_eviction(Arc::clone(&same_arc));
         state.apply_pending_evictions();
         assert_eq!(
@@ -2556,6 +2574,7 @@ mod tests {
         );
         same_arc.set_models(vec![ModelCard::new("same-arc-b")]);
         registry.register_or_replace(Arc::clone(&same_arc));
+        let _held_before_start = state.snapshot();
         start_idle(&state, &same_arc);
         assert_eq!(
             state.snapshot().decode_active_kv_mean("same-arc-a"),

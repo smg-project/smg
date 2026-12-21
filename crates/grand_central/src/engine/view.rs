@@ -1255,14 +1255,43 @@ impl SessionCountedUnder {
 
 /// The worker page type fixes the stride at the borrow site.
 pub(crate) const DECODE_PAGE: usize = 256;
+pub(crate) const DECODE_DENOM_CLEAN_BIT: u32 = 1 << 31;
+pub(crate) const DECODE_DENOM_MASK: u32 = !DECODE_DENOM_CLEAN_BIT;
 
 /// Worker-owned pages borrowed once for the decision. The slot on each
 /// candidate is already joined to its report, including after narrowing.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeKv<'a> {
     pub pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
+    /// Per-slot packed denominators aligned with `pages`. Empty on drawn shortcuts and synthetic
+    /// unit-test views so scorers fall back to `mean_active_tokens`.
+    pub denom_pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
     pub covered: bool,
     pub mean_active_tokens: u32,
+}
+
+impl<'a> DecodeKv<'a> {
+    #[inline(always)]
+    pub(crate) const fn for_drawn(self) -> Self {
+        Self {
+            denom_pages: &[],
+            ..self
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_tokens(&self, slot: std::num::NonZeroU32) -> Option<u32> {
+        let i = (slot.get() - 1) as usize;
+        Some(self.pages.get(i / DECODE_PAGE)?[i % DECODE_PAGE])
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_denom(&self, slot: std::num::NonZeroU32) -> u32 {
+        let i = (slot.get() - 1) as usize;
+        self.denom_pages
+            .get(i / DECODE_PAGE)
+            .map_or(0, |page| page[i % DECODE_PAGE])
+    }
 }
 
 /// One request as a decision sees it. Borrowed from the host for the

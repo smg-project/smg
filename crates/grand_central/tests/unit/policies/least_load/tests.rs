@@ -3,7 +3,7 @@ use crate::{
     engine::{
         decision::{Pair, Targets},
         framework::Picker,
-        view::DecodeKv,
+        view::{DecodeKv, DECODE_PAGE},
     },
     stages::{
         pickers::{target_of, Best},
@@ -217,6 +217,7 @@ fn decode_work_rounds_once_above_f32_integer_precision() {
         let ll = LeastLoad::new(0.15, mean, 2000.0);
         let view = DecodeKv {
             pages: &[Arc::new([active; DECODE_PAGE])],
+            denom_pages: &[],
             covered: true,
             mean_active_tokens: 0,
         };
@@ -280,6 +281,7 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
     page[2] = 0;
     let view = DecodeKv {
         pages: &[Arc::new(page)],
+        denom_pages: &[],
         covered: true,
         mean_active_tokens: 150_000,
     };
@@ -362,6 +364,7 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
         active_page[0] = active_tokens;
         let waiter_view = DecodeKv {
             pages: &[Arc::new(active_page)],
+            denom_pages: &[],
             covered: true,
             mean_active_tokens: 10_000,
         };
@@ -374,7 +377,9 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
             waiter_facts.in_flight(&waiter),
             SentCredit::default(),
             1024.0,
-            LeastLoad::decode_tokens(&waiter, waiter_facts.decode_kv),
+            waiter_facts
+                .decode_kv
+                .and_then(|kv| Some((kv.slot_tokens(waiter.decode_slot?)?, kv.mean_active_tokens))),
         )
     };
     assert_eq!(owed_at(0), 45_000.0);
@@ -456,6 +461,7 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
     page[3] = 300_000;
     let cold_view = DecodeKv {
         pages: &[Arc::new(page)],
+        denom_pages: &[],
         covered: true,
         mean_active_tokens: 0,
     };
@@ -477,6 +483,7 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
 
     let short_view = DecodeKv {
         pages: &[Arc::new(page)],
+        denom_pages: &[],
         covered: true,
         mean_active_tokens: 200,
     };
@@ -497,6 +504,7 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
 
     let uncovered = DecodeKv {
         pages: &[Arc::new(page)],
+        denom_pages: &[],
         covered: false,
         mean_active_tokens: 150_000,
     };
@@ -524,6 +532,7 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
 
     let covered = DecodeKv {
         pages: &[Arc::new(page)],
+        denom_pages: &[],
         covered: true,
         mean_active_tokens: 150_000,
     };
@@ -1921,6 +1930,7 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
         page[1] = 80_000;
         let view = DecodeKv {
             pages: &[Arc::new(page)],
+            denom_pages: &[],
             covered: false,
             mean_active_tokens: 40_000,
         };

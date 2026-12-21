@@ -560,13 +560,11 @@ async fn decode_kv_sent_to(encode: bool, ruled: bool) -> usize {
         }],
         ..Default::default()
     };
-    let mut reports = HashMap::from([
+    let reports = HashMap::from([
         (decodes[0].url().to_owned(), decode_report(4, 0.60)),
         (decodes[1].url().to_owned(), decode_report(0, 0.0)),
+        (decodes[2].url().to_owned(), decode_report(100, 0.10)),
     ]);
-    if ruled {
-        reports.insert(decodes[2].url().to_owned(), decode_report(100, 0.10));
-    }
 
     let mut document = if encode {
         PolicySpec::epd_presets("random", "random", "least_load").expect("epd presets")
@@ -577,8 +575,7 @@ async fn decode_kv_sent_to(encode: bool, ruled: bool) -> usize {
     let engine = hosted(engine_of(&document));
     let mut channel = None;
     let feed = TestFeed::attached_to(|loads| channel = loads);
-    let published = if ruled { &decodes[..] } else { &decodes[..2] };
-    feed.publish_with_workers(published, &reports);
+    feed.publish_with_workers(&decodes, &reports);
     engine.set_loads(channel.expect("the feed's channel"));
     #[expect(
         clippy::disallowed_methods,
@@ -654,13 +651,16 @@ async fn a_refused_decoder_does_not_skew_active_kv_mean_in_pair_or_encode_placem
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn retry_exclusions_do_not_drop_active_kv_mean_when_soft_filter_restores_candidates() {
+#[test]
+fn stale_places_and_retry_exclusions_price_only_effective_kept_decoders() {
     use openai_protocol::model_card::ModelCard;
     use smg_worker::{
+        load::state::LoadSnapshot,
         test_support::{no_health_check, BasicWorkerBuilder},
         worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
     };
+
+    use crate::engine::{view::Constraints, Request};
 
     let make = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
         let worker: Arc<dyn Worker> = Arc::new(
@@ -678,12 +678,16 @@ async fn retry_exclusions_do_not_drop_active_kv_mean_when_soft_filter_restores_c
     let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([
         make("http://rd0:8000", WorkerType::Decode),
         make("http://rd1:8000", WorkerType::Decode),
+        make("http://rd2:8000", WorkerType::Decode),
     ]);
     for _ in 0..4 {
         decodes[0].increment_load();
     }
     for _ in 0..5 {
         decodes[1].increment_load();
+    }
+    for _ in 0..100 {
+        decodes[2].increment_load();
     }
     let decode_report = |running: i32, active: f64| WorkerLoadResponse {
         dp_rank_count: 1,
@@ -698,44 +702,73 @@ async fn retry_exclusions_do_not_drop_active_kv_mean_when_soft_filter_restores_c
         }],
         ..Default::default()
     };
-    let reports = HashMap::from([
-        (decodes[0].url().to_owned(), decode_report(4, 0.60)),
-        (decodes[1].url().to_owned(), decode_report(0, 0.0)),
-    ]);
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (decodes[0].url().to_owned(), decode_report(4, 0.60)),
+            (decodes[1].url().to_owned(), decode_report(0, 0.0)),
+            (decodes[2].url().to_owned(), decode_report(100, 0.10)),
+        ],
+        |url| decodes.iter().find(|w| w.url() == url).cloned(),
+    );
 
     let mut document = PolicySpec::pair_presets("random", "least_load").expect("pair presets");
     document.generation = 1;
-    let engine = hosted(engine_of(&document));
-    let mut channel = None;
-    let feed = TestFeed::attached_to(|loads| channel = loads);
-    feed.publish_with_workers(&decodes, &reports);
-    engine.set_loads(channel.expect("the feed's channel"));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the case holds the task's handle and ends the task"
-    )]
-    let task = tokio::spawn(engine.run());
-    sleep(Duration::from_millis(1)).await;
-
+    let engine = engine_of(&document);
     let id = |at: usize| worker_id(decodes[at].as_ref());
     let prefill_list = PublishedList::new(prefills);
     let decode_list = PublishedList::new(Arc::clone(&decodes));
-    let classes = PartnerClasses::number(2, [&[0, 1][..]]);
-    let pair = PairLists::of(prefill_list.lent(), decode_list.lent(), &classes, &Open);
-    let tried = [id(0), id(1)];
-    let request = PlaceRequest {
-        tried: &tried,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    let two_decodes = PublishedList::new(decodes[..2].iter().cloned().collect());
+    let now = Instant::now();
+
+    let decide = |decode_pool: &PublishedList,
+                  decode_places: Option<&[u32]>,
+                  excluded: &[WorkerId],
+                  n_decodes: usize| {
+        let slots: Vec<u32> = (0..n_decodes as u32).collect();
+        let classes = PartnerClasses::number(n_decodes, [slots.as_slice()]);
+        let mut lists = PairLists::of(prefill_list.lent(), decode_pool.lent(), &classes, &Open);
+        lists.decode_places = decode_places;
+        let mut request = Request {
+            id: b"",
+            facts: RequestFacts {
+                model: MODEL,
+                ..RequestFacts::default()
+            },
+            constraints: Constraints {
+                excluded,
+                ..Constraints::default()
+            },
+        };
+        lists
+            .decide(&engine, Some(&loads), now, &mut request, None)
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("a target")
+            .pair
+            .expect("a pair")
+            .decode_id
     };
-    let placed = engine
-        .place(&request)
-        .expect("a placement")
-        .decode_id()
-        .expect("a decode id");
-    task.abort();
+
+    // Stale out-of-range place 9 must not cause equal-length shortcut to include decoder 2.
     assert_eq!(
-        placed,
+        decide(&decode_list, Some(&[0, 1, 9]), &[], 3),
         id(0),
-        "soft not-tried fallback keeps active KV mean so 600k/4 beats 5 unaccounted requests"
+        "stale place ignores decoder 2 so 600k/4 beats 5 unaccounted requests"
+    );
+
+    // Effective retry exclusion via not-tried removes decoder 2 from the active KV mean.
+    assert_eq!(
+        decide(&decode_list, None, &[id(2)], 3),
+        id(0),
+        "excluded 100k/100 peer removed by not-tried must not lower mean to 6,731"
+    );
+
+    // When not-tried excludes every decoder, soft-filter fallback restores them with full mean.
+    assert_eq!(
+        decide(&two_decodes, None, &[id(0), id(1)], 2),
+        id(0),
+        "soft not-tried fallback keeps 150k active KV mean so 600k/4 beats 5 unaccounted requests"
     );
 }
