@@ -277,6 +277,6 @@ fn stood_on_resolves_single_dispatch_target_index_and_retains_stored_index_on_en
     assert_eq!(
         (at_pair.id, at_pair.dp_rank),
         (WorkerId(7), 0),
-        "pair prefill still reads stored index (pre-existing gap, out of scope for #13969)"
+        "single-lease fallback override must leave pair prefill listing on its stored index"
     );
 }
