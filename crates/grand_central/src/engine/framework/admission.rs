@@ -28,7 +28,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -1988,6 +1988,8 @@ struct Kept {
     dirty: FxHashMap<Key, u16>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
+    /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
+    unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     share_changed: bool,
 }
@@ -2038,6 +2040,29 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
+type Unobservable = FxHashMap<u64, FxHashMap<Key, Arc<Since>>>;
+
+fn unindex_unobservable(map: &mut Unobservable, room: u64, key: Key) {
+    let empty = map
+        .get_mut(&room)
+        .is_some_and(|m| m.remove(&key).is_some() && m.is_empty());
+    if empty {
+        map.remove(&room);
+    }
+}
+
+fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
+    for m in held.of.iter().filter(|m| m.pool == 0) {
+        let room = m.load_limits.number();
+        if m.unobservable {
+            let members = map.entry(room).or_default();
+            members.insert(key, Arc::clone(&m.since));
+        } else {
+            unindex_unobservable(map, room, key);
+        }
+    }
+}
+
 /// Registrations a whole pass replaced or retired. Declare it before the `kept` guard and drop
 /// it after ticket wakes so destructors run unlocked and cannot skip wakes.
 #[derive(Default)]
@@ -2081,6 +2106,8 @@ fn rebind_held(
 ) -> Arc<dyn Worker> {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
+    #[cfg(test)]
+    tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
     if held.filed != incoming.filed {
@@ -2193,6 +2220,16 @@ struct Admission {
     hold: Hold,
     part: AtomicU64,
     counts: ArcSwap<Counts>,
+}
+
+impl Admission {
+    fn sizes_prompts(&self) -> bool {
+        (self.hold.enforce && self.hold.entries.by_size())
+            || self
+                .rules
+                .iter()
+                .any(|rule| rule.terms.sizes_sends() || rule.left.is_some())
+    }
 }
 
 #[derive(Debug)]
@@ -2534,13 +2571,16 @@ impl Admitted {
     }
 
     pub(crate) fn needs(&self) -> (bool, bool) {
-        let mut rules = self.admissions.iter().flat_map(|a| a.rules.iter());
-        let sizes = rules.any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
-        let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
-        (
-            self.has_load_limits(),
-            sizes || limits.any(Limit::counts_tokens),
-        )
+        let sizes = self.admissions.iter().any(Admission::sizes_prompts);
+        (self.has_load_limits(), sizes || self.trues)
+    }
+
+    pub(crate) fn sizes_prompts_at(&self, at: u32) -> bool {
+        let load = self
+            .of_binding(at)
+            .and_then(|admission| self.admissions.get(admission))
+            .is_some_and(Admission::sizes_prompts);
+        load || self.trues_at(at)
     }
 
     #[cfg(feature = "follower")]
@@ -2673,6 +2713,7 @@ impl Admitted {
             workers: held,
             dirty,
             by_url,
+            unobservable,
             expiries,
             ..
         } = &mut *kept;
@@ -2698,6 +2739,7 @@ impl Admitted {
                         // object. A sweep reads no report: a later snapshot must supply it.
                         mark_dirty(dirty, key, held.ranks);
                         let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        sync_unobservable(unobservable, key, held);
                         deferred.0.push(old);
                     }
                     held
@@ -2710,6 +2752,9 @@ impl Admitted {
             };
             if held.join(load_limits, pool, key, wake) {
                 mark_dirty(dirty, key, held.ranks);
+            }
+            if held.of.last().is_some_and(|m| m.unobservable) {
+                sync_unobservable(unobservable, key, held);
             }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
@@ -2727,21 +2772,22 @@ impl Admitted {
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
-        let _kept = self.kept.lock();
+        let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
-        self.senders.load().for_each(&mut |_, members| {
-            for since in &**members {
-                if !std::ptr::eq(&*since.load_limits, load_limits) {
-                    continue;
-                }
-                if since.unobservable {
-                    reopened |= since.recheck_unobservable();
-                } else if stale_gen != 0 {
-                    reopened |= since.rejudged();
+        if let Some(members) = kept.unobservable.get(&load_limits.number()) {
+            for since in members.values() {
+                reopened |= since.recheck_unobservable();
+            }
+        }
+        if stale_gen != 0 {
+            let stale = |m: &&Member| !m.unobservable && std::ptr::eq(&*m.load_limits, load_limits);
+            for held in kept.workers.values() {
+                for m in held.of.iter().filter(stale) {
+                    reopened |= m.since.rejudged();
                 }
             }
-        });
+        }
         if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
             reopened = true;
         }
@@ -2884,6 +2930,7 @@ impl Admitted {
             workers,
             dirty,
             by_url,
+            unobservable,
             expiries,
             share_changed,
         } = kept;
@@ -2932,6 +2979,12 @@ impl Admitted {
                 if !leave.is_empty() {
                     mark_dirty(dirty, *key, held.ranks);
                 }
+                for member in leave {
+                    if member.unobservable {
+                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
+                    }
+                    member.since.gone();
+                }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -2948,13 +3001,11 @@ impl Admitted {
                             by_url,
                             expiries,
                         ));
+                        sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
                         }
                     }
-                }
-                for member in leave {
-                    member.since.gone();
                 }
             }
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
@@ -3581,6 +3632,24 @@ impl Engine {
         }
         if admitted.puts_out() {
             self.seat_flags |= PUTS_OUT;
+        }
+        let (loads, sizes) = admitted.needs();
+        self.needs.loads |= loads;
+        self.needs.prompt_size |= sizes;
+        if sizes {
+            for phase in PHASES {
+                for (at, entry) in (0_u32..).zip(&self.bindings) {
+                    if !entry.covers(phase) {
+                        continue;
+                    }
+                    if admitted.sizes_prompts_at(at) {
+                        self.phase_needs[slot(phase)].prompt_size = true;
+                    }
+                    if entry.binding.model == "*" && !self.asks_at(at) {
+                        break;
+                    }
+                }
+            }
         }
         self.admitted = Some(Arc::new(admitted));
         self.count_sends();

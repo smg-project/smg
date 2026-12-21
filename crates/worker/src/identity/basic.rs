@@ -1292,13 +1292,20 @@ impl BasicWorker {
     /// URL alone does not say so: a host may key a worker by a URL of its own
     /// and state the engine's address beside it, and a replacement under that
     /// key whose address moved reads another engine. A gRPC channel also
-    /// retains its key and live policy, which can belong to another registry.
+    /// retains its key, live policy, and TLS connector (adopted only from the same `Arc`).
     ///
     /// `zmq_connect_started` is deliberately left cleared rather than copied:
     /// the shared cell already dedupes a handshake in flight, and a cleared
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
+        let different_tls = match (&self.engine_connector, &other.engine_connector) {
+            // A channel keeps the CA, client identity and SNI it was dialled
+            // with, so only the same connector hands it on.
+            (Some(a), Some(b)) if a.supports_tls() || b.supports_tls() => !Arc::ptr_eq(a, b),
+            (Some(c), None) | (None, Some(c)) => c.supports_tls(),
+            _ => false,
+        };
         if self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
@@ -1306,6 +1313,7 @@ impl BasicWorker {
             || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
                 && (self.api_key() != other.api_key()
                     || self.http_client_policy_guard().is_some()
+                    || different_tls
                     || other.http_client_policy_guard().is_some()))
             || self.engine_connection.load_full().get().is_some()
         {

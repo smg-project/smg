@@ -198,6 +198,8 @@ pub struct InProcess {
     asks: AtomicBool,
     /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
+    #[cfg(feature = "follower")]
+    hosts_generation: Mutex<u64>,
     first: FirstPass,
     /// Shared booking tables across documents; set when a document with an admission is installed.
     bookings: OnceLock<Arc<booked::ActiveBookings>>,
@@ -682,6 +684,8 @@ impl InProcess {
             spec_applies: series::SpecApplies::at_start(),
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
+            #[cfg(feature = "follower")]
+            hosts_generation: Mutex::new(0),
             first,
             bookings,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
@@ -757,6 +761,16 @@ impl InProcess {
     #[must_use]
     pub fn affinity(&self) -> &Affinity {
         &self.affinity
+    }
+
+    /// Clears sent-prefix records for `addresses` (keyed by [`WorkerId::from_address`]) without
+    /// altering membership; use [`Affinity::forget_prefixes`] for custom worker IDs.
+    pub fn forget_prefixes<S: AsRef<str>>(&self, addresses: &[S]) {
+        let ids: Vec<WorkerId> = addresses
+            .iter()
+            .map(|address| WorkerId::from_address(address.as_ref()))
+            .collect();
+        self.affinity.forget_prefixes(&ids);
     }
 
     /// At a reused address call this before [`Self::joined`] or the serving worker will appear
@@ -1829,7 +1843,7 @@ impl Loaded<'_, '_> {
                         None,
                         loads,
                         now,
-                        |page| maker.token_key(page),
+                        overlap::MakerKeys(maker),
                         sends_to,
                         counted,
                         room,
@@ -2427,7 +2441,7 @@ impl Loaded<'_, '_> {
                     &mut request,
                     loads,
                     now,
-                    |page| maker.token_key(page),
+                    overlap::MakerKeys(maker),
                     move || late?.hashed_whole(spec),
                     sends_to,
                     counted,
