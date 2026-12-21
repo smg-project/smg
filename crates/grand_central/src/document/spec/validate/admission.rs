@@ -146,10 +146,6 @@ const NO_AMOUNT_OF_ITS_OWN: &str =
 const NAMED_UNSTATED: &str =
     "left out while the limit leaves it out: state that amount on the limit itself";
 
-/// The standalone controller copies a limit's spending to its standby by the limit's own amounts.
-const NAMED_BY_FRAMES: &str =
-    "a rate limit's `tenants`, under a host whose requests are made of frames";
-
 /// What two bindings of one plan state apart: each names another admission. Two names would
 /// keep two orders over one pool.
 const SECOND_ADMISSION: &str = "a second admission among a model's bindings of one plan";
@@ -242,11 +238,6 @@ pub(super) fn check_admissions(
         if let Some(index) = admission.rate_limits.iter().position(unstated) {
             let path = format!("{}.rate_limits[{index}].shared", at.0);
             deferred.note(path, BY_TENANT_WITH_NO_TENANT);
-        }
-        let names = |limit: &AdmissionRateLimit| host.asks_by_frames && !limit.tenants.is_empty();
-        if let Some(index) = admission.rate_limits.iter().position(names) {
-            let path = format!("{}.rate_limits[{index}].tenants", at.0);
-            deferred.note(path, NAMED_BY_FRAMES);
         }
         // The same rule for a queue's order by tenant: the first queue of the list that says it.
         let fair = |queue: &AdmissionQueue| queue.order == Some(QueueOrder::TenantFair);
