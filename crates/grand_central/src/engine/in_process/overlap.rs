@@ -922,7 +922,7 @@ impl Table {
             ruled: WarmUpState::default(),
             first_end: u64::MAX,
         };
-        let estimated = matches!(phase, Phase::Single | Phase::Prefill);
+        let estimated = phase.takes_estimate();
         let estimates = !LATER && estimated && engine.matches_by_estimate();
         let Some(first) = workers.first().filter(|_| reads || estimates) else {
             return table;

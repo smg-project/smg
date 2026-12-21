@@ -60,7 +60,7 @@ use crate::{
 pub(super) struct Shared {
     state: Mutex<State>,
     dialing: AsyncMutex<()>,
-    spec: watch::Sender<Option<Arc<SpecPush>>>,
+    spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
     // The count of gateways a frame of the controller stated last (`ControllerFrame.gateways`):
     // 0 until one states a count, and 1 where no controller is to state one. Written under
     // the state's lock (`Self::count`).
@@ -227,7 +227,7 @@ impl Shared {
         self.dialing.lock().await
     }
 
-    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<Arc<SpecPush>>> {
+    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<(u64, Arc<SpecPush>)>> {
         self.spec.subscribe()
     }
 
@@ -676,12 +676,20 @@ impl Shared {
         }
     }
 
-    pub(super) fn spec_ack(&self, generation: u64, taken: Result<(), String>) {
+    pub(super) fn spec_ack(
+        &self,
+        session: Option<u64>,
+        generation: u64,
+        taken: Result<(), String>,
+    ) {
         let mut state = self.state.lock();
         if taken.is_ok() {
             state.generation = generation;
         }
         state.refused = taken.is_err();
+        if session.is_some_and(|origin| state.session != origin) {
+            return;
+        }
         let frame = gateway_frame::Frame::SpecAck(SpecAck {
             generation,
             accepted: taken.is_ok(),
@@ -941,7 +949,7 @@ impl Shared {
                 Self::end(state, session, Error::NotLeader(not_leader.leader_address));
             }
             Some(controller_frame::Frame::Spec(push)) => {
-                let before = self.spec.send_replace(Some(Arc::new(push)));
+                let before = self.spec.send_replace(Some((session, Arc::new(push))));
                 drop(state);
                 drop(before);
             }
