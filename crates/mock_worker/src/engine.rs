@@ -854,6 +854,9 @@ fn align_hit_blocks(blocks: usize, block_size: u32, prefix_hit_step: Option<u32>
     (blocks / step) * step
 }
 
+/// Splits a prompt's reusable prefix into local and restored blocks: a prompt the match covers
+/// recomputes its last block, the rest rounds down to the hit step, and restored blocks start
+/// where the local match ends.
 fn reuse_blocks(
     local: usize,
     restorable: usize,
