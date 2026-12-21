@@ -12,6 +12,7 @@ mod kimi_endless;
 mod messages;
 mod models;
 mod provider_ext;
+mod realtime;
 mod responses;
 mod sampling_params;
 mod systemone;
