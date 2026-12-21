@@ -1321,6 +1321,736 @@ fn chat_response_and_stream_direct_serialize_matches_wire_layout_and_roundtrips(
     );
 }
 
+#[test]
+fn chat_response_and_stream_serialize_matches_derived_serde_events_hr_and_bin() {
+    use std::fmt;
+
+    use openai_protocol::{
+        chat::{
+            ChatChoice, ChatCompletionMessage, ChatCompletionResponse,
+            ChatCompletionStreamResponse, ChatMessageDelta, ChatStreamChoice,
+        },
+        common::{
+            ChatLogProbs, ChatLogProbsContent, FunctionCallDelta, FunctionCallResponse, ToolCall,
+            ToolCallDelta, TopLogProb, Usage,
+        },
+    };
+    use serde::{
+        ser::{
+            self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, Serializer,
+        },
+        Serialize,
+    };
+
+    #[serde_with::skip_serializing_none]
+    #[derive(Serialize)]
+    #[serde(rename = "ChatCompletionResponse")]
+    struct DerivedResponse {
+        id: String,
+        object: String,
+        created: u64,
+        model: String,
+        choices: Vec<DerivedChoice>,
+        usage: Option<Usage>,
+        system_fingerprint: Option<String>,
+        service_tier: String,
+        prompt_text: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename = "ChatCompletionMessage")]
+    struct DerivedMessage {
+        role: String,
+        content: Option<String>,
+        refusal: Option<String>,
+        annotations: Vec<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_calls: Option<Vec<ToolCall>>,
+        reasoning_content: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename = "ChatChoice")]
+    struct DerivedChoice {
+        index: u32,
+        message: DerivedMessage,
+        logprobs: Option<ChatLogProbs>,
+        finish_reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        matched_stop: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hidden_states: Option<Vec<f32>>,
+    }
+
+    #[serde_with::skip_serializing_none]
+    #[derive(Serialize)]
+    #[serde(rename = "ChatCompletionStreamResponse")]
+    struct DerivedStreamResponse {
+        id: String,
+        object: String,
+        created: u64,
+        model: String,
+        system_fingerprint: Option<String>,
+        prompt_text: Option<String>,
+        choices: Vec<DerivedStreamChoice>,
+        usage: Option<Usage>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename = "ChatMessageDelta")]
+    struct DerivedDelta {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_calls: Option<Vec<ToolCallDelta>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename = "ChatStreamChoice")]
+    struct DerivedStreamChoice {
+        index: u32,
+        delta: DerivedDelta,
+        logprobs: Option<ChatLogProbs>,
+        finish_reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        matched_stop: Option<Value>,
+    }
+
+    fn mirror_response(r: &ChatCompletionResponse) -> DerivedResponse {
+        DerivedResponse {
+            id: r.id.clone(),
+            object: r.object.clone(),
+            created: r.created,
+            model: r.model.clone(),
+            choices: r
+                .choices
+                .iter()
+                .map(|c| DerivedChoice {
+                    index: c.index,
+                    message: DerivedMessage {
+                        role: c.message.role.clone(),
+                        content: c.message.content.clone(),
+                        refusal: c.message.refusal.clone(),
+                        annotations: c.message.annotations.clone(),
+                        tool_calls: c.message.tool_calls.clone(),
+                        reasoning_content: c.message.reasoning_content.clone(),
+                    },
+                    logprobs: c.logprobs.clone(),
+                    finish_reason: c.finish_reason.clone(),
+                    matched_stop: c.matched_stop.clone(),
+                    hidden_states: c.hidden_states.clone(),
+                })
+                .collect(),
+            usage: r.usage.clone(),
+            system_fingerprint: r.system_fingerprint.clone(),
+            service_tier: r.service_tier.clone(),
+            prompt_text: r.prompt_text.clone(),
+        }
+    }
+
+    fn mirror_stream(r: &ChatCompletionStreamResponse) -> DerivedStreamResponse {
+        DerivedStreamResponse {
+            id: r.id.clone(),
+            object: r.object.clone(),
+            created: r.created,
+            model: r.model.clone(),
+            system_fingerprint: r.system_fingerprint.clone(),
+            prompt_text: r.prompt_text.clone(),
+            choices: r
+                .choices
+                .iter()
+                .map(|c| DerivedStreamChoice {
+                    index: c.index,
+                    delta: DerivedDelta {
+                        role: c.delta.role.clone(),
+                        content: c.delta.content.clone(),
+                        tool_calls: c.delta.tool_calls.clone(),
+                        reasoning_content: c.delta.reasoning_content.clone(),
+                    },
+                    logprobs: c.logprobs.clone(),
+                    finish_reason: c.finish_reason.clone(),
+                    matched_stop: c.matched_stop.clone(),
+                })
+                .collect(),
+            usage: r.usage.clone(),
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Ev {
+        Bool(bool),
+        I64(i64),
+        U8(u8),
+        U32(u32),
+        U64(u64),
+        F32(u32),
+        F64(u64),
+        Str(String),
+        None,
+        Some,
+        Unit,
+        Seq(Option<usize>),
+        SeqEnd,
+        Map(Option<usize>),
+        MapKey,
+        MapVal,
+        MapEnd,
+        Struct(&'static str, usize),
+        Field(&'static str),
+        Skip(&'static str),
+        StructEnd,
+        StructVar(&'static str, u32, &'static str, usize),
+        StructVarEnd,
+    }
+
+    #[derive(Debug)]
+    struct RecErr(String);
+    impl fmt::Display for RecErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for RecErr {}
+    impl ser::Error for RecErr {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct Rec {
+        hr: bool,
+        ev: Vec<Ev>,
+    }
+
+    struct StructRec<'a> {
+        rec: &'a mut Rec,
+        expected: usize,
+        seen: usize,
+        variant: bool,
+    }
+
+    impl SerializeStruct for StructRec<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), RecErr> {
+            self.seen += 1;
+            self.rec.ev.push(Ev::Field(key));
+            value.serialize(&mut *self.rec)
+        }
+        fn skip_field(&mut self, key: &'static str) -> Result<(), RecErr> {
+            self.rec.ev.push(Ev::Skip(key));
+            Ok(())
+        }
+        fn end(self) -> Result<(), RecErr> {
+            assert_eq!(self.seen, self.expected, "struct len hint mismatch");
+            self.rec.ev.push(if self.variant {
+                Ev::StructVarEnd
+            } else {
+                Ev::StructEnd
+            });
+            Ok(())
+        }
+    }
+
+    impl SerializeStructVariant for StructRec<'_> {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<(), RecErr> {
+            SerializeStruct::serialize_field(self, key, value)
+        }
+        fn skip_field(&mut self, key: &'static str) -> Result<(), RecErr> {
+            SerializeStruct::skip_field(self, key)
+        }
+        fn end(self) -> Result<(), RecErr> {
+            SerializeStruct::end(self)
+        }
+    }
+
+    impl SerializeSeq for &mut Rec {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+            v.serialize(&mut **self)
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.ev.push(Ev::SeqEnd);
+            Ok(())
+        }
+    }
+
+    impl SerializeMap for &mut Rec {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), RecErr> {
+            self.ev.push(Ev::MapKey);
+            k.serialize(&mut **self)
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+            self.ev.push(Ev::MapVal);
+            v.serialize(&mut **self)
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.ev.push(Ev::MapEnd);
+            Ok(())
+        }
+    }
+
+    impl<'a> Serializer for &'a mut Rec {
+        type Ok = ();
+        type Error = RecErr;
+        type SerializeSeq = Self;
+        type SerializeTuple = ser::Impossible<(), RecErr>;
+        type SerializeTupleStruct = ser::Impossible<(), RecErr>;
+        type SerializeTupleVariant = ser::Impossible<(), RecErr>;
+        type SerializeMap = Self;
+        type SerializeStruct = StructRec<'a>;
+        type SerializeStructVariant = StructRec<'a>;
+
+        fn is_human_readable(&self) -> bool {
+            self.hr
+        }
+        fn serialize_bool(self, v: bool) -> Result<(), RecErr> {
+            self.ev.push(Ev::Bool(v));
+            Ok(())
+        }
+        fn serialize_i8(self, v: i8) -> Result<(), RecErr> {
+            self.serialize_i64(i64::from(v))
+        }
+        fn serialize_i16(self, v: i16) -> Result<(), RecErr> {
+            self.serialize_i64(i64::from(v))
+        }
+        fn serialize_i32(self, v: i32) -> Result<(), RecErr> {
+            self.serialize_i64(i64::from(v))
+        }
+        fn serialize_i64(self, v: i64) -> Result<(), RecErr> {
+            self.ev.push(Ev::I64(v));
+            Ok(())
+        }
+        fn serialize_u8(self, v: u8) -> Result<(), RecErr> {
+            self.ev.push(Ev::U8(v));
+            Ok(())
+        }
+        fn serialize_u16(self, v: u16) -> Result<(), RecErr> {
+            self.serialize_u64(u64::from(v))
+        }
+        fn serialize_u32(self, v: u32) -> Result<(), RecErr> {
+            self.ev.push(Ev::U32(v));
+            Ok(())
+        }
+        fn serialize_u64(self, v: u64) -> Result<(), RecErr> {
+            self.ev.push(Ev::U64(v));
+            Ok(())
+        }
+        fn serialize_f32(self, v: f32) -> Result<(), RecErr> {
+            self.ev.push(Ev::F32(v.to_bits()));
+            Ok(())
+        }
+        fn serialize_f64(self, v: f64) -> Result<(), RecErr> {
+            self.ev.push(Ev::F64(v.to_bits()));
+            Ok(())
+        }
+        fn serialize_char(self, v: char) -> Result<(), RecErr> {
+            self.serialize_str(&v.to_string())
+        }
+        fn serialize_str(self, v: &str) -> Result<(), RecErr> {
+            self.ev.push(Ev::Str(v.to_owned()));
+            Ok(())
+        }
+        fn serialize_bytes(self, _v: &[u8]) -> Result<(), RecErr> {
+            Err(ser::Error::custom("unexpected bytes"))
+        }
+        fn serialize_none(self) -> Result<(), RecErr> {
+            self.ev.push(Ev::None);
+            Ok(())
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), RecErr> {
+            self.ev.push(Ev::Some);
+            v.serialize(self)
+        }
+        fn serialize_unit(self) -> Result<(), RecErr> {
+            self.ev.push(Ev::Unit);
+            Ok(())
+        }
+        fn serialize_unit_struct(self, _n: &'static str) -> Result<(), RecErr> {
+            Err(ser::Error::custom("unexpected unit_struct"))
+        }
+        fn serialize_unit_variant(
+            self,
+            _n: &'static str,
+            _i: u32,
+            _v: &'static str,
+        ) -> Result<(), RecErr> {
+            Err(ser::Error::custom("unexpected unit_variant"))
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _n: &'static str,
+            v: &T,
+        ) -> Result<(), RecErr> {
+            v.serialize(self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _n: &'static str,
+            _i: u32,
+            _v: &'static str,
+            _val: &T,
+        ) -> Result<(), RecErr> {
+            Err(ser::Error::custom("unexpected newtype_variant"))
+        }
+        fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, RecErr> {
+            self.ev.push(Ev::Seq(len));
+            Ok(self)
+        }
+        fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, RecErr> {
+            Err(ser::Error::custom("unexpected tuple"))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _n: &'static str,
+            _len: usize,
+        ) -> Result<Self::SerializeTupleStruct, RecErr> {
+            Err(ser::Error::custom("unexpected tuple_struct"))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _n: &'static str,
+            _i: u32,
+            _v: &'static str,
+            _len: usize,
+        ) -> Result<Self::SerializeTupleVariant, RecErr> {
+            Err(ser::Error::custom("unexpected tuple_variant"))
+        }
+        fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, RecErr> {
+            self.ev.push(Ev::Map(len));
+            Ok(self)
+        }
+        fn serialize_struct(
+            self,
+            name: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStruct, RecErr> {
+            self.ev.push(Ev::Struct(name, len));
+            Ok(StructRec {
+                rec: self,
+                expected: len,
+                seen: 0,
+                variant: false,
+            })
+        }
+        fn serialize_struct_variant(
+            self,
+            name: &'static str,
+            idx: u32,
+            var: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStructVariant, RecErr> {
+            self.ev.push(Ev::StructVar(name, idx, var, len));
+            Ok(StructRec {
+                rec: self,
+                expected: len,
+                seen: 0,
+                variant: true,
+            })
+        }
+    }
+
+    fn record<T: Serialize>(v: &T, hr: bool) -> Vec<Ev> {
+        let mut r = Rec { hr, ev: Vec::new() };
+        v.serialize(&mut r).expect("record events");
+        r.ev
+    }
+
+    let usage: Usage = serde_json::from_value(json!({
+        "prompt_tokens": 18,
+        "completion_tokens": 9,
+        "total_tokens": 27
+    }))
+    .unwrap();
+    let logprobs = ChatLogProbs::Detailed {
+        content: Some(vec![ChatLogProbsContent {
+            token: "Hi".into(),
+            logprob: -0.5,
+            bytes: Some(vec![72, 105]),
+            top_logprobs: vec![TopLogProb {
+                token: "Hey".into(),
+                logprob: -1.25,
+                bytes: None,
+            }],
+        }]),
+        refusal: Some(vec![ChatLogProbsContent {
+            token: "No".into(),
+            logprob: -0.125,
+            bytes: None,
+            top_logprobs: vec![],
+        }]),
+    };
+    let logprobs_prod = ChatLogProbs::Detailed {
+        content: Some(vec![ChatLogProbsContent {
+            token: "Hi".into(),
+            logprob: -0.5,
+            bytes: None,
+            top_logprobs: vec![TopLogProb {
+                token: "Hey".into(),
+                logprob: -1.25,
+                bytes: Some(vec![72, 101, 121]),
+            }],
+        }]),
+        refusal: None,
+    };
+    let logprobs_empty = ChatLogProbs::Detailed {
+        content: None,
+        refusal: None,
+    };
+
+    let responses = [
+        ChatCompletionResponse {
+            id: "chatcmpl-min".into(),
+            object: "chat.completion".into(),
+            created: 1_700_000_000,
+            model: "m".into(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: ChatCompletionMessage {
+                    role: "assistant".into(),
+                    content: Some("Hello!".into()),
+                    refusal: None,
+                    annotations: vec![],
+                    tool_calls: None,
+                    reasoning_content: None,
+                },
+                logprobs: None,
+                finish_reason: Some("stop".into()),
+                matched_stop: None,
+                hidden_states: None,
+            }],
+            usage: None,
+            system_fingerprint: None,
+            service_tier: "default".into(),
+            prompt_text: None,
+        },
+        ChatCompletionResponse {
+            id: "chatcmpl-empty".into(),
+            object: "chat.completion".into(),
+            created: 1_700_000_001,
+            model: "m".into(),
+            choices: vec![],
+            usage: Some(usage.clone()),
+            system_fingerprint: None,
+            service_tier: "default".into(),
+            prompt_text: None,
+        },
+        ChatCompletionResponse {
+            id: "chatcmpl-full".into(),
+            object: "chat.completion".into(),
+            created: 1_700_000_002,
+            model: "m".into(),
+            choices: vec![
+                ChatChoice {
+                    index: 0,
+                    message: ChatCompletionMessage {
+                        role: "assistant".into(),
+                        content: None,
+                        refusal: Some("nope".into()),
+                        annotations: vec![json!({"url": "https://example.com"})],
+                        tool_calls: Some(vec![ToolCall {
+                            id: "call_1".into(),
+                            tool_type: "function".into(),
+                            function: FunctionCallResponse {
+                                name: "weather".into(),
+                                arguments: Some(r#"{"city":"Boston"}"#.into()),
+                            },
+                        }]),
+                        reasoning_content: Some("think".into()),
+                    },
+                    logprobs: Some(logprobs.clone()),
+                    finish_reason: Some("tool_calls".into()),
+                    matched_stop: Some(json!("</s>")),
+                    hidden_states: Some(vec![0.25, -0.5]),
+                },
+                ChatChoice {
+                    index: 1,
+                    message: ChatCompletionMessage {
+                        role: "assistant".into(),
+                        content: Some("Hi".into()),
+                        refusal: None,
+                        annotations: vec![],
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs_prod.clone()),
+                    finish_reason: Some("stop".into()),
+                    matched_stop: None,
+                    hidden_states: None,
+                },
+                ChatChoice {
+                    index: 2,
+                    message: ChatCompletionMessage {
+                        role: "assistant".into(),
+                        content: Some(String::new()),
+                        refusal: None,
+                        annotations: vec![],
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs_empty.clone()),
+                    finish_reason: Some("stop".into()),
+                    matched_stop: None,
+                    hidden_states: None,
+                },
+            ],
+            usage: Some(usage.clone()),
+            system_fingerprint: Some("fp_1".into()),
+            service_tier: "default".into(),
+            prompt_text: Some("<|user|>hi".into()),
+        },
+    ];
+
+    for resp in &responses {
+        let derived = mirror_response(resp);
+        assert_eq!(
+            serde_json::to_string(resp).unwrap(),
+            serde_json::to_string(&derived).unwrap()
+        );
+        for hr in [true, false] {
+            assert_eq!(record(resp, hr), record(&derived, hr), "hr={hr}");
+        }
+    }
+
+    let chunks = [
+        ChatCompletionStreamResponse {
+            id: "chatcmpl-s0".into(),
+            object: "chat.completion.chunk".into(),
+            created: 1_700_000_000,
+            model: "m".into(),
+            system_fingerprint: None,
+            prompt_text: None,
+            choices: vec![ChatStreamChoice {
+                index: 0,
+                delta: ChatMessageDelta {
+                    role: None,
+                    content: None,
+                    tool_calls: None,
+                    reasoning_content: None,
+                },
+                logprobs: None,
+                finish_reason: None,
+                matched_stop: None,
+            }],
+            usage: None,
+        },
+        ChatCompletionStreamResponse {
+            id: "chatcmpl-s1".into(),
+            object: "chat.completion.chunk".into(),
+            created: 1_700_000_001,
+            model: "m".into(),
+            system_fingerprint: Some("fp_1".into()),
+            prompt_text: Some("p".into()),
+            choices: vec![],
+            usage: Some(usage.clone()),
+        },
+        ChatCompletionStreamResponse {
+            id: "chatcmpl-s2".into(),
+            object: "chat.completion.chunk".into(),
+            created: 1_700_000_002,
+            model: "m".into(),
+            system_fingerprint: Some("fp_2".into()),
+            prompt_text: Some("prompt".into()),
+            choices: vec![ChatStreamChoice {
+                index: 0,
+                delta: ChatMessageDelta {
+                    role: Some("assistant".into()),
+                    content: Some("Hello".into()),
+                    tool_calls: Some(vec![ToolCallDelta {
+                        index: 0,
+                        id: Some("call_1".into()),
+                        tool_type: Some("function".into()),
+                        function: Some(FunctionCallDelta {
+                            name: Some("weather".into()),
+                            arguments: Some(r#"{"city":"Boston"}"#.into()),
+                        }),
+                    }]),
+                    reasoning_content: Some("step".into()),
+                },
+                logprobs: Some(ChatLogProbs::Raw(json!({"tokens": ["Hello"]}))),
+                finish_reason: Some("stop".into()),
+                matched_stop: Some(json!(2)),
+            }],
+            usage: Some(usage.clone()),
+        },
+        ChatCompletionStreamResponse {
+            id: "chatcmpl-s3".into(),
+            object: "chat.completion.chunk".into(),
+            created: 1_700_000_003,
+            model: "m".into(),
+            system_fingerprint: None,
+            prompt_text: None,
+            choices: vec![
+                ChatStreamChoice {
+                    index: 0,
+                    delta: ChatMessageDelta {
+                        role: None,
+                        content: Some("Hi".into()),
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs_prod),
+                    finish_reason: None,
+                    matched_stop: None,
+                },
+                ChatStreamChoice {
+                    index: 1,
+                    delta: ChatMessageDelta {
+                        role: None,
+                        content: None,
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs_empty),
+                    finish_reason: None,
+                    matched_stop: None,
+                },
+                ChatStreamChoice {
+                    index: 2,
+                    delta: ChatMessageDelta {
+                        role: None,
+                        content: Some("No".into()),
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs),
+                    finish_reason: None,
+                    matched_stop: None,
+                },
+            ],
+            usage: Some(usage),
+        },
+    ];
+
+    for chunk in &chunks {
+        let derived = mirror_stream(chunk);
+        assert_eq!(
+            serde_json::to_string(chunk).unwrap(),
+            serde_json::to_string(&derived).unwrap()
+        );
+        for hr in [true, false] {
+            assert_eq!(record(chunk, hr), record(&derived, hr), "hr={hr}");
+        }
+    }
+}
+
 #[cfg(feature = "axum")]
 #[test]
 fn chat_message_direct_by_kind_matches_derived_across_all_roles_and_edges() {
@@ -1479,4 +2209,256 @@ fn chat_message_direct_by_kind_matches_derived_across_all_roles_and_edges() {
         );
         assert!(extract(body).is_err(), "direct unexpectedly accepted {msg}");
     }
+}
+
+#[test]
+fn chat_request_in_place_visitor_preserves_defaults_owned_keys_and_cross_loop_handoff() {
+    // Minimal re-serialization pins every field's wire default in `wire_default_chat_request`.
+    let minimal: ChatCompletionRequest =
+        serde_json::from_str(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#)
+            .expect("minimal request deserializes");
+    let min_val = serde_json::to_value(&minimal).unwrap();
+    let mut keys: Vec<&str> = min_val
+        .as_object()
+        .expect("serialized object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["logprobs", "messages", "model", "stream"]);
+    assert_eq!(min_val["logprobs"], json!(false));
+    assert_eq!(min_val["stream"], json!(false));
+
+    // Rust `Default::default()` stays distinct from wire defaults.
+    let rust_default = ChatCompletionRequest::default();
+    assert!(!rust_default.skip_special_tokens);
+    assert!(!rust_default.separate_reasoning);
+    assert!(!rust_default.stream_reasoning);
+
+    // Owned `Value` keys with an unknown key before any optional field exercise
+    // `ChatRequestKeySeed::<true>::visit_string` and `lookup_optional_or_store_owned_chat_key`.
+    let from_val: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "x_custom": 7,
+        "temperature": 0.5
+    }))
+    .expect("from_value keys deserialize through visit_string");
+    assert_eq!(from_val.model, "m");
+    assert_eq!(from_val.messages.len(), 1);
+    assert_eq!(from_val.temperature, Some(0.5));
+    assert_eq!(from_val.other.get("x_custom"), Some(&json!(7)));
+
+    // Duplicate required keys crossing from the fast loop into `finish_chat_request_with_optional_fields`
+    // must be refused against the handed-off `seen` mask, and type errors after allocated fields still fail.
+    for (body, expected_substr) in [
+        (
+            r#"{"model":"m","stream":true,"model":"m2","messages":[{"role":"user","content":"hi"}]}"#,
+            "duplicate field `model`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1.0,"model":"m2"}"#,
+            "duplicate field `model`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1.0,"messages":[]}"#,
+            "duplicate field `messages`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":"hot"}"#,
+            "invalid type",
+        ),
+    ] {
+        let err = serde_json::from_str::<ChatCompletionRequest>(body)
+            .expect_err("invalid input must error");
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected `{expected_substr}` in `{err}` for `{body}`"
+        );
+    }
+}
+
+#[test]
+fn chat_cross_parameter_rules_ordering_tool_choice_and_profiles() {
+    let parse_validate = |body: Value| {
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.normalize();
+        req.validate()
+    };
+
+    let code_of = |body: Value| -> (String, Option<String>) {
+        let errs = parse_validate(body).unwrap_err();
+        let err = &errs.field_errors()["__all__"][0];
+        let field = err
+            .params
+            .get("field")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        (err.code.to_string(), field)
+    };
+
+    for (key, value) in [("regex", "[a-z]+"), ("ebnf", "root ::= \"a\"")] {
+        let mut body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        body[key] = json!(value);
+        assert!(parse_validate(body).is_ok(), "a lone {key} is accepted");
+    }
+
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "regex": "[a-z]+",
+            "ebnf": "root ::= \"a\""
+        })),
+        ("multiple_constraints".to_string(), Some("ebnf".to_string()))
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "regex": "[a-z]+",
+            "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}
+        })),
+        (
+            "regex_conflicts_with_json".to_string(),
+            Some("regex".to_string())
+        )
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "ebnf": "root ::= \"a\"",
+            "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}
+        })),
+        (
+            "ebnf_conflicts_with_json".to_string(),
+            Some("ebnf".to_string())
+        )
+    );
+
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "", "parameters": 123}}],
+            "tool_choice": {"type": "function", "function": {"name": "missing"}}
+        })),
+        (
+            "empty_string".to_string(),
+            Some("tools[0].function.name".to_string())
+        )
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": 123}}],
+            "tool_choice": {"type": "function", "function": {"name": "missing"}}
+        })),
+        (
+            "tool_choice_function_not_found".to_string(),
+            Some("tool_choice".to_string())
+        )
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": 123}}],
+            "tool_choice": "auto"
+        })),
+        (
+            "invalid_type".to_string(),
+            Some("tools[0].function.parameters".to_string())
+        )
+    );
+
+    let normalized = |body: Value| {
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.normalize();
+        serde_json::to_value(&req).unwrap()
+    };
+    let user = json!([{"role": "user", "content": "hi"}]);
+    let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+    assert_eq!(
+        normalized(json!({"model": "m", "messages": user, "tools": tools}))["tool_choice"],
+        "auto",
+        "non-empty tools default tool_choice to auto"
+    );
+    assert_eq!(
+        normalized(json!({"model": "m", "messages": user, "tools": []}))["tool_choice"],
+        "none",
+        "empty tools default tool_choice to none"
+    );
+    assert!(
+        normalized(json!({"model": "m", "messages": user}))
+            .get("tool_choice")
+            .is_none(),
+        "absent tools leave tool_choice unset"
+    );
+
+    for choice in ["none", "auto"] {
+        parse_validate(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": choice
+        }))
+        .unwrap();
+    }
+    assert_eq!(
+        code_of(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": "required"
+        })),
+        (
+            "tool_choice_requires_tools".to_string(),
+            Some("tool_choice".to_string())
+        )
+    );
+
+    for (model, expects_ok) in [
+        ("MiniMax-M3", true),
+        ("m", false),
+        ("gpt-4o", false),
+        ("kimi-k3", false),
+        ("glm-5.3-flash", false),
+        ("deepseek-v4-pro", false),
+    ] {
+        let res = parse_validate(json!({
+            "model": model,
+            "messages": [{"role": "root", "content": "top"}, {"role": "user", "content": "hi"}]
+        }));
+        assert_eq!(res.is_ok(), expects_ok, "root message under {model}");
+        if !expects_ok {
+            assert_eq!(
+                res.unwrap_err().field_errors()["__all__"][0].code,
+                "invalid_role"
+            );
+        }
+    }
+
+    assert_eq!(
+        code_of(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 10,
+            "max_completion_tokens": 20
+        }))
+        .0,
+        "invalid_parameter_combination"
+    );
+    assert_eq!(
+        code_of(json!({
+            "model": "deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"thinking": "yes"}
+        }))
+        .0,
+        "invalid_thinking_override"
+    );
 }
