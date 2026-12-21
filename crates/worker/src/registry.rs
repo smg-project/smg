@@ -345,6 +345,8 @@ struct TransitionTestHooks {
     #[cfg(test)]
     before_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
+    after_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
 
@@ -2538,15 +2540,19 @@ impl<G: Generation> WorkerRegistry<G> {
         // load publish that sees the handle must find all of its models.
         self.worker_origins.insert(worker_id.clone(), origin);
         self.record_registered_models(&worker, model_ids.iter().map(String::as_str));
+        // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
+        // builds then, and a still-retired address hands out no-op ones.
+        Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         if let Some(old) = &left {
             if !Arc::ptr_eq(old, &worker) {
                 self.forget_registered_models(old);
             }
         }
+        #[cfg(test)]
+        self.pause_at_hook(|h| &mut h.after_worker_insert);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
-        Metrics::worker_registered(worker.url());
         worker.publish_series();
         worker.republish_state();
         self.pool_sizes.entered(worker.as_ref());
