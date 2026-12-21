@@ -2082,18 +2082,28 @@ impl Column {
     }
 
     pub(super) fn deepest_among(&self, places: Option<&[u32]>) -> u32 {
-        let (true, Some(places)) = (self.shown, places) else {
-            return if self.shown { self.deepest } else { 0 };
+        if !self.shown || self.deepest == 0 {
+            return 0;
+        }
+        let Some(places) = places else {
+            return self.deepest;
         };
-        self.wrote.iter().fold(0, |best, &r| {
-            let e = self.entries[r as usize];
-            let d = e.overlap_blocks.max(e.predicted_blocks);
-            if d > best && places.binary_search(&r).is_ok() {
-                d
-            } else {
-                best
+        let mut best = 0;
+        let check = places.len() > self.wrote.len();
+        let rows = if check { self.wrote.as_slice() } else { places };
+        for &r in rows {
+            let d = self
+                .entries
+                .get(r as usize)
+                .map_or(0, |e| e.overlap_blocks.max(e.predicted_blocks));
+            if d > best && (!check || places.binary_search(&r).is_ok()) {
+                best = d;
+                if best == self.deepest {
+                    break;
+                }
             }
-        })
+        }
+        best
     }
 
     pub(super) fn rest(&mut self) {

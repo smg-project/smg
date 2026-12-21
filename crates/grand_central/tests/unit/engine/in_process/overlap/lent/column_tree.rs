@@ -429,6 +429,11 @@ fn a_request_asked_alone_at_a_sides_phase_walks_the_tree_the_pairs_side_walks() 
             |rows, decided| {
                 seen = held(rows.rows());
                 assert_eq!(rows.deepest_among(None), 4);
+                assert_eq!(rows.deepest_among(Some(&[])), 0);
+                assert_eq!(rows.deepest_among(Some(&[0])), 0);
+                assert_eq!(rows.deepest_among(Some(&[1])), 4);
+                assert_eq!(rows.deepest_among(Some(&[0, 2])), 0);
+                assert_eq!(rows.deepest_among(Some(&[0, 1, 2])), 4);
                 *decided = Some(picked(2, bed.ids[2]));
             },
         );

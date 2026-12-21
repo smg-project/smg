@@ -1714,7 +1714,6 @@ impl PolicySpec {
             holds_requests: catalog.holds_requests(),
             states_tenants: stated.tenants,
             sizes_by_estimate: cfg!(feature = "in-process"),
-            asks_by_frames: catalog.states_places_by_frames(),
             answers_refusal_blocks: catalog.answers_refusal_blocks(),
             counts_worker_load: catalog.counts_worker_load(),
         };

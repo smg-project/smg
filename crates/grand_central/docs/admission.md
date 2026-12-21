@@ -178,9 +178,9 @@ There a send to a holder counts the prompt left to prefill, and that profile's s
 
 **A metric of a load limit, `sent.uncached_tokens`.**
 A load limit of the `single` role reads it, in a host's own process and at a controller: [Build order](#build-order), pieces 12 and 13.
-A load limit of the `prefill` or `decode` role reads it in a host's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
+A load limit of the `prefill` or `decode` role reads it in a host's own process and at a controller, where bindings of the plans `pd-pair` and `epd` alone name its admission.
 An admission that a `single` binding names too keeps the rule of the `single` role.
-Those two roles at a controller are still to come: every other load limit refuses the name, a load limit of the encoders among them.
+Every other load limit refuses the name, a load limit of the encoders among them.
 
 - A load limit that reads it counts a send at its tokens less what the picked worker holds.
   That is the credit's own rule, with its two bounds: never under the floor, never over the whole prompt.
@@ -2695,7 +2695,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
 
     The field stands beside an `enforce` admission that states a load limit: a ticket keeps the depth its request's lookup read, and the call at its turn matches by it.
     It stands beside `override: allowed` too: for a request that names its profile, the lookup of its binding takes the call's one estimate, and the placing states that count.
-    A controller takes it on a `single` binding alone, by piece 13.
+    A controller takes it on `single`, `pd-pair` and `epd` bindings, by piece 13.
 
 12. **A load limit's new metric**, with a request's part by the estimate and its bench cells.
     A held band's request takes its step inside its binding's naming.
@@ -2708,11 +2708,11 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
 
-    Built so far: the metric on a load limit of the `single` role, with a request's part at its estimate by the controller's own index of cache events.
+    Built so far: the metric on a load limit of the `single`, `prefill` and `decode` roles, with a request's part at its estimate by the controller's own index of cache events.
     The cases are the controller's own, over frames that hash tokens, and one of the gateway's: a generation over gRPC, under `count-only`.
 
-    Built too: the match on a `single` binding, by the same index over the controller's own list.
-    No frame carries an estimate: the controller takes it where it decides a single request's frame.
+    Built too: the match on `single`, `pd-pair` and `epd` bindings, by the same index over the controller's own list (and over the prefill list for pairs and encode requests, whose later decode reuses the first call's count).
+    No frame carries an estimate: the controller takes it where it decides a request's frame.
     A held request's ticket keeps that count, and the ask at its turn matches by it.
     One case of the gateway runs the match under a controller: a generation over gRPC, on a `single` binding.
 
@@ -2720,7 +2720,6 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
     So a controller refuses `override: allowed` on a binding that matches by the estimate, and on a later one that can take the same request.
     If two such bindings read different key sources through their sessions rules, the controller refuses the later binding at `bindings[N].sessions`.
     It also refuses profiles that read the ring by different rules or where only one reads a ring.
-    It refuses the match on a `pd-pair` or an `epd` binding.
 
     A prompt over a binding's `max` can find no binding where its frame is made, unless a later binding takes every request left.
     Such a frame states no key and no ring place.

@@ -392,7 +392,7 @@ impl InProcess {
             WorkerLists::Single(_) => Phase::Single,
             _ => Phase::Prefill,
         };
-        let (admission, every, _) = engine.admission_for(request.model, phase)?;
+        let (admission, every, ..) = engine.admission_for(request.model, phase)?;
         let wait = engine.admitted()?.held_wait(admission, request.band())?;
         every.then_some((admission, wait))
     }

@@ -184,7 +184,6 @@ pub(super) struct Host {
     /// The build's flag, not a stage registry's: a build without the engine over worker lists sizes
     /// none.
     pub(super) sizes_by_estimate: bool,
-    pub(super) asks_by_frames: bool,
     pub(super) answers_refusal_blocks: bool,
     pub(super) counts_worker_load: bool,
 }

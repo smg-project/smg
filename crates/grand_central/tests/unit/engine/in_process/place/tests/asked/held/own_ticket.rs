@@ -148,6 +148,33 @@ async fn a_first_ask_of_a_model_whose_bindings_differ_is_decided_by_the_host() {
     assert!(host.decided_itself(&placement));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_first_ask_whose_conditional_bindings_all_name_one_admission_waits_on_the_hosts_own_ticket(
+) {
+    let mut document = admitting("enforce");
+    let mut short = document.bindings[0].clone();
+    short.matcher.prompt_tokens = Some(Bounds {
+        min: None,
+        max: Some(4095),
+    });
+    document.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(4096),
+        max: None,
+    });
+    document.bindings.insert(0, short);
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holds(document), 2, &peer);
+    let request = host.request();
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked_beside(&mut peer, &request, busy, None).await;
+    let answered = asked.place(&request).map(|_| ());
+    let Err(Unplaced::Held(ticket)) = answered else {
+        panic!("every binding names the admission, so a busy controller must hold: {answered:?}");
+    };
+    assert_ne!(ticket.id & LeaseId::OWN, 0, "a number of the host's own");
+}
+
 #[test]
 fn the_word_on_the_hosts_own_ticket_follows_the_document_in_force() {
     let engine = holding(true);
