@@ -30,7 +30,7 @@ use minijinja::{
     },
     syntax::SyntaxConfig,
     value::{Enumerator, Kwargs, Object, ObjectExt, ObjectRepr, ValueKind},
-    Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
+    AutoEscape, Environment, Error as MinijinjaError, ErrorKind, Output, State, Template, Value,
 };
 use rustc_hash::FxHashSet;
 use serde::Serialize;
@@ -3765,7 +3765,7 @@ fn build_environment_with_lowered(
     // like ensure_ascii, separators, and sort_keys that HuggingFace templates use
     env.add_filter("tojson", tojson_filter);
     if was_lowered {
-        use minijinja::{AutoEscape, UndefinedBehavior};
+        use minijinja::UndefinedBehavior;
         debug_assert_eq!(env.undefined_behavior(), UndefinedBehavior::Lenient);
         debug_assert!(env
             .get_template("chat")
@@ -4478,6 +4478,11 @@ fn python_formatter(
     state: &State,
     value: &Value,
 ) -> std::result::Result<(), MinijinjaError> {
+    if matches!(state.auto_escape(), AutoEscape::None) {
+        if let Some(s) = value.as_str() {
+            return out.write_str(s).map_err(MinijinjaError::from);
+        }
+    }
     if spelled_by_python(value) {
         write_python_repr(out, value).map_err(|_| repr_control_escape_error())
     } else {
