@@ -4707,9 +4707,14 @@ impl<const C: usize> BandedPasses<'_, C> {
         rows.saturating_add(PIL_WIDTH_ROWS - 1).min(self.in_h)
     }
 
-    fn rows(&self, y0: usize, mut out: &mut [u8]) {
+    fn rows(&self, y0: usize, mut out: &mut [u8], shared_mid: Option<&mut Vec<u8>>) {
         let row_len = self.out_w * C;
-        let mut mid = self.buffers.band(|| self.band_rows() * row_len);
+        let mut owned = if shared_mid.is_none() {
+            self.buffers.band(|| self.band_rows() * row_len)
+        } else {
+            Vec::new()
+        };
+        let mid = shared_mid.unwrap_or(&mut owned);
         let mut scratch = BandScratch::default();
         let (mut mid_start, mut mid_end) = (0, 0);
         let mut y = y0;
@@ -4736,7 +4741,10 @@ impl<const C: usize> BandedPasses<'_, C> {
                     0,
                 );
             }
-            mid.resize((stop - start) * row_len, 0);
+            let needed = (stop - start) * row_len;
+            if mid.len() < needed {
+                mid.resize(needed, 0);
+            }
             if kept < stop {
                 self.width_pass.rows::<C>(
                     self.src,
@@ -4744,29 +4752,29 @@ impl<const C: usize> BandedPasses<'_, C> {
                     self.in_w,
                     self.out_w,
                     kept,
-                    &mut mid[(kept - start) * row_len..],
+                    &mut mid[(kept - start) * row_len..needed],
                     &mut scratch,
                 );
             }
             (mid_start, mid_end) = (start, stop);
             let (band, rest) = out.split_at_mut((y1 - y) * row_len);
             self.height_pass
-                .rows(&mid, mid_start, self.height, row_len, y, band);
+                .rows(&mid[..needed], mid_start, self.height, row_len, y, band);
             out = rest;
             y = y1;
         }
-        self.buffers.release(mid);
+        if owned.capacity() > 0 {
+            self.buffers.release(owned);
+        }
     }
 }
 
 /// The width pass runs first and rounds to bytes before the height pass, as Pillow and torch do.
 fn pil_resample_both_into<const C: usize>(
     src: &[u8],
-    (in_w, in_h): (usize, usize),
-    (out_w, out_h): (usize, usize),
+    ((in_w, in_h), (out_w, out_h)): ((usize, usize), (usize, usize)),
     (width, width_pass, height): (&FixedKernel, &WidthPass, &FixedKernel),
-    band_bytes: usize,
-    buffers: Buffers,
+    (band_bytes, buffers, mid): (usize, Buffers, Option<&mut Vec<u8>>),
     out: &mut [u8],
 ) {
     let row_len = out_w * C;
@@ -4784,7 +4792,7 @@ fn pil_resample_both_into<const C: usize>(
     };
     let tasks = par_threads(out.len(), out_h);
     if tasks <= 1 {
-        passes.rows(0, out);
+        passes.rows(0, out, mid);
         return;
     }
     let band_rows = out_h.div_ceil(tasks);
@@ -4796,7 +4804,7 @@ fn pil_resample_both_into<const C: usize>(
             let (band, tail) = rest.split_at_mut(n * row_len);
             rest = tail;
             let start = y0;
-            scope.spawn(move |_| passes.rows(start, band));
+            scope.spawn(move |_| passes.rows(start, band, None));
             y0 += n;
         }
     });
@@ -5173,6 +5181,18 @@ impl ResampleKernels {
         buffers: Buffers,
         out: &mut [u8],
     ) {
+        self.resample_into_with_mid::<C>(data, (in_w, in_h), (out_w, out_h), buffers, None, out);
+    }
+
+    fn resample_into_with_mid<const C: usize>(
+        &self,
+        data: &[u8],
+        (in_w, in_h): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        buffers: Buffers,
+        mid: Option<&mut Vec<u8>>,
+        out: &mut [u8],
+    ) {
         match (&self.width, &self.height) {
             (None, None) => out.copy_from_slice(data),
             (None, Some(height)) => pil_resample_vertical_into::<C>(data, out_h, in_w, height, out),
@@ -5181,11 +5201,9 @@ impl ResampleKernels {
             }
             (Some((width, pass)), Some(height)) => pil_resample_both_into::<C>(
                 data,
-                (in_w, in_h),
-                (out_w, out_h),
+                ((in_w, in_h), (out_w, out_h)),
                 (width, pass, height),
-                PIL_BAND_BYTES,
-                buffers,
+                (PIL_BAND_BYTES, buffers, mid),
                 out,
             ),
         }
@@ -5500,6 +5518,104 @@ pub fn resize_bicubic_torch_aa_rgb(
     })
 }
 
+/// Clip-local scratch reused across frames of a [`ClipBicubic`] resize (nothing kept after drop).
+/// Reuses `mid` only when `par_threads` gives the resize one task; a resize split across pool
+/// threads takes a fresh band buffer per task.
+#[derive(Default)]
+pub(crate) struct ClipResizeScratch {
+    mid: Vec<u8>,
+    slots: Vec<Vec<u8>>,
+}
+
+impl ClipResizeScratch {
+    /// Resizes `data` into caller-owned `out`, reusing `self.mid` when `par_threads <= 1`.
+    pub(crate) fn resize_into(
+        &mut self,
+        kernels: &ClipBicubic,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        out: &mut [u8],
+    ) -> bool {
+        let Some(expected_out) = kernels.checked_lens(width, height, data.len()) else {
+            return false;
+        };
+        if out.len() != expected_out {
+            return false;
+        }
+        kernels.kernels.resample_into_with_mid::<3>(
+            data,
+            kernels.source,
+            kernels.target,
+            Buffers::Fresh,
+            Some(&mut self.mid),
+            out,
+        );
+        true
+    }
+
+    /// Resizes `data` into `self.slots[slot_idx]`, reusing prior slot storage (and `self.mid`
+    /// when `par_threads <= 1`).
+    pub(crate) fn resize_slot(
+        &mut self,
+        kernels: &ClipBicubic,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        slot_idx: usize,
+    ) -> std::result::Result<bool, std::collections::TryReserveError> {
+        let Some(expected_out) = kernels.checked_lens(width, height, data.len()) else {
+            return Ok(false);
+        };
+        if slot_idx >= self.slots.len() {
+            self.slots.try_reserve(slot_idx + 1 - self.slots.len())?;
+            self.slots.resize_with(slot_idx + 1, Vec::new);
+        }
+        let slot = &mut self.slots[slot_idx];
+        if slot.len() < expected_out {
+            slot.try_reserve_exact(expected_out - slot.len())?;
+            slot.resize(expected_out, 0);
+        } else {
+            slot.truncate(expected_out);
+        }
+        kernels.kernels.resample_into_with_mid::<3>(
+            data,
+            kernels.source,
+            kernels.target,
+            Buffers::Fresh,
+            Some(&mut self.mid),
+            slot,
+        );
+        Ok(true)
+    }
+
+    /// Borrow a previously filled output slot.
+    pub(crate) fn slot(&self, slot_idx: usize) -> &[u8] {
+        &self.slots[slot_idx]
+    }
+
+    /// Drops cached output slots at or past `keep` and releases `self.mid` before a fallback;
+    /// callers holding `slot(i)` indices must keep `keep` above every live index.
+    pub(crate) fn drop_slots_from(&mut self, keep: usize) {
+        self.slots.truncate(keep);
+        self.mid = Vec::new();
+    }
+
+    /// Resizes `data` into slot `0`, propagating reservation errors to callers.
+    pub(crate) fn resize(
+        &mut self,
+        kernels: &ClipBicubic,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) -> std::result::Result<Option<&[u8]>, std::collections::TryReserveError> {
+        if !self.resize_slot(kernels, width, height, data, 0)? {
+            return Ok(None);
+        }
+        Ok(Some(self.slot(0)))
+    }
+}
+
 pub(crate) struct ClipBicubic {
     source: (usize, usize),
     target: (usize, usize),
@@ -5570,17 +5686,25 @@ impl ClipBicubic {
         (width as usize, height as usize) == self.source
     }
 
+    pub(crate) fn takes_to(&self, source: (u32, u32), target: (u32, u32)) -> bool {
+        (source.0 as usize, source.1 as usize) == self.source
+            && (target.0 as usize, target.1 as usize) == self.target
+    }
+
+    fn checked_lens(&self, width: u32, height: u32, data_len: usize) -> Option<usize> {
+        let ((in_w, in_h), (out_w, out_h)) = (self.source, self.target);
+        let expected_in = in_w.checked_mul(in_h)?.checked_mul(3)?;
+        let expected_out = out_w.checked_mul(out_h)?.checked_mul(3)?;
+        (self.takes(width, height) && data_len == expected_in).then_some(expected_out)
+    }
+
     /// Resizes `data` (`width` x `height` RGB) directly into `out` (`target` RGB
     /// bytes, overwritten whole), returning `false` on a size or length mismatch.
     pub(crate) fn resize_into(&self, width: u32, height: u32, data: &[u8], out: &mut [u8]) -> bool {
-        let ((in_w, in_h), (out_w, out_h)) = (self.source, self.target);
-        let Some(expected_in) = in_w.checked_mul(in_h).and_then(|p| p.checked_mul(3)) else {
+        let Some(expected_out) = self.checked_lens(width, height, data.len()) else {
             return false;
         };
-        let Some(expected_out) = out_w.checked_mul(out_h).and_then(|p| p.checked_mul(3)) else {
-            return false;
-        };
-        if !self.takes(width, height) || data.len() != expected_in || out.len() != expected_out {
+        if out.len() != expected_out {
             return false;
         }
         self.kernels
@@ -10376,11 +10500,9 @@ mod tests {
         let width = (width, &WidthPass::new::<C>(width), height);
         pil_resample_both_into::<C>(
             src,
-            (in_w, in_h),
-            (out_w, out_h),
+            ((in_w, in_h), (out_w, out_h)),
             width,
-            band_bytes,
-            buffers,
+            (band_bytes, buffers, None),
             &mut out,
         );
         out
@@ -13883,6 +14005,290 @@ mod tests {
             same.as_raw(),
             translucent.as_raw(),
             "an unchanged size is a copy of the input"
+        );
+    }
+
+    #[test]
+    fn clip_resize_scratch_poisoned_mid_and_out_match_fresh_across_family_and_200_random_ratios() {
+        let mut scratch = ClipResizeScratch {
+            mid: vec![0xA5_u8; 2 << 20],
+            slots: vec![vec![0xA5_u8; 2 << 20], vec![0xA5_u8; 2 << 20]],
+        };
+        let make_src = |w: u32, h: u32, seed: usize| -> Vec<u8> {
+            (0..w as usize * h as usize * 3)
+                .map(|i| ((i * 29 + seed * 73 + 11) % 251) as u8)
+                .collect()
+        };
+        let family_ratios = [
+            ((640_u32, 360_u32), (448_u32, 252_u32), false),
+            ((1920, 1080), (784, 448), false),
+            ((640, 360), (384, 384), false),
+            ((640, 360), (504, 504), false),
+            ((640, 360), (280, 280), true),
+            ((640, 360), (336, 336), true),
+            ((640, 360), (448, 256), false),
+            ((65, 17), (17, 1), false),
+            ((17, 1), (65, 3), true),
+        ];
+        let mut cases = family_ratios.to_vec();
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let odd_widths = [1_u32, 3, 5, 7, 9, 15, 17, 19, 31, 33, 47, 63, 65, 97];
+        for idx in 0..200_usize {
+            let in_w = if idx % 3 == 0 {
+                odd_widths[(next() as usize) % odd_widths.len()]
+            } else {
+                1 + (next() as u32) % 96
+            };
+            let in_h = if idx % 7 == 0 {
+                1 + (next() as u32) % 3
+            } else {
+                1 + (next() as u32) % 64
+            };
+            let out_w = if idx % 2 == 0 {
+                odd_widths[(next() as usize) % odd_widths.len()]
+            } else {
+                1 + (next() as u32) % 96
+            };
+            let out_h = if idx % 5 == 0 {
+                1 + (next() as u32) % 3
+            } else {
+                1 + (next() as u32) % 64
+            };
+            if (in_w, in_h) == (out_w, out_h) {
+                cases.push(((in_w, in_h), (out_w + 1, out_h), idx % 4 == 0));
+            } else {
+                cases.push(((in_w, in_h), (out_w, out_h), idx % 4 == 0));
+            }
+        }
+        let mut tested = 0_usize;
+        for (i, &(source, target, lanczos)) in cases.iter().enumerate() {
+            let kernels = if lanczos {
+                ClipBicubic::torch_aa_lanczos(2, source, target)
+            } else {
+                ClipBicubic::torch_aa(2, source, target)
+            };
+            let Some(kernels) = kernels else {
+                continue;
+            };
+            tested += 1;
+            let src = make_src(source.0, source.1, i);
+            let src2 = make_src(source.0, source.1, i + 1000);
+            let want = kernels.resize(source.0, source.1, &src).unwrap_or_else(|| {
+                panic!("fresh case {i} {source:?}->{target:?} lanczos={lanczos}")
+            });
+            let want2 = kernels
+                .resize(source.0, source.1, &src2)
+                .unwrap_or_else(|| {
+                    panic!("fresh2 case {i} {source:?}->{target:?} lanczos={lanczos}")
+                });
+            scratch.mid.fill(0xA5);
+            for slot in &mut scratch.slots {
+                slot.fill(0xA5);
+            }
+            let got0 = scratch
+                .resize(&kernels, source.0, source.1, &src)
+                .unwrap_or_else(|e| {
+                    panic!("reserve0 case {i} {source:?}->{target:?} lanczos={lanczos}: {e}")
+                })
+                .unwrap_or_else(|| {
+                    panic!("resize0 case {i} {source:?}->{target:?} lanczos={lanczos}")
+                });
+            assert_eq!(
+                got0,
+                want.as_slice(),
+                "slot0 case {i} {source:?}->{target:?} lanczos={lanczos}"
+            );
+            let ok1 = scratch
+                .resize_slot(&kernels, source.0, source.1, &src2, 1)
+                .unwrap_or_else(|e| {
+                    panic!("reserve1 case {i} {source:?}->{target:?} lanczos={lanczos}: {e}")
+                });
+            assert!(
+                ok1,
+                "resize1 case {i} {source:?}->{target:?} lanczos={lanczos}"
+            );
+            assert_eq!(
+                scratch.slot(0),
+                want.as_slice(),
+                "slot0 intact after slot1 case {i} {source:?}->{target:?} lanczos={lanczos}"
+            );
+            assert_eq!(
+                scratch.slot(1),
+                want2.as_slice(),
+                "slot1 case {i} {source:?}->{target:?} lanczos={lanczos}"
+            );
+
+            // A 1-row band exercises the narrowest mid slice where stale trailing bytes would leak.
+            if source.0 != target.0 && source.1 != target.1 && i < 20 {
+                let mut band_out = vec![0xA5_u8; want.len()];
+                let mut mid = vec![0xA5_u8; want.len().max(1024)];
+                let width = kernels.kernels.width.as_ref().expect("width");
+                let height = kernels.kernels.height.as_ref().expect("height");
+                pil_resample_both_into::<3>(
+                    &src,
+                    (
+                        (source.0 as usize, source.1 as usize),
+                        (target.0 as usize, target.1 as usize),
+                    ),
+                    (&width.0, &width.1, height),
+                    (target.0 as usize * 3, Buffers::Fresh, Some(&mut mid)),
+                    &mut band_out,
+                );
+                assert_eq!(
+                    band_out, want,
+                    "1-row band case {i} {source:?}->{target:?} lanczos={lanczos}"
+                );
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        assert!(tested >= 200, "expected >= 200 tested ratios, got {tested}");
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(
+            tested, 0,
+            "off x86-64 ClipBicubic::torch_aa* returns None, got {tested}"
+        );
+    }
+
+    #[test]
+    fn clip_resize_scratch_refuses_wrapping_and_mismatched_sizes_without_allocating() {
+        let Some(kernels) = ClipBicubic::torch_aa(2, (32, 24), (16, 16)) else {
+            return;
+        };
+        let mut scratch = ClipResizeScratch::default();
+        for (w, h, len) in [
+            (3_070_130_189_u32, 2_002_818_875_u32, 509_usize),
+            (65_536, 65_536, 0),
+            (37_838, 37_838, 175_436),
+            (32, 24, 32 * 24 * 3 - 3),
+        ] {
+            let buf = vec![7_u8; len];
+            assert!(
+                scratch.resize(&kernels, w, h, &buf).unwrap().is_none(),
+                "{w}x{h} len={len}: expected None"
+            );
+            assert_eq!(
+                scratch.mid.capacity(),
+                0,
+                "{w}x{h} len={len}: mid must stay unallocated"
+            );
+            assert!(
+                scratch.slots.is_empty(),
+                "{w}x{h} len={len}: slots must stay empty"
+            );
+        }
+        let good = vec![9_u8; 32 * 24 * 3];
+        let expected_out = 16 * 16 * 3;
+        for out_len in [0_usize, expected_out - 1, expected_out + 1] {
+            let mut out = vec![0x5A_u8; out_len];
+            assert!(
+                !scratch.resize_into(&kernels, 32, 24, &good, &mut out),
+                "out_len={out_len} (expected {expected_out}): resize_into must return false"
+            );
+            assert_eq!(
+                scratch.mid.capacity(),
+                0,
+                "out_len={out_len}: mid must stay unallocated"
+            );
+            assert!(
+                out.iter().all(|&b| b == 0x5A),
+                "out_len={out_len}: out must stay untouched"
+            );
+        }
+        // Mixed-size fallback drops unused slots from `keep` on and frees `mid`; poisoned reused slots match fresh.
+        let fresh_a = kernels.resize(32, 24, &good).expect("fresh a");
+        assert!(scratch.resize_slot(&kernels, 32, 24, &good, 0).unwrap());
+        assert!(scratch.resize_slot(&kernels, 32, 24, &good, 1).unwrap());
+        assert_eq!(scratch.slots.len(), 2);
+        scratch.slots[1].fill(0xA5);
+        scratch.drop_slots_from(1);
+        assert_eq!(scratch.slots.len(), 1);
+        assert_eq!(scratch.mid.capacity(), 0);
+        assert_eq!(scratch.slot(0), fresh_a.as_slice());
+        scratch.slots[0].fill(0xA5);
+        assert!(scratch.resize_slot(&kernels, 32, 24, &good, 0).unwrap());
+        assert_eq!(scratch.slot(0), fresh_a.as_slice());
+        scratch.drop_slots_from(0);
+        assert!(scratch.slots.is_empty());
+        assert_eq!(scratch.mid.capacity(), 0);
+    }
+
+    #[test]
+    fn clip_resize_scratch_outer_slot_reserve_refusal_keeps_scratch_intact() {
+        let kernels = ClipBicubic::pil(2, (32, 24), (16, 16)).expect("pil");
+        let good = vec![9_u8; 32 * 24 * 3];
+        let fresh = kernels.resize(32, 24, &good).expect("fresh");
+        let good2 = vec![42_u8; 32 * 24 * 3];
+        let fresh2 = kernels.resize(32, 24, &good2).expect("fresh2");
+
+        let mut empty = ClipResizeScratch::default();
+        assert!(
+            empty
+                .resize_slot(&kernels, 32, 24, &good, usize::MAX / 2)
+                .is_err(),
+            "empty scratch outer slot refusal must return Err"
+        );
+        assert!(empty.slots.is_empty());
+        assert_eq!(empty.slots.capacity(), 0);
+        assert!(empty.resize_slot(&kernels, 32, 24, &good, 0).unwrap());
+        assert_eq!(empty.slots.len(), 1);
+        assert_eq!(empty.slot(0), fresh.as_slice());
+
+        let mut scratch = ClipResizeScratch::default();
+        assert!(scratch.resize_slot(&kernels, 32, 24, &good, 0).unwrap());
+        assert_eq!(scratch.slots.len(), 1);
+        let slot0_ptr = scratch.slot(0).as_ptr();
+        let slot0_cap = scratch.slots[0].capacity();
+        assert!(
+            scratch
+                .resize_slot(&kernels, 32, 24, &good, usize::MAX / 2)
+                .is_err(),
+            "unmet outer slot reservation must return Err"
+        );
+        assert_eq!(scratch.slots.len(), 1);
+        assert_eq!(scratch.slot(0), fresh.as_slice());
+        assert_eq!(scratch.slot(0).as_ptr(), slot0_ptr);
+        assert_eq!(scratch.slots[0].capacity(), slot0_cap);
+        assert!(scratch.resize_slot(&kernels, 32, 24, &good2, 0).unwrap());
+        assert_eq!(scratch.slot(0), fresh2.as_slice());
+        assert_eq!(
+            scratch.slot(0).as_ptr(),
+            slot0_ptr,
+            "slot 0 must reuse its buffer after refusal"
+        );
+        assert_eq!(scratch.slots[0].capacity(), slot0_cap);
+        assert!(scratch.resize_slot(&kernels, 32, 24, &good, 1).unwrap());
+        assert_eq!(scratch.slots.len(), 2);
+        assert_eq!(scratch.slot(1), fresh.as_slice());
+
+        let mut grown = ClipResizeScratch {
+            slots: Vec::with_capacity(6),
+            ..ClipResizeScratch::default()
+        };
+        let cap_at_5 = grown.slots.capacity();
+        assert!(
+            (6..10).contains(&cap_at_5),
+            "expected cap in [6, 10) from with_capacity(6), got {cap_at_5}"
+        );
+        for idx in 0..5 {
+            assert!(grown.resize_slot(&kernels, 32, 24, &good, idx).unwrap());
+        }
+        assert_eq!(
+            grown.slots.capacity(),
+            cap_at_5,
+            "filling five slots inside cap 6 must not grow"
+        );
+        assert!(grown.resize_slot(&kernels, 32, 24, &good, 5).unwrap());
+        assert_eq!(grown.slots.len(), 6);
+        assert_eq!(
+            grown.slots.capacity(),
+            cap_at_5,
+            "reserving delta (1) at len=5 must not over-reserve slot_idx (5)"
         );
     }
 
