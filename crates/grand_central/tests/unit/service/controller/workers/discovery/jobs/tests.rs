@@ -840,17 +840,75 @@ async fn http2_only_engine(model: &'static str) -> (String, JoinSet<()>) {
 }
 
 #[tokio::test]
-async fn a_bare_http2_only_worker_stays_ready_through_subsequent_controller_probes() {
-    use std::time::Instant;
-
-    use smg_worker::worker::WorkerType;
-
-    use crate::service::controller::{
-        metrics::ProbeTotals, replication::standby::Lag, workers::worker_objects::Prober,
-    };
-
+async fn an_http2_only_worker_is_refused_at_registration_for_bare_and_http_urls() {
     let (url, _engine_task) = http2_only_engine("served").await;
     let bare = url.strip_prefix("http://").expect("http scheme").to_owned();
+    let (store, jobs, queue) = queue(true);
+
+    for address in [bare.as_str(), url.as_str()] {
+        let outcome = queue.submit_and_wait(found(address), WAIT).await;
+        assert!(
+            matches!(&outcome, Err(JobOutcomeError::Failed(why)) if why.contains("HTTP/1.1")),
+            "HTTP/2-only worker at {address} must be refused on HTTP/1.1 check: {outcome:?}"
+        );
+        assert!(
+            jobs.objects.told_row_under(&store, &url).is_none(),
+            "HTTP/2-only worker at {address} must write no row"
+        );
+        assert!(
+            jobs.registry.get_by_url(&url).is_none(),
+            "HTTP/2-only worker at {address} must leave no standing object"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_dual_protocol_worker_restarting_as_http1_only_recovers_and_renegotiates() {
+    use std::{
+        sync::atomic::{AtomicU8, Ordering},
+        time::Instant,
+    };
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+
+    use crate::service::controller::{replication::standby::Lag, workers::worker_objects::Prober};
+
+    const DUAL: u8 = 0;
+    const DOWN: u8 = 1;
+    const HTTP1_ONLY: u8 = 2;
+
+    let phase = Arc::new(AtomicU8::new(DUAL));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let url = format!("http://{addr}");
+    let bare = addr.to_string();
+    let server_phase = Arc::clone(&phase);
+    let mut engine_task = JoinSet::new();
+    engine_task.spawn(async move {
+        let routes = Router::new().fallback(move |request: Request| {
+            let server_phase = Arc::clone(&server_phase);
+            async move {
+                let current = server_phase.load(Ordering::Acquire);
+                if current == DOWN {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                if current == HTTP1_ONLY && request.version() == Version::HTTP_2 {
+                    return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+                }
+                match request.uri().path() {
+                    "/health" => StatusCode::OK.into_response(),
+                    "/v1/models" => Json(models_of("served")).into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let _ = axum::serve(listener, routes).await;
+    });
 
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     let lease = ElectionSettings {
@@ -886,20 +944,22 @@ async fn a_bare_http2_only_worker_stays_ready_through_subsequent_controller_prob
     )
     .expect("the two definitions");
     let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
-
-    let mut spec = WorkerSpec::new(&bare);
-    spec.health.check_interval_secs = Some(1);
-    spec.health.failure_threshold = Some(1);
-    let job = WorkerJob::Add {
-        spec: Box::new(spec),
-        mode: WorkerRegistrationMode::Upsert,
-        asker: WorkerJobAsker::Discovery,
-        expected_pool_tls_digest: None,
+    let add_job = || {
+        let mut spec = WorkerSpec::new(&bare);
+        spec.health.check_interval_secs = Some(1);
+        spec.health.failure_threshold = Some(1);
+        spec.health.success_threshold = Some(1);
+        WorkerJob::Add {
+            spec: Box::new(spec),
+            mode: WorkerRegistrationMode::Upsert,
+            asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
+        }
     };
     queue
-        .submit_and_wait(job, WAIT)
+        .submit_and_wait(add_job(), WAIT)
         .await
-        .expect("bare http2-only registration");
+        .expect("dual-protocol registration");
 
     let row = objects
         .told_row_under(&store, &url)
@@ -908,7 +968,10 @@ async fn a_bare_http2_only_worker_stays_ready_through_subsequent_controller_prob
     assert_eq!(row.facts.http_version, HttpVersion::Http2);
 
     let (_heard, lag) = Lag::new(Duration::from_secs(1));
-    let prober = Arc::new(Prober::new(Arc::clone(&workers), elector.fence(), lag));
+    let prober = Arc::new(
+        Prober::new(Arc::clone(&workers), elector.fence(), lag)
+            .asking(Arc::clone(&queue) as Arc<dyn smg_worker::jobs::WorkerJobs>),
+    );
     let (role, led) = watch::channel(Some(term));
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
@@ -917,11 +980,38 @@ async fn a_bare_http2_only_worker_stays_ready_through_subsequent_controller_prob
         async move { prober.run(stopped, led).await }
     });
 
+    phase.store(DOWN, Ordering::Release);
     let deadline = Instant::now() + Duration::from_secs(5);
-    let counts = loop {
-        let totals = (prober.counts())().counts[ProbeTotals::slot(WorkerType::Regular)];
-        if totals[0] + totals[1] >= 1 || Instant::now() >= deadline {
-            break totals;
+    while objects.told_row(&store, row.id).map(|row| row.status) != Some(WorkerStatus::NotReady)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        objects.told_row(&store, row.id).map(|row| row.status),
+        Some(WorkerStatus::NotReady),
+        "worker must turn NotReady while down"
+    );
+
+    phase.store(HTTP1_ONLY, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while objects.told_row(&store, row.id).map(|row| row.status) != Some(WorkerStatus::Ready)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let recovered = objects.told_row(&store, row.id).map(|row| row.status);
+    assert_eq!(
+        recovered,
+        Some(WorkerStatus::Ready),
+        "dual-protocol worker restarting as HTTP/1.1-only must return to Ready"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let owed = loop {
+        let taken = jobs.owed.take_free(|_| false);
+        if !taken.is_empty() || Instant::now() >= deadline {
+            break taken;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
@@ -929,21 +1019,16 @@ async fn a_bare_http2_only_worker_stays_ready_through_subsequent_controller_prob
     stop.send_replace(true);
     let _ = task.join_next().await;
 
-    assert_eq!(
-        objects.told_row(&store, row.id).map(|row| row.status),
-        Some(WorkerStatus::Ready),
-        "bare HTTP/2-only worker must remain Ready after controller probes (failed={}, passed={})",
-        counts[0],
-        counts[1]
-    );
-    assert_eq!(counts[0], 0, "no health check should fail");
-    assert!(counts[1] >= 1, "expected at least one passed probe");
+    assert!(!owed.is_empty(), "recovery must request re-registration");
+    queue
+        .submit_and_wait(add_job(), WAIT)
+        .await
+        .expect("re-registration after HTTP/1.1-only restart");
+    let updated = objects.told_row(&store, row.id).expect("updated row");
+    assert_eq!(updated.status, WorkerStatus::Ready);
+    assert_eq!(updated.facts.http_version, HttpVersion::Http11);
     let object = jobs.registry.get_by_url(&url).expect("standing object");
-    assert!(object.http2(), "controller object must speak HTTP/2");
-    assert!(
-        object.check_health_async().await.is_ok(),
-        "direct health check must pass over HTTP/2"
-    );
+    assert!(!object.http2(), "controller object must dial HTTP/1.1");
 }
 
 #[tokio::test]
@@ -985,7 +1070,7 @@ async fn a_registrations_row_states_the_http_version_its_worker_answered() {
         let object = jobs.registry.get_by_url(&stands_at);
         let object = object.expect("the row's object");
         assert_eq!(object.connection_mode(), &wire, "{url}");
-        assert_eq!(object.http2(), answered == HttpVersion::Http2, "{url}");
+        assert!(!object.http2(), "{url}: dialed over HTTP/1.1 here");
         let row = jobs.objects.told_row_under(&store, &stands_at);
         let row = row.expect("the worker's row");
         assert_eq!(row.facts.models, ["served"], "{url}");

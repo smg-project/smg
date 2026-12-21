@@ -29,7 +29,7 @@ pub(crate) fn http_clients(
     WorkerHttpClientCache::new(WorkerHttpClientSettings {
         client_identity,
         ca_certificates,
-        upstream_http2: true,
+        upstream_http2: false,
         request_timeout_secs: REQUEST_TIMEOUT_SECS,
         pool_idle_timeout_secs: POOL_IDLE_TIMEOUT_SECS,
     })

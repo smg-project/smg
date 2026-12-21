@@ -1482,7 +1482,10 @@ async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later
 #[tokio::test]
 async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_switch(
 ) -> Result<(), Box<dyn Error>> {
-    use std::sync::mpsc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
 
     use axum::{
         extract::Request,
@@ -1587,8 +1590,39 @@ async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_s
         .expect("grpc scheme")
         .to_owned();
 
+    let h2_only_h1_rejects = Arc::new(AtomicUsize::new(0));
+    let h2_only_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let h2_only_bare = h2_only_listener.local_addr()?.to_string();
+    let h2_only_url = format!("http://{h2_only_bare}");
+    let h2_only_models = models.clone();
+    let h2_only_rejects = Arc::clone(&h2_only_h1_rejects);
+    servers.spawn(async move {
+        let routes = Router::new().fallback(move |request: Request| {
+            let h2_only_models = h2_only_models.clone();
+            let h2_only_rejects = Arc::clone(&h2_only_rejects);
+            async move {
+                if request.version() != Version::HTTP_2 {
+                    h2_only_rejects.fetch_add(1, Ordering::Relaxed);
+                    return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+                }
+                match request.uri().path() {
+                    "/health" => StatusCode::OK.into_response(),
+                    "/v1/models" => Json(h2_only_models).into_response(),
+                    "/generate" => (StatusCode::OK, r#"{"text":"ok"}"#).into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let _ = axum::serve(h2_only_listener, routes).await;
+    });
+
     let file = ManifestFile(tempfile::tempdir()?);
-    file.publish(&[dual_bare.as_str(), h1_bare.as_str(), grpc_bare.as_str()])?;
+    file.publish(&[
+        dual_bare.as_str(),
+        h1_bare.as_str(),
+        grpc_bare.as_str(),
+        h2_only_bare.as_str(),
+    ])?;
     let mut config = valid();
     config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
     let mut controller = Controller::bind(config).await?;
@@ -1623,11 +1657,17 @@ async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_s
                 let dual = registry.get_by_url(&dual_url)?;
                 let h1 = registry.get_by_url(&h1_url)?;
                 let grpc = registry.get_by_url(&grpc_url)?;
-                (dual.is_healthy() && h1.is_healthy() && grpc.is_healthy())
+                let h2_only_checked = h2_only_h1_rejects.load(Ordering::Relaxed) >= 2
+                    || registry.get_by_url(&h2_only_url).is_some();
+                (dual.is_healthy() && h1.is_healthy() && grpc.is_healthy() && h2_only_checked)
                     .then_some((dual, h1, grpc))
             })
             .await;
             let (dual, h1, grpc) = ready.expect("all three bare-discovered workers followed");
+            assert!(
+                registry.get_by_url(&h2_only_url).is_none(),
+                "HTTP/2-only worker must not be followed, switch {switch}"
+            );
             assert_eq!(grpc.connection_mode(), &ConnectionMode::Grpc);
             assert_eq!(dual.http2(), switch, "bare dual worker, switch {switch}");
             assert!(!h1.http2(), "bare http1-only worker, switch {switch}");

@@ -413,15 +413,15 @@ The stock image holds neither command, so the provider cannot start there: run i
   A gateway takes such a value under the same flag: the controller differs from it there.
   The timeout keeps its range.
 
-- A registration finds the HTTP version of any clear-text HTTP worker, with an `http://` scheme or no scheme.
-  It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered.
+- A registration finds the HTTP version of any clear-text HTTP worker, with an `http://` scheme or none.
+  It probes HTTP/2 by prior knowledge beside HTTP/1.1, and requires HTTP/1.1 to answer so default gateways can dial it.
   No flag turns that probe off.
 
 - At a bare address the controller probes HTTP/2, HTTP/1.1 and gRPC.
   A gRPC server's answer is refused on the HTTP probes by its gRPC headers.
 
-- A registration's own reads of a worker and the controller's standing object follow the version its probe found.
-  A row that states HTTP/2 on a clear-text URL is probed over HTTP/2 by prior knowledge, and any other over HTTP/1.1.
+- A registration's own reads of a worker follow the version its probe found.
+  The object that stands for a clear-text row is dialed over HTTP/1.1, and an HTTPS row negotiates its version at the TLS handshake.
 
 - A found worker's row states the worker crate's default health checks.
 
@@ -2232,8 +2232,8 @@ A worker object built from a membership row carries no credential, and no row, l
 - The stock controller hands its own too, built with no client certificate and no private CA.
   A worker its discovery did not find takes its client there, and so does a found worker where the start gave no client identity and no CA.
 
-- So the controller's HTTP workers share one client and pool per HTTP version when no client identity or CA was given.
-  Where either was given, they share two: the found one and its own.
+- So the controller's HTTP workers hold one client and one connection pool where the start gave no client identity and no CA.
+  Where it gave either, they hold two: the found one and its own.
 
 - The controller's clients give a connect 10 seconds, so a worker whose connect takes longer fails its health check.
   A worker object builds its own client only where the controller's clients build none.
