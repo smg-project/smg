@@ -6,16 +6,14 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
-use smg_worker::identity::basic::WorkerLoadGuard;
-
 use super::{
-    in_flight::counting_hosted,
+    in_flight::{counting_hosted, placed_guard},
     put_out::{put_out, putting_out},
     *,
 };
 use crate::{
     engine::framework::admission::booked::tests::charged as kept_words,
-    tracking::{Placed, Placement, RequestEnd},
+    tracking::{Placement, RequestEnd},
 };
 
 struct PanicWaker;
@@ -42,12 +40,6 @@ fn in_flight_spec(generation: u64) -> PolicySpec {
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
     putting_out(holding(stock("round_robin"), generation, load_limits, 8))
-}
-
-fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
-    let worker = Arc::clone(&placement.worker);
-    let side = Box::new(placement.kept().sides().0);
-    Placed::by_engine(worker, Some(side), None).guard(None)
 }
 
 fn with_token_rate_limit(mut document: PolicySpec) -> PolicySpec {
