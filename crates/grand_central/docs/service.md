@@ -100,9 +100,9 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 | `--gateway-client-ca`, `--control-client-ca`, `--replication-client-ca` | none | A PEM client CA for one scope. A standby also uses the replication CA to verify the leader. |
 
 - A listener with a client CA requires mutual TLS and refuses `--identity-as-told`.
-- Only `Replicate` uses the certificate to identify the caller.
-- Other calls requiring a principal use a listener configured with `--identity-as-told`.
-- A stated subject is a visible ASCII token of at most 253 bytes without commas.
+- It admits every principal-gated call under the certificate subject (`METHOD_MTLS`: sole URI SAN, else sole non-wildcard DNS SAN, else sole CN).
+- `Replicate` matches the peer certificate against the replica id; a listener without a client CA requires `--identity-as-told` for principal-gated calls.
+- A stated or certificate-derived subject is a visible ASCII token of at most 253 bytes without commas.
 - The service checks the scope before the principal.
 
 ### Leader election

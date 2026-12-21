@@ -773,12 +773,12 @@ A gateway under a controller restates a request's id on the request while the do
 While the document keeps none and issues no session id, a client's own value under that header stays as it came.
 A request that crossed the gateway's edge ahead of a push is decided with what stood under the header then.
 
-The gateway states one name to its controller, made once at the start: its host's name, a dash and its listen port, as `gateway-7c9f4-30000`.
-With no `HOSTNAME`, under port 0, or where the whole is no name a controller takes, it states a random one.
+The gateway states one name to its controller, made once at the start: under mutual TLS (`--grand-central-client-cert-path`), its verified client certificate subject; otherwise its host's name, a dash and its listen port, as `gateway-7c9f4-30000`.
+Without mutual TLS, with no `HOSTNAME`, under port 0, or where the whole is no name a controller takes, it states a random one.
 Two gateways that state one name end each other's session in turn, each with `ABORTED`, "a newer session of this gateway took this one's place".
-That is one host name and one port on two machines, or on two processes of one host that overlap.
+That is one certificate subject shared by two replicas under mutual TLS, or one host name and one port on two machines or two overlapping processes of one host.
 Each gateway's retry warning says so, with its name.
-No option names a gateway ([Run as a service](run-as-a-service.md#3-point-a-gateway-at-the-controller) says how to keep one live gateway under a name).
+No dedicated flag names a gateway outside its client certificate ([Run as a service](run-as-a-service.md#3-point-a-gateway-at-the-controller) says how to keep one live gateway under a name).
 
 The list is the controller's.
 Under the option the gateway's admin routes refuse a worker write: `POST`, `PUT`, `PATCH` and `DELETE` on `/workers` answer 409 `WORKER_CONTROLLER_OWNED`.

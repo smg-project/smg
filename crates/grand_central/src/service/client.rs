@@ -82,6 +82,8 @@ pub enum Error {
     NotLeader(String),
     #[error("the session answered the hello with no welcome: {0}")]
     NoWelcome(String),
+    #[error("the welcome carried an invalid principal: {0}")]
+    InvalidPrincipal(String),
     /// A `Leader` answer, a session frame or a decide answer came under a term below the client's
     /// floor, and was refused whatever it carried (a `NotLeader`'s address is not read).
     #[error("an answer's term {term} is below the floor {floor}")]
@@ -369,12 +371,15 @@ async fn dial_leader(
 
 fn require_mtls(welcome: &Welcome, subject: &str) -> Result<(), Error> {
     use super::proto::principal::Method;
-    let ok = welcome
-        .principal
-        .as_ref()
-        .is_some_and(|p| p.method == i32::from(Method::Mtls) && p.subject == subject);
-    ok.then_some(())
-        .ok_or_else(|| Error::NoWelcome(format!("expected mTLS {subject:?}")))
+    Err(Error::InvalidPrincipal(match welcome.principal.as_ref() {
+        None => "missing principal".to_owned(),
+        Some(p) if p.method != i32::from(Method::Mtls) => {
+            let got = Method::try_from(p.method).map_or("unknown", |m| m.as_str_name());
+            format!("expected METHOD_MTLS, got {got} ({})", p.method)
+        }
+        Some(p) if p.subject != subject => format!("expected {subject:?}, got {:?}", p.subject),
+        Some(_) => return Ok(()),
+    }))
 }
 
 /// What the controller answered one ask.

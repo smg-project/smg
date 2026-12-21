@@ -153,10 +153,9 @@ What else changes on the gateway:
 - The gateway's circuit breaker still applies to each worker of the list.
   When the controller answers with a worker that this breaker refuses, the gateway skips that worker.
   Where another worker can serve, it tells the controller, which stops giving it that worker while the breaker stays open.
-- The gateway gives the controller a name: the value of `HOSTNAME`, a dash and its listen port.
-  With no `HOSTNAME` it makes up a random name.
+- Under mutual TLS, the gateway's name is its client certificate subject; otherwise `<HOSTNAME>-<port>` (or a random name with no `HOSTNAME`).
   It logs the name once at its start.
-  Two gateways with one name keep ending each other's connection to the controller.
+- Two gateways with one name—including replicas sharing one client certificate subject—keep ending each other's connection to the controller.
 - Run one live gateway under a name: with a second one, the controller can lose count of the requests that the first still runs.
 
 By default the gateway connects to the controller without TLS.

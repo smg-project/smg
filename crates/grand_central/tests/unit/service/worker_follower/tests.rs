@@ -1379,25 +1379,26 @@ async fn an_mtls_keeper_omits_as_told_header_and_refuses_non_mtls_welcome() {
                     return grpc::<proto::DecideAnswer>([], "");
                 }
                 assert!(path.ends_with("/Session"));
-                let (method, subject) = match turn.fetch_add(1, Relaxed) {
-                    0 => (proto::principal::Method::AsTold, "test-gateway"),
-                    1 => (proto::principal::Method::Mtls, "other-gateway"),
-                    _ => (proto::principal::Method::Mtls, "test-gateway"),
-                };
+                let principal = match turn.fetch_add(1, Relaxed) {
+                    0 => None,
+                    1 => Some((proto::principal::Method::AsTold, "test-gateway")),
+                    2 => Some((proto::principal::Method::Mtls, "other-gateway")),
+                    _ => Some((proto::principal::Method::Mtls, "test-gateway")),
+                }
+                .map(|(method, subject)| proto::Principal {
+                    subject: subject.to_owned(),
+                    method: method.into(),
+                    ..Default::default()
+                });
                 let frame = proto::ControllerFrame {
                     term: 1,
                     frame: Some(proto::controller_frame::Frame::Welcome(proto::Welcome {
-                        principal: Some(proto::Principal {
-                            subject: subject.to_owned(),
-                            method: method.into(),
-                            ..Default::default()
-                        }),
+                        principal,
                         ..Default::default()
                     })),
                     ..Default::default()
                 };
-                let (_frames, response) = held([frame]);
-                response
+                grpc([frame], "")
             }
         }
     });
@@ -1424,8 +1425,31 @@ async fn an_mtls_keeper_omits_as_told_header_and_refuses_non_mtls_welcome() {
     let err = dial
         .redial(&link, &dial.address)
         .await
+        .expect_err("welcome with no principal must be refused on an mTLS-configured link");
+    assert!(
+        matches!(
+            &err,
+            DialError::Client(Error::InvalidPrincipal(why)) if why.contains("missing principal")
+        ),
+        "missing principal must report InvalidPrincipal: {err}"
+    );
+    assert!(
+        !link.stands(),
+        "link must not activate after welcome with no principal"
+    );
+
+    let err = dial
+        .redial(&link, &dial.address)
+        .await
         .expect_err("AsTold welcome must be refused on an mTLS-configured link");
-    assert!(err.to_string().contains("mTLS"), "{err}");
+    assert!(
+        matches!(
+            &err,
+            DialError::Client(Error::InvalidPrincipal(why))
+                if why.contains("METHOD_MTLS") && why.contains("METHOD_AS_TOLD")
+        ),
+        "wrong method must name METHOD_MTLS and METHOD_AS_TOLD: {err}"
+    );
     assert!(
         !link.stands(),
         "link must not activate after AsTold welcome"
@@ -1435,7 +1459,14 @@ async fn an_mtls_keeper_omits_as_told_header_and_refuses_non_mtls_welcome() {
         .redial(&link, &dial.address)
         .await
         .expect_err("mismatched mTLS subject must be refused");
-    assert!(err.to_string().contains("mTLS"), "{err}");
+    assert!(
+        matches!(
+            &err,
+            DialError::Client(Error::InvalidPrincipal(why))
+                if why.contains("test-gateway") && why.contains("other-gateway")
+        ),
+        "mismatched subject must name expected and actual subject: {err}"
+    );
     assert!(
         !link.stands(),
         "link must not activate after mismatched mTLS subject"
@@ -1444,6 +1475,7 @@ async fn an_mtls_keeper_omits_as_told_header_and_refuses_non_mtls_welcome() {
     dial.redial(&link, &dial.address)
         .await
         .expect("matching Method::Mtls welcome succeeds");
+    time::sleep(Duration::from_millis(20)).await;
     assert!(link.stands(), "link activates on matching mTLS welcome");
     assert!(
         !saw_as_told.load(Relaxed),
