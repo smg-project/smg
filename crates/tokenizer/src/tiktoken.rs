@@ -4156,6 +4156,10 @@ mod tests {
             1,
             "non-special look-alike after cut must stay plain text"
         );
+        assert_eq!(
+            tok_md.decode(md_ids.token_ids(), false).unwrap(),
+            marked_def.text
+        );
     }
 
     #[test]
