@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use validator::Validate;
 
@@ -217,7 +217,7 @@ impl GenerationRequest for EmbeddingRequest {
 /// two encodings: the float array (`encoding_format: "float"`, or none), or
 /// the base64 of the vector's little-endian f32 bytes (`"base64"`). Untagged,
 /// so an answer reads either: a JSON array is the floats, a string the base64.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Embedding {
     Floats(Vec<f32>),
@@ -226,7 +226,7 @@ pub enum Embedding {
 
 /// One embedding of the answer, object `embedding`: the vector, in the
 /// encoding the request asked for, and the index of the input it embeds.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct EmbeddingObject {
     pub object: String, // "embedding"
     pub embedding: Embedding,
@@ -235,12 +235,65 @@ pub struct EmbeddingObject {
 
 /// The answer of the embeddings route, object `list`: one embedding per input,
 /// the model and the usage.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct EmbeddingResponse {
     pub object: String, // "list"
     pub data: Vec<EmbeddingObject>,
     pub model: String,
     pub usage: UsageInfo,
+}
+
+#[repr(transparent)]
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl Serialize for Embedding {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Floats(floats) => floats.as_slice().serialize(serializer),
+            Self::Base64(encoded) => serializer.serialize_str(encoded),
+        }
+    }
+}
+
+impl Serialize for EmbeddingObject {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            object,
+            embedding,
+            index,
+        } = self;
+        let mut state = serializer.serialize_struct("EmbeddingObject", 3)?;
+        state.serialize_field("object", &SerSlot::<0, str>(object.as_str()))?;
+        state.serialize_field("embedding", &SerSlot::<1, Embedding>(embedding))?;
+        state.serialize_field("index", &SerSlot::<2, u32>(index))?;
+        state.end()
+    }
+}
+
+impl Serialize for EmbeddingResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            object,
+            data,
+            model,
+            usage,
+        } = self;
+        let mut state = serializer.serialize_struct("EmbeddingResponse", 4)?;
+        state.serialize_field("object", &SerSlot::<3, str>(object.as_str()))?;
+        state.serialize_field("data", &SerSlot::<4, [EmbeddingObject]>(data.as_slice()))?;
+        state.serialize_field("model", &SerSlot::<5, str>(model.as_str()))?;
+        state.serialize_field("usage", &SerSlot::<6, UsageInfo>(usage))?;
+        state.end()
+    }
 }
 
 #[cfg(test)]
