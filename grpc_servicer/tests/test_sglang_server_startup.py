@@ -735,6 +735,9 @@ def test_request_tracing_initializes_after_the_runtime_context_is_published(
     starts each request's trace from the Router's context."""
     events = []
     monkeypatch.setattr(server_mod, "publish", lambda _args, role: events.append(f"publish:{role}"))
+    monkeypatch.setattr(
+        server_mod, "resolve_auto_parsers", lambda _args: events.append("resolve_auto_parsers")
+    )
 
     def init_tracing():
         events.append("tracing")
@@ -749,7 +752,7 @@ def test_request_tracing_initializes_after_the_runtime_context_is_published(
     monkeypatch.setenv("SMG_SGLANG_SERVICER_IMPL", "python")
     with pytest.raises(RuntimeError, match="stop here"):
         asyncio.run(server_mod.serve_grpc(SimpleNamespace(disaggregation_mode="null")))
-    assert events == ["publish:tokenizer", "tracing", "launch"]
+    assert events == ["resolve_auto_parsers", "publish:tokenizer", "tracing", "launch"]
 
 
 def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
