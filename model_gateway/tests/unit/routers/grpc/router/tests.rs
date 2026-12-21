@@ -2113,7 +2113,9 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     register_worker(&ctx, &url, WorkerType::Regular, ModelCard::new(KNOWN_MODEL));
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = json!({"issue_session_id": true});
     let rule = serde_json::from_value(rule).expect("a rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document.bindings[0].sessions = Some("sticky".to_owned());

@@ -103,13 +103,13 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
 fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() {
     use crate::tracking::lease::{Lease, Side};
 
-    let text = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},
+    let text = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "guarded":{"filter":["healthy","not-overloaded"],
                      "score":["least-requests"],"pick":"best"},
           "open":{"filter":["healthy"],"score":["least-requests"],"pick":"best"},
           "rest":{"filter":["healthy"],"pick":"random"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"guarded",
            "shadow":"open","sessions":"sticky"},

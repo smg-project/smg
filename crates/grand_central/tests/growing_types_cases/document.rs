@@ -143,14 +143,12 @@ fn a_matchers_header_is_read_from_a_documents_text() {
 
 #[test]
 fn a_sessions_block_is_read_from_a_documents_text() {
-    let mut spec = read("profiles: {p: {pick: random}}\nsessions: {sticky: {sticky_header: x-session, ttl_s: 600}}\nbindings: [{profile: p, sessions: sticky}]");
+    let mut spec = read("view: {routing_key: {sources: [{header: x-session}]}}\nprofiles: {p: {pick: random}}\nsessions: {sticky: {ttl_s: 600}}\nbindings: [{profile: p, sessions: sticky}]");
     let name = spec.bindings[0]
         .sessions
         .as_ref()
         .expect("the binding names a rule");
     let Some(SessionsSpec {
-        sticky_header,
-        headers,
         ttl_s,
         issue_session_id,
         ..
@@ -158,11 +156,7 @@ fn a_sessions_block_is_read_from_a_documents_text() {
     else {
         panic!("the binding's sessions");
     };
-    assert_eq!(
-        (sticky_header.as_str(), ttl_s, issue_session_id),
-        ("x-session", 600, false)
-    );
-    assert!(headers.is_empty());
+    assert_eq!((ttl_s, issue_session_id), (600, false));
 }
 
 #[test]

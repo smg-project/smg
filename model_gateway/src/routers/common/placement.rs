@@ -6,7 +6,10 @@ use std::{
     future::Future,
     num::NonZeroU16,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -62,7 +65,7 @@ use crate::{
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_misses_only_on_availability,
         policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry,
-        SelectWorkerInfo, UnderController, WorkerRole,
+        PrefillImagePrefix, SelectWorkerInfo, UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -133,6 +136,7 @@ pub(crate) struct PlacementInputs<'a> {
     pub rid_key: Option<&'a str>,
     pub rid: Option<&'a str>,
     pub cache_namespace: Option<CacheNamespace>,
+    pub prefill_image_prefix: Option<&'a PrefillImagePrefix>,
     pub candidate_filter: Option<CandidateFilter<'a>>,
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
@@ -467,6 +471,7 @@ pub(crate) enum Unnamed {
     Profile,
     Refused,
     Typed(EngineRefusal, Option<RefusalDetails>),
+    LostPoolShed(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,8 +502,27 @@ impl SingleMiss {
         matches!(self.reason(), Some(Unnamed::Typed(..)))
     }
 
+    pub(crate) fn is_shed(&self) -> bool {
+        matches!(self, Self::Shed(_)) || self.shed_after_controller_wait().is_some()
+    }
+
+    pub(crate) fn shed_after_controller_wait(&self) -> Option<&'static str> {
+        match self.reason() {
+            Some(Unnamed::LostPoolShed(name)) => Some(name),
+            _ => None,
+        }
+    }
+
     fn of(unplaced: &Unplaced) -> Self {
         Self::from_call(unplaced, None)
+    }
+
+    #[cold]
+    fn from_held_call(miss: &Unplaced, details: Option<RefusalDetails>, lost: bool) -> Self {
+        match Self::from_call(miss, details) {
+            Self::Shed(name) if lost => Self::unnamed(Unnamed::LostPoolShed(name)),
+            other => other,
+        }
     }
 
     #[cold]
@@ -596,7 +620,10 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                 request.issued_session = None;
             }
             let held: Option<AskedSingle<'k>> = answer.into();
+            let asked_had = held.as_ref().is_some_and(|asked| asked.1);
             let held = held.map(|asked| *asked.0);
+            let wait = ask_wait(held.as_ref());
+            let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
             placed_of::<COUNTED>(
                 policies,
@@ -606,7 +633,20 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                     Some(_) => engine.place_by(request, held).0,
                     None => place_named(engine, request, inputs.headers),
                 }),
-                |miss| keep_miss(request, inputs.hold, engine, miss),
+                |miss| {
+                    let empty = drawn_list(snapshot, pool, wire).is_empty();
+                    let details = keep_miss(
+                        request,
+                        inputs.hold,
+                        engine,
+                        miss,
+                        (wait, asked_had || !empty),
+                    );
+                    let lost = empty
+                        && matches!(miss, Unplaced::Shed { reason: r, .. } if *r == ShedReason::NoEndpoints)
+                        && lost_pool_after_wait(inputs.hold, evidence, controller_session(policies));
+                    SingleMiss::from_held_call(miss, details, lost)
+                },
             )
             .inspect(|_| count_fallback(request.lifted_veto()))
         }
@@ -699,15 +739,15 @@ fn placed_of<const COUNTED: bool>(
     model_id: &str,
     seen: Option<cache_trace::Observed>,
     answer: Result<Placement<'_>, Unplaced>,
-    missed: impl FnOnce(&Unplaced) -> Option<RefusalDetails>,
+    missed: impl FnOnce(&Unplaced) -> SingleMiss,
 ) -> Result<Placed, SingleMiss> {
     let placement = match &answer {
         Ok(placement) => placement,
         Err(unplaced) => {
-            let details = missed(unplaced);
+            let miss = missed(unplaced);
             report_unplaced(model_id, unplaced, "Grand Central placed no worker");
             engine_row(seen, || row_name(policies, None, ""), None);
-            return Err(SingleMiss::from_call(unplaced, details));
+            return Err(miss);
         }
     };
     if COUNTED {
@@ -1080,7 +1120,7 @@ impl From<Unasked> for Option<AskedSingle<'_>> {
     }
 }
 
-pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
+pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>, bool);
 
 fn single_ask<'k, const REALTIME: bool>(
     asking: &'k Asking,
@@ -1092,6 +1132,7 @@ fn single_ask<'k, const REALTIME: bool>(
     stated: Stated,
 ) -> Ask<'k> {
     let (engine, under) = (asking.engine, &*asking.under);
+    let had_candidates = !drawn_list(snapshot, pool, wire).is_empty();
     let named = named_profile(engine, inputs.headers);
     let keyed = engine.needs_ring(&[Phase::Single]);
     // A single request's ask lends the lender of no worker too, the one a
@@ -1122,7 +1163,7 @@ fn single_ask<'k, const REALTIME: bool>(
         if let Some(heard) = asked.heard() {
             Metrics::record_controller_ask("single", heard, since.elapsed());
         }
-        AskedSingle(Box::new(asked))
+        AskedSingle(Box::new(asked), had_candidates)
     })
 }
 
@@ -1486,8 +1527,8 @@ pub(crate) fn miss_failure(
     }
 }
 
-/// Empty pools take precedence, then policy verdicts. Only an unnamed miss consults worker flags
-/// and `shedding`.
+/// Empty pools take precedence, except for a held request shed over a pool emptied while it
+/// waited; then policy verdicts. Only an unnamed miss consults worker flags and `shedding`.
 pub(crate) fn classify_miss(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
@@ -1500,7 +1541,10 @@ pub(crate) fn classify_miss(
     };
 
     if candidates.is_empty() {
-        return Other(NoCandidates);
+        return Other(
+            miss.shed_after_controller_wait()
+                .map_or(NoCandidates, ShedUnder),
+        );
     }
     let by_pool = |stage: Option<&'static str>, saturated: bool| {
         if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
@@ -1521,6 +1565,7 @@ pub(crate) fn classify_miss(
             Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),
             Unnamed::Typed(refusal, details) => refusal_answer(refusal, details.as_ref())
                 .map_or_else(|| by_pool(None, false), |answer| Other(Refused(answer))),
+            Unnamed::LostPoolShed(name) => Other(ShedUnder(name)),
         },
     }
 }
@@ -1878,6 +1923,67 @@ pub(crate) fn shed_under(name: &str, side: Option<&str>) -> String {
     }
 }
 
+const WAIT_UNAVAILABLE: u64 = u64::MAX;
+
+#[derive(Clone, Copy)]
+pub(crate) struct AskEvidence {
+    had: bool,
+    busy_or_ended: bool,
+    shed_no_endpoints: bool,
+    session: Option<u64>,
+}
+
+impl AskEvidence {
+    fn of<G: smg_worker::registry::Generation>(asked: &Asked<'_, G>, had: bool) -> Self {
+        Self {
+            had,
+            busy_or_ended: matches!(asked.by_host(), Some(ByHost::Busy | ByHost::NoSession)),
+            shed_no_endpoints: asked.shed_no_endpoints(),
+            session: asked.session(),
+        }
+    }
+}
+
+pub(crate) fn lost_pool_after_wait(
+    hold: Option<&RequestHold>,
+    ask: Option<AskEvidence>,
+    current: Option<u64>,
+) -> bool {
+    match hold
+        .and_then(|h| h.held.get())
+        .map_or(0, |h| h.wait.load(Ordering::Relaxed))
+    {
+        0 => ask.is_some_and(|a| {
+            a.had
+                && (a.busy_or_ended
+                    || a.shed_no_endpoints
+                    || a.session.is_some_and(|x| current != Some(x)))
+        }),
+        WAIT_UNAVAILABLE => true,
+        w => {
+            if ask.is_some_and(|a| !a.had && a.shed_no_endpoints && a.session == Some(w)) {
+                // `w` shed a re-ask sent with no candidates: the list was already empty under `w`,
+                // so no relist after a reconnect emptied it.
+                return false;
+            }
+            match current {
+                Some(c) => c != w || ask.and_then(|a| a.session).is_some_and(|s| s != w),
+                None => !ask.is_some_and(|a| a.shed_no_endpoints && a.session == Some(w)),
+            }
+        }
+    }
+}
+
+fn ask_wait<G: smg_worker::registry::Generation>(asked: Option<&Asked<'_, G>>) -> Option<u64> {
+    let asked = asked?;
+    (asked.unavailable().is_some() || asked.by_host().is_none())
+        .then(|| asked.session().unwrap_or(WAIT_UNAVAILABLE))
+}
+
+pub(crate) fn controller_session(policies: &PolicyRegistry) -> Option<u64> {
+    policies.controller().and_then(|under| under.link.session())
+}
+
 #[derive(Default)]
 pub(crate) struct RequestHold {
     held: OnceLock<Box<Held>>,
@@ -1889,6 +1995,9 @@ struct Held {
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
     place: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// `0` = unmarked, `WAIT_UNAVAILABLE` = waited across unavailability, otherwise the non-zero
+    /// `Link::session` that queued this request while candidates stood.
+    wait: AtomicU64,
 }
 
 impl RequestHold {
@@ -1904,12 +2013,19 @@ impl RequestHold {
         engine: &'static InProcess,
         ticket: Ticket,
         block: Option<RefusalBlock>,
+        (wait, had): (Option<u64>, bool),
     ) {
         let lent = lent.map(|lent| {
             let held = lent.held.get_or_init(Box::default);
             let same = held.hold.stated().is_some_and(|old| old.id == ticket.id);
             if !same && !held.hold.waits() {
                 drop(held.new_block.set(block));
+            }
+            if let Some(w) = wait.filter(|_| had) {
+                let prev = held.wait.load(Ordering::Relaxed);
+                if !(w == WAIT_UNAVAILABLE && prev != 0 && prev != WAIT_UNAVAILABLE) {
+                    held.wait.store(w, Ordering::Relaxed);
+                }
             }
             &held.hold
         });
@@ -1928,10 +2044,11 @@ fn keep_miss(
     hold: Option<&RequestHold>,
     engine: &'static InProcess,
     miss: &Unplaced,
+    wait: (Option<u64>, bool),
 ) -> Option<RefusalDetails> {
     let block = request.refusal_block();
     if let Unplaced::Held(ticket) = *miss {
-        RequestHold::keep(hold, engine, ticket, block);
+        RequestHold::keep(hold, engine, ticket, block, wait);
         return None;
     }
     Some(RefusalDetails {
@@ -2614,6 +2731,10 @@ impl AskedPair<'_> {
     pub(crate) fn by_host(&self) -> Option<ByHost> {
         self.0.by_host()
     }
+
+    pub(crate) fn evidence(&self) -> AskEvidence {
+        AskEvidence::of(&self.0, true)
+    }
 }
 
 impl Asking {
@@ -3016,7 +3137,18 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     if encode.is_some() && !pairs.can_pair() {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
     }
-    if let Some(failure) = unpairable(policies, model_id, pairs) {
+    if let Some(mut failure) = unpairable(policies, model_id, pairs) {
+        let empty = pairs.prefill_pool.is_empty() && pairs.decode_pool.is_empty();
+        if empty
+            && matches!(failure.verdict, PlacementFailure::NoCandidates)
+            && lost_pool_after_wait(
+                inputs.hold,
+                answer.as_ref().map(AskedPair::evidence),
+                controller_session(policies),
+            )
+        {
+            failure.verdict = PlacementFailure::Unavailable;
+        }
         return Err(EngineMiss::Pair(failure));
     }
     let stated = stated();
@@ -3028,6 +3160,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     let headers = inputs.headers;
     let mut details = None;
     let mut lifted = LiftedVeto::None;
+    let wait = ask_wait(answer.as_ref().map(|a| &*a.0));
     let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
     let local = OnceLock::new();
     let missed = inputs.missed.unwrap_or(&local);
@@ -3064,7 +3197,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 None => place_named(engine, request, headers),
             });
             let answered = answered.inspect_err(|miss| {
-                details = keep_miss(request, inputs.hold, engine, miss);
+                details = keep_miss(request, inputs.hold, engine, miss, (wait, true));
             });
             let placement = answered?;
             lifted = request.lifted_veto();

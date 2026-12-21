@@ -58,6 +58,41 @@ mod kept {
 
     use super::*;
 
+    #[inline]
+    pub(in crate::engine::framework) fn prefill_classes_key(classes: &[u32]) -> u32 {
+        if classes.is_empty() {
+            return 0;
+        }
+        classes
+            .iter()
+            .fold(0x811c_9dc5_u32, |h, &v| (h ^ v).wrapping_mul(0x0100_0193))
+            .max(1)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in crate::engine::framework) fn prefill_set_key(
+        classes: &[u32],
+        places: Option<&[u32]>,
+        rows: usize,
+    ) -> u32 {
+        let key = prefill_classes_key(classes);
+        let Some(places) = places
+            .filter(|p| key != 0 && !(p.len() == rows && p.iter().copied().eq(0..rows as u32)))
+        else {
+            return key;
+        };
+        (key ^ prefill_classes_key(places).rotate_left(13))
+            .wrapping_mul(0x0100_0193)
+            .max(1)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct PrefillOrigin {
+        pub(crate) profile: u16,
+        pub(crate) set_key: u32,
+    }
+
     /// Decode profile and partner-list selection of a pick that consumed a normal decode turn.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct DecodeOrigin {
@@ -66,6 +101,7 @@ mod kept {
     }
 
     /// Normal decode turn lent across one retry ask of the same placing call.
+    #[cfg(test)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct DecodeTurn {
         pub(crate) place: u32,
@@ -73,24 +109,51 @@ mod kept {
         pub(crate) partners_id: u32,
     }
 
-    thread_local! {
-        static LEFT: Cell<Option<((u32, u32), DecodeOrigin)>> = const { Cell::new(None) };
-        static LOST: Cell<Option<(DecodeTurn, *const [WorkerId])>> = const { Cell::new(None) };
+    pub(crate) type PairTurns = (Option<PrefillOrigin>, Option<DecodeOrigin>);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct KeptTurn {
+        pub(crate) prefill: bool,
+        pub(crate) place: u32,
+        pub(crate) profile: u16,
+        pub(crate) key: u32,
     }
 
-    /// Restores the outer call's lent decode turn when dropped.
-    pub(crate) struct Lent(Option<(DecodeTurn, *const [WorkerId])>);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum LeftTurn {
+        Prefill(u32, PrefillOrigin),
+        Decode((u32, u32), DecodeOrigin),
+    }
+
+    thread_local! {
+        static LEFT: Cell<Option<LeftTurn>> = const { Cell::new(None) };
+        static LOST: Cell<Option<(KeptTurn, *const [WorkerId])>> = const { Cell::new(None) };
+    }
+
+    /// Restores the outer call's lent turn when dropped.
+    pub(crate) struct Lent(Option<(KeptTurn, *const [WorkerId])>);
 
     impl Lent {
-        pub(crate) fn leave(lost: Option<((u32, u32), DecodeOrigin)>) {
+        pub(crate) fn leave(lost: Option<LeftTurn>) {
             LEFT.set(lost);
         }
 
-        pub(crate) fn left() -> Option<((u32, u32), DecodeOrigin)> {
+        pub(crate) fn left() -> Option<LeftTurn> {
             LEFT.take()
         }
 
+        #[cfg(test)]
         pub(crate) fn of(turn: Option<DecodeTurn>, missed: &[WorkerId]) -> Self {
+            let kept = turn.map(|t| KeptTurn {
+                prefill: false,
+                place: t.place,
+                profile: t.profile,
+                key: t.partners_id,
+            });
+            Self::turn(kept, missed)
+        }
+
+        pub(crate) fn turn(turn: Option<KeptTurn>, missed: &[WorkerId]) -> Self {
             Self(LOST.replace(turn.map(|t| (t, std::ptr::from_ref(missed)))))
         }
     }
@@ -103,34 +166,56 @@ mod kept {
 
     #[cold]
     #[inline(never)]
-    pub(in crate::engine::framework) fn kept_decode(
+    pub(in crate::engine::framework) fn kept_turn(
+        prefill: bool,
         index: u16,
         profile: Planned<'_>,
         cx: &Constraints<'_>,
-        partners_id: u32,
+        key: u32,
     ) -> Option<u32> {
         let (turn, missed) = LOST.get()?;
-        let ok = std::ptr::eq(missed, cx.excluded)
+        let ok = turn.prefill == prefill
+            && std::ptr::eq(missed, cx.excluded)
             && turn.profile == index
-            && turn.partners_id != 0
-            && turn.partners_id == partners_id
+            && turn.key != 0
+            && turn.key == key
             && keeps_its_first(profile);
         ok.then_some(turn.place)
     }
 
     #[cold]
     #[inline(never)]
-    pub(in crate::engine::framework) fn decode_asked_again(
+    pub(in crate::engine::framework) fn kept_decode(
+        index: u16,
+        profile: Planned<'_>,
+        cx: &Constraints<'_>,
+        partners_id: u32,
+    ) -> Option<u32> {
+        kept_turn(false, index, profile, cx, partners_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in crate::engine::framework) fn side_asked_again<const TOP: bool>(
         (profile, index): (Planned<'_>, u16),
         (facts, pool, cx): (&RequestFacts<'_>, &PoolFacts<'_>, &Constraints<'_>),
         set: Set<'_>,
         buf: &mut Buffers,
         turns: bool,
-        (pools, class, firsts): (&PairPools<'_>, u32, bool),
+        partners: Option<(&PairPools<'_>, u32, bool)>,
         room: &mut Decision,
     ) {
-        let Some(kept) = kept_decode(index, profile, cx, pools.partner_id(class, firsts)) else {
-            return run_side::<true, false>(
+        let key = match partners {
+            Some((pools, class, firsts)) => pools.partner_id(class, firsts),
+            None => set
+                .partnered
+                .map_or(0, |c| prefill_set_key(c, cx.places, set.candidates.len())),
+        };
+        let Some(kept) = (!buf.turnless)
+            .then(|| kept_turn(TOP, index, profile, cx, key))
+            .flatten()
+        else {
+            return run_side::<true, TOP>(
                 profile, index, facts, pool, set, cx, buf, None, turns, room,
             );
         };
@@ -140,7 +225,7 @@ mod kept {
             .flatten();
         let lifted = emptied.map_or(LiftedVeto::None, |_| buf.lifted);
         let pick = (lifted != LiftedVeto::Liveness)
-            .then(|| buf.keep_place::<false>(profile, index, facts, pool, rows, kept, lifted))
+            .then(|| buf.keep_place::<TOP>(profile, index, facts, pool, rows, kept, lifted))
             .flatten();
         *room = match (pick, emptied) {
             (Some(pick), _) => pick,
@@ -150,10 +235,14 @@ mod kept {
     }
 }
 
+#[cfg(all(test, feature = "in-process"))]
+pub(crate) use kept::DecodeTurn;
 #[cfg(feature = "in-process")]
-pub(super) use kept::{decode_asked_again, kept_decode};
+pub(super) use kept::{
+    kept_decode, kept_turn, prefill_classes_key, prefill_set_key, side_asked_again,
+};
 #[cfg(feature = "in-process")]
-pub(crate) use kept::{DecodeOrigin, DecodeTurn, Lent};
+pub(crate) use kept::{DecodeOrigin, KeptTurn, LeftTurn, Lent, PairTurns, PrefillOrigin};
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FollowsBy {
     #[cfg(feature = "in-process")]
@@ -274,9 +363,8 @@ impl Engine {
                         .all(|f| f.keep(&decode_facts, d, decode_cx))
             })
             .map(|d| d.pair_class);
-        pools
-            .table
-            .partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
+        let table = pools.table;
+        let mut key = table.partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
         // A filter the engine does not hold itself is asked about every decode all the same, in the
         // pass's order: what it keeps of its asks stands.
         let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
@@ -301,9 +389,7 @@ impl Engine {
                 let mut kept = places::rows(decodes, decode_cx)
                     .filter(|d| d.pair_class != 0 && hard().all(|f| f.keep(&all, d, &pass)))
                     .map(|d| d.pair_class);
-                pools
-                    .table
-                    .partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
+                key = table.partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
                 if asked_whole {
                     kept.for_each(drop);
                 }
@@ -319,9 +405,10 @@ impl Engine {
             "the first partners do not stand within the pair table: {:?}",
             pools.first.within(&pools.table)
         );
-        let mut firsts = pools
+        let firsts_key = pools
             .first
             .open(&pools.table, &scratch.marks, &mut scratch.firsts);
+        let mut firsts = firsts_key != 0;
         let prefill_fold = || self.row_tests[usize::from(prefill_index)];
         let placed = self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
         let mut prefill_full = false;
@@ -386,6 +473,7 @@ impl Engine {
                 // The classes the prefill profile was shown stand in
                 // `classes`, as a side's shadow reads them.
                 std::mem::swap(&mut scratch.classes, &mut scratch.firsts);
+                key = firsts_key;
             } else {
                 firsts = false;
                 let places =
@@ -544,6 +632,21 @@ impl Engine {
             return;
         };
         let defaulted = scratch.single.lifted != LiftedVeto::None;
+        #[cfg(feature = "in-process")]
+        if !defaulted && self.takes_turns[usize::from(prefill_index)] {
+            if !placed && !scratch.single.turnless {
+                scratch.single.turned = Some(prefill_index);
+            }
+            if cx.places.is_some() && scratch.single.turned.is_some() {
+                scratch.prefill_key = prefill_set_key(&scratch.classes, cx.places, prefills.len());
+            }
+        }
+        #[cfg(feature = "in-process")]
+        if scratch.single.turned.is_some() && scratch.prefill_key == 0 {
+            scratch.prefill_key = key;
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = key;
         let lift_placed = !defaulted && lifted_run.is_some() && {
             let shown = Set::side(prefills, None, Some(&scratch.classes));
             let buf = &mut scratch.single;
@@ -567,7 +670,8 @@ impl Engine {
                 #[cfg(feature = "in-process")]
                 let kept = (!decode_cx.excluded.is_empty())
                     .then(|| {
-                        kept_decode(
+                        kept_turn(
+                            false,
                             decode_index,
                             decode_profile,
                             decode_cx,
@@ -595,7 +699,7 @@ impl Engine {
                 }
             } else if decode_placed {
                 #[cfg(feature = "in-process")]
-                {
+                if self.takes_turns[usize::from(decode_index)] {
                     scratch.decode.partners = pools.partner_id(class, firsts);
                 }
                 *room = self.placed_side::<true, false>(
@@ -681,6 +785,8 @@ impl Engine {
             let (key, at) = (prefill_facts.session(), prefill_facts.now_micros);
             self.sessions.move_claim(key, claimed, WorkerId(0), at);
         }
+        #[cfg(feature = "in-process")]
+        scratch.set_decode_turn(None);
         *room = match last_shed {
             Some(last) if named_decode => target_missed(Decision::Shed(last)),
             Some(last) => Decision::Shed(last),
@@ -813,7 +919,7 @@ impl Engine {
             (prefill_index, tests_capacity),
             &side_facts,
             pool,
-            prefills,
+            (prefills.0, &mut *prefills.1, &mut *prefills.2),
             prefill_set,
             cx,
             &mut scratch.single,
@@ -854,7 +960,12 @@ impl Engine {
         *trace = prefill_pick.trace;
         trace.lifted = lifted;
         *session_verdict = prefill_pick.session_verdict;
-        if !scratch.decode.turnless {
+        if self.takes_turns[usize::from(prefill_index)] && !scratch.single.turnless {
+            let class = prefills.1[prefill_target.position as usize].pair_class;
+            scratch.single.turned = (class != 0).then_some(prefill_index);
+            scratch.prefill_key = prefill_classes_key(&[class]);
+        }
+        if self.takes_turns[usize::from(decode_index)] && !scratch.decode.turnless {
             scratch.set_decode_turn(Some(DecodeOrigin {
                 profile: decode_index,
                 among_first: false,

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::Write,
     time::{Duration, Instant},
 };
@@ -125,6 +126,7 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             .expect("a present gateway's stream opens")
             .into_inner();
         let (mut decided, mut credit) = (0u32, 0u32);
+        let mut seen = BTreeSet::new();
         let mut term = None;
         let refill = window / 8;
         let batch = refill / 2;
@@ -163,7 +165,13 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
                         outcome: Some(decision::Outcome::Pick(pick)),
                         ..
                     })) => {
-                        assert_eq!(answer.request_id, decided.to_be_bytes());
+                        let bytes: [u8; 4] = answer
+                            .request_id
+                            .as_slice()
+                            .try_into()
+                            .expect("four-byte request id");
+                        let id = u32::from_be_bytes(bytes);
+                        assert!(id < window && seen.insert(id), "unexpected id {id}");
                         let target = pick.targets.first().expect("a target").id;
                         assert!(workers.contains(&target), "{target}");
                         decided += 1;
@@ -177,7 +185,10 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
                 }
             }
         }
-        assert_eq!((decided, credit), (window, window));
+        assert_eq!(
+            (decided, credit, seen.len() as u32),
+            (window, window, window)
+        );
 
         requests
             .send({
@@ -1657,5 +1668,175 @@ async fn a_remote_gateway_hashes_with_the_controllers_learned_block_size_from_we
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn a_controller_serves_pair_uncached_tokens_match_and_load_limits() {
+    use smg_grand_central::document::API_VERSION;
+
+    const MODEL: &str = "m";
+    const GATEWAY: &str = "gateway-pair-uncached";
+    const PATIENCE: Duration = Duration::from_secs(20);
+    let yaml = format!(
+        r#"
+apiVersion: {API_VERSION}
+view:
+  labels: [tier=cold, tier=warm]
+profiles:
+  p_cold:
+    score:
+      - least-load: {{ mean_prefill_tokens: 64 }}
+      - prefix-affinity
+    pick: best
+  p_warm:
+    score:
+      - least-load: {{ mean_prefill_tokens: 64 }}
+      - prefix-affinity
+    pick: best
+  d:
+    pick: round-robin
+admissions:
+  cold_gate:
+    load_limits:
+      prefill:
+        - limit: 1500
+          metrics: [{{ name: sent.uncached_tokens }}]
+      decode:
+        - limit: 8192
+          metrics: [{{ name: sent.uncached_tokens }}]
+    scheduler:
+      mode: enforce
+      retry_after_s: {{ min: 1, max: 2 }}
+      queues: [{{ priority: -1, size: 4, timeout_ms: 60000 }}]
+bindings:
+  - match: {{ model: "{MODEL}", uncached_tokens: {{ min: 1024 }} }}
+    plan: pd-pair
+    labels: [tier=cold]
+    profile: {{ prefill: p_cold, decode: d }}
+    admission: cold_gate
+  - match: {{ model: "{MODEL}" }}
+    plan: pd-pair
+    labels: [tier=warm]
+    profile: {{ prefill: p_warm, decode: d }}
+"#
+    );
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("the listener");
+    let mut file = tempfile::NamedTempFile::new().expect("a policy file");
+    file.write_all(yaml.as_bytes()).expect("written");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("controller serves pair uncached_tokens match and load limits");
+
+    let (store, holder) = (controller.store(), controller.workers());
+    let add = |key: &str, role, tier: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert("tier".to_owned(), tier.to_owned());
+        ready(&holder, &store, facts).expect("ready worker")
+    };
+    let p_cold = add("http://p-cold:8000", Role::Prefill, "cold");
+    let p_warm = add("http://p-warm:8000", Role::Prefill, "warm");
+    let _d_cold = add("http://d-cold:8000", Role::Decode, "cold");
+    let _d_warm = add("http://d-warm:8000", Role::Decode, "warm");
+
+    let mut readiness = controller.readiness();
+    let addr = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway listener");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let asks = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("the listener accepts");
+        let (frames, sent) = mpsc::channel(4);
+        let mut session = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("a session")
+            .into_inner();
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
+        frames
+            .send({
+                let mut built = GatewayFrame::default();
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
+            })
+            .await
+            .expect("the Hello");
+        let welcome = session.message().await.expect("a frame");
+        assert!(matches!(
+            welcome.expect("a Welcome").frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+
+        let (requests, sent) = mpsc::channel(4);
+        let mut answers = client
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("a decide stream")
+            .into_inner();
+        let ask = |id: u32, prompt_tokens: u32| {
+            let mut facts = RequestFacts::default();
+            facts.model = MODEL.to_owned();
+            facts.phase = proto::Phase::Prefill.into();
+            facts.prompt_tokens = prompt_tokens;
+            facts.priority = -100;
+            facts.budget_micros = 5_000_000;
+            let mut req = DecideRequest::default();
+            req.request_id = id.to_be_bytes().to_vec();
+            req.facts = Some(facts);
+            req.holds_requests = true;
+            req
+        };
+        requests.send(ask(1, 1500)).await.expect("cold ask 1");
+        let (pick, _) = named(&mut answers).await.expect("cold answer 1");
+        assert_eq!(WorkerId(pick.expect("cold pick 1")[0]), p_cold);
+
+        requests.send(ask(2, 1500)).await.expect("cold ask 2");
+        let held = loop {
+            let answer = answers.message().await.expect("frame").expect("answer");
+            match answer.answer {
+                Some(decide_answer::Answer::Credit(_)) => continue,
+                Some(decide_answer::Answer::Decision(Decision {
+                    outcome: Some(decision::Outcome::Queue(_)),
+                    ..
+                })) => break true,
+                other => panic!("second cold ask not queued: {other:?}"),
+            }
+        };
+        assert!(held);
+
+        requests.send(ask(3, 500)).await.expect("warm ask");
+        let (pick, _) = named(&mut answers).await.expect("warm answer");
+        assert_eq!(WorkerId(pick.expect("warm pick")[0]), p_warm);
+    };
+    let (served, asked) = tokio::join!(
+        controller.serve(async {
+            let _ = stopped.await;
+        }),
+        async {
+            let asked = timeout(PATIENCE, asks).await;
+            stop.send(()).expect("the serve is listening for the stop");
+            asked
+        }
+    );
+    asked.expect("the decisions within patience");
     served.expect("a clean stop");
 }

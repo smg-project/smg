@@ -400,6 +400,44 @@ fn a_pick_that_is_filed_no_lease_ends_its_booking() {
 }
 
 #[test]
+fn a_waiting_ticket_has_its_turn_when_a_single_filing_rolls_back_on_term_ahead() {
+    let bed = holding();
+    let (store, objects) = (&bed.0, &bed.1);
+    let _first = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("first pick");
+    let request = Checked::new(frame_of(2, None)).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let (refused, ticket) = store.deciding(|world| {
+        let (decision, booked) = decide(store, world, objects, &taken, &mut frames, &loads, &own)
+            .expect("the engine decides");
+        assert!(decision.pick().is_some(), "second request fills the pool");
+        let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+        assert!(
+            put_out::turned(store, GATEWAY).is_empty(),
+            "ticket waits while request 2 holds the booking"
+        );
+        let refused = issue(store, world, objects, &taken, 9, &decision, booked);
+        (refused, ticket)
+    });
+    assert!(
+        matches!(refused, Err(LeaseRefused::TermAhead { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(booked_on(store), (vec![1.0], 1));
+    assert_eq!(
+        put_out::turned(store, GATEWAY),
+        [ticket],
+        "waiting ticket receives its turn when TermAhead rolls back the single booking"
+    );
+    let placed = asked(&bed, (3, GATEWAY), Some(ticket), false);
+    assert!(placed.pick().is_some(), "its turn came: {placed:?}");
+}
+
+#[test]
 fn a_seed_that_reads_as_a_leases_number_keeps_its_own_booking() {
     let first = filed(&holding(), 1, 1).expect("the store files the lease");
     let number = first.expect("a pick").id.0;
@@ -571,8 +609,8 @@ fn controller_for_ticket_keeps_aged_reserved_headroom_after_close_admission() {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [
-                { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-                { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+                { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+                { "priority": -1, "size": 4, "timeout_ms": 60_000 },
             ],
         },
     });
