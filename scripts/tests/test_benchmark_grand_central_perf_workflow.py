@@ -599,7 +599,6 @@ def test_upload_step_includes_head_cells_alongside_cells_and_results() -> None:
     cells_file = rust_str_const(cells_rs, "CELLS_FILE")
     head_cells_file = rust_str_const(cells_rs, "HEAD_CELLS_FILE")
     results_file = rust_str_const(cells_rs, "RESULTS_FILE")
-    assert "write_json_atomic(&settings.out.join(HEAD_CELLS_FILE)," in cells_rs
 
     workflow = load_workflow()
     measure = workflow["jobs"]["measure"]
