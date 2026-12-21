@@ -6785,3 +6785,127 @@ fn response_input_deserialize_covers_strings_items_size_hint_cap_and_error_paths
         }
     }
 }
+
+#[test]
+fn responses_input_item_validation_preserves_role_content_and_additional_tools_errors() {
+    for role in ["user", "assistant", "system", "developer"] {
+        validate_input_message_role(role).expect("valid role accepted");
+    }
+    for bad in ["", "USER", "tool", "root", "user "] {
+        let err = validate_input_message_role(bad).unwrap_err();
+        assert_eq!(err.code, "invalid_value");
+        assert_eq!(
+            err.message.as_deref(),
+            Some(
+                format!(
+                    "Invalid value: '{bad}'. Supported values are: 'assistant', 'system', 'developer', and 'user'."
+                )
+                .as_str()
+            )
+        );
+    }
+
+    let bad_role_empty: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [{"type": "message", "role": "bad", "content": ""}]
+    }))
+    .unwrap();
+    let errs = bad_role_empty.validate().unwrap_err();
+    assert_eq!(errs.field_errors()["input"][0].code, "invalid_value");
+
+    let empty_content: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [
+            {"type": "message", "role": "user", "content": "ok"},
+            {"type": "message", "role": "developer", "content": []}
+        ]
+    }))
+    .unwrap();
+    let errs = empty_content.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].code,
+        "message_content_empty"
+    );
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Message content parts cannot be empty")
+    );
+
+    let typed_empty_msg: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [
+            {"type": "message", "id": "msg_1", "role": "user", "content": []}
+        ]
+    }))
+    .unwrap();
+    let errs = typed_empty_msg.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].code,
+        "message_content_empty"
+    );
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Message content cannot be empty")
+    );
+
+    let ok_tool: ResponseTool = serde_json::from_value(json!({
+        "type": "function",
+        "name": "f",
+        "parameters": {"type": "object"}
+    }))
+    .unwrap();
+    let bad_tool: ResponseTool = serde_json::from_value(json!({
+        "type": "function",
+        "name": "f",
+        "parameters": 123
+    }))
+    .unwrap();
+    let msg_item: ResponseInputOutputItem =
+        serde_json::from_value(json!({"type": "message", "role": "user", "content": "ok"}))
+            .unwrap();
+
+    let mut req: ResponsesRequest = serde_json::from_str(r#"{"model":"m","input":"x"}"#).unwrap();
+    req.input = ResponseInput::Items(vec![
+        msg_item.clone(),
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![ok_tool.clone()],
+        },
+    ]);
+    req.validate()
+        .expect("valid AdditionalTools item validates");
+
+    req.input = ResponseInput::Items(vec![
+        msg_item.clone(),
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![bad_tool.clone()],
+        },
+    ]);
+    let errs = req.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Invalid type for 'input[1].tools[0].parameters': expected an object, but got a number instead.")
+    );
+
+    req.input = ResponseInput::Items(vec![
+        msg_item,
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![ok_tool],
+        },
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![bad_tool],
+        },
+    ]);
+    let errs = req.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Invalid type for 'input[2].tools[0].parameters': expected an object, but got a number instead.")
+    );
+}

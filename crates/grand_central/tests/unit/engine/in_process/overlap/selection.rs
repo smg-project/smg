@@ -444,6 +444,73 @@ fn selection_class_classifies_predictor_only_hash_profile_by_predicted_depth() {
     );
 }
 
+#[test]
+fn superseded_predictor_only_hash_lookup_reports_expected_wait_fallback() {
+    let (affinity, _, _) = hosted(false);
+    let spec1 = alone_sampled_as(2, |doc| {
+        let mut doc = keyed_by_block(doc);
+        doc.generation = 1;
+        doc.view.boundaries = vec![BLOCK, 3 * BLOCK];
+        doc
+    });
+    let spec2 = alone_sampled_as(2, |doc| {
+        let mut doc = keyed_by_block(doc);
+        doc.generation = 2;
+        doc.view.boundaries = vec![2 * BLOCK, 4 * BLOCK];
+        doc
+    });
+    let (workers, ids) = pool(2);
+    let rows = records(&ids);
+    let (old_pool, new_pool, cold_old_pool) = (
+        PoolAffinity::default(),
+        PoolAffinity::default(),
+        PoolAffinity::default(),
+    );
+    let run =
+        |pool_affinity: &PoolAffinity, spec: &AppliedSpec, seed: u64, asked: &PromptHashes| {
+            let pool_facts = PoolFacts {
+                pool_size: 2,
+                generation: spec.generation(),
+                ..PoolFacts::default()
+            };
+            let mut scratch = Scratch::new();
+            let cx = Constraints::default();
+            decide(
+                &affinity,
+                pool_affinity,
+                spec,
+                &workers,
+                &ids,
+                &mut request(asked, seed, NOW),
+                None,
+                |_| None,
+                || None,
+                |_| true,
+                |req| {
+                    spec.engine()
+                        .decide(req, &pool_facts, &rows, &cx, &mut scratch)
+                },
+            )
+        };
+    let asked = prompt(5_500, 4);
+    assert_eq!(
+        class_of(&run(&old_pool, &spec1, 1, &asked)),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+    assert_eq!(
+        class_of(&run(&new_pool, &spec2, 2, &asked)),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+    assert_eq!(
+        class_of(&run(&old_pool, &spec1, 3, &asked)),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+    assert_eq!(
+        class_of(&run(&cold_old_pool, &spec1, 4, &asked)),
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+}
+
 /// Second-read (`name_kept`) updates the carried deepest depth without rescanning holders.
 #[test]
 fn selection_class_tracks_deepest_depth_across_second_read() {
