@@ -155,7 +155,7 @@ macro_rules! realtime_session_optional_fields {
             } = req;
         };
 
-        /// Every slot stays heap-free (`None` or `Copy`) so `write_fresh_field` never leaks.
+        /// No slot owns heap data, so `write_fresh_field` never leaks.
         #[inline(always)]
         fn wire_default_realtime_session() -> RealtimeSessionCreateRequest {
             RealtimeSessionCreateRequest {
