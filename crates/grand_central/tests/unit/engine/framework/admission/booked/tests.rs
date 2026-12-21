@@ -181,3 +181,16 @@ fn a_validated_spec_leaves_its_booking_table_unallocated() {
     let admitted = spec.engine().admitted().expect("an admission");
     assert!(admitted.bookings.get().is_none());
 }
+
+#[cfg(feature = "controller")]
+impl Admitted {
+    pub(crate) fn out_was_put_out(&self, lease: u64) -> bool {
+        use super::{Key, OfLease};
+
+        let standing = self.bookings.of(Key::Lease(lease)).lock();
+        matches!(
+            standing.outs.get(&lease),
+            Some(OfLease::Listed { listed, .. }) if listed.was_put_out()
+        )
+    }
+}
