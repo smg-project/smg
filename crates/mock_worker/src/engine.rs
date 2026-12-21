@@ -607,15 +607,20 @@ impl EngineShared {
         }
     }
 
-    fn match_prefix(&self, keys: &[u64]) -> usize {
+    fn match_prefix_aligned(&self, keys: &[u64], prompt_len: Option<u32>) -> (usize, bool) {
+        if !self.prefix_cache {
+            return (0, true);
+        }
         let mirror = self.cache_mirror.read().unwrap_or_else(|p| p.into_inner());
         let main = keys.iter().take_while(|k| mirror.contains_key(k)).count();
         let unrecorded = unrecorded_mask(&self.kv_cache_groups);
-        hit_over_groups(
+        match_blocks_in_groups(
             main,
             keys,
+            prompt_len,
             &self.kv_cache_groups,
-            self.block_size.max(1) as usize,
+            self.block_size,
+            self.prefix_hit_step,
             |key| mirror.get(&key).copied().unwrap_or(unrecorded),
         )
     }
@@ -637,9 +642,13 @@ impl EngineShared {
             owned = prompt_blocks(ids, self.block_size as usize).0;
             &owned
         };
-        let local = self.match_prefix(keys);
-        let best = local + l3_match_prefix(keys, local, self.global_l3);
-        let best = align_hit_blocks(best, self.block_size, self.prefix_hit_step);
+        let (local, aligned) = self.match_prefix_aligned(keys, None);
+        let best = if aligned {
+            local
+        } else {
+            let best = local + l3_match_prefix(keys, local, self.global_l3);
+            align_hit_blocks(best, self.block_size, self.prefix_hit_step)
+        };
         (best as u32 * self.block_size).min(prompt_len)
     }
 }
@@ -1348,15 +1357,20 @@ impl Engine {
     pub(crate) fn cached_tokens_for(&self, token_ids: &[u32]) -> CacheTruth {
         let bs = self.shared.block_size.max(1);
         let keys = prompt_blocks(token_ids, bs as usize).0;
-        let local = self.shared.match_prefix(&keys);
-        let restorable = l3_match_prefix(&keys, local, self.shared.global_l3);
-        let (matched, restored) = reuse_blocks(
-            local,
-            restorable,
-            token_ids.len() as u32,
-            bs,
-            self.shared.prefix_hit_step,
-        );
+        let prompt_len = token_ids.len() as u32;
+        let (local, aligned) = self.shared.match_prefix_aligned(&keys, Some(prompt_len));
+        let (matched, restored) = if aligned {
+            (local, 0)
+        } else {
+            let restorable = l3_match_prefix(&keys, local, self.shared.global_l3);
+            reuse_blocks(
+                local,
+                restorable,
+                prompt_len,
+                bs,
+                self.shared.prefix_hit_step,
+            )
+        };
         let (matched, restored) = (matched as u32, restored as u32);
         CacheTruth {
             cached_tokens: (matched + restored) * bs,
@@ -1910,6 +1924,7 @@ impl BlockPool {
         self.allocated.saturating_sub(idle)
     }
 
+    #[cfg(test)]
     fn match_prefix(&self, keys: &[u64], p: &EngineParams) -> usize {
         let main = keys
             .iter()
@@ -1921,6 +1936,28 @@ impl BlockPool {
             keys,
             &p.kv_cache_groups,
             p.block_size.max(1) as usize,
+            |key| self.groups_of(key, unrecorded),
+        )
+    }
+
+    fn match_prefix_aligned(
+        &self,
+        keys: &[u64],
+        prompt_len: Option<u32>,
+        p: &EngineParams,
+    ) -> (usize, bool) {
+        let main = keys
+            .iter()
+            .take_while(|k| self.refs.contains_key(k))
+            .count();
+        let unrecorded = unrecorded_mask(&p.kv_cache_groups);
+        match_blocks_in_groups(
+            main,
+            keys,
+            prompt_len,
+            &p.kv_cache_groups,
+            p.block_size,
+            p.prefix_hit_step,
             |key| self.groups_of(key, unrecorded),
         )
     }
@@ -2229,7 +2266,10 @@ impl SchedulerState {
         if !p.prefix_cache {
             return (0, 0);
         }
-        let local = self.pool.match_prefix(keys, p);
+        let (local, aligned) = self.pool.match_prefix_aligned(keys, Some(prompt_len), p);
+        if aligned {
+            return (local, 0);
+        }
         let restorable = l3_match_prefix(keys, local, p.global_l3_blocks > 0);
         reuse_blocks(
             local,
@@ -3096,6 +3136,44 @@ fn unrecorded_mask(groups: &[KvCacheGroup]) -> u8 {
         .map_or(0, |index| 1u8 << index)
 }
 
+fn single_main_group(groups: &[KvCacheGroup]) -> bool {
+    matches!(
+        groups,
+        [group] if KvCacheGroup::MAIN_KINDS.contains(&group.kind.as_str())
+    )
+}
+
+fn match_blocks_in_groups(
+    main: usize,
+    keys: &[u64],
+    prompt_len: Option<u32>,
+    groups: &[KvCacheGroup],
+    block_size: u32,
+    prefix_hit_step: Option<u32>,
+    mask_of: impl Fn(u64) -> u8,
+) -> (usize, bool) {
+    let bs = block_size.max(1);
+    let step = hit_step_blocks(bs, prefix_hit_step);
+    if single_main_group(groups) {
+        return (main.min(keys.len()), false);
+    }
+    if step > 1 {
+        let keys = match prompt_len {
+            Some(0) => &keys[..0],
+            Some(len) => &keys[..keys.len().min(((len - 1) / bs) as usize)],
+            None => keys,
+        };
+        return (
+            hit_over_groups_step(main, keys, groups, bs as usize, step, mask_of),
+            true,
+        );
+    }
+    (
+        hit_over_groups(main, keys, groups, bs as usize, mask_of),
+        false,
+    )
+}
+
 fn hit_over_groups(
     main: usize,
     keys: &[u64],
@@ -3103,6 +3181,18 @@ fn hit_over_groups(
     block_size: usize,
     mask_of: impl Fn(u64) -> u8,
 ) -> usize {
+    hit_over_groups_step(main, keys, groups, block_size, 1, mask_of)
+}
+
+fn hit_over_groups_step(
+    main: usize,
+    keys: &[u64],
+    groups: &[KvCacheGroup],
+    block_size: usize,
+    step_blocks: usize,
+    mask_of: impl Fn(u64) -> u8,
+) -> usize {
+    let step = step_blocks.max(1);
     let no_main_group = !groups
         .iter()
         .any(|group| KvCacheGroup::MAIN_KINDS.contains(&group.kind.as_str()));
@@ -3112,7 +3202,11 @@ fn hit_over_groups(
         main.min(keys.len())
     };
     if cur == 0 || (!no_main_group && groups.len() <= 1) {
-        return cur;
+        return (cur / step) * step;
+    }
+    cur = (cur / step) * step;
+    if cur == 0 {
+        return 0;
     }
     loop {
         let start = cur;
@@ -3143,6 +3237,7 @@ fn hit_over_groups(
             };
             cur = cur.min(hit);
         }
+        cur = (cur / step) * step;
         if cur == start || cur == 0 {
             return cur;
         }
@@ -4954,6 +5049,118 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn prefix_hit_step_requires_hybrid_groups_at_aligned_boundary() {
+        let mamba_params = |step| EngineParams {
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                KvCacheGroup {
+                    kind: "mamba".into(),
+                    sliding_window: 0,
+                },
+            ],
+            ..step_params(step)
+        };
+        let p = mamba_params(Some(16));
+        let mut st = warm_cache(&p, (0..25).collect());
+        let ext: Vec<u32> = (0..24).chain(6_000..6_005).collect();
+        let (r1, _rx1) = req("no-mamba-at-16", ext.clone(), 4);
+        st.enqueue(r1, &p);
+        assert_eq!(st.snapshot(&p).num_waiting_uncached_tokens, 29);
+        let s1 = st.step(&p);
+        assert_eq!(s1.admitted[0].cached_tokens, 0);
+        assert_pass_ms(&s1, p.timing.prefill_pass_ms(29, 29), "no-mamba-at-16");
+        st.preempt_last(&p);
+        assert_eq!(st.snapshot(&p).num_waiting_uncached_tokens, 30);
+        deliver_step(&st.step(&p));
+        while !st.is_idle() {
+            deliver_step(&st.step(&p));
+        }
+
+        let mut st_hit = warm_cache(&p, (0..17).collect());
+        let (rw25, _rxw25) = req("warm-25", (0..25).collect(), 1);
+        st_hit.enqueue(rw25, &p);
+        while !st_hit.is_idle() {
+            deliver_step(&st_hit.step(&p));
+        }
+        let (r2, _rx2) = req("mamba-at-16", (0..24).chain(6_100..6_105).collect(), 1);
+        st_hit.enqueue(r2, &p);
+        assert_eq!(st_hit.snapshot(&p).num_waiting_uncached_tokens, 13);
+        let s2 = st_hit.step(&p);
+        assert_eq!(s2.admitted[0].cached_tokens, 16);
+        assert_pass_ms(&s2, p.timing.prefill_pass_ms(13, 13), "mamba-at-16");
+
+        let p8 = mamba_params(Some(8));
+        let mut st8 = warm_cache(&p8, (7_000..7_009).collect());
+        let (rw25, _rxw25) = req("warm-25", (7_000..7_025).collect(), 1);
+        st8.enqueue(rw25, &p8);
+        while !st8.is_idle() {
+            deliver_step(&st8.step(&p8));
+        }
+        let (r8, _rx8) = req("step-down", (7_000..7_020).chain(7_500..7_504).collect(), 1);
+        st8.enqueue(r8, &p8);
+        assert_eq!(st8.snapshot(&p8).num_waiting_uncached_tokens, 16);
+        assert_eq!(st8.step(&p8).admitted[0].cached_tokens, 8);
+
+        let p_none = mamba_params(None);
+        let mut st_none = warm_cache(&p_none, (0..25).collect());
+        let (rn, _rxn) = req("no-step", ext, 1);
+        st_none.enqueue(rn, &p_none);
+        assert_eq!(st_none.snapshot(&p_none).num_waiting_uncached_tokens, 5);
+        assert_eq!(st_none.step(&p_none).admitted[0].cached_tokens, 24);
+    }
+
+    #[tokio::test]
+    async fn prefix_hit_step_hybrid_cache_truth_and_oracle_match_admission() {
+        let p = EngineParams {
+            kv_cache_groups: vec![
+                KvCacheGroup::full_attention(),
+                KvCacheGroup {
+                    kind: "mamba".into(),
+                    sliding_window: 0,
+                },
+            ],
+            ..step_params(Some(16))
+        };
+        let engine = Engine::spawn(p.clone());
+        let run_on = |eng: &Engine, id: &'static str, prompt: Vec<u32>| {
+            let mut rx = submit(eng, id, prompt);
+            async move {
+                while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                {
+                    if matches!(ev, GenEvent::Done { .. }) {
+                        break;
+                    }
+                }
+            }
+        };
+        run_on(&engine, "hyb-warm-25", (98_700..98_725).collect()).await;
+        let p1: Vec<u32> = (98_700..98_724).chain(98_780..98_785).collect();
+        let t1 = engine.cached_tokens_for(&p1);
+        assert_eq!((t1.cached_tokens, t1.cached_blocks), (0, 0));
+        run_on(&engine, "hyb-probe-miss", p1).await;
+        let r1 = records_since(0, usize::MAX)
+            .into_iter()
+            .find(|r| r.request_id == "hyb-probe-miss")
+            .unwrap();
+        assert_eq!((r1.cached_tokens, r1.oracle_tokens), (0, 0));
+
+        let engine2 = Engine::spawn(p);
+        run_on(&engine2, "hyb-warm-17", (98_800..98_817).collect()).await;
+        run_on(&engine2, "hyb-warm-25b", (98_800..98_825).collect()).await;
+        let p2: Vec<u32> = (98_800..98_824).chain(98_890..98_895).collect();
+        let t2 = engine2.cached_tokens_for(&p2);
+        assert_eq!((t2.cached_tokens, t2.cached_blocks), (16, 4));
+        run_on(&engine2, "hyb-probe-hit", p2).await;
+        let r2 = records_since(0, usize::MAX)
+            .into_iter()
+            .find(|r| r.request_id == "hyb-probe-hit")
+            .unwrap();
+        assert_eq!((r2.cached_tokens, r2.oracle_tokens), (16, 16));
     }
 
     #[test]
