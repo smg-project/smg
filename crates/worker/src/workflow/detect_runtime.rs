@@ -158,13 +158,29 @@ async fn probe_models_endpoint(
     }
 }
 
+enum RowProbe {
+    Answered(&'static str, Option<StatusCode>),
+    Absent(String),
+    Inconclusive(String, bool),
+}
+
+impl RowProbe {
+    fn is_absent(&self, ignore_legacy: bool) -> bool {
+        match self {
+            Self::Absent(_) => true,
+            Self::Answered(_, primary) => ignore_legacy && primary.is_some(),
+            Self::Inconclusive(_, legacy_only) => ignore_legacy && *legacy_only,
+        }
+    }
+}
+
 async fn probe_path(
     url: &str,
     path: &str,
     deadline: Instant,
     client: &Client,
     api_key: Option<&str>,
-) -> Result<Option<StatusCode>, String> {
+) -> Result<Option<(StatusCode, bool)>, String> {
     let probe_url = http_route_url(&http_base_url(url), path);
 
     let timeout = deadline.saturating_duration_since(Instant::now());
@@ -188,7 +204,13 @@ async fn probe_path(
         return Err(format!("{path} returned {status}"));
     }
 
-    Ok((!status.is_success()).then_some(status))
+    let smg_unknown = status == StatusCode::NOT_FOUND
+        && response
+            .headers()
+            .get("x-smg-error-code")
+            .and_then(|v| v.to_str().ok())
+            == Some("unknown_url");
+    Ok((!status.is_success()).then_some((status, smg_unknown)))
 }
 
 async fn detect_http_runtime(
@@ -231,30 +253,42 @@ async fn detect_http_runtime(
     // credentials, over a superseded client or plaintext.
     ensure_policy_current(policy_guard)?;
 
+    let skip_legacy = matches!(models_probe, Some(ModelsProbe::UnrecognizedOwnedBy(_)));
     // A later row's path may be served by an earlier row's runtime too, so the earliest row whose
     // path answers decides.
     let mut pending = FuturesUnordered::new();
     for (i, row) in HTTP_RUNTIMES.iter().enumerate() {
         pending.push(async move {
-            let res = async {
-                let Some(s) = probe_path(url, row.path, deadline, client, api_key).await? else {
-                    return Ok(None);
-                };
-                if let Some(legacy) = row.legacy_path.filter(|_| s == StatusCode::NOT_FOUND) {
+            let res: Result<RowProbe, String> = async {
+                let (s, smg_unknown) =
+                    match probe_path(url, row.path, deadline, client, api_key).await {
+                        Ok(None) => return Ok(RowProbe::Answered(row.path, None)),
+                        Ok(Some(v)) => v,
+                        Err(e) => return Ok(RowProbe::Inconclusive(e, false)),
+                    };
+                if let Some(legacy) = row
+                    .legacy_path
+                    .filter(|_| s == StatusCode::NOT_FOUND && !smg_unknown && !skip_legacy)
+                {
                     ensure_policy_current(policy_guard)?;
-                    return probe_path(url, legacy, deadline, client, api_key)
-                        .await
-                        .map(|l| l.map(|l| format!("returned {s} ({legacy}: returned {l})")))
-                        .map_err(|e| format!("returned {s} ({e})"));
+                    return Ok(
+                        match probe_path(url, legacy, deadline, client, api_key).await {
+                            Ok(None) => RowProbe::Answered(legacy, Some(s)),
+                            Ok(Some((l, _))) => {
+                                RowProbe::Absent(format!("returned {s} ({legacy}: returned {l})"))
+                            }
+                            Err(e) => RowProbe::Inconclusive(format!("returned {s} ({e})"), true),
+                        },
+                    );
                 }
-                Ok(Some(format!("returned {s}")))
+                Ok(RowProbe::Absent(format!("returned {s}")))
             }
             .await;
             (i, res)
         });
     }
     let mut probes = [const { None }; HTTP_RUNTIMES.len()];
-    let mut inconclusive = false;
+    let (legacy_deadline, mut legacy_only_winner) = (deadline - budget / 10, false);
     while !pending.is_empty() || models_probe.is_none() {
         tokio::select! {
             biased;
@@ -266,44 +300,61 @@ async fn detect_http_runtime(
                 }
                 models_probe = Some(probe);
             }
-            Some((i, probe)) = pending.next(), if !pending.is_empty() => {
-                probes[i] = Some(match probe {
-                    Err(e) if e.contains(POOL_TLS_SUPERSEDED) => return Err(e),
-                    other => other,
-                });
-                match probes.iter().find(|s| !matches!(s, Some(Ok(Some(_))))) {
-                    Some(Some(Ok(None))) => break,
-                    Some(Some(Err(_))) => {
-                        inconclusive = true;
-                        pending.clear();
-                    }
-                    _ => {}
-                }
+            Some((i, probe)) = pending.next(), if !pending.is_empty() => probes[i] = Some(probe?),
+            () = sleep_until(legacy_deadline), if legacy_only_winner && models_probe.is_none() => {
+                break;
             }
         }
+        let ignore_legacy = matches!(models_probe, Some(ModelsProbe::UnrecognizedOwnedBy(_)));
+        legacy_only_winner = false;
+        match probes
+            .iter()
+            .find(|s| !s.as_ref().is_some_and(|p| p.is_absent(ignore_legacy)))
+        {
+            Some(Some(RowProbe::Answered(_, None))) => break,
+            Some(Some(RowProbe::Answered(_, Some(_)))) if models_probe.is_some() => break,
+            Some(Some(RowProbe::Answered(_, Some(_)))) => legacy_only_winner = true,
+            Some(Some(RowProbe::Inconclusive(_, legacy_only)))
+                if !legacy_only || models_probe.is_some() =>
+            {
+                pending.clear();
+            }
+            _ => {}
+        }
     }
-    let answered: Vec<&HttpRuntime> = HTTP_RUNTIMES
+    let ignore_legacy = matches!(models_probe, Some(ModelsProbe::UnrecognizedOwnedBy(_)));
+    let inconclusive = matches!(
+        probes
+            .iter()
+            .find(|s| !s.as_ref().is_some_and(|p| p.is_absent(ignore_legacy))),
+        Some(Some(RowProbe::Inconclusive(..)))
+    );
+    let answered: Vec<(&HttpRuntime, &'static str)> = HTTP_RUNTIMES
         .iter()
         .zip(&probes)
-        .filter(|(_, probe)| matches!(probe, Some(Ok(None))))
-        .map(|(row, _)| row)
+        .filter_map(|(row, probe)| match probe {
+            Some(p @ RowProbe::Answered(path, _)) if !p.is_absent(ignore_legacy) => {
+                Some((row, *path))
+            }
+            _ => None,
+        })
         .collect();
-    if let Some(row) = answered.first().filter(|_| !inconclusive) {
+    if let Some(&(row, path)) = answered.first().filter(|_| !inconclusive) {
         ensure_policy_current(policy_guard)?;
-        if let Some(later) = answered.get(1) {
+        if let Some(&(_, later_path)) = answered.get(1) {
             debug!(
                 "Both {} and {} succeeded for {}; {} is {}-specific, detecting as {}",
-                row.path,
-                later.path,
+                path,
+                later_path,
                 Endpoint::redacted_str(url),
-                row.path,
+                path,
                 row.runtime,
                 row.runtime
             );
-        } else if row.path != HTTP_RUNTIMES[0].path {
+        } else if path != HTTP_RUNTIMES[0].path {
             debug!(
                 "Detected HTTP backend via {} (no {}): {}",
-                row.path, HTTP_RUNTIMES[0].path, row.runtime
+                path, HTTP_RUNTIMES[0].path, row.runtime
             );
         }
         return Ok(row.runtime);
@@ -317,8 +368,8 @@ async fn detect_http_runtime(
         other => other,
     };
     match models_probe {
-        // A gateway in front of an engine reports its own owner and serves no row's path; register
-        // it as generic instead of rejecting a healthy worker.
+        // A gateway in front of an engine reports its own owner and serves no row's primary path;
+        // register it as generic instead of rejecting a healthy worker.
         ModelsProbe::UnrecognizedOwnedBy(owned_by) => {
             let probed = HTTP_RUNTIMES
                 .iter()
@@ -340,8 +391,13 @@ async fn detect_http_runtime(
                 .iter()
                 .zip(probes)
                 .map(|(row, probe)| match probe {
-                    Some(Ok(None)) => format!("; {}: answered", row.path),
-                    Some(Ok(Some(d)) | Err(d)) => format!("; {}: {d}", row.path),
+                    Some(RowProbe::Answered(_, None)) => format!("; {}: answered", row.path),
+                    Some(RowProbe::Answered(p, Some(s))) => {
+                        format!("; {}: returned {s} ({p}: answered)", row.path)
+                    }
+                    Some(RowProbe::Absent(d) | RowProbe::Inconclusive(d, _)) => {
+                        format!("; {}: {d}", row.path)
+                    }
                     None => format!("; {}: not completed", row.path),
                 })
                 .collect();

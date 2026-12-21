@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use axum::{
     http::{StatusCode, Uri},
@@ -817,43 +820,61 @@ async fn detect_grpc_runtime_keeps_slow_first_runtime_eligible_under_shared_dead
     }
 }
 
+async fn hold_clock_until(done: &AtomicBool, mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..1_000_000 {
+        if ready() {
+            return true;
+        }
+        if done.load(Ordering::Acquire) {
+            return ready();
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("condition not reached while paused clock stood still");
+}
+
 #[tokio::test(start_paused = true)]
 async fn detect_runtime_step_keeps_slow_models_request_alive_past_halfway_mark() {
     let cases = [
-        (
-            "6s /v1/models with 404 fallbacks",
-            Router::new().route(
+        ("404 fallbacks", StatusCode::NOT_FOUND),
+        ("503 /version fallback", StatusCode::SERVICE_UNAVAILABLE),
+    ];
+
+    for (label, version_status) in cases {
+        let models_entered = Arc::new(AtomicBool::new(false));
+        let fallback_hit = Arc::new(AtomicBool::new(false));
+        let release_models = Arc::new(tokio::sync::Notify::new());
+        let step_done = Arc::new(AtomicBool::new(false));
+
+        let models_entered_h = Arc::clone(&models_entered);
+        let release_models_h = Arc::clone(&release_models);
+        let fallback_hit_h = Arc::clone(&fallback_hit);
+        let router = Router::new()
+            .route(
                 "/v1/models",
-                get(|| async {
-                    tokio::time::sleep(Duration::from_secs(6)).await;
-                    Json(json!({
-                        "object": "list",
-                        "data": [{"id": "m", "object": "model", "owned_by": "vllm"}]
-                    }))
-                }),
-            ),
-        ),
-        (
-            "6s /v1/models with 503 /version fallback",
-            Router::new()
-                .route(
-                    "/v1/models",
-                    get(|| async {
-                        tokio::time::sleep(Duration::from_secs(6)).await;
+                get(move || {
+                    let entered = Arc::clone(&models_entered_h);
+                    let release = Arc::clone(&release_models_h);
+                    async move {
+                        entered.store(true, Ordering::Release);
+                        release.notified().await;
                         Json(json!({
                             "object": "list",
                             "data": [{"id": "m", "object": "model", "owned_by": "vllm"}]
                         }))
-                    }),
-                )
-                .route(
-                    "/version",
-                    get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
-                ),
-        ),
-    ];
-
-    for (label, router) in cases {
+                    }
+                }),
+            )
+            .route(
+                "/version",
+                get(move || {
+                    let hit = Arc::clone(&fallback_hit_h);
+                    async move {
+                        hit.store(true, Ordering::Release);
+                        version_status
+                    }
+                }),
+            );
         let (url, server) = serve_router(router).await;
         let mut ctx = local_context(
             no_engine_host(),
@@ -862,15 +883,36 @@ async fn detect_runtime_step_keeps_slow_models_request_alive_past_halfway_mark()
         );
         ctx.data.http_client_handle = Some(worker_client());
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
-            DetectRuntimeStep.execute(&mut ctx),
-        )
-        .await
-        .expect("slow /v1/models must finish within the step timeout")
-        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let (result, ()) = tokio::join!(
+            async {
+                let res = tokio::time::timeout(
+                    Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+                    DetectRuntimeStep.execute(&mut ctx),
+                )
+                .await;
+                step_done.store(true, Ordering::Release);
+                res
+            },
+            async {
+                assert!(
+                    hold_clock_until(&step_done, || models_entered.load(Ordering::Acquire)).await,
+                    "{label}: /v1/models never reached server"
+                );
+                tokio::time::sleep(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS / 2)).await;
+                assert!(
+                    hold_clock_until(&step_done, || fallback_hit.load(Ordering::Acquire)).await,
+                    "{label}: fallback probe did not start at halfway mark"
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                release_models.notify_one();
+                hold_clock_until(&step_done, || step_done.load(Ordering::Acquire)).await;
+            }
+        );
         server.abort();
 
+        let result = result
+            .expect("slow /v1/models must finish within the step timeout")
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
         assert_eq!(result, StepResult::Success, "{label}");
         assert_eq!(
             ctx.data.detected_runtime_type.as_deref(),
@@ -934,23 +976,304 @@ async fn worker_registration_detects_legacy_sglang_via_get_server_info_fallback(
     assert_eq!(workers[0].metadata().spec.runtime_type, RuntimeType::Sglang);
     assert_eq!(workers[0].model_id(), "m");
 
-    let (url, server) = serve_router(
+    let (url, server) = serve_router(Router::new().route(
+        "/get_server_info",
+        get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+    ))
+    .await;
+    let err = detect_http_runtime(&url, 5, &worker_client(), None, None)
+        .await
+        .expect_err("503 /get_server_info must fail when /v1/models and /server_info return 404");
+    server.abort();
+    assert!(err.contains("/get_server_info"), "{err}");
+    assert!(err.contains("503"), "{err}");
+}
+
+#[tokio::test]
+async fn http_detection_keeps_nested_smg_gateway_generic_despite_proxied_get_server_info() {
+    use std::sync::atomic::AtomicUsize;
+
+    use axum::http::{HeaderName, HeaderValue};
+
+    let smg_not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            [(
+                HeaderName::from_static("x-smg-error-code"),
+                HeaderValue::from_static("unknown_url"),
+            )],
+        )
+    };
+    let self_hosted_models = || {
         models_route(json!({
             "object": "list",
             "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
         }))
+    };
+
+    for (label, legacy_status) in [
+        ("healthy SGLang backend (200)", StatusCode::OK),
+        ("no healthy workers (503)", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let legacy_hits = Arc::new(AtomicUsize::new(0));
+        let legacy_hits_h = Arc::clone(&legacy_hits);
+        let router = self_hosted_models()
+            .route(
+                "/get_server_info",
+                get(move || {
+                    let hits = Arc::clone(&legacy_hits_h);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (legacy_status, Json(json!({"model_path": "m"})))
+                    }
+                }),
+            )
+            .fallback(move || async move { smg_not_found() });
+        let (url, server) = serve_router(router).await;
+
+        let runtime = detect_http_runtime(&url, 5, &worker_client(), None, None)
+            .await
+            .unwrap_or_else(|e| panic!("nested SMG gateway ({label}): {e}"));
+        server.abort();
+
+        assert_eq!(runtime, RuntimeType::Generic, "{label}");
+        assert_eq!(legacy_hits.load(Ordering::SeqCst), 0, "{label}");
+    }
+
+    let legacy_hits = Arc::new(AtomicUsize::new(0));
+    let legacy_hits_h = Arc::clone(&legacy_hits);
+    let empty_smg = models_route(json!({"object": "list", "data": []}))
         .route(
             "/get_server_info",
-            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            get(move || {
+                let hits = Arc::clone(&legacy_hits_h);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"model_path": "m"}))
+                }
+            }),
+        )
+        .fallback(move || async move { smg_not_found() });
+    let (url, server) = serve_router(empty_smg).await;
+    detect_http_runtime(&url, 5, &worker_client(), None, None)
+        .await
+        .expect_err("SMG unknown_url 404 must not fall through to legacy SGLang");
+    server.abort();
+    assert_eq!(legacy_hits.load(Ordering::SeqCst), 0);
+
+    for (label, legacy_status) in [
+        ("proxy without SMG header (200)", StatusCode::OK),
+        (
+            "proxy without SMG header (503)",
+            StatusCode::SERVICE_UNAVAILABLE,
         ),
-    )
-    .await;
+    ] {
+        let router = self_hosted_models().route(
+            "/get_server_info",
+            get(move || async move { (legacy_status, Json(json!({"model_path": "m"}))) }),
+        );
+        let (url, server) = serve_router(router).await;
+
+        let runtime = detect_http_runtime(&url, 5, &worker_client(), None, None)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        server.abort();
+
+        assert_eq!(runtime, RuntimeType::Generic, "{label}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_detection_ignores_legacy_answer_when_slow_models_reports_unrecognized_owner() {
+    let models_entered = Arc::new(AtomicBool::new(false));
+    let legacy_hit = Arc::new(AtomicBool::new(false));
+    let release_models = Arc::new(tokio::sync::Notify::new());
+    let step_done = Arc::new(AtomicBool::new(false));
+
+    let models_entered_h = Arc::clone(&models_entered);
+    let release_models_h = Arc::clone(&release_models);
+    let legacy_hit_h = Arc::clone(&legacy_hit);
+    let router = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let entered = Arc::clone(&models_entered_h);
+                let release = Arc::clone(&release_models_h);
+                async move {
+                    entered.store(true, Ordering::Release);
+                    release.notified().await;
+                    Json(json!({
+                        "object": "list",
+                        "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/get_server_info",
+            get(move || {
+                let hit = Arc::clone(&legacy_hit_h);
+                async move {
+                    hit.store(true, Ordering::Release);
+                    Json(json!({"model_path": "m"}))
+                }
+            }),
+        );
+    let (url, server) = serve_router(router).await;
+    let mut ctx = local_context(
+        no_engine_host(),
+        WorkerSpec::new(url),
+        Some(ConnectionMode::Http),
+    );
+    ctx.data.http_client_handle = Some(worker_client());
+
+    let (result, ()) = tokio::join!(
+        async {
+            let res = tokio::time::timeout(
+                Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+                DetectRuntimeStep.execute(&mut ctx),
+            )
+            .await;
+            step_done.store(true, Ordering::Release);
+            res
+        },
+        async {
+            assert!(
+                hold_clock_until(&step_done, || models_entered.load(Ordering::Acquire)).await,
+                "/v1/models never reached server"
+            );
+            tokio::time::sleep(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS / 2)).await;
+            assert!(
+                hold_clock_until(&step_done, || legacy_hit.load(Ordering::Acquire)).await,
+                "/get_server_info did not run at halfway mark"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                !step_done.load(Ordering::Acquire),
+                "legacy-only answer must wait for pending /v1/models"
+            );
+            release_models.notify_one();
+            hold_clock_until(&step_done, || step_done.load(Ordering::Acquire)).await;
+        }
+    );
+    server.abort();
+
+    let result = result
+        .expect("detection must finish within step timeout")
+        .unwrap();
+    assert_eq!(result, StepResult::Success);
+    assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("generic"));
+
+    let legacy_hit = Arc::new(AtomicBool::new(false));
+    let step_done = Arc::new(AtomicBool::new(false));
+    let legacy_hit_h = Arc::clone(&legacy_hit);
+    let stalled_router = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { std::future::pending::<StatusCode>().await }),
+        )
+        .route(
+            "/get_server_info",
+            get(move || {
+                let hit = Arc::clone(&legacy_hit_h);
+                async move {
+                    hit.store(true, Ordering::Release);
+                    Json(json!({"model_path": "m"}))
+                }
+            }),
+        );
+    let (url, server) = serve_router(stalled_router).await;
+    let mut ctx = local_context(
+        no_engine_host(),
+        WorkerSpec::new(url),
+        Some(ConnectionMode::Http),
+    );
+    ctx.data.http_client_handle = Some(worker_client());
+    let (result, ()) = tokio::join!(
+        async {
+            let res = tokio::time::timeout(
+                Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+                DetectRuntimeStep.execute(&mut ctx),
+            )
+            .await;
+            step_done.store(true, Ordering::Release);
+            res
+        },
+        async {
+            tokio::time::sleep(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS / 2)).await;
+            assert!(
+                hold_clock_until(&step_done, || legacy_hit.load(Ordering::Acquire)).await,
+                "/get_server_info did not run at halfway mark"
+            );
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            hold_clock_until(&step_done, || step_done.load(Ordering::Acquire)).await;
+        }
+    );
+    server.abort();
+    assert_eq!(
+        result
+            .expect("stalled /v1/models with answering /get_server_info must finish before step timeout")
+            .unwrap(),
+        StepResult::Success
+    );
+    assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("sglang"));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn http_detection_preserves_legacy_endpoint_identity_in_errors_and_logs() {
+    let legacy_done = Arc::new(tokio::sync::Notify::new());
+    let legacy_done_v = Arc::clone(&legacy_done);
+    let legacy_done_s = Arc::clone(&legacy_done);
+    let router = Router::new()
+        .route(
+            "/version",
+            get(move || {
+                let done = Arc::clone(&legacy_done_v);
+                async move {
+                    done.notified().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        )
+        .route(
+            "/get_server_info",
+            get(move || {
+                let done = Arc::clone(&legacy_done_s);
+                async move {
+                    done.notify_one();
+                    Json(json!({"model_path": "m"}))
+                }
+            }),
+        );
+    let (url, server) = serve_router(router).await;
     let err = detect_http_runtime(&url, 5, &worker_client(), None, None)
         .await
-        .expect_err("503 /get_server_info must retry instead of falling back to Generic");
+        .expect_err("503 /version must fail even when /get_server_info answers");
     server.abort();
-    assert!(err.contains("/get_server_info"), "{err}");
-    assert!(err.contains("503"), "{err}");
+    assert!(
+        err.contains("/server_info: returned 404 Not Found (/get_server_info: answered)"),
+        "{err}"
+    );
+    assert!(!err.contains("/server_info: answered"), "{err}");
+
+    let (url, server) = serve_router(Router::new().route(
+        "/get_server_info",
+        get(|| async { Json(json!({"model_path": "m"})) }),
+    ))
+    .await;
+    let runtime = detect_http_runtime(&url, 5, &worker_client(), None, None)
+        .await
+        .expect("legacy /get_server_info should detect sglang");
+    server.abort();
+    assert_eq!(runtime, RuntimeType::Sglang);
+    assert!(logs_contain(
+        "Detected HTTP backend via /get_server_info (no /version): sglang"
+    ));
+    assert!(!logs_contain("via /server_info"));
 }
 
 #[tokio::test(start_paused = true)]
