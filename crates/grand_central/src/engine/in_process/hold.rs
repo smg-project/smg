@@ -1394,10 +1394,10 @@ pub(super) fn pair<'m>(
 }
 
 #[inline]
-pub(super) fn pair_inside<'m, const N: usize>(
+pub(super) fn pair_inside<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; N],
+    sides: &[&'m PoolMembers],
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -1410,10 +1410,10 @@ pub(super) fn pair_inside<'m, const N: usize>(
 
 #[cold]
 #[inline(never)]
-fn pair_reads_holders<'m, const N: usize>(
+fn pair_reads_holders<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; N],
+    sides: &[&'m PoolMembers],
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<&'m Arc<LoadLimits>> {
@@ -1423,7 +1423,7 @@ fn pair_reads_holders<'m, const N: usize>(
     if !reads {
         return None;
     }
-    own.holding_limits(facts, &sides, loads, now)
+    own.holding_limits(facts, sides, loads, now)
         .filter(|load_limits| load_limits.sized())
 }
 

@@ -181,12 +181,6 @@ impl EncodeLists<'_> {
         placed: &mut EncodePlaced,
         (load_limits, road): SizedRoad<'_>,
     ) -> Decision {
-        if let Some(refused) =
-            super::admitted::charged_first(engine, &request.facts, None, None, now)
-        {
-            placed.clear();
-            return refused;
-        }
         // Under `enforce` the step reads as taken from the start.
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
@@ -337,7 +331,12 @@ impl EncodeLists<'_> {
                 "a made request states no hint, places or mask of its own"
             );
             placed.clear();
-            pair.decide_over(engine, (prefill, decode), loads, now, request, None, into);
+            let enc = engine
+                .document
+                .load_limits_encoders
+                .then(|| encoders.unwrap_or_else(|| engine.members_of(self.encoders)));
+            let sides = ((prefill, decode), enc);
+            pair.decide_over(engine, sides, loads, now, request, None, into);
             return;
         }
         let mut names;

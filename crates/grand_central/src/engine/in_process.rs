@@ -1792,7 +1792,8 @@ impl Loaded<'_, '_> {
                 }
                 (
                     Phase::Prefill,
-                    WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }),
+                    workers @ (WorkerLists::Pair(lists)
+                    | WorkerLists::Encode(EncodeLists { pair: lists, .. })),
                 ) => {
                     let read = own.loads_read(maker);
                     let loads = read.snapshot();
@@ -1804,8 +1805,8 @@ impl Loaded<'_, '_> {
                     );
                     let unfiled = if admits {
                         let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-                        let pairs = matches!(maker.workers(), WorkerLists::Pair(_));
-                        let lent = (&lists, pairs);
+                        let pairs = matches!(workers, WorkerLists::Pair(_));
+                        let lent = (&lists, own.pair_encoders(&workers), pairs);
                         match own.pair_asked_first(facts, lent, wires, asker, loads, now) {
                             Ok(unfiled) => unfiled,
                             Err(answer) => return Ok((answer, None)),
@@ -1849,6 +1850,13 @@ impl Loaded<'_, '_> {
         })
     }
 
+    fn pair_encoders<'m>(self, lists: &WorkerLists<'m>) -> Option<&'m PoolMembers> {
+        let (WorkerLists::Encode(e), true) = (lists, self.document.load_limits_encoders) else {
+            return None;
+        };
+        Some(self.members_of(e.encoders))
+    }
+
     #[cold]
     #[inline(never)]
     #[expect(
@@ -1858,19 +1866,20 @@ impl Loaded<'_, '_> {
     fn pair_asked_first<'m>(
         self,
         facts: &super::view::RequestFacts<'_>,
-        (lists, pairs): (&pair::PairLists<'m>, bool),
+        (lists, encoders, pairs): (&pair::PairLists<'m>, Option<&'m PoolMembers>, bool),
         wires: WireModes,
         asker: Option<&Asker>,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
     ) -> Result<Option<hold::Unfiled<'m>>, super::decision::Decision> {
         let keeps = pairs && self.document.settles;
+        let asked = (lists, encoders);
         let word = match asker.filter(|_| keeps) {
             Some(asker) => Some(admitted::pair_unleased_keeping(
-                self, facts, lists, wires, asker, loads, now,
+                self, facts, asked, wires, asker, loads, now,
             )?),
             None => {
-                let refused = admitted::pair_unleased(self, facts, lists, wires, asker, loads, now);
+                let refused = admitted::pair_unleased(self, facts, asked, wires, asker, loads, now);
                 if let Some(refused) = refused {
                     return Err(refused);
                 }
@@ -2408,6 +2417,7 @@ impl Loaded<'_, '_> {
                 &own
             }
         };
+        let encoders = self.pair_encoders(lists);
         let decided = match (request.facts.phase, lists) {
             (
                 Phase::Prefill,
@@ -2424,6 +2434,7 @@ impl Loaded<'_, '_> {
                 pair::decided(
                     self,
                     lists,
+                    encoders,
                     &mut request,
                     loads,
                     now,

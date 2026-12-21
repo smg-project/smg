@@ -235,7 +235,7 @@ fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
         encoders.load_limits[LoadLimits::ENCODERS].get().is_some()
     };
     drop(sent(engine, &three, said, None).expect("a placement"));
-    assert!(asked(&three), "a list's first request asks");
+    assert!(!asked(&three), "a list's first request");
 
     let encoders = Arc::clone(&three.workers[2]);
     three.published[2] = PublishedList::with_facts(encoders, |_| FixedFacts::default());

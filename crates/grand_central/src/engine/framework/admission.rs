@@ -2036,17 +2036,38 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
-/// Registrations a whole pass replaced or retired. Declare it before the `kept` guard and drop
-/// it after ticket wakes so destructors run unlocked and cannot skip wakes.
+/// Retired workers and pending staffing wakes deferred past `kept` so wakes run before drops.
 #[derive(Default)]
-pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>);
+pub(crate) struct DeferredDrops {
+    workers: Vec<Arc<dyn Worker>>,
+    unstaffed: Vec<Arc<LoadLimits>>,
+    reopened: bool,
+}
 
 impl DeferredDrops {
+    pub(crate) fn record(slot: &mut Option<Box<Self>>, woke: bool, mut other: Self) {
+        if woke || !other.workers.is_empty() || !other.unstaffed.is_empty() {
+            let kept = slot.get_or_insert_with(Default::default);
+            kept.reopened |= woke;
+            kept.workers.append(&mut other.workers);
+            kept.unstaffed.append(&mut other.unstaffed);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn finish(self, wake: impl FnOnce()) {
+        let any = |l: &Arc<LoadLimits>| l.has_waiters() && l.unstaffed();
+        if self.reopened || self.unstaffed.iter().any(any) {
+            wake();
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn drain_drop(&mut self) {
         let mut first = None;
-        for w in self.0.drain(..) {
+        for w in self.workers.drain(..) {
             if thread::panicking() || first.is_some() {
                 contained(|| drop(w));
             } else {
@@ -2062,7 +2083,7 @@ impl DeferredDrops {
 impl Drop for DeferredDrops {
     #[inline]
     fn drop(&mut self) {
-        if !self.0.is_empty() {
+        if !self.workers.is_empty() {
             self.drain_drop();
         }
     }
@@ -2611,7 +2632,7 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         let old = rebind_held(held, worker, key, wake, by_url, expiries);
-                        deferred.0.push(old);
+                        deferred.workers.push(old);
                     }
                     held
                 }
@@ -2820,6 +2841,9 @@ impl Admitted {
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
                     known.load_limits.staff(pool, stand, unasked);
                 }
+                if !is_sweep && known.load_limits.has_waiters() && known.load_limits.unstaffed() {
+                    deferred.unstaffed.push(Arc::clone(&known.load_limits));
+                }
             }
             let at_of = |load_limits: &Arc<LoadLimits>| {
                 let mut known = known.iter();
@@ -2847,7 +2871,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        deferred.0.push(rebind_held(
+                        deferred.workers.push(rebind_held(
                             held,
                             stands,
                             *key,
@@ -2866,7 +2890,7 @@ impl Admitted {
             }
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
                 unindex_url(by_url, &held.filed, key);
-                deferred.0.push(held.worker);
+                deferred.workers.push(held.worker);
             }
             if is_sweep {
                 expiries
