@@ -518,6 +518,8 @@ class RouterArgs:
     grand_central_address: str | None = None
     grand_central_answer_wait_ms: int = 5
     grand_central_ca_cert_path: str | None = None
+    grand_central_client_cert_path: str | None = None
+    grand_central_client_key_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -1150,11 +1152,23 @@ class RouterArgs:
             help=(
                 "Dial that controller under TLS: the PEM file of the root that proves the"
                 " controller's certificate. The gateway trusts that root alone for the dial,"
-                " holds the certificate to the address's host, and presents no certificate of"
-                " its own. With no file the dial is plain. A file that cannot be read, that"
-                " holds a block that does not decode, or that holds no certificate, refuses"
-                f" the start. Needs --{prefix}grand-central-address."
+                " holds the certificate to the address's host, and optionally presents a"
+                " client certificate. With no file the dial is plain. A file that cannot be"
+                " read, that holds a block that does not decode, or that holds no certificate,"
+                f" refuses the start. Needs --{prefix}grand-central-address."
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-client-cert-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_client_cert_path,
+            help="Client certificate (PEM) for controller mTLS; requires client key and CA.",
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-client-key-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_client_key_path,
+            help="Client private key (PEM) for controller mTLS; requires client cert and CA.",
         )
         routing_group.add_argument(
             f"--{prefix}policy-spec",

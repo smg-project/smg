@@ -474,6 +474,83 @@ async fn a_dial_reaches_no_controller_whose_certificate_lacks_the_dialed_host() 
     .expect("two dials end within five seconds");
 }
 
+#[test]
+fn client_identity_check_validates_files_key_match_and_subject() {
+    let authority = Authority::mint("controller-ca");
+    let (cert_pem, key_pem) = authority.issue("gw-check");
+    let (_, other_key_pem) = authority.issue("gw-other");
+    let (bad_subject_pem, bad_subject_key_pem) = authority.issue("has space");
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let cert = write("cert.pem", &cert_pem);
+    let key = write("key.pem", &key_pem);
+    let other_key = write("other.key", &other_key_pem);
+    let bad_subj_cert = write("space.pem", &bad_subject_pem);
+    let bad_subj_key = write("space.key", &bad_subject_key_pem);
+    let hollow = write("hollow.pem", NO_CERTIFICATE);
+    let empty = write("empty.pem", "not pem\n");
+    let two_keys = write("two.key", &format!("{key_pem}\n{other_key_pem}"));
+    let id = |c: &str, k: &str| {
+        ClientIdentity::of(
+            PemFile::of("--client-cert", c.to_owned()),
+            PemFile::of("--client-key", k.to_owned()),
+        )
+    };
+
+    assert_eq!(id(&cert, &key).check().unwrap(), "gw-check");
+
+    let err = id(&dir.path().join("missing.pem").display().to_string(), &key)
+        .check()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--client-cert"), "{err}");
+
+    let err = id(&empty, &key).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-cert") && err.contains("holds no certificate"),
+        "{err}"
+    );
+    assert!(!err.contains("not pem"), "{err}");
+
+    let err = id(&hollow, &key).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-cert") && err.contains("holds no valid certificate"),
+        "{err}"
+    );
+
+    let err = id(&bad_subj_cert, &bad_subj_key)
+        .check()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--client-cert") && err.contains("holds no single valid principal subject"),
+        "{err}"
+    );
+
+    let err = id(&cert, &empty).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-key") && err.contains("holds no private key"),
+        "{err}"
+    );
+    assert!(!err.contains("not pem"), "{err}");
+
+    let err = id(&cert, &two_keys).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-key") && err.contains("more than one private key"),
+        "{err}"
+    );
+
+    let err = id(&cert, &other_key).check().unwrap_err().to_string();
+    assert!(
+        err.contains("--client-key") && err.contains("does not match the client certificate"),
+        "{err}"
+    );
+}
+
 fn grpc<T: prost::Message>(
     messages: impl IntoIterator<Item = T>,
     status: &'static str,
