@@ -14,6 +14,31 @@ fn request(head: &[u64], tail: &[u64]) -> Vec<u64> {
 
 thread_local! {
     static TICK: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+    static REPLAY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPLAY_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPLAY_MAX_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn note_replay_window(built: bool, work: usize) {
+    REPLAY_CALLS.with(|c| c.set(c.get() + 1));
+    if built {
+        REPLAY_BUILT.with(|c| c.set(c.get() + 1));
+    }
+    REPLAY_MAX_WORK.with(|m| m.set(m.get().max(work)));
+}
+
+pub(crate) fn reset_replay_window_stats() {
+    REPLAY_CALLS.with(|c| c.set(0));
+    REPLAY_BUILT.with(|c| c.set(0));
+    REPLAY_MAX_WORK.with(|m| m.set(0));
+}
+
+pub(crate) fn replay_window_stats() -> (usize, usize, usize) {
+    (
+        REPLAY_CALLS.with(std::cell::Cell::get),
+        REPLAY_BUILT.with(std::cell::Cell::get),
+        REPLAY_MAX_WORK.with(std::cell::Cell::get),
+    )
 }
 
 /// Advance one tick per write so the fixtures preserve recency order.
@@ -1300,18 +1325,66 @@ fn replay_window_accounts_for_protected_prefixes_and_earlier_evictions() {
     predictor.record(&four, worker(2), 1);
     predictor.record(&four[..2], worker(1), 1);
 
-    let mut without_evict = predictor.replay_window([four.as_slice()].into_iter(), 64);
+    let mut without_evict = predictor
+        .replay_window(
+            [four.as_slice()].into_iter(),
+            64,
+            PrefixPredictor::REPLAY_WINDOW_CAP,
+        )
+        .expect("within replay window cap");
     without_evict.check();
     without_evict.record_behind(&four, 0, worker(1), 2);
     without_evict.check();
     assert!(!without_evict.holds_key(four[2], worker(1)));
 
-    let mut with_evict =
-        predictor.replay_window([other.as_slice(), four.as_slice()].into_iter(), 128);
+    let mut with_evict = predictor
+        .replay_window(
+            [other.as_slice(), four.as_slice()].into_iter(),
+            128,
+            PrefixPredictor::REPLAY_WINDOW_CAP,
+        )
+        .expect("within replay window cap");
     with_evict.check();
     with_evict.record_behind(&other, 0, worker(3), 2);
     with_evict.record_behind(&four, 0, worker(1), 2);
     with_evict.check();
     assert!(with_evict.holds_key(four[2], worker(1)));
     predictor.check();
+}
+
+#[test]
+fn replay_window_returns_none_past_cap_on_large_predictor_or_budget() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut deep = PrefixPredictor::new(2_000);
+    for p in 0..50u64 {
+        let chain: Vec<u64> = (0..40).map(|i| p * 100 + i + 1).collect();
+        deep.record(&keys(SEED, &chain), worker(1), 1);
+    }
+    let query = keys(SEED + 1, &[1, 2]);
+    reset_replay_window_stats();
+    assert!(deep
+        .replay_window([query.as_slice()].into_iter(), cap + 1, cap)
+        .is_none());
+    assert_eq!(replay_window_stats(), (1, 0, 0));
+
+    reset_replay_window_stats();
+    assert!(deep
+        .replay_window([query.as_slice()].into_iter(), 64, cap)
+        .is_none());
+    let (calls, built, work) = replay_window_stats();
+    assert_eq!((calls, built), (1, 0));
+    assert!(work <= cap);
+
+    let mut wide = PrefixPredictor::new(1_000);
+    let shared = keys(SEED, &[1, 2]);
+    for w in 0..300u64 {
+        wide.record(&shared, worker(w + 1), 1);
+    }
+    reset_replay_window_stats();
+    assert!(wide
+        .replay_window([shared.as_slice()].into_iter(), 16, cap)
+        .is_none());
+    let (calls, built, work) = replay_window_stats();
+    assert_eq!((calls, built), (1, 0));
+    assert!(work <= cap);
 }

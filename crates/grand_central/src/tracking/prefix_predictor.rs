@@ -451,25 +451,60 @@ impl PrefixPredictor {
     }
 
     #[cfg(any(test, feature = "in-process"))]
+    pub(crate) const REPLAY_WINDOW_CAP: usize = 256;
+
+    #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn replay_window<'a>(
         &self,
         keys: impl Iterator<Item = &'a [u64]>,
         budget: usize,
-    ) -> Self {
+        cap: usize,
+    ) -> Option<Self> {
+        let mut work = 0usize;
+        let built = self.build_replay_window(keys, budget, cap, &mut work);
+        #[cfg(test)]
+        tests::note_replay_window(built.is_some(), work);
+        built
+    }
+
+    #[cfg(any(test, feature = "in-process"))]
+    fn build_replay_window<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a [u64]>,
+        budget: usize,
+        cap: usize,
+        work: &mut usize,
+    ) -> Option<Self> {
+        if budget > cap {
+            return None;
+        }
         let (mut seen, mut order) = (FxHashMap::<u32, u32>::default(), Vec::<u32>::new());
-        let add =
+        let mut add =
             |seen: &mut FxHashMap<u32, u32>, order: &mut Vec<u32>, mut at: u32, mut left: usize| {
                 while at != NONE && left != 0 && !seen.contains_key(&at) {
+                    let b = self.block(at);
+                    let cost = match b.group {
+                        NONE => 1,
+                        group => self.groups[group as usize].len().max(1),
+                    };
+                    if work.saturating_add(cost) > cap {
+                        return false;
+                    }
+                    *work += cost;
                     seen.insert(at, order.len() as u32);
                     order.push(at);
-                    at = self.block(at).before;
+                    at = b.before;
                     left -= 1;
                 }
+                true
             };
         for ks in keys {
             for &k in ks {
-                if let Some(at) = self.find(k) {
-                    add(&mut seen, &mut order, at, usize::MAX);
+                let Some(at) = self.find(k) else {
+                    continue;
+                };
+                if !add(&mut seen, &mut order, at, usize::MAX) {
+                    return None;
                 }
             }
         }
@@ -480,7 +515,9 @@ impl PrefixPredictor {
         let (mut waiting, mut lru) = (Vec::new(), Vec::new());
         for (mut cur, out) in [(self.waiting, &mut waiting), (self.oldest, &mut lru)] {
             while cur != NONE && out.len() < limit {
-                add(&mut seen, &mut order, cur, depth);
+                if !add(&mut seen, &mut order, cur, depth) {
+                    return None;
+                }
                 out.push(cur);
                 cur = self.block(cur).newer;
             }
@@ -498,7 +535,7 @@ impl PrefixPredictor {
         let mut sim = Self::new(self.bound);
         (sim.placements, sim.blocks, sim.span) = (self.placements, order.len(), order.len() as u32);
         if order.is_empty() {
-            return sim;
+            return Some(sim);
         }
         let mut place_map = FxHashMap::<u16, u16>::default();
         let mut map_place = |sim: &mut Self, p: u16| -> u16 {
@@ -541,12 +578,12 @@ impl PrefixPredictor {
                 ..b
             });
         }
-        let cap = if blocks.len() < CHUNK {
+        let alloc = if blocks.len() < CHUNK {
             blocks.len().next_power_of_two().max(FIRST)
         } else {
             blocks.len().div_ceil(CHUNK) * CHUNK
         };
-        blocks.resize(cap, Block::BLANK);
+        blocks.resize(alloc, Block::BLANK);
         sim.chunks
             .extend(blocks.chunks(CHUNK).map(|c| c.to_vec().into_boxed_slice()));
         for &old_id in &lru {
@@ -555,7 +592,7 @@ impl PrefixPredictor {
         for &old_id in waiting.iter().rev() {
             sim.link_waiting(seen[&old_id]);
         }
-        sim
+        Some(sim)
     }
 
     /// The workers the record holds a place for.
@@ -1038,4 +1075,4 @@ impl PrefixPredictor {
 
 #[cfg(test)]
 #[path = "../../tests/unit/tracking/prefix_predictor/tests.rs"]
-mod tests;
+pub(crate) mod tests;

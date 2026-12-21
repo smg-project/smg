@@ -1136,3 +1136,153 @@ fn under_an_accounting_time_held_before_accounts_for_earlier_queued_evictions() 
             .expect("the writer");
     });
 }
+
+#[test]
+fn under_an_accounting_time_multiple_standing_writes_build_at_most_one_replay_window() {
+    use crate::tracking::prefix_predictor::{
+        tests::{replay_window_stats, reset_replay_window_stats},
+        PrefixPredictor,
+    };
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                let three = prompt(1_000, 3);
+                let four = prompt(1_000, 4);
+                let other = prompt(9_000, 2);
+                bed.decide(&request(&four, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(12);
+                for w in [1, 2] {
+                    bed.decide(&request(&four, 7, NOW), Some(w));
+                }
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&other, 7, NOW + 10 * MS), Some(3));
+                    for w in [0, 1, 2] {
+                        bed.decide(&request(&four, 7, NOW + 150 * MS), Some(w));
+                    }
+                    reset_replay_window_stats();
+                    assert!(bed.holders(&two, NOW + 250 * MS).is_empty());
+                    let (calls, built, work) = replay_window_stats();
+                    assert_eq!(calls, 1, "expected at most one replay window per read");
+                    assert_eq!(built, 1);
+                    assert!(work <= PrefixPredictor::REPLAY_WINDOW_CAP);
+
+                    bed.decide(&request(&three, 7, NOW + 150 * MS), Some(3));
+                    reset_replay_window_stats();
+                    assert_eq!(
+                        bed.holders(&two, NOW + 250 * MS),
+                        [(0, 0, 2), (1, 0, 2), (2, 0, 2), (3, 0, 2)]
+                    );
+                    let (calls, built, work) = replay_window_stats();
+                    assert_eq!(calls, 1, "expected at most one replay window per read");
+                    assert_eq!(built, 1);
+                    assert!(work <= PrefixPredictor::REPLAY_WINDOW_CAP);
+                });
+                with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                assert_eq!(
+                    bed.holders(&two, NOW + 250 * MS),
+                    [(0, 0, 2), (1, 0, 2), (2, 0, 2), (3, 0, 2)]
+                );
+                assert_eq!(
+                    bed.holders(&two, NOW + 350 * MS),
+                    [(0, 0, 2), (1, 0, 2), (2, 0, 2), (3, 0, 2)]
+                );
+                assert!(bed.holders(&two, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn under_an_accounting_time_oversized_standing_write_caps_replay_and_falls_back() {
+    use crate::tracking::prefix_predictor::{
+        tests::{replay_window_stats, reset_replay_window_stats},
+        PrefixPredictor,
+    };
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                let three = prompt(1_000, 3);
+                let four = prompt(1_000, 4);
+                for k in 0..499u32 {
+                    let filler = prompt(2_000_000 + k * 1_000, 4);
+                    bed.decide(&request(&filler, 7, NOW), Some(1));
+                }
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(2_000);
+                bed.decide(&request(&four, 7, NOW), Some(0));
+                let oversized = prompt(5_000_000, 400);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&oversized, 7, NOW + 10 * MS), Some(2));
+                    bed.decide(&request(&three, 7, NOW + 150 * MS), Some(0));
+                    reset_replay_window_stats();
+                    assert!(bed.holders(&two, NOW + 250 * MS).is_empty());
+                    let (calls, built, work) = replay_window_stats();
+                    assert_eq!(calls, 0, "oversized standing write must bypass replay");
+                    assert_eq!(built, 0);
+                    assert_eq!(work, 0);
+
+                    bed.decide(&request(&three, 7, NOW + 150 * MS), Some(3));
+                    reset_replay_window_stats();
+                    assert_eq!(bed.holders(&two, NOW + 250 * MS), [(0, 0, 2), (3, 0, 2)]);
+                    let (calls, built, work) = replay_window_stats();
+                    assert_eq!(calls, 0, "oversized standing write must bypass replay");
+                    assert_eq!(built, 0);
+                    assert_eq!(work, 0);
+                });
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                let three = prompt(1_000, 3);
+                let four = prompt(1_000, 4);
+                let other = prompt(9_000, 4);
+                for k in 0..50u32 {
+                    let deep = prompt(2_000_000 + k * 1_000, 40);
+                    bed.decide(&request(&deep, 7, NOW), Some(2));
+                }
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(2_008);
+                bed.decide(&request(&four, 7, NOW), Some(0));
+                bed.decide(&request(&four, 7, NOW), Some(1));
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&other, 7, NOW + 10 * MS), Some(3));
+                    bed.decide(&request(&three, 7, NOW + 150 * MS), Some(0));
+                    bed.decide(&request(&three, 7, NOW + 150 * MS), Some(1));
+                    reset_replay_window_stats();
+                    assert!(bed.holders(&two, NOW + 250 * MS).is_empty());
+                    let (calls, built, work) = replay_window_stats();
+                    assert_eq!(calls, 1, "capped window must not retry per standing write");
+                    assert_eq!(built, 0, "oversized predictor window must fall back");
+                    assert!(work <= PrefixPredictor::REPLAY_WINDOW_CAP);
+                });
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}

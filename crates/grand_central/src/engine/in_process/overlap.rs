@@ -1908,6 +1908,7 @@ impl Table {
         };
         let (mut committed, epochs) = (deepest.len(), record.epochs());
         if let Some(waiting) = waiting.filter(|w| !w.writes.is_empty()) {
+            let mut replay = Replay::Pending;
             for (i, w) in waiting.standing(record, epochs.left) {
                 if self.spoken_row(w.target, facts.hash_kind, reader).is_none() {
                     continue;
@@ -1922,11 +1923,27 @@ impl Table {
                 }
                 if timed && !live {
                     let d = got as usize;
-                    let past = w
-                        .keys
-                        .get(d)
-                        .is_some_and(|&next| waiting.held_before(i, w, d, next, &predictor));
-                    if w.stamped_at(d, past, at, reader.0) {
+                    let unheld = w.stamped_at(d, false, at, reader.0);
+                    let fresh_at = match w.keys.get(d) {
+                        Some(&next) => {
+                            let held = w.stamped_at(d, true, at, reader.0);
+                            if unheld != held
+                                && waiting.held_before(
+                                    i,
+                                    w,
+                                    (d, next, keys.as_slice()),
+                                    &predictor,
+                                    &mut replay,
+                                )
+                            {
+                                held
+                            } else {
+                                unheld
+                            }
+                        }
+                        None => unheld,
+                    };
+                    if fresh_at {
                         live = true;
                     }
                 }
@@ -2561,13 +2578,64 @@ impl Waiting {
         })
     }
 
+    fn replay_cost(p: &WaitingWrite, sweeping: bool) -> usize {
+        if p.keys.is_empty() {
+            return 0;
+        }
+        let slices = p
+            .keys
+            .len()
+            .saturating_sub(p.done)
+            .div_ceil(PrefixRecord::SLICE)
+            .max(1);
+        let ends = p.ends.iter().fold(0usize, |a, &(ed, _)| {
+            a.saturating_add(ed.saturating_mul(2).saturating_add(8))
+        });
+        let per = p
+            .keys
+            .len()
+            .saturating_mul(2)
+            .saturating_add(8)
+            .saturating_add(ends);
+        slices
+            .saturating_mul(per)
+            .saturating_add(if sweeping { PrefixRecord::SWEEP } else { 0 })
+    }
+
+    fn replay_one(sim: &mut PrefixPredictor, p: &WaitingWrite, sweeping: &mut bool) {
+        if p.keys.is_empty() {
+            return;
+        }
+        let (mut done, mut ends_at) = (p.done.min(p.keys.len()), 0usize);
+        loop {
+            let end = (done + PrefixRecord::SLICE).min(p.keys.len());
+            let mut placed = sim.record_behind(&p.keys[..end], done, p.target, 0);
+            if placed < end {
+                for &(ed, _) in p.ends[ends_at..].iter().take_while(|&&(ed, _)| ed < end) {
+                    if ed > placed {
+                        let got = sim.record_behind(&p.keys[..ed], done.min(ed), p.target, 0);
+                        placed = placed.max(got);
+                    }
+                }
+            }
+            ends_at += p.ends[ends_at..].partition_point(|&(ed, _)| ed <= placed);
+            if end == p.keys.len() {
+                if *sweeping && sim.sweep(PrefixRecord::SWEEP) < PrefixRecord::SWEEP {
+                    *sweeping = false;
+                }
+                break;
+            }
+            done = end;
+        }
+    }
+
     fn held_before(
         &self,
         i: usize,
         w: &WaitingWrite,
-        d: usize,
-        next: u64,
+        (d, next, query): (usize, u64, &[u64]),
         pred: &PrefixPredictor,
+        replay: &mut Replay,
     ) -> bool {
         let same = |p: &WaitingWrite| {
             std::ptr::eq(&*p.record, &*w.record) && p.epochs.left == w.epochs.left && p.stands()
@@ -2587,51 +2655,74 @@ impl Waiting {
         if pred.len().saturating_add(needed) <= pred.bound() {
             return pred.holds_key(next, w.target) || queued;
         }
-        let mut budget = 0usize;
-        for p in &self.writes[..i] {
+        if matches!(replay, Replay::Pending) {
+            *replay = self.build_replay(i, w, query, pred, same);
+        }
+        let Replay::Active(cur) = replay else {
+            return pred.holds_key(next, w.target) || queued;
+        };
+        if i > cur.until {
+            return pred.holds_key(next, w.target) || queued;
+        }
+        while cur.cursor < i {
+            let idx = cur.cursor;
+            cur.cursor += 1;
+            if (cur.mask & (1u8 << idx)) != 0 {
+                Self::replay_one(&mut cur.sim, &self.writes[idx], &mut cur.sweeping);
+            }
+        }
+        cur.sim.holds_key(next, w.target)
+    }
+
+    fn build_replay(
+        &self,
+        i: usize,
+        w: &WaitingWrite,
+        query: &[u64],
+        pred: &PrefixPredictor,
+        same: impl Fn(&WaitingWrite) -> bool,
+    ) -> Replay {
+        let sweeping = w.record.sweeping.load(Ordering::Relaxed);
+        let (mut mask, mut order, mut count) = (0u8, [0usize; Self::MOST], 0usize);
+        for (idx, p) in self.writes.iter().enumerate() {
             if same(p) {
-                let slices = p.keys.len().div_ceil(PrefixRecord::SLICE);
-                let per_slice =
-                    2 * p.keys.len() + 8 + p.ends.iter().map(|&(ed, _)| 2 * ed + 8).sum::<usize>();
-                budget = budget
-                    .saturating_add(slices.saturating_mul(per_slice))
-                    .saturating_add(PrefixRecord::SWEEP);
+                mask |= 1u8 << idx;
+                order[count] = idx;
+                count += 1;
             }
         }
-        let keys = self.writes[..i]
+        let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+        let (mut budget, mut pending, mut until, mut tail_next) = (0usize, 0usize, order[0], None);
+        for pair in order[..count].windows(2) {
+            pending = pending.saturating_add(Self::replay_cost(&self.writes[pair[0]], sweeping));
+            if pending > cap {
+                break;
+            }
+            let nw = &self.writes[pair[1]];
+            let got = shared(&nw.keys, query);
+            if got > 0 && nw.keys.len() > got {
+                (budget, until, tail_next) = (pending, pair[1], Some(nw.keys[got]));
+            }
+        }
+        if count < 2 || until < i {
+            return Replay::Capped;
+        }
+        let keys = self.writes[..until]
             .iter()
-            .filter(|p| same(p))
-            .map(|p| p.keys.as_slice())
-            .chain(Some(&w.keys[..=d]));
-        let mut sim = pred.replay_window(keys, budget);
-        let mut sweeping = w.record.sweeping.load(Ordering::Relaxed);
-        for p in &self.writes[..i] {
-            if !same(p) || p.keys.is_empty() {
-                continue;
-            }
-            let (mut done, mut ends_at) = (p.done.min(p.keys.len()), 0usize);
-            loop {
-                let end = (done + PrefixRecord::SLICE).min(p.keys.len());
-                let mut placed = sim.record_behind(&p.keys[..end], done, p.target, 0);
-                if placed < end {
-                    for &(ed, _) in p.ends[ends_at..].iter().take_while(|&&(ed, _)| ed < end) {
-                        if ed > placed {
-                            let got = sim.record_behind(&p.keys[..ed], done.min(ed), p.target, 0);
-                            placed = placed.max(got);
-                        }
-                    }
-                }
-                ends_at += p.ends[ends_at..].partition_point(|&(ed, _)| ed <= placed);
-                if end == p.keys.len() {
-                    if sweeping && sim.sweep(PrefixRecord::SWEEP) < PrefixRecord::SWEEP {
-                        sweeping = false;
-                    }
-                    break;
-                }
-                done = end;
-            }
+            .enumerate()
+            .filter(|&(idx, _)| (mask & (1u8 << idx)) != 0)
+            .map(|(_, p)| p.keys.as_slice())
+            .chain(tail_next.as_ref().map(std::slice::from_ref));
+        match pred.replay_window(keys, budget, cap) {
+            Some(sim) => Replay::Active(Box::new(ReplayCursor {
+                sim,
+                cursor: 0,
+                sweeping,
+                until,
+                mask,
+            })),
+            None => Replay::Capped,
         }
-        sim.holds_key(next, w.target)
     }
 
     #[cold]
@@ -2735,6 +2826,22 @@ impl Drop for Waiting {
             write.leave_out();
         }
     }
+}
+
+const _: () = assert!(Waiting::MOST <= u8::BITS as usize);
+
+struct ReplayCursor {
+    sim: PrefixPredictor,
+    cursor: usize,
+    sweeping: bool,
+    until: usize,
+    mask: u8,
+}
+
+enum Replay {
+    Pending,
+    Active(Box<ReplayCursor>),
+    Capped,
 }
 
 #[inline(always)]
