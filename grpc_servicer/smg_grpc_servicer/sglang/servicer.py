@@ -41,7 +41,13 @@ from smg_grpc_proto.generated import common_pb2
 
 from smg_grpc_servicer.engine_status import abort_for_constraint_failure
 from smg_grpc_servicer.health_probe import await_probe
-from smg_grpc_servicer.load_record import LoadSource, SnapshotLoadSource, stream_load_records
+from smg_grpc_servicer.load_record import (
+    LoadSource,
+    SnapshotLoadSource,
+    dp_rank_mask,
+    stamp_dp_ranks,
+    stream_load_records,
+)
 from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.sglang.compat import (
     get_disaggregation_types,
@@ -1152,8 +1158,9 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         :meth:`_load_snapshot`); ``None`` while none is published. A read
         that raises is the recorder's to report."""
         record = load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
-        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = max(1, self._rank_count())
+        if record is not None:
+            ranks = range(max(1, self._rank_count()))
+            stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
         return record
 
     def _load_source(self) -> LoadSource:
