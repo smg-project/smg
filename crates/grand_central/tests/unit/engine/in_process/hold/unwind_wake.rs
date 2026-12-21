@@ -723,15 +723,6 @@ async fn end_turn_refresh_panics_roll_back_booking_before_waking_next_waiter() {
         assert_eq!(turn2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
         assert!(turn3.as_mut().poll(&mut noop_cx).is_pending());
 
-        fn arm_nth_recheck_panic(remaining: usize) {
-            at_the_unobservable_recheck(move |_| {
-                assert!(
-                    remaining != 1,
-                    "simulated non-load panic in Booking::end_turn"
-                );
-                arm_nth_recheck_panic(remaining - 1);
-            });
-        }
         arm_nth_recheck_panic(recheck_to_panic);
 
         assert_eq!(
@@ -1279,6 +1270,129 @@ async fn panicking_waker_during_spec_apply_does_not_leave_turned_ticket_in_order
     }
 }
 
+fn arm_nth_recheck_panic(remaining: usize) {
+    at_the_unobservable_recheck(move |_| {
+        assert!(
+            remaining != 1,
+            "simulated non-load panic in Booking::end_turn"
+        );
+        arm_nth_recheck_panic(remaining - 1);
+    });
+}
+
+enum LateArrivalOutcome {
+    Queued {
+        ticket: Ticket,
+        turn: Pin<Box<dyn Future<Output = Turn>>>,
+        woke: Arc<RecordingWake>,
+        pending_before_rollback: bool,
+        woke_before_rollback: bool,
+    },
+    NotQueued(String),
+    ThreadPanicked(Box<dyn std::any::Any + Send>),
+}
+
+struct LateArrival {
+    waiting_before: u32,
+    outcome: LateArrivalOutcome,
+}
+
+struct QueuedArrival {
+    ticket: Ticket,
+    turn: Pin<Box<dyn Future<Output = Turn>>>,
+    woke: Arc<RecordingWake>,
+}
+
+fn arm_rollback_arrival(
+    engine: &'static InProcess,
+    workers: Arc<[Arc<dyn Worker>]>,
+) -> Rc<RefCell<Option<LateArrival>>> {
+    let late_arrival: Rc<RefCell<Option<LateArrival>>> = Rc::new(RefCell::new(None));
+    let late_slot = Rc::clone(&late_arrival);
+    at_the_rollback_unbook(move || {
+        let waiting_before = engine
+            .tickets
+            .waiting()
+            .iter()
+            .map(|(_, n)| *n)
+            .sum::<u32>();
+        let outcome = match thread::Builder::new().spawn(move || {
+            let members = PublishedList::new(workers);
+            match engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent()))) {
+                Err(Unplaced::Held(t)) => Ok(t),
+                other => Err(format!(
+                    "arrival during rollback must queue against booked slot, got {other:?}"
+                )),
+            }
+        }) {
+            Ok(handle) => match handle.join() {
+                Ok(Ok(ticket)) => {
+                    let mut turn: Pin<Box<dyn Future<Output = Turn>>> =
+                        Box::pin(engine.turn(ticket));
+                    let (woke, waker) = recording_waker();
+                    let mut cx = Context::from_waker(&waker);
+                    let pending_before_rollback = turn.as_mut().poll(&mut cx).is_pending();
+                    let woke_before_rollback = woke.0.load(Ordering::SeqCst);
+                    LateArrivalOutcome::Queued {
+                        ticket,
+                        turn,
+                        woke,
+                        pending_before_rollback,
+                        woke_before_rollback,
+                    }
+                }
+                Ok(Err(err)) => LateArrivalOutcome::NotQueued(err),
+                Err(payload) => LateArrivalOutcome::ThreadPanicked(payload),
+            },
+            Err(err) => {
+                LateArrivalOutcome::NotQueued(format!("failed to spawn arrival thread: {err}"))
+            }
+        };
+        *late_slot.borrow_mut() = Some(LateArrival {
+            waiting_before,
+            outcome,
+        });
+    });
+    late_arrival
+}
+
+fn take_queued_late_arrival(
+    late_arrival: &Rc<RefCell<Option<LateArrival>>>,
+    label: &str,
+) -> QueuedArrival {
+    let late = late_arrival
+        .borrow_mut()
+        .take()
+        .unwrap_or_else(|| panic!("{label}: rollback hook must run and queue t4"));
+    assert_eq!(
+        late.waiting_before, 0,
+        "{label}: WAITS must be cleared before rollback arrival"
+    );
+    match late.outcome {
+        LateArrivalOutcome::Queued {
+            ticket,
+            turn,
+            woke,
+            pending_before_rollback,
+            woke_before_rollback,
+        } => {
+            assert!(
+                pending_before_rollback,
+                "{label}: t4 must be pending before RollbackBooking frees capacity"
+            );
+            assert!(
+                !woke_before_rollback,
+                "{label}: t4 waker must not fire before RollbackBooking frees capacity"
+            );
+            QueuedArrival { ticket, turn, woke }
+        }
+        LateArrivalOutcome::NotQueued(err) => panic!("{label}: {err}"),
+        LateArrivalOutcome::ThreadPanicked(payload) => {
+            panic!("{label}: arrival thread panicked: {payload:?}")
+        }
+    }
+}
+
 fn run_last_waker_panic_case(remote_last: bool) {
     struct ReleaseGuardFilter(Arc<Mutex<Option<WorkerLoadGuard>>>);
     impl std::fmt::Debug for ReleaseGuardFilter {
@@ -1295,12 +1409,6 @@ fn run_last_waker_panic_case(remote_last: bool) {
             true
         }
     }
-
-    type LateArrival = (
-        Ticket,
-        Pin<Box<dyn Future<Output = Turn>>>,
-        Arc<RecordingWake>,
-    );
 
     let spec: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
@@ -1406,41 +1514,7 @@ fn run_last_waker_panic_case(remote_last: bool) {
     engine.sweep(Instant::now());
     assert_eq!(turn2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
 
-    let late_arrival: Rc<RefCell<Option<LateArrival>>> = Rc::new(RefCell::new(None));
-    let late_slot = Rc::clone(&late_arrival);
-    let hook_workers = Arc::clone(&workers);
-    at_the_rollback_unbook(move || {
-        assert_eq!(
-            engine
-                .tickets
-                .waiting()
-                .iter()
-                .map(|(_, n)| *n)
-                .sum::<u32>(),
-            0,
-            "remote_last={remote_last}: WAITS must be cleared before rollback arrival"
-        );
-        let t4 = thread::spawn(move || {
-            let members = PublishedList::new(hook_workers);
-            match engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent()))) {
-                Err(Unplaced::Held(t)) => t,
-                other => {
-                    panic!("arrival during rollback must queue against booked slot, got {other:?}")
-                }
-            }
-        })
-        .join()
-        .expect("arrival thread succeeds");
-        let mut turn4: Pin<Box<dyn Future<Output = Turn>>> = Box::pin(engine.turn(t4));
-        let (woke4, waker4) = recording_waker();
-        let mut cx4 = Context::from_waker(&waker4);
-        assert!(
-            turn4.as_mut().poll(&mut cx4).is_pending(),
-            "t4 must be pending before RollbackBooking frees capacity"
-        );
-        assert!(!woke4.0.load(Ordering::SeqCst));
-        *late_slot.borrow_mut() = Some((t4, turn4, woke4));
-    });
+    let late_arrival = arm_rollback_arrival(engine, Arc::clone(&workers));
 
     *release_guard.lock() = Some(g1);
     assert_eq!(
@@ -1452,10 +1526,12 @@ fn run_last_waker_panic_case(remote_last: bool) {
     assert_eq!(engine.faults(), 1);
     assert_eq!(engine.unheard(), 0);
 
-    let (t4, mut turn4, woke4) = late_arrival
-        .borrow_mut()
-        .take()
-        .expect("rollback hook must run and queue t4");
+    let label = format!("remote_last={remote_last}");
+    let QueuedArrival {
+        ticket: t4,
+        turn: mut turn4,
+        woke: woke4,
+    } = take_queued_late_arrival(&late_arrival, &label);
     assert!(
         woke4.0.load(Ordering::SeqCst),
         "remote_last={remote_last}: recovery wake_one after rollback must wake t4"
@@ -1502,4 +1578,98 @@ async fn last_granted_waker_panic_wakes_arrival_queued_before_rollback() {
     for remote_last in [false, true] {
         run_last_waker_panic_case(remote_last);
     }
+}
+
+#[tokio::test]
+async fn pre_unbook_end_turn_panic_wakes_arrival_queued_before_rollback() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "random" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let raw = pool(1);
+    let custom = without_runtime_state(Arc::clone(&raw[0]));
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom)]);
+    let members = PublishedList::new(Arc::clone(&workers));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs unobservable worker"));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+
+    let g = Placed::from(Arc::clone(&custom)).guard(None);
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("t2 must queue at 1/1");
+    };
+    let mut turn2 = pin!(engine.turn(t2));
+    drop(g);
+    engine.sweep(Instant::now());
+    assert_eq!(turn2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let late_arrival = arm_rollback_arrival(engine, Arc::clone(&workers));
+    arm_nth_recheck_panic(3);
+
+    assert_eq!(
+        place(Some(t2)).err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted)),
+        "pre-unbook end_turn panic must fault placement"
+    );
+    assert_eq!(engine.faults(), 1);
+    assert_eq!(engine.unheard(), 0);
+
+    let QueuedArrival {
+        ticket: t4,
+        turn: mut turn4,
+        woke: woke4,
+    } = take_queued_late_arrival(&late_arrival, "pre_unbook_recheck_3");
+    assert!(
+        woke4.0.load(Ordering::SeqCst),
+        "recovery wake_one after rollback must wake t4 without a sweep"
+    );
+    assert_eq!(
+        turn4.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "t4 queued before rollback must receive Turn::Now without a sweep"
+    );
+    assert_eq!(held(engine).1, 0, "p2 booking rolled back");
+    assert_eq!(stood(engine).1, 1, "t4 holds the single turn");
+    assert_eq!(
+        engine
+            .tickets
+            .waiting()
+            .iter()
+            .map(|(_, n)| *n)
+            .sum::<u32>(),
+        0
+    );
+
+    drop(place(Some(t4)).expect("t4 places cleanly"));
+    assert_eq!(stood(engine).1, 0);
+    drop(place(None).expect("slot 1/1 free"));
 }
