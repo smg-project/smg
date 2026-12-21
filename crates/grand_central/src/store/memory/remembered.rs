@@ -5,6 +5,8 @@ use std::{collections::VecDeque, time::Instant};
 use rustc_hash::FxHashMap;
 
 use super::{FirstSaid, Key};
+#[cfg(feature = "controller")]
+use crate::engine::framework::admission::booked::KeptOffer;
 use crate::{
     store::{
         leases::{LeaseState, Sides},
@@ -20,6 +22,8 @@ pub(super) struct Kept {
     /// `0` says none.
     pub(super) prefill_row: u64,
     ended: Instant,
+    #[cfg(feature = "controller")]
+    pub(super) offer: Option<KeptOffer>,
 }
 
 #[derive(Default)]
@@ -62,6 +66,8 @@ impl Remembered {
             canary,
             prefill_row,
             ended,
+            #[cfg(feature = "controller")]
+            offer: None,
         };
         tables.leases.insert(key, Box::new(kept));
         first
@@ -87,15 +93,22 @@ impl Remembered {
         held: Instant,
     ) {
         let (canary, prefill_row) = said;
+        let offer = self.offer_slot(&key).and_then(Option::take);
         let kept = Kept {
             sides,
             keyed,
             canary,
             prefill_row,
             ended: held,
+            offer,
         };
         let tables = self.0.get_or_insert_with(Box::default);
         tables.leases.insert(key, Box::new(kept));
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn offer_slot(&mut self, key: &Key) -> Option<&mut Option<KeptOffer>> {
+        Some(&mut self.0.as_mut()?.leases.get_mut(key)?.offer)
     }
 
     /// Checks no side's state: the caller never takes a kept lease whose side still reads

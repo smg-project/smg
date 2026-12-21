@@ -243,7 +243,12 @@ fn a_kept_pair_offer_leaves_when_both_distinct_sides_end_and_stays_on_duplicate_
     let room = admitted.load_limits(0, "m").expect("load limits");
 
     admitted.counted_side(99, Side::Prefill, None);
-    assert_eq!(outs(admitted), 0, "miss on an empty shard inserts nothing");
+    let shard = &admitted.bookings.get().expect("a table").0[99 % SHARDS];
+    assert_eq!(
+        shard.lock().outs.capacity(),
+        0,
+        "a miss on an empty shard reserves nothing"
+    );
 
     for (lease, first, second) in [
         (1, Side::Prefill, Side::Decode),

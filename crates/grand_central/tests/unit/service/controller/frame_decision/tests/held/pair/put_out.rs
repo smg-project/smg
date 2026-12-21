@@ -444,3 +444,108 @@ fn a_duplicate_single_side_release_keeps_an_issued_pairs_preemption_offer_alive(
     lifecycle::released(store, &hand, &last).expect("decode release reads");
     assert_eq!(kept_outs(store), 1, "ending the live decode drops listing");
 }
+
+fn full_document_at(sends: [u32; 2], generation: u64) -> AppliedSpec {
+    let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets of this build");
+    document.generation = generation;
+    let admission = serde_json::from_value(serde_json::json!({
+        "load_limits": {
+            "prefill": [{
+                "limit": sends[0],
+                "metrics": [{ "name": "sent.requests" }],
+                "reopen_at_percent": 25,
+            }],
+            "decode": [{
+                "limit": sends[1],
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "size": 8,
+            "queues": [
+                { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+                { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+            ],
+        },
+    }))
+    .expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
+}
+
+#[test]
+fn a_late_prefill_dispatch_restores_an_expired_pairs_preemption_offer_in_the_same_generation() {
+    for sends in [[1, 4], [4, 1]] {
+        let bed = one_each_bed(full_document(sends));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let (lease, decode) = pair_of(&bed, 1, false);
+        assert!(decode.is_some(), "{sends:?}: both sides stand issued");
+        assert_eq!(kept_outs(store), 1, "{sends:?}: offer kept after filing");
+
+        let sides = store.sides(GATEWAY, lease.id).expect("pair on file");
+        let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+        assert_eq!(store.expire(after_ttl).len(), 1, "{sends:?}: pair expires");
+        assert_eq!(kept_outs(store), 0, "{sends:?}: expiry drops offer");
+
+        let frame = sent(&lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
+            .expect("late prefill dispatch reads");
+        pass(store);
+        let ticket = ticket_of(&pair_answered(&bed, arrival(2), false));
+        assert_eq!(
+            session.take_named(),
+            [lease.id.0],
+            "{sends:?}: higher-priority arrival evicts the revived pair"
+        );
+        assert_eq!(
+            kept_outs(store),
+            1,
+            "{sends:?}: revived pair stays listed until its last word"
+        );
+
+        let prefill = given_up(&lease, proto::Side::Prefill, lease.booked);
+        completed(store, &hand, &prefill).expect("prefill cancels");
+        let decode = proto::Released {
+            reason: Reason::Abandoned.into(),
+            ..released_side(&lease, proto::Side::Decode)
+        };
+        lifecycle::released(store, &hand, &decode).expect("decode abandons");
+        assert_eq!(counted_out(store), Some(1), "{sends:?}: eviction counted");
+        assert_eq!(
+            turned(store, GATEWAY),
+            [ticket],
+            "{sends:?}: evicting the revived pair hands the turn to the arrival"
+        );
+        assert_eq!(kept_outs(store), 0, "{sends:?}: no offer left behind");
+    }
+
+    let bed = one_each_bed(full_document([1, 4]));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (lease, _) = pair_of(&bed, 1, false);
+    let sides = store.sides(GATEWAY, lease.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1);
+    assert_eq!(kept_outs(store), 0);
+
+    store
+        .apply(full_document_at([1, 4], 2))
+        .expect("generation 2 applies");
+
+    let frame = sent(&lease, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
+        .expect("cross-generation late dispatch reads");
+    pass(store);
+    assert_eq!(
+        kept_outs(store),
+        0,
+        "stale-generation offer is not restored into a newer generation"
+    );
+}

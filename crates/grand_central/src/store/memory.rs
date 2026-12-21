@@ -18,6 +18,7 @@ use crate::engine::view::fingerprint;
 #[cfg(feature = "controller")]
 use crate::engine::{
     explain::shadow::{ShadowCount, ShadowsRead},
+    framework::admission::Admitted,
     sticky_sessions::SessionVerdict,
     CacheIndexes,
 };
@@ -2236,6 +2237,7 @@ impl Leases {
         key: &Key,
         dispatch: Dispatch,
         at: Instant,
+        store: Option<(&MemoryStore, &mut turn::OneLoad)>,
     ) -> Option<Sides> {
         let found = self.remembered.get(key, at)?.sides;
         if self.records.contains_key(key) {
@@ -2267,6 +2269,18 @@ impl Leases {
         let said = (kept.canary, kept.prefill_row);
         self.file_as(*key, record, booked, pair, kept.keyed, said);
         self.dispatched(counts, key, dispatch, at)?;
+        #[cfg(feature = "controller")]
+        if let (Some(offer), Some((store, one))) = (kept.offer, store) {
+            let ended = found.decode.and_then(|decode| match side {
+                Side::Decode => Some(Side::Prefill),
+                _ => (!decode.state.is_live() && !decode.state.is_chosen()).then_some(Side::Decode),
+            });
+            store.offer_admitted(one.world(store), &found.record, |on| {
+                on.restore_offer(found.record.lease.id.0, offer, ended);
+            });
+        }
+        #[cfg(not(feature = "controller"))]
+        let _ = store;
         Some(left_whole(found))
     }
 
@@ -2832,6 +2846,8 @@ impl MemoryStore {
             let Some(found) = leases.end_due(now, &mut steps) else {
                 break;
             };
+            #[cfg(feature = "controller")]
+            self.remember_offer(&mut leases, one.world(self), &found);
             self.tell_abandoned(at, one.world(self), &found);
         }
         Ok(record.lease)
@@ -2853,12 +2869,40 @@ impl MemoryStore {
         true
     }
 
+    #[cfg(feature = "controller")]
+    #[cold]
+    fn offer_admitted(&self, world: &StoreSnapshot, rec: &LeaseRecord, f: impl FnOnce(&Admitted)) {
+        if !rec.picked.booked() || self.notifier.get().is_none() {
+            return;
+        }
+        let fresh = (!world.front().still_in_force()).then(|| self.world.load());
+        let world = fresh.as_deref().map_or(world, Arc::as_ref);
+        if world.front().still_in_force() && world.spec().generation() == rec.lease.generation {
+            if let Some(on) = world.spec().engine().admitted().filter(|a| a.puts_out()) {
+                f(on);
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    fn remember_offer(&self, leases: &mut Leases, world: &StoreSnapshot, found: &Sides) {
+        let id = found.record.lease.id;
+        let key = (found.record.gateway, id);
+        if !leases.records.contains_key(&key) {
+            if let Some(slot) = leases.remembered.offer_slot(&key) {
+                self.offer_admitted(world, &found.record, |on| *slot = on.kept_offer(id.0));
+            }
+        }
+    }
+
     fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {
         let abandoned = |side| Said::Released(side, ReleaseReason::Abandoned);
         if found.decode.is_none() {
             let (record, decode) = (left(found.record), None);
             return self.tell(at, world, &Sides { record, decode }, abandoned(None));
         }
+        // Advance prefill before telling decode so decode sees prefill ended
+        // and drops the pair's preemption offer instead of leaving it behind.
         let mut told = *found;
         if waits(&told, Side::Prefill) {
             self.tell(at, world, &told, abandoned(Some(Side::Prefill)));
@@ -2980,6 +3024,8 @@ impl MemoryStore {
             }
             let (mut steps, mut one) = (usize::MAX, turn::OneLoad::default());
             while let Some(found) = leases.end_due(now, &mut steps) {
+                #[cfg(feature = "controller")]
+                self.remember_offer(&mut leases, one.world(self), &found);
                 self.tell_abandoned(at, one.world(self), &found);
                 ended.push(left_whole(found));
             }
@@ -3099,12 +3145,12 @@ impl MemoryStore {
                     _ => found.record.state,
                 };
                 if named == LeaseState::Released(ReleaseReason::Abandoned) {
-                    leases.filed_again(counts, &key, dispatch, at);
+                    leases.filed_again(counts, &key, dispatch, at, None);
                 }
                 placed(found)
             }
             None => leases
-                .filed_again(counts, &key, dispatch, at)
+                .filed_again(counts, &key, dispatch, at, None)
                 .is_some_and(placed),
         }
     }
