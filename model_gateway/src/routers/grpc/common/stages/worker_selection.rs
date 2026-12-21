@@ -305,16 +305,14 @@ impl WorkerSelectionStage {
             return None;
         }
         let snapshot = self.canonical_snapshot(model_id);
+        let routing = snapshot.routing();
         let mode = self.policy_registry.pd_pairing_mode();
-        if (!snapshot.pool(RoutingPool::HttpPrefill).is_empty()
-            && !snapshot.pool(RoutingPool::HttpDecode).is_empty()
-            && !snapshot.pd_pairs(PdWire::Http, mode).prefill.is_empty())
-            || !snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty()
-            || !snapshot.pool(RoutingPool::HttpRegular).is_empty()
+        if routing.has_http_pd_pairs(mode)
+            || !routing.pool(RoutingPool::GrpcPipelineRegular).is_empty()
+            || !routing.pool(RoutingPool::HttpRegular).is_empty()
         {
             return None;
         }
-        let routing = snapshot.routing();
         match pin {
             Some(wire) => {
                 let window = usize::from(
@@ -328,7 +326,7 @@ impl WorkerSelectionStage {
             None => {
                 let (mut any_supported, mut unsupported_fits) = (false, false);
                 let (mut supported, mut unsupported) = (None, None);
-                for (runtime, bound) in routing.grpc_decode_windows(mode) {
+                for (runtime, bound) in routing.grpc_decode_windows(mode)? {
                     let is_supported = PdProtocol::for_runtime(runtime).is_some();
                     any_supported |= is_supported;
                     if (any_supported && !is_supported) || (!is_supported && unsupported_fits) {

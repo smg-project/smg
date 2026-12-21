@@ -1,4 +1,10 @@
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{
+        atomic::{fence, Ordering},
+        Arc,
+    },
+};
 
 use rustc_hash::FxHashMap;
 
@@ -19,6 +25,17 @@ type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
 
 const PAIRED_UNPINNED: u8 = 1;
 const PAIRED_PINNED: u8 = 2;
+const MAX_RUNTIME_BUCKETS: usize = 8;
+const _: fn(RuntimeType) -> usize = |rt| match rt {
+    RuntimeType::Unspecified => 0,
+    RuntimeType::Sglang => 1,
+    RuntimeType::Vllm => 2,
+    RuntimeType::Trtllm => 3,
+    RuntimeType::Mlx => 4,
+    RuntimeType::TokenSpeed => 5,
+    RuntimeType::Generic => 6,
+    RuntimeType::External => 7,
+};
 
 #[derive(Debug, Default)]
 struct GrpcDecodeWindows {
@@ -35,7 +52,7 @@ fn push_member<K: Copy + Eq>(groups: &mut Vec<(K, Vec<usize>)>, key: K, idx: usi
 
 #[derive(Clone, Copy)]
 enum DecodeWindow<'a> {
-    Fixed(Option<u16>),
+    Fixed(u16),
     Reported(WindowSource<'a>),
     Untracked,
 }
@@ -44,18 +61,16 @@ fn build_mode_bucket(
     facts: &[(Wire, &PdPairing, DecodeWindow<'_>)],
     indices: &[usize],
 ) -> Arc<DecodeWindowBucket> {
-    if indices.iter().any(|&i| {
-        matches!(
-            facts[i].2,
-            DecodeWindow::Fixed(None) | DecodeWindow::Untracked
-        )
-    }) {
+    if indices
+        .iter()
+        .any(|&i| matches!(facts[i].2, DecodeWindow::Untracked))
+    {
         return DecodeWindowBucket::new(None);
     }
     let fixed_max = indices
         .iter()
         .filter_map(|&i| match facts[i].2 {
-            DecodeWindow::Fixed(Some(w)) => Some(w),
+            DecodeWindow::Fixed(w) => Some(w),
             _ => None,
         })
         .max()
@@ -93,12 +108,12 @@ fn build_grpc_decode_windows(
     let facts: Vec<(Wire, &PdPairing, DecodeWindow<'_>)> = decodes
         .iter()
         .map(|d| {
-            let label = d.metadata().running_window;
-            let window = match d.reported_window() {
-                Some(source) if label.is_none() => DecodeWindow::Reported(source),
-                None if d.running_window_moves().is_some() => DecodeWindow::Untracked,
-                _ if d.max_running_requests() == label => DecodeWindow::Fixed(label),
-                _ => DecodeWindow::Untracked,
+            let window = match (d.metadata().running_window, d.reported_window()) {
+                (None, Some(source)) => DecodeWindow::Reported(source),
+                (None, None) => DecodeWindow::Untracked,
+                (Some(_), _) if d.running_window_moves().is_some() => DecodeWindow::Untracked,
+                (Some(w), _) if d.max_running_requests() == Some(w) => DecodeWindow::Fixed(w),
+                (Some(_), _) => DecodeWindow::Untracked,
             };
             (RoutingSnapshot::wire_of(d.as_ref()), d.pd_pairing(), window)
         })
@@ -169,6 +184,37 @@ fn build_grpc_decode_windows(
         };
     }
     out
+}
+
+fn build_http_pd_paired(
+    prefills: &[Arc<dyn Worker>],
+    decodes: &[Arc<dyn Worker>],
+) -> [bool; PdPairingMode::COUNT] {
+    if prefills.is_empty() || decodes.is_empty() {
+        return [false; PdPairingMode::COUNT];
+    }
+    fn distinct(pool: &[Arc<dyn Worker>]) -> Vec<&PdPairing> {
+        let mut descs = Vec::new();
+        for w in pool {
+            let d = w.pd_pairing();
+            if !descs.contains(&d) {
+                descs.push(d);
+            }
+        }
+        descs
+    }
+    let (p_descs, d_descs) = (distinct(prefills), distinct(decodes));
+    let mut paired = [false; PdPairingMode::COUNT];
+    for mode in [
+        PdPairingMode::Off,
+        PdPairingMode::Lenient,
+        PdPairingMode::Strict,
+    ] {
+        paired[mode.index()] = p_descs
+            .iter()
+            .any(|p| d_descs.iter().any(|d| p.mismatch(d, mode).is_none()));
+    }
+    paired
 }
 
 /// A request that names no model is placed under the primary model even where its cards leave that
@@ -291,6 +337,7 @@ pub struct RoutingSnapshot {
     pools: [Workers; RoutingPool::COUNT],
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
     grpc_decode_windows: [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT],
+    http_pd_paired: [bool; PdPairingMode::COUNT],
     on_wire: FxHashMap<(RoutingPool, Wire), Workers>,
     ranks: [RanksByUrl; RoutingPool::COUNT],
     empty: Workers,
@@ -388,6 +435,10 @@ impl Generation for RoutingSnapshot {
             &pools[RoutingPool::GrpcPrefill.index()],
             &pools[RoutingPool::GrpcDecode.index()],
         );
+        let http_pd_paired = build_http_pd_paired(
+            &pools[RoutingPool::HttpPrefill.index()],
+            &pools[RoutingPool::HttpDecode.index()],
+        );
         let on_wire = parts
             .into_iter()
             .map(|((pool, wire), part)| ((pool, wire), part_of(part, &pools[pool.index()])))
@@ -409,6 +460,7 @@ impl Generation for RoutingSnapshot {
             pools,
             pool_summaries,
             grpc_decode_windows,
+            http_pd_paired,
             on_wire,
             ranks,
             empty,
@@ -434,6 +486,11 @@ impl RoutingSnapshot {
         self.pool_summaries[pool.index()].as_ref()
     }
 
+    /// Whether any HTTP prefill and HTTP decode worker can pair under `mode`.
+    pub fn has_http_pd_pairs(&self, mode: PdPairingMode) -> bool {
+        self.http_pd_paired[mode.index()]
+    }
+
     /// Running-window bound across paired gRPC decodes on `(runtime, connection)` under `mode`.
     pub fn grpc_decode_window_on(
         &self,
@@ -448,15 +505,36 @@ impl RoutingSnapshot {
             .map(|(_, bucket)| bucket.bound())
     }
 
-    /// Running-window bounds per runtime across paired gRPC decodes under `mode`.
+    /// Coherent running-window bounds per runtime across paired gRPC decodes under `mode`;
+    /// `None` when a writer is in flight or races across the buckets.
     pub fn grpc_decode_windows(
         &self,
         mode: PdPairingMode,
-    ) -> impl Iterator<Item = (RuntimeType, DecodeWindowBound)> + '_ {
-        self.grpc_decode_windows[mode.index()]
-            .by_runtime
-            .iter()
-            .map(|(runtime, bucket)| (*runtime, bucket.bound()))
+    ) -> Option<impl Iterator<Item = (RuntimeType, DecodeWindowBound)>> {
+        let buckets = &self.grpc_decode_windows[mode.index()].by_runtime;
+        let len = buckets.len();
+        if len > MAX_RUNTIME_BUCKETS {
+            return None;
+        }
+        let mut seqs = [0u64; MAX_RUNTIME_BUCKETS];
+        let mut bounds =
+            [(RuntimeType::Unspecified, DecodeWindowBound::Unbounded); MAX_RUNTIME_BUCKETS];
+        for (i, (runtime, bucket)) in buckets.iter().enumerate() {
+            let (seq, bound) = bucket.read_sample()?;
+            seqs[i] = seq;
+            bounds[i] = (*runtime, bound);
+            #[cfg(test)]
+            tests::run_after_bucket_sample_hook(i);
+        }
+        if len > 0 {
+            fence(Ordering::SeqCst);
+            for (i, (_, bucket)) in buckets.iter().enumerate() {
+                if !bucket.seq_unchanged(seqs[i]) {
+                    return None;
+                }
+            }
+        }
+        Some(bounds.into_iter().take(len))
     }
 
     /// The workers of `pool` on `runtime` over `connection`, in the pool's order; empty when there
@@ -961,13 +1039,10 @@ mod tests {
     struct WatchOnlyWorker {
         inner: BasicWorker,
         tx: watch::Sender<u16>,
+        expose_moves: bool,
     }
 
-    use std::{
-        any::Any,
-        num::NonZeroU16,
-        sync::atomic::{AtomicU16, Ordering},
-    };
+    use std::{any::Any, num::NonZeroU16, sync::atomic::AtomicU16};
 
     use tokio::sync::watch;
 
@@ -1039,7 +1114,7 @@ mod tests {
             NonZeroU16::new(*self.tx.borrow()).map(NonZeroU16::get)
         }
         fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
-            Some(self.tx.subscribe())
+            self.expose_moves.then(|| self.tx.subscribe())
         }
         fn circuit_breaker_state(&self) -> CircuitState {
             self.inner.circuit_breaker_state()
@@ -1088,6 +1163,7 @@ mod tests {
                 .runtime_type(RuntimeType::Vllm)
                 .build(),
             tx,
+            expose_moves: true,
         });
         let members: Workers = Arc::from([prefill, decode.clone() as Arc<dyn Worker>]);
         let (locked_tx, locked_rx) = mpsc::channel();
@@ -1134,6 +1210,7 @@ mod tests {
                 .runtime_type(RuntimeType::Vllm)
                 .build(),
             tx,
+            expose_moves: true,
         });
         let snap = RoutingSnapshot::of(Arc::from([prefill, decode.clone() as Arc<dyn Worker>]));
         decode.tx.send_replace(12);
@@ -1567,5 +1644,218 @@ mod tests {
             ),
             Some(DecodeWindowBound::Unbounded)
         );
+    }
+
+    #[test]
+    fn routing_snapshot_of_does_not_block_on_unlabelled_custom_decode_without_hooks() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://p1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let (tx, _rx) = watch::channel(4u16);
+        let decode: Arc<WatchOnlyWorker> = Arc::new(WatchOnlyWorker {
+            inner: BasicWorkerBuilder::new("grpc://d1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+            tx,
+            expose_moves: false,
+        });
+        assert!(decode.reported_window().is_none());
+        assert!(decode.running_window_moves().is_none());
+        let members: Workers = Arc::from([prefill, decode.clone() as Arc<dyn Worker>]);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let decode_writer = Arc::clone(&decode);
+        let writer = thread::spawn(move || {
+            decode_writer.tx.send_modify(|_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+        });
+        locked_rx.recv().expect("writer holds watch write lock");
+        let (done_tx, done_rx) = mpsc::channel();
+        let bg = thread::spawn(move || {
+            let snap = RoutingSnapshot::of(members);
+            let _ = done_tx.send(snap);
+        });
+        let snap = done_rx.recv_timeout(Duration::from_secs(5)).ok();
+        let _ = release_tx.send(());
+        writer.join().expect("writer thread");
+        bg.join().expect("snapshot thread");
+        let snap = snap.expect(
+            "RoutingSnapshot::of blocked on an unlabelled custom decode without notification hooks",
+        );
+        assert_eq!(
+            snap.grpc_decode_window_on(
+                PdPairingMode::Lenient,
+                RuntimeType::Vllm,
+                ConnectionMode::Grpc,
+            ),
+            Some(DecodeWindowBound::Unbounded)
+        );
+    }
+
+    type BucketSampleHook = Box<dyn FnOnce(usize)>;
+
+    thread_local! {
+        static AFTER_BUCKET_SAMPLE_HOOK: std::cell::RefCell<Option<BucketSampleHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_after_bucket_sample_hook(index: usize) {
+        let hook = AFTER_BUCKET_SAMPLE_HOOK.with(|cell| cell.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook(index);
+        }
+    }
+
+    #[test]
+    fn grpc_decode_windows_rejects_torn_multi_runtime_read() {
+        let vllm_prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://pv:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let vllm_decode = Arc::new(ReportedOnlyWorker {
+            inner: BasicWorkerBuilder::new("grpc://dv:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+            window: ReportedWindow::default(),
+        });
+        let ts_prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://pt:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .build(),
+        );
+        let ts_decode = Arc::new(ReportedOnlyWorker {
+            inner: BasicWorkerBuilder::new("grpc://dt:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .build(),
+            window: ReportedWindow::default(),
+        });
+        vllm_decode.window.set(4);
+        ts_decode.window.set(8);
+        let snap = RoutingSnapshot::of(Arc::from([
+            vllm_prefill,
+            Arc::clone(&vllm_decode) as Arc<dyn Worker>,
+            ts_prefill,
+            Arc::clone(&ts_decode) as Arc<dyn Worker>,
+        ]));
+
+        let vllm_hook = Arc::clone(&vllm_decode);
+        let ts_hook = Arc::clone(&ts_decode);
+        AFTER_BUCKET_SAMPLE_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |idx| {
+                assert_eq!(idx, 0);
+                vllm_hook.window.set(8);
+                ts_hook.window.set(4);
+            }));
+        });
+        assert!(
+            snap.grpc_decode_windows(PdPairingMode::Lenient).is_none(),
+            "multi-runtime read must reject torn bounds when bucket 0 widens before bucket 1 shrinks"
+        );
+        let settled: Vec<_> = snap
+            .grpc_decode_windows(PdPairingMode::Lenient)
+            .expect("settled snapshot must be coherent")
+            .collect();
+        assert_eq!(
+            settled,
+            vec![
+                (RuntimeType::Vllm, DecodeWindowBound::Bounded(8)),
+                (RuntimeType::TokenSpeed, DecodeWindowBound::Bounded(4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn has_http_pd_pairs_matches_pairing_modes() {
+        let http_decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://d1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let only_decode = RoutingSnapshot::of(Arc::from([Arc::clone(&http_decode)]));
+        for mode in [
+            PdPairingMode::Off,
+            PdPairingMode::Lenient,
+            PdPairingMode::Strict,
+        ] {
+            assert!(!only_decode.has_http_pd_pairs(mode));
+        }
+
+        let sglang_prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://p1:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Sglang)
+                .build(),
+        );
+        let mismatched = RoutingSnapshot::of(Arc::from([
+            Arc::clone(&sglang_prefill),
+            Arc::clone(&http_decode),
+        ]));
+        assert!(mismatched.has_http_pd_pairs(PdPairingMode::Off));
+        assert!(!mismatched.has_http_pd_pairs(PdPairingMode::Lenient));
+        assert!(!mismatched.has_http_pd_pairs(PdPairingMode::Strict));
+
+        let vllm_prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://p2:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        let compatible = RoutingSnapshot::of(Arc::from([vllm_prefill, http_decode]));
+        assert!(compatible.has_http_pd_pairs(PdPairingMode::Off));
+        assert!(compatible.has_http_pd_pairs(PdPairingMode::Lenient));
+        assert!(!compatible.has_http_pd_pairs(PdPairingMode::Strict));
+
+        let strict_prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://p3:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .label("pairing_protocol", "v1")
+                .build(),
+        );
+        let strict_decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://d2:8000")
+                .model(ModelCard::new("m"))
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .label("pairing_protocol", "v1")
+                .build(),
+        );
+        let strict_snap = RoutingSnapshot::of(Arc::from([strict_prefill, strict_decode]));
+        assert!(strict_snap.has_http_pd_pairs(PdPairingMode::Strict));
     }
 }

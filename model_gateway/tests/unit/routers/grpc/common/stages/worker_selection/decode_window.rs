@@ -964,32 +964,72 @@ fn widest_decode_short_of_returns_none_when_empty_unbounded_disabled_or_other_ro
         Some((5, 4))
     );
 
+    let http_reads = Arc::new(AtomicUsize::new(0));
     let http_decode = empty
-        .register(Arc::new(build_worker(
-            "http://127.0.0.1:12003",
-            WorkerType::Decode,
-            RuntimeType::Vllm,
-            ConnectionMode::Http,
-            None,
-            &[("max_running_requests", "4")],
-        )))
+        .register(counted(
+            build_worker(
+                "http://127.0.0.1:12003",
+                WorkerType::Decode,
+                RuntimeType::Vllm,
+                ConnectionMode::Http,
+                None,
+                &[("max_running_requests", "4")],
+            ),
+            Arc::clone(&http_reads),
+        ))
         .expect("register http decode");
+    http_reads.store(0, Ordering::Relaxed);
     assert_eq!(
         stage.widest_decode_short_of(MODEL, None, |_| 5),
         Some((5, 4))
     );
+    assert_eq!(http_reads.load(Ordering::Relaxed), 0);
+
+    let http_prefill_mismatch = empty
+        .register(counted(
+            build_worker(
+                "http://127.0.0.1:12009",
+                WorkerType::Prefill,
+                RuntimeType::Sglang,
+                ConnectionMode::Http,
+                None,
+                &[],
+            ),
+            Arc::clone(&http_reads),
+        ))
+        .expect("register incompatible http prefill");
+    http_reads.store(0, Ordering::Relaxed);
+    assert_eq!(
+        stage.widest_decode_short_of(MODEL, None, |_| 5),
+        Some((5, 4))
+    );
+    assert_eq!(
+        http_reads.load(Ordering::Relaxed),
+        0,
+        "cold mixed-fleet lookup must not scan incompatible HTTP PD workers"
+    );
+    empty.remove(&http_prefill_mismatch);
 
     let http_prefill = empty
-        .register(Arc::new(build_worker(
-            "http://127.0.0.1:12004",
-            WorkerType::Prefill,
-            RuntimeType::Vllm,
-            ConnectionMode::Http,
-            None,
-            &[],
-        )))
+        .register(counted(
+            build_worker(
+                "http://127.0.0.1:12004",
+                WorkerType::Prefill,
+                RuntimeType::Vllm,
+                ConnectionMode::Http,
+                None,
+                &[],
+            ),
+            Arc::clone(&http_reads),
+        ))
         .expect("register http prefill");
+    http_reads.store(0, Ordering::Relaxed);
     assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
+    assert_eq!(
+        http_reads.load(Ordering::Relaxed),
+        0,
+        "cold mixed-fleet lookup must not scan compatible HTTP PD workers"
+    );
     empty.remove(&http_prefill);
     empty.remove(&http_decode);
     assert_eq!(
@@ -1522,4 +1562,83 @@ fn widest_decode_short_of_reads_no_worker_for_custom_reported_window_source() {
     );
     assert_eq!(stage.widest_decode_short_of(MODEL, None, |_| 5), None);
     assert_eq!(reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn widest_decode_short_of_suppresses_permanent_refusal_on_multi_runtime_window_race() {
+    use std::sync::atomic::AtomicBool;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let reads = Arc::new(AtomicUsize::new(0));
+    registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:58001",
+            WorkerType::Prefill,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        )))
+        .expect("register vllm prefill");
+    let vllm_decode = Arc::new(CustomReportedWorker {
+        inner: build_worker(
+            "grpc://127.0.0.1:58002",
+            WorkerType::Decode,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        ),
+        window: ReportedWindow::default(),
+        reads: Arc::clone(&reads),
+    });
+    registry
+        .register(Arc::clone(&vllm_decode) as Arc<dyn Worker>)
+        .expect("register vllm decode");
+    registry
+        .register(Arc::new(build_worker(
+            "grpc://127.0.0.1:58003",
+            WorkerType::Prefill,
+            RuntimeType::TokenSpeed,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        )))
+        .expect("register tokenspeed prefill");
+    let ts_decode = Arc::new(CustomReportedWorker {
+        inner: build_worker(
+            "grpc://127.0.0.1:58004",
+            WorkerType::Decode,
+            RuntimeType::TokenSpeed,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        ),
+        window: ReportedWindow::default(),
+        reads: Arc::clone(&reads),
+    });
+    registry
+        .register(Arc::clone(&ts_decode) as Arc<dyn Worker>)
+        .expect("register tokenspeed decode");
+
+    let stage = pd_stage(Arc::clone(&registry), PdPairingMode::Lenient);
+    for (first_rt, narrow, wide) in [
+        (RuntimeType::Vllm, &vllm_decode, &ts_decode),
+        (RuntimeType::TokenSpeed, &ts_decode, &vllm_decode),
+    ] {
+        narrow.window.set(4);
+        wide.window.set(8);
+        let moved = AtomicBool::new(false);
+        let result = stage.widest_decode_short_of(MODEL, None, |rt| {
+            if rt == first_rt && !moved.swap(true, Ordering::SeqCst) {
+                narrow.window.set(8);
+                wide.window.set(4);
+            }
+            5
+        });
+        assert_eq!(
+            result, None,
+            "widen-then-shrink across runtimes starting at {first_rt:?} must not return permanent 400"
+        );
+    }
 }

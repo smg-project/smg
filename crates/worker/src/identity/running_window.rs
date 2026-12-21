@@ -77,6 +77,15 @@ struct StackNode<T> {
     next: Option<Arc<Self>>,
 }
 
+impl<T> Drop for StackNode<T> {
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(node) = next {
+            next = Arc::into_inner(node).and_then(|mut n| n.next.take());
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PendingStack<T> {
     has_items: AtomicBool,
@@ -240,21 +249,34 @@ impl DecodeWindowBucket {
         self.unlock_and_drain(guard);
     }
 
-    pub(crate) fn bound(&self) -> DecodeWindowBound {
-        let before = self.seq.load(Ordering::Acquire);
-        if before & IN_FLIGHT_MASK != 0 {
-            return DecodeWindowBound::Unbounded;
+    pub(crate) fn read_sample(&self) -> Option<(u64, DecodeWindowBound)> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq & IN_FLIGHT_MASK != 0 {
+            return None;
         }
         let packed = self.packed.load(Ordering::Acquire);
         #[cfg(test)]
         tests::run_after_packed_hook();
-        fence(Ordering::SeqCst);
-        if self.seq.load(Ordering::Relaxed) != before {
-            return DecodeWindowBound::Unbounded;
-        }
-        match packed {
+        let bound = match packed {
             UNBOUNDED_PACKED => DecodeWindowBound::Unbounded,
             window => DecodeWindowBound::Bounded(window as u16),
+        };
+        Some((seq, bound))
+    }
+
+    pub(crate) fn seq_unchanged(&self, before: u64) -> bool {
+        self.seq.load(Ordering::Relaxed) == before
+    }
+
+    pub(crate) fn bound(&self) -> DecodeWindowBound {
+        let Some((before, bound)) = self.read_sample() else {
+            return DecodeWindowBound::Unbounded;
+        };
+        fence(Ordering::SeqCst);
+        if self.seq_unchanged(before) {
+            bound
+        } else {
+            DecodeWindowBound::Unbounded
         }
     }
 }
@@ -697,5 +719,23 @@ mod tests {
             !formatted.contains("<locked>") && formatted.contains("Some(8)"),
             "Debug must not lock observers mutex: {formatted}"
         );
+    }
+
+    #[test]
+    fn dropping_deep_pending_stack_does_not_overflow_thread_stack() {
+        use std::thread;
+
+        let handle = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let stack = PendingStack::<usize>::default();
+                for i in 0..50_000 {
+                    stack.push(i);
+                }
+                let head = stack.head.swap(None);
+                drop(head);
+            })
+            .expect("spawn bounded-stack thread");
+        handle.join().expect("deep PendingStack drop overflowed");
     }
 }
