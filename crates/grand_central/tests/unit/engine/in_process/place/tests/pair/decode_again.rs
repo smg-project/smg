@@ -745,6 +745,8 @@ fn every_decode_call_of_a_placement_is_held_to_its_prefills_object() {
         encoders_held: &[],
         facts: &[],
         prefill_classes: &[],
+        encoder_decode_classes: &[],
+        decode_classes: &[],
         prepared_input: false,
     };
     let encode = PlaceRequest {
@@ -960,6 +962,8 @@ fn a_decode_decided_again_over_an_encode_requests_lists_reads_its_pairs_decodes(
         encoders_held: &[],
         facts: &[],
         prefill_classes: &[],
+        encoder_decode_classes: &[],
+        decode_classes: &[],
         prepared_input: false,
     };
     let again = PlaceRequest {

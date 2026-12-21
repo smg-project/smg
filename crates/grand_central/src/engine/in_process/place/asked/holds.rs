@@ -267,7 +267,9 @@ pub(super) fn taken(places: Option<&[u32]>, place: usize) -> bool {
 pub(super) fn columns_fit(lists: &EncodeLists<'_>, items: Option<&EncodeItems<'_>>) -> bool {
     items.is_none_or(|items| items.keys.is_empty())
         || (lists.facts.len() == lists.encoders.workers.len()
-            && lists.prefill_classes.len() == lists.pair.prefill.workers.len())
+            && lists.prefill_classes.len() == lists.pair.prefill.workers.len()
+            && (lists.decode_classes.is_empty()
+                || lists.decode_classes.len() == lists.pair.decode.workers.len()))
 }
 
 pub(super) fn encoders_hold<G: Generation>(

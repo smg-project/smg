@@ -282,6 +282,31 @@ impl EncoderClasses {
         any_member
     }
 
+    #[inline(never)]
+    pub(super) fn read_decodes(
+        &mut self,
+        (enc, facts, cls, opened): (&[Candidate], &[EncoderFacts], &[u32], &[u32]),
+        takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
+    ) {
+        self.open.reset(enc.len() + 1);
+        self.member.reset(enc.len() + 1);
+        self.far_open.clear();
+        self.far_member.clear();
+        let dc = |i: usize| cls.get(i).copied().unwrap_or(facts[i].class);
+        for (i, (r, of)) in enc.iter().zip(facts).enumerate() {
+            if of.class != 0 && dc(i) != 0 && takes(i, r, *of) && !self.member.insert(dc(i)) {
+                self.far_member.push(dc(i));
+            }
+        }
+        for &i in opened {
+            if dc(i as usize) != 0 && !self.open.insert(dc(i as usize)) {
+                self.far_open.push(dc(i as usize));
+            }
+        }
+        self.far_open.sort_unstable();
+        self.far_member.sort_unstable();
+    }
+
     /// `open` is asked with the overload veto lifted; returns whether an encoder is open now.
     #[cold]
     #[inline(never)]
@@ -348,6 +373,10 @@ impl EncoderClasses {
     pub(super) fn opened(&self) -> &[u32] {
         &self.opened
     }
+
+    pub(super) fn retain_opened(&mut self, keep: impl Fn(u32) -> bool) {
+        self.opened.retain(|&at| keep(at));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -369,6 +398,8 @@ pub(super) struct DecodeClasses {
     vision: ClassBits,
     far: Vec<u32>,
     far_vision: Vec<u32>,
+    served: ClassBits,
+    far_served: Vec<u32>,
 }
 
 impl DecodeClasses {
@@ -402,9 +433,37 @@ impl DecodeClasses {
         self
     }
 
+    #[inline(never)]
+    pub(super) fn fill_served(
+        &mut self,
+        (decodes, table, classes, enc): (&[Candidate], &PairTable<'_>, &[u32], &EncoderClasses),
+    ) {
+        let (tabled, width) = (!table.is_empty(), self.registered.words().len() * 64);
+        self.served.reset(width);
+        self.vision.reset(width);
+        self.far_served.clear();
+        self.far_vision.clear();
+        for (at, row) in decodes.iter().enumerate() {
+            if row.pair_class != 0 && enc.serves(classes.get(at).copied().unwrap_or(0)) {
+                if !self.served.insert(row.pair_class) && !tabled {
+                    self.far_served.push(row.pair_class);
+                }
+                if row.vision && !self.vision.insert(row.pair_class) && !tabled {
+                    self.far_vision.push(row.pair_class);
+                }
+            }
+        }
+        self.far_served.sort_unstable();
+        self.far_vision.sort_unstable();
+    }
+
     #[inline(always)]
     pub(super) fn holds(&self, class: u32) -> bool {
         holds(&self.registered, &self.far, class)
+    }
+
+    pub(super) fn holds_served(&self, class: u32) -> bool {
+        holds(&self.served, &self.far_served, class)
     }
 
     #[inline(always)]

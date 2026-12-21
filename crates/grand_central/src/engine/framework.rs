@@ -1244,8 +1244,8 @@ impl Buffers {
     }
 
     #[inline(always)]
-    fn hold_counted_to_vision(&mut self, decodes: &[Candidate]) {
-        encode::hold_to_vision(&mut self.counted, decodes);
+    fn hold_counted_to_vision(&mut self, keep: impl Fn(u32) -> bool) {
+        encode::hold_to_vision(&mut self.counted, keep);
     }
 
     #[inline(always)]
@@ -1861,8 +1861,12 @@ impl Scratch {
     }
 
     #[inline(always)]
-    pub(crate) fn hold_counted_to_vision(&mut self, decodes: &[Candidate]) {
-        self.decode.hold_counted_to_vision(decodes);
+    pub(crate) fn hold_counted_to_vision(&mut self, keep: impl Fn(u32) -> bool) {
+        self.decode.hold_counted_to_vision(keep);
+    }
+
+    pub(super) fn counted_buf(&mut self) -> &mut Vec<u32> {
+        &mut self.decode.counted
     }
 
     #[cfg(feature = "in-process")]
