@@ -626,9 +626,9 @@ fn rekeyed_cached_table_does_not_route_to_flushed_worker() {
         let records = bed.affinity.records.lock();
         Arc::clone(records.get(MODEL).expect("the model's record"))
     };
-    let _ = bed
-        .affinity
-        .record_of(MODEL, 8, 1, false, 2, Some(&moved[..]));
+    bed.affinity
+        .record_of(MODEL, 8, 1, false, 2, Some(&moved[..]))
+        .expect("replacement record");
     bed.affinity.forget_prefixes(&[bed.ids[0]]);
     bed.pool.reading.store(true, Ordering::Release);
     assert!(
@@ -653,14 +653,19 @@ fn rekeyed_cached_table_does_not_route_to_flushed_worker() {
         held(&bed.column(&facts, Phase::Prefill).0),
         [(0, 4), (0, 0), (0, 0), (0, 0)]
     );
-    let _ = bed
-        .affinity
-        .record_of(MODEL, 8, 1, false, 2, Some(&moved[..]));
+    bed.affinity
+        .record_of(MODEL, 8, 1, false, 2, Some(&moved[..]))
+        .expect("replacement record");
     bed.affinity.forget_prefixes(&[bed.ids[0]]);
+    let (after_flush, after_read) = bed.column(&facts, Phase::Prefill);
     assert_eq!(
-        held(&bed.column(&facts, Phase::Prefill).0),
+        held(&after_flush),
         [(0, 0); 4],
         "cached pair table referencing a retired record must not serve flushed worker"
+    );
+    assert!(
+        after_read.is_none(),
+        "rebuilt pair table must not bind a superseded record"
     );
 }
 

@@ -1331,11 +1331,12 @@ impl Table {
         let pred_only = table.reader.alone();
         let index_active = table.holds && !table.tree_alone && !pred_only;
         let index_only = index_active && (table.decides || table.reader.timed());
+        let no_record = record.is_none() || table.placed.is_some();
         table.selection = TableMeta::new(
             engine.profile_affinity_mask(),
             engine.selection_thresholds(),
             table.block,
-            (table.record.is_none(), index_active, index_only, pred_only),
+            (no_record, index_active, index_only, pred_only),
         );
         table
     }
