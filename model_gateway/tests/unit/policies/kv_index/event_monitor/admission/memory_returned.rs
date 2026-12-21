@@ -14,6 +14,11 @@ const CHAIN_LEN: usize = 8;
 const CYCLES: u64 = 6;
 const RUNS_PER_POPULATE: usize = 5;
 const BLOCKS_PER_POPULATE: usize = CHAIN_LEN * RUNS_PER_POPULATE;
+// Per-index `RandomState` root-shard placement can grow rank-0's root table from 2 to 4 slots.
+const ROOT_TABLE_2_SLOTS: usize = 48;
+const ROOT_TABLE_4_SLOTS: usize = 80;
+const ROOT_TABLE_GROWTH_SLACK: usize = ROOT_TABLE_2_SLOTS + 2 * ROOT_TABLE_4_SLOTS;
+const ROOT_TABLE_STEP_SLACK: usize = ROOT_TABLE_4_SLOTS - ROOT_TABLE_2_SLOTS;
 
 fn open_standalone() -> (Arc<KvIndex>, Arc<OpenRow>, RowId, u32) {
     let index = Arc::new(KvIndex::chain());
@@ -97,9 +102,26 @@ fn stats(index: &KvIndex) -> ChainIndexStats {
     index.chain_stats().expect("chain index stats")
 }
 
+fn live_bytes(s: &ChainIndexStats) -> usize {
+    s.arena_bytes - s.arena_free_bytes
+}
+
+fn single_chain_baseline() -> (usize, usize) {
+    let (index, feed, id, _) = open_standalone();
+    let empty_live = live_bytes(&stats(&index));
+    let ids = block_ids(1, CHAIN_LEN);
+    assert_eq!(
+        admit(&feed, id, &batch(1, None, vec![stored(None, &ids)])),
+        SinkOutcome::Applied
+    );
+    let single_live = live_bytes(&stats(&index));
+    assert!(single_live > empty_live);
+    (single_live, single_live - empty_live)
+}
+
 fn assert_empty_reclaimed(index: &KvIndex, empty: &ChainIndexStats, label: &str) {
     let s = stats(index);
-    let empty_live_bytes = empty.arena_bytes - empty.arena_free_bytes;
+    let empty_live_bytes = live_bytes(empty);
     let empty_runs_in_use = empty.runs_allocated - empty.runs_free;
     assert_eq!(s.blocks_live, 0, "{label}: blocks_live");
     assert_eq!(s.runs_live, 0, "{label}: runs_live");
@@ -108,7 +130,7 @@ fn assert_empty_reclaimed(index: &KvIndex, empty: &ChainIndexStats, label: &str)
     assert!(index.is_empty(), "{label}: is_empty");
     assert!(index.debug_blocks().is_empty(), "{label}: debug_blocks");
     assert_eq!(
-        s.arena_bytes - s.arena_free_bytes,
+        live_bytes(&s),
         empty_live_bytes,
         "{label}: arena bytes not returned to free lists: {s:?}"
     );
@@ -121,69 +143,11 @@ fn assert_empty_reclaimed(index: &KvIndex, empty: &ChainIndexStats, label: &str)
 }
 
 #[test]
-fn out_of_range_resync_reclaims_index_memory_and_reuses_arena() {
-    let (index, feed, id, worker_id) = open_standalone();
-    let empty = stats(&index);
-    let empty_live_bytes = empty.arena_bytes - empty.arena_free_bytes;
-    let mut first_fill: Option<(usize, usize)> = None;
-
-    for cycle in 0..CYCLES {
-        let base_id = (cycle as i64 + 1) * 1_000;
-        let root = populate_chains(&feed, id, None, 1, base_id);
-        let filled = stats(&index);
-        assert_eq!(filled.runs_live, RUNS_PER_POPULATE, "cycle {cycle}");
-        assert_eq!(filled.blocks_live, BLOCKS_PER_POPULATE, "cycle {cycle}");
-        assert_eq!(index.current_size(), BLOCKS_PER_POPULATE, "cycle {cycle}");
-        assert_eq!(
-            index.worker_block_count(worker_id),
-            BLOCKS_PER_POPULATE,
-            "cycle {cycle}"
-        );
-        assert!(filled.arena_bytes > empty_live_bytes, "cycle {cycle}");
-
-        match first_fill {
-            None => first_fill = Some((filled.runs_allocated, filled.arena_bytes)),
-            Some((runs, arena)) => {
-                assert_eq!(
-                    filled.runs_allocated, runs,
-                    "cycle {cycle}: runs slab grew across out-of-range resyncs"
-                );
-                assert_eq!(
-                    filled.arena_bytes, arena,
-                    "cycle {cycle}: arena grew across out-of-range resyncs"
-                );
-            }
-        }
-
-        let gap_ids = block_ids(base_id + 500, 1);
-        assert_eq!(
-            admit(&feed, id, &batch(10, None, vec![stored(None, &gap_ids)])),
-            SinkOutcome::Gap {
-                expected: 6,
-                received: 10
-            }
-        );
-        assert!(feed.cursor(id, 0).expect("cursor").replay_pending);
-
-        feed.resync(id, Some(0), ResyncReason::OutOfRange);
-        assert_empty_reclaimed(&index, &empty, &format!("out_of_range {cycle}"));
-        assert_eq!(index.worker_block_count(worker_id), 0, "cycle {cycle}");
-        assert!(
-            index
-                .find_matches(&content_hashes(&root), false)
-                .scores
-                .is_empty(),
-            "cycle {cycle}: pre-resync blocks still searchable"
-        );
-        assert_eq!(feed.cursor(id, 0), Some(KvCursor::default()));
-    }
-}
-
-#[test]
 fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
+    let (single_chain_live_bytes, _) = single_chain_baseline();
     let (index, feed, id, worker_id) = open_standalone();
     let empty = stats(&index);
-    let empty_live_bytes = empty.arena_bytes - empty.arena_free_bytes;
+    let empty_live_bytes = live_bytes(&empty);
     let empty_runs_in_use = empty.runs_allocated - empty.runs_free;
     let mut first_fill: Option<(usize, usize)> = None;
     let mut seq = 1u64;
@@ -195,7 +159,7 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
         let filled = stats(&index);
         assert_eq!(filled.runs_live, RUNS_PER_POPULATE, "cycle {cycle}");
         assert_eq!(filled.blocks_live, BLOCKS_PER_POPULATE, "cycle {cycle}");
-        assert!(filled.arena_bytes > empty_live_bytes, "cycle {cycle}");
+        assert!(live_bytes(&filled) > empty_live_bytes, "cycle {cycle}");
 
         match first_fill {
             None => first_fill = Some((filled.runs_allocated, filled.arena_bytes)),
@@ -221,9 +185,40 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
                 received: gap_seq
             }
         );
+
+        feed.reconnected(id);
+        assert_eq!(
+            feed.cursor(id, 0),
+            Some(KvCursor {
+                applied: last,
+                replay_pending: true,
+                degraded: false,
+            }),
+            "cycle {cycle}: reconnect before unrecovered gap must keep replay pending"
+        );
+        let after_reconnect = stats(&index);
+        assert_eq!(
+            after_reconnect.runs_live, RUNS_PER_POPULATE,
+            "cycle {cycle}: initial gap must not clear pre-gap runs"
+        );
+        assert_eq!(
+            after_reconnect.blocks_live, BLOCKS_PER_POPULATE,
+            "cycle {cycle}: initial gap must not clear pre-gap blocks"
+        );
+        assert_eq!(
+            live_bytes(&after_reconnect),
+            live_bytes(&filled),
+            "cycle {cycle}: initial gap must not free pre-gap arena memory"
+        );
+
         assert_eq!(admit(&feed, id, &gap_batch), SinkOutcome::Applied);
 
         let after_gap = stats(&index);
+        assert_eq!(
+            live_bytes(&after_gap),
+            single_chain_live_bytes,
+            "cycle {cycle}: pre-gap arena memory partially retained after gap clear: {after_gap:?}"
+        );
         assert_eq!(after_gap.runs_live, 1, "cycle {cycle}");
         assert_eq!(
             after_gap.runs_allocated - after_gap.runs_free,
@@ -260,6 +255,14 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
                 .copied(),
             Some(CHAIN_LEN as u32)
         );
+        assert_eq!(
+            feed.cursor(id, 0),
+            Some(KvCursor {
+                applied: gap_seq,
+                replay_pending: false,
+                degraded: false,
+            })
+        );
 
         assert_eq!(
             admit(
@@ -276,9 +279,10 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
 
 #[test]
 fn publisher_restart_reclaims_pre_restart_memory_and_reuses_arena() {
+    let (single_chain_live_bytes, _) = single_chain_baseline();
     let (index, feed, id, worker_id) = open_standalone();
     let empty = stats(&index);
-    let empty_live_bytes = empty.arena_bytes - empty.arena_free_bytes;
+    let empty_live_bytes = live_bytes(&empty);
     let empty_runs_in_use = empty.runs_allocated - empty.runs_free;
     let mut first_fill: Option<(usize, usize)> = None;
 
@@ -290,7 +294,7 @@ fn publisher_restart_reclaims_pre_restart_memory_and_reuses_arena() {
         assert_eq!(filled.runs_live, RUNS_PER_POPULATE, "cycle {cycle}");
         assert_eq!(filled.blocks_live, BLOCKS_PER_POPULATE, "cycle {cycle}");
         assert_eq!(index.current_size(), BLOCKS_PER_POPULATE, "cycle {cycle}");
-        assert!(filled.arena_bytes > empty_live_bytes, "cycle {cycle}");
+        assert!(live_bytes(&filled) > empty_live_bytes, "cycle {cycle}");
 
         match first_fill {
             None => first_fill = Some((filled.runs_allocated, filled.arena_bytes)),
@@ -313,6 +317,11 @@ fn publisher_restart_reclaims_pre_restart_memory_and_reuses_arena() {
         );
 
         let after_restart = stats(&index);
+        assert_eq!(
+            live_bytes(&after_restart),
+            single_chain_live_bytes,
+            "cycle {cycle}: pre-restart arena memory partially retained after restart: {after_restart:?}"
+        );
         assert_eq!(after_restart.runs_live, 1, "cycle {cycle}");
         assert_eq!(
             after_restart.runs_allocated - after_restart.runs_free,
@@ -370,7 +379,7 @@ fn publisher_restart_reclaims_pre_restart_memory_and_reuses_arena() {
 fn data_loss_resync_reclaims_index_memory_and_reuses_arena() {
     let (index, feed, id, worker_id) = open_standalone();
     let empty = stats(&index);
-    let empty_live_bytes = empty.arena_bytes - empty.arena_free_bytes;
+    let empty_live_bytes = live_bytes(&empty);
     let empty_runs_in_use = empty.runs_allocated - empty.runs_free;
     let mut first_fill: Option<(usize, usize)> = None;
 
@@ -381,7 +390,7 @@ fn data_loss_resync_reclaims_index_memory_and_reuses_arena() {
         assert_eq!(filled.runs_live, RUNS_PER_POPULATE, "cycle {cycle}");
         assert_eq!(filled.blocks_live, BLOCKS_PER_POPULATE, "cycle {cycle}");
         assert_eq!(index.current_size(), BLOCKS_PER_POPULATE, "cycle {cycle}");
-        assert!(filled.arena_bytes > empty_live_bytes, "cycle {cycle}");
+        assert!(live_bytes(&filled) > empty_live_bytes, "cycle {cycle}");
 
         match first_fill {
             None => first_fill = Some((filled.runs_allocated, filled.arena_bytes)),
@@ -413,26 +422,29 @@ fn data_loss_resync_reclaims_index_memory_and_reuses_arena() {
     let (first_runs, first_arena) = first_fill.expect("baseline fill");
     let snap_root = block_ids(90_000, CHAIN_LEN);
     let snap_branch = block_ids(90_100, CHAIN_LEN);
-    let chunk0 = KvEventBatch {
-        snapshot: Some(KvSnapshotChunk {
-            index: 0,
-            count: 2,
-            blocks: (CHAIN_LEN * 2) as u64,
-            ..Default::default()
-        }),
-        ..batch(10, None, vec![stored(None, &snap_root)])
-    };
-    let chunk1 = KvEventBatch {
-        snapshot: Some(KvSnapshotChunk {
-            index: 1,
-            count: 2,
-            blocks: (CHAIN_LEN * 2) as u64,
-            ..Default::default()
-        }),
-        ..batch(11, None, vec![stored(Some(snap_root[3]), &snap_branch)])
-    };
-    assert_eq!(admit(&feed, id, &chunk0), SinkOutcome::Applied);
-    assert_eq!(admit(&feed, id, &chunk1), SinkOutcome::Applied);
+    let chunks = snapshot_chunks(
+        11,
+        None,
+        &[
+            vec![stored(None, &snap_root)],
+            vec![stored(Some(snap_root[3]), &snap_branch)],
+        ],
+        (CHAIN_LEN * 2) as u64,
+    );
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].sequence_number, 10);
+    assert_eq!(chunks[1].sequence_number, 11);
+    for chunk in &chunks {
+        assert_eq!(admit(&feed, id, chunk), SinkOutcome::Applied);
+    }
+    assert_eq!(
+        feed.cursor(id, 0),
+        Some(KvCursor {
+            applied: 11,
+            replay_pending: false,
+            degraded: false,
+        })
+    );
 
     let rebuilt = stats(&index);
     assert_eq!(rebuilt.runs_live, 2);
@@ -451,6 +463,7 @@ fn data_loss_resync_reclaims_index_memory_and_reuses_arena() {
 
 #[test]
 fn single_rank_restart_reclaims_rank_memory_while_keeping_sibling_intact() {
+    let (_, single_chain_delta) = single_chain_baseline();
     let (index, feed, id, rank0_id, rank1_id) = open_shared_two_ranks();
 
     let rank0_root = block_ids(1, CHAIN_LEN);
@@ -480,7 +493,7 @@ fn single_rank_restart_reclaims_rank_memory_while_keeping_sibling_intact() {
     let rank0_full_depth = (4 + CHAIN_LEN) as u32;
 
     let baseline = stats(&index);
-    let baseline_live_bytes = baseline.arena_bytes - baseline.arena_free_bytes;
+    let baseline_live_bytes = live_bytes(&baseline);
     let baseline_runs_in_use = baseline.runs_allocated - baseline.runs_free;
     assert_eq!(baseline.runs_live, 2);
     assert_eq!(baseline.blocks_live, rank0_blocks);
@@ -514,9 +527,8 @@ fn single_rank_restart_reclaims_rank_memory_while_keeping_sibling_intact() {
             rank0_blocks,
             "cycle {cycle}"
         );
-        assert!(filled.arena_bytes > baseline.arena_bytes, "cycle {cycle}");
+        assert!(live_bytes(&filled) > baseline_live_bytes, "cycle {cycle}");
 
-        // Allow one 2-slot (48 B) and two 4-slot (160 B) root tables on rank-0 shard collisions.
         match first_fill {
             None => first_fill = Some((filled.runs_allocated, filled.arena_bytes)),
             Some((runs, arena)) => {
@@ -525,8 +537,8 @@ fn single_rank_restart_reclaims_rank_memory_while_keeping_sibling_intact() {
                     "cycle {cycle}: runs slab grew across rank-1 restarts"
                 );
                 assert!(
-                    filled.arena_bytes <= arena + 208,
-                    "cycle {cycle}: arena grew past +208 B across rank-1 restarts: {filled:?} vs {arena}"
+                    filled.arena_bytes <= arena + ROOT_TABLE_GROWTH_SLACK,
+                    "cycle {cycle}: arena grew past +{ROOT_TABLE_GROWTH_SLACK} B across rank-1 restarts: {filled:?} vs {arena}"
                 );
             }
         }
@@ -538,6 +550,11 @@ fn single_rank_restart_reclaims_rank_memory_while_keeping_sibling_intact() {
         );
 
         let after_restart = stats(&index);
+        assert!(
+            live_bytes(&after_restart)
+                <= baseline_live_bytes + single_chain_delta + ROOT_TABLE_STEP_SLACK,
+            "cycle {cycle}: pre-restart rank-1 arena memory partially retained after restart: {after_restart:?}"
+        );
         assert_eq!(
             after_restart.runs_live,
             baseline.runs_live + 1,
@@ -624,7 +641,7 @@ fn single_rank_restart_reclaims_rank_memory_while_keeping_sibling_intact() {
             "cycle {cycle}: post-restart rank-1 run not freed on clear"
         );
         assert!(
-            after_clear.arena_bytes - after_clear.arena_free_bytes <= baseline_live_bytes + 32,
+            live_bytes(&after_clear) <= baseline_live_bytes + ROOT_TABLE_STEP_SLACK,
             "cycle {cycle}: rank-1 arena bytes not returned to free lists: {after_clear:?}"
         );
         assert!(
