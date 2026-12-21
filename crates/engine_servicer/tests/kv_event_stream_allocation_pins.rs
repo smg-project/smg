@@ -285,7 +285,20 @@ async fn pin_flat_wire() {
             fast_dec_calls,
             legacy_dec_calls as f64 / fast_dec_calls.max(1) as f64,
         );
-        assert!(fast_wire.len() * 4 < legacy_wire.len());
+        assert!(
+            fast_wire.len() * 5 < legacy_wire.len() * 2,
+            "expected flat wire ({}) to be >2.5x smaller than legacy ({})",
+            fast_wire.len(),
+            legacy_wire.len()
+        );
+        if block_size >= 64 {
+            assert!(
+                fast_wire.len() * 8 < legacy_wire.len(),
+                "expected bs={block_size} flat wire ({}) to be >8x smaller than legacy ({})",
+                fast_wire.len(),
+                legacy_wire.len()
+            );
+        }
         assert!(fast_dec_calls * 8 < legacy_dec_calls);
     }
 

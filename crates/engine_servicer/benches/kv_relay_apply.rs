@@ -243,11 +243,18 @@ fn relay_over_zmq_mode(content_hashes_only: Option<bool>) {
                 reason = "benchmark subscriber drain task; awaited below"
             )]
             tokio::spawn(async move {
-                while let Some(Ok(batch)) = sub.next().await {
-                    if batch.sequence_number >= ZMQ_BATCHES {
+                let mut last_seq = 0u64;
+                while let Some(item) = sub.next().await {
+                    let batch = item.expect("subscriber stream returned an error");
+                    last_seq = batch.sequence_number;
+                    if last_seq >= ZMQ_BATCHES {
                         break;
                     }
                 }
+                assert!(
+                    last_seq >= ZMQ_BATCHES,
+                    "subscriber stream ended early at sequence {last_seq} (expected {ZMQ_BATCHES})"
+                );
             })
         });
         let started = Instant::now();
@@ -260,13 +267,13 @@ fn relay_over_zmq_mode(content_hashes_only: Option<bool>) {
         let published = started.elapsed();
         if let Some(mut handle) = drain_task {
             let remaining = Duration::from_secs(120).saturating_sub(started.elapsed());
-            match tokio::time::timeout(remaining, &mut handle).await {
-                Ok(res) => res.expect("drain"),
-                Err(_) => {
-                    handle.abort();
-                    eprintln!("relay over zmq drain task timed out");
-                }
+            let drained = tokio::time::timeout(remaining, &mut handle).await;
+            if drained.is_err() {
+                handle.abort();
             }
+            drained
+                .expect("relay over zmq drain task timed out")
+                .expect("drain");
         }
         let counts = loop {
             let counts = relay.counts();
@@ -379,6 +386,7 @@ fn sample_batches(block_size: usize) -> (common_proto::KvEventBatch, common_prot
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(relay.counts().relayed, 1, "the relay joined the publisher");
         let mut legacy = Box::pin(
             relay
                 .subscribe(common_proto::SubscribeKvEventsRequest {
@@ -395,12 +403,29 @@ fn sample_batches(block_size: usize) -> (common_proto::KvEventBatch, common_prot
                 })
                 .expect("fast"),
         );
-        let _ = legacy.next().await;
-        let _ = fast.next().await;
+        let read_timeout = Duration::from_secs(10);
+        let _ = tokio::time::timeout(read_timeout, legacy.next())
+            .await
+            .expect("primed legacy batch timed out")
+            .expect("open")
+            .expect("batch");
+        let _ = tokio::time::timeout(read_timeout, fast.next())
+            .await
+            .expect("primed fast batch timed out")
+            .expect("open")
+            .expect("batch");
         let sample = payload_with_bs(0, 2, Some(1), block_size);
         publisher.send(frame(1, &sample)).await.expect("publish");
-        let legacy_batch = legacy.next().await.expect("open").expect("batch");
-        let fast_batch = fast.next().await.expect("open").expect("batch");
+        let legacy_batch = tokio::time::timeout(read_timeout, legacy.next())
+            .await
+            .expect("sample legacy batch timed out")
+            .expect("open")
+            .expect("batch");
+        let fast_batch = tokio::time::timeout(read_timeout, fast.next())
+            .await
+            .expect("sample fast batch timed out")
+            .expect("open")
+            .expect("batch");
         (legacy_batch, fast_batch)
     })
 }

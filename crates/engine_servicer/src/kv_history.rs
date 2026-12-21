@@ -4,10 +4,10 @@
 use std::{collections::VecDeque, mem::size_of, sync::Arc};
 
 use bytes::Bytes;
+use kv_index::salt::{content_hash_with_seed, namespace_seed};
 use prost::Message;
 use smg_grpc_client::common_proto::{
-    kv_block_extra_key, kv_cache_event, KvBlock, KvBlockExtraKey, KvBlocksStored, KvCacheEvent,
-    KvCacheTier, KvEventBatch, NamedValue,
+    kv_cache_event, KvBlock, KvBlocksStored, KvCacheEvent, KvCacheTier, KvEventBatch, NamedValue,
 };
 use tracing::error;
 
@@ -50,161 +50,205 @@ impl EncodedBatch {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum HistoryBatch {
+pub(crate) struct HistoryBatch(BatchEntry);
+
+#[derive(Clone, Debug, PartialEq)]
+enum BatchEntry {
     Encoded(EncodedBatch),
-    Shared(Arc<KvEventBatch>, usize, bool),
+    Shared {
+        batch: Arc<KvEventBatch>,
+        bytes: usize,
+        legacy_safe: bool,
+    },
 }
 
 impl HistoryBatch {
-    fn shared(batch: Arc<KvEventBatch>) -> Self {
-        let legacy_safe = !batch.events.iter().any(|e| {
-            matches!(
-                &e.data,
-                Some(kv_cache_event::Data::Stored(s))
-                    if s.blocks.is_empty()
-                        && (!s.block_hashes.is_empty() || !s.content_hashes.is_empty())
-            )
-        });
-        let bytes = batch_byte_estimate(&batch);
-        Self::Shared(batch, bytes, legacy_safe)
-    }
-
     fn len(&self) -> usize {
-        match self {
-            Self::Encoded(e) => e.len(),
-            Self::Shared(_, bytes, _) => *bytes,
+        match &self.0 {
+            BatchEntry::Encoded(e) => e.len(),
+            BatchEntry::Shared { bytes, .. } => *bytes,
         }
     }
 
     fn legacy_safe(&self) -> bool {
-        !matches!(self, Self::Shared(_, _, false))
+        match &self.0 {
+            BatchEntry::Encoded(_) => true,
+            BatchEntry::Shared { legacy_safe, .. } => *legacy_safe,
+        }
     }
 
-    pub(crate) fn decode_for(&self, content_hashes_only: bool) -> Option<KvEventBatch> {
-        let mut batch = match self {
-            Self::Encoded(e) => e.decode()?,
-            Self::Shared(batch, _, _) => KvEventBatch::clone(batch),
+    pub(crate) fn decode_for(&self, flat: bool) -> Option<KvEventBatch> {
+        let mut batch = match &self.0 {
+            BatchEntry::Encoded(e) => e.decode()?,
+            BatchEntry::Shared { batch, .. } => KvEventBatch::clone(batch),
         };
-        if content_hashes_only {
+        if flat {
             project_batch_prehashed(&mut batch);
         }
         Some(batch)
     }
 }
 
+struct FlatStore {
+    index: usize,
+    tier: Option<i32>,
+    block_size: u32,
+    block_hashes: Vec<i64>,
+    content_hashes: Vec<u64>,
+    displaced: Vec<KvBlock>,
+}
+
+impl FlatStore {
+    /// Wire contract with `smg_worker::kv_events::apply::apply_stored` and `common.proto`
+    /// (`content_hashes`): XXH3-64 over LE `u32` tokens seeded by `kv_index::salt::namespace_seed`.
+    fn from_stored(index: usize, stored: &KvBlocksStored) -> Option<Self> {
+        let first = stored.blocks.first()?;
+        let tier = match (
+            stored.tier.and_then(|t| KvCacheTier::try_from(t).ok()),
+            first.cache_level,
+        ) {
+            (None | Some(KvCacheTier::Unspecified), Some(l)) => Some(match l {
+                0 => KvCacheTier::Device,
+                1 => KvCacheTier::Host,
+                2 => KvCacheTier::Disk,
+                _ => KvCacheTier::External,
+            } as i32),
+            _ => stored.tier,
+        };
+        let block_size = u32::try_from(first.block_size).unwrap_or(0);
+        let block_hashes = stored.blocks.iter().map(|b| b.block_hash).collect();
+        let content_hashes = if stored.blocks.iter().all(|b| !b.token_ids.is_empty()) {
+            let seed = namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
+            stored
+                .blocks
+                .iter()
+                .map(|b| content_hash_with_seed(&b.token_ids, seed).0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(Self {
+            index,
+            tier,
+            block_size,
+            block_hashes,
+            content_hashes,
+            displaced: Vec::new(),
+        })
+    }
+
+    fn caps(&self) -> (usize, usize) {
+        (self.block_hashes.capacity(), self.content_hashes.capacity())
+    }
+
+    fn apply_to(&mut self, events: &mut [KvCacheEvent]) {
+        if let Some(kv_cache_event::Data::Stored(s)) =
+            events.get_mut(self.index).and_then(|e| e.data.as_mut())
+        {
+            self.swap_into(s);
+        }
+    }
+
+    fn swap_into(&mut self, stored: &mut KvBlocksStored) {
+        self.displaced = std::mem::take(&mut stored.blocks);
+        stored.tier = self.tier;
+        stored.block_size = self.block_size;
+        stored.block_hashes = std::mem::take(&mut self.block_hashes);
+        stored.content_hashes = std::mem::take(&mut self.content_hashes);
+    }
+}
+
 pub(crate) fn project_batch_prehashed(batch: &mut KvEventBatch) {
     for event in &mut batch.events {
         if let Some(kv_cache_event::Data::Stored(s)) = &mut event.data {
-            project_stored_prehashed(s);
+            if let Some(mut flat) = FlatStore::from_stored(0, s) {
+                flat.swap_into(s);
+            }
         }
     }
 }
 
-fn project_stored_prehashed(stored: &mut KvBlocksStored) {
-    if stored.blocks.is_empty() {
-        return;
-    }
-    let blocks = std::mem::take(&mut stored.blocks);
-    if matches!(
-        stored
-            .tier
-            .and_then(|tier| KvCacheTier::try_from(tier).ok()),
-        None | Some(KvCacheTier::Unspecified)
-    ) {
-        if let Some(lvl) = blocks.first().and_then(|b| b.cache_level) {
-            stored.tier = Some(match lvl {
-                0 => KvCacheTier::Device as i32,
-                1 => KvCacheTier::Host as i32,
-                2 => KvCacheTier::Disk as i32,
-                _ => KvCacheTier::External as i32,
+/// Off-lock pre-hashed projection and byte accounting; dropping frees displaced `KvBlock`s.
+pub(crate) struct PreparedFlat {
+    stores: Vec<FlatStore>,
+    bytes: usize,
+    legacy_safe: bool,
+}
+
+impl PreparedFlat {
+    pub(crate) fn prepare(batch: &KvEventBatch) -> Self {
+        let mut bytes =
+            size_of::<KvEventBatch>() + batch.events.capacity() * size_of::<KvCacheEvent>();
+        if let Some(l) = &batch.load {
+            bytes += l.values.capacity() * size_of::<NamedValue>()
+                + l.values
+                    .iter()
+                    .map(|v| v.name.capacity() + v.unit.capacity())
+                    .sum::<usize>()
+                + l.disaggregation.as_ref().map_or(0, |d| d.mode.capacity());
+        }
+        let mut legacy_safe = true;
+        let mut stores = Vec::new();
+        for (index, event) in batch.events.iter().enumerate() {
+            bytes = bytes.saturating_add(match &event.data {
+                Some(kv_cache_event::Data::Stored(s)) => {
+                    let (hc, cc) = if let Some(flat) = FlatStore::from_stored(index, s) {
+                        legacy_safe = false;
+                        let caps = flat.caps();
+                        stores.push(flat);
+                        caps
+                    } else {
+                        legacy_safe &= s.block_hashes.is_empty() && s.content_hashes.is_empty();
+                        (s.block_hashes.capacity(), s.content_hashes.capacity())
+                    };
+                    flat_store_bytes(hc, cc, s)
+                }
+                Some(kv_cache_event::Data::Removed(r)) => {
+                    r.block_hashes.capacity() * size_of::<i64>()
+                        + str_cap(r.medium.as_ref())
+                        + str_cap(r.ownership.as_ref())
+                }
+                Some(kv_cache_event::Data::Cleared(c)) => str_cap(c.ownership.as_ref()),
+                None => 0,
             });
         }
-    }
-    stored.block_size = blocks
-        .first()
-        .and_then(|b| u32::try_from(b.block_size).ok())
-        .unwrap_or(0);
-    stored.block_hashes = blocks.iter().map(|b| b.block_hash).collect();
-    if blocks.iter().all(|b| !b.token_ids.is_empty()) {
-        let seed = kv_index::salt::namespace_seed(
-            stored.lora_name.as_deref(),
-            stored.cache_salt.as_deref(),
-        );
-        stored.content_hashes = blocks
-            .iter()
-            .map(|b| kv_index::salt::content_hash_with_seed(&b.token_ids, seed).0)
-            .collect();
-    } else {
-        stored.content_hashes.clear();
-    }
-}
-
-fn cap_bytes<T>(cap: usize) -> usize {
-    cap.saturating_mul(size_of::<T>())
-}
-
-fn opt_str_bytes(fields: &[Option<&String>]) -> usize {
-    fields
-        .iter()
-        .map(|s| s.map_or(0, String::capacity))
-        .fold(0, usize::saturating_add)
-}
-
-fn event_bytes(event: &KvCacheEvent) -> usize {
-    match &event.data {
-        Some(kv_cache_event::Data::Stored(s)) => {
-            let mut n = cap_bytes::<i64>(s.block_hashes.capacity())
-                .saturating_add(cap_bytes::<u64>(s.content_hashes.capacity()))
-                .saturating_add(cap_bytes::<KvBlock>(s.blocks.capacity()))
-                .saturating_add(opt_str_bytes(&[
-                    s.medium.as_ref(),
-                    s.kv_cache_spec_kind.as_ref(),
-                    s.ownership.as_ref(),
-                    s.session_id.as_ref(),
-                    s.lora_name.as_ref(),
-                    s.cache_salt.as_ref(),
-                ]));
-            for b in &s.blocks {
-                n = n
-                    .saturating_add(cap_bytes::<u32>(b.token_ids.capacity()))
-                    .saturating_add(cap_bytes::<KvBlockExtraKey>(b.extra_keys.capacity()));
-                for key in &b.extra_keys {
-                    let extra = match &key.key {
-                        Some(kv_block_extra_key::Key::Text(t)) => t.capacity(),
-                        Some(kv_block_extra_key::Key::Blob(b)) => b.capacity(),
-                        Some(kv_block_extra_key::Key::Multimodal(mm)) => mm.identifier.capacity(),
-                        Some(kv_block_extra_key::Key::Number(_)) | None => 0,
-                    };
-                    n = n.saturating_add(extra);
-                }
-            }
-            n
-        }
-        Some(kv_cache_event::Data::Removed(r)) => cap_bytes::<i64>(r.block_hashes.capacity())
-            .saturating_add(opt_str_bytes(&[r.medium.as_ref(), r.ownership.as_ref()])),
-        Some(kv_cache_event::Data::Cleared(c)) => opt_str_bytes(&[c.ownership.as_ref()]),
-        None => 0,
-    }
-}
-
-fn batch_byte_estimate(batch: &KvEventBatch) -> usize {
-    let mut n = size_of::<KvEventBatch>()
-        .saturating_add(cap_bytes::<KvCacheEvent>(batch.events.capacity()));
-    for event in &batch.events {
-        n = n.saturating_add(event_bytes(event));
-    }
-    if let Some(load) = &batch.load {
-        n = n.saturating_add(cap_bytes::<NamedValue>(load.values.capacity()));
-        for v in &load.values {
-            n = n
-                .saturating_add(v.name.capacity())
-                .saturating_add(v.unit.capacity());
-        }
-        if let Some(d) = &load.disaggregation {
-            n = n.saturating_add(d.mode.capacity());
+        Self {
+            stores,
+            bytes,
+            legacy_safe,
         }
     }
-    n
+
+    pub(crate) fn apply_in_place(
+        &mut self,
+        mut batch: KvEventBatch,
+    ) -> (Arc<KvEventBatch>, HistoryBatch) {
+        for store in &mut self.stores {
+            store.apply_to(&mut batch.events);
+        }
+        let shared = Arc::new(batch);
+        let entry = HistoryBatch(BatchEntry::Shared {
+            batch: Arc::clone(&shared),
+            bytes: self.bytes,
+            legacy_safe: self.legacy_safe,
+        });
+        (shared, entry)
+    }
+}
+
+fn str_cap(s: Option<&String>) -> usize {
+    s.map_or(0, String::capacity)
+}
+
+fn flat_store_bytes(hashes_cap: usize, content_cap: usize, s: &KvBlocksStored) -> usize {
+    hashes_cap * size_of::<i64>()
+        + content_cap * size_of::<u64>()
+        + str_cap(s.medium.as_ref())
+        + str_cap(s.kv_cache_spec_kind.as_ref())
+        + str_cap(s.ownership.as_ref())
+        + str_cap(s.session_id.as_ref())
+        + str_cap(s.lora_name.as_ref())
+        + str_cap(s.cache_salt.as_ref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +259,8 @@ pub(crate) enum Window {
     Behind { oldest: u64 },
     /// A cursor past the newest sequence belongs to another publisher incarnation.
     Ahead { newest: u64 },
+    /// Retained batches after the cursor omit token IDs and cannot serve a legacy subscriber.
+    Tokenless,
 }
 
 pub struct History {
@@ -267,11 +313,11 @@ impl History {
 
     /// A subscriber without a cursor can take a nonempty, hole-free history starting at zero
     /// as the publisher's whole state.
-    pub(crate) fn complete_from_start_for(&self, content_hashes_only: bool) -> bool {
+    pub(crate) fn complete_from_start_for(&self, flat: bool) -> bool {
         !self.entries.is_empty()
             && self.first == 0
             && self.holes == 0
-            && (content_hashes_only || self.flat_only == 0)
+            && (flat || self.flat_only == 0)
     }
 
     #[cfg(test)]
@@ -282,14 +328,20 @@ impl History {
     /// Append the batch for `seq`, which must be the next sequence (any when the history is
     /// empty). A non-contiguous append is a caller bug and is ignored.
     pub fn push(&mut self, seq: u64, encoded: EncodedBatch) {
-        let bytes = encoded.len() + ENTRY_OVERHEAD;
-        self.append(seq, Entry::Batch(HistoryBatch::Encoded(encoded)), bytes);
+        self.push_entry(seq, HistoryBatch(BatchEntry::Encoded(encoded)));
     }
 
-    pub(crate) fn push_shared(&mut self, seq: u64, batch: Arc<KvEventBatch>) {
-        let entry = HistoryBatch::shared(batch);
+    pub(crate) fn push_entry(&mut self, seq: u64, entry: HistoryBatch) {
         let bytes = entry.len() + ENTRY_OVERHEAD;
         self.append(seq, Entry::Batch(entry), bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_flat(&mut self, seq: u64, batch: KvEventBatch) -> Arc<KvEventBatch> {
+        let mut prepared = PreparedFlat::prepare(&batch);
+        let (shared, entry) = prepared.apply_in_place(batch);
+        self.push_entry(seq, entry);
+        shared
     }
 
     pub(crate) fn push_lost(&mut self, seq: u64) {
@@ -320,10 +372,10 @@ impl History {
         } else {
             self.first = seq;
         }
-        match &entry {
-            Entry::Lost => self.holes += 1,
-            Entry::Batch(batch) if !batch.legacy_safe() => self.flat_only += 1,
-            Entry::Batch(_) => {}
+        if matches!(entry, Entry::Lost) {
+            self.holes += 1;
+        } else if matches!(&entry, Entry::Batch(b) if !b.legacy_safe()) {
+            self.flat_only += 1;
         }
         self.entries.push_back(entry);
         self.bytes += bytes;
@@ -361,11 +413,7 @@ impl History {
         self.first = 0;
     }
 
-    pub(crate) fn after_for(
-        &self,
-        cursor: u64,
-        content_hashes_only: bool,
-    ) -> Result<Vec<HistoryBatch>, Window> {
+    pub(crate) fn after_for(&self, cursor: u64, flat: bool) -> Result<Vec<HistoryBatch>, Window> {
         let (Some(oldest), Some(newest)) = (self.oldest(), self.newest()) else {
             return Err(Window::Empty);
         };
@@ -377,7 +425,7 @@ impl History {
             return Err(Window::Behind { oldest });
         }
         let skip = (want - oldest) as usize;
-        if !content_hashes_only
+        if !flat
             && self.flat_only > 0
             && self
                 .entries
@@ -385,7 +433,7 @@ impl History {
                 .skip(skip)
                 .any(|e| matches!(e, Entry::Batch(b) if !b.legacy_safe()))
         {
-            return Err(Window::Behind { oldest });
+            return Err(Window::Tokenless);
         }
         Ok(self.batches(skip))
     }

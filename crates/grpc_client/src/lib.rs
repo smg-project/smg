@@ -28,9 +28,10 @@ use std::sync::Arc;
 
 pub use abort_on_drop::{AbortOnDropClient, AbortOnDropStream};
 pub use channel::{
-    connect_channel, connect_channel_with, connect_channel_with_timeout, dial_failure_without_peer,
-    is_keep_alive_timeout, is_transport_failure, keep_alive_timeout_status,
-    normalize_grpc_endpoint, Channel, DEFAULT_CONNECT_TIMEOUT,
+    connect_channel, connect_channel_with, connect_channel_with_timeout, connect_channel_with_tls,
+    dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
+    keep_alive_timeout_status, normalize_grpc_endpoint, Channel, GrpcTlsConfig,
+    DEFAULT_CONNECT_TIMEOUT,
 };
 pub use constraint_failure::{
     constraint_failed_status, constraint_refused_status, is_constraint_failure,
@@ -179,8 +180,13 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, false)
-                .await
+            self.subscribe_kv_events_with_request($crate::common_proto::SubscribeKvEventsRequest {
+                start_sequence_number,
+                load_records_before_first_batch: false,
+                loads_only: false,
+                content_hashes_only: false,
+            })
+            .await
         }
 
         /// The caller must skip `load_only` batches before any sequence check; one that dedupes by
@@ -189,15 +195,20 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, true)
-                .await
+            self.subscribe_kv_events_with_request($crate::common_proto::SubscribeKvEventsRequest {
+                start_sequence_number,
+                load_records_before_first_batch: true,
+                loads_only: false,
+                content_hashes_only: false,
+            })
+            .await
         }
 
         /// A servicer that predates `loads_only` streams its events too; the caller drops them.
         pub async fn subscribe_load_records(
             &self,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe($crate::common_proto::SubscribeKvEventsRequest {
+            self.subscribe_kv_events_with_request($crate::common_proto::SubscribeKvEventsRequest {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only: true,
@@ -206,21 +217,9 @@ macro_rules! impl_subscribe_kv_events {
             .await
         }
 
-        async fn subscribe_kv_events_asking(
-            &self,
-            start_sequence_number: u64,
-            load_records_before_first_batch: bool,
-        ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe($crate::common_proto::SubscribeKvEventsRequest {
-                start_sequence_number,
-                load_records_before_first_batch,
-                loads_only: false,
-                content_hashes_only: true,
-            })
-            .await
-        }
-
-        async fn subscribe(
+        /// Setting `content_hashes_only` lets the servicer send flat stores (`block_hashes`,
+        /// `content_hashes`, `block_size`) with empty `blocks`, pre-hashed with `kv_index::salt`.
+        pub(crate) async fn subscribe_kv_events_with_request(
             &self,
             request: $crate::common_proto::SubscribeKvEventsRequest,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
@@ -361,6 +360,18 @@ macro_rules! impl_engine_client_basics {
                 trace_injector,
                 channel,
             })
+        }
+
+        /// Build a client over an already-connected [`Channel`]($crate::Channel).
+        pub fn from_channel(
+            channel: $crate::channel::Channel,
+            trace_injector: $crate::BoxedTraceInjector,
+        ) -> Self {
+            Self {
+                client: <$proto_client>::new(channel.clone()),
+                trace_injector,
+                channel,
+            }
         }
 
         /// The client's own channel, the one its generated stub rides; a request sent as body

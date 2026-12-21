@@ -962,6 +962,8 @@ fn stored_events(units: &[Arc<LiveBlock>], events: &mut Vec<common::KvCacheEvent
                 && !is_copy(units, end)
                 && units[end].parent() == Some(units[end - 1].hash)
                 && units[end].tier == units[end - 1].tier
+                && units[end].block_size == units[end - 1].block_size
+                && units[end].tokens.is_empty() == units[end - 1].tokens.is_empty()
                 && Arc::ptr_eq(&units[end].tail, &units[end - 1].tail)
             {
                 end += 1;

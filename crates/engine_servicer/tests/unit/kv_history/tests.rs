@@ -170,8 +170,8 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
         }],
         ..Default::default()
     };
-    let seed = kv_index::salt::namespace_seed(Some("adapter"), Some("salt"));
-    let expected_hash = kv_index::salt::content_hash_with_seed(&[1, 2, 3, 4], seed).0;
+    let seed = namespace_seed(Some("adapter"), Some("salt"));
+    let expected_hash = content_hash_with_seed(&[1, 2, 3, 4], seed).0;
     let flat_batch = KvEventBatch {
         sequence_number: 1,
         timestamp: 2.0,
@@ -179,7 +179,7 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
             event_id: 2,
             data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
                 block_hashes: vec![11],
-                content_hashes: vec![kv_index::salt::content_hash_with_seed(&[5, 6, 7, 8], seed).0],
+                content_hashes: vec![content_hash_with_seed(&[5, 6, 7, 8], seed).0],
                 block_size: 4,
                 tier: Some(KvCacheTier::Device as i32),
                 lora_name: Some("adapter".to_string()),
@@ -192,14 +192,12 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
 
     let mut history = History::new(2, usize::MAX);
     history.push(0, EncodedBatch::new(&legacy_batch));
-    history.push_shared(1, Arc::new(flat_batch.clone()));
+    let pushed_flat = history.push_flat(1, flat_batch.clone());
+    assert_eq!(*pushed_flat, flat_batch);
 
     assert!(history.complete_from_start_for(true));
     assert!(!history.complete_from_start_for(false));
-    assert_eq!(
-        history.after_for(0, false),
-        Err(Window::Behind { oldest: 0 })
-    );
+    assert_eq!(history.after_for(0, false), Err(Window::Tokenless));
 
     let replayed_fast: Vec<KvEventBatch> = history
         .all()
@@ -216,6 +214,11 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
     assert_eq!(projected.tier, Some(KvCacheTier::Host as i32));
     assert_eq!(replayed_fast[1], flat_batch);
 
+    let mut prepared = PreparedFlat::prepare(&legacy_batch);
+    let (prepared_flat, prepared_entry) = prepared.apply_in_place(legacy_batch.clone());
+    assert_eq!(*prepared_flat, replayed_fast[0]);
+    assert!(!prepared_entry.legacy_safe());
+
     history.push(2, EncodedBatch::new(&batch(2, 1)));
     history.push(3, EncodedBatch::new(&batch(3, 1)));
     assert_eq!(history.after_for(1, false).unwrap().len(), 2);
@@ -231,75 +234,73 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
         }],
         ..Default::default()
     };
-    history.push_shared(4, Arc::new(content_only));
-    assert_eq!(
-        history.after_for(3, false),
-        Err(Window::Behind { oldest: 3 })
-    );
+    history.push_flat(4, content_only);
+    assert_eq!(history.after_for(3, false), Err(Window::Tokenless));
 }
 
 #[test]
-fn shared_history_byte_estimate_evicts_large_extra_key_blobs() {
-    use smg_grpc_client::common_proto::KvMultimodalKey;
+fn prepared_flat_byte_estimate_evicts_large_flat_batches() {
+    use smg_grpc_client::common_proto::{EngineDisaggregation, EngineLoad};
 
-    let blob_len = 8_192;
-    let make_blob_batch = |seq: u64| KvEventBatch {
+    let n_blocks = 512usize;
+    let make_large_batch = |seq: u64| KvEventBatch {
         sequence_number: seq,
         events: vec![KvCacheEvent {
             event_id: seq + 1,
             data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
-                blocks: vec![KvBlock {
-                    block_hash: seq as i64 + 1,
-                    token_ids: vec![1, 2, 3, 4],
-                    block_size: 4,
-                    extra_keys: vec![
-                        KvBlockExtraKey {
-                            key: Some(kv_block_extra_key::Key::Blob(vec![0xAB; blob_len])),
-                        },
-                        KvBlockExtraKey {
-                            key: Some(kv_block_extra_key::Key::Text("extra-text".to_string())),
-                        },
-                        KvBlockExtraKey {
-                            key: Some(kv_block_extra_key::Key::Multimodal(KvMultimodalKey {
-                                identifier: "mm-ident".to_string(),
-                                offset: 0,
-                            })),
-                        },
-                    ],
-                    ..Default::default()
-                }],
+                blocks: (0..n_blocks)
+                    .map(|i| KvBlock {
+                        block_hash: (seq * 1_000 + i as u64) as i64 + 1,
+                        token_ids: vec![1, 2, 3, 4],
+                        block_size: 4,
+                        ..Default::default()
+                    })
+                    .collect(),
                 medium: Some("GPU".to_string()),
                 kv_cache_spec_kind: Some("full_attention".to_string()),
                 ownership: Some("engine".to_string()),
-                session_id: Some("sess-12345".to_string()),
+                session_id: Some("s".repeat(1_024)),
                 lora_name: Some("adapter-a".to_string()),
                 cache_salt: Some("salt-b".to_string()),
                 ..Default::default()
             })),
         }],
+        load: Some(EngineLoad {
+            values: vec![NamedValue {
+                name: "kv_usage".to_string(),
+                unit: "ratio".to_string(),
+                value: 0.5,
+                ..Default::default()
+            }],
+            disaggregation: Some(EngineDisaggregation {
+                mode: "prefill".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
-    let b0 = make_blob_batch(0);
-    let est = batch_byte_estimate(&b0);
+    let b0 = make_large_batch(0);
+    let mut prep0 = PreparedFlat::prepare(&b0);
+    let (_, entry0) = prep0.apply_in_place(b0);
+    let min_expected = n_blocks * (size_of::<i64>() + size_of::<u64>()) + 1_024;
+    let est = entry0.len();
     assert!(
-        est >= blob_len
-            + size_of::<KvEventBatch>()
-            + size_of::<KvCacheEvent>()
-            + size_of::<KvBlock>(),
-        "estimate {est} must account for blob payload and struct overhead"
+        est >= min_expected + size_of::<KvEventBatch>() + size_of::<KvCacheEvent>(),
+        "estimate {est} must account for flat vectors, strings, and struct overhead"
     );
 
     let mut history = History::new(16, est + ENTRY_OVERHEAD + 64);
-    history.push_shared(0, Arc::new(b0));
+    history.push_entry(0, entry0);
     assert_eq!(history.len(), 1);
-    assert!(history.bytes() >= blob_len);
+    assert!(history.bytes() >= min_expected);
 
-    history.push_shared(1, Arc::new(make_blob_batch(1)));
+    history.push_flat(1, make_large_batch(1));
     assert_eq!(
         history.len(),
         1,
-        "second large blob batch must evict the first"
+        "second large flat batch must evict the first"
     );
     assert_eq!(history.oldest(), Some(1));
     assert_eq!(history.newest(), Some(1));

@@ -14,7 +14,10 @@ use smg_grpc_client::common_proto::{kv_cache_event, KvEventBatch};
 use smg_worker::{
     identity::endpoint::Endpoint,
     kv_events::{
-        apply::{store_width, WorkerIndexCounters, WorkerIndexState},
+        apply::{
+            store_width, stored_tier, tokenful, Admission, GroupsShown, WorkerIndexCounters,
+            WorkerIndexState,
+        },
         MemberEnroll,
     },
     metrics::writers::Metrics,
@@ -136,46 +139,74 @@ impl Drop for OpenRow {
 }
 
 impl KvEventMonitor {
+    fn record_block_size(
+        block_sizes: &DashMap<String, KvBlockSize>,
+        model_id: &str,
+        tokens: usize,
+    ) {
+        if tokens == 0 {
+            return;
+        }
+        if block_sizes
+            .get(model_id)
+            .is_some_and(|size| size.from_events && tokens <= size.tokens)
+        {
+            return;
+        }
+        let mut entry = block_sizes
+            .entry(model_id.to_string())
+            .or_insert(KvBlockSize {
+                tokens: 0,
+                from_events: false,
+            });
+        if entry.from_events && tokens <= entry.tokens {
+            return;
+        }
+        let previous = (entry.tokens > 0).then_some(entry.tokens);
+        *entry = KvBlockSize {
+            tokens,
+            from_events: true,
+        };
+        Metrics::set_kv_block_size(model_id, tokens);
+        info!(
+            model_id = %model_id,
+            block_size = tokens,
+            previous,
+            "Learned block_size from KV event"
+        );
+    }
+
     pub(super) fn learn_block_size(
         block_sizes: &DashMap<String, KvBlockSize>,
         model_id: &str,
         batch: &KvEventBatch,
     ) {
+        let mut shown = GroupsShown::default();
+        shown.show_batch(&batch.events);
         for event in &batch.events {
             let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
                 continue;
             };
+            if !tokenful(stored) || stored_tier(stored).is_none() {
+                continue;
+            }
+            if !matches!(
+                shown.admit(
+                    stored.kv_cache_spec_kind.as_deref(),
+                    stored.group_idx,
+                    true,
+                    stored.locality,
+                    stored.ownership.as_deref(),
+                ),
+                Admission::Main | Admission::MainSignal | Admission::MainAndGroup(_)
+            ) {
+                continue;
+            }
             let Some(tokens) = store_width(stored).and_then(|width| usize::try_from(width).ok())
             else {
                 continue;
             };
-            if block_sizes
-                .get(model_id)
-                .is_some_and(|size| size.from_events && tokens <= size.tokens)
-            {
-                continue;
-            }
-            let mut entry = block_sizes
-                .entry(model_id.to_string())
-                .or_insert(KvBlockSize {
-                    tokens: 0,
-                    from_events: false,
-                });
-            if entry.from_events && tokens <= entry.tokens {
-                continue;
-            }
-            let previous = (entry.tokens > 0).then_some(entry.tokens);
-            *entry = KvBlockSize {
-                tokens,
-                from_events: true,
-            };
-            Metrics::set_kv_block_size(model_id, tokens);
-            info!(
-                model_id = %model_id,
-                block_size = tokens,
-                previous,
-                "Learned block_size from KV event"
-            );
+            Self::record_block_size(block_sizes, model_id, tokens);
         }
     }
 }
@@ -499,9 +530,8 @@ impl KvEventSink for IndexSink {
         };
         let mut state = row.state.lock();
         let mut taken = false;
-        let mut on_taken = |batch: &KvEventBatch| {
+        let mut on_taken = |_batch: &KvEventBatch| {
             taken = true;
-            KvEventMonitor::learn_block_size(&self.block_sizes, &row.model_id, batch);
         };
         let outcome = KvEventMonitor::admit_batch(
             batch,
@@ -512,6 +542,28 @@ impl KvEventSink for IndexSink {
             &mut state,
             &mut on_taken,
         );
+        if taken {
+            let indexed = if let Some(targets) = &state.targets {
+                targets
+                    .get(&batch.dp_rank.unwrap_or(0))
+                    .map(|target| &target.index)
+            } else {
+                match (state.rank, batch.dp_rank) {
+                    (Some(mine), Some(theirs)) if mine != theirs => None,
+                    _ => Some(&state.index),
+                }
+            };
+            if let Some(index) = indexed {
+                if let Some(tokens) = index
+                    .block_of_record()
+                    .and_then(|width| usize::try_from(width).ok())
+                {
+                    KvEventMonitor::record_block_size(&self.block_sizes, &row.model_id, tokens);
+                }
+            } else {
+                KvEventMonitor::learn_block_size(&self.block_sizes, &row.model_id, batch);
+            }
+        }
         match outcome {
             admission::BatchOutcome::Gap { expected, received } => {
                 BatchOutcome::Gap { expected, received }

@@ -13,8 +13,14 @@ use smg_worker::{
 use tonic::{Status, Streaming};
 
 use crate::{
-    channel::connect_channel_with_timeout,
-    common_proto::{FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest},
+    channel::{
+        connect_channel_with_timeout, connect_channel_with_tls, Channel, GrpcTlsConfig,
+        DEFAULT_CONNECT_TIMEOUT,
+    },
+    common_proto::{
+        FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest,
+        SubscribeKvEventsRequest,
+    },
     engine_labels::{ModelInfo, ServerInfo},
     engine_load::LOAD_SECTIONS,
     trtllm_service, MlxEngineClient, NoopTraceInjector, SglangSchedulerClient,
@@ -23,6 +29,15 @@ use crate::{
 
 fn load_sections() -> Vec<String> {
     LOAD_SECTIONS.into_iter().map(String::from).collect()
+}
+
+fn kv_event_request(start_sequence_number: u64) -> SubscribeKvEventsRequest {
+    SubscribeKvEventsRequest {
+        start_sequence_number,
+        load_records_before_first_batch: true,
+        loads_only: false,
+        content_hashes_only: true,
+    }
 }
 
 fn profile_request(options: &ProfileOptions) -> StartProfileRequest {
@@ -102,6 +117,32 @@ pub async fn connect_with(
     }
 }
 
+type Conn = Result<Arc<dyn EngineConnection>, String>;
+
+/// [`connect_with`] using optional TLS/mTLS settings for `grpcs://` endpoints.
+pub async fn connect_with_tls(
+    url: &str,
+    runtime: RuntimeType,
+    dial: &EngineDial,
+    tls: Option<GrpcTlsConfig>,
+) -> Conn {
+    let build: fn(Channel, crate::BoxedTraceInjector) -> Arc<dyn EngineConnection> = match runtime {
+        RuntimeType::Sglang => |c, t| Arc::new(SglangSchedulerClient::from_channel(c, t)),
+        RuntimeType::Vllm => |c, t| Arc::new(VllmEngineClient::from_channel(c, t)),
+        RuntimeType::Trtllm => |c, t| Arc::new(TrtllmServiceClient::from_channel(c, t)),
+        RuntimeType::Mlx => |c, t| Arc::new(MlxEngineClient::from_channel(c, t)),
+        RuntimeType::TokenSpeed => |c, t| Arc::new(TokenSpeedSchedulerClient::from_channel(c, t)),
+        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => {
+            return Err(format!("Unknown runtime type: {runtime}"));
+        }
+    };
+    let ch = connect_channel_with_tls(url, DEFAULT_CONNECT_TIMEOUT, dial, tls)
+        .await
+        .map_err(|e| e.to_string())?;
+    tracing::debug!("Connected to {runtime} gRPC server at {}", ch.peer());
+    Ok(build(ch, Arc::new(NoopTraceInjector)))
+}
+
 /// What [`GrpcConnector`] answers a worker of the host-local wire.
 pub const NO_HOST_LOCAL_WIRE: &str = "this host reaches an engine over gRPC alone: \
     a worker of the host-local wire connects through its gateway";
@@ -110,6 +151,43 @@ pub const NO_HOST_LOCAL_WIRE: &str = "this host reaches an engine over gRPC alon
 /// host.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GrpcConnector;
+
+impl GrpcConnector {
+    /// A connector that dials `grpcs://` endpoints with `tls` and `grpc://` endpoints in clear.
+    pub fn with_tls(tls: GrpcTlsConfig) -> TlsGrpcConnector {
+        TlsGrpcConnector(tls)
+    }
+}
+
+/// A gRPC [`EngineConnector`] that dials `grpcs://` endpoints with [`GrpcTlsConfig`].
+#[derive(Debug, Clone)]
+pub struct TlsGrpcConnector(GrpcTlsConfig);
+
+#[async_trait]
+impl EngineConnector for TlsGrpcConnector {
+    async fn connect_grpc(&self, url: &str, rt: RuntimeType) -> Conn {
+        connect_with_tls(url, rt, &EngineDial::default(), Some(self.0.clone())).await
+    }
+
+    async fn connect_grpc_with(&self, url: &str, rt: RuntimeType, dial: &EngineDial) -> Conn {
+        connect_with_tls(url, rt, dial, Some(self.0.clone())).await
+    }
+
+    async fn connect_zmq(&self, _link: ZmqLink) -> Conn {
+        Err(NO_HOST_LOCAL_WIRE.to_string())
+    }
+
+    async fn dial_grpc(&self, url: &str, timeout: Duration) -> Result<(), String> {
+        connect_channel_with_tls(url, timeout, &EngineDial::default(), Some(self.0.clone()))
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    fn supports_tls(&self) -> bool {
+        true
+    }
+}
 
 #[async_trait]
 impl EngineConnector for GrpcConnector {
@@ -187,7 +265,8 @@ impl EngineConnection for SglangSchedulerClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_load_records(start_seq).await
+        self.subscribe_kv_events_with_request(kv_event_request(start_seq))
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -242,7 +321,8 @@ impl EngineConnection for VllmEngineClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_load_records(start_seq).await
+        self.subscribe_kv_events_with_request(kv_event_request(start_seq))
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -295,7 +375,8 @@ impl EngineConnection for TrtllmServiceClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_load_records(start_seq).await
+        self.subscribe_kv_events_with_request(kv_event_request(start_seq))
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -404,7 +485,8 @@ impl EngineConnection for TokenSpeedSchedulerClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_load_records(start_seq).await
+        self.subscribe_kv_events_with_request(kv_event_request(start_seq))
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {

@@ -12,15 +12,27 @@ use zeromq::{PubSocket, RouterSocket, SocketEvent};
 use super::{golden, *};
 use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
+mod slow_subscriber;
+
 struct FixedLoads {
     rank: i32,
     record: common::EngineLoad,
+    sampled_at: Instant,
     engine: EngineLink,
 }
 
 impl RankLoads for FixedLoads {
-    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)> {
-        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| (self.record.clone(), true))
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, Sample)> {
+        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| {
+            (
+                self.record.clone(),
+                Some(crate::load_report::ReportedSample {
+                    received_at: self.sampled_at,
+                    age: Duration::ZERO,
+                    measured_at: tokio::time::Instant::now(),
+                }),
+            )
+        })
     }
 
     fn engine_link(&self) -> &EngineLink {
@@ -47,6 +59,7 @@ fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
             prefill_pending_tokens: Some(11),
             ..common::EngineLoad::default()
         },
+        sampled_at: Instant::now(),
         engine: EngineLink::default(),
     });
     assert_eq!(state.engine.output_silence_ms(), None, "a fresh link");
@@ -1990,6 +2003,17 @@ async fn start_rank_lab(ranks: i32, history_batches: usize) -> RankLab {
     lab
 }
 
+fn emit_batch(relay: &KvEventRelay, batch: &common::KvEventBatch) {
+    relay.preload([batch.clone()]);
+    let receivers = relay.live.receiver_count();
+    if receivers > 0 {
+        let _ = relay.live.send(Live::Batch(Arc::new(LiveBatch::new(
+            batch.clone(),
+            receivers,
+        ))));
+    }
+}
+
 /// The publishers of `ranks` ranks and a relay over them at the record
 /// intervals `[tick, heartbeat, backoff]`, not started.
 async fn rank_lab(
@@ -3051,12 +3075,7 @@ async fn a_snapshot_subscriber_that_falls_behind_is_refilled_from_its_cut() {
     lab.relay.preload(ranked_batches(2, 100, 4));
     let mut stream = lab.subscribe(0).expect("a snapshot");
     for batch in ranked_batches(2, 110, 1).skip(200) {
-        lab.relay.preload([batch.clone()]);
-        let receivers = lab.relay.live.receiver_count();
-        let _ = lab
-            .relay
-            .live
-            .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
+        emit_batch(&lab.relay, &batch);
     }
     let mut expected: Vec<_> = (101..=110)
         .flat_map(|seq| [(Some(0), seq), (Some(1), seq)])
@@ -4846,6 +4865,297 @@ async fn owned_clear_before_unowned_clear_at_cursor_still_restarts() {
     assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
 }
 
+#[tokio::test]
+async fn queued_due_records_include_queue_wait_in_age_ms() {
+    struct AgedRanks;
+    impl LoadSource for AgedRanks {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(dp_rank?).ok()? + 1,
+                age_ms: 25,
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(AgedRanks));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        (25..75).contains(&first_age),
+        "first due record age should stay near 25ms (got {first_age})"
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    assert!(
+        record_of(&second).age_ms >= 125,
+        "queued due record must include wait under backpressure: {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
+    struct SlowRank0;
+    impl LoadSource for SlowRank0 {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            if rank == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowRank0));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        (10..50).contains(&first_age),
+        "rank 0 due age should stay near 10ms (got {first_age})"
+    );
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let age_ms = record_of(&second).age_ms;
+    assert!(
+        age_ms < 75,
+        "rank 1 due age_ms must not include rank 0's 100ms read delay (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instant() {
+    struct PrefillSource(Mutex<Instant>);
+    impl LoadSource for PrefillSource {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: 1,
+                estimated_running_prefill_tokens: Some(1_000.0),
+                estimated_prefill_token_rate: Some(2_000.0),
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            let at = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: Some(at),
+                measured_at: Some(tokio::time::Instant::now()),
+            })
+        }
+    }
+
+    let source = Arc::new(PrefillSource(Mutex::new(Instant::now())));
+    let lab = rank_lab(
+        1,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ],
+    )
+    .await;
+    lab.relay
+        .set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("single-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(
+        record_of(&first).estimated_running_prefill_tokens,
+        Some(1_000.0)
+    );
+
+    assert!(
+        timeout(Duration::from_millis(100), stream.next())
+            .await
+            .is_err(),
+        "same sample instant must stay deduplicated until heartbeat"
+    );
+
+    *source.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    let refreshed = timeout(Duration::from_millis(300), stream.next())
+        .await
+        .expect("new sample instant with identical positive work must emit on next tick")
+        .expect("stream open")
+        .expect("batch");
+    assert_eq!(
+        record_of(&refreshed).estimated_running_prefill_tokens,
+        Some(1_000.0)
+    );
+}
+
+#[tokio::test]
+async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
+    struct SlowRank1;
+    impl LoadSource for SlowRank1 {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            if rank == 1 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowRank1));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let age_ms = record_of(&first).age_ms;
+    assert!(
+        age_ms >= 110,
+        "rank 0 first due record must include delay after its measurement (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
+    struct SlowBuild;
+    impl LoadSource for SlowBuild {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            let measured_at = tokio::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(80));
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: None,
+                measured_at: Some(measured_at),
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowBuild));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        first_age >= 150,
+        "rank 0 due record must include its own and rank 1's 80ms construction delay (got {first_age})"
+    );
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let second_age = record_of(&second).age_ms;
+    assert!(
+        second_age >= 95,
+        "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
+    );
+}
+
 fn apply_batch_to_chain(
     batch: &common::KvEventBatch,
     worker: u32,
@@ -4982,6 +5292,17 @@ async fn content_hashes_only_live_replay_and_snapshot_match_legacy_chain_index()
 
     let legacy_resume_err = refused(lab.subscribe(1));
     assert_eq!(legacy_resume_err.code(), tonic::Code::OutOfRange);
+    assert!(
+        legacy_resume_err.message().contains("without token IDs")
+            && legacy_resume_err
+                .message()
+                .contains("resubscribe from zero")
+            && !legacy_resume_err
+                .message()
+                .contains("keeps history from sequence"),
+        "unexpected legacy resume refusal: {}",
+        legacy_resume_err.message()
+    );
 
     let mut legacy_mixed = lab.subscribe(0).expect("legacy joins via snapshot");
     let legacy_snap = read(&mut legacy_mixed).await;
@@ -5065,6 +5386,145 @@ async fn content_hashes_only_live_replay_and_snapshot_match_legacy_chain_index()
     assert_eq!(shared.fast_subscribers, 0);
     assert_eq!(shared.legacy_subscribers, 0);
     assert_eq!(lab.relay.live.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn flat_snapshot_splits_runs_when_width_or_token_presence_changes() {
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let stored_summary = |batch: &common::KvEventBatch| -> Vec<(u32, Vec<i64>, Vec<u64>)> {
+        batch
+            .events
+            .iter()
+            .filter_map(|e| match &e.data {
+                Some(kv_cache_event::Data::Stored(s)) => {
+                    assert!(s.blocks.is_empty(), "flat delivery omits KvBlock");
+                    Some((
+                        s.block_size,
+                        s.block_hashes.clone(),
+                        s.content_hashes.clone(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Case 1: parent (block_size=32) and child (block_size=4) with matching metadata.
+    let mut lab = start_lab(2, false).await;
+    lab.prime().await;
+    let mut live = lab.relay.subscribe(fast_req).expect("live");
+    let _ = read(&mut live).await;
+
+    let parent_tokens: Vec<u32> = (1..=32).collect();
+    let child_tokens: Vec<u32> = vec![101, 102, 103, 104];
+    let p_parent = rmp_serde::to_vec_named(&serde_json::json!([1.0, [{
+        "type": "BlockStored",
+        "block_hashes": [100],
+        "parent_block_hash": null,
+        "token_ids": parent_tokens,
+        "block_size": 32,
+        "lora_id": null,
+        "medium": "GPU",
+    }], 0]))
+    .expect("encodes");
+    let p_child = rmp_serde::to_vec_named(&serde_json::json!([2.0, [{
+        "type": "BlockStored",
+        "block_hashes": [101],
+        "parent_block_hash": 100,
+        "token_ids": child_tokens,
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+    }], 0]))
+    .expect("encodes");
+    lab.publish(1, &p_parent).await;
+    lab.publish(2, &p_child).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let live_parent = stored_summary(&read(&mut live).await);
+    let live_child = stored_summary(&read(&mut live).await);
+    assert_eq!(live_parent.len(), 1);
+    assert_eq!(live_parent[0].0, 32);
+    assert_eq!(live_child.len(), 1);
+    assert_eq!(live_child[0].0, 4);
+
+    let mut snap_stream = lab.relay.subscribe(fast_req).expect("snapshot");
+    let snap = read(&mut snap_stream).await;
+    assert!(snap.snapshot.is_some());
+    let snap_stores = stored_summary(&snap);
+    assert!(snap_stores.contains(&live_parent[0]));
+    assert!(snap_stores.contains(&live_child[0]));
+
+    // Case 2: tokenful parent and tokenless child with matching metadata.
+    let mut lab = start_lab(2, false).await;
+    lab.prime().await;
+    let p_window_tok = rmp_serde::to_vec_named(&serde_json::json!([1.0, [{
+        "type": "BlockStored",
+        "block_hashes": [200],
+        "parent_block_hash": null,
+        "token_ids": [1, 2, 3, 4],
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+        "group_idx": 1,
+        "kv_cache_spec_kind": "sliding_window",
+    }], 0]))
+    .expect("encodes");
+    let p_main = rmp_serde::to_vec_named(&serde_json::json!([2.0, [{
+        "type": "BlockStored",
+        "block_hashes": [300],
+        "parent_block_hash": null,
+        "token_ids": [10, 11, 12, 13],
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+        "group_idx": 0,
+        "kv_cache_spec_kind": "full_attention",
+    }], 0]))
+    .expect("encodes");
+    let p_window_tokless = rmp_serde::to_vec_named(&serde_json::json!([3.0, [{
+        "type": "BlockStored",
+        "block_hashes": [201],
+        "parent_block_hash": 200,
+        "token_ids": [5, 6, 7, 8],
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+        "group_idx": 1,
+        "kv_cache_spec_kind": "sliding_window",
+    }], 0]))
+    .expect("encodes");
+    // Restart at seq 0 to reset the normalizer's learned groups before the window-only store.
+    lab.publish(1, &p_main).await;
+    wait_relayed(&lab.relay, 2).await;
+    lab.publish(0, &p_window_tok).await;
+    wait_relayed(&lab.relay, 3).await;
+    let mut live = lab.relay.subscribe(fast_req).expect("live");
+    let live_tok = stored_summary(&read(&mut live).await);
+    lab.publish(1, &p_main).await;
+    lab.publish(2, &p_window_tokless).await;
+    wait_relayed(&lab.relay, 5).await;
+
+    let _live_main = read(&mut live).await;
+    let live_tokless = stored_summary(&read(&mut live).await);
+    assert_eq!(live_tok.len(), 1);
+    assert_eq!(live_tok[0].1, vec![200]);
+    assert_eq!(live_tok[0].2.len(), 1);
+    assert_eq!(live_tokless.len(), 1);
+    assert_eq!(live_tokless[0].1, vec![201]);
+    assert!(live_tokless[0].2.is_empty());
+
+    let mut snap_stream = lab.relay.subscribe(fast_req).expect("snapshot");
+    let snap = read(&mut snap_stream).await;
+    assert!(snap.snapshot.is_some());
+    let snap_stores = stored_summary(&snap);
+    assert!(snap_stores.contains(&live_tok[0]));
+    assert!(snap_stores.contains(&live_tokless[0]));
 }
 
 #[tokio::test]
