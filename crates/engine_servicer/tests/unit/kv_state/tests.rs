@@ -1495,3 +1495,105 @@ fn entry_len_matches_protobuf_encoded_len_for_every_field() {
         assert_eq!(block.entry_len(), expected);
     }
 }
+
+#[test]
+fn chunk_mut_preserves_target_capacity_on_copy_on_write() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    state.apply(&batch(1, Some(0), vec![stored(None, &[1], device)]));
+    let pool = &state.ranks[&Some(0)].tokens.pools[0];
+    let expected_cap = (1usize << pool.shift) * pool.stride;
+    assert_eq!(pool.chunks[0].len(), 4);
+    assert!(pool.chunks[0].capacity() >= expected_cap);
+
+    let snap = state.snapshot();
+    assert_eq!(
+        Arc::strong_count(&state.ranks[&Some(0)].tokens.pools[0].chunks[0]),
+        2
+    );
+    state.apply(&batch(2, Some(0), vec![stored(Some(1), &[2], device)]));
+
+    let live_chunk = &state.ranks[&Some(0)].tokens.pools[0].chunks[0];
+    assert_eq!(live_chunk.len(), 8);
+    assert!(
+        live_chunk.capacity() >= expected_cap,
+        "CoW chunk capacity {} fell below target {}",
+        live_chunk.capacity(),
+        expected_cap
+    );
+    assert_eq!(snap.ranks[0].1[0].block.tokens.to_vec(), block(1).token_ids);
+}
+
+#[test]
+fn store_preserves_extra_keys_without_lora_and_omits_empty_extras() {
+    let device = KvCacheTier::Device;
+    let extra = vec![
+        common::KvBlockExtraKey {
+            key: Some(common::kv_block_extra_key::Key::Text("salt".to_string())),
+        },
+        common::KvBlockExtraKey {
+            key: Some(common::kv_block_extra_key::Key::Number(42)),
+        },
+    ];
+    let mut with_extra = block(10);
+    with_extra.extra_keys = extra.clone();
+    let plain = block(11);
+    let event = KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks: vec![with_extra, plain],
+            parent_block_hash: None,
+            tier: Some(device as i32),
+            medium: Some("GPU".to_string()),
+            ..Default::default()
+        })),
+    };
+    let mut state = LiveState::new();
+    state.apply(&batch(1, Some(0), vec![event]));
+
+    let rank = &state.ranks[&Some(0)];
+    let extra_slot = rank.get((device as i32, MAIN_LANE, 10)).unwrap();
+    let stored_extras = extra_slot.extras.as_ref().expect("extra_keys kept");
+    assert_eq!(stored_extras.lora_id, None);
+    assert_eq!(stored_extras.extra_keys.as_ref(), extra.as_slice());
+    assert!(rank
+        .get((device as i32, MAIN_LANE, 11))
+        .unwrap()
+        .extras
+        .is_none());
+
+    let chunks = chunks_of(&state, 1);
+    let replayed: Vec<&KvBlock> = chunks
+        .iter()
+        .flat_map(|c| &c.events)
+        .filter_map(|e| match &e.data {
+            Some(kv_cache_event::Data::Stored(s)) => Some(&s.blocks),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed[0].block_hash, 10);
+    assert_eq!(replayed[0].lora_id, None);
+    assert_eq!(replayed[0].extra_keys, extra);
+    assert_eq!(replayed[1].block_hash, 11);
+    assert!(replayed[1].extra_keys.is_empty());
+}
+
+#[test]
+fn remove_increments_removed_count_across_copies_and_skips_unknown() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    state.apply(&batch(1, Some(0), vec![stored(None, &[1, 2], device)]));
+    state.apply(&batch(2, Some(0), vec![stored(None, &[1], device)]));
+    assert_eq!(state.counts().removed, 0);
+
+    state.apply(&batch(3, Some(0), vec![removed(&[1], device)]));
+    assert_eq!(state.counts().removed, 1);
+    assert_eq!(state.counts().removed_unknown, 0);
+
+    state.apply(&batch(4, Some(0), vec![removed(&[1, 99, 2], device)]));
+    assert_eq!(state.counts().removed, 3);
+    assert_eq!(state.counts().removed_unknown, 1);
+    assert_eq!(state.blocks(), 0);
+}
