@@ -53,8 +53,8 @@
 //! no read into the index per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
-//! worker holding the chain, each rounded up to a size class (`array_class`) behind two header
-//! words, with about 12% slack: 16 bytes per distinct block when a run fills its class, about
+//! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
+//! one two-word header if the pair fits a chunk, else two: 16 bytes/block full, about
 //! 23 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
 //! table per branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
@@ -82,7 +82,7 @@ use std::{
 use crossbeam_queue::SegQueue;
 use crossbeam_utils::CachePadded;
 use dashmap::{mapref::entry::Entry, DashMap};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::{
@@ -94,6 +94,7 @@ use crate::{
 };
 
 mod arena;
+mod pair;
 mod slab;
 #[cfg(test)]
 #[path = "../tests/unit/chain_index/tests.rs"]
@@ -411,11 +412,6 @@ impl ChainIndex {
     }
 
     #[inline]
-    fn lock_run(&self, run_id: u32) -> MutexGuard<'_, RunMeta> {
-        self.slab.run(run_id).meta.lock()
-    }
-
-    #[inline]
     fn count_split(&self, cause: SplitCause) {
         let counter = match cause {
             SplitCause::Hole => &self.splits_hole,
@@ -608,8 +604,8 @@ impl ChainIndex {
             if at.run == GONE {
                 return Hop::Gone;
             }
-            let run = self.slab.run(at.run);
-            let (window, version) = run.snapshot();
+            let (run, writer) = self.slab.run_and_writer(at.run);
+            let (window, version) = run.snapshot_full(writer);
             let generation = (version >> 32) as u32;
             if expected.is_some_and(|wanted| wanted != generation)
                 || (!is_root(at.run) && window.len == 0)
@@ -626,7 +622,7 @@ impl ChainIndex {
                     if waited {
                         return Hop::Gone;
                     }
-                    drop(run.meta.lock());
+                    drop(writer.meta.lock());
                     waited = true;
                 }
                 None => return Hop::Here(generation),
@@ -677,6 +673,7 @@ impl ChainIndex {
         &self,
         run_id: u32,
         run: &Run,
+        writer: &RunWriter,
         offset: usize,
         head: u64,
         child: u32,
@@ -699,7 +696,7 @@ impl ChainIndex {
                 return Err(AtCap);
             }
             run.begin_update();
-            run.wait_inflight();
+            writer.wait_inflight();
             let table = run.children.load(Ordering::Relaxed);
             if table == NONE {
                 // Populate the fresh table with its first child before publishing `run.children`
@@ -737,7 +734,7 @@ impl ChainIndex {
         }
     }
 
-    fn unlink_child(&self, run_id: u32, run: &Run, child: u32) {
+    fn unlink_child(&self, run_id: u32, run: &Run, writer: &RunWriter, child: u32) {
         let table = run.children.load(Ordering::Relaxed);
         if table == NONE {
             return;
@@ -750,7 +747,7 @@ impl ChainIndex {
         let live = self.arena.table_take(table, key, child);
         if live == 0 {
             run.begin_update();
-            run.wait_inflight();
+            writer.wait_inflight();
             if self.arena.word(table + 1).load(Ordering::Relaxed) == 0 {
                 run.children.store(NONE, Ordering::Relaxed);
                 if is_root(run_id) {
@@ -764,7 +761,7 @@ impl ChainIndex {
             }
         } else if self.arena.table_dead(table) > self.arena.table_slots(table) / 2 {
             run.begin_update();
-            run.wait_inflight();
+            writer.wait_inflight();
             if let Some(fresh) = self.arena.table_from(&self.arena.table_entries(table)) {
                 run.children.store(fresh, Ordering::Relaxed);
                 run.end_update();
@@ -783,48 +780,48 @@ impl ChainIndex {
         head: u64,
         planned: u64,
     ) -> Claim {
-        let run = self.slab.run(run_id);
+        let (run, writer) = self.slab.run_and_writer(run_id);
         loop {
-            run.inflight.fetch_add(1, Ordering::SeqCst);
+            writer.inflight.fetch_add(1, Ordering::SeqCst);
             let version = run.version.load(Ordering::SeqCst);
             if version & 1 == 1 {
-                run.inflight.fetch_sub(1, Ordering::SeqCst);
+                writer.inflight.fetch_sub(1, Ordering::SeqCst);
                 std::hint::spin_loop();
                 continue;
             }
             if version != planned {
-                run.inflight.fetch_sub(1, Ordering::SeqCst);
+                writer.inflight.fetch_sub(1, Ordering::SeqCst);
                 return Claim::Changed;
             }
             let table = run.children.load(Ordering::Acquire);
             let len = run.len();
             if run.version.load(Ordering::SeqCst) != version {
-                run.inflight.fetch_sub(1, Ordering::SeqCst);
+                writer.inflight.fetch_sub(1, Ordering::SeqCst);
                 continue;
             }
             if offset > len {
-                run.inflight.fetch_sub(1, Ordering::SeqCst);
+                writer.inflight.fetch_sub(1, Ordering::SeqCst);
                 return Claim::Changed;
             }
-            let new_run = self.slab.run(child);
+            let (new_run, new_writer) = self.slab.run_and_writer(child);
             new_run
                 .start
                 .store((run.start() + offset) as u32, Ordering::Relaxed);
-            new_run.parent.store(run_id, Ordering::Release);
+            new_writer.parent.store(run_id, Ordering::Release);
             let claim = self.arena.table_claim(
                 table,
                 self.child_key(offset, head),
                 child,
                 new_run.generation(),
             );
-            run.inflight.fetch_sub(1, Ordering::SeqCst);
+            writer.inflight.fetch_sub(1, Ordering::SeqCst);
             return claim;
         }
     }
 
     fn discard_run(&self, run_id: u32, worker: u32) {
-        let (run, coverage) = self.slab.run_and_coverage(run_id);
-        let mut meta = run.meta.lock();
+        let (_, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
+        let mut meta = writer.meta.lock();
         clear(coverage, worker);
         self.kill(run_id, &mut meta);
         drop(meta);
@@ -832,22 +829,21 @@ impl ChainIndex {
     }
 
     fn kill(&self, run_id: u32, meta: &mut RunMeta) {
-        let run = self.slab.run(run_id);
+        let (run, writer) = self.slab.run_and_writer(run_id);
         let block = run.block.load(Ordering::Relaxed);
-        let engine = run.engine.load(Ordering::Relaxed);
+        let engine = writer.engine.load(Ordering::Relaxed);
         let partials = run.partials.load(Ordering::Relaxed);
-        let forwards = run.forwards.load(Ordering::Relaxed);
+        let forwards = writer.forwards.load(Ordering::Relaxed);
         run.begin_update();
         run.block.store(NONE, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
-        run.engine.store(NONE, Ordering::Relaxed);
+        writer.engine.store(NONE, Ordering::Relaxed);
         run.len.store(0, Ordering::Relaxed);
         run.children.store(NONE, Ordering::Relaxed);
         run.partials.store(NONE, Ordering::Relaxed);
-        run.forwards.store(NONE, Ordering::Relaxed);
+        writer.forwards.store(NONE, Ordering::Relaxed);
         run.end_update();
-        self.arena.array_release(block);
-        self.arena.array_release(engine);
+        self.arena.pair_release(block, engine);
         self.arena.free_partials(partials);
         self.arena.free_table(forwards);
         meta.dead = true;
@@ -1023,11 +1019,11 @@ impl ChainIndex {
     }
 
     fn split_locked(&self, run_id: u32, _meta: &mut RunMeta, at: usize) -> Result<u32, AtCap> {
-        let (run, coverage) = self.slab.run_and_coverage(run_id);
+        let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let len = run.len();
         debug_assert!(at > 0 && at < len, "split inside the run: 0 < {at} < {len}");
         let block = run.block.load(Ordering::Relaxed);
-        let engine = run.engine.load(Ordering::Relaxed);
+        let engine = writer.engine.load(Ordering::Relaxed);
         let base = run.base.load(Ordering::Relaxed);
         let children = run.children.load(Ordering::Relaxed);
         let partials = self
@@ -1042,9 +1038,9 @@ impl ChainIndex {
         let suffix_held = !coverage_is_empty(coverage, words) || !beyond.is_empty();
         // The forwarding record is how a removal past `at` reaches the suffix: its room is taken
         // before anything changes, so a split that could not be recorded is not made.
-        let grown_forwards = self.forwards_room(run).ok_or(AtCap)?;
+        let grown_forwards = self.forwards_room(writer).ok_or(AtCap)?;
         run.begin_update();
-        run.wait_inflight();
+        writer.wait_inflight();
         let start = run.start();
         let mut kept: Vec<(u64, u32, u32)> = Vec::new();
         let mut moved: Vec<(u64, u32, u32)> = Vec::new();
@@ -1095,12 +1091,11 @@ impl ChainIndex {
                 return Err(AtCap);
             };
             self.arena.array_retain(block);
-            self.arena.array_retain(engine);
             let (suffix, suffix_coverage) = self.slab.run_and_coverage(suffix_id);
             coverage.copy_into(suffix_coverage, words);
             for &(_, child, _) in &moved {
                 self.slab
-                    .run(child)
+                    .writer(child)
                     .parent
                     .store(suffix_id, Ordering::Release);
             }
@@ -1129,14 +1124,21 @@ impl ChainIndex {
         } else {
             self.slab.run(suffix_id).generation()
         };
-        self.add_forward(run, grown_forwards, at as u32, suffix_id, generation);
+        self.add_forward(
+            run,
+            writer,
+            grown_forwards,
+            at as u32,
+            suffix_id,
+            generation,
+        );
         Ok(suffix_id)
     }
 
     /// `NONE` where its table has a free slot, else a grown copy for `add_forward` to publish;
     /// `None` where the arena is at its end.
-    fn forwards_room(&self, run: &Run) -> Option<u32> {
-        let table = run.forwards.load(Ordering::Relaxed);
+    fn forwards_room(&self, writer: &RunWriter) -> Option<u32> {
+        let table = writer.forwards.load(Ordering::Relaxed);
         if table == NONE {
             return self.arena.alloc_forwards(MIN_TABLE_SLOTS);
         }
@@ -1147,8 +1149,16 @@ impl ChainIndex {
         self.arena.forwards_grown(table)
     }
 
-    fn add_forward(&self, run: &Run, grown: u32, at: u32, suffix: u32, generation: u32) {
-        let table = run.forwards.load(Ordering::Relaxed);
+    fn add_forward(
+        &self,
+        run: &Run,
+        writer: &RunWriter,
+        grown: u32,
+        at: u32,
+        suffix: u32,
+        generation: u32,
+    ) {
+        let table = writer.forwards.load(Ordering::Relaxed);
         if grown == NONE {
             let placed = self.arena.forwards_push(table, at, suffix, generation);
             debug_assert!(placed);
@@ -1157,7 +1167,7 @@ impl ChainIndex {
         let placed = self.arena.forwards_push(grown, at, suffix, generation);
         debug_assert!(placed);
         run.begin_update();
-        run.forwards.store(grown, Ordering::Relaxed);
+        writer.forwards.store(grown, Ordering::Relaxed);
         run.end_update();
         self.arena.free_table(table);
     }
@@ -1167,17 +1177,17 @@ impl ChainIndex {
         if is_root(run_id) || meta.dead {
             return;
         }
-        let run = self.slab.run(run_id);
+        let writer = self.slab.writer(run_id);
         loop {
-            let parent_id = run.parent.load(Ordering::Acquire);
-            let parent = self.slab.run(parent_id);
+            let parent_id = writer.parent.load(Ordering::Acquire);
+            let (parent, parent_writer) = self.slab.run_and_writer(parent_id);
             // Child-then-parent is the only order in which two run locks are ever held. A split
             // of the parent may have re-parented this run while we waited; check and retry.
-            let mut parent_meta = parent.meta.lock();
-            if run.parent.load(Ordering::Acquire) != parent_id {
+            let mut parent_meta = parent_writer.meta.lock();
+            if writer.parent.load(Ordering::Acquire) != parent_id {
                 continue;
             }
-            self.unlink_child(parent_id, parent, run_id);
+            self.unlink_child(parent_id, parent, parent_writer, run_id);
             self.kill(run_id, meta);
             freed.push(run_id);
             if !is_root(parent_id)
@@ -1316,8 +1326,8 @@ impl ChainIndex {
         let mut remaining = blocks;
         let mut force_lock = false;
         loop {
-            let run = self.slab.run(run_id);
-            let (window, version) = run.snapshot();
+            let (run, writer) = self.slab.run_and_writer(run_id);
+            let (window, version) = run.snapshot_full(writer);
             if (version >> 32) as u32 != expected || (!is_root(run_id) && window.len == 0) {
                 return Walk::Restart;
             }
@@ -1360,19 +1370,13 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     }
                     let head = remaining[0].content_hash.0;
-                    // Nothing is published before all three are taken: at the end of the arena
+                    // Nothing is published until pair and run are taken: at the end of the arena
                     // or the slab the store is declined as at a cap, with what it took given back.
-                    let Some(block) = self.arena.alloc_array(
+                    let Some((block, engine)) = self.arena.alloc_pair(
                         remaining.iter().map(|stored| stored.content_hash.0),
+                        remaining.iter().map(|stored| stored.seq_hash.0),
                         capacity_for(remaining.len()),
                     ) else {
-                        return Walk::AtCap(0);
-                    };
-                    let Some(engine) = self.arena.alloc_array(
-                        remaining.iter().map(|stored| stored.seq_hash.0),
-                        self.arena.array_capacity(block),
-                    ) else {
-                        self.arena.array_release(block);
                         return Walk::AtCap(0);
                     };
                     let Some(new_id) = self.slab.alloc(
@@ -1388,8 +1392,7 @@ impl ChainIndex {
                             forwards: NONE,
                         },
                     ) else {
-                        self.arena.array_release(block);
-                        self.arena.array_release(engine);
+                        self.arena.pair_release(block, engine);
                         return Walk::AtCap(0);
                     };
                     set(self.slab.coverage(new_id), worker);
@@ -1442,7 +1445,7 @@ impl ChainIndex {
                     offset = 0;
                 }
                 Plan::Lock => {
-                    let mut meta = self.lock_run(run_id);
+                    let mut meta = writer.meta.lock();
                     if meta.dead || run.generation() != expected || offset > run.len() {
                         return Walk::Restart;
                     }
@@ -1586,7 +1589,7 @@ impl ChainIndex {
         block_start: usize,
         pending: &mut PendingRuns,
     ) -> InRun<'b> {
-        let run = self.slab.run(run_id);
+        let (run, writer) = self.slab.run_and_writer(run_id);
         let len = run.len();
         if offset >= len {
             return InRun::Continue(remaining);
@@ -1604,12 +1607,12 @@ impl ChainIndex {
         }
         let base = run.base.load(Ordering::Relaxed) + offset as u32;
         let data = run.block.load(Ordering::Relaxed) + base;
-        let hashes = self.arena.words(data, len - offset);
+        let available = len - offset;
+        let hashes = self.arena.words(data, available);
         let engines = self
             .arena
-            .words(run.engine.load(Ordering::Relaxed) + base, len - offset);
+            .words(writer.engine.load(Ordering::Relaxed) + base, available);
         let (matched, conflicts) = self.match_run(hashes, engines, remaining, true);
-        let available = len - offset;
         let reach = offset + matched;
         let diverges = matched < available && matched < remaining.len();
         let before = self.held_len(run_id);
@@ -1648,7 +1651,7 @@ impl ChainIndex {
         block_start: usize,
         pending: &mut PendingRuns,
     ) -> Result<Option<(u32, u32)>, AtCap> {
-        let (run, coverage) = self.slab.run_and_coverage(run_id);
+        let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let head = remaining[0].content_hash.0;
         let children = run.children.load(Ordering::Relaxed);
         if let Some(found) = self
@@ -1665,29 +1668,23 @@ impl ChainIndex {
         let own_leaf = offset == len
             && !is_root(run_id)
             && children == NONE
-            && run.forwards.load(Ordering::Relaxed) == NONE
+            && writer.forwards.load(Ordering::Relaxed) == NONE
             && covered_only_by(coverage, worker, self.coverage_words());
         let (target, first) = if own_leaf {
-            self.append(run, remaining)?;
+            self.append(run, writer, remaining)?;
             (run_id, len)
         } else {
             if !self.arena.array_fits(capacity_for(remaining.len())) {
                 return Err(AtCap);
             }
-            let block = self
+            let (block, engine) = self
                 .arena
-                .alloc_array(
+                .alloc_pair(
                     remaining.iter().map(|stored| stored.content_hash.0),
+                    remaining.iter().map(|stored| stored.seq_hash.0),
                     capacity_for(remaining.len()),
                 )
                 .ok_or(AtCap)?;
-            let Some(engine) = self.arena.alloc_array(
-                remaining.iter().map(|stored| stored.seq_hash.0),
-                self.arena.array_capacity(block),
-            ) else {
-                self.arena.array_release(block);
-                return Err(AtCap);
-            };
             let Some(new_id) = self.slab.alloc(
                 run.start() + offset,
                 run_id,
@@ -1701,12 +1698,11 @@ impl ChainIndex {
                     forwards: NONE,
                 },
             ) else {
-                self.arena.array_release(block);
-                self.arena.array_release(engine);
+                self.arena.pair_release(block, engine);
                 return Err(AtCap);
             };
             set(self.slab.coverage(new_id), worker);
-            match self.link_child(run_id, run, offset, head, new_id) {
+            match self.link_child(run_id, run, writer, offset, head, new_id) {
                 Ok(None) => {}
                 Ok(Some(existing)) => {
                     self.discard_run(new_id, worker);
@@ -1731,9 +1727,9 @@ impl ChainIndex {
         Ok(None)
     }
 
-    fn append(&self, run: &Run, blocks: &[StoredBlock]) -> Result<(), AtCap> {
+    fn append(&self, run: &Run, writer: &RunWriter, blocks: &[StoredBlock]) -> Result<(), AtCap> {
         let block = run.block.load(Ordering::Relaxed);
-        let engine = run.engine.load(Ordering::Relaxed);
+        let engine = writer.engine.load(Ordering::Relaxed);
         let base = run.base.load(Ordering::Relaxed) as usize;
         let len = run.len();
         let header = self.arena.array_header(block);
@@ -1769,37 +1765,28 @@ impl ChainIndex {
         }
         let grown = len + blocks.len();
         let standing = self.arena.words(block + base as u32, len);
-        let new_block = self
+        let standing_engines = self.arena.words(engine + base as u32, len);
+        let (new_block, new_engine) = self
             .arena
-            .alloc_array(
+            .alloc_pair(
                 (0..grown).map(|at| match standing.get(at) {
                     Some(slot) => slot.load(Ordering::Relaxed),
                     None => blocks[at - len].content_hash.0,
                 }),
+                (0..grown).map(|at| match standing_engines.get(at) {
+                    Some(slot) => slot.load(Ordering::Relaxed),
+                    None => blocks[at - len].seq_hash.0,
+                }),
                 capacity_for(grown),
             )
             .ok_or(AtCap)?;
-        // The engine array must hold at least what the content array can: an in-place append
-        // claims room from the content array's header and writes both.
-        let standing = self.arena.words(engine + base as u32, len);
-        let Some(new_engine) = self.arena.alloc_array(
-            (0..grown).map(|at| match standing.get(at) {
-                Some(slot) => slot.load(Ordering::Relaxed),
-                None => blocks[at - len].seq_hash.0,
-            }),
-            self.arena.array_capacity(new_block),
-        ) else {
-            self.arena.array_release(new_block);
-            return Err(AtCap);
-        };
         run.begin_update();
         run.block.store(new_block, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
-        run.engine.store(new_engine, Ordering::Relaxed);
+        writer.engine.store(new_engine, Ordering::Relaxed);
         run.len.store(grown as u32, Ordering::Release);
         run.end_update();
-        self.arena.array_release(block);
-        self.arena.array_release(engine);
+        self.arena.pair_release(block, engine);
         Ok(())
     }
 
@@ -1883,12 +1870,12 @@ impl ChainIndex {
         if run_id == GONE {
             return false;
         }
-        let run = self.slab.run(run_id);
-        let mut meta = self.lock_run(run_id);
+        let (run, writer) = self.slab.run_and_writer(run_id);
+        let mut meta = writer.meta.lock();
         if meta.dead || generation.is_some_and(|expected| expected != run.generation()) {
             return false;
         }
-        let forwards = run.forwards.load(Ordering::Relaxed);
+        let forwards = writer.forwards.load(Ordering::Relaxed);
         if forwards != NONE {
             reforward(&self.arena, forwards, offsets, work);
         }
@@ -1982,14 +1969,14 @@ impl ChainIndex {
             if run_id == GONE {
                 continue;
             }
-            let run = self.slab.run(run_id);
-            let mut meta = self.lock_run(run_id);
+            let (run, writer) = self.slab.run_and_writer(run_id);
+            let mut meta = writer.meta.lock();
             if meta.dead || generation.is_some_and(|generation| generation != run.generation()) {
                 continue;
             }
             for (_, suffix, suffix_generation) in self
                 .arena
-                .forward_records(run.forwards.load(Ordering::Relaxed))
+                .forward_records(writer.forwards.load(Ordering::Relaxed))
             {
                 if suffix != GONE && seen.insert((suffix, Some(suffix_generation))) {
                     work.push((suffix, Some(suffix_generation)));
@@ -2118,7 +2105,8 @@ impl ChainIndex {
             arena_bytes: self.arena.used() as usize * size_of::<AtomicU64>(),
             arena_free_bytes: self.arena.free_words() * size_of::<AtomicU64>(),
             arena_chunk_bytes: self.arena.chunk_bytes(),
-            header_bytes: allocated * (size_of::<Run>() + size_of::<AtomicU64>()),
+            header_bytes: allocated
+                * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>()),
             slab_bytes: self.slab.chunk_bytes(),
             engine_conflicts: self.engine_conflicts.load(Ordering::Relaxed),
             cap_refusals: self.cap_refusals.load(Ordering::Relaxed),
@@ -2132,8 +2120,8 @@ impl ChainIndex {
             ..ChainIndexStats::default()
         };
         for id in ROOT_SHARDS..allocated as u32 {
-            let run = self.slab.run(id);
-            if run.meta.lock().dead {
+            let (run, writer) = self.slab.run_and_writer(id);
+            if writer.meta.lock().dead {
                 continue;
             }
             stats.runs_live += 1;

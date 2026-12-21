@@ -28,7 +28,10 @@ use std::{
 use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
     common::{invalid, Tool, ToolChoice},
-    ext::retain_if,
+    ext::{
+        kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
+        ProviderExt,
+    },
 };
 
 /// What the configured model aliases record for a name. An alias is resolved
@@ -468,64 +471,17 @@ impl ProviderProfile {
     /// hold for it, and a segment that starts with none of them (most
     /// segments of a self-hosted id) is passed without a comparison. A chat
     /// request is read through here once in the entry check, and again on the
-    /// serving stages. A name added under a
-    /// new first letter needs its arm here: the lists of names kept outside
-    /// this function check their first letters when the crate is built, and
-    /// the tests hold the plain reading, every test on every segment, and
-    /// compare the two.
+    /// serving stages. A name added under a new first letter needs its arm in
+    /// `from_model_segments_scan` (and `is_openai_vendor_model_scan` for
+    /// OpenAI names): external lists check their first letters when the crate
+    /// is built, and the tests compare the plain reading of every test on
+    /// every segment.
     fn from_model_segments(model: &str) -> Self {
-        let mut openai = false;
-        let mut gpt_oss = false;
-        for segment in model.split('/') {
-            match segment.as_bytes().first().map(u8::to_ascii_lowercase) {
-                Some(b'd') => {
-                    if deepseek::matches_model(segment) {
-                        return ProviderProfile::DeepSeek;
-                    }
-                }
-                Some(b'k') => {
-                    if starts_with_ignore_ascii_case(segment, "kimi") {
-                        return ProviderProfile::Kimi;
-                    }
-                }
-                Some(b'm') => {
-                    if starts_with_ignore_ascii_case(segment, "moonshot") {
-                        return ProviderProfile::Kimi;
-                    }
-                    if starts_with_ignore_ascii_case(segment, "minimax") {
-                        return ProviderProfile::Minimax;
-                    }
-                }
-                Some(b'a') => {
-                    if starts_with_ignore_ascii_case(segment, "abab") {
-                        return ProviderProfile::Minimax;
-                    }
-                }
-                Some(b'z') => {
-                    if starts_with_ignore_ascii_case(segment, "zai")
-                        || starts_with_ignore_ascii_case(segment, "z-ai")
-                    {
-                        return ProviderProfile::Zai;
-                    }
-                }
-                Some(b'g') => {
-                    if starts_with_ignore_ascii_case(segment, "glm") {
-                        return ProviderProfile::Zai;
-                    }
-                    gpt_oss = gpt_oss || starts_with_ignore_ascii_case(segment, "gpt-oss");
-                    openai = openai || is_openai_segment(segment);
-                }
-                // The other letters OpenAI's own names start with: `openai`,
-                // `omni-moderation` and the reasoning series; `chatgpt-`,
-                // `codex-` and `computer-use-preview`; `text-embedding-`.
-                Some(b'o' | b'c' | b't') => openai = openai || is_openai_segment(segment),
-                _ => {}
-            }
+        let bytes = model.as_bytes();
+        if bytes.len() < MIN_VENDOR_SEGMENT_LEN {
+            return ProviderProfile::Generic;
         }
-        if openai && !gpt_oss {
-            return ProviderProfile::OpenAi;
-        }
-        ProviderProfile::Generic
+        from_model_segments_scan(bytes)
     }
 
     /// Shape the request for dispatch under this profile: the provider's own
@@ -540,45 +496,17 @@ impl ProviderProfile {
     /// `tools` and `tool_choice` alone; a direct caller migrates first.
     /// Only message-level extension structs
     /// are covered; see the module docs. Dropped extensions are logged once
-    /// per request. The profile then applies its contract defaults to fields
+    /// per request. The profile also applies its contract defaults to fields
     /// the client omitted.
     pub fn normalize_chat(self, req: &mut ChatCompletionRequest) {
         match self {
-            ProviderProfile::Minimax => minimax::normalize_chat(req),
-            ProviderProfile::DeepSeek
-            | ProviderProfile::Kimi
-            | ProviderProfile::Zai
-            | ProviderProfile::OpenAi
-            | ProviderProfile::Generic => {}
-        }
-        let mut dropped_count = 0usize;
-        let mut dropped_mask = 0u8;
-        for message in &mut req.messages {
-            let bit = match message {
-                ChatMessage::System { ext, .. } => u8::from(retain_if(ext, self)) * DROPPED_SYSTEM,
-                ChatMessage::User { ext, .. } => u8::from(retain_if(ext, self)) * DROPPED_USER,
-                ChatMessage::Assistant { ext, .. } => {
-                    u8::from(retain_if(ext, self)) * DROPPED_ASSISTANT
-                }
-                ChatMessage::Developer { ext, .. } => {
-                    u8::from(retain_if(ext, self)) * DROPPED_DEVELOPER
-                }
-                ChatMessage::Tool { .. }
-                | ChatMessage::Function { .. }
-                | ChatMessage::Root { .. } => 0,
-            };
-            dropped_count += usize::from(bit != 0);
-            dropped_mask |= bit;
-        }
-        if dropped_count > 0 {
-            warn_dropped_extensions(&req.model, self, dropped_count, dropped_mask);
-        }
-        match self {
-            ProviderProfile::DeepSeek => deepseek::normalize_chat(req),
-            ProviderProfile::Kimi => kimi::normalize_chat(req),
-            ProviderProfile::Minimax => minimax::apply_defaults(req),
-            ProviderProfile::Zai => zai::normalize_chat(req),
-            ProviderProfile::OpenAi | ProviderProfile::Generic => {}
+            ProviderProfile::Generic | ProviderProfile::OpenAi => {
+                strip_foreign_chat_extensions(req, self);
+            }
+            ProviderProfile::Kimi => normalize_kimi_chat(req),
+            ProviderProfile::DeepSeek => normalize_deepseek_chat(req),
+            ProviderProfile::Minimax => normalize_minimax_chat(req),
+            ProviderProfile::Zai => normalize_zai_chat(req),
         }
     }
 
@@ -679,32 +607,153 @@ impl ProviderProfile {
     }
 
     /// Contract rules applied on top of core validation.
+    #[inline]
     pub fn validate_chat(
         self,
         req: &ChatCompletionRequest,
     ) -> Result<(), validator::ValidationError> {
         match self {
-            ProviderProfile::Kimi => {
-                reject_root(req)?;
-                kimi::validate_chat(req)
-            }
-            ProviderProfile::Minimax => minimax::validate_chat(req),
-            ProviderProfile::Zai => {
-                reject_root(req)?;
-                zai::validate_chat(req)
-            }
-            ProviderProfile::DeepSeek => {
-                reject_root(req)?;
-                openai::validate_tool_message_pairing(&req.messages)?;
-                deepseek::validate_chat(req)
-            }
-            ProviderProfile::OpenAi => {
-                reject_root(req)?;
-                openai::validate_chat(req)
-            }
             ProviderProfile::Generic => reject_root(req),
+            ProviderProfile::Kimi => validate_kimi_chat(req),
+            ProviderProfile::Minimax => validate_minimax_chat(req),
+            ProviderProfile::Zai => validate_zai_chat(req),
+            ProviderProfile::DeepSeek => validate_deepseek_chat(req),
+            ProviderProfile::OpenAi => validate_openai_chat(req),
         }
     }
+}
+
+const ALL_CHAT_EXTENSIONS_ARE_KIMI: () = {
+    assert!(matches!(KimiSystemExt::PROFILE, ProviderProfile::Kimi));
+    assert!(matches!(KimiUserExt::PROFILE, ProviderProfile::Kimi));
+    assert!(matches!(KimiAssistantExt::PROFILE, ProviderProfile::Kimi));
+    assert!(matches!(KimiDeveloperExt::PROFILE, ProviderProfile::Kimi));
+};
+
+#[inline]
+fn strip_foreign_chat_extensions(req: &mut ChatCompletionRequest, active: ProviderProfile) {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    let mut tail = req.messages.as_mut_slice();
+    while let Some((first, rest)) = tail.split_first_mut() {
+        let populated = match first {
+            ChatMessage::System { ext, .. } => !ext.is_empty(),
+            ChatMessage::User { ext, .. } => !ext.is_empty(),
+            ChatMessage::Assistant { ext, .. } => !ext.is_empty(),
+            ChatMessage::Developer { ext, .. } => !ext.is_empty(),
+            ChatMessage::Tool { .. } | ChatMessage::Function { .. } | ChatMessage::Root { .. } => {
+                false
+            }
+        };
+        if populated {
+            drop_foreign_chat_extensions(&req.model, active, first, rest);
+            return;
+        }
+        tail = rest;
+    }
+}
+
+#[inline]
+fn clear_if_populated<E: ProviderExt>(ext: &mut E) -> bool {
+    if ext.is_empty() {
+        return false;
+    }
+    ext.clear();
+    true
+}
+
+#[inline]
+fn clear_chat_extension_bit(message: &mut ChatMessage) -> u8 {
+    match message {
+        ChatMessage::System { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_SYSTEM,
+        ChatMessage::User { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_USER,
+        ChatMessage::Assistant { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_ASSISTANT,
+        ChatMessage::Developer { ext, .. } => u8::from(clear_if_populated(ext)) * DROPPED_DEVELOPER,
+        ChatMessage::Tool { .. } | ChatMessage::Function { .. } | ChatMessage::Root { .. } => 0,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_foreign_chat_extensions(
+    model: &str,
+    active: ProviderProfile,
+    first: &mut ChatMessage,
+    rest: &mut [ChatMessage],
+) {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    debug_assert_ne!(active, ProviderProfile::Kimi);
+    let mut dropped_mask = clear_chat_extension_bit(first);
+    let mut dropped_count = usize::from(dropped_mask != 0);
+    for message in rest {
+        let bit = clear_chat_extension_bit(message);
+        dropped_count += usize::from(bit != 0);
+        dropped_mask |= bit;
+    }
+    if dropped_count > 0 {
+        // One line per request with distinct roles so client-controlled message counts stay bounded.
+        tracing::warn!(
+            model = %model,
+            active = ?active,
+            dropped = dropped_count,
+            roles = %DROPPED_ROLES[usize::from(dropped_mask & 0x0f)],
+            "dropped message extensions that belong to another provider's profile"
+        );
+    }
+}
+
+#[inline(never)]
+fn normalize_kimi_chat(req: &mut ChatCompletionRequest) {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    kimi::normalize_chat(req);
+}
+
+#[inline(never)]
+fn normalize_deepseek_chat(req: &mut ChatCompletionRequest) {
+    deepseek::normalize_chat(req);
+    strip_foreign_chat_extensions(req, ProviderProfile::DeepSeek);
+}
+
+#[inline(never)]
+fn normalize_minimax_chat(req: &mut ChatCompletionRequest) {
+    minimax::normalize_chat(req);
+    minimax::apply_defaults(req);
+    strip_foreign_chat_extensions(req, ProviderProfile::Minimax);
+}
+
+#[inline(never)]
+fn normalize_zai_chat(req: &mut ChatCompletionRequest) {
+    zai::normalize_chat(req);
+    strip_foreign_chat_extensions(req, ProviderProfile::Zai);
+}
+
+#[inline(never)]
+fn validate_kimi_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    kimi::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_minimax_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    minimax::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_zai_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    zai::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_deepseek_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    openai::validate_tool_message_pairing(&req.messages)?;
+    deepseek::validate_chat(req)
+}
+
+#[inline(never)]
+fn validate_openai_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+    reject_root(req)?;
+    openai::validate_chat(req)
 }
 
 /// Bitmask entries for message roles whose foreign extensions were stripped by
@@ -714,41 +763,24 @@ const DROPPED_DEVELOPER: u8 = 1 << 1;
 const DROPPED_SYSTEM: u8 = 1 << 2;
 const DROPPED_USER: u8 = 1 << 3;
 
-fn format_dropped_roles(mask: u8) -> String {
-    let mut roles = String::new();
-    for (bit, name) in [
-        (DROPPED_ASSISTANT, "assistant"),
-        (DROPPED_DEVELOPER, "developer"),
-        (DROPPED_SYSTEM, "system"),
-        (DROPPED_USER, "user"),
-    ] {
-        if mask & bit != 0 {
-            if !roles.is_empty() {
-                roles.push(',');
-            }
-            roles.push_str(name);
-        }
-    }
-    roles
-}
-
-/// Logs once per request when [`ProviderProfile::normalize_chat`] drops
-/// message extensions belonging to another provider. Kept out of line so the
-/// common path with no dropped extensions stays small and allocates nothing.
-#[cold]
-#[inline(never)]
-fn warn_dropped_extensions(model: &str, active: ProviderProfile, count: usize, mask: u8) {
-    // One line per request with distinct roles: the path is client controlled,
-    // so line count and line size must stay bounded. The model id makes a miss
-    // diagnosable.
-    tracing::warn!(
-        model = %model,
-        active = ?active,
-        dropped = count,
-        roles = %format_dropped_roles(mask),
-        "dropped message extensions that belong to another provider's profile"
-    );
-}
+const DROPPED_ROLES: [&str; 16] = [
+    "",
+    "assistant",
+    "developer",
+    "assistant,developer",
+    "system",
+    "assistant,system",
+    "developer,system",
+    "assistant,developer,system",
+    "user",
+    "assistant,user",
+    "developer,user",
+    "assistant,developer,user",
+    "system,user",
+    "assistant,system,user",
+    "developer,system,user",
+    "assistant,developer,system,user",
+];
 
 /// The count of call ids of one assistant turn up to which a tool result
 /// searches their list; a turn of more calls answers its results from a set.
@@ -791,10 +823,193 @@ fn call_ids_read() -> u64 {
     CALL_IDS_READ.with(std::cell::Cell::get)
 }
 
+/// Shortest `/`-separated segment that can match a vendor or OpenAI rule (`o1`, `o3`, `o4`).
+const MIN_VENDOR_SEGMENT_LEN: usize = 2;
+
+const OPENAI_G_PREFIX: &str = "gpt-";
+const OPENAI_C_PREFIXES: [&str; 3] = ["chatgpt-", "codex-", "computer-use-preview"];
+const OPENAI_T_PREFIX: &str = "text-embedding-";
+const OPENAI_O_PREFIX: &str = "omni-moderation";
+const OPENAI_O_EXACT: &str = "openai";
+
+const _: () = assert!(
+    every_name_starts_with(&[OPENAI_G_PREFIX], b"g")
+        && every_name_starts_with(&OPENAI_C_PREFIXES, b"c")
+        && every_name_starts_with(&[OPENAI_T_PREFIX], b"t")
+        && every_name_starts_with(&[OPENAI_O_PREFIX, OPENAI_O_EXACT], b"o")
+        && every_name_is_valid_segment(&OPENAI_C_PREFIXES, MIN_VENDOR_SEGMENT_LEN)
+        && every_name_is_valid_segment(
+            &[
+                OPENAI_G_PREFIX,
+                OPENAI_T_PREFIX,
+                OPENAI_O_PREFIX,
+                OPENAI_O_EXACT,
+                "gpt-oss",
+                "kimi",
+                "moonshot",
+                "minimax",
+                "abab",
+                "zai",
+                "z-ai",
+                "glm",
+            ],
+            MIN_VENDOR_SEGMENT_LEN,
+        )
+);
+
 /// Case-insensitive ASCII prefix test that does not allocate.
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+#[inline]
+fn eq_ascii_ci(bytes: &[u8], lower: &[u8]) -> bool {
+    debug_assert!(is_lower_ascii_segment(lower));
+    if bytes.len() != lower.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < lower.len() {
+        let b = bytes[i];
+        let l = lower[i];
+        if l.is_ascii_lowercase() {
+            if (b | 0x20) != l {
+                return false;
+            }
+        } else if b != l {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn starts_with_ascii_ci(bytes: &[u8], lower: &[u8]) -> bool {
+    bytes.len() >= lower.len() && eq_ascii_ci(&bytes[..lower.len()], lower)
+}
+
+#[inline]
+fn matches_segment_prefix(rem: &[u8], lower: &[u8]) -> bool {
+    starts_with_ascii_ci(rem, lower) && (rem.len() == lower.len() || rem[lower.len()] == b'/')
+}
+
+#[inline]
+fn is_openai_o_prefix(rem: &[u8]) -> bool {
+    is_openai_reasoning_prefix(rem)
+        || matches_segment_prefix(rem, OPENAI_O_EXACT.as_bytes())
+        || starts_with_ascii_ci(rem, OPENAI_O_PREFIX.as_bytes())
+}
+
+#[inline]
+fn is_openai_c_segment(rem: &[u8]) -> bool {
+    OPENAI_C_PREFIXES
+        .iter()
+        .any(|prefix| starts_with_ascii_ci(rem, prefix.as_bytes()))
+}
+
+#[inline]
+fn slash_mask_u64(chunk: [u8; 8]) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SLASH: u64 = u64::from_le_bytes([b'/'; 8]);
+    let x = u64::from_le_bytes(chunk) ^ SLASH;
+    x.wrapping_sub(LO) & !x & HI
+}
+
+#[inline]
+fn find_slash(bytes: &[u8], start: usize) -> usize {
+    let tail = &bytes[start..];
+    let mut i = start;
+    if tail.len() >= 8 {
+        let (chunks, _) = tail.as_chunks::<8>();
+        let (pairs, rem_chunk) = chunks.as_chunks::<2>();
+        for &[lo, hi] in pairs {
+            let (m0, m1) = (slash_mask_u64(lo), slash_mask_u64(hi));
+            if (m0 | m1) != 0 {
+                return i + if m0 != 0 {
+                    m0.trailing_zeros() >> 3
+                } else {
+                    8 + (m1.trailing_zeros() >> 3)
+                } as usize;
+            }
+            i += 16;
+        }
+        if let Some(&chunk) = rem_chunk.first() {
+            let m = slash_mask_u64(chunk);
+            if m != 0 {
+                return i + (m.trailing_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
+        if i < bytes.len() {
+            if let Some(&last) = tail.last_chunk::<8>() {
+                let m = slash_mask_u64(last);
+                if m != 0 {
+                    return bytes.len() - 8 + (m.trailing_zeros() >> 3) as usize;
+                }
+            }
+        }
+        return bytes.len();
+    }
+    while i < bytes.len() && bytes[i] != b'/' {
+        i += 1;
+    }
+    i
+}
+
+#[inline(never)]
+fn from_model_segments_scan(bytes: &[u8]) -> ProviderProfile {
+    let len = bytes.len();
+    let mut openai = false;
+    let mut gpt_oss = false;
+    let mut start = 0;
+    while start < len {
+        let rem = &bytes[start..];
+        if rem[0] == b'/' {
+            start += 1;
+            continue;
+        }
+        match rem[0] | 0x20 {
+            b'k' if starts_with_ascii_ci(rem, b"kimi") => return ProviderProfile::Kimi,
+            b'm' if starts_with_ascii_ci(rem, b"moonshot") => return ProviderProfile::Kimi,
+            b'm' if starts_with_ascii_ci(rem, b"minimax") => return ProviderProfile::Minimax,
+            b'a' if starts_with_ascii_ci(rem, b"abab") => return ProviderProfile::Minimax,
+            b'z' if starts_with_ascii_ci(rem, b"zai") || starts_with_ascii_ci(rem, b"z-ai") => {
+                return ProviderProfile::Zai;
+            }
+            b'g' if starts_with_ascii_ci(rem, b"glm") => return ProviderProfile::Zai,
+            b'g' if starts_with_ascii_ci(rem, OPENAI_G_PREFIX.as_bytes()) => {
+                if starts_with_ascii_ci(&rem[OPENAI_G_PREFIX.len()..], b"oss") {
+                    gpt_oss = true;
+                } else {
+                    openai = true;
+                }
+            }
+            b'd' => {
+                let end = find_slash(bytes, start);
+                if deepseek::matches_model_bytes(&bytes[start..end]) {
+                    return ProviderProfile::DeepSeek;
+                }
+                start = end + 1;
+                continue;
+            }
+            b'o' if !openai && is_openai_o_prefix(rem) => openai = true,
+            b'c' if !openai && is_openai_c_segment(rem) => openai = true,
+            b't' if !openai && starts_with_ascii_ci(rem, OPENAI_T_PREFIX.as_bytes()) => {
+                openai = true;
+            }
+            _ => {}
+        }
+        start = find_slash(bytes, start) + 1;
+    }
+    if openai && !gpt_oss {
+        ProviderProfile::OpenAi
+    } else {
+        ProviderProfile::Generic
+    }
 }
 
 /// The effort fields a request has, `reasoning_effort` and
@@ -822,47 +1037,56 @@ fn effort_fields(req: &mut ChatCompletionRequest) -> impl Iterator<Item = &mut S
 /// requests through to the engine, whose grammar compiler decides what it can
 /// constrain, so the gateway does not refuse ahead of it.
 pub fn is_openai_vendor_model(model: &str) -> bool {
+    let bytes = model.as_bytes();
+    if bytes.len() < MIN_VENDOR_SEGMENT_LEN {
+        return false;
+    }
+    is_openai_vendor_model_scan(bytes)
+}
+
+#[inline(never)]
+fn is_openai_vendor_model_scan(bytes: &[u8]) -> bool {
+    let len = bytes.len();
     let mut openai = false;
-    for segment in model.split('/') {
-        // The open-weight gpt-oss models are served locally whatever route
-        // segment precedes or follows them: never the vendor's hosted
-        // contract.
-        if starts_with_ignore_ascii_case(segment, "gpt-oss") {
-            return false;
+    let mut start = 0;
+    while start < len {
+        let rem = &bytes[start..];
+        if rem[0] == b'/' {
+            start += 1;
+            continue;
         }
-        openai = openai || is_openai_segment(segment);
+        match rem[0] | 0x20 {
+            b'g' => {
+                if starts_with_ascii_ci(rem, OPENAI_G_PREFIX.as_bytes()) {
+                    if starts_with_ascii_ci(&rem[OPENAI_G_PREFIX.len()..], b"oss") {
+                        return false;
+                    }
+                    openai = true;
+                }
+            }
+            b'o' => {
+                if !openai && is_openai_o_prefix(rem) {
+                    openai = true;
+                }
+            }
+            b'c' => {
+                if !openai && is_openai_c_segment(rem) {
+                    openai = true;
+                }
+            }
+            b't' if !openai && starts_with_ascii_ci(rem, OPENAI_T_PREFIX.as_bytes()) => {
+                openai = true;
+            }
+            _ => {}
+        }
+        start = find_slash(bytes, start) + 1;
     }
     openai
 }
 
-/// One `/`-separated segment of a model id that is OpenAI's: the `openai`
-/// route segment, one of the hosted families' prefixes, or the reasoning
-/// series. The `gpt-oss` exception is the callers' to apply over the whole
-/// id, so the readers walk it once.
-fn is_openai_segment(segment: &str) -> bool {
-    const PREFIXES: [&str; 6] = [
-        "gpt-",
-        "chatgpt-",
-        "codex-",
-        "computer-use-preview",
-        "text-embedding-",
-        "omni-moderation",
-    ];
-    // A segment reaches this test under one of four first letters in
-    // `ProviderProfile::from_model_segments`: a prefix under another letter
-    // does not build before it has its arm there. `openai` and the reasoning
-    // series start with an `o`.
-    const _: () = assert!(every_name_starts_with(&PREFIXES, b"gcto"));
-    segment.eq_ignore_ascii_case("openai")
-        || PREFIXES
-            .iter()
-            .any(|prefix| starts_with_ignore_ascii_case(segment, prefix))
-        || is_openai_reasoning_series(segment)
-}
-
 /// Whether every name starts with one of `letters`, whatever its case: the
-/// compile-time check that ties a list of names kept outside
-/// [`ProviderProfile::from_model_segments`] to its arm there.
+/// compile-time check that ties external name lists to their arms in
+/// `from_model_segments_scan` and `is_openai_vendor_model_scan`.
 const fn every_name_starts_with(names: &[&str], letters: &[u8]) -> bool {
     let mut name = 0;
     while name < names.len() {
@@ -879,26 +1103,58 @@ const fn every_name_starts_with(names: &[&str], letters: &[u8]) -> bool {
     true
 }
 
+const fn is_lower_ascii_segment(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii() || b.is_ascii_uppercase() || b == b'/' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn every_name_is_valid_segment(names: &[&str], min_len: usize) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        let b = names[i].as_bytes();
+        if b.len() < min_len || !is_lower_ascii_segment(b) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// `o1`, `o3`, `o4-mini`, `o3-pro-2025-06-10`: an `o`, the series digit, then
 /// the end of the segment or a dash.
-fn is_openai_reasoning_series(segment: &str) -> bool {
-    let mut chars = segment.chars();
-    matches!(chars.next(), Some('o' | 'O'))
-        && matches!(chars.next(), Some('1' | '3' | '4'))
-        && matches!(chars.next(), None | Some('-'))
+#[inline]
+fn is_openai_reasoning_prefix(rem: &[u8]) -> bool {
+    rem.len() >= 2
+        && (rem[0] | 0x20) == b'o'
+        && matches!(rem[1], b'1' | b'3' | b'4')
+        && (rem.len() == 2 || rem[2] == b'-' || rem[2] == b'/')
 }
 
 /// The `root` role is a MiniMax-only extension; other dialects reject it the
 /// way their reference APIs do.
+#[inline]
 fn reject_root(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if req
         .messages
         .iter()
         .any(|m| matches!(m, ChatMessage::Root { .. }))
     {
-        return Err(invalid("invalid_role", "invalid role: root"));
+        return Err(root_role_error());
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn root_role_error() -> validator::ValidationError {
+    invalid("invalid_role", "invalid role: root")
 }
 
 #[cfg(test)]
@@ -1133,6 +1389,39 @@ mod tests {
         }
     }
 
+    fn plain_starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+        s.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    }
+
+    fn every_test_openai_segment(segment: &str) -> bool {
+        let reasoning = {
+            let mut chars = segment.chars();
+            matches!(chars.next(), Some('o' | 'O'))
+                && matches!(chars.next(), Some('1' | '3' | '4'))
+                && matches!(chars.next(), None | Some('-'))
+        };
+        segment.eq_ignore_ascii_case(OPENAI_O_EXACT)
+            || plain_starts_with_ignore_ascii_case(segment, OPENAI_G_PREFIX)
+            || OPENAI_C_PREFIXES
+                .iter()
+                .any(|prefix| plain_starts_with_ignore_ascii_case(segment, prefix))
+            || plain_starts_with_ignore_ascii_case(segment, OPENAI_T_PREFIX)
+            || plain_starts_with_ignore_ascii_case(segment, OPENAI_O_PREFIX)
+            || reasoning
+    }
+
+    fn every_test_openai_vendor_model(model: &str) -> bool {
+        let mut openai = false;
+        for segment in model.split('/') {
+            if plain_starts_with_ignore_ascii_case(segment, "gpt-oss") {
+                return false;
+            }
+            openai = openai || every_test_openai_segment(segment);
+        }
+        openai
+    }
+
     /// The plain reading of a model id: every test on every segment, in the
     /// order the rule states them. [`ProviderProfile::from_model_segments`]
     /// reaches the same answer through each segment's first byte.
@@ -1143,24 +1432,24 @@ mod tests {
             if deepseek::matches_model(segment) {
                 return ProviderProfile::DeepSeek;
             }
-            if starts_with_ignore_ascii_case(segment, "kimi")
-                || starts_with_ignore_ascii_case(segment, "moonshot")
+            if plain_starts_with_ignore_ascii_case(segment, "kimi")
+                || plain_starts_with_ignore_ascii_case(segment, "moonshot")
             {
                 return ProviderProfile::Kimi;
             }
-            if starts_with_ignore_ascii_case(segment, "minimax")
-                || starts_with_ignore_ascii_case(segment, "abab")
+            if plain_starts_with_ignore_ascii_case(segment, "minimax")
+                || plain_starts_with_ignore_ascii_case(segment, "abab")
             {
                 return ProviderProfile::Minimax;
             }
-            if starts_with_ignore_ascii_case(segment, "glm")
-                || starts_with_ignore_ascii_case(segment, "zai")
-                || starts_with_ignore_ascii_case(segment, "z-ai")
+            if plain_starts_with_ignore_ascii_case(segment, "glm")
+                || plain_starts_with_ignore_ascii_case(segment, "zai")
+                || plain_starts_with_ignore_ascii_case(segment, "z-ai")
             {
                 return ProviderProfile::Zai;
             }
-            gpt_oss = gpt_oss || starts_with_ignore_ascii_case(segment, "gpt-oss");
-            openai = openai || is_openai_segment(segment);
+            gpt_oss = gpt_oss || plain_starts_with_ignore_ascii_case(segment, "gpt-oss");
+            openai = openai || every_test_openai_segment(segment);
         }
         if openai && !gpt_oss {
             return ProviderProfile::OpenAi;
@@ -1230,6 +1519,11 @@ mod tests {
                     every_test_on_every_segment(model),
                     "{model}"
                 );
+                assert_eq!(
+                    is_openai_vendor_model(model),
+                    every_test_openai_vendor_model(model),
+                    "{model}"
+                );
                 read += 1;
             }
         }
@@ -1248,8 +1542,149 @@ mod tests {
                 every_test_on_every_segment(model),
                 "{model}"
             );
+            assert_eq!(
+                is_openai_vendor_model(model),
+                every_test_openai_vendor_model(model),
+                "{model}"
+            );
         }
         assert!(read > 6_000, "the corpus is {read} ids");
+    }
+
+    #[test]
+    fn byte_segment_scan_matches_plain_reading_on_adversarial_inputs() {
+        let long_prefix = "segment-".repeat(24);
+        let long_suffix = "-tail".repeat(24);
+        let mut adversarial: Vec<String> = [
+            "",
+            "/",
+            "//",
+            "///",
+            "m",
+            "M",
+            "o",
+            "g",
+            "k",
+            "d",
+            "@",
+            "[",
+            "`",
+            "{",
+            "@1",
+            "[pt-4o",
+            "`imi",
+            "{ai",
+            "é",
+            "o\u{00e9}",
+            "o1\u{00e9}",
+            "g\u{00e9}",
+            "gpt-\u{00e9}",
+            "\u{00f3}1",
+            "模型/gpt-4o",
+            "模型/Kimi-K3",
+            "o1",
+            "O1",
+            "o2",
+            "o3",
+            "O3-",
+            "o4",
+            "O4-MINI",
+            "o5",
+            "o10",
+            "o1a",
+            "o1_mini",
+            "o1:mini",
+            "o1.mini",
+            "gpt",
+            "gpt:",
+            "gpt_4o",
+            "gpt.4o",
+            "gpt-os",
+            "gpt-oss",
+            "GPT-OSS-120B",
+            "openai",
+            "OPENAI",
+            "openai-extra",
+            "openai:gpt-4",
+            "openai_gpt",
+            "kimi_k3",
+            "kimi:k3",
+            "z_ai",
+            "z.ai",
+            "deepseek-v3",
+            "deepseek-flash-extra",
+            "DeepSeek-V4.1-Flash-1017",
+            "computer-use-previe",
+            "computer-use-preview",
+            "omni-moderation",
+            "text-embedding-",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        for marker in [
+            "o1",
+            "gpt-4o",
+            "gpt-oss-20b",
+            "openai",
+            "kimi-k3",
+            "MiniMax-M3",
+            "zai-org",
+            "DeepSeek-V4.1-Flash",
+            "qwen3-8b",
+        ] {
+            adversarial.push(format!("/{marker}"));
+            adversarial.push(format!("{marker}/"));
+            adversarial.push(format!("///{marker}///"));
+            adversarial.push(format!("{long_prefix}/{marker}"));
+            adversarial.push(format!("{marker}/{long_suffix}"));
+            adversarial.push(format!("{long_prefix}/{marker}/{long_suffix}"));
+        }
+        adversarial.push(format!("{long_prefix}/{long_suffix}"));
+
+        let pairs: &[&str] = &[
+            "",
+            "o1",
+            "O3-mini",
+            "o1\u{00e9}",
+            "openai",
+            "gpt-4o",
+            "GPT-OSS-120B",
+            "chatgpt-4o",
+            "codex-mini",
+            "text-embedding-3-small",
+            "omni-moderation-latest",
+            "kimi-k3",
+            "MoonshotAI",
+            "MiniMax-M3",
+            "abab6.5",
+            "z-ai",
+            "GLM-5.3-Flash",
+            "DeepSeek-V4.1-Flash",
+            "deepseek-v3",
+            "qwen3-8b",
+            "@[`{",
+            "é",
+        ];
+        for &a in pairs {
+            for &b in pairs {
+                adversarial.push(format!("{a}/{b}"));
+                adversarial.push(format!("/{a}//{b}/"));
+            }
+        }
+        for model in &adversarial {
+            assert_eq!(
+                ProviderProfile::from_model_segments(model),
+                every_test_on_every_segment(model),
+                "profile mismatch for {model:?}"
+            );
+            assert_eq!(
+                is_openai_vendor_model(model),
+                every_test_openai_vendor_model(model),
+                "openai mismatch for {model:?}"
+            );
+        }
+        assert!(adversarial.len() > 1_000, "cases={}", adversarial.len());
     }
 
     #[test]
@@ -1922,7 +2357,7 @@ mod tests {
         let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::callsite::rebuild_interest_cache();
 
-        // Outer Generic request triggers `warn_dropped_extensions` during
+        // Outer Generic request triggers the dropped-extension warning during
         // `normalize_chat` and carries both token caps (allowed for Generic,
         // refused for OpenAI).
         let outer = serde_json::json!({
@@ -2060,6 +2495,131 @@ mod tests {
                 (Some(1), Some("user".to_string())),
             ]
         );
+    }
+
+    #[test]
+    fn normalize_chat_preserves_vendor_rules_and_kimi_extensions() {
+        let tool = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+
+        let mut kimi: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "kimi-k3",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "", "tools": tool},
+                {"role": "user", "content": "u", "tools": tool},
+                {"role": "assistant", "content": "a", "tools": tool},
+                {"role": "developer", "content": "d", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Kimi.normalize_chat(&mut kimi);
+        for message in &kimi.messages {
+            match message {
+                ChatMessage::System { ext, .. } => assert!(ext.tools.is_some()),
+                ChatMessage::User { ext, .. } => assert!(ext.tools.is_some()),
+                ChatMessage::Assistant { ext, .. } => assert!(ext.tools.is_some()),
+                ChatMessage::Developer { ext, .. } => assert!(ext.tools.is_some()),
+                _ => {}
+            }
+        }
+        assert_eq!(kimi.temperature, Some(1.0));
+        assert_eq!(
+            kimi.stream_options.as_ref().and_then(|o| o.include_usage),
+            Some(true)
+        );
+
+        let mut minimax: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "minimax-m2.5",
+            "stream": true,
+            "messages": [
+                {"role": "user", "content": "u", "tools": tool},
+                {"role": "root", "content": "r1"},
+                {"role": "root", "content": "r2"}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Minimax.normalize_chat(&mut minimax);
+        assert!(matches!(
+            minimax.messages.first(),
+            Some(ChatMessage::Root { .. })
+        ));
+        assert_eq!(minimax.messages.len(), 2);
+        assert!(matches!(
+            &minimax.messages[1],
+            ChatMessage::User { ext, .. } if ext.tools.is_none()
+        ));
+        assert_eq!(
+            minimax
+                .stream_options
+                .as_ref()
+                .and_then(|o| o.include_usage),
+            Some(true)
+        );
+
+        let mut deepseek: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "deepseek-v4",
+            "reasoning_effort": "minimal",
+            "thinking": {"type": "adaptive"},
+            "messages": [
+                {"role": "system", "content": "s", "tools": tool},
+                {"role": "user", "content": "u"}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::DeepSeek.normalize_chat(&mut deepseek);
+        assert!(matches!(
+            &deepseek.messages[0],
+            ChatMessage::System { ext, .. } if ext.tools.is_none()
+        ));
+        assert_eq!(deepseek.reasoning_effort.as_deref(), Some("low"));
+        assert!(deepseek
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.get("thinking"))
+            .is_some());
+
+        let mut zai: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "glm-5.3-flash",
+            "tool_stream": true,
+            "thinking": {"type": "enabled", "clear_thinking": false},
+            "messages": [
+                {"role": "developer", "content": "d", "tools": tool},
+                {"role": "user", "content": "u"}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::Zai.normalize_chat(&mut zai);
+        assert!(matches!(
+            &zai.messages[0],
+            ChatMessage::Developer { ext, .. } if ext.tools.is_none()
+        ));
+        assert!(!zai.other.contains_key("tool_stream"));
+        assert_eq!(
+            zai.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.get("clear_thinking")),
+            Some(&serde_json::Value::Bool(false))
+        );
+
+        let mut openai: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "a", "tools": tool},
+                {"role": "user", "content": "u2", "tools": tool}
+            ]
+        }))
+        .expect("deserializes");
+        ProviderProfile::OpenAi.normalize_chat(&mut openai);
+        assert!(matches!(
+            &openai.messages[2],
+            ChatMessage::Assistant { ext, .. } if ext.tools.is_none()
+        ));
+        assert!(matches!(
+            &openai.messages[3],
+            ChatMessage::User { ext, .. } if ext.tools.is_none()
+        ));
     }
 
     #[test]

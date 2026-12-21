@@ -33,7 +33,7 @@ fn shadow_absent_keeps_every_preset_digest() {
         ),
         (
             "manual",
-            "sha256:0602513b6c3253715c8861595a4f6105e2f5d13d6c730efe8812c329221a90e9",
+            "sha256:1d40b47e6bf2e9bbdd014022fb45c2983921dfd40a8c92dfd494b1adc0b0c4ed",
         ),
         (
             "cache_aware",

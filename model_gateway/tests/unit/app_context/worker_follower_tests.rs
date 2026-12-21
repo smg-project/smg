@@ -75,12 +75,13 @@ use crate::{
     tenant::{RouteRequestMeta, TenantKey},
 };
 
+mod block_size;
 mod breaker_defaults;
 mod heard_cache_events;
 mod limit_count_only;
 mod limit_trued_up;
 mod pd_admission_window;
-mod unproven_list;
+pub(crate) mod unproven_list;
 
 pub(crate) const MODEL: &str = "sample-model";
 pub(crate) const ANSWER_WAIT_MS: i64 = 50;
@@ -1771,13 +1772,13 @@ async fn a_gateway_that_never_reached_its_controller_counts_from_its_start() {
 
 /// The folder stands in memory where the host has a place for one (`/dev/shm`), where a sync waits
 /// on nothing, so a busy filesystem's sync does not delay the lease renew.
-fn lease_dir() -> tempfile::TempDir {
+pub(crate) fn lease_dir() -> tempfile::TempDir {
     tempfile::tempdir_in("/dev/shm")
         .or_else(|_| tempfile::tempdir())
         .expect("a temp dir")
 }
 
-async fn replica_over(lease: &Path, spec: &Path) -> Controller {
+pub(crate) async fn replica_over(lease: &Path, spec: &Path) -> Controller {
     let mut config = controller_config();
     config.election.lease = LeasePlace::File(lease.to_owned());
     let mut controller = Controller::bind(config)
@@ -1799,7 +1800,7 @@ async fn replica_over(lease: &Path, spec: &Path) -> Controller {
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn front_address(first: SocketAddr) -> (SocketAddr, watch::Sender<SocketAddr>) {
+pub(crate) async fn front_address(first: SocketAddr) -> (SocketAddr, watch::Sender<SocketAddr>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
@@ -2947,12 +2948,16 @@ fn reserving_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
     batch["load_limits"]["single"][0]["limit"] = 2.into();
-    let under = serde_json::json!({ "priority": -1, "size": 1, "timeout_ms": 60_000 });
+    let under = serde_json::json!({
+        "priority": -1,
+        "size": 1,
+        "timeout_ms": 60_000,
+        "limit_percent": 50,
+    });
     let own = serde_json::json!({
         "priority": 0,
         "size": 1,
         "timeout_ms": 60_000,
-        "reserved_share": 0.5,
     });
     batch["scheduler"]["size"] = 1.into();
     batch["scheduler"]["queues"] = serde_json::json!([under, own]);
@@ -3732,7 +3737,7 @@ async fn a_request_whose_named_worker_cannot_take_it_is_answered_as_in_process()
     served.expect("the controller stops clean");
 }
 
-const KEYS_BY_BINDING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk, x-chat]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  long: {sticky_header: x-talk, inflight_cap: 65535}\n  short: {sticky_header: x-chat, inflight_cap: 65535}\nbindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  sessions: long\n- profile: default\n  sessions: short\n";
+const KEYS_BY_BINDING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk, x-chat]\n  routing_key:\n    sources:\n      - header: x-talk\n      - header: x-chat\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  long: {inflight_cap: 65535}\nbindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  sessions: long\n- profile: default\n";
 
 struct Watched<'a> {
     router: &'a Router,
@@ -3861,22 +3866,26 @@ async fn a_session_keeps_its_worker_under_a_rule_beside_a_match_on_the_request()
             series: recorder.handle(),
         };
 
-        let session = headers_of(&[("x-talk", "s-1"), ("x-chat", "s-2")]);
-        let swapped = headers_of(&[("x-talk", "s-2"), ("x-chat", "s-1")]);
-        let no_key = headers_of(&[("x-talk", "s-1")]);
+        let session = headers_of(&[("x-talk", "s-1")]);
+        let fallback = headers_of(&[("x-chat", "s-1")]);
         // A prompt of text alone is sized by its bytes over four.
         let (long, short) = ("a prompt of some length ".repeat(8), "hello");
 
         let of_long = watched.placed_by_the_controller(6, &long, &session).await;
         let pinned = of_long[0];
         assert_eq!(of_long, [pinned; 6], "the session's long prompts");
-        let of_short = watched.placed_by_the_controller(4, short, &swapped).await;
-        assert_eq!(of_short, [pinned; 4], "keyed by their own binding's header");
+        let of_fallback = watched.placed_by_the_controller(4, &long, &fallback).await;
+        assert_eq!(
+            of_fallback, [pinned; 4],
+            "keyed by fallback routing_key source"
+        );
 
-        let elsewhere = async { while watched.one(short, &no_key).await != (1 - pinned, true) {} };
+        let elsewhere = async { while watched.one(short, &session).await != (1 - pinned, true) {} };
         tokio::time::timeout(WITHIN, elsewhere)
             .await
-            .unwrap_or_else(|_| panic!("no request with no key left the session's worker"));
+            .unwrap_or_else(|_| {
+                panic!("no short request without a rule left the session's worker")
+            });
         let behind = watched.placed_by_the_controller(1, &long, &session).await;
         assert_eq!(behind, [pinned], "the pin stands behind them");
 
@@ -3884,9 +3893,9 @@ async fn a_session_keeps_its_worker_under_a_rule_beside_a_match_on_the_request()
         until("the session's end", || !link(&app).stands()).await;
         let placed = watched.by_controller();
         let mut here = Vec::new();
-        for (text, headers) in [(long.as_str(), &session), (short, &swapped)] {
+        for headers in [&session, &fallback] {
             for _ in 0..4 {
-                here.push(watched.one(text, headers).await.0);
+                here.push(watched.one(&long, headers).await.0);
             }
         }
         assert_eq!(here, [here[0]; 8], "the gateway's own pin");

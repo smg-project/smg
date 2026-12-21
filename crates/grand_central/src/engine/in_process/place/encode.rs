@@ -12,8 +12,8 @@ use super::{
 use crate::{
     engine::{
         decision_engine::DecisionRefused,
-        framework::{EncodeItems, EncodePlaced, PAIR_CANARIES},
-        in_process::{made::Answered, pair::decode_turn, Loaded},
+        framework::{EncodeItems, EncodePlaced, Lent, PAIR_CANARIES},
+        in_process::{made::Answered, pair::pair_turns, Loaded},
         prefills_full, EncodeLists, PairLists, WorkerLists,
     },
     tracking::{Encoders, Placement},
@@ -84,6 +84,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         lists: lent,
         named_decode: call.named_decode,
         budget_micros: call.left(request)?,
+        turnless: pair::turnless_for::<TURNLESS>(engine, request),
         ..Made::asked(engine, request, call)
     };
     let dated = Cell::new(None);
@@ -92,7 +93,6 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         dated.set(Some(now));
         now
     };
-    let _word = TURNLESS.then(|| pair::turnless_for(engine, request));
     let mut whole = None;
     let decided = engine.decide_encode_into(&made, items, placed, clock, Some(&made), &mut whole);
     let answered = Kept(made.encoders.take());
@@ -139,7 +139,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         *later,
         now,
         missed,
-        Some((&mut None, RULE.then(decode_turn))),
+        Some((&mut None, RULE.then(pair_turns).flatten())),
         no_send,
         states,
         |target| {
@@ -169,7 +169,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         let label = decode_label_under(engine, request, call, canary, from, placement);
         placement.decode_profile = Some(label);
         if !workers.is_empty() {
-            placement.encoders = Encoders::named(workers, placed.one());
+            placement.encoders.set_workers(workers, placed.one());
         }
         if engine.document.spec.engine().matches_by_estimate() {
             placement.keep_held_tokens(call.held_tokens_taken());
@@ -302,6 +302,7 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
         asks::<RULE, false>(engine, request, lists, items, lent, call)
     };
     if call.named == super::Named::Both && shed.is_none() && call.past_encoder {
+        let _ = Lent::left();
         return call.again(|call| next(lent, call));
     }
     pair::again(engine, request, &lists.pair, lent, call, shed, &next)

@@ -139,11 +139,12 @@ fn test_worker_type_clone() {
 fn test_health_config_default() {
     use crate::worker::HealthCheckConfig;
     let config = HealthCheckConfig::default();
-    assert_eq!(config.timeout_secs, 30);
+    assert_eq!(config.timeout_secs, 5);
     assert_eq!(config.check_interval_secs, 60);
     assert_eq!(config.failure_threshold, 3);
     assert_eq!(config.success_threshold, 2);
     assert!(!config.disable_health_check);
+    assert_eq!(config.drain_settle_secs, 5);
 }
 
 #[test]

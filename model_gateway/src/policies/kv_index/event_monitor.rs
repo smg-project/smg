@@ -26,7 +26,7 @@ use index_sink::{IndexSink, OpenRow, PendingEngine};
 use smg_worker::kv_events::port;
 pub use smg_worker::kv_events::SubscriptionKind;
 use smg_worker::kv_events::{
-    port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost, KvEventOpen,
+    port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost, KvEventOpen, MemberEnroll,
 };
 
 const STATS_INTERVAL_SECS: u64 = 30;
@@ -134,16 +134,33 @@ impl KvEventHost for IndexHost {
     }
 
     fn enroll_member(&self, engine: &str, worker: &Arc<dyn Worker>, model: &str) -> bool {
+        self.enroll_member_checked(engine, worker, model) == MemberEnroll::Resync
+    }
+
+    fn enroll_member_checked(
+        &self,
+        engine: &str,
+        worker: &Arc<dyn Worker>,
+        model: &str,
+    ) -> MemberEnroll {
         if let Some(bs) = worker.metadata().spec.kv_block_size.filter(|&bs| bs > 0) {
             self.sink
                 .set_block_size(model, u32::try_from(bs).unwrap_or(u32::MAX));
         }
         self.sink
-            .enroll_member(engine, worker.url(), worker.dp_rank())
+            .enroll_member_checked(engine, worker.url(), worker.dp_rank())
+    }
+
+    fn take_refused_members(&self, engine: &str) -> Vec<String> {
+        self.sink.take_refused_members(engine)
     }
 
     fn remove_member(&self, engine: &str, worker_url: &str) {
-        self.sink.remove_member(engine, worker_url);
+        let _ = self.remove_member_count(engine, worker_url);
+    }
+
+    fn remove_member_count(&self, engine: &str, worker_url: &str) -> usize {
+        self.sink.remove_member_count(engine, worker_url)
     }
 
     fn model_left(&self, model: &str) {
@@ -237,6 +254,11 @@ impl KvEventMonitor {
         self.collector.on_worker_added(worker, kind).await;
     }
 
+    /// Start or restart a worker's stream from a retryable step; caller retires stalls on terminal failure.
+    pub async fn on_worker_added_retrying(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
+        self.collector.on_worker_added_retrying(worker, kind).await;
+    }
+
     /// Ends the KV event stream under `worker_url`, unless that stream belongs to the worker the
     /// registry now holds under the URL.
     pub async fn on_worker_removed(&self, worker_url: &str) {
@@ -246,6 +268,16 @@ impl KvEventMonitor {
     /// For a worker that streams nothing, ends the stream an earlier worker left under its URL.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         self.collector.on_worker_added_without_stream(worker).await;
+    }
+
+    /// Retire inherited engine-reported stalls for registered workers that have not joined a slot.
+    pub fn retire_unstarted_stalls(&self, workers: &[Arc<dyn Worker>]) {
+        self.collector.retire_unstarted_stalls(workers);
+    }
+
+    /// Retire inherited engine-reported stalls for registered unjoined workers under the slot lock.
+    pub async fn retire_unstarted_stalls_async(&self, workers: &[Arc<dyn Worker>]) {
+        self.collector.retire_unstarted_stalls_async(workers).await;
     }
 
     /// Ends every worker's stream and drops every model's index and block size.

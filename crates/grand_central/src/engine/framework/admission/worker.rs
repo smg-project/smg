@@ -37,6 +37,14 @@ pub(crate) struct Verdicts<'a> {
     limits: &'a Arc<LoadLimits>,
     level: usize,
     pools: u8,
+    shut: bool,
+}
+
+impl Verdicts<'_> {
+    pub(crate) const fn shut(mut self, shut: bool) -> Self {
+        self.shut = shut;
+        self
+    }
 }
 
 impl Admitted {
@@ -55,6 +63,7 @@ impl Admitted {
             limits,
             level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
             pools,
+            shut: false,
         }
     }
 
@@ -113,6 +122,9 @@ impl WorkerVerdict for Verdicts<'_> {
         let member = member_among(&self.senders, self.limits, pool, key)?;
         if member.memberships(key) == 0 {
             return None;
+        }
+        if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
+            return Some(true);
         }
         let mut word = member.load.over.load(SeqCst) & !NOT_READY;
         if word & UNREPORTED != 0 {
@@ -536,6 +548,9 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn left_of(&self, part: Part, held: Option<u32>) -> i64 {
+        if self.pool == 0 && !self.load_limits.sized() {
+            return i64::from(part.tokens);
+        }
         let sized = |_: &u32| self.pool == 0 && self.load_limits.sized();
         let left = held.filter(sized);
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))
@@ -717,7 +732,7 @@ impl Since {
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
-                if self.leave_to_restate(turn) {
+                if self.load.leave_to_restate(turn) {
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
@@ -774,6 +789,8 @@ impl Since {
                     deferred: false,
                 };
             }
+            #[cfg(test)]
+            super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     load_limits.moved_over(was, next);
@@ -799,14 +816,6 @@ impl Since {
                 Err(now) => was = now,
             }
         }
-    }
-
-    /// Returns true when the restate of `turn` is still under way and will recheck the worker at
-    /// its end; the ask is stored before rereading `restating`, which the restate bumps before
-    /// taking the ask.
-    fn leave_to_restate(&self, turn: u32) -> bool {
-        self.load.rejudge.store(true, SeqCst);
-        self.load.restating.load(SeqCst) == turn
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark

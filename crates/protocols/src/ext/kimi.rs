@@ -27,6 +27,7 @@ impl DeclaredTools {
 /// a system message with empty content, at any position in the conversation,
 /// with the same status as request-level tools.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+// Mirror any serde attribute change in `chat.rs`'s `push_user_or_system_message`.
 pub struct KimiSystemExt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<DeclaredTools>,
@@ -38,6 +39,7 @@ pub struct KimiSystemExt {
 /// absent), and a malformed value must not fail parsing elsewhere.
 /// The use site keeps it out of the published schema.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+// Mirror any serde attribute change in `chat.rs`'s `push_user_or_system_message`.
 pub struct KimiUserExt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<serde_json::Value>,
@@ -46,6 +48,7 @@ pub struct KimiUserExt {
 /// See [`KimiUserExt`]. The value rides behind a pointer: the assistant turn
 /// is the largest chat message, and the declaration is rarely there.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+// Mirror any serde attribute change in `chat.rs`'s `push_assistant_message`.
 pub struct KimiAssistantExt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Box<serde_json::Value>>,
@@ -55,6 +58,7 @@ pub struct KimiAssistantExt {
 /// [`KimiSystemExt`]: the OpenAI spec defines `developer` as the successor of
 /// `system`, and this crate reads the two roles the same way.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+// Mirror any serde attribute change in `chat.rs`'s `push_developer_message`.
 pub struct KimiDeveloperExt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<DeclaredTools>,

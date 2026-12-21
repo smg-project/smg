@@ -475,9 +475,8 @@ pub struct ViewSpec {
     /// positions take on the wire. A name on the deny-list (`authorization`,
     /// `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,
     /// `x-goog-api-key`, the host's tenant header) is refused. Every header a
-    /// sessions rule or a binding's `canary` or `match.header` names must be
-    /// listed here. At most 256: a view names a header by its position in one
-    /// byte.
+    /// binding's `canary` or `match.header` names must be listed here. At most
+    /// 256: a view names a header by its position in one byte.
     #[schemars(length(max = 256), inner(regex(pattern = HEADER_NAME_PATTERN)))]
     #[schemars(extend("uniqueItems" = true))]
     pub headers: Vec<String>,
@@ -532,9 +531,8 @@ pub struct ViewSpec {
     #[schemars(extend("uniqueItems" = true))]
     pub engines: Vec<String>,
     /// Where a request's routing key is read from: one definition for the
-    /// spec, and every binding's requests read their key by it. Absent, a
-    /// sessions rule's own headers are the sources of its binding's
-    /// requests, and a request under a binding with no rule carries no key.
+    /// spec, and every binding's requests read their key by it. Absent, no
+    /// request carries a key and no binding may name a sessions rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing_key: Option<RoutingKeySpec>,
 }
@@ -1346,24 +1344,11 @@ pub enum RulePlaced {
 
 /// A sticky rule, written under a name in the document's `sessions` block:
 /// a keyed request of a binding that names the rule stays on the worker its
-/// key was first placed on.
+/// key was first placed on. The key comes from `view.routing_key`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SessionsSpec {
-    /// The header whose value is the session key; listed in `view.headers`.
-    /// Left out where the spec names the key's sources under
-    /// `view.routing_key`: a spec names them once.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schemars(extend("pattern" = STICKY_HEADER_PATTERN))]
-    pub sticky_header: String,
-    /// The headers looked up in order for the key, the sticky header among
-    /// them; empty means the sticky header alone. Each listed in
-    /// `view.headers`. Left out under `view.routing_key` too.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(inner(regex(pattern = HEADER_NAME_PATTERN)))]
-    #[schemars(extend("uniqueItems" = true))]
-    pub headers: Vec<String>,
     /// How long an idle key stays pinned, in seconds, before the rule's
     /// next sweep forgets it; above zero (default 14400), `4294967295` for
     /// ever.
@@ -1717,15 +1702,14 @@ pub struct LoadLimitMetric {
     /// The value's name: a field of a worker's load report (`load.`), a
     /// count of the engine's own sends (`sent.`), or a signal the document
     /// declares, written `signal.<name>`. A load limit names a value once.
-    /// A load limit of the `single` role takes two names more:
+    /// A load limit of the `single` or `prefill` role takes `sent.in_flight`
+    /// (every worker load guard the host holds on that worker, under a host
+    /// that says `counting_worker_load`). `single` also takes
     /// `sent.uncached_tokens` (a send counts at the prompt left to prefill,
-    /// and a request at its estimate of that) and `sent.in_flight` (every
-    /// worker load guard the host holds on that worker, under a host that
-    /// says `counting_worker_load`). A load limit of the `prefill` or
-    /// `decode` role takes `sent.uncached_tokens` too in a host's own
-    /// process, where `pd-pair` and `epd` bindings alone name its admission:
-    /// the standalone service refuses it there. A decode worker prefills
-    /// nothing, so `sent.uncached_tokens` reads whole tokens in that role.
+    /// and a request at its estimate of that). `prefill` and `decode` take
+    /// `sent.uncached_tokens` where `pd-pair` and `epd` bindings alone name
+    /// its admission. A decode worker prefills nothing, so
+    /// `sent.uncached_tokens` reads whole tokens in that role.
     pub name: String,
     /// What one unit of the value counts: a number above zero, at most
     /// 1e15 (default 1).
@@ -1917,7 +1901,7 @@ impl AdmissionLoadLimit {
 
     /// The requests in flight on a worker, as the host counts them on the
     /// worker object (`Worker::load`): one of a load limit's own metrics,
-    /// read in the `single` role alone under a host that says it counts
+    /// read in the `single` and `prefill` roles under a host that says it counts
     /// worker load (`StageRegistry::counting_worker_load`). Unlike
     /// `sent.requests`, a load report does not clear it: each request
     /// counts from its guard's creation until that guard drops.
@@ -2124,12 +2108,11 @@ pub enum QueuePreemptible {
     Always,
 }
 
-/// One queue of an admission's scheduler: the tickets of one priority and
-/// of every number under it, down to the next queue, and the share of the
-/// load limits that the bands under them leave free. A request's priority
-/// picks its queue and plays no part behind that: the queue's `order` says
-/// which of its waiting tickets goes next. A queue that states its `size`
-/// and its `timeout_ms` alone reserves nothing, does not age and is `fifo`.
+/// One queue of an admission's scheduler: the tickets of one priority and every
+/// number under it down to the next queue, and the `limit_percent` of each load
+/// limit they may fill. Priority picks the queue and plays no part inside it:
+/// `order` picks the next ticket. Stating `size` and `timeout_ms` alone reads
+/// every load limit whole, does not age, and is `fifo`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2161,15 +2144,18 @@ pub struct AdmissionQueue {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u32", extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub timeout_ms: Option<u32>,
-    /// The share of each worker's ceiling that lower bands leave free unless starved.
-    /// From 0 to under 1 (default 0). The shares must total less than 1. Only a queue
-    /// with a band below it can reserve a share.
-    #[serde(default, skip_serializing_if = "is_default")]
-    #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
-    pub reserved_share: f64,
+    /// The queue's own ceiling: the percent of each worker's ceiling under
+    /// which requests of this queue pass, except for a starved ticket. Whole
+    /// number from 1 to 100 (default 100), at most the queue above it.
+    #[serde(
+        default = "AdmissionQueue::whole_limit",
+        skip_serializing_if = "AdmissionQueue::reads_the_whole_limit"
+    )]
+    #[schemars(extend("minimum" = 1, "maximum" = 100))]
+    pub limit_percent: u8,
     /// After this many milliseconds, the first waiting ticket goes ahead of higher
-    /// bands when a worker has room. It can use the worker's whole ceiling. From 1
-    /// to under the queue's `timeout_ms`. Omit this field to disable ageing.
+    /// bands when a worker has room. It can use the worker's whole ceiling,
+    /// ignoring `limit_percent`. From 1 to under the queue's `timeout_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
@@ -2201,6 +2187,28 @@ pub struct AdmissionQueue {
     /// sets `can_preempt: true` gives a startup warning. The spec still loads.
     #[serde(default, skip_serializing_if = "is_default")]
     pub preemptible: QueuePreemptible,
+    /// Removed: a queue states its own ceiling as `limit_percent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) reserved_share: Option<Written>,
+}
+
+impl AdmissionQueue {
+    pub(crate) const LIMIT_PERCENT: &'static str = "limit_percent";
+
+    pub(crate) const WHOLE_LIMIT: u8 = 100;
+
+    const fn whole_limit() -> u8 {
+        Self::WHOLE_LIMIT
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    const fn reads_the_whole_limit(percent: &u8) -> bool {
+        *percent == Self::WHOLE_LIMIT
+    }
 }
 
 /// What a queue's `priority` takes, as its read says where it refuses.
@@ -2313,8 +2321,8 @@ impl AdmissionScheduler {
 }
 
 /// A binding can name an admission with load limits, rate limits or both.
-/// Only load limits with a `sent.` metric require a scheduler. Each model has
-/// its own order and worker counts. The queues share one cap per admission.
+/// Load limits may stand without a scheduler. Each model has its own order
+/// and worker counts. The queues share one cap per admission.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2367,7 +2375,8 @@ pub struct Admission {
         }
     ))]
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
-    /// Required exactly when a load limit names a `sent.` metric.
+    /// Optional queues for an admission with load limits; when written, each
+    /// non-`encode` role under `load_limits` needs a `sent.` metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An
@@ -3364,11 +3373,6 @@ const MODEL_GLOB_PATTERN: &str = r"^(\*[^*]*|[^*]+\*?)$";
 /// `validate::check_header_outside` takes. The deny-lists have no form in a
 /// pattern: a name on one passes the schema and validation refuses it.
 const HEADER_NAME_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]+$";
-
-/// The sticky header as the schema states it: a header name
-/// ([`HEADER_NAME_PATTERN`]), or nothing where the spec names its key's
-/// sources under `view.routing_key`.
-const STICKY_HEADER_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]*$";
 
 /// A label selector as the schema states it: `key`, or `key=value` split
 /// at the first `=`, with no empty side, as `validate::check_view` takes it.

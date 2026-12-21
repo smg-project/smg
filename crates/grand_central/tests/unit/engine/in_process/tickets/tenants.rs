@@ -26,7 +26,7 @@ fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
         starvation_threshold_ms: 500,
         queue_size: 64,
         queue_order,
-        reserved_share: 0.0,
+        limit_percent: 100,
     });
     let tops = entries.iter().map(|&((_, top), _)| top);
     let pool = Pool {
@@ -371,7 +371,7 @@ fn a_key_with_no_record_leaves_the_order_in_the_turns_by_arrival() {
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, behind), Some(Wait::Now), "by its arrival");
-    assert_eq!(lined(&tickets), Some(0), "the pass dropped the key's line");
+    assert_eq!(lined(&tickets), None, "the pass dropped the key's line");
 }
 
 #[test]
@@ -588,7 +588,7 @@ fn a_ticket_that_went_in_the_orders_own_turns_leaves_its_line_at_once() {
     let turned = [second, other].map(|id| stands(&tickets, id) == Some(Wait::Now));
     assert_eq!(turned, [true, true], "each tenant's ticket that waits");
     assert_eq!(spec.pool().looks.get(), 2, "no look at the one that went");
-    assert_eq!(ring(&tickets), Some(vec![]), "no line is left");
+    assert_eq!(ring(&tickets), None, "no line is left");
 }
 
 #[test]
@@ -600,7 +600,7 @@ fn an_unstaffed_pool_drains_every_ticket_out_of_its_line() {
     spec.pool().unstaffed.set(false);
     let went = [first, second].map(|id| stands(&tickets, id) == Some(Wait::Now));
     assert_eq!(went, [true, true], "a pool with no worker");
-    assert_eq!(ring(&tickets), Some(vec![]), "drained lines are empty");
+    assert_eq!(ring(&tickets), None, "drained lines are empty");
     let [next] = filed(&tickets, &spec, now, [of_tenant(3, B)]);
     assert_eq!(ring(&tickets), Some(vec![next]), "the one that waits");
 }
@@ -639,6 +639,7 @@ fn a_pushed_document_drops_rings_in_which_no_ticket_waits() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let plain = filed_in_no_line(&tickets, now, BAND, 1);
     let [first, second] = filed(&tickets, &spec, now, [of_tenant(2, A), of_tenant(3, A)]);
+    let _below = filed_in_no_line(&tickets, now, BAND - 1, 4);
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, plain), Some(Wait::Now), "the earliest");

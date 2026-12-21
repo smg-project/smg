@@ -45,3 +45,30 @@ async fn the_kv_engine_id_is_read_from_the_servers_labels() {
         Err(tonic::Code::Unimplemented)
     );
 }
+
+#[test]
+fn engine_connector_defaults_to_no_tls() {
+    #[derive(Debug)]
+    struct Plain;
+
+    #[async_trait]
+    impl EngineConnector for Plain {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+    }
+
+    assert!(!Plain.supports_tls());
+}

@@ -115,7 +115,7 @@ fn a_load_limit_reads_a_role_of_each_plan_that_names_its_admission() {
     let single = json!({ "profile": "p", "admission": "held" });
     let two_sides = admission(json!({ "load_limits": {
         "prefill": [{ "limit": 200_000.0, "metrics": [{ "name": "sent.tokens" }] }],
-        "decode": [{ "limit": 750.0, "metrics": [{ "name": "load.active_kv_permille" }] }],
+        "decode": [{ "limit": 750.0, "metrics": [{ "name": "load.active_kv_permille" }, { "name": "sent.requests" }] }],
     }}));
     let of_a_pair = document(json!({ "held": two_sides.clone() }), json!([pair.clone()]));
     assert!(taken_where_built(&of_a_pair, &StageRegistry::builtin()));

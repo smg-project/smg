@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use dashmap::DashMap;
 use kv_index::{salt::namespace_seed, ContentHash, ReferenceIndexer, SequenceHash, StoredBlock};
-use metrics_exporter_prometheus::PrometheusBuilder;
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
 use smg_grpc_client::common_proto::{
     kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared, KvCacheEvent,
@@ -27,7 +27,7 @@ use super::{series_value, IndexSink, KvIndex, OpenRow, RowId};
 
 const VIRTUAL_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
-fn kv_block(id: u32) -> KvBlock {
+pub(super) fn kv_block(id: u32) -> KvBlock {
     KvBlock {
         block_hash: i64::from(id),
         token_ids: (0..4_u32).map(|offset| id * 16 + offset).collect(),
@@ -36,11 +36,11 @@ fn kv_block(id: u32) -> KvBlock {
     }
 }
 
-fn content_hash(id: u32) -> ContentHash {
+pub(super) fn content_hash(id: u32) -> ContentHash {
     convert_kv_block(&kv_block(id), namespace_seed(None, None)).content_hash
 }
 
-fn stored_event(parent: Option<u32>, ids: &[u32]) -> KvCacheEvent {
+pub(super) fn stored_event(parent: Option<u32>, ids: &[u32]) -> KvCacheEvent {
     KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
@@ -51,7 +51,7 @@ fn stored_event(parent: Option<u32>, ids: &[u32]) -> KvCacheEvent {
     }
 }
 
-fn removed_event(ids: &[u32]) -> KvCacheEvent {
+pub(super) fn removed_event(ids: &[u32]) -> KvCacheEvent {
     KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Removed(KvBlocksRemoved {
@@ -61,14 +61,14 @@ fn removed_event(ids: &[u32]) -> KvCacheEvent {
     }
 }
 
-fn cleared_event() -> KvCacheEvent {
+pub(super) fn cleared_event() -> KvCacheEvent {
     KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
     }
 }
 
-fn event_batch(sequence: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
+pub(super) fn event_batch(sequence: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
     KvEventBatch {
         sequence_number: sequence,
         events,
@@ -76,7 +76,28 @@ fn event_batch(sequence: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
     }
 }
 
-fn snapshot_chunks(
+pub(super) async fn wait_for(
+    updated: &Notify,
+    limit: Duration,
+    what: &str,
+    mut condition: impl FnMut() -> bool,
+) {
+    timeout(limit, async {
+        loop {
+            let notified = updated.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if condition() {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+pub(super) fn snapshot_chunks(
     through: u64,
     stores_per_chunk: &[Vec<KvCacheEvent>],
     blocks: u64,
@@ -108,7 +129,11 @@ fn snapshot_chunks(
         .collect()
 }
 
-fn apply_to_reference(reference: &mut ReferenceIndexer, worker: u32, batch: &KvEventBatch) {
+pub(super) fn apply_to_reference(
+    reference: &mut ReferenceIndexer,
+    worker: u32,
+    batch: &KvEventBatch,
+) {
     let seed = namespace_seed(None, None);
     for event in &batch.events {
         match event.data.as_ref().expect("event carries payload") {
@@ -136,7 +161,7 @@ fn apply_to_reference(reference: &mut ReferenceIndexer, worker: u32, batch: &KvE
     }
 }
 
-fn assert_matches_reference(
+pub(super) fn assert_matches_reference(
     index: &KvIndex,
     reference: &ReferenceIndexer,
     worker: u32,
@@ -163,13 +188,31 @@ fn assert_matches_reference(
     }
 }
 
-type ResyncRecord = (ResyncReason, usize, Option<KvCursor>);
+#[derive(Clone, Copy)]
+struct AppliedRecord {
+    sequence: u64,
+    blocks: usize,
+    cursor: Option<u64>,
+    gauge: Option<f64>,
+    at: VirtualInstant,
+}
 
-struct NotifyingRow {
+pub(super) type ResyncRecord = (ResyncReason, usize, Option<KvCursor>, Option<f64>);
+
+pub(super) struct NotifyingRow {
     inner: OpenRow,
     index: Arc<KvIndex>,
+    handle: Arc<PrometheusHandle>,
+    worker_label: String,
+    applied: Arc<Mutex<Vec<AppliedRecord>>>,
     resyncs: Arc<Mutex<Vec<ResyncRecord>>>,
     updated: Arc<Notify>,
+}
+
+impl NotifyingRow {
+    fn blocks_gauge(&self) -> Option<f64> {
+        series_value(&self.handle, "smg_kv_index_blocks", &[&self.worker_label])
+    }
 }
 
 impl KvEventSink for NotifyingRow {
@@ -178,6 +221,15 @@ impl KvEventSink for NotifyingRow {
 
     fn admit(&self, id: RowId, rank: u16, facts: BatchFacts, batch: &KvEventBatch) -> BatchOutcome {
         let outcome = self.inner.admit(id, rank, facts, batch);
+        if outcome == BatchOutcome::Applied {
+            self.applied.lock().push(AppliedRecord {
+                sequence: facts.sequence,
+                blocks: self.index.current_size(),
+                cursor: self.inner.cursor(id, 0).map(|cursor| cursor.applied),
+                gauge: self.blocks_gauge(),
+                at: VirtualInstant::now(),
+            });
+        }
         self.updated.notify_waiters();
         outcome
     }
@@ -189,9 +241,12 @@ impl KvEventSink for NotifyingRow {
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
         self.inner.resync(id, rank, reason);
-        self.resyncs
-            .lock()
-            .push((reason, self.index.current_size(), self.inner.cursor(id, 0)));
+        self.resyncs.lock().push((
+            reason,
+            self.index.current_size(),
+            self.inner.cursor(id, 0),
+            self.blocks_gauge(),
+        ));
         self.updated.notify_waiters();
     }
 
@@ -212,34 +267,44 @@ impl KvEventSink for NotifyingRow {
     }
 }
 
-struct TestHost {
+pub(super) struct TestHost {
     index: Arc<KvIndex>,
     sink: Arc<IndexSink>,
+    handle: Arc<PrometheusHandle>,
+    worker_label: String,
     row_id: Mutex<Option<RowId>>,
+    applied: Arc<Mutex<Vec<AppliedRecord>>>,
     resyncs: Arc<Mutex<Vec<ResyncRecord>>>,
     updated: Arc<Notify>,
 }
 
 impl TestHost {
-    fn new() -> Self {
+    pub(super) fn new(handle: Arc<PrometheusHandle>, worker_label: String) -> Self {
         Self {
             index: Arc::new(KvIndex::chain()),
             sink: Arc::new(IndexSink::new(Arc::new(DashMap::new()))),
+            handle,
+            worker_label,
             row_id: Mutex::new(None),
+            applied: Arc::new(Mutex::new(Vec::new())),
             resyncs: Arc::new(Mutex::new(Vec::new())),
             updated: Arc::new(Notify::new()),
         }
+    }
+
+    pub(super) fn index(&self) -> &KvIndex {
+        &self.index
     }
 
     fn row_id(&self) -> Option<RowId> {
         *self.row_id.lock()
     }
 
-    fn cursor(&self, rank: u16) -> Option<KvCursor> {
+    pub(super) fn cursor(&self, rank: u16) -> Option<KvCursor> {
         self.sink.cursor(self.row_id()?, rank)
     }
 
-    fn degraded_ranks(&self) -> usize {
+    pub(super) fn degraded_ranks(&self) -> usize {
         let id = self.row_id().expect("row opened");
         self.sink
             .row(id)
@@ -249,7 +314,7 @@ impl TestHost {
             .degraded_ranks()
     }
 
-    fn is_rank_degraded(&self, rank: i32) -> bool {
+    pub(super) fn is_rank_degraded(&self, rank: i32) -> bool {
         let id = self.row_id().expect("row opened");
         self.sink
             .row(id)
@@ -261,24 +326,30 @@ impl TestHost {
             .is_some_and(|cursor| cursor.is_degraded())
     }
 
-    fn resyncs(&self) -> Vec<ResyncRecord> {
+    pub(super) fn applied_at(&self, seq: u64) -> (usize, Option<u64>, Option<f64>) {
+        let record = self.applied_record(seq);
+        (record.blocks, record.cursor, record.gauge)
+    }
+
+    pub(super) fn applied_instant(&self, seq: u64) -> VirtualInstant {
+        self.applied_record(seq).at
+    }
+
+    fn applied_record(&self, seq: u64) -> AppliedRecord {
+        self.applied
+            .lock()
+            .iter()
+            .copied()
+            .find(|record| record.sequence == seq)
+            .unwrap_or_else(|| panic!("no applied record for sequence {seq}"))
+    }
+
+    pub(super) fn resyncs(&self) -> Vec<ResyncRecord> {
         self.resyncs.lock().clone()
     }
 
-    async fn wait_for(&self, what: &str, mut condition: impl FnMut(&Self) -> bool) {
-        timeout(VIRTUAL_WAIT_LIMIT, async {
-            loop {
-                let notified = self.updated.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if condition(self) {
-                    return;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    pub(super) async fn wait_for(&self, what: &str, mut condition: impl FnMut(&Self) -> bool) {
+        wait_for(&self.updated, VIRTUAL_WAIT_LIMIT, what, || condition(self)).await;
     }
 }
 
@@ -306,6 +377,9 @@ impl KvEventHost for TestHost {
         let feed = Arc::new(NotifyingRow {
             inner: row,
             index: Arc::clone(&self.index),
+            handle: Arc::clone(&self.handle),
+            worker_label: self.worker_label.clone(),
+            applied: Arc::clone(&self.applied),
             resyncs: Arc::clone(&self.resyncs),
             updated: Arc::clone(&self.updated),
         });
@@ -319,7 +393,7 @@ impl KvEventHost for TestHost {
 #[tokio::test(start_paused = true)]
 async fn reconnecting_after_transport_drop_replays_evictions_and_stores_without_degrading() {
     let recorder = PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
+    let handle = Arc::new(recorder.handle());
     let _guard = metrics::set_default_local_recorder(&recorder);
 
     let b1 = event_batch(
@@ -349,7 +423,7 @@ async fn reconnecting_after_transport_drop_replays_evictions_and_stores_without_
     let worker_label = format!("worker=\"{worker_url}\"");
     let worker = engine.worker(worker_url);
 
-    let host = Arc::new(TestHost::new());
+    let host = Arc::new(TestHost::new(Arc::clone(&handle), worker_label.clone()));
     let collector = KvEventCollector::new(Arc::clone(&host));
     let began = VirtualInstant::now();
     collector
@@ -458,7 +532,7 @@ async fn reconnecting_after_transport_drop_replays_evictions_and_stores_without_
 #[tokio::test(start_paused = true)]
 async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_snapshot_degraded() {
     let recorder = PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
+    let handle = Arc::new(recorder.handle());
     let _guard = metrics::set_default_local_recorder(&recorder);
 
     let b1 = event_batch(1, vec![stored_event(None, &[1, 2, 3])]);
@@ -516,7 +590,7 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
     let worker_label = format!("worker=\"{worker_url}\"");
     let worker = engine.worker(worker_url);
 
-    let host = Arc::new(TestHost::new());
+    let host = Arc::new(TestHost::new(Arc::clone(&handle), worker_label.clone()));
     let collector = KvEventCollector::new(Arc::clone(&host));
     collector
         .on_worker_added(&worker, SubscriptionKind::Events)
@@ -533,9 +607,18 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
         .map(|(request, _)| request.start_sequence_number)
         .collect();
     assert_eq!(cursors_phase1, [0, 3, 0]);
+    assert_eq!(host.applied_at(2), (4, Some(2), Some(4.0)));
+    assert_eq!(host.applied_at(3), (3, Some(3), Some(3.0)));
+    assert_eq!(host.applied_at(9), (1, Some(9), Some(1.0)));
+    assert_eq!(host.applied_at(10), (2, Some(10), Some(2.0)));
+    assert_eq!(host.applied_at(11), (3, Some(11), Some(3.0)));
     assert!(
-        host.resyncs()
-            .contains(&(ResyncReason::OutOfRange, 0, Some(KvCursor::default()))),
+        host.resyncs().contains(&(
+            ResyncReason::OutOfRange,
+            0,
+            Some(KvCursor::default()),
+            Some(0.0),
+        )),
         "out-of-range resync must clear pre-drop blocks and reset cursor before snapshot arrives"
     );
 
@@ -570,7 +653,27 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
     assert!(host.is_rank_degraded(0));
     assert_eq!(host.degraded_ranks(), 1);
     assert_eq!(
+        series_value(&handle, "smg_kv_index_blocks", &[&worker_label]),
+        Some(3.0)
+    );
+    assert_eq!(
         series_value(&handle, "smg_kv_event_degraded_ranks", &[&worker_label]),
+        Some(1.0)
+    );
+    assert_eq!(
+        series_value(
+            &handle,
+            "smg_kv_event_resyncs_total",
+            &[&worker_label, "reason=\"out_of_range\""],
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        series_value(
+            &handle,
+            "smg_kv_event_resyncs_total",
+            &[&worker_label, "reason=\"snapshot\""],
+        ),
         Some(1.0)
     );
 
@@ -585,10 +688,20 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
         .map(|(request, _)| request.start_sequence_number)
         .collect();
     assert_eq!(cursors_phase2, [0, 3, 0, 11, 0]);
+    assert_eq!(host.applied_at(13), (1, Some(13), Some(1.0)));
+    assert_eq!(host.applied_at(14), (2, Some(14), Some(2.0)));
+    assert_eq!(host.applied_at(15), (2, Some(15), Some(2.0)));
     assert_eq!(
         host.resyncs()
             .iter()
-            .filter(|r| **r == (ResyncReason::OutOfRange, 0, Some(KvCursor::default())))
+            .filter(|r| {
+                **r == (
+                    ResyncReason::OutOfRange,
+                    0,
+                    Some(KvCursor::default()),
+                    Some(0.0),
+                )
+            })
             .count(),
         2
     );
@@ -632,8 +745,28 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
     assert!(!host.is_rank_degraded(0));
     assert_eq!(host.degraded_ranks(), 0);
     assert_eq!(
+        series_value(&handle, "smg_kv_index_blocks", &[&worker_label]),
+        Some(2.0)
+    );
+    assert_eq!(
         series_value(&handle, "smg_kv_event_degraded_ranks", &[&worker_label]),
         Some(0.0)
+    );
+    assert_eq!(
+        series_value(
+            &handle,
+            "smg_kv_event_resyncs_total",
+            &[&worker_label, "reason=\"out_of_range\""],
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        series_value(
+            &handle,
+            "smg_kv_event_resyncs_total",
+            &[&worker_label, "reason=\"snapshot\""],
+        ),
+        Some(2.0)
     );
     assert_eq!(
         series_value(

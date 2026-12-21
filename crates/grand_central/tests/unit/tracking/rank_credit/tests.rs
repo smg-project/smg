@@ -3,7 +3,7 @@ use std::sync::{mpsc, Arc};
 use super::*;
 
 #[cfg(feature = "in-process")]
-pub(super) mod ended;
+pub(crate) mod ended;
 #[cfg(feature = "controller")]
 mod ended_requests;
 
