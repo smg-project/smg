@@ -1924,6 +1924,18 @@ fn chat_response_and_stream_serialize_matches_derived_serde_events_hr_and_bin() 
             serde_json::to_string(resp).unwrap(),
             serde_json::to_string(&derived).unwrap()
         );
+        assert_eq!(
+            serde_json::to_vec(resp).unwrap(),
+            serde_json::to_vec(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(resp).unwrap(),
+            serde_json::to_string_pretty(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(resp).unwrap(),
+            serde_json::to_value(&derived).unwrap()
+        );
         for hr in [true, false] {
             assert_eq!(record(resp, hr), record(&derived, hr), "hr={hr}");
         }
@@ -2045,8 +2057,57 @@ fn chat_response_and_stream_serialize_matches_derived_serde_events_hr_and_bin() 
             serde_json::to_string(chunk).unwrap(),
             serde_json::to_string(&derived).unwrap()
         );
+        assert_eq!(
+            serde_json::to_vec(chunk).unwrap(),
+            serde_json::to_vec(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(chunk).unwrap(),
+            serde_json::to_string_pretty(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(chunk).unwrap(),
+            serde_json::to_value(&derived).unwrap()
+        );
         for hr in [true, false] {
             assert_eq!(record(chunk, hr), record(&derived, hr), "hr={hr}");
+        }
+    }
+
+    for mask in 0u8..16 {
+        let delta = ChatMessageDelta {
+            role: (mask & 1 != 0).then(|| "assistant".into()),
+            content: (mask & 2 != 0).then(|| "tok".into()),
+            tool_calls: (mask & 4 != 0).then(|| {
+                vec![ToolCallDelta {
+                    index: 0,
+                    id: Some("c1".into()),
+                    tool_type: Some("function".into()),
+                    function: None,
+                }]
+            }),
+            reasoning_content: (mask & 8 != 0).then(|| "r".into()),
+        };
+        let derived = DerivedDelta {
+            role: delta.role.clone(),
+            content: delta.content.clone(),
+            tool_calls: delta.tool_calls.clone(),
+            reasoning_content: delta.reasoning_content.clone(),
+        };
+        assert_eq!(
+            serde_json::to_string(&delta).unwrap(),
+            serde_json::to_string(&derived).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&delta).unwrap(),
+            serde_json::to_value(&derived).unwrap()
+        );
+        for hr in [true, false] {
+            assert_eq!(
+                record(&delta, hr),
+                record(&derived, hr),
+                "mask={mask} hr={hr}"
+            );
         }
     }
 }

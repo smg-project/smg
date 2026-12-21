@@ -2910,6 +2910,16 @@ impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
 }
 
 #[repr(transparent)]
+struct StrSlot<'a, const SLOT: u8>(&'a String);
+
+impl<const SLOT: u8> Serialize for StrSlot<'_, SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+#[repr(transparent)]
 struct SomeSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
 
 impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SomeSlot<'_, SLOT, T> {
@@ -2920,15 +2930,58 @@ impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SomeSlot<'_, SLOT, T> 
 }
 
 #[repr(transparent)]
-struct OptSlot<'a, const SLOT: u8, T: ?Sized>(Option<&'a T>);
+struct SomeStrSlot<'a, const SLOT: u8>(&'a String);
 
-impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for OptSlot<'_, SLOT, T> {
+impl<const SLOT: u8> Serialize for SomeStrSlot<'_, SLOT> {
     #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
+        serializer.serialize_some(self.0.as_str())
+    }
+}
+
+#[repr(transparent)]
+struct OptStrSlot<'a, const SLOT: u8>(&'a Option<String>);
+
+impl<const SLOT: u8> Serialize for OptStrSlot<'_, SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_deref() {
             Some(v) => serializer.serialize_some(v),
             None => serializer.serialize_none(),
         }
+    }
+}
+
+#[repr(transparent)]
+struct OptSlot<'a, const SLOT: u8, T>(&'a Option<T>);
+
+impl<const SLOT: u8, T: Serialize> Serialize for OptSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_ref() {
+            Some(v) => serializer.serialize_some(v),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
+#[repr(transparent)]
+struct SliceSlot<'a, const SLOT: u8, T>(&'a Vec<T>);
+
+impl<const SLOT: u8, T: Serialize> Serialize for SliceSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(serializer)
+    }
+}
+
+#[repr(transparent)]
+struct SomeSliceSlot<'a, const SLOT: u8, T>(&'a Vec<T>);
+
+impl<const SLOT: u8, T: Serialize> Serialize for SomeSliceSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(self.0.as_slice())
     }
 }
 
@@ -2938,15 +2991,16 @@ fn ser_value_slice<S: Serializer>(values: &[Value], serializer: S) -> Result<S::
 }
 
 #[repr(transparent)]
-struct EmptyOrValueSliceSlot<'a, const SLOT: u8>(&'a [Value]);
+struct EmptyOrValueSliceSlot<'a, const SLOT: u8>(&'a Vec<Value>);
 
 impl<const SLOT: u8> Serialize for EmptyOrValueSliceSlot<'_, SLOT> {
     #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.is_empty() {
+        let values = self.0.as_slice();
+        if values.is_empty() {
             serializer.serialize_seq(Some(0))?.end()
         } else {
-            ser_value_slice(self.0, serializer)
+            ser_value_slice(values, serializer)
         }
     }
 }
@@ -2966,21 +3020,22 @@ impl Serialize for TopLogProbSlot<'_> {
             bytes,
         } = self.0;
         let mut s = serializer.serialize_struct("TopLogProb", 3)?;
-        s.serialize_field("token", &SerSlot::<66, str>(token.as_str()))?;
+        s.serialize_field("token", &StrSlot::<66>(token))?;
         s.serialize_field("logprob", &SerSlot::<67, _>(logprob))?;
-        s.serialize_field("bytes", &OptSlot::<68, _>(bytes.as_ref()))?;
+        s.serialize_field("bytes", &OptSlot::<68, _>(bytes))?;
         s.end()
     }
 }
 
 #[repr(transparent)]
-struct TopLogProbSliceSlot<'a>(&'a [crate::common::TopLogProb]);
+struct TopLogProbSliceSlot<'a>(&'a Vec<crate::common::TopLogProb>);
 
 impl Serialize for TopLogProbSliceSlot<'_> {
     #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for item in self.0 {
+        let items = self.0.as_slice();
+        let mut seq = serializer.serialize_seq(Some(items.len()))?;
+        for item in items {
             seq.serialize_element(&TopLogProbSlot(item))?;
         }
         seq.end()
@@ -3000,12 +3055,12 @@ impl Serialize for ChatLogProbsContentSlot<'_> {
             top_logprobs,
         } = self.0;
         let mut s = serializer.serialize_struct("ChatLogProbsContent", 4)?;
-        s.serialize_field("token", &SerSlot::<62, str>(token.as_str()))?;
+        s.serialize_field("token", &StrSlot::<62>(token))?;
         s.serialize_field("logprob", &SerSlot::<63, _>(logprob))?;
-        s.serialize_field("bytes", &OptSlot::<64, _>(bytes.as_ref()))?;
+        s.serialize_field("bytes", &OptSlot::<64, _>(bytes))?;
         s.serialize_field(
             "top_logprobs",
-            &SerSlot::<65, _>(&TopLogProbSliceSlot(top_logprobs.as_slice())),
+            &SerSlot::<65, _>(&TopLogProbSliceSlot(top_logprobs)),
         )?;
         s.end()
     }
@@ -3013,7 +3068,7 @@ impl Serialize for ChatLogProbsContentSlot<'_> {
 
 #[repr(transparent)]
 struct OptLogProbsContentSliceSlot<'a, const SLOT: u8>(
-    Option<&'a [crate::common::ChatLogProbsContent]>,
+    &'a Option<Vec<crate::common::ChatLogProbsContent>>,
 );
 
 impl<const SLOT: u8> Serialize for OptLogProbsContentSliceSlot<'_, SLOT> {
@@ -3030,7 +3085,7 @@ impl<const SLOT: u8> Serialize for OptLogProbsContentSliceSlot<'_, SLOT> {
                 seq.end()
             }
         }
-        match self.0 {
+        match self.0.as_deref() {
             Some(items) => serializer.serialize_some(&Slice(items)),
             None => serializer.serialize_none(),
         }
@@ -3046,14 +3101,8 @@ impl Serialize for ChatLogProbsSlot<'_> {
         match self.0 {
             ChatLogProbs::Detailed { content, refusal } => {
                 let mut s = serializer.serialize_struct("ChatLogProbs", 2)?;
-                s.serialize_field(
-                    "content",
-                    &OptLogProbsContentSliceSlot::<60>(content.as_deref()),
-                )?;
-                s.serialize_field(
-                    "refusal",
-                    &OptLogProbsContentSliceSlot::<61>(refusal.as_deref()),
-                )?;
+                s.serialize_field("content", &OptLogProbsContentSliceSlot::<60>(content))?;
+                s.serialize_field("refusal", &OptLogProbsContentSliceSlot::<61>(refusal))?;
                 s.end()
             }
             ChatLogProbs::Raw(value) => value.serialize(serializer),
@@ -3062,16 +3111,73 @@ impl Serialize for ChatLogProbsSlot<'_> {
 }
 
 #[repr(transparent)]
-struct OptLogProbsSlot<'a, const SLOT: u8>(Option<&'a ChatLogProbs>);
+struct OptLogProbsSlot<'a, const SLOT: u8>(&'a Option<ChatLogProbs>);
 
 impl<const SLOT: u8> Serialize for OptLogProbsSlot<'_, SLOT> {
     #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
+        match self.0.as_ref() {
             Some(lp) => serializer.serialize_some(&ChatLogProbsSlot(lp)),
             None => serializer.serialize_none(),
         }
     }
+}
+
+trait ChatExtraLen {
+    fn extra_len(&self) -> usize;
+}
+
+impl ChatExtraLen for ChatCompletionResponse {
+    #[inline(always)]
+    fn extra_len(&self) -> usize {
+        usize::from(self.usage.is_some())
+            + usize::from(self.system_fingerprint.is_some())
+            + usize::from(self.prompt_text.is_some())
+    }
+}
+
+impl ChatExtraLen for ChatCompletionMessage {
+    #[inline(always)]
+    fn extra_len(&self) -> usize {
+        usize::from(self.tool_calls.is_some())
+    }
+}
+
+impl ChatExtraLen for ChatChoice {
+    #[inline(always)]
+    fn extra_len(&self) -> usize {
+        usize::from(self.matched_stop.is_some()) + usize::from(self.hidden_states.is_some())
+    }
+}
+
+impl ChatExtraLen for ChatCompletionStreamResponse {
+    #[inline(always)]
+    fn extra_len(&self) -> usize {
+        usize::from(self.system_fingerprint.is_some())
+            + usize::from(self.prompt_text.is_some())
+            + usize::from(self.usage.is_some())
+    }
+}
+
+impl ChatExtraLen for ChatMessageDelta {
+    #[inline(always)]
+    fn extra_len(&self) -> usize {
+        usize::from(self.role.is_some())
+            + usize::from(self.tool_calls.is_some())
+            + usize::from(self.reasoning_content.is_some())
+    }
+}
+
+impl ChatExtraLen for ChatStreamChoice {
+    #[inline(always)]
+    fn extra_len(&self) -> usize {
+        usize::from(self.matched_stop.is_some())
+    }
+}
+
+#[inline(never)]
+fn deferred_extra_len<S, T: ChatExtraLen>(value: &T, _: std::marker::PhantomData<S>) -> usize {
+    value.extra_len()
 }
 
 impl Serialize for ChatCompletionResponse {
@@ -3088,29 +3194,26 @@ impl Serialize for ChatCompletionResponse {
             service_tier,
             prompt_text,
         } = self;
-        let len = 6
-            + usize::from(usage.is_some())
-            + usize::from(system_fingerprint.is_some())
-            + usize::from(prompt_text.is_some());
+        let len = 6 + deferred_extra_len(self, std::marker::PhantomData::<S>);
         let mut s = serializer.serialize_struct("ChatCompletionResponse", len)?;
-        s.serialize_field("id", &SerSlot::<0, str>(id.as_str()))?;
-        s.serialize_field("object", &SerSlot::<1, str>(object.as_str()))?;
+        s.serialize_field("id", &StrSlot::<0>(id))?;
+        s.serialize_field("object", &StrSlot::<1>(object))?;
         s.serialize_field("created", &SerSlot::<2, _>(created))?;
-        s.serialize_field("model", &SerSlot::<3, str>(model.as_str()))?;
-        s.serialize_field("choices", &SerSlot::<4, [ChatChoice]>(choices.as_slice()))?;
+        s.serialize_field("model", &StrSlot::<3>(model))?;
+        s.serialize_field("choices", &SliceSlot::<4, ChatChoice>(choices))?;
         if let Some(usage) = usage {
             s.serialize_field("usage", &crate::common::SomeUsageSlot::<1>(usage))?;
         } else {
             s.skip_field("usage")?;
         }
         if let Some(fp) = system_fingerprint {
-            s.serialize_field("system_fingerprint", &SomeSlot::<6, str>(fp.as_str()))?;
+            s.serialize_field("system_fingerprint", &SomeStrSlot::<6>(fp))?;
         } else {
             s.skip_field("system_fingerprint")?;
         }
-        s.serialize_field("service_tier", &SerSlot::<7, str>(service_tier.as_str()))?;
+        s.serialize_field("service_tier", &StrSlot::<7>(service_tier))?;
         if let Some(prompt_text) = prompt_text {
-            s.serialize_field("prompt_text", &SomeSlot::<8, str>(prompt_text.as_str()))?;
+            s.serialize_field("prompt_text", &SomeStrSlot::<8>(prompt_text))?;
         } else {
             s.skip_field("prompt_text")?;
         }
@@ -3129,27 +3232,18 @@ impl Serialize for ChatCompletionMessage {
             tool_calls,
             reasoning_content,
         } = self;
-        let len = 5 + usize::from(tool_calls.is_some());
+        let len = 5 + deferred_extra_len(self, std::marker::PhantomData::<S>);
         let mut s = serializer.serialize_struct("ChatCompletionMessage", len)?;
-        s.serialize_field("role", &SerSlot::<10, str>(role.as_str()))?;
-        s.serialize_field("content", &OptSlot::<11, str>(content.as_deref()))?;
-        s.serialize_field("refusal", &OptSlot::<12, str>(refusal.as_deref()))?;
-        s.serialize_field(
-            "annotations",
-            &EmptyOrValueSliceSlot::<13>(annotations.as_slice()),
-        )?;
+        s.serialize_field("role", &StrSlot::<10>(role))?;
+        s.serialize_field("content", &OptStrSlot::<11>(content))?;
+        s.serialize_field("refusal", &OptStrSlot::<12>(refusal))?;
+        s.serialize_field("annotations", &EmptyOrValueSliceSlot::<13>(annotations))?;
         if let Some(tool_calls) = tool_calls {
-            s.serialize_field(
-                "tool_calls",
-                &SomeSlot::<14, [ToolCall]>(tool_calls.as_slice()),
-            )?;
+            s.serialize_field("tool_calls", &SomeSliceSlot::<14, ToolCall>(tool_calls))?;
         } else {
             s.skip_field("tool_calls")?;
         }
-        s.serialize_field(
-            "reasoning_content",
-            &OptSlot::<15, str>(reasoning_content.as_deref()),
-        )?;
+        s.serialize_field("reasoning_content", &OptStrSlot::<15>(reasoning_content))?;
         s.end()
     }
 }
@@ -3165,15 +3259,12 @@ impl Serialize for ChatChoice {
             matched_stop,
             hidden_states,
         } = self;
-        let len = 4 + usize::from(matched_stop.is_some()) + usize::from(hidden_states.is_some());
+        let len = 4 + deferred_extra_len(self, std::marker::PhantomData::<S>);
         let mut s = serializer.serialize_struct("ChatChoice", len)?;
         s.serialize_field("index", &SerSlot::<20, _>(index))?;
         s.serialize_field("message", &SerSlot::<21, _>(message))?;
-        s.serialize_field("logprobs", &OptLogProbsSlot::<22>(logprobs.as_ref()))?;
-        s.serialize_field(
-            "finish_reason",
-            &OptSlot::<23, str>(finish_reason.as_deref()),
-        )?;
+        s.serialize_field("logprobs", &OptLogProbsSlot::<22>(logprobs))?;
+        s.serialize_field("finish_reason", &OptStrSlot::<23>(finish_reason))?;
         if let Some(matched_stop) = matched_stop {
             s.serialize_field("matched_stop", &SomeSlot::<24, _>(matched_stop))?;
         } else {
@@ -3201,29 +3292,23 @@ impl Serialize for ChatCompletionStreamResponse {
             choices,
             usage,
         } = self;
-        let len = 5
-            + usize::from(system_fingerprint.is_some())
-            + usize::from(prompt_text.is_some())
-            + usize::from(usage.is_some());
+        let len = 5 + deferred_extra_len(self, std::marker::PhantomData::<S>);
         let mut s = serializer.serialize_struct("ChatCompletionStreamResponse", len)?;
-        s.serialize_field("id", &SerSlot::<30, str>(id.as_str()))?;
-        s.serialize_field("object", &SerSlot::<31, str>(object.as_str()))?;
+        s.serialize_field("id", &StrSlot::<30>(id))?;
+        s.serialize_field("object", &StrSlot::<31>(object))?;
         s.serialize_field("created", &SerSlot::<32, _>(created))?;
-        s.serialize_field("model", &SerSlot::<33, str>(model.as_str()))?;
+        s.serialize_field("model", &StrSlot::<33>(model))?;
         if let Some(fp) = system_fingerprint {
-            s.serialize_field("system_fingerprint", &SomeSlot::<34, str>(fp.as_str()))?;
+            s.serialize_field("system_fingerprint", &SomeStrSlot::<34>(fp))?;
         } else {
             s.skip_field("system_fingerprint")?;
         }
         if let Some(prompt_text) = prompt_text {
-            s.serialize_field("prompt_text", &SomeSlot::<35, str>(prompt_text.as_str()))?;
+            s.serialize_field("prompt_text", &SomeStrSlot::<35>(prompt_text))?;
         } else {
             s.skip_field("prompt_text")?;
         }
-        s.serialize_field(
-            "choices",
-            &SerSlot::<36, [ChatStreamChoice]>(choices.as_slice()),
-        )?;
+        s.serialize_field("choices", &SliceSlot::<36, ChatStreamChoice>(choices))?;
         if let Some(usage) = usage {
             s.serialize_field("usage", &SomeSlot::<37, _>(usage))?;
         } else {
@@ -3242,34 +3327,48 @@ impl Serialize for ChatMessageDelta {
             tool_calls,
             reasoning_content,
         } = self;
-        let len = usize::from(role.is_some())
-            + usize::from(content.is_some())
-            + usize::from(tool_calls.is_some())
-            + usize::from(reasoning_content.is_some());
+        if let Some(content) = content {
+            let len = 1 + deferred_extra_len(self, std::marker::PhantomData::<S>);
+            let mut s = serializer.serialize_struct("ChatMessageDelta", len)?;
+            if let Some(role) = role {
+                s.serialize_field("role", &SomeStrSlot::<40>(role))?;
+            } else {
+                s.skip_field("role")?;
+            }
+            s.serialize_field("content", &SomeStrSlot::<41>(content))?;
+            if let Some(tool_calls) = tool_calls {
+                s.serialize_field(
+                    "tool_calls",
+                    &SomeSliceSlot::<42, ToolCallDelta>(tool_calls),
+                )?;
+            } else {
+                s.skip_field("tool_calls")?;
+            }
+            if let Some(reasoning_content) = reasoning_content {
+                s.serialize_field("reasoning_content", &SomeStrSlot::<43>(reasoning_content))?;
+            } else {
+                s.skip_field("reasoning_content")?;
+            }
+            return s.end();
+        }
+        let len = deferred_extra_len(self, std::marker::PhantomData::<S>);
         let mut s = serializer.serialize_struct("ChatMessageDelta", len)?;
         if let Some(role) = role {
-            s.serialize_field("role", &SomeSlot::<40, str>(role.as_str()))?;
+            s.serialize_field("role", &SomeStrSlot::<44>(role))?;
         } else {
             s.skip_field("role")?;
         }
-        if let Some(content) = content {
-            s.serialize_field("content", &SomeSlot::<41, str>(content.as_str()))?;
-        } else {
-            s.skip_field("content")?;
-        }
+        s.skip_field("content")?;
         if let Some(tool_calls) = tool_calls {
             s.serialize_field(
                 "tool_calls",
-                &SomeSlot::<42, [ToolCallDelta]>(tool_calls.as_slice()),
+                &SomeSliceSlot::<45, ToolCallDelta>(tool_calls),
             )?;
         } else {
             s.skip_field("tool_calls")?;
         }
         if let Some(reasoning_content) = reasoning_content {
-            s.serialize_field(
-                "reasoning_content",
-                &SomeSlot::<43, str>(reasoning_content.as_str()),
-            )?;
+            s.serialize_field("reasoning_content", &SomeStrSlot::<46>(reasoning_content))?;
         } else {
             s.skip_field("reasoning_content")?;
         }
@@ -3287,15 +3386,12 @@ impl Serialize for ChatStreamChoice {
             finish_reason,
             matched_stop,
         } = self;
-        let len = 4 + usize::from(matched_stop.is_some());
+        let len = 4 + deferred_extra_len(self, std::marker::PhantomData::<S>);
         let mut s = serializer.serialize_struct("ChatStreamChoice", len)?;
         s.serialize_field("index", &SerSlot::<50, _>(index))?;
         s.serialize_field("delta", &SerSlot::<51, _>(delta))?;
-        s.serialize_field("logprobs", &OptLogProbsSlot::<52>(logprobs.as_ref()))?;
-        s.serialize_field(
-            "finish_reason",
-            &OptSlot::<53, str>(finish_reason.as_deref()),
-        )?;
+        s.serialize_field("logprobs", &OptLogProbsSlot::<52>(logprobs))?;
+        s.serialize_field("finish_reason", &OptStrSlot::<53>(finish_reason))?;
         if let Some(matched_stop) = matched_stop {
             s.serialize_field("matched_stop", &SomeSlot::<54, _>(matched_stop))?;
         } else {
