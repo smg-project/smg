@@ -5005,6 +5005,12 @@ fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check()
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum SweepPath {
+        Counting,
+        Production,
+    }
+
     let load_limits = json!({
         "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
     });
@@ -5014,107 +5020,132 @@ fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check()
         { "priority": -5, "size": 8, "timeout_ms": 60_000, "can_preempt": true },
         { "priority": -11, "size": 8, "timeout_ms": 5000, "preemptible": "before_first_byte" },
     ]);
-    let engine = hosted(&queued(document, queues));
-    let members = PublishedList::new(pool(2));
-    members.workers()[1].set_status(WorkerStatus::NotReady);
-    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
-    let (v0, w0) = (v0.expect("victim on w0"), w0.expect("listed"));
-    let p0 = single_on(engine, &members, 0, -100, None).expect("fill w0");
+    let spec = queued(document, queues);
 
-    let Err(Unplaced::Held(_b)) = single_on(engine, &members, 0, -1, None) else {
-        panic!("b must queue");
-    };
-    let Err(Unplaced::Held(h)) = single_on(engine, &members, 0, -5, None) else {
-        panic!("h must queue behind b");
-    };
+    let run = |path: SweepPath| {
+        let engine = hosted(&spec);
+        let members = PublishedList::new(pool(2));
+        members.workers()[1].set_status(WorkerStatus::NotReady);
+        let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+        let (v0, w0) = (v0.expect("victim on w0"), w0.expect("listed"));
+        let p0 = single_on(engine, &members, 0, -100, None).expect("fill w0");
 
-    // Dropping p0 hands b a booked turn on w0 (1/2 open); h becomes head and parks on TurnsOut.
-    drop(p0);
-    let doc = engine.in_force();
-    let admitted = doc.spec.engine().admitted().expect("admitted");
-    let room = doc.room("batch", MODEL, FIRST).expect("room");
+        let Err(Unplaced::Held(_b)) = single_on(engine, &members, 0, -1, None) else {
+            panic!("b must queue");
+        };
+        let Err(Unplaced::Held(h)) = single_on(engine, &members, 0, -5, None) else {
+            panic!("h must queue behind b");
+        };
 
-    // Take a replacement turn using w1 without waking tickets, then close w1 again.
-    members.workers()[1].set_status(WorkerStatus::Ready);
-    let _ = engine.admitted_swept(Instant::now());
-    assert!(room.book(Part::default(), FIRST));
-    members.workers()[1].set_status(WorkerStatus::NotReady);
-    let _ = engine.admitted_swept(Instant::now());
-    let _ = admitted.takes_owed();
+        // Dropping p0 hands b a booked turn on w0 (1/2 open); h becomes head and parks on TurnsOut.
+        drop(p0);
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admitted");
+        let room = doc.room("batch", MODEL, FIRST).expect("room");
 
-    // Sweep expires b's booked turn; the replacement turn makes h park on TurnsOut during
-    // seek_all, and wake_owed must not replay the same release through woken.
-    let woken_calls = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&woken_calls);
-    let first_looks = Arc::new(Mutex::new(Vec::new()));
-    let after = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
-    thread::scope(|s| {
-        let first_looks = &first_looks;
-        s.spawn(move || {
-            let doc = engine.in_force();
-            let wrapped = CountingRooms {
-                inner: &doc,
-                looks: Arc::clone(first_looks),
-            };
-            at_the_file(move || {
-                seen.fetch_add(1, Ordering::SeqCst);
+        // Take a replacement turn using w1 without waking tickets, then close w1 again.
+        members.workers()[1].set_status(WorkerStatus::Ready);
+        let _ = engine.admitted_swept(Instant::now());
+        assert!(room.book(Part::default(), FIRST));
+        members.workers()[1].set_status(WorkerStatus::NotReady);
+        let _ = engine.admitted_swept(Instant::now());
+        let _ = admitted.takes_owed();
+
+        // Sweep expires b's booked turn; the replacement turn makes h park on TurnsOut during
+        // seek_all, and wake_owed must not replay the same release through woken.
+        let woken_calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&woken_calls);
+        let first_looks = Arc::new(Mutex::new(Vec::new()));
+        let after = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
+        thread::scope(|s| {
+            let first_looks = &first_looks;
+            s.spawn(move || {
+                at_the_file(move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                });
+                match path {
+                    SweepPath::Counting => {
+                        let doc = engine.in_force();
+                        let wrapped = CountingRooms {
+                            inner: &doc,
+                            looks: Arc::clone(first_looks),
+                        };
+                        let _ = engine.admitted_swept(after);
+                        engine.tickets.sweep(&wrapped, after);
+                        engine.wake_owed(&doc);
+                    }
+                    SweepPath::Production => {
+                        engine.sweep(after);
+                    }
+                }
             });
-            let _ = engine.admitted_swept(after);
-            engine.tickets.sweep(&wrapped, after);
-            engine.wake_owed(&doc);
         });
-    });
-    assert_eq!(
-        *first_looks.lock(),
-        vec![(-5, PutOut::TurnsOut)],
-        "live h must call put_out_checked once during sweep when b's booked turn expires"
-    );
-    assert_eq!(
-        woken_calls.load(Ordering::SeqCst),
-        0,
-        "expiring a booked ticket in sweep must not replay the release through wake_owed"
-    );
-    assert!(
-        !admitted.takes_owed(),
-        "sweep must not leave a stale owed wake after expiring a booked ticket"
-    );
+        if matches!(path, SweepPath::Counting) {
+            assert_eq!(
+                *first_looks.lock(),
+                vec![(-5, PutOut::TurnsOut)],
+                "live h must call put_out_checked once during sweep when b's booked turn expires"
+            );
+        }
+        assert_eq!(
+            woken_calls.load(Ordering::SeqCst),
+            0,
+            "expiring a booked ticket in sweep must not replay the release through wake_owed"
+        );
+        assert!(
+            !admitted.takes_owed(),
+            "sweep must not leave a stale owed wake after expiring a booked ticket"
+        );
 
-    // Pre-existing owed wake before sweep is also coalesced into sweep's single pass.
-    room.owe();
-    let pre_calls = Arc::new(AtomicUsize::new(0));
-    let seen_pre = Arc::clone(&pre_calls);
-    let second_looks = Arc::new(Mutex::new(Vec::new()));
-    let second_after = after + Duration::from_millis(10);
-    thread::scope(|s| {
-        let second_looks = &second_looks;
-        s.spawn(move || {
-            let doc = engine.in_force();
-            let wrapped = CountingRooms {
-                inner: &doc,
-                looks: Arc::clone(second_looks),
-            };
-            at_the_file(move || {
-                seen_pre.fetch_add(1, Ordering::SeqCst);
+        // Pre-existing owed wake before sweep is also coalesced into sweep's single pass.
+        room.owe();
+        let pre_calls = Arc::new(AtomicUsize::new(0));
+        let seen_pre = Arc::clone(&pre_calls);
+        let second_looks = Arc::new(Mutex::new(Vec::new()));
+        let second_after = after + Duration::from_millis(10);
+        thread::scope(|s| {
+            let second_looks = &second_looks;
+            s.spawn(move || {
+                at_the_file(move || {
+                    seen_pre.fetch_add(1, Ordering::SeqCst);
+                });
+                match path {
+                    SweepPath::Counting => {
+                        let doc = engine.in_force();
+                        let wrapped = CountingRooms {
+                            inner: &doc,
+                            looks: Arc::clone(second_looks),
+                        };
+                        let _ = engine.admitted_swept(second_after);
+                        engine.tickets.sweep(&wrapped, second_after);
+                        engine.wake_owed(&doc);
+                    }
+                    SweepPath::Production => {
+                        engine.sweep(second_after);
+                    }
+                }
             });
-            let _ = engine.admitted_swept(second_after);
-            engine.tickets.sweep(&wrapped, second_after);
-            engine.wake_owed(&doc);
         });
-    });
-    assert_eq!(
-        *second_looks.lock(),
-        vec![(-5, PutOut::TurnsOut)],
-        "coalesced pre-existing owed wake must forward released=true so parked h calls put_out_checked once"
-    );
-    assert_eq!(
-        pre_calls.load(Ordering::SeqCst),
-        0,
-        "pre-existing owed wake must be coalesced into sweep without a trailing wake_owed"
-    );
-    assert!(!admitted.takes_owed());
+        if matches!(path, SweepPath::Counting) {
+            assert_eq!(
+                *second_looks.lock(),
+                vec![(-5, PutOut::TurnsOut)],
+                "coalesced pre-existing owed wake must forward released=true so parked h calls put_out_checked once"
+            );
+        }
+        assert_eq!(
+            pre_calls.load(Ordering::SeqCst),
+            0,
+            "pre-existing owed wake must be coalesced into sweep without a trailing wake_owed"
+        );
+        assert!(!admitted.takes_owed());
 
-    room.unbook(FIRST);
-    let _ = admitted.takes_owed();
-    let _ = engine.tickets.give_up(h.id, &*doc, after);
-    drop((v0, w0));
+        room.unbook(FIRST);
+        let _ = admitted.takes_owed();
+        let _ = engine.tickets.give_up(h.id, &*doc, after);
+        drop((v0, w0));
+    };
+
+    run(SweepPath::Counting);
+    run(SweepPath::Production);
 }
