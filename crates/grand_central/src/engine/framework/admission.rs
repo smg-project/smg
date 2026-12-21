@@ -1025,7 +1025,7 @@ struct WorkerLoad {
     /// Odd while the worker's restate holds its sends in neither [`Self::on`]
     /// nor what it states: a look for a request to put out says no there.
     restating: AtomicU32,
-    /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
+    /// First-pool `candidate.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,

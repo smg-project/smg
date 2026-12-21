@@ -602,7 +602,7 @@ fn sent_settings_are_still_refused_when_no_stage_or_bound_load_limit_reads_sends
 
     let mut in_flight = admitting(
         single(),
-        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     in_flight
         .profiles
@@ -709,7 +709,7 @@ fn sent_load_limits_without_scheduler_keep_one_tally_and_honor_share() {
 #[test]
 fn scheduled_in_flight_alone_allows_distinct_profile_sent_timings() {
     let in_flight =
-        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }] });
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let presets = PolicySpec::preset("least_load").expect("a built-in preset");
     let mut cross_model = admitting(presets, in_flight);
     let mut slow = cross_model.profiles["least_load"].clone();

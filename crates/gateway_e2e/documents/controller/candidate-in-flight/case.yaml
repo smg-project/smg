@@ -4,4 +4,4 @@ spec: spec.yaml
 exit: 1
 contains:
   - "admissions.batch.load_limits.single[0].metrics[0].name"
-  - "`sent.in_flight`, under a host that does not count worker load"
+  - "`candidate.in_flight`, under a host that does not count worker load"

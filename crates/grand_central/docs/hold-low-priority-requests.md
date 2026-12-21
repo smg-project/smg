@@ -467,7 +467,7 @@ The roles are `single`, `prefill`, `decode` and, under the `epd` plan, `encode`.
 |---|---|---|
 | `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
-| `metrics[].name` | The name of a `load.` or `sent.` value, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
+| `metrics[].name` | A `load.` or `sent.` value, `candidate.in_flight` (`single` or `prefill`), or `signal.<name>`. No `request.` or other `candidate.` name, and no name twice. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. A number above zero, at most 1e15. | `1` |
 | `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
 | `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
@@ -510,7 +510,7 @@ With another size no block of a prompt matches the controller's index of cache e
 
 Some rules of a load limit:
 
-- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric.
+- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric or `candidate.in_flight`.
   Such a load limit counts a request from the moment it is sent, ahead of the next report.
 - A load limit that reads `sent.` names alone bounds what is sent between two load reports, not the work in flight.
   A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.
@@ -658,9 +658,9 @@ It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 
 
 Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
 It refuses them under a controller too, where the gateway states `--policy-spec`.
-In the spec, write the cap as a load limit of the `prefill` role on `sent.in_flight`, and the wait as a queue of that admission's scheduler.
+In the spec, write the cap as a load limit of the `prefill` role on `candidate.in_flight`, and the wait as a queue of that admission's scheduler.
 
-`sent.in_flight` counts each pair on its prefill worker from its pick until its prefill ends, and no load report clears it.
+`candidate.in_flight` counts each pair on its prefill worker from its pick until its prefill ends, and no load report clears it.
 A gateway under a controller's address refuses that name: there, write `sent.requests`.
 `sent.requests` is no cap on the requests in flight: it counts a send until its request ends or its worker's report states it.
 

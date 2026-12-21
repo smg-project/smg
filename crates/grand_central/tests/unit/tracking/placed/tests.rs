@@ -266,7 +266,7 @@ mod kept_send {
                     "load_limits": {
                         "single": [{
                             "limit": limit,
-                            "metrics": [{ "name": "sent.in_flight" }]
+                            "metrics": [{ "name": "candidate.in_flight" }]
                         }]
                     },
                     "scheduler": {
@@ -280,7 +280,7 @@ mod kept_send {
                 { "match": { "model": "*" }, "profile": "p", "admission": "batch" }
             ]
         }))
-        .expect("sent.in_flight spec")
+        .expect("candidate.in_flight spec")
     }
 
     fn single_pool(workers: Vec<Arc<dyn Worker>>) -> PublishedList {
@@ -331,7 +331,7 @@ mod kept_send {
 
         engine
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
-            .expect("gen2 sent.in_flight applies");
+            .expect("gen2 candidate.in_flight applies");
 
         let g1 = placed.guard(None);
         let g2 = placed.guard(None);
@@ -354,7 +354,7 @@ mod kept_send {
         assert_eq!(custom.load(), 0);
         assert!(
             woke.0.load(Ordering::SeqCst),
-            "dropping extra guard on Kept::Send after reload to sent.in_flight must wake waiter"
+            "dropping extra guard on Kept::Send after reload to candidate.in_flight must wake waiter"
         );
         assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
         drop(
@@ -379,7 +379,7 @@ mod kept_send {
 
         engine
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
-            .expect("gen2 sent.in_flight applies");
+            .expect("gen2 candidate.in_flight applies");
 
         let ahead = placed.ahead(None);
         assert_eq!(custom.load(), 1);
@@ -397,7 +397,7 @@ mod kept_send {
         assert_eq!(custom.load(), 0);
         assert!(
             woke.0.load(Ordering::SeqCst),
-            "dropping unsent ahead guard on Kept::Send after reload to sent.in_flight must wake waiter"
+            "dropping unsent ahead guard on Kept::Send after reload to candidate.in_flight must wake waiter"
         );
         assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
         drop(
@@ -430,7 +430,7 @@ mod kept_send {
 
         engine
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
-            .expect("gen2 sent.in_flight applies");
+            .expect("gen2 candidate.in_flight applies");
 
         let g2 = placed.guard(None);
         assert_eq!(custom.load(), 2);
@@ -452,7 +452,7 @@ mod kept_send {
         assert_eq!(custom.load(), 0);
         assert!(
             woke.0.load(Ordering::SeqCst),
-            "extra guard after issuing() on sent Kept::Send must still wake sent.in_flight waiter"
+            "extra guard after issuing() on sent Kept::Send must still wake candidate.in_flight waiter"
         );
         assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
         drop(
@@ -489,7 +489,7 @@ mod kept_send {
 
         engine
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
-            .expect("gen2 sent.in_flight applies");
+            .expect("gen2 candidate.in_flight applies");
 
         let g2 = placed.guard(None);
         assert_eq!(custom.load(), 2);
@@ -511,7 +511,7 @@ mod kept_send {
         assert_eq!(custom.load(), 0);
         assert!(
             woke.0.load(Ordering::SeqCst),
-            "pre-reload g1 dropping last after issuing() must wake sent.in_flight waiter"
+            "pre-reload g1 dropping last after issuing() must wake candidate.in_flight waiter"
         );
         assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
         drop(
@@ -535,7 +535,7 @@ mod kept_send {
 
         engine
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
-            .expect("gen2 sent.in_flight applies");
+            .expect("gen2 candidate.in_flight applies");
 
         let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
             panic!("gen2 arrival must wait at load 1/1");
@@ -550,7 +550,7 @@ mod kept_send {
         assert_eq!(custom.load(), 0);
         assert!(
             woke.0.load(Ordering::SeqCst),
-            "pre-reload first guard on unobservable worker must wake sent.in_flight waiter"
+            "pre-reload first guard on unobservable worker must wake candidate.in_flight waiter"
         );
         assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
         drop(
@@ -607,7 +607,7 @@ mod kept_send {
 
         engine
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
-            .expect("gen2 sent.in_flight applies");
+            .expect("gen2 candidate.in_flight applies");
 
         let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
             panic!("gen2 arrival must wait at load 2/1");
@@ -626,7 +626,7 @@ mod kept_send {
         assert_eq!(custom.load(), 0);
         assert!(
             woke.0.load(Ordering::SeqCst),
-            "pre-reload extra guard on unobservable worker must wake sent.in_flight waiter"
+            "pre-reload extra guard on unobservable worker must wake candidate.in_flight waiter"
         );
         assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
         drop(
@@ -650,7 +650,7 @@ mod kept_send {
 
         engine
             .apply(validated(&sent_in_flight_limit_spec(2, 1)))
-            .expect("gen2 sent.in_flight applies");
+            .expect("gen2 candidate.in_flight applies");
 
         let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
             panic!("gen2 arrival must wait at load 1/1 behind pre-reload ahead guard");
@@ -665,7 +665,7 @@ mod kept_send {
         assert_eq!(custom.load(), 0);
         assert!(
             woke.0.load(Ordering::SeqCst),
-            "pre-reload ahead guard on unobservable worker must wake sent.in_flight waiter"
+            "pre-reload ahead guard on unobservable worker must wake candidate.in_flight waiter"
         );
         assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
         drop(
@@ -1023,7 +1023,7 @@ mod kept_send {
         drop(g);
         assert_eq!(ended_for(limit_engine, w_lim.as_ref()).0, 1);
 
-        // Unleased power_of_two placement converted after reload to sent.in_flight falls back via
+        // Unleased power_of_two placement converted after reload to candidate.in_flight falls back via
         // take_unsent_send's !s.door.reads_in_flight() exclusion, not held.guard().is_none().
         let reload_engine = hosted(&power_of_two_spec());
         let p_if = reload_engine
@@ -1032,7 +1032,7 @@ mod kept_send {
         assert!(p_if.held.guard().is_none() && p_if.decode.is_none() && p_if.routing_key.is_none());
         reload_engine
             .apply(validated(&sent_in_flight_limit_spec(2, 4)))
-            .expect("gen2 sent.in_flight applies");
+            .expect("gen2 candidate.in_flight applies");
         let placed_if = Placed::try_from(p_if).expect("single");
         assert!(matches!(placed_if.engine.as_deref(), Some(Kept::Engine(_))));
     }

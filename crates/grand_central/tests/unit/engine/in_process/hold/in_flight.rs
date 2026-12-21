@@ -112,7 +112,7 @@ fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
 #[tokio::test]
 async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
     let load_limits = json!({
-        "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+        "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
     });
     let engine = counting_hosted(&random_spec(1, load_limits, 4));
     let list = pool(1);
@@ -166,7 +166,7 @@ async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
 #[tokio::test]
 async fn sent_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() {
     let load_limits = json!({
-        "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+        "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
     });
     let engine = counting_hosted(&random_spec(1, load_limits, 4));
     let list = pool(1);
@@ -215,7 +215,7 @@ async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
             "admissions": {
                 "batch": {
                     "load_limits": {
-                        "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
                         "mode": "enforce",
@@ -225,7 +225,7 @@ async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
                 },
                 "other": {
                     "load_limits": {
-                        "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
                         "mode": "enforce",
@@ -299,7 +299,7 @@ async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
 #[tokio::test]
 async fn sent_in_flight_works_with_load_max_running() {
     let load_limits = json!({
-        "single": [{ "limit": "load.max_running", "metrics": [{ "name": "sent.in_flight" }] }]
+        "single": [{ "limit": "load.max_running", "metrics": [{ "name": "candidate.in_flight" }] }]
     });
     let engine = counting_hosted(&random_spec(1, load_limits, 4));
     let worker = Arc::new(
@@ -357,7 +357,7 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
     doc_ttl = holding(
         doc_ttl,
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine = counting_hosted(&putting_out(doc_ttl));
@@ -386,7 +386,7 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
         wait.as_mut().poll(&mut cx).is_ready(),
-        "victim must be preempted under sent.in_flight even with sent_ttl_ms"
+        "victim must be preempted under candidate.in_flight even with sent_ttl_ms"
     );
 
     let mut turn = pin!(engine.turn(ticket));
@@ -405,7 +405,7 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
                 "limit": 2,
                 "metrics": [
                     { "name": "sent.requests", "multiplier": 1.0 },
-                    { "name": "sent.in_flight", "multiplier": 1.0 }
+                    { "name": "candidate.in_flight", "multiplier": 1.0 }
                 ]
             }]
         }),
@@ -461,7 +461,7 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
 #[tokio::test]
 async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
     let load_limits = json!({
-        "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+        "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
     });
     let engine = counting_hosted(&random_spec(1, load_limits, 4));
     let list = pool(1);
@@ -493,7 +493,7 @@ async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
 
     let engine3 = counting_hosted(&random_spec(
         1,
-        json!({ "single": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 3, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     ));
     let list3 = pool(1);
@@ -527,7 +527,7 @@ async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
         json!({
             "single": [
                 { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
-                { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }
+                { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] }
             ]
         }),
         4,
@@ -568,7 +568,7 @@ async fn sent_in_flight_preemption_caps_cleared_send_credit_at_reported() {
                 "reopen_at_percent": 25,
                 "metrics": [
                     { "name": "sent.requests", "multiplier": 1.0 },
-                    { "name": "sent.in_flight", "multiplier": 2.0 }
+                    { "name": "candidate.in_flight", "multiplier": 2.0 }
                 ]
             }]
         }),
@@ -636,7 +636,7 @@ async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
                     "reopen_at_percent": reopen,
                     "metrics": [
                         { "name": "sent.requests", "multiplier": 1.0 },
-                        { "name": "sent.in_flight", "multiplier": 1.0 }
+                        { "name": "candidate.in_flight", "multiplier": 1.0 }
                     ]
                 }]
             }),
@@ -669,7 +669,7 @@ async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
     };
     assert!(
         pin!(p.preempted()).poll(&mut cx).is_ready(),
-        "victim must be preempted when dropping sent.in_flight reaches reopen"
+        "victim must be preempted when dropping candidate.in_flight reaches reopen"
     );
     let mut turn = pin!(engine.turn(ticket));
     drop(g);
@@ -719,7 +719,7 @@ async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
     };
     assert!(
         pin!(p3.preempted()).poll(&mut cx).is_ready(),
-        "victim still in load.on must be preempted when dropping sent.in_flight reaches reopen"
+        "victim still in load.on must be preempted when dropping candidate.in_flight reaches reopen"
     );
     let mut turn3 = pin!(engine_live.turn(ticket3));
     drop(g3);
@@ -755,7 +755,7 @@ async fn sent_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
                 "single": [{
                     "limit": 2,
                     "reopen_at_percent": 25,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -839,7 +839,7 @@ async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
                     "metrics": [
                         { "name": "load.queued", "multiplier": 1.0 },
                         { "name": "sent.requests", "multiplier": 1.0 },
-                        { "name": "sent.in_flight", "multiplier": 1.0 }
+                        { "name": "candidate.in_flight", "multiplier": 1.0 }
                     ]
                 }]
             }),
@@ -957,7 +957,7 @@ async fn sent_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl()
                 "reopen_at_percent": 25,
                 "metrics": [
                     { "name": "sent.requests", "multiplier": 1.0 },
-                    { "name": "sent.in_flight", "multiplier": 1.0 }
+                    { "name": "candidate.in_flight", "multiplier": 1.0 }
                 ]
             }]
         }),
@@ -1008,7 +1008,7 @@ async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retaine
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1055,7 +1055,7 @@ async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retaine
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1082,7 +1082,7 @@ async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retaine
     assert!(matches!(place1(-5), Err(Unplaced::Held(_))));
     assert!(
         pin!(p1.preempted()).poll(&mut cx).is_pending(),
-        "listed request with 0 live guards must not be preempted under sent.in_flight"
+        "listed request with 0 live guards must not be preempted under candidate.in_flight"
     );
 }
 
@@ -1094,7 +1094,7 @@ async fn sent_in_flight_evicted_batch_with_retained_request_end_hands_room_once(
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1263,7 +1263,7 @@ async fn sent_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload()
                 "single": [{
                     "limit": limit,
                     "reopen_at_percent": reopen,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -1330,7 +1330,7 @@ async fn sent_in_flight_preemption_refreshes_load_on_partial_batch_guard_drop() 
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1394,7 +1394,7 @@ async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_
             json!({
                 "single": [{
                     "limit": 1,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -1428,7 +1428,7 @@ async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_
     let mut noop_cx = Context::from_waker(Waker::noop());
     assert!(
         pin!(preempted.preempted()).poll(&mut noop_cx).is_ready(),
-        "Placement::guard victim must be preempted under sent.in_flight"
+        "Placement::guard victim must be preempted under candidate.in_flight"
     );
 
     let mut turn = pin!(engine.turn(ticket));
@@ -1481,7 +1481,7 @@ async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_re
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1529,7 +1529,7 @@ async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_re
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1581,7 +1581,7 @@ async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1619,7 +1619,7 @@ async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1672,7 +1672,7 @@ async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
 
     let engine3 = counting_hosted(&putting_out(random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     )));
     let list3 = pool(1);
@@ -1723,7 +1723,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
                 "single": [{
                     "limit": 2,
                     "reopen_at_percent": 25,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -1786,7 +1786,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
         json!({
             "single": [{
                 "limit": 2,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1838,7 +1838,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
         json!({
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1924,7 +1924,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
             WorkerLists::Single(members_other.lent()),
         ))
         .map(Placement::kept)
-        .expect("non-sent.in_flight placement places");
+        .expect("non-candidate.in_flight placement places");
     let g_other = p_other.guard(None).keeping(Box::new("host-payload"));
     assert_eq!(stood(engine_other).0, [[1.0]]);
     assert_eq!(
@@ -1933,7 +1933,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
             .and_then(|v| v.downcast_ref::<&str>())
             .copied(),
         Some("host-payload"),
-        "Placement::guard must preserve host keeping() payloads on non-sent.in_flight placements"
+        "Placement::guard must preserve host keeping() payloads on non-candidate.in_flight placements"
     );
     drop((g_other, p_other));
 }
@@ -1948,7 +1948,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
             "single": [{
                 "limit": 4,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -1994,7 +1994,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
     );
     let gen2 = random_spec(
         2,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine2 = counting_hosted(&gen1);
@@ -2084,7 +2084,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
 
     let spec3 = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine3 = counting_hosted(&putting_out(spec3));
@@ -2135,7 +2135,7 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
                         "limit": 100,
                         "metrics": [
                             { "name": "sent.uncached_tokens", "multiplier": 1.0 },
-                            { "name": "sent.in_flight", "multiplier": 25.0 }
+                            { "name": "candidate.in_flight", "multiplier": 25.0 }
                         ]
                     }]
                 },
@@ -2234,7 +2234,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
             "single": [{
                 "limit": 4,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -2282,7 +2282,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
 
     let spec2 = random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine2 = counting_hosted(&spec2);
@@ -2327,7 +2327,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -2372,7 +2372,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 50,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -2427,7 +2427,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
         1,
         json!({
             "single": [
-                { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+                { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] },
                 { "limit": 1000, "metrics": [{ "name": "sent.uncached_tokens" }] }
             ]
         }),
@@ -2473,7 +2473,7 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
     for drop_ahead_first in [true, false] {
         let spec = random_spec(
             1,
-            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             4,
         );
         let engine = counting_hosted(&putting_out(spec));
@@ -2533,7 +2533,7 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
     }
     let spec2 = random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine2 = counting_hosted(&spec2);
@@ -2571,7 +2571,7 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
 
     let spec3 = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine3 = counting_hosted(&spec3);
@@ -2610,7 +2610,7 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
                 1,
                 json!({
                     "single": [
-                        { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] },
                         { "limit": 100, "metrics": [{ "name": token_metric }] }
                     ]
                 }),
@@ -2690,7 +2690,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
         json!({
             "single": [
                 { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
-                { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }
+                { "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }
             ]
         }),
         4,
@@ -2726,11 +2726,12 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
         Poll::Ready(Turn::Now),
         "cancelling unsent Placed must release sent.requests immediately while ahead lives"
     );
-    let p2 = place1(Some(t2)).expect("2nd request places at sent.requests=0, sent.in_flight=1");
+    let p2 =
+        place1(Some(t2)).expect("2nd request places at sent.requests=0, candidate.in_flight=1");
     let placed2 = Placed::by_engine(Arc::clone(&p2.worker), Some(Box::new(p2.sides().0)), None);
     assert!(
         matches!(place1(None), Err(Unplaced::Held(_))),
-        "orphaned ahead1 + p2 must hold 3rd request at sent.in_flight limit 2"
+        "orphaned ahead1 + p2 must hold 3rd request at candidate.in_flight limit 2"
     );
     drop((placed2, ahead1));
 
@@ -2741,7 +2742,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
                     "single": [{
                         "limit": b_limit,
                         "reopen_at_percent": b_reopen,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -2755,7 +2756,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
         if a_has_admission {
             admissions["batch"] = json!({
                 "load_limits": {
-                    "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }]
+                    "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
                 },
                 "scheduler": {
                     "mode": "enforce",
@@ -2954,7 +2955,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
                 "single": [{
                     "limit": 2,
                     "reopen_at_percent": 50,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -3023,7 +3024,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
     let unlisted_reload_spec = |generation: u64| -> PolicySpec {
         random_spec(
             generation,
-            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             4,
         )
     };
@@ -3073,7 +3074,7 @@ async fn sent_in_flight_live_count_survives_cancel_and_wakes_sibling_after_evict
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -3128,7 +3129,7 @@ async fn sent_in_flight_live_count_survives_cancel_and_wakes_sibling_after_evict
             "admissions": {
                 "batch": {
                     "load_limits": {
-                        "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
                         "mode": "enforce",
@@ -3138,7 +3139,7 @@ async fn sent_in_flight_live_count_survives_cancel_and_wakes_sibling_after_evict
                 },
                 "other": {
                     "load_limits": {
-                        "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
                         "mode": "enforce",
@@ -3220,7 +3221,7 @@ fn two_in_flight_admissions(
                 "single": [{
                     "limit": limit,
                     "reopen_at_percent": reopen,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             },
             "scheduler": {
@@ -3266,7 +3267,7 @@ async fn sent_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_sib
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -3501,7 +3502,7 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
 
     let spec1 = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine1 = counting_hosted(&spec1);
@@ -3566,7 +3567,7 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -3668,7 +3669,7 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
                     "single": [{
                         "limit": 1,
                         "reopen_at_percent": 100,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -3772,7 +3773,7 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -3849,7 +3850,7 @@ async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
                 "load_limits": {
                     "single": [{
                         "limit": 1,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -3937,7 +3938,7 @@ async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
             "single": [{
                 "limit": 2,
                 "reopen_at_percent": 25,
-                "metrics": [{ "name": "sent.in_flight" }]
+                "metrics": [{ "name": "candidate.in_flight" }]
             }]
         }),
         4,
@@ -4092,7 +4093,7 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
                 "load_limits": {
                     "single": [{
                         "limit": 1,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 },
                 "scheduler": {
@@ -4107,7 +4108,7 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
             { "match": { "model": "gated" }, "profile": "p", "admission": "batch" }
         ]
     }))
-    .expect("gen2 sent.in_flight spec");
+    .expect("gen2 candidate.in_flight spec");
 
     #[derive(Clone, Copy, Debug)]
     enum BareGuardMode {
@@ -4251,7 +4252,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             "admissions": {
                 "adm_a": {
                     "load_limits": {
-                        "single": [{ "limit": limit_a, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": limit_a, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
                         "mode": "enforce",
@@ -4261,7 +4262,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 },
                 "adm_b": {
                     "load_limits": {
-                        "single": [{ "limit": limit_b, "metrics": [{ "name": "sent.in_flight" }] }]
+                        "single": [{ "limit": limit_b, "metrics": [{ "name": "candidate.in_flight" }] }]
                     },
                     "scheduler": {
                         "mode": "enforce",
@@ -4452,7 +4453,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     "adm_a": {
                         "load_limits": {
                             "single": [
-                                { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] },
+                                { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] },
                                 { "limit": 100, "metrics": [{ "name": "sent.uncached_tokens" }] }
                             ]
                         },
@@ -4470,7 +4471,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     },
                     "adm_b": {
                         "load_limits": {
-                            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
                         },
                         "scheduler": {
                             "mode": "enforce",
@@ -4559,7 +4560,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 "single": [{
                     "limit": 2,
                     "reopen_at_percent": 50,
-                    "metrics": [{ "name": "sent.in_flight" }]
+                    "metrics": [{ "name": "candidate.in_flight" }]
                 }]
             }),
             4,
@@ -4697,7 +4698,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     "single": [{
                         "limit": 3,
                         "reopen_at_percent": 80,
-                        "metrics": [{ "name": "sent.in_flight" }]
+                        "metrics": [{ "name": "candidate.in_flight" }]
                     }]
                 }),
                 4,
@@ -4937,7 +4938,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
         let members = Arc::new(PublishedList::new(Arc::clone(&list)));
         let spec6 = random_spec(
             1,
-            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             4,
         );
         let engine = counting_hosted(&spec6);
@@ -5669,7 +5670,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
             let members_end = PublishedList::new(Arc::clone(&list_end));
             let spec_end = random_spec(
                 1,
-                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                 4,
             );
             let engine_end = counting_hosted(&spec_end);
@@ -5977,7 +5978,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 let mut spec_warm = holding(
                     stock("cache_aware"),
                     1,
-                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 );
                 spec_warm
@@ -6289,7 +6290,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     1,
                     json!({
                         "single": [
-                            { "limit": 1, "metrics": [{ "name": "sent.in_flight" }] },
+                            { "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] },
                             { "limit": 100_000, "metrics": [{ "name": "sent.uncached_tokens" }] }
                         ]
                     }),
@@ -6514,7 +6515,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     }))
                     .expect("mixed-pool policy spec"),
                     1,
-                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 );
                 let engine_mix = counting_hosted(&spec_mix);
@@ -6583,7 +6584,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 }))
                 .expect("not-overloaded preemption policy spec"),
                 1,
-                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                 4,
             ));
             let engine_p = counting_hosted(&spec_p);
@@ -6706,7 +6707,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     }))
                     .expect("deferred preemption policy spec"),
                     1,
-                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 ));
                 let engine_d = counting_hosted(&spec_d);
@@ -6822,7 +6823,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     }))
                     .expect("deferred Booking::end preemption spec"),
                     1,
-                    json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 ));
                 let engine_b = counting_hosted(&spec_b);
@@ -6945,7 +6946,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                     }))
                     .expect("deferred handed deadlock-freedom policy spec"),
                     1,
-                    json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                    json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                     4,
                 ));
                 let engine_c = counting_hosted(&spec_c);
@@ -7065,7 +7066,7 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                             "limit": 4,
                             "metrics": [
                                 { "name": "sent.tokens" },
-                                { "name": "sent.in_flight" }
+                                { "name": "candidate.in_flight" }
                             ]
                         }]
                     }),
@@ -7230,7 +7231,7 @@ async fn completion_wake_does_not_scan_unrelated_unobservable_workers() {
                 "limit": 1,
                 "metrics": [
                     { "name": "sent.requests" },
-                    { "name": "sent.in_flight", "multiplier": 0.5 }
+                    { "name": "candidate.in_flight", "multiplier": 0.5 }
                 ]
             }]
         }),
@@ -7317,7 +7318,7 @@ async fn ending_a_booked_turn_wakes_only_its_own_order_and_skips_unrelated_unobs
         "model-a",
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
     let workers = pool(2);
@@ -7406,9 +7407,9 @@ async fn ending_a_booked_turn_wakes_only_its_own_order_and_skips_unrelated_unobs
 async fn ending_an_unobservable_turn_wakes_only_its_own_order() {
     let spec = two_model_spec(
         "model-a",
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
     let workers = pool(2);
@@ -7504,7 +7505,7 @@ async fn wake_one_refreshes_unobservable_room_under_ticket_lock() {
 
     let spec = random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         8,
     );
     let engine = counting_hosted(&spec);
@@ -7574,7 +7575,7 @@ async fn wake_one_skips_unobservable_refresh_when_last_waiter_leaves_before_lock
 
     let spec = random_spec(
         1,
-        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         8,
     );
     let engine = counting_hosted(&spec);
@@ -7641,7 +7642,7 @@ async fn wake_one_skips_unobservable_refresh_when_last_waiter_leaves_before_lock
 async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
     let spec = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         8,
     );
     let engine = counting_hosted(&spec);
@@ -7725,7 +7726,7 @@ async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_pa
                         "limit": 100,
                         "metrics": [
                             { "name": "sent.tokens", "multiplier": 1.0 },
-                            { "name": "sent.in_flight", "multiplier": 25.0 }
+                            { "name": "candidate.in_flight", "multiplier": 25.0 }
                         ]
                     }]
                 },
@@ -7896,7 +7897,7 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
         "model-a",
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -8136,7 +8137,7 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
     {
         let spec2 = random_spec(
             1,
-            json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             8,
         );
         let engine2 = counting_hosted(&spec2);
@@ -8221,7 +8222,7 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
             }))
             .expect("preemption policy spec"),
             1,
-            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
             4,
         ));
         let engine_p = counting_hosted(&spec_p);
@@ -8365,9 +8366,9 @@ async fn recheck_unobservable_in_flight_skips_unrelated_models_and_duplicate_ran
 
     let spec = two_model_spec(
         "model-a",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
 
@@ -8488,7 +8489,8 @@ async fn sweep_across_reload_during_unlocked_refresh_does_not_leak_new_room_book
         tracking::lease::{LeaseId, DISPATCH_TTL},
     };
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec1 = random_spec(1, limits.clone(), 4);
     let spec2 = random_spec(2, limits, 4);
     let engine = counting_hosted(&spec1);
@@ -8614,9 +8616,9 @@ async fn wake_all_does_not_book_unobservable_order_filed_during_unlock_gap() {
 
     let spec = two_model_spec(
         "model-a",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         "model-b",
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
     );
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -8711,7 +8713,7 @@ async fn incremental_unobservable_index_tracks_rebind_and_departure() {
 
     let spec = random_spec(
         1,
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] }),
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] }),
         4,
     );
     let engine = counting_hosted(&spec);
@@ -8806,7 +8808,8 @@ async fn incremental_unobservable_index_tracks_rebind_and_departure() {
 async fn sweep_does_not_grant_fresh_turn_to_second_expired_waiter() {
     use crate::tracking::lease::DISPATCH_TTL;
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(1);
@@ -8864,7 +8867,8 @@ async fn sweep_does_not_grant_fresh_turn_to_second_expired_waiter() {
 
 #[tokio::test]
 async fn let_go_across_reload_during_unlocked_refresh_does_not_leak_new_room_booking() {
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec1 = random_spec(1, limits.clone(), 4);
     let spec2 = random_spec(2, limits, 4);
     let engine = counting_hosted(&spec1);
@@ -8928,7 +8932,8 @@ async fn let_go_across_reload_during_unlocked_refresh_does_not_leak_new_room_boo
 async fn sweep_unwind_in_refresh_releases_remaining_detached_booked_turns() {
     use crate::tracking::lease::DISPATCH_TTL;
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -8981,7 +8986,8 @@ async fn sweep_unwind_in_refresh_releases_remaining_detached_booked_turns() {
 
 #[tokio::test]
 async fn let_go_unwind_in_refresh_releases_remaining_detached_booked_turns() {
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -9052,7 +9058,8 @@ async fn sweep_wake_panic_does_not_double_book_live_waiter() {
         }
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = queued(
         random_spec(1, limits, 4),
         json!([{ "priority": -1, "size": 4, "timeout_ms": 60_000 }]),
@@ -9150,7 +9157,8 @@ async fn let_go_wake_panic_does_not_double_book_live_waiter() {
         }
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(2);
@@ -9271,7 +9279,8 @@ async fn sweep_panicking_secondary_payload_drop_still_releases_third_detached_bo
         }
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 6);
     let engine = counting_hosted(&spec);
     let raw = pool(3);
@@ -9373,7 +9382,8 @@ async fn wake_panic_then_immediate_give_up_does_not_leave_stale_queue_head() {
         }
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = random_spec(1, limits, 4);
     let engine = counting_hosted(&spec);
     let raw = pool(1);
@@ -9479,7 +9489,8 @@ async fn unlocked_unobservable_refresh_preserves_pending_wakes_without_stealing(
         });
     }
 
-    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
     let spec = queued(
         random_spec(1, limits, 4),
         json!([{ "priority": -1, "size": 4, "timeout_ms": 60_000 }]),
@@ -9608,7 +9619,7 @@ async fn sent_in_flight_synchronous_waker_dropping_guard_does_not_deadlock() {
     let runner = thread::spawn(move || {
         let _enter = rt.enter();
         let load_limits = json!({
-            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
         });
         let engine = counting_hosted(&holding(stock("round_robin"), 1, load_limits, 4));
         let list = pool(2);
@@ -9714,7 +9725,7 @@ async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_ap
     };
 
     let limits =
-        || json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+        || json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
 
     // 1. give_up unbooks a turned ticket and wakes the next waiter outside Tickets::file.
     run_bounded(
@@ -9952,7 +9963,7 @@ async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_ap
                 }))
                 .expect("handed policy spec"),
                 1,
-                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }] }),
                 4,
             ));
             let engine = counting_hosted(&spec);

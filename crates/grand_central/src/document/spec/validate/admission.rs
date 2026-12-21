@@ -25,12 +25,17 @@ const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that
 
 const BLOCK_WITH_NO_ANSWER: &str = "a `refusal` block, under a host that does not answer by it";
 
-/// A host that counts no worker load would read `sent.in_flight` as zero without load guards.
+/// A host that counts no worker load would read `candidate.in_flight` as zero without load guards.
 const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
-    "`sent.in_flight`, under a host that does not count worker load";
+    "`candidate.in_flight`, under a host that does not count worker load";
 
 const IN_FLIGHT_ELSEWHERE: &str =
     "a name this load limit takes: a load limit of the `single` or `prefill` role reads it";
+
+const OLD_IN_FLIGHT: &str = "sent.in_flight";
+
+const SENT_IN_FLIGHT_LEFT: &str =
+    "a name this load limit takes: requests in flight are written `candidate.in_flight`";
 
 const BOTH_ENDS: &str = "a range with both min and max";
 
@@ -466,15 +471,15 @@ fn check_hold(
     if let Some(role) = missing_send_role {
         return Err(at.sub("load_limits").bad(
             role,
-            "no `sent.` metric",
-            "valid with a scheduler: each listed non-`encode` role needs a `sent.` metric",
+            "no `sent.` or `candidate.in_flight` metric",
+            "valid with a scheduler: each listed non-`encode` role needs a `sent.` metric or `candidate.in_flight`",
         ));
     }
     if !any_counts_sends {
         return Err(at.bad(
             "load_limits",
-            "no `sent.` metric",
-            "a scheduler needs a load limit with a `sent.` metric",
+            "no `sent.` or `candidate.in_flight` metric",
+            "a scheduler needs a load limit with a `sent.` metric or `candidate.in_flight`",
         ));
     }
     let at = at.sub("scheduler");
@@ -509,7 +514,7 @@ fn check_hold(
             return Err(path.bad(
                 "order",
                 name,
-                "an order supported with `prefill` `sent.in_flight` (not `first-fit` or `best-fit`)",
+                "an order supported with `prefill` `candidate.in_flight` (not `first-fit` or `best-fit`)",
             ));
         }
     }
@@ -724,11 +729,6 @@ fn check_load_limit(
             let reason = "a name that the load limit's metrics state once";
             return Err(at.bad("name", name, reason));
         }
-        if name.starts_with("request.") || name.starts_with("candidate.") {
-            let reason =
-                "a value of the role's workers: a load limit reads none of a request or of a candidate";
-            return Err(at.bad("name", name, reason));
-        }
         let term = if name == AdmissionLoadLimit::UNCACHED_TOKENS {
             if own {
                 None
@@ -741,6 +741,11 @@ fn check_load_limit(
             } else {
                 return Err(at.bad("name", name, IN_FLIGHT_ELSEWHERE));
             }
+        } else if name == OLD_IN_FLIGHT {
+            return Err(at.bad("name", name, SENT_IN_FLIGHT_LEFT));
+        } else if name.starts_with("request.") || name.starts_with("candidate.") {
+            let reason = "a value of the role's workers: a load limit reads no `request.` name and no `candidate.` name other than `candidate.in_flight`";
+            return Err(at.bad("name", name, reason));
         } else {
             Some(named_term(signals, &at, "name", name)?)
         };

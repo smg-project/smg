@@ -31,7 +31,7 @@ fn series(gauge: &'static str, label: &'static str, value: &str) -> Series {
 fn gated(limit: u64, mode: &str) -> Value {
     json!({
         "admissions": { "gate": {
-            "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }] },
+            "load_limits": { "single": [{ "limit": limit, "metrics": [{ "name": "candidate.in_flight" }] }] },
             "scheduler": {
                 "mode": mode,
                 "retry_after_s": { "min": 1, "max": 5 },
@@ -420,7 +420,7 @@ fn pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale() {
                 "load_limits": {
                     "single": [
                         { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] },
                     ]
                 },
             },
@@ -1539,7 +1539,7 @@ fn ttl_backed_sent_credit_is_excluded_while_in_flight_remains() {
                 "load_limits": {
                     "single": [
                         { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
-                        { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] },
+                        { "limit": 4, "metrics": [{ "name": "candidate.in_flight" }] },
                     ]
                 },
             },
