@@ -30,7 +30,7 @@ Cache-Aware Policy / Grand Central
   88-block shared batches (`92%–98%` linear scaling).
 - **20 GiB RSS capacity:** up to `370M` live distinct blocks (`373M` fleet memberships; `1,779` /
   `7,118 TiB` equivalent 70B HBM) on long runs.
-- **Lock-free readers (`0 unsafe`):** lookups take no locks, write no shared memory, and allocate
+- **Lock-free readers:** lookups take no locks, write no shared memory, and allocate
   nothing via `score_into` using seqlock-validated, bounds-checked arena reads.
 
 ## Contents
@@ -109,8 +109,8 @@ position where it drops out, applying its partial cutoff when present.
   allocate only the result map (or nothing at all through `score_into`).
 - **Seqlock-validated arena reads:** run headers, hash arrays, and child tables live in an arena
   addressed by integer IDs. Readers load a run's window (hash array, base, length, coverage,
-  partial table, child entry) under a seqlock version re-checked after the reads, making splits,
-  growths, unlinks, and reuses atomic.
+  partial table, child entry) under a seqlock version re-checked after the reads, so a split,
+  growth, unlink, or reuse of the run is atomic to a reader.
 - **Safe stale reads:** values observed before the version check are clamped and probed with bounds
   checks, never raw-indexed.
 
@@ -292,7 +292,7 @@ Each row below reports the ceiling set by its **first binding limit** (`20 GiB` 
 lane-map transition at `2^20` runs/shard, or the per-shard root child cap of `12,582,912` distinct
 first blocks):
 
-| Workload (`max_workers = 1024`, 1S unless noted) | Workers | Net RSS (`B/live` / `B/mem`) | First Binding Limit | Distinct `blocks_live` | Fleet Memberships | Fleet HBM (`5` / `20 MiB/blk`, 70B 16t / 64t) |
+| Workload (`max_workers = 1024`, 1S unless noted) | Workers | Measured Net RSS (`B/live` / `B/mem`) | First Binding Limit | Reachable Distinct `blocks_live` | Reachable Fleet Memberships | Fleet HBM (`5` / `20 MiB/blk`, 70B 16t / 64t) |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
 | **Long runs** (`128–256b`, 5% share, compact lmap) | 64–1024 | `43.6` / `42.3` | Compact lmap (`< 2^20` runs, `~8.0 GiB`; widens to next row) | `~198M` | `~204M` | `~972` / `~3,887 TiB` |
 | **Long runs** (`128–256b`, wide lmap, `208M` push) | 512 | `58.1` / `57.5` | `20 GiB` RSS | **`370M`** | **`373M`** | `1,779` / `7,118 TiB` |
@@ -381,7 +381,8 @@ See `benches/README.md` for `mooncake_replay`, Criterion micro-benchmarks (`thro
 
 Each servicer relays one engine's ZMQ publisher into `SubscribeKvEvents`
 (`crates/engine_servicer/src/kv_events.rs`, `kv_wire.rs`, `kv_history.rs`, `kv_state.rs`,
-`engine_hash.rs`, `load_tracker.rs`; Python mirror: `smg_grpc_servicer/kv_relay.py`).
+`engine_hash.rs`, `load_tracker.rs`; the Python servicers mirror the decoding and normalization in
+`smg_grpc_servicer/kv_relay.py`, without the history or state snapshot).
 
 ### Wire decoding, normalization, and hash checking
 
@@ -496,7 +497,8 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 - **`unreachable` veto:** turns a connection failure on the KV stream or load poll into an
   `unreachable` veto after `--worker-stall-secs`.
 - **`wedged` veto:** vetoes a worker holding requests and a growing queue without producing a token
-  for `--worker-wedge-secs` (clock starts at first dispatch and stretches to the in-flight prefill).
+  for `--worker-wedge-secs` (the clock starts at first dispatch; the bound stretches to the
+  in-flight prefill).
 - **New-shape kernel grace:** while a worker handles a prompt longer than any it has answered, the
   wedge bound widens outright to the `120 s` cap (engines meeting a new shape may compile a kernel
   first; this grace arms no veto and lifts none).
@@ -600,7 +602,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 
 | Metric | Description |
 | --- | --- |
-| `smg_policy_inflight_reconciled_total{policy}` | Per-poll reconciliations between booked state and live in-flight count |
+| `smg_policy_inflight_reconciled_total{policy}` | Bookings released at the per-poll in-flight reconciliation because their completion never arrived |
 | `smg_cache_aware_policy_branch_total{selection,branch}` | Cache-aware decision branches (`selection` is `cache-aware-default`, or `engine` for a policy-engine placement) |
 | `smg_cache_aware_match_ratio{selection}` | Matched prefix ratio (`selection` as above) |
 | `smg_selection_decisions_total{selection,outcome}` | Prefill or single-worker picks of a tree or event decision against the deepest prefix held by any candidate read in the tree/index (excluding what accounting only predicts): `miss`, `deepest_holder`, `shallower_holder`, `non_holder`, or `not_deepest` (when only deepest holders or a sample were gathered, so the pick's own prefix is unknown). Counts picks, including a pick replaced by a later pass of the same request |
@@ -679,7 +681,7 @@ every dispatch (opted-in ones included), and other requests keep both switches' 
   whole-prompt admission, tail-first frees, and calibration-file timing.
 - **Native wires and fault injection:** emits per-pass KV events over gRPC and engine ZMQ wires
   (`--kv-events-zmq-base-port`, `--kv-events-wire vllm|sglang`), and exposes an admin API with
-  fault hooks (`drop`, `delay`, `publisher restart`, `pause`) and engine truth.
+  fault hooks (`drop`, `delay`, `restart-publisher`, `pause`) and engine truth.
 - **Trace replay (`replay`):** replays a Mooncake-style trace through the gateway and scores every
   decision against the fleet's arrival-time oracle and the engines' own cached-token counts. See
   the mock worker's README for both binaries' flags.
