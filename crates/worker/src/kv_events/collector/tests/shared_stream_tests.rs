@@ -2061,7 +2061,7 @@ fn a_departing_non_carrier_lift_recreates_no_series_after_upkeep() {
                 .leave(URL_BASE, rank0.url())
                 .map(|m| (rank0.url(), m));
             let Settled::Stop(sub) =
-                KvEventCollector::settle(&mut handles, &start, URL_BASE, r0_left)
+                KvEventCollector::settle(&mut handles, &start, URL_BASE, r0_left, None)
             else {
                 panic!("carrier leave reserves slot");
             };
@@ -2070,7 +2070,7 @@ fn a_departing_non_carrier_lift_recreates_no_series_after_upkeep() {
                 .leave(URL_BASE, &rank1_url)
                 .map(|m| (rank1_url.as_str(), m));
             assert!(matches!(
-                KvEventCollector::settle(&mut handles, &start, URL_BASE, r1_left),
+                KvEventCollector::settle(&mut handles, &start, URL_BASE, r1_left, None),
                 Settled::Leaving(_)
             ));
             Metrics::remove_worker_metrics(&rank1_url, Arc::downgrade(&rank1));

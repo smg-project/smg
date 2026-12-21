@@ -159,18 +159,6 @@ impl<T> Slots<T> {
             .collect()
     }
 
-    pub(super) fn has_events_member(&self, model: &str, held: Held<'_>) -> bool {
-        let ok = |m: &Member| {
-            m.kind == SubscriptionKind::Events
-                && m.model_id == model
-                && m.worker.upgrade().as_ref().is_some_and(held)
-        };
-        self.engines
-            .values()
-            .flat_map(|s| s.members.values())
-            .any(ok)
-    }
-
     fn held_member(&self, key: &str, worker: &Arc<dyn Worker>) -> Option<&Member> {
         let member = self.member(key, worker.url())?;
         std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)).then_some(member)
@@ -404,8 +392,6 @@ mod tests {
 
         slots.join(ENGINE, &events, "m".to_string(), Events);
         slots.join(ENGINE, &loads, "m".to_string(), Loads);
-        assert!(slots.has_events_member("m", &|_| true));
-        assert!(!slots.has_events_member("other", &|_| true));
         assert_eq!(slots.events_members(ENGINE, &|_| true).len(), 1);
         assert_eq!(
             slots.member(ENGINE, events.url()).map(|m| m.kind),
@@ -418,7 +404,6 @@ mod tests {
             .runtime
             .and_then(|r| r.upgrade())
             .is_some_and(|rt| Arc::ptr_eq(&rt, &events_rt)));
-        assert!(!slots.has_events_member("m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
     }
