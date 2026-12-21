@@ -957,7 +957,9 @@ fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
     let mut steps = 0_usize;
     batch.events.iter().any(|event| {
         let blocks = match &event.data {
-            Some(kv_cache_event::Data::Stored(stored)) => stored.blocks.len(),
+            Some(kv_cache_event::Data::Stored(stored)) => {
+                stored.blocks.len().max(stored.block_hashes.len())
+            }
             Some(kv_cache_event::Data::Removed(removed)) => removed.block_hashes.len(),
             Some(kv_cache_event::Data::Cleared(_)) | None => 0,
         };
@@ -2177,6 +2179,22 @@ mod tests {
         // Three events, three stored blocks and two removed ones.
         assert!(takes_more_steps_than(&batch, 7));
         assert!(!takes_more_steps_than(&batch, 8));
+
+        let flat = KvEventBatch {
+            sequence_number: 2,
+            events: vec![common::KvCacheEvent {
+                event_id: 3,
+                data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                    block_hashes: vec![10, 11, 12, 13],
+                    content_hashes: vec![100, 101, 102, 103],
+                    block_size: 16,
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+        assert!(takes_more_steps_than(&flat, 4));
+        assert!(!takes_more_steps_than(&flat, 5));
     }
 
     /// A batch past [`BLOCKING_ADMIT_STEPS`] is admitted in a blocking

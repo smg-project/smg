@@ -67,6 +67,9 @@ pub fn apply_event<I: BlockIndex>(
 
     match data {
         kv_cache_event::Data::Stored(stored) => {
+            if is_mixed_store(stored) {
+                return;
+            }
             match worker_blocks.admit(
                 stored.kv_cache_spec_kind.as_deref(),
                 stored.group_idx,
@@ -184,7 +187,7 @@ pub fn apply_batch_measured<I: BlockIndex>(
     let (mut stored_blocks, mut removed_blocks) = (0usize, 0usize);
     for event in &batch.events {
         match &event.data {
-            Some(kv_cache_event::Data::Stored(stored)) => stored_blocks += stored.blocks.len(),
+            Some(kv_cache_event::Data::Stored(stored)) => stored_blocks += stored_len(stored),
             Some(kv_cache_event::Data::Removed(removed)) => {
                 removed_blocks += removed.block_hashes.len();
             }
@@ -264,27 +267,46 @@ fn apply_stored<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
+    if is_mixed_store(stored) {
+        return;
+    }
     let Some(tier) = stored_tier(stored) else {
         worker_blocks.counters.untracked_tier += 1;
         return;
     };
-    if worker_blocks.sub_block(worker_id, &stored.blocks) {
-        return;
-    }
-    if stored.blocks.iter().any(|block| block.token_ids.is_empty()) {
+    let flat = !stored.content_hashes.is_empty();
+    if (flat && stored.content_hashes.len() != stored.block_hashes.len())
+        || (!flat && stored.blocks.is_empty() && !stored.block_hashes.is_empty())
+        || (!flat && stored.blocks.iter().any(|block| block.token_ids.is_empty()))
+    {
         worker_blocks.counters.tokenless_stores += 1;
         return;
     }
+    if stored.blocks.is_empty() && stored.block_hashes.is_empty() {
+        return;
+    }
+    if worker_blocks.sub_block(worker_id, stored) {
+        return;
+    }
 
-    let seed = namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
     let mut blocks = std::mem::take(&mut worker_blocks.scratch_stored);
     blocks.clear();
-    blocks.extend(
-        stored
-            .blocks
-            .iter()
-            .map(|block| convert_kv_block(block, seed)),
-    );
+    if flat {
+        blocks.extend(stored.block_hashes.iter().zip(&stored.content_hashes).map(
+            |(&seq_hash, &content_hash)| StoredBlock {
+                seq_hash: SequenceHash::from(seq_hash),
+                content_hash: ContentHash(content_hash),
+            },
+        ));
+    } else {
+        let seed = namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
+        blocks.extend(
+            stored
+                .blocks
+                .iter()
+                .map(|block| convert_kv_block(block, seed)),
+        );
+    }
     worker_blocks.note_stored(&blocks, tier);
 
     let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
@@ -363,18 +385,25 @@ fn apply_group_stored<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
+    if is_mixed_store(stored) {
+        return;
+    }
     if stored_tier(stored).is_none() {
         worker_blocks.counters.untracked_tier += 1;
         return;
     }
-    let width = stored
-        .blocks
-        .first()
-        .map_or(0, |block| block.block_size)
-        .max(0);
+    if stored.blocks.is_empty()
+        && !stored.content_hashes.is_empty()
+        && stored.content_hashes.len() != stored.block_hashes.len()
+    {
+        return;
+    }
+    let width = store_width(stored)
+        .and_then(|width| i32::try_from(width).ok())
+        .unwrap_or(0);
     if width > 0 && worker_blocks.block_of_record > 0 && width < worker_blocks.block_of_record {
         worker_blocks.counters.sub_block_stores += 1;
-        worker_blocks.counters.sub_block_blocks += stored.blocks.len() as u64;
+        worker_blocks.counters.sub_block_blocks += stored_len(stored) as u64;
         return;
     }
     let view = worker_blocks.view(indexer, worker_id);
@@ -389,11 +418,20 @@ fn apply_group_stored<I: BlockIndex>(
     for group in (0..u16::BITS).filter(|group| mask & (1 << group) != 0) {
         view.learn(group, kind, width as u32);
     }
-    let hashes: Vec<SequenceHash> = stored
-        .blocks
-        .iter()
-        .map(|block| SequenceHash::from(block.block_hash))
-        .collect();
+    let hashes: Vec<SequenceHash> = if stored.blocks.is_empty() {
+        stored
+            .block_hashes
+            .iter()
+            .copied()
+            .map(SequenceHash::from)
+            .collect()
+    } else {
+        stored
+            .blocks
+            .iter()
+            .map(|block| SequenceHash::from(block.block_hash))
+            .collect()
+    };
     let (placed, unplaced) = view.stored(mask, &hashes);
     worker_blocks.counters.group_stores += 1;
     worker_blocks.counters.group_blocks += placed as u64;
@@ -533,17 +571,49 @@ pub fn indexed_tier(tier: Option<i32>, cache_level: Option<i32>) -> Option<Index
     }
 }
 
+#[inline]
+fn is_mixed_store(stored: &KvBlocksStored) -> bool {
+    !stored.blocks.is_empty()
+        && (!stored.block_hashes.is_empty() || !stored.content_hashes.is_empty())
+}
+
 /// The tier a store's blocks are on, when the index tracks it: the store's `tier`, else its first
 /// block's `cache_level`.
 #[inline]
 pub fn stored_tier(stored: &KvBlocksStored) -> Option<IndexedTier> {
+    if is_mixed_store(stored) {
+        return None;
+    }
     let first_level = stored.blocks.first().and_then(|block| block.cache_level);
     indexed_tier(stored.tier, first_level)
+}
+
+#[inline]
+fn stored_len(stored: &KvBlocksStored) -> usize {
+    if is_mixed_store(stored) {
+        return 0;
+    }
+    if stored.blocks.is_empty() {
+        stored.block_hashes.len()
+    } else {
+        stored.blocks.len()
+    }
 }
 
 /// A width of zero or less is unknown, and names none.
 #[inline]
 pub fn store_width(stored: &KvBlocksStored) -> Option<u32> {
+    if is_mixed_store(stored) {
+        return None;
+    }
+    if stored.blocks.is_empty() {
+        return (!stored.block_hashes.is_empty()
+            && (stored.content_hashes.is_empty()
+                || stored.content_hashes.len() == stored.block_hashes.len())
+            && stored.block_size > 0
+            && i32::try_from(stored.block_size).is_ok())
+        .then_some(stored.block_size);
+    }
     stored
         .blocks
         .first()
@@ -575,6 +645,12 @@ fn foreign(stored: &KvBlocksStored) -> bool {
 /// (hashes only) does not.
 #[inline]
 pub fn tokenful(stored: &KvBlocksStored) -> bool {
+    if is_mixed_store(stored) {
+        return false;
+    }
+    if !stored.content_hashes.is_empty() {
+        return stored.content_hashes.len() == stored.block_hashes.len();
+    }
     !stored.blocks.is_empty()
         && stored
             .blocks
@@ -816,7 +892,7 @@ impl GroupsShown {
         let mut hybrid = false;
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) {
+                if foreign(stored) || is_mixed_store(stored) {
                     continue;
                 }
                 let main = match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
@@ -838,7 +914,7 @@ impl GroupsShown {
         }
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) {
+                if foreign(stored) || is_mixed_store(stored) {
                     continue;
                 }
                 if let (Some(kind), Some(group)) =
@@ -969,12 +1045,8 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         Arc::clone(self.groups.get_or_insert_with(|| indexer.groups(worker_id)))
     }
 
-    fn sub_block(&mut self, worker_id: u32, blocks: &[KvBlock]) -> bool {
-        let Some(width) = blocks
-            .first()
-            .map(|block| block.block_size)
-            .filter(|&width| width > 0)
-        else {
+    fn sub_block(&mut self, worker_id: u32, stored: &KvBlocksStored) -> bool {
+        let Some(width) = store_width(stored).and_then(|width| i32::try_from(width).ok()) else {
             return false;
         };
         if self.record_before_clear > 0 {
@@ -994,7 +1066,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             self.block_of_record = width;
         } else if width < self.block_of_record {
             self.counters.sub_block_stores += 1;
-            self.counters.sub_block_blocks += blocks.len() as u64;
+            self.counters.sub_block_blocks += stored_len(stored) as u64;
             return true;
         }
         false
