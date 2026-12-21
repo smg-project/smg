@@ -1797,6 +1797,23 @@ fn chat_response_and_stream_serialize_matches_derived_serde_events_hr_and_bin() 
             top_logprobs: vec![],
         }]),
     };
+    let logprobs_prod = ChatLogProbs::Detailed {
+        content: Some(vec![ChatLogProbsContent {
+            token: "Hi".into(),
+            logprob: -0.5,
+            bytes: None,
+            top_logprobs: vec![TopLogProb {
+                token: "Hey".into(),
+                logprob: -1.25,
+                bytes: Some(vec![72, 101, 121]),
+            }],
+        }]),
+        refusal: None,
+    };
+    let logprobs_empty = ChatLogProbs::Detailed {
+        content: None,
+        refusal: None,
+    };
 
     let responses = [
         ChatCompletionResponse {
@@ -1840,28 +1857,60 @@ fn chat_response_and_stream_serialize_matches_derived_serde_events_hr_and_bin() 
             object: "chat.completion".into(),
             created: 1_700_000_002,
             model: "m".into(),
-            choices: vec![ChatChoice {
-                index: 0,
-                message: ChatCompletionMessage {
-                    role: "assistant".into(),
-                    content: None,
-                    refusal: Some("nope".into()),
-                    annotations: vec![json!({"url": "https://example.com"})],
-                    tool_calls: Some(vec![ToolCall {
-                        id: "call_1".into(),
-                        tool_type: "function".into(),
-                        function: FunctionCallResponse {
-                            name: "weather".into(),
-                            arguments: Some(r#"{"city":"Boston"}"#.into()),
-                        },
-                    }]),
-                    reasoning_content: Some("think".into()),
+            choices: vec![
+                ChatChoice {
+                    index: 0,
+                    message: ChatCompletionMessage {
+                        role: "assistant".into(),
+                        content: None,
+                        refusal: Some("nope".into()),
+                        annotations: vec![json!({"url": "https://example.com"})],
+                        tool_calls: Some(vec![ToolCall {
+                            id: "call_1".into(),
+                            tool_type: "function".into(),
+                            function: FunctionCallResponse {
+                                name: "weather".into(),
+                                arguments: Some(r#"{"city":"Boston"}"#.into()),
+                            },
+                        }]),
+                        reasoning_content: Some("think".into()),
+                    },
+                    logprobs: Some(logprobs.clone()),
+                    finish_reason: Some("tool_calls".into()),
+                    matched_stop: Some(json!("</s>")),
+                    hidden_states: Some(vec![0.25, -0.5]),
                 },
-                logprobs: Some(logprobs.clone()),
-                finish_reason: Some("tool_calls".into()),
-                matched_stop: Some(json!("</s>")),
-                hidden_states: Some(vec![0.25, -0.5]),
-            }],
+                ChatChoice {
+                    index: 1,
+                    message: ChatCompletionMessage {
+                        role: "assistant".into(),
+                        content: Some("Hi".into()),
+                        refusal: None,
+                        annotations: vec![],
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs_prod.clone()),
+                    finish_reason: Some("stop".into()),
+                    matched_stop: None,
+                    hidden_states: None,
+                },
+                ChatChoice {
+                    index: 2,
+                    message: ChatCompletionMessage {
+                        role: "assistant".into(),
+                        content: Some(String::new()),
+                        refusal: None,
+                        annotations: vec![],
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs_empty.clone()),
+                    finish_reason: Some("stop".into()),
+                    matched_stop: None,
+                    hidden_states: None,
+                },
+            ],
             usage: Some(usage.clone()),
             system_fingerprint: Some("fp_1".into()),
             service_tier: "default".into(),
@@ -1948,18 +1997,44 @@ fn chat_response_and_stream_serialize_matches_derived_serde_events_hr_and_bin() 
             model: "m".into(),
             system_fingerprint: None,
             prompt_text: None,
-            choices: vec![ChatStreamChoice {
-                index: 0,
-                delta: ChatMessageDelta {
-                    role: None,
-                    content: Some("Hi".into()),
-                    tool_calls: None,
-                    reasoning_content: None,
+            choices: vec![
+                ChatStreamChoice {
+                    index: 0,
+                    delta: ChatMessageDelta {
+                        role: None,
+                        content: Some("Hi".into()),
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs_prod),
+                    finish_reason: None,
+                    matched_stop: None,
                 },
-                logprobs: Some(logprobs),
-                finish_reason: None,
-                matched_stop: None,
-            }],
+                ChatStreamChoice {
+                    index: 1,
+                    delta: ChatMessageDelta {
+                        role: None,
+                        content: None,
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs_empty),
+                    finish_reason: None,
+                    matched_stop: None,
+                },
+                ChatStreamChoice {
+                    index: 2,
+                    delta: ChatMessageDelta {
+                        role: None,
+                        content: Some("No".into()),
+                        tool_calls: None,
+                        reasoning_content: None,
+                    },
+                    logprobs: Some(logprobs),
+                    finish_reason: None,
+                    matched_stop: None,
+                },
+            ],
             usage: Some(usage),
         },
     ];
@@ -1973,5 +2048,165 @@ fn chat_response_and_stream_serialize_matches_derived_serde_events_hr_and_bin() 
         for hr in [true, false] {
             assert_eq!(record(chunk, hr), record(&derived, hr), "hr={hr}");
         }
+    }
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn chat_message_direct_by_kind_matches_derived_across_all_roles_and_edges() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use openai_protocol::validated::ValidatedJson;
+    use tokio::runtime::Builder;
+
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let extract = |body: String| {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            req,
+            &(),
+        ))
+    };
+
+    let accepted = [
+        ("m", r#"{"role":"user","content":"hello"}"#),
+        ("m", r#"{"role":"user","content":"hello","name":"u1"}"#),
+        (
+            "m",
+            r#"{"role":"user","content":"hello","name":null,"tools":null}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"user","content":"hello","unknown":1,"unknown":2,"nested":{"a":[1,null]}}"#,
+        ),
+        ("m", r#"{"content":"role last","name":"u2","role":"user"}"#),
+        (
+            "m",
+            r#"{"\u0072ole":"\u0075ser","\u0063ontent":"escaped","\u006eame":"n"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"user","content":[{"type":"text","text":"part"}]}"#,
+        ),
+        ("m", r#"{"role":"system","content":"be brief"}"#),
+        ("m", r#"{"role":"system"}"#),
+        (
+            "m",
+            r#"{"role":"system","name":"sys","content":"x","tools":null}"#,
+        ),
+        (
+            "kimi-k3",
+            r#"{"role":"system","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#,
+        ),
+        (
+            "m",
+            r#"{"tools":7,"role":"system","content":"x","extra":true}"#,
+        ),
+        ("m", r#"{"role":"assistant"}"#),
+        (
+            "m",
+            r#"{"role":"assistant","content":"hi","refusal":null,"name":"a"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","content":null,"audio":{"id":"a1"},"function_call":{"name":"f","arguments":"{}"},"tools":{"k":1}}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","reasoning_content":"why","reasoning":"why"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","reasoning_content":"","reasoning":"why"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}"#,
+        ),
+        ("m", r#"{"role":"tool","content":"ok","tool_call_id":"c1"}"#),
+        (
+            "m",
+            r#"{"tool_call_id":"c1","content":[{"type":"text","text":"p"}],"role":"tool","zz":1}"#,
+        ),
+        ("m", r#"["tool","result","c1"]"#),
+        ("m", r#"{"role":"function","name":"fn1","content":"res"}"#),
+        ("m", r#"{"role":"function","name":"fn1","content":null}"#),
+        ("m", r#"{"role":"function","name":"fn1"}"#),
+        ("m", r#"["function","text","f"]"#),
+        ("m", r#"{"role":"developer","content":"rules","name":"d"}"#),
+        (
+            "kimi-k3",
+            r#"{"role":"developer","content":"","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#,
+        ),
+        ("minimax-m3", r#"{"role":"root","content":"top"}"#),
+        (
+            "minimax-m3",
+            r#"{"role":"root","content":"top","name":"r","current_date":"2026-12-21","current_location":"NYC"}"#,
+        ),
+        (
+            "minimax-m3",
+            r#"{"role":"root","content":"top","current_date":123,"current_location":true}"#,
+        ),
+        ("minimax-m3", r#"["root","r","n"]"#),
+    ];
+
+    for (model, msg) in accepted {
+        let body = format!(r#"{{"model":"{model}","messages":[{msg}]}}"#);
+        let mut derived: ChatCompletionRequest = serde_json::from_str(&body).unwrap();
+        derived.normalize();
+        let direct = extract(body)
+            .unwrap_or_else(|_| panic!("direct read rejected {msg}"))
+            .0;
+        assert_eq!(
+            serde_json::to_value(&direct.messages).unwrap(),
+            serde_json::to_value(&derived.messages).unwrap(),
+            "direct vs derived mismatch for {msg}"
+        );
+    }
+
+    let refused = [
+        r#"{"role":"nobody","content":"x"}"#,
+        r#"{"content":"x","role":"nobody"}"#,
+        r#"{"content":"x"}"#,
+        "{}",
+        r#"{"role":1,"content":"x"}"#,
+        r#"{"role":null,"content":"x"}"#,
+        r#"{"role":"user"}"#,
+        r#"{"role":"user","content":5}"#,
+        r#"{"role":"user","content":"a","content":"b"}"#,
+        r#"{"role":"user","name":null,"name":null,"content":"a"}"#,
+        r#"{"role":"user","tools":null,"tools":null,"content":"a"}"#,
+        r#"{"role":"user","role":"user","content":"x"}"#,
+        r#"{"content":"x","role":"user","role":"user"}"#,
+        r#"{"role":"system","content":"a","content":"b"}"#,
+        r#"{"role":"system","name":null,"name":null}"#,
+        r#"{"role":"system","tools":null,"tools":null}"#,
+        r#"{"role":"developer"}"#,
+        r#"{"role":"developer","content":"a","content":"b"}"#,
+        r#"{"role":"assistant","reasoning":"a","reasoning_content":"b"}"#,
+        r#"{"role":"assistant","content":null,"content":null}"#,
+        r#"{"role":"tool","content":"x"}"#,
+        r#"{"role":"tool","tool_call_id":"c1"}"#,
+        r#"{"role":"tool","content":"a","content":"b","tool_call_id":"c1"}"#,
+        r#"{"role":"function","content":"x"}"#,
+        r#"{"role":"root"}"#,
+        r#"["user","x"]"#,
+        r#"["system","x"]"#,
+        r#"["assistant","x"]"#,
+        r#"["developer","x"]"#,
+        r#"["tool","only_one"]"#,
+        r#"["tool","a","b","extra"]"#,
+    ];
+
+    for msg in refused {
+        let body = format!(r#"{{"model":"m","messages":[{msg}]}}"#);
+        assert!(
+            serde_json::from_str::<ChatCompletionRequest>(&body).is_err(),
+            "derived unexpectedly accepted {msg}"
+        );
+        assert!(extract(body).is_err(), "direct unexpectedly accepted {msg}");
     }
 }
