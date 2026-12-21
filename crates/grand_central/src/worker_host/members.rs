@@ -11,6 +11,8 @@ use std::sync::{
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
 use smg_worker::runtime::PoolRoutingSummary;
+#[cfg(feature = "controller")]
+use smg_worker::UNKNOWN_MODEL_ID;
 use smg_worker::{
     identity::basic::Worker,
     registry::{Generation, PublishedModelAlias},
@@ -65,7 +67,7 @@ impl Generation for Members {
         let this = Self::uninitialized(members);
         #[cfg(feature = "in-process")]
         if let Some(stated) = staged_for(&this.members) {
-            this.init_staged(&stated);
+            this.init_staged(&stated, false);
         }
         this
     }
@@ -76,9 +78,9 @@ impl Generation for Members {
     ) -> Option<Self> {
         let this = Self::uninitialized(Arc::clone(members));
         #[cfg(feature = "controller")]
-        if CARRY_RINGS.with(|c| !c.borrow().is_empty()) {
+        if CARRY_RINGS.with(|c| !c.borrow().0.is_empty()) {
             if let Some(stated) = staged_for(&this.members) {
-                this.init_staged(&stated);
+                this.init_staged(&stated, true);
             }
         }
         Some(this)
@@ -114,8 +116,15 @@ pub(super) struct Staged {
     unstated: u64,
 }
 
+/// Carry from a larger ring off-thread only when the target spans at least 1/4 of it.
+#[cfg(feature = "controller")]
+pub(super) const CARRY_MAX_RATIO: usize = 4;
+
 #[cfg(feature = "controller")]
 pub(super) type CarriedRings = FxHashMap<(usize, u64), Vec<Arc<MembersRing>>>;
+
+#[cfg(feature = "controller")]
+type StagedCarry = (CarriedRings, Option<Weak<MembersRing>>);
 
 #[cfg(feature = "controller")]
 pub(super) fn find_carried(
@@ -130,25 +139,25 @@ pub(super) fn find_carried(
 #[cfg(feature = "controller")]
 pub(super) fn insert_carried(rings: &mut CarriedRings, ring: Arc<MembersRing>) {
     let b = rings.entry(ring.key()).or_default();
-    let has = b
+    if !b
         .iter()
-        .any(|k| Arc::ptr_eq(k, &ring) || k.same_ring(&ring));
-    if !has {
+        .any(|k| Arc::ptr_eq(k, &ring) || k.same_ring(&ring))
+    {
         b.push(ring);
     }
 }
 
 #[cfg(feature = "controller")]
 thread_local! {
-    static CARRY_RINGS: RefCell<CarriedRings> = RefCell::new(CarriedRings::default());
+    static CARRY_RINGS: RefCell<StagedCarry> = RefCell::new(StagedCarry::default());
 }
 
 #[cfg(feature = "controller")]
-pub(super) struct CarryRingsGuard(CarriedRings);
+pub(super) struct CarryRingsGuard(StagedCarry);
 
 #[cfg(feature = "controller")]
 pub(super) fn carry_rings(rings: CarriedRings) -> CarryRingsGuard {
-    CarryRingsGuard(CARRY_RINGS.with(|c| c.replace(rings)))
+    CarryRingsGuard(CARRY_RINGS.with(|c| c.replace((rings, None))))
 }
 
 #[cfg(feature = "controller")]
@@ -313,23 +322,37 @@ impl Members {
         &self.cut_or_init(state).reach[place(role)]
     }
 
-    fn init_staged(&self, stated: &[Option<Stated>]) {
+    fn init_staged(&self, stated: &[Option<Stated>], fleet: bool) {
         let by_role = self.with_cells(self.cut(stated));
+        #[cfg(not(feature = "controller"))]
+        let _ = fleet;
         #[cfg(feature = "controller")]
         CARRY_RINGS.with(|slot| {
-            let mut rings = slot.borrow_mut();
-            if !rings.is_empty() {
-                let lists = std::array::from_fn(|at| by_role.lent(at));
-                let key = MembersRing::lists_key(&lists);
-                if key.0 > 0 {
-                    let ring = find_carried(&rings, key, &lists).unwrap_or_else(|| {
-                        let ring = Arc::new(MembersRing::over(lists.into_iter(), None));
-                        insert_carried(&mut rings, Arc::clone(&ring));
-                        ring
-                    });
-                    let _ = by_role.cut.ring.set(ring);
-                }
+            let (rings, last) = &mut *slot.borrow_mut();
+            if rings.is_empty() {
+                return;
             }
+            let lists = std::array::from_fn(|at| by_role.lent(at));
+            let key = MembersRing::lists_key(&lists);
+            if key.0 == 0 {
+                return;
+            }
+            let untagged = |w: &Arc<dyn Worker>| {
+                w.model_id() == UNKNOWN_MODEL_ID && !w.any_model(&mut |c| c.id != UNKNOWN_MODEL_ID)
+            };
+            let ring = if let Some(hit) = find_carried(rings, key, &lists) {
+                hit
+            } else if !fleet && self.members.iter().all(untagged) {
+                return;
+            } else {
+                let prev = last.as_ref().and_then(Weak::upgrade);
+                let max = key.0.saturating_mul(CARRY_MAX_RATIO);
+                let before = prev.as_ref().filter(|r| r.worker_count() <= max);
+                let ring = MembersRing::carry_or_over(lists, before);
+                *last = Some(Arc::downgrade(&ring));
+                ring
+            };
+            let _ = by_role.cut.ring.set(ring);
         });
         let _ = self.by_role.set(by_role);
     }
@@ -366,10 +389,15 @@ impl Members {
     }
 
     #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn ring_weak(&self) -> Option<Weak<dyn std::any::Any + Send + Sync>> {
+        let ring =
+            Arc::clone(self.by_role.get()?.cut.ring.get()?) as Arc<dyn std::any::Any + Send + Sync>;
+        Some(Arc::downgrade(&ring))
+    }
+
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn has_ring(&self) -> bool {
-        self.by_role
-            .get()
-            .is_some_and(|r| r.cut.ring.get().is_some())
+        self.ring_weak().is_some()
     }
 
     /// Check the count in every build. A short zip would silently omit workers.

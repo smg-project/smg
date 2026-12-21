@@ -37,7 +37,9 @@ use tracing::warn;
 #[cfg(feature = "in-process")]
 use super::found::{left_to_object, lends_images};
 #[cfg(feature = "controller")]
-use super::members::{carry_rings, find_carried, insert_carried, CarriedRings, CarryRingsGuard};
+use super::members::{
+    carry_rings, find_carried, insert_carried, CarriedRings, CarryRingsGuard, CARRY_MAX_RATIO,
+};
 #[cfg(feature = "in-process")]
 use super::members::{
     enter_staged, EncodeColumns, Members, MembersRing, Staged, StagedGuard, Stated,
@@ -1180,9 +1182,6 @@ impl Objects<Members> {
 
 #[cfg(feature = "controller")]
 impl Objects<Members> {
-    /// Carry from the fleet ring off-thread only when a model spans at least 1/4 of the fleet.
-    const FLEET_CARRY_MAX_RATIO: usize = 4;
-
     pub(crate) fn turn<R>(&self, pass: impl FnOnce() -> R) -> R {
         let _turn = self.turn.lock();
         pass()
@@ -1238,7 +1237,7 @@ impl Objects<Members> {
                     hit.or_else(|| is_fleet.then(|| r.first()).flatten())
                         .map(|(_, ring)| Arc::clone(ring))
                 };
-                let max = key.0.saturating_mul(Self::FLEET_CARRY_MAX_RATIO);
+                let max = key.0.saturating_mul(CARRY_MAX_RATIO);
                 let before = prev
                     .as_ref()
                     .or_else(|| fleet.filter(|f| f.worker_count() <= max));

@@ -792,10 +792,12 @@ fn overload_switch_flip_warms_newly_indexed_refreshed_model_cards() {
         true
     });
     assert_eq!(laid, 4);
+    let seen = seen_added.lock();
     assert!(
-        seen_added.lock().len() >= 2,
-        "observed intermediate refreshed model generations during flip"
+        seen.contains(&1) && seen.contains(&2),
+        "must observe both 1-worker intermediate and 2-worker final refreshed generations: {seen:?}"
     );
+    drop(seen);
 
     let added = model_gen(&holder, "added");
     let added2 = model_gen(&holder, "added2");
@@ -943,5 +945,174 @@ fn cold_reload_shares_rings_across_same_membership_cards_and_carries_large_subse
         almost_hashed,
         10 + 1,
         "9-of-10 subset reuses fleet points with zero extra worker hashes"
+    );
+}
+
+#[test]
+fn overload_switch_flip_drops_superseded_refreshed_rings_and_hashes_linearly() {
+    let (store, holder, door) = stating();
+    let ids = register_on(&store, &holder, "w", MODEL, 8);
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+
+    let registry = holder.registry();
+    let card = openai_protocol::model_card::ModelCard::new;
+    for i in 0..6 {
+        let object = registry
+            .get_id_by_url(&format!("http://w{i}:8000"))
+            .expect("registered object");
+        let worker = registry.get(&object).expect("registered worker");
+        assert!(registry.refresh_models(&worker, vec![card(MODEL), card("added"), card("added2")]));
+    }
+
+    let _ = Objects::<Members>::take_ring_counts();
+    let observed: parking_lot::Mutex<
+        Vec<(usize, std::sync::Weak<dyn std::any::Any + Send + Sync>)>,
+    > = parking_lot::Mutex::new(Vec::new());
+    let retained_mid_flip = parking_lot::Mutex::new(Vec::new());
+    let laid = holder.state_overload_switch(&store, false, &|| {
+        if let Some(added) = registry.model_generation("added") {
+            let added2 = model_gen(&holder, "added2");
+            assert!(added.has_ring() && added2.has_ring());
+            assert!(
+                ptr::eq(holder.ring(&added, "added"), holder.ring(&added2, "added2")),
+                "sibling refreshed models must share one ring at every intermediate size"
+            );
+            let len = added.members().len();
+            let mut seen = observed.lock();
+            for (prev_len, prev_weak) in seen.iter() {
+                if *prev_len < len && prev_weak.upgrade().is_some() {
+                    retained_mid_flip.lock().push((*prev_len, len));
+                }
+            }
+            if !seen.iter().any(|(seen_len, _)| *seen_len == len) {
+                seen.push((len, added.ring_weak().expect("warm ring")));
+            }
+        }
+        true
+    });
+    assert_eq!(laid, 8);
+    let [_, hashed, _] = Objects::<Members>::take_ring_counts();
+
+    let mut sizes: Vec<usize> = observed.lock().iter().map(|(len, _)| *len).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, vec![1, 2, 3, 4, 5, 6]);
+    assert!(
+        retained_mid_flip.lock().is_empty(),
+        "superseded intermediate rings must drop before flip completes: {:?}",
+        *retained_mid_flip.lock()
+    );
+    assert_eq!(
+        hashed, 6,
+        "progressive 6-worker refreshed card must hash each new worker once, not quadratically"
+    );
+
+    let added = model_gen(&holder, "added");
+    let added2 = model_gen(&holder, "added2");
+    assert_eq!(added.members().len(), 6);
+    assert!(added.has_ring() && added2.has_ring());
+    assert!(ptr::eq(
+        holder.ring(&added, "added"),
+        holder.ring(&added2, "added2"),
+    ));
+    let _ = Objects::<Members>::take_ring_counts();
+    let walked = walk_ids(holder.ring(&added, "added"), 0);
+    let [carried, final_hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!((carried, final_hashed), (0, 0));
+    assert_eq!(walked.len(), 6);
+    for id in &ids[..6] {
+        assert!(walked.contains(id));
+    }
+}
+
+#[test]
+fn overload_switch_flip_in_mixed_untagged_and_tagged_fleet_skips_unknown_ring() {
+    let write_untagged = |store: &MemoryStore, holder: &Objects<Members>, name: &str| {
+        let key = format!("http://{name}:8000");
+        written_ready(
+            store,
+            holder,
+            WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                models: Vec::new(),
+                dp_size: 1,
+                max_running: Some(4),
+                ..WorkerFacts::default()
+            },
+        )
+    };
+
+    let (store, holder, door) = stating();
+    register_on(&store, &holder, "tagged", MODEL, 4);
+    for i in 0..4 {
+        write_untagged(&store, &holder, &format!("untagged{i}"));
+    }
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+
+    let registry = holder.registry();
+    let fleet_before = holder.ring(&registry.global_generation(), UNKNOWN_MODEL_ID) as *const _;
+    let model_before = holder.ring(&model_gen(&holder, MODEL), MODEL) as *const _;
+    let _ = Objects::<Members>::take_ring_counts();
+    let laid = holder.state_overload_switch(&store, false, &|| true);
+    assert_eq!(laid, 8);
+    let [carried, hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        (carried, hashed),
+        (0, 0),
+        "mixed-fleet overload flip must not hash or build the unread unknown model-index ring"
+    );
+    let fleet_after = registry.global_generation();
+    let model_after = model_gen(&holder, MODEL);
+    assert!(fleet_after.has_ring() && model_after.has_ring());
+    assert!(ptr::eq(
+        holder.ring(&fleet_after, UNKNOWN_MODEL_ID),
+        fleet_before
+    ));
+    assert!(ptr::eq(holder.ring(&model_after, MODEL), model_before));
+    assert!(
+        !registry
+            .model_generation(UNKNOWN_MODEL_ID)
+            .expect("unknown model-index entry exists")
+            .has_ring(),
+        "unread unknown model-index generation stays cold during mixed-fleet overload flip"
+    );
+
+    let (all_untagged_store, all_untagged_holder, all_untagged_door) = stating();
+    for i in 0..2 {
+        write_untagged(&all_untagged_store, &all_untagged_holder, &format!("u{i}"));
+    }
+    yaml(&all_untagged_door, CONSISTENT_HASHING).expect("all-untagged consistent_hashing applies");
+    let u_reg = all_untagged_holder.registry();
+    let u_before =
+        all_untagged_holder.ring(&u_reg.global_generation(), UNKNOWN_MODEL_ID) as *const _;
+    let _ = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        all_untagged_holder.state_overload_switch(&all_untagged_store, false, &|| true),
+        2
+    );
+    assert_eq!(Objects::<Members>::take_ring_counts()[..2], [0, 0]);
+    let u_after = u_reg.global_generation();
+    assert!(u_after.has_ring());
+    assert!(ptr::eq(
+        all_untagged_holder.ring(&u_after, UNKNOWN_MODEL_ID),
+        u_before
+    ));
+
+    let card = openai_protocol::model_card::ModelCard::new;
+    let obj = registry
+        .get_id_by_url("http://untagged0:8000")
+        .expect("untagged0");
+    let worker = registry.get(&obj).expect("worker");
+    assert!(registry.refresh_models(
+        &worker,
+        vec![card(UNKNOWN_MODEL_ID), card("added_after_unknown")]
+    ));
+    assert_eq!(holder.state_overload_switch(&store, true, &|| true), 8);
+    assert!(
+        model_gen(&holder, "added_after_unknown").has_ring(),
+        "named model card behind an unknown primary card must still be warmed during flip"
     );
 }
