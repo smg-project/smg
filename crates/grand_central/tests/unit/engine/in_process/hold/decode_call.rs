@@ -376,7 +376,8 @@ async fn a_decode_call_wakes_a_ticket_filed_under_a_late_mark() {
 }
 
 #[tokio::test]
-async fn a_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_document() {
+async fn a_decode_call_between_an_applys_two_stores_keeps_a_waiting_ticket_pending_until_capacity_frees(
+) {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut doc1 = holding(presets.clone(), 1, load_limits(2), 8);
     doc1.plans.pd_pair.decode = DecodePick::AfterPrefill;
@@ -421,8 +422,180 @@ async fn a_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_
     let mut noop_cx = Context::from_waker(Waker::noop());
     assert_eq!(
         turn.as_mut().poll(&mut noop_cx),
+        Poll::Pending,
+        "same-worker decode call must convert gen-3 booking in place and keep ticket pending while decoder is full"
+    );
+    let still_held = engine.place(&PlaceRequest {
+        ticket: Some(ticket),
+        ..sides.request(true)
+    });
+    assert!(
+        matches!(still_held, Err(Unplaced::Held(again)) if again.id == ticket.id),
+        "waiting ticket must stay held while both original pairs remain live"
+    );
+
+    drop(pair_a);
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
         Poll::Ready(Turn::Now),
-        "accepted decode call must read the cell and wake the newer document's ticket"
+        "waiting ticket wakes once capacity actually opens"
+    );
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("granted turn places");
+    drop((placed, pair_b));
+    assert_eq!(kept_records(engine), 0);
+}
+
+#[tokio::test]
+async fn a_direct_decode_call_between_an_applys_two_stores_keeps_a_waiting_ticket_pending_until_capacity_frees(
+) {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut doc1 = holding(presets.clone(), 1, load_limits(2), 8);
+    doc1.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let mut doc2 = holding(presets, 3, load_limits(2), 8);
+    doc2.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = hosted(&doc1);
+
+    let standing = engine.in_force().applied;
+    assert_eq!(engine.in_force().spec.generation(), 1);
+    engine.apply(validated(&doc2)).expect("gen 3 applies");
+    let next = engine.applied.swap(standing, Ordering::Release);
+    assert_eq!(
+        engine.in_force().spec.generation(),
+        1,
+        "test thread keeps gen 1 between apply's two stores"
+    );
+
+    let sides = single_pair_sides();
+    let now = Instant::now();
+    let mut base_req = stated();
+    base_req.facts.priority = -100;
+    base_req.facts.phase = Phase::Prefill;
+    base_req.constraints.decode_later = true;
+    let (pair_a, mut pair_b, ticket) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert_eq!(engine.in_force().spec.generation(), 3);
+                let pair_a = engine.place(&sides.request(true)).expect("pair_a fits");
+                let asks = Asks {
+                    members: WorkerLists::Pair(sides.lists()),
+                    ..Asks::of(base_req, None)
+                };
+                let mut pair_b = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &asks, now)
+                    .expect("pair_b fits");
+                pair_b.dispatched(now);
+                let Err(Unplaced::Held(ticket)) = engine.place(&sides.request(true)) else {
+                    panic!("gen 3 decode worker is full");
+                };
+                (pair_a, pair_b, ticket)
+            })
+            .join()
+            .expect("gen 3 placement thread")
+    });
+
+    assert_eq!(engine.in_force().spec.generation(), 1);
+    let asks = Asks {
+        members: WorkerLists::Pair(sides.lists()),
+        ..Asks::of(base_req, None)
+    };
+    let outcome = pair_b.decide_decode_under(&asks, now);
+    engine.applied.store(next, Ordering::Release);
+    assert!(outcome.is_ok(), "direct decode call succeeds: {outcome:?}");
+    assert!(!pair_b.decode_chosen());
+
+    let mut turn = pin!(engine.turn(ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Pending,
+        "direct same-worker decode call must convert gen-3 booking in place and keep ticket pending while decoder is full"
+    );
+    let still_held = engine.place(&PlaceRequest {
+        ticket: Some(ticket),
+        ..sides.request(true)
+    });
+    assert!(
+        matches!(still_held, Err(Unplaced::Held(again)) if again.id == ticket.id),
+        "waiting ticket must stay held while both original pairs remain live"
+    );
+
+    drop(pair_a);
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "waiting ticket wakes once capacity actually opens"
+    );
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("granted turn places");
+    drop((placed, pair_b));
+    assert_eq!(kept_records(engine), 0);
+}
+
+#[tokio::test]
+async fn a_cross_worker_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_document(
+) {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut doc1 = holding(presets.clone(), 1, load_limits(1), 8);
+    doc1.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let mut doc2 = holding(presets, 3, load_limits(1), 8);
+    doc2.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = hosted(&doc1);
+
+    let standing = engine.in_force().applied;
+    assert_eq!(engine.in_force().spec.generation(), 1);
+    engine.apply(validated(&doc2)).expect("gen 3 applies");
+    let next = engine.applied.swap(standing, Ordering::Release);
+    assert_eq!(
+        engine.in_force().spec.generation(),
+        1,
+        "test thread keeps gen 1 between apply's two stores"
+    );
+
+    let sides = Sides::two();
+    let (pair_a, mut pair_b, chosen, ticket) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert_eq!(engine.in_force().spec.generation(), 3);
+                let pair_a = engine.place(&sides.request(true)).expect("pair_a fits");
+                let first_is_zero = stood(engine).0[1][0] == 1.0;
+                let second_idx = usize::from(first_is_zero);
+                let mut pair_b = engine.place(&sides.request(true)).expect("pair_b fits");
+                pair_b.sent(Side::Prefill);
+                let chosen = worker_id(sides.published[1].workers()[second_idx].as_ref());
+                let Err(Unplaced::Held(ticket)) = engine.place(&sides.request(true)) else {
+                    panic!("gen 3 decode workers are full");
+                };
+                (pair_a, pair_b, chosen, ticket)
+            })
+            .join()
+            .expect("gen 3 placement thread")
+    });
+
+    assert_eq!(engine.in_force().spec.generation(), 1);
+    let tried = [chosen];
+    let pick_other = PlaceRequest {
+        tried: &tried,
+        ..sides.request(true)
+    };
+    let outcome = pair_b.decode_again(&pick_other);
+    engine.applied.store(next, Ordering::Release);
+    assert_eq!(outcome, Ok(()));
+    assert!(!pair_b.decode_chosen());
+
+    let mut turn = pin!(engine.turn(ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "cross-worker decode call freeing its booked decoder must wake the newer document's ticket"
     );
     let placed = engine
         .place(&PlaceRequest {
@@ -431,6 +604,7 @@ async fn a_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_
         })
         .expect("granted turn places");
     drop((placed, pair_a, pair_b));
+    assert_eq!(kept_records(engine), 0);
 }
 
 fn single_pair_sides() -> Sides {
@@ -768,8 +942,7 @@ fn a_rejected_same_worker_decode_retry_does_not_double_count_under_concurrent_sw
 }
 
 #[test]
-fn a_cross_worker_rejected_decode_retry_keeps_its_standing_slot_across_concurrent_sweep_and_place()
-{
+fn a_cross_worker_rejected_decode_retry_keeps_its_standing_slot_across_concurrent_sweep() {
     let engine = hosted(&later_with_limit(1));
     let sides = Sides::two();
     let first = engine.place(&sides.request(true)).expect("first pair");
@@ -795,11 +968,6 @@ fn a_cross_worker_rejected_decode_retry_keeps_its_standing_slot_across_concurren
             !turned(),
             "concurrent sweep during cross-worker walk must not grant waiting ticket"
         );
-        let rival = engine.place(&sides.request(true));
-        let Err(Unplaced::Held(extra)) = rival else {
-            panic!("concurrent placement during cross-worker walk must not steal standing slot");
-        };
-        engine.give_up(extra, ReleaseReason::Abandoned);
         false
     };
     let unsendable = PlaceRequest {
@@ -809,6 +977,52 @@ fn a_cross_worker_rejected_decode_retry_keeps_its_standing_slot_across_concurren
     };
     assert_eq!(second.decode_again(&unsendable), Err(Unplaced::NoWorkers));
     assert!(checked.get(), "walk ran the rejection callback");
+    assert!(second.decode_chosen());
+    assert!(!turned());
+    assert_eq!(held(engine).1, 2);
+
+    drop(second);
+    assert!(turned());
+    let third = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("woken ticket places once capacity is truly free");
+    drop((first, third));
+    assert_eq!(kept_records(engine), 0);
+}
+
+#[test]
+fn a_cross_worker_rejected_decode_retry_keeps_its_standing_slot_against_concurrent_place() {
+    let engine = hosted(&later_with_limit(1));
+    let sides = Sides::two();
+    let first = engine.place(&sides.request(true)).expect("first pair");
+    let first_is_zero = stood(engine).0[1][0] == 1.0;
+    let second_idx = usize::from(first_is_zero);
+    let mut second = engine.place(&sides.request(true)).expect("second pair");
+    second.sent(Side::Prefill);
+    assert_eq!(stood(engine).0[1], [1.0, 1.0], "both decodes full");
+
+    let chosen = worker_id(sides.published[1].workers()[second_idx].as_ref());
+    let tried = [chosen];
+    let filed = Cell::new(None);
+    let rejects = |_: &dyn Worker| {
+        let rival = engine.place(&sides.request(true));
+        let Err(Unplaced::Held(ticket)) = rival else {
+            panic!("concurrent placement with no prior waiter must not steal standing slot");
+        };
+        filed.set(Some(ticket));
+        false
+    };
+    let unsendable = PlaceRequest {
+        tried: &tried,
+        admits: Some(&rejects),
+        ..sides.request(true)
+    };
+    assert_eq!(second.decode_again(&unsendable), Err(Unplaced::NoWorkers));
+    let ticket = filed.get().expect("walk ran rival placement");
+    let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST | DECODES);
     assert!(second.decode_chosen());
     assert!(!turned());
     assert_eq!(held(engine).1, 2);

@@ -478,9 +478,8 @@ const SHARDS: usize = 16;
 
 /// One request whose part stands on the workers that its placing call
 /// picked: the member it stands on in each pool, the pools where it still
-/// stands, whether its decodes' part stands on to the decode's send
-/// ([`Admitted::books_to_send`]), and whether a decode call issued the
-/// side ([`Bookings::asked_by_call`]).
+/// stands, and whether its decodes' part stands on to the decode's send
+/// ([`Admitted::books_to_send`]).
 #[derive(Debug)]
 struct Booking {
     /// `None` where no load limit counts the picked worker there, and where the part was never put
@@ -492,9 +491,6 @@ struct Booking {
     left: i64,
     pools: u8,
     to_send: bool,
-    /// A decode call issued the pair's decode, and no other word of the
-    /// pair came since but a release of that side alone.
-    asked: bool,
     /// State of this single booking's `sent.in_flight` unsent unit once a
     /// primary `Placed::guard` or `Placed::ahead` transfers it to `worker.load()`.
     in_flight: Option<super::UnsentInFlight>,
@@ -599,7 +595,6 @@ impl Booking {
             pools,
             part: self.part,
             left: self.left,
-            asked: false,
             to_send: false,
             in_flight,
         }
@@ -943,7 +938,6 @@ impl Admitted {
             left,
             pools,
             to_send: false,
-            asked: false,
             in_flight: None,
         };
         let senders = self.senders.load();
@@ -983,7 +977,7 @@ impl Admitted {
     pub(crate) fn sent_booked(
         &self,
         (generation, key): BookingKey,
-        (pool, keep): (u8, bool),
+        pool: u8,
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
     ) -> bool {
@@ -1001,9 +995,8 @@ impl Admitted {
             return false;
         };
         let booking = record.get_mut();
-        booking.asked = keep;
         let beside = |member: &Arc<Since>| self.sent_beside(went, sent.0, sent.1, member);
-        let mut booking = if booking.pools & !pool == 0 && !keep {
+        let mut booking = if booking.pools & !pool == 0 {
             record.remove()
         } else {
             booking.split_pool(pool)
@@ -1049,7 +1042,6 @@ impl Admitted {
         };
         let booking = record.get_mut();
         booking.ends_without_rejudge(pools);
-        booking.asked = false;
         if booking.pools == 0 {
             record.remove();
         }
@@ -1057,30 +1049,20 @@ impl Admitted {
 }
 
 impl Bookings {
-    pub(crate) fn unbook(&self, key: Key, pools: u8) {
-        self.end(key, pools, false);
-    }
-
-    /// [`Self::unbook`], by a word that is the release of the decode alone
-    /// where `released`: an `asked` record stays until a non-decode-release
-    /// word (such as the prefill's end), so no record outlives its pair.
-    ///
     /// The record is found once ([`Standing::record_of`]): the entry that
     /// reads it takes it out. Read by one find and removed by a second,
     /// the end of a booking hashed its key and probed the map twice.
-    fn end(&self, key: Key, pools: u8, released: bool) {
+    pub(crate) fn unbook(&self, key: Key, pools: u8) {
         let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return;
         };
         let booking = record.get_mut();
-        let asked = booking.asked && released;
-        if booking.pools & !pools == 0 && !asked {
+        if booking.pools & !pools == 0 {
             let mut booking = record.remove();
             drop(kept);
             booking.ends(pools);
         } else {
-            booking.asked = asked;
             let ending = booking.take_ending(pools);
             drop(kept);
             ending.unpick();
@@ -1116,19 +1098,13 @@ impl Bookings {
     /// count of sends took the side at that issue where its stages hear
     /// of it: its part leaves the decodes' load limits. A side `kept` from the
     /// profile books on to its send ([`Admitted::books_to_send`]).
-    /// One lock, the one this word took before it kept the record.
     pub(in crate::engine) fn asked_by_call(&self, key: Key, kept: bool) {
-        let mut records = self.of(key).lock();
-        let Some(booking) = records.booked.get_mut(&key) else {
-            return;
-        };
-        booking.asked = true;
         if kept {
-            booking.to_send = true;
+            if let Some(booking) = self.of(key).lock().booked.get_mut(&key) {
+                booking.to_send = true;
+            }
         } else {
-            let ending = booking.take_ending(DECODES);
-            drop(records);
-            ending.unpick();
+            self.unbook(key, DECODES);
         }
     }
 
@@ -1136,8 +1112,7 @@ impl Bookings {
     #[inline(never)]
     pub(in crate::engine) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(key) = booked(held.decision, held.lease) {
-            // A release that ends the prefill is the pair's last word.
-            self.end(key, pools, pools & FIRST == 0);
+            self.unbook(key, pools);
         }
     }
 
@@ -1155,14 +1130,12 @@ impl Bookings {
             return;
         };
         // The record's one lock holds the read of a part that stays and
-        // the end of one that leaves. The prefill's end is no release of
-        // the decode: a call's wait ends here.
+        // the end of one that leaves.
         let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return;
         };
         let booking = record.get_mut();
-        booking.asked = false;
         if booking.to_send && booking.pools & DECODES != 0 {
             return;
         }

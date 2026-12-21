@@ -104,7 +104,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         };
         let moved = admitted.sent_booked(
             (0, Key::Seed(1)),
-            (FIRST, false),
+            FIRST,
             (room.ids[0], 0),
             (sent, Some(held)),
         );

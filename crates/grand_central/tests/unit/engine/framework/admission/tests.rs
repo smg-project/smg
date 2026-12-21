@@ -1923,14 +1923,14 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
         [[1.0], [0.0]],
         "the pick stands on its own admission's member"
     );
-    assert!(admitted.sent_booked((0, key), (FIRST, false), (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((0, key), FIRST, (ids[0], 0), (part, None)));
     assert_eq!(
         loads(),
         [[1.0], [1.0]],
         "the other admission's member takes the send"
     );
     assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
-    assert!(admitted.sent_booked((0, key), (FIRST, false), (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((0, key), FIRST, (ids[0], 0), (part, None)));
     assert_eq!(loads(), [[2.0], [2.0]], "both memberships predate the pick");
     admitted.sent(ids[0], 0, part);
     assert_eq!(loads(), [[3.0], [3.0]], "an unbooked send reaches both");

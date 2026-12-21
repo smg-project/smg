@@ -853,6 +853,17 @@ impl InProcess {
         AtEntry(kept.unwrap_or_else(|_| self.read_anew()))
     }
 
+    /// Falls back to the live cell when `generation` is ahead of the cached entry.
+    #[inline(always)]
+    pub(in crate::engine) fn in_force_for(&self, generation: u64) -> AtEntry {
+        let doc = self.in_force();
+        if generation > doc.spec.generation() {
+            AtEntry(self.read_anew())
+        } else {
+            doc
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn read_anew(&self) -> Rc<Kept> {

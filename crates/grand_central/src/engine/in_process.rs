@@ -2554,7 +2554,8 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        self.decode_decided::<false>(&self.in_force(), maker, (held, None), now)
+        let doc = self.in_force_for(held.lease.generation);
+        self.decode_decided::<false>(&doc, maker, (held, None), now)
     }
 }
 

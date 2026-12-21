@@ -75,7 +75,7 @@ impl InProcess {
             let mut used = None;
             let answer = match named {
                 None => {
-                    let doc = door.in_force();
+                    let doc = door.in_force_for(lease.lease.generation);
                     let answer = door.decode_decided::<true>(&doc, &made, held, now)?;
                     used = Some((doc, None));
                     answer
@@ -166,7 +166,7 @@ impl InProcess {
         now: Instant,
         used: &mut Option<(AtEntry, Option<u32>)>,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        let document = self.in_force();
+        let document = self.in_force_for(held.0.lease.generation);
         let engine = document.spec.engine();
         let binding = match engine.binding_position(request.model, request.phase()) {
             None if engine.names_any() && engine.matches_requests() => {
