@@ -1624,6 +1624,7 @@ fn a_shared_stream_isolates_rank_restarts_and_routes_unranked_to_rank_zero() {
             RankTarget {
                 worker_id: sim.worker,
                 worker_url: "grpc://w1:9000".to_string(),
+                worker: None,
                 index: WorkerIndexState::default(),
             },
         ),
@@ -1632,6 +1633,7 @@ fn a_shared_stream_isolates_rank_restarts_and_routes_unranked_to_rank_zero() {
             RankTarget {
                 worker_id: rank1_id,
                 worker_url: rank1_url.to_string(),
+                worker: None,
                 index: WorkerIndexState::default(),
             },
         ),
@@ -1714,6 +1716,7 @@ fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_ur
                 RankTarget {
                     worker_id: sim.worker,
                     worker_url: "grpc://w1:9000".to_string(),
+                    worker: None,
                     index: WorkerIndexState::default(),
                 },
             ),
@@ -1722,6 +1725,7 @@ fn a_shared_stream_records_sibling_stale_replay_and_resync_metrics_on_sibling_ur
                 RankTarget {
                     worker_id: rank1_id,
                     worker_url: rank1_url.to_string(),
+                    worker: None,
                     index: WorkerIndexState::default(),
                 },
             ),
