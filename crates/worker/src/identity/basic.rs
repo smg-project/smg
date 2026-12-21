@@ -1227,7 +1227,7 @@ impl BasicWorker {
         drop((breaker, guard));
         if transitioned
             || (state != CircuitState::Open
-                && rt.published_state() & BREAKER_OPEN_BIT != 0
+                && rt.published_state() & (BREAKER_OPEN_BIT | STALE_BIT) != 0
                 && !self.superseded.load(Ordering::Acquire))
         {
             self.publish_state_under(rt, false);
@@ -1253,6 +1253,16 @@ impl BasicWorker {
     }
 
     fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
+        self.publish_state_locked_with(rt, forget_previous, || {})
+    }
+
+    #[inline(always)]
+    fn publish_state_locked_with(
+        &self,
+        rt: &WorkerRuntime,
+        forget_previous: bool,
+        mut on_snapshot: impl FnMut(),
+    ) -> bool {
         if self.superseded.load(Ordering::Acquire) {
             return rt
                 .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
@@ -1261,9 +1271,25 @@ impl BasicWorker {
         if forget_previous {
             let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
-        let status = rt.status();
-        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
-        let (overloaded, stall) = rt.veto_snapshot();
+        let mut snapshot = None;
+        for _ in 0..4 {
+            let seq = rt.routing_seq();
+            let status = rt.status();
+            let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
+            on_snapshot();
+            let (overloaded, stall) = rt.veto_snapshot();
+            if rt.routing_seq_stable(seq) {
+                snapshot = Some((status, circuit_open, overloaded, stall));
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let Some((status, circuit_open, overloaded, stall)) = snapshot else {
+            let stale_marked = rt
+                .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
+                .1;
+            return stale_marked | rt.arm_readiness_retry();
+        };
         let index = routing_state_series(status, overloaded, stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
@@ -1400,7 +1426,10 @@ impl BasicWorker {
     }
 
     fn write_breaker<R>(&self, guard: bool, f: impl FnOnce() -> R) -> R {
-        let rt = self.runtime.load();
+        Self::write_breaker_on(&self.runtime.load(), guard, f)
+    }
+
+    fn write_breaker_on<R>(rt: &WorkerRuntime, guard: bool, f: impl FnOnce() -> R) -> R {
         let _guard = guard.then(|| rt.begin_routing_write());
         f()
     }
@@ -1450,20 +1479,27 @@ impl BasicWorker {
         mut on_check: impl FnMut(),
     ) -> RoutingState {
         let (mut healthy, mut can_execute, mut overloaded, mut stalled) = Default::default();
+        let mut exhausted = false;
         for _ in 0..attempts {
             let seq = rt.routing_seq();
             healthy = rt.status() == WorkerStatus::Ready;
             can_execute = self.breaker_state(rt) != CircuitState::Open;
             (overloaded, stalled) = self.veto_state(rt);
             if !(healthy && can_execute) {
+                exhausted = false;
                 break;
             }
             on_check();
             if rt.routing_seq_stable(seq) {
+                exhausted = false;
                 break;
             }
             can_execute = false;
+            exhausted = true;
             std::hint::spin_loop();
+        }
+        if exhausted && rt.arm_readiness_retry() {
+            rt.notify_or_defer_readiness(1);
         }
         RoutingState {
             healthy,
@@ -1478,10 +1514,16 @@ impl BasicWorker {
     /// Record an outcome on `breaker` only while its circuit is closed, and return whether it was
     /// recorded.
     pub fn record_outcome_while_closed(&self, breaker: &CircuitBreaker, success: bool) -> bool {
-        let recorded =
-            self.write_breaker(!success, || breaker.record_outcome_while_closed(success));
-        if recorded && breaker.peek_state() == CircuitState::Open {
-            self.publish_state();
+        let rt = self.runtime.load();
+        let recorded = Self::write_breaker_on(&rt, !success, || {
+            breaker.record_outcome_while_closed(success)
+        });
+        if (recorded && breaker.peek_state() == CircuitState::Open)
+            || (!success
+                && rt.published_state() & STALE_BIT != 0
+                && !self.superseded.load(Ordering::Acquire))
+        {
+            self.publish_state_under(&rt, false);
         }
         recorded
     }
@@ -1923,7 +1965,8 @@ impl Worker for BasicWorker {
         }
         breaker.clear_failure_streak();
         let rt = self.runtime.load();
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
+        if rt.published_state() & (BREAKER_OPEN_BIT | STALE_BIT) != 0
+            && !self.superseded.load(Ordering::Acquire)
         {
             self.publish_state_under(&rt, false);
         }
@@ -2023,12 +2066,18 @@ impl Worker for BasicWorker {
         // The timeout's move from open to half-open belongs to the routing decision's read, not to
         // this record.
         let before = breaker.peek_state();
-        self.write_breaker(!success, || breaker.record_outcome(success));
+        let rt = self.runtime.load();
+        Self::write_breaker_on(&rt, !success, || breaker.record_outcome(success));
         let after = breaker.peek_state();
         // A record that finds the breaker open publishes too: a selection's read may have moved it
         // to half-open, and the series to available, between the peek and the record.
-        if after != before || after == CircuitState::Open {
-            self.publish_state();
+        if after != before
+            || after == CircuitState::Open
+            || (!success
+                && rt.published_state() & STALE_BIT != 0
+                && !self.superseded.load(Ordering::Acquire))
+        {
+            self.publish_state_under(&rt, false);
         }
     }
 

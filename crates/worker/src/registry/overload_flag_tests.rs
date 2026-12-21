@@ -345,3 +345,171 @@ fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
     assert!(!inner.is_overloaded());
     check(0);
 }
+
+#[test]
+fn engine_changing_replacement_keeps_wedged_predecessor_unavailable_until_swap() {
+    use std::time::Duration;
+
+    use crate::{
+        health::liveness,
+        identity::basic::{ConnectionMode, RuntimeType},
+        runtime::{PublishedRouting, StallReason},
+        test_support::no_health_check,
+    };
+
+    for (port, incoming_overloaded) in [(9741, false), (9742, true)] {
+        let registry = WorkerRegistry::new();
+        let url = format!("grpc://127.0.0.1:{port}");
+        let old: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        old.set_status(WorkerStatus::Ready);
+        let id = registry.register(Arc::clone(&old)).expect("registers");
+        let old_rt = old.runtime_state().expect("old runtime");
+        old_rt.note_load_record();
+        old_rt.note_engine_stall(true);
+        assert!(old.set_stall(Some(StallReason::Wedged)));
+        assert!(!old.is_available());
+        assert!(!old.published_available());
+
+        let next: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        next.set_status(WorkerStatus::Ready);
+        if incoming_overloaded {
+            next.runtime_state()
+                .expect("next runtime")
+                .set_overloaded(true);
+        }
+
+        let replaced = thread::scope(|scope| {
+            let (prepared_rx, prepare_resume_tx) = registry.arm_after_leave_prepare_pause();
+            let (deindex_rx, deindex_resume_tx) = registry.arm_before_model_deindex_pause();
+            let task = scope.spawn(|| registry.replace(&id, Arc::clone(&next)));
+            prepared_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("paused at after_leave_prepare");
+            assert!(
+                registry.is_current_handle(&old) && !registry.is_current_handle(&next),
+                "incoming_overloaded={incoming_overloaded}"
+            );
+            assert!(
+                !old_rt.pushes_load_records(),
+                "prepare must forget inherited pushed_loads before swap (incoming_overloaded={incoming_overloaded})"
+            );
+            assert!(
+                !old.published_available(),
+                "wedged predecessor must not publish AVAILABLE_CODE at after_leave_prepare (incoming_overloaded={incoming_overloaded})"
+            );
+            assert!(
+                !old.is_available(),
+                "wedged predecessor must remain unavailable at after_leave_prepare (incoming_overloaded={incoming_overloaded})"
+            );
+            assert!(
+                !old.routing_state().eligible(),
+                "wedged predecessor must remain unroutable at after_leave_prepare (incoming_overloaded={incoming_overloaded})"
+            );
+            assert_eq!(old.stall_reason(), Some(StallReason::Wedged));
+            liveness::sweep_with(
+                &old,
+                Duration::from_secs(600),
+                Duration::from_secs(600),
+                Duration::from_secs(600),
+            );
+            assert_eq!(
+                old.stall_reason(),
+                Some(StallReason::Wedged),
+                "concurrent sweep at after_leave_prepare must not clear Wedged before swap"
+            );
+            assert!(!old.is_available());
+            let _ = prepare_resume_tx.send(());
+
+            deindex_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("paused at before_model_deindex");
+            assert!(
+                !old.published_available()
+                    && !old.is_available()
+                    && !old.routing_state().eligible(),
+                "wedged predecessor still in routing indexes must stay unavailable at before_model_deindex (incoming_overloaded={incoming_overloaded})"
+            );
+            if incoming_overloaded {
+                assert!(old.is_overloaded());
+                assert_ne!(old_rt.published_routing(), PublishedRouting::Available);
+            }
+            let _ = deindex_resume_tx.send(());
+
+            task.join().expect("replace thread finished")
+        });
+
+        assert!(replaced);
+        assert!(registry.is_current_handle(&next) && !registry.is_current_handle(&old));
+        assert_eq!(next.stall_reason(), None);
+        let next_rt = next.runtime_state().expect("next runtime");
+        assert!(Arc::ptr_eq(&old_rt, &next_rt));
+        assert!(!next_rt.engine_stalled());
+        assert!(!next_rt.pushes_load_records());
+        if incoming_overloaded {
+            assert!(next.is_overloaded());
+            assert!(!next.is_available());
+            assert!(!next.published_available());
+            assert!(next.routing_state().eligible_ignoring_overload());
+            assert_eq!(registry.overloaded_worker_count("m"), 1);
+        } else {
+            assert!(!next.is_overloaded());
+            assert!(next.is_available());
+            assert!(next.published_available());
+            assert!(next.routing_state().eligible());
+            assert_eq!(registry.overloaded_worker_count("m"), 0);
+        }
+    }
+
+    let registry = WorkerRegistry::new();
+    let url = "grpc://127.0.0.1:9743";
+    let make_grpc = |rt_type| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(rt_type)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let old = make_grpc(RuntimeType::Sglang);
+    let id = registry.register(Arc::clone(&old)).expect("registers");
+    let old_rt = old.runtime_state().expect("old runtime");
+    old_rt.note_load_record();
+    old_rt.note_engine_stall(true);
+    assert!(old.set_stall(Some(StallReason::Wedged)));
+
+    let next = make_grpc(RuntimeType::Vllm);
+    let replaced = thread::scope(|scope| {
+        let (deindex_rx, deindex_resume_tx) = registry.arm_before_model_deindex_pause();
+        let task = scope.spawn(|| registry.replace(&id, Arc::clone(&next)));
+        deindex_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at before_model_deindex");
+        assert!(registry.is_current_handle(&next));
+        liveness::note_load_record(&next, &old_rt);
+        old_rt.note_engine_stall(true);
+        let _ = deindex_resume_tx.send(());
+        task.join().expect("replace thread finished")
+    });
+    assert!(replaced);
+    assert!(old_rt.pushes_load_records());
+    assert!(old_rt.engine_stalled());
+    assert_eq!(next.stall_reason(), Some(StallReason::Wedged));
+}

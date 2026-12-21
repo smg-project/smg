@@ -2935,3 +2935,65 @@ fn routing_state_slow_rejects_mutations_paused_before_publish_lock() {
         "concurrent in-flight routing writes must force conservative fallback: {active_facts:?}"
     );
 }
+
+#[test]
+fn publish_state_locked_rejects_torn_available_snapshot() {
+    let w = BasicWorkerBuilder::new("http://worker-torn-publish:8000")
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    w.set_status(WorkerStatus::Ready);
+    assert!(w.set_overloaded(true));
+    assert!(w.set_stall(Some(StallReason::Wedged)));
+    let rt = w.runtime.load_full();
+    let cb = w.circuit_breaker.load_full();
+    assert!(!w.published_available());
+
+    assert!(rt.set_overloaded(false));
+    let mut attempts = 0usize;
+    {
+        let _publish = rt.publish_lock();
+        let _ = w.publish_state_locked_with(&rt, false, || {
+            attempts += 1;
+            if attempts == 1 {
+                rt.set_status(WorkerStatus::Failed);
+                w.write_breaker(true, || cb.record_outcome(false));
+                assert_eq!(
+                    rt.clear_stall_for_contact(false),
+                    Some((StallReason::Wedged, false))
+                );
+            }
+        });
+    }
+    assert_ne!(
+        rt.published_state(),
+        AVAILABLE_CODE,
+        "torn snapshot across demotion, breaker trip, and Wedged clear must never publish AVAILABLE_CODE"
+    );
+    assert_eq!(attempts, 2);
+    assert_ne!(rt.published_state() & BREAKER_OPEN_BIT, 0);
+    assert!(!w.published_available());
+    assert!(!w.is_available());
+    assert!(!w.routing_state().eligible());
+
+    w.set_status(WorkerStatus::Ready);
+    w.reset_circuit_breaker();
+    assert!(w.published_available());
+    let active = rt.begin_routing_write();
+    let mut stale_attempts = 0usize;
+    {
+        let _publish = rt.publish_lock();
+        let _ = w.publish_state_locked_with(&rt, false, || {
+            stale_attempts += 1;
+        });
+    }
+    assert_eq!(stale_attempts, 4);
+    assert_ne!(rt.published_state() & STALE_BIT, 0);
+    assert!(!w.published_available());
+    drop(active);
+    assert!(w.routing_state().eligible());
+    assert_eq!(rt.published_state(), AVAILABLE_CODE);
+}

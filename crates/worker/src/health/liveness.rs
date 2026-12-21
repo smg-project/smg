@@ -914,6 +914,39 @@ pub(crate) fn note_load_record(worker: &Arc<dyn Worker>, state: &WorkerRuntime) 
     }
 }
 
+fn clear_engine_stall_locked(worker: &Arc<dyn Worker>, state: &WorkerRuntime, cause: &'static str) {
+    if !state.engine_stalled() {
+        return;
+    }
+    state.note_engine_stall(false);
+    if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
+        set(worker, Some(state), None, cause);
+    }
+}
+
+pub(crate) fn retire_engine_load_records(worker: &Arc<dyn Worker>) -> bool {
+    let Some(state) = worker.runtime_state() else {
+        return false;
+    };
+    let _liveness = state.liveness_lock();
+    if is_superseded(worker) {
+        return false;
+    }
+    state.forget_load_records();
+    state.engine_stalled()
+}
+
+pub(crate) fn clear_retired_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str) {
+    let Some(state) = worker.runtime_state() else {
+        return;
+    };
+    let _liveness = state.liveness_lock();
+    if is_superseded(worker) || state.pushes_load_records() {
+        return;
+    }
+    clear_engine_stall_locked(worker, &state, cause);
+}
+
 pub(crate) fn retire_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str) {
     let Some(state) = worker.runtime_state() else {
         return;
@@ -923,13 +956,7 @@ pub(crate) fn retire_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str)
         return;
     }
     state.forget_load_records();
-    if !state.engine_stalled() {
-        return;
-    }
-    state.note_engine_stall(false);
-    if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
-        set(worker, Some(&state), None, cause);
-    }
+    clear_engine_stall_locked(worker, &state, cause);
 }
 
 pub(crate) fn retire_stream_stalls(workers: &[Arc<dyn Worker>]) {

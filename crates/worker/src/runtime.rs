@@ -773,11 +773,14 @@ const fn stall_of(word: u64) -> Option<StallReason> {
     StallReason::from_u8((word & STALL_MASK) as u8)
 }
 
-pub(crate) struct RoutingWriteGuard<'a>(&'a AtomicU64);
+pub(crate) struct RoutingWriteGuard<'a>(&'a WorkerRuntime);
 
 impl Drop for RoutingWriteGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_add(VER_STEP - 1, Ordering::AcqRel);
+        let prev = self.0.routing_seq.fetch_add(VER_STEP - 1, Ordering::SeqCst);
+        if (prev & ACTIVE_MASK) == 1 && self.0.readiness_retry.load(Ordering::SeqCst) {
+            self.0.flush_readiness_retry();
+        }
     }
 }
 
@@ -822,6 +825,7 @@ pub struct WorkerRuntime {
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
     /// and `STALE_BIT` when a retired instance marked it.
     published_state: AtomicU8,
+    readiness_retry: AtomicBool,
     routing_seq: AtomicU64,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
@@ -857,6 +861,7 @@ pub struct WorkerRuntime {
     next_readiness_observer_id: AtomicU64,
     readiness_observers: ArcSwapOption<Box<[ReadinessObserverEntry]>>,
     readiness_observers_write: Mutex<()>,
+    self_weak: OnceLock<Weak<WorkerRuntime>>,
     kv_events: OnceLock<Box<KvEventStats>>,
 }
 
@@ -1182,6 +1187,7 @@ impl WorkerRuntime {
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
+            readiness_retry: AtomicBool::new(false),
             routing_seq: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
             has_pending_summaries: AtomicBool::new(false),
@@ -1212,6 +1218,7 @@ impl WorkerRuntime {
             next_readiness_observer_id: AtomicU64::new(1),
             readiness_observers: ArcSwapOption::empty(),
             readiness_observers_write: Mutex::new(()),
+            self_weak: OnceLock::new(),
             kv_events: OnceLock::new(),
         }
     }
@@ -1443,7 +1450,31 @@ impl WorkerRuntime {
     pub(crate) fn begin_routing_write(&self) -> RoutingWriteGuard<'_> {
         self.routing_seq.fetch_add(VER_STEP + 1, Ordering::AcqRel);
         fence(Ordering::Release);
-        RoutingWriteGuard(&self.routing_seq)
+        RoutingWriteGuard(self)
+    }
+
+    pub(crate) fn arm_readiness_retry(&self) -> bool {
+        if !self.has_readiness_observers.load(Ordering::Acquire) {
+            return false;
+        }
+        self.readiness_retry.store(true, Ordering::SeqCst);
+        (self.routing_seq.load(Ordering::SeqCst) & ACTIVE_MASK) == 0
+            && self.readiness_retry.swap(false, Ordering::AcqRel)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_readiness_retry(&self) {
+        if self.readiness_retry.swap(false, Ordering::SeqCst) {
+            if (self.routing_seq.load(Ordering::SeqCst) & ACTIVE_MASK) != 0
+                && !self.arm_readiness_retry()
+            {
+                return;
+            }
+            if let Some(rt) = self.self_weak.get().and_then(Weak::upgrade) {
+                rt.notify_or_defer_readiness(1);
+            }
+        }
     }
 
     /// Classify the last published routing state for O(1) pool-level checks.
@@ -2240,6 +2271,9 @@ impl WorkerRuntime {
             .swap(Some(Arc::new(next.into_boxed_slice())));
         self.next_readiness_observer_id
             .store(id.wrapping_add(1), Ordering::Release);
+        if self.self_weak.get().is_none() {
+            let _ = self.self_weak.set(Arc::downgrade(self));
+        }
         self.has_readiness_observers.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         // Drop the old snapshot before unlocking so a racing unregister cannot drop its Arc here.

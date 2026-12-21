@@ -1182,3 +1182,141 @@ fn basic_worker_readiness_observer_raw_publish_lock_flushes_when_deferred_observ
         .join()
         .expect("raw publish_lock unwind flush test thread panicked");
 }
+
+#[test]
+fn readiness_observer_recovers_after_wedged_clear_contends_with_below_threshold_breaker_failure() {
+    use std::sync::atomic::AtomicBool;
+
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("http://wedged-cb-contention-obs:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 10,
+                ..CircuitBreakerConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    assert!(worker.set_overloaded(true));
+    assert!(worker.set_stall(Some(StallReason::Wedged)));
+    let rt = worker.runtime_state().expect("basic worker runtime");
+
+    #[derive(Debug)]
+    struct ContendedSpy {
+        worker: Arc<BasicWorker>,
+        observed: Mutex<Vec<RoutingState>>,
+        armed: AtomicBool,
+        writer_start: Mutex<Option<mpsc::Sender<()>>>,
+        writer_held: Mutex<Option<mpsc::Receiver<()>>>,
+        read_done: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl WorkerReadinessObserver for ContendedSpy {
+        fn on_readiness_changed(&self) {
+            let release = if self.armed.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.writer_start.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.writer_held.lock().take() {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("below-threshold breaker writer held routing_seq");
+                }
+                self.read_done.lock().take()
+            } else {
+                None
+            };
+            let state = self.worker.routing_state();
+            self.observed.lock().push(state);
+            if let Some(tx) = release {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let (start_tx, start_rx) = mpsc::channel();
+    let (held_tx, held_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let spy = Arc::new(ContendedSpy {
+        worker: Arc::clone(&worker),
+        observed: Mutex::new(Vec::new()),
+        armed: AtomicBool::new(true),
+        writer_start: Mutex::new(Some(start_tx)),
+        writer_held: Mutex::new(Some(held_rx)),
+        read_done: Mutex::new(Some(done_tx)),
+    });
+    let _guard =
+        rt.register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+
+    let w_bg = Arc::clone(&worker);
+    let rt_bg = Arc::clone(&rt);
+    let writer = thread::spawn(move || {
+        start_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("observer signalled writer start");
+        let write_guard = rt_bg.begin_routing_write();
+        let _ = held_tx.send(());
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("observer completed contended routing_state read");
+        w_bg.record_circuit_breaker_outcome(false);
+        drop(write_guard);
+    });
+
+    assert!(worker.set_stall(None));
+    writer
+        .join()
+        .expect("below-threshold breaker writer finished");
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    assert!(worker.set_overloaded(false));
+    assert!(worker.published_available());
+
+    let observed = spy.observed.lock().clone();
+    assert!(
+        !observed.is_empty() && !observed[0].can_execute,
+        "contended dispatch read must stay conservative: {observed:?}"
+    );
+    assert!(
+        observed
+            .last()
+            .copied()
+            .is_some_and(RoutingState::eligible_ignoring_overload),
+        "observer missed recovery after concurrent below-threshold breaker failure exited: {observed:?}"
+    );
+
+    spy.observed.lock().clear();
+    assert!(worker.set_overloaded(true));
+    let mut attempts = 0usize;
+    let facts = worker.routing_state_slow_with(&rt, || {
+        attempts += 1;
+        worker.record_circuit_breaker_outcome(false);
+    });
+    assert_eq!(attempts, 4);
+    assert!(!facts.can_execute);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+    let retry_observed = spy.observed.lock().clone();
+    assert!(
+        retry_observed
+            .last()
+            .copied()
+            .is_some_and(RoutingState::eligible_ignoring_overload),
+        "observer must receive a corrective notification when retries exhaust with no active writer: {retry_observed:?}"
+    );
+
+    spy.observed.lock().clear();
+    assert!(worker.set_stall(Some(StallReason::Wedged)));
+    spy.observed.lock().clear();
+    let held = rt.begin_routing_write();
+    assert!(worker.set_stall(None));
+    worker.record_circuit_breaker_outcome(false);
+    drop(held);
+    let publish_observed = spy.observed.lock().clone();
+    assert!(
+        publish_observed
+            .last()
+            .copied()
+            .is_some_and(RoutingState::eligible_ignoring_overload),
+        "observer must recover after publish_state_locked marks stale under contention: {publish_observed:?}"
+    );
+    assert_eq!(rt.published_state() & STALE_BIT, 0);
+}

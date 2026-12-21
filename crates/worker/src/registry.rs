@@ -1670,6 +1670,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let intended_status = new_worker.status();
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         let mut promote_to_ready = false;
+        let mut retire_engine_wedge = false;
         let retire_engine = *new_worker.connection_mode() == ConnectionMode::Http
             || matches!(status_policy, ReplacementStatus::StartAnew { .. })
             || new_worker.connection_mode() != old_worker.connection_mode()
@@ -1735,7 +1736,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 if !Arc::ptr_eq(&old_worker, &new_worker) {
                     old_worker.abort_background_tasks();
                 }
-                liveness::retire_engine_stall(&new_worker, "worker replaced");
+                retire_engine_wedge = liveness::retire_engine_load_records(&new_worker);
             }
         };
         let (left, mut update) =
@@ -1833,6 +1834,9 @@ impl<G: Generation> WorkerRegistry<G> {
             self.import_records.alter(worker_id, |_, _| record);
         }
 
+        if retire_engine_wedge {
+            liveness::clear_retired_engine_stall(&new_worker, "worker replaced");
+        }
         if promote_to_ready {
             self.set_worker_status(new_worker.as_ref(), None, WorkerStatus::Ready);
             Self::on_status_changed(&new_worker, WorkerStatus::Ready);
