@@ -325,3 +325,29 @@ fn direct_deserializer_handles_tag_order_duplicates_escapes_and_all_paths() {
         }
     }
 }
+
+#[test]
+fn validation_collects_multiple_empty_score_criteria_in_insertion_order() {
+    let req: SystemOneRequest = serde_json::from_value(json!({
+        "model": "m",
+        "state": "s",
+        "questions": {
+            "ok_first": {"type": "noul"},
+            "second_bad": {"type": "score", "criteria": []},
+            "ok_mid": {"type": "score", "criteria": ["c1"]},
+            "last_bad": {"type": "score", "criteria": []}
+        }
+    }))
+    .unwrap();
+    let errs = req.validate().unwrap_err();
+    let q_errs = &errs.field_errors()["questions"];
+    assert_eq!(q_errs.len(), 2);
+    assert_eq!(
+        q_errs[0].message.as_deref(),
+        Some("question \"second_bad\" requires at least one score criterion")
+    );
+    assert_eq!(
+        q_errs[1].message.as_deref(),
+        Some("question \"last_bad\" requires at least one score criterion")
+    );
+}

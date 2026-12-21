@@ -41,9 +41,9 @@ impl Drop for DirectGuard {
 }
 
 /// Enables direct reading for `ChatCompletionRequest`, `ResponsesRequest`,
-/// `DecisionsRequest`, and `SystemOneRequest` (off for other types), restoring
-/// the prior state on drop without moving `T` across a closure. On refusal,
-/// re-parse outside the guard for full error paths; other types disable it.
+/// `DecisionsRequest`, and `SystemOneRequest`, restoring the prior state on drop
+/// without moving `T` across a closure. On refusal, re-parse outside the guard for
+/// full error paths; other types disable it because nested requests may not retry.
 #[cfg(feature = "axum")]
 #[inline]
 pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {

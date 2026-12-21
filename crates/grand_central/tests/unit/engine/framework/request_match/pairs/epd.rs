@@ -233,30 +233,40 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
 
 #[test]
 fn an_epd_bindings_sessions_rule_stands_beside_a_match_on_the_request() {
+    #[cfg(feature = "in-process")]
     const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
     const SESSIONS: &str = r#","sessions":"sticky""#;
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let profiles = r#"{"encode":"first","prefill":"second","decode":"third"}"#;
     let both = format!("{{{SIZED},{EPD}{SESSIONS}}},{}", rest(profiles, SESSIONS));
-    let alike = ruled(&both);
+    let alike = ruled(&both, false);
     let validated = alike.validate_in(&stock, &[]);
     assert!(validated.is_ok(), "{both}: {:?}", validated.err());
     for bindings in [
         format!("{{{SIZED},{EPD}{SESSIONS}}},{}", rest(profiles, "")),
         format!("{{{SIZED},{EPD}}},{}", rest(profiles, SESSIONS)),
     ] {
-        let headed = ruled(&bindings);
-        let validated = headed.validate_in(&by_binding, &[]);
-        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-        assert_eq!(
-            headed.validate_in(&stock, &[]).err(),
-            Some(differs("bindings[1].sessions", ONE_KEY, 0)),
-            "{bindings}"
-        );
+        let headed = ruled(&bindings, false);
+        assert!(headed.validate_in(&stock, &[]).is_ok(), "{bindings}");
+        assert!(headed.validate_in(&by_binding, &[]).is_ok(), "{bindings}");
         #[cfg(feature = "in-process")]
         {
-            let placing = StageRegistry::builtin().asking_by_placing_calls();
+            let issuing = StageRegistry::builtin().issuing_session_ids();
+            let issuing_by_binding = StageRegistry::builtin()
+                .issuing_session_ids()
+                .keying_by_binding();
+            let headed = ruled(&bindings, true);
+            let validated = headed.validate_in(&issuing_by_binding, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+            assert_eq!(
+                headed.validate_in(&issuing, &[]).err(),
+                Some(differs("bindings[1].sessions", ONE_KEY, 0)),
+                "{bindings}"
+            );
+            let placing = StageRegistry::builtin()
+                .asking_by_placing_calls()
+                .issuing_session_ids();
             let validated = headed.validate_in(&placing, &[]);
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }

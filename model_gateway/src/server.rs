@@ -4307,7 +4307,11 @@ mod tests {
         let issues = {
             let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
             document.view.headers = vec!["x-talk".to_owned()];
-            let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": true});
+            document.view.routing_key = Some(
+                serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#)
+                    .expect("a routing key"),
+            );
+            let rule = serde_json::json!({"issue_session_id": true});
             let rule = serde_json::from_value(rule).expect("a rule");
             document.sessions.insert("sticky".to_owned(), rule);
             document.bindings[0].sessions = Some("sticky".to_owned());
@@ -4391,7 +4395,11 @@ mod tests {
             document.explain.sample = sample;
             if issues {
                 document.view.headers = vec!["x-talk".to_owned()];
-                let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": true});
+                document.view.routing_key = Some(
+                    serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#)
+                        .expect("a routing key"),
+                );
+                let rule = serde_json::json!({"issue_session_id": true});
                 let rule = serde_json::from_value(rule).expect("a rule");
                 document.sessions.insert("sticky".to_owned(), rule);
                 document.bindings[0].sessions = Some("sticky".to_owned());

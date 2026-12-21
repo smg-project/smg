@@ -2999,3 +2999,831 @@ async fn a_request_put_out_whose_worker_left_the_sums_hands_on_no_room_the_load_
     );
     drop((stays, placed));
 }
+
+fn list_standing(engine: &InProcess) -> usize {
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("an admission");
+    let room = admitted
+        .load_limits(0, MODEL)
+        .expect("the model's load limits");
+    room.put_out_list().expect("a list").held().1
+}
+
+fn engine_of_pairs_with_limits(load_limits: Value, later: bool) -> &'static InProcess {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = putting_out(holding(presets, 1, load_limits, 8));
+    if later {
+        document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    }
+    hosted(&document)
+}
+
+#[tokio::test]
+async fn a_pair_whose_prefill_ended_stays_preemptible_during_decode_and_hands_its_room_on() {
+    use crate::tracking::{PlacedPair, Stated};
+
+    for decode_only in [true, false] {
+        for via_placed_pair in [false, true] {
+            let load_limits = if decode_only {
+                json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] })
+            } else {
+                json!({
+                    "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+                })
+            };
+            let engine = engine_of_pairs_with_limits(load_limits, false);
+            let sides = Sides::two();
+            let case = format!("decode_only={decode_only}, via_placed_pair={via_placed_pair}");
+            let first = pair_on(engine, &sides, 0, -100, None).expect("room on worker 0");
+            let (listed, wait) = engine.preemptible(|| pair_on(engine, &sides, 1, -100, None));
+            let (mut listed, wait) = (listed.expect("room on worker 1"), wait.expect("listed"));
+
+            let split = if via_placed_pair {
+                let pair = PlacedPair::by_engine(listed, Stated::nothing()).expect("pair");
+                let prefill_guard = pair.prefill.guard(None);
+                let decode_guard = pair.decode.guard(None);
+                drop(prefill_guard);
+                Ok((pair, decode_guard))
+            } else {
+                listed.sent(Side::Prefill);
+                listed.sent(Side::Decode);
+                let end = ended_ok(Side::Prefill, listed.id());
+                listed.ended(Side::Prefill, end);
+                Err(listed)
+            };
+
+            engine.sweep(Instant::now());
+            assert_eq!(engine.listings.kept(), 1, "{case}: decode still running");
+            assert_eq!(list_standing(engine), 1, "{case}: still listed for decode");
+
+            let Err(Unplaced::Held(ticket)) = pair_on(engine, &sides, 1, -5, None) else {
+                panic!("{case}: decode worker 1 is full");
+            };
+            assert_eq!(
+                counted_out(engine),
+                Some(1),
+                "{case}: evicted during decode"
+            );
+            assert!(put_out(&wait).is_some(), "{case}: wait notified");
+            assert!(!wait.first_byte(), "{case}: no first byte may go");
+
+            match split {
+                Ok((pair, decode_guard)) => {
+                    drop(decode_guard);
+                    drop(pair);
+                }
+                Err(mut placement) => {
+                    let cancelled = Outcome {
+                        side: Side::Decode,
+                        served: placement.decode_id().expect("decode worker"),
+                        ..Outcome::reported(499, TransportClass::Cancelled)
+                    };
+                    placement.ended(Side::Decode, cancelled);
+                    drop(placement);
+                }
+            }
+            assert_eq!(engine.listings.kept(), 0, "{case}: listing cleaned up");
+            assert_eq!(list_standing(engine), 0, "{case}: list cleaned up");
+            assert_eq!(
+                engine.turn(ticket).await,
+                Turn::Now,
+                "{case}: decode end hands room on"
+            );
+            let placed = pair_on(engine, &sides, 1, -5, Some(ticket)).expect("its turn came");
+            drop((first, placed, wait));
+            assert_eq!(engine.listings.kept(), 0, "{case}: no listing leaked");
+        }
+    }
+}
+
+#[test]
+fn a_pair_under_a_decode_limit_stops_preemption_at_first_byte_and_cleans_up_at_decode_end() {
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    // First byte committed before arrival prevents decode-phase eviction and leaves no listing.
+    let engine = engine_of_pairs_with_limits(decode_only(), false);
+    let sides = Sides::two();
+    let first = pair_on(engine, &sides, 0, -100, None).expect("room");
+    let (listed, wait) = engine.preemptible(|| pair_on(engine, &sides, 1, -100, None));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(
+        engine.listings.kept(),
+        1,
+        "still listed ahead of first byte"
+    );
+    assert!(wait.commit(), "first byte commits before eviction");
+    assert_eq!(list_standing(engine), 0, "committed leaves live list");
+    let arrival = pair_on(engine, &sides, 1, -5, None);
+    assert!(matches!(arrival, Err(Unplaced::Held(_))));
+    assert_eq!(counted_out(engine), None, "committed decode is spared");
+    assert!(put_out(&wait).is_none());
+    let decode_end = ended_ok(Side::Decode, listed.decode_id().expect("decode"));
+    listed.ended(Side::Decode, decode_end);
+    assert_eq!(engine.listings.kept(), 0, "decode end drops listing");
+    drop((first, listed, wait));
+
+    // Normal decode completion without explicit commit removes the listing cleanly.
+    let engine = engine_of_pairs_with_limits(decode_only(), false);
+    let sides = Sides::two();
+    let first = pair_on(engine, &sides, 0, -100, None).expect("room");
+    let (listed, wait) = engine.preemptible(|| pair_on(engine, &sides, 1, -100, None));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1);
+    let decode_end = ended_ok(Side::Decode, listed.decode_id().expect("decode"));
+    listed.ended(Side::Decode, decode_end);
+    assert_eq!(engine.listings.kept(), 0, "decode completion drops listing");
+    assert_eq!(list_standing(engine), 0);
+    engine.sweep(Instant::now());
+    let third = pair_on(engine, &sides, 1, -100, None).expect("decode worker free");
+    let arrival = pair_on(engine, &sides, 1, -5, None);
+    assert!(matches!(arrival, Err(Unplaced::Held(_))));
+    assert_eq!(counted_out(engine), None);
+    assert!(put_out(&wait).is_none());
+    drop((first, listed, third, wait));
+}
+
+#[tokio::test]
+async fn an_after_prefill_pair_keeps_its_listing_past_prefill_only_once_its_decode_is_issued() {
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(
+        engine.listings.kept(),
+        0,
+        "after-prefill with no decode call must not leak listing"
+    );
+    assert_eq!(list_standing(engine), 0);
+    drop((listed, wait));
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    assert_eq!(listed.decode_again(&sides.request(true)), Ok(()));
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1, "issued decode remains listed");
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("the one ready decode worker is full");
+    };
+    assert_eq!(counted_out(engine), Some(1));
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    drop(wait);
+}
+
+#[test]
+fn a_pair_under_a_prefill_only_limit_releases_its_listing_when_prefill_completes() {
+    let load_limits =
+        json!({ "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = engine_of_pairs_with_limits(load_limits, false);
+    let sides = Sides::two();
+    let first = pair_on(engine, &sides, 0, -100, None).expect("room on worker 0");
+    let (listed, wait) = engine.preemptible(|| pair_on(engine, &sides, 1, -100, None));
+    let (mut listed, wait) = (listed.expect("room on worker 1"), wait.expect("listed"));
+    assert_eq!(engine.listings.kept(), 1);
+    listed.sent(Side::Prefill);
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(
+        engine.listings.kept(),
+        0,
+        "prefill-only limit releases listing at prefill completion"
+    );
+    assert_eq!(list_standing(engine), 0, "no live listing remains");
+    engine.sweep(Instant::now());
+    let third = pair_on(engine, &sides, 1, -100, None).expect("prefill worker 1 reopened");
+    let arrival = pair_on(engine, &sides, 1, -5, None);
+    assert!(matches!(arrival, Err(Unplaced::Held(_))));
+    assert_eq!(
+        counted_out(engine),
+        None,
+        "completed prefill is not evicted"
+    );
+    assert!(put_out(&wait).is_none());
+    assert!(wait.first_byte());
+    let decode_end = ended_ok(Side::Decode, listed.decode_id().expect("decode"));
+    listed.ended(Side::Decode, decode_end);
+    assert_eq!(engine.listings.kept(), 0);
+    drop((first, listed, third, wait));
+}
+
+#[tokio::test]
+async fn an_epd_request_stays_preemptible_during_decode_after_prefill_completes() {
+    use crate::{
+        engine::{framework::EncodeItems, EncodeLists, EncoderFacts, Identity},
+        store::EncodeHandoff,
+        tracking::{PlacedPair, Stated},
+    };
+
+    let load_limits =
+        json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let presets =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd presets");
+    let engine = hosted(&putting_out(holding(presets, 1, load_limits, 8)));
+    let sides = Sides::two();
+    let encoders = PublishedList::new(pool(1));
+    let keys = [Identity::hashed(1)];
+    let facts = [EncoderFacts {
+        class: 1,
+        handoff: EncodeHandoff::Rendezvous,
+        references: false,
+    }];
+    let place_epd = |at: usize, priority: i32, ticket: Option<Ticket>| {
+        let rule = |candidate: &dyn Worker| {
+            sides
+                .published
+                .iter()
+                .any(|side| candidate.url() == side.workers()[at].url())
+                || candidate.url() == encoders.workers()[0].url()
+        };
+        let lists = EncodeLists {
+            pair: sides.lists(),
+            encoders: encoders.lent(),
+            encoders_places: None,
+            encoders_stalled: &[],
+            encoders_held: &[],
+            facts: &facts,
+            prefill_classes: &[1, 1],
+            prepared_input: false,
+        };
+        let ask = PlaceRequest {
+            admits: Some(&rule),
+            encode: Some(EncodeItems {
+                keys: &keys,
+                ..EncodeItems::default()
+            }),
+            ..request(priority, 0, ticket, WorkerLists::Encode(lists))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    let first = place_epd(0, -100, None).expect("room on worker 0");
+    let (listed, wait) = engine.preemptible(|| place_epd(1, -100, None));
+    let (listed, wait) = (listed.expect("room on worker 1"), wait.expect("listed"));
+    let pair = PlacedPair::by_engine(listed, Stated::nothing()).expect("epd pair");
+    let prefill_guard = pair.prefill.guard(None);
+    let decode_guard = pair.decode.guard(None);
+    drop(prefill_guard);
+
+    engine.sweep(Instant::now());
+    assert_eq!(engine.listings.kept(), 1, "epd decode still running");
+    let Err(Unplaced::Held(ticket)) = place_epd(1, -5, None) else {
+        panic!("decode worker 1 is full");
+    };
+    assert_eq!(counted_out(engine), Some(1), "epd evicted during decode");
+    assert!(put_out(&wait).is_some());
+    drop(decode_guard);
+    drop(pair);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = place_epd(1, -5, Some(ticket)).expect("its turn came");
+    drop((first, placed, wait));
+}
+
+#[tokio::test]
+async fn a_failed_after_prefill_decode_retry_keeps_the_pair_preemptible_and_leaks_nothing() {
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    // Failed decode commit restores the listing so a retry stays preemptible during decode.
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    let reject = |_: &dyn Worker| false;
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+    assert_eq!(engine.listings.kept(), 1, "listing survives failed retry");
+    assert_eq!(listed.decode_again(&sides.request(true)), Ok(()));
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("decode worker is full");
+    };
+    assert_eq!(counted_out(engine), Some(1));
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    drop(wait);
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    drop((listed, wait));
+}
+
+#[test]
+fn dropping_an_unissued_decode_from_a_split_after_prefill_pair_releases_the_listing() {
+    use crate::tracking::{PlacedPair, Stated};
+
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    for decode_first in [true, false] {
+        let engine = engine_of_pairs_with_limits(decode_only(), true);
+        let sides = Sides::two();
+        sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
+        let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+        let (listed, wait) = (listed.expect("room"), wait.expect("listed"));
+        let PlacedPair {
+            prefill, decode, ..
+        } = PlacedPair::by_engine(listed, Stated::nothing()).expect("pair");
+        let prefill_guard = prefill.guard(None);
+
+        if decode_first {
+            drop(decode);
+            drop(prefill_guard);
+            drop(prefill);
+        } else {
+            drop(prefill_guard);
+            drop(prefill);
+            drop(decode);
+        }
+
+        engine.sweep(Instant::now());
+        assert_eq!(
+            engine.listings.kept(),
+            0,
+            "decode_first={decode_first}: finished pair must not remain listed"
+        );
+        assert_eq!(
+            list_standing(engine),
+            0,
+            "decode_first={decode_first}: finished pair must leave live list"
+        );
+
+        let next = engine
+            .place(&sides.request(true))
+            .expect("decode worker reopened");
+        let high = PlaceRequest {
+            priority: -5,
+            ..sides.request(true)
+        };
+        assert!(matches!(engine.place(&high), Err(Unplaced::Held(_))));
+        assert_eq!(
+            counted_out(engine),
+            None,
+            "decode_first={decode_first}: finished pair must not be evicted"
+        );
+        assert!(put_out(&wait).is_none());
+        drop((next, wait));
+    }
+}
+
+#[tokio::test]
+async fn an_after_prefill_decode_moving_to_another_worker_updates_and_restores_its_listing() {
+    use crate::engine::records::worker_id;
+
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    let first_id = listed.decode_id().expect("initial decode");
+    let first_idx = usize::from(first_id != d0);
+    let other_idx = 1 - first_idx;
+    let other_id = if other_idx == 0 { d0 } else { d1 };
+    listed.sent(Side::Prefill);
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    assert_eq!(listed.decode_again(&sides.request(true)), Ok(()));
+    assert_eq!(
+        listed.decode_id(),
+        Some(other_id),
+        "decode_again moves to the other decode worker"
+    );
+    listed.sent(Side::Decode);
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1, "moved decode stays listed");
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("moved decode worker is full");
+    };
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "arrival blocked on moved decode worker evicts the pair"
+    );
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..high
+        })
+        .expect("its turn came on the moved decode worker");
+    assert_eq!(placed.decode_id(), Some(other_id));
+    drop((placed, wait));
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    let first_idx = usize::from(listed.decode_id() != Some(d0));
+    let other_idx = 1 - first_idx;
+    let other_id = if other_idx == 0 { d0 } else { d1 };
+    listed.sent(Side::Prefill);
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let tried = std::cell::Cell::new(None);
+    let reject = |worker: &dyn Worker| {
+        tried.set(Some(worker_id(worker)));
+        false
+    };
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+    assert_eq!(
+        tried.get(),
+        Some(other_id),
+        "failed decode_again targeted the moved decode worker"
+    );
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::Ready);
+    sides.published[1].workers()[other_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("original decode worker holds restored booking");
+    };
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "commit failure restored listing to original decode worker"
+    );
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    drop(wait);
+}
+
+#[tokio::test]
+async fn an_after_prefill_pair_whose_prefill_ends_before_decode_dispatch_stays_preemptible() {
+    use crate::{
+        engine::records::worker_id,
+        tracking::{PlacedPair, Stated},
+    };
+
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    let first_idx = usize::from(listed.decode_id() != Some(d0));
+    let other_id = if first_idx == 0 { d1 } else { d0 };
+    let PlacedPair {
+        prefill, decode, ..
+    } = PlacedPair::by_engine(listed, Stated::nothing()).expect("pair");
+    let prefill_guard = prefill.guard(None);
+    let ahead = decode.ahead(None);
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    drop(prefill_guard);
+    drop(prefill);
+
+    // `Of::decode_again` delivers the held prefill end immediately after issue, ahead of dispatch.
+    let (moved, ahead) = decode.decode_again(ahead, |side, _, _| {
+        side.decode_again(&sides.request(true)).ok()
+    });
+    let moved = moved.expect("decode issued");
+    assert_eq!(worker_id(moved.worker().as_ref()), other_id);
+    assert_eq!(
+        engine.listings.kept(),
+        1,
+        "issue-time decode_owed keeps listing when prefill ends before decode dispatch"
+    );
+    assert_eq!(list_standing(engine), 1);
+
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("moved decode worker is full");
+    };
+    assert_eq!(counted_out(engine), Some(1));
+    assert!(put_out(&wait).is_some());
+
+    drop((ahead, moved, decode));
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..high
+        })
+        .expect("waiting ticket gets its turn after unsent decode drops");
+    assert_eq!(placed.decode_id(), Some(other_id));
+    drop((placed, wait));
+}
+
+#[tokio::test]
+async fn an_after_prefill_decode_dispatched_at_fallback_index_updates_its_listing() {
+    use crate::engine::records::worker_id;
+
+    let decode_two =
+        json!({ "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_two, true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+
+    let passed = std::cell::Cell::new(None);
+    let skip_first = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        match passed.get() {
+            None => {
+                passed.set(Some(id));
+                false
+            }
+            Some(first) => id != first,
+        }
+    };
+    let fallback = PlaceRequest {
+        admits: Some(&skip_first),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&fallback), Ok(()));
+    let passed_id = passed.get().expect("walk rejected targets[0]");
+    let first_target = listed
+        .lease_mut()
+        .expect("leased")
+        .decision()
+        .pick()
+        .expect("pick")
+        .targets
+        .first()
+        .expect("first target")
+        .pair
+        .expect("pair")
+        .decode_id;
+    assert_eq!(
+        first_target, passed_id,
+        "decode_listed counted targets[0] before walk fell back to index 1"
+    );
+    let taken_id = listed.decode_id().expect("fallback decode");
+    assert_ne!(taken_id, passed_id, "walk took target_index 1");
+
+    listed.sent(Side::Decode);
+    let passed_idx = usize::from(passed_id != d0);
+    sides.published[1].workers()[passed_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let fill = engine
+        .place(&sides.request(true))
+        .expect("second slot fills fallback decode worker");
+    assert_eq!(fill.decode_id(), Some(taken_id));
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1, "fallback decode stays listed");
+
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("fallback decode worker is full");
+    };
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "arrival blocked on index-1 decode worker evicts the pair"
+    );
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..high
+        })
+        .expect("its turn came on the fallback decode worker");
+    assert_eq!(placed.decode_id(), Some(taken_id));
+    drop((fill, placed, wait));
+}
+
+#[test]
+fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
+    use crate::engine::records::worker_id;
+
+    let load_limits = json!({
+        "decode": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 50,
+        }],
+    });
+    let engine = engine_of_pairs_with_limits(load_limits, true);
+    let sides = Sides::two();
+    let ids = [1_u32; 105];
+    let sized = |tokens: usize| Prompt {
+        tokens: Some(&ids[..tokens]),
+        ..Prompt::NONE
+    };
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+
+    let (listed, wait) = engine.preemptible(|| {
+        let ask = PlaceRequest {
+            prompt: sized(90),
+            ..sides.request(true)
+        };
+        engine.place(&ask)
+    });
+    let (mut listed, wait) = (listed.expect("room on worker A"), wait.expect("listed"));
+    let first_id = listed.decode_id().expect("initial decode");
+    let first_idx = usize::from(first_id != d0);
+    let other_idx = 1 - first_idx;
+    let other_id = if other_idx == 0 { d0 } else { d1 };
+    listed.sent(Side::Prefill);
+
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let mut fill = engine
+        .place(&PlaceRequest {
+            prompt: sized(10),
+            ..sides.request(true)
+        })
+        .expect("room on worker B for initial booking");
+    assert_eq!(fill.decode_id(), Some(other_id));
+    fill.sent(Side::Prefill);
+    assert_eq!(
+        fill.decode_again(&PlaceRequest {
+            prompt: sized(105),
+            ..sides.request(true)
+        }),
+        Ok(())
+    );
+    fill.sent(Side::Decode);
+    engine.sweep(Instant::now());
+
+    let room = engine
+        .in_force()
+        .spec
+        .engine()
+        .admitted()
+        .expect("admitted")
+        .load_limits(0, MODEL)
+        .expect("load limits");
+    assert_eq!(
+        room.put_out(-5, None),
+        None,
+        "booking on unavailable worker A cannot reopen B"
+    );
+
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+    let evicted = AtomicBool::new(false);
+    let checks = AtomicUsize::new(0);
+    let started = std::sync::Barrier::new(2);
+    let reject = |_: &dyn Worker| false;
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        prompt: sized(20),
+        ..sides.request(true)
+    };
+    thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        scope.spawn(|| {
+            started.wait();
+            while !stop.load(Ordering::Acquire) {
+                if room.put_out(-5, None).is_some() {
+                    evicted.store(true, Ordering::Release);
+                    break;
+                }
+                checks.fetch_add(1, Ordering::Release);
+            }
+        });
+        started.wait();
+        for round in 0..20_000 {
+            if evicted.load(Ordering::Acquire) {
+                break;
+            }
+            assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+            if round == 0 || round == 10_000 {
+                let seen = checks.load(Ordering::Acquire);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while checks.load(Ordering::Acquire) < seen + 2 && !evicted.load(Ordering::Acquire)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "reader must complete a check between writer iterations"
+                    );
+                    thread::yield_now();
+                }
+            }
+        }
+    });
+
+    assert!(
+        !evicted.load(Ordering::Acquire),
+        "arrival must not evict moved 20-token decode on B using worker A's 90-token credit"
+    );
+    assert!(put_out(&wait).is_none());
+
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::Ready);
+    sides.published[1].workers()[other_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let fill_a = engine
+        .place(&PlaceRequest {
+            prompt: sized(10),
+            ..sides.request(true)
+        })
+        .expect("remaining 10 tokens fill worker A");
+    assert_eq!(fill_a.decode_id(), Some(first_id));
+    assert_eq!(
+        room.put_out(-5, None),
+        Some(-100),
+        "restored 90-token listing reopens worker A at the 50-token threshold"
+    );
+    assert!(put_out(&wait).is_some());
+    drop((fill, fill_a, listed, wait));
+}
