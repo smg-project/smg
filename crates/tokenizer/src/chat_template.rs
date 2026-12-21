@@ -3980,17 +3980,19 @@ fn trim_method_chars<'a>(text: &'a str, chars: &str, method: &str) -> &'a str {
     apply(&stack[..count])
 }
 
+/// Splits from `first`, `finder`'s first match of a non-empty UTF-8 needle in `s`.
 fn split_from_first(
     s: &str,
     safe: bool,
-    remaining: Option<usize>,
+    after_first: Option<usize>,
     first: usize,
     finder: &memchr::memmem::Finder<'_>,
 ) -> Value {
     let sep_len = finder.needle().len();
-    debug_assert_eq!(
-        s.as_bytes().get(first..first + sep_len),
-        Some(finder.needle())
+    debug_assert!(
+        std::str::from_utf8(finder.needle()).is_ok_and(|n| !n.is_empty())
+            && finder.find(s.as_bytes()) == Some(first),
+        "finder must hold a non-empty UTF-8 needle and first must be its first match in s"
     );
     let wrap = |item: &str| {
         if safe {
@@ -3999,7 +4001,7 @@ fn split_from_first(
             Value::from(item)
         }
     };
-    let mut rem = remaining;
+    let mut rem = after_first;
     let mut parts = Vec::with_capacity(rem.map_or(4, |r| r.saturating_add(2).min(16)));
     parts.push(wrap(&s[..first]));
     let mut pos = first + sep_len;
@@ -4017,20 +4019,22 @@ fn split_from_first(
     Value::from(parts)
 }
 
+/// Replaces from `first`, `finder`'s first match of a non-empty UTF-8 needle in `s`.
 fn replace_from_first(
     s: &str,
     new: &str,
-    remaining: usize,
+    after_first: usize,
     first: usize,
     finder: &memchr::memmem::Finder<'_>,
 ) -> Value {
     let old_len = finder.needle().len();
-    debug_assert_eq!(
-        s.as_bytes().get(first..first + old_len),
-        Some(finder.needle())
+    debug_assert!(
+        std::str::from_utf8(finder.needle()).is_ok_and(|n| !n.is_empty())
+            && finder.find(s.as_bytes()) == Some(first),
+        "finder must hold a non-empty UTF-8 needle and first must be its first match in s"
     );
-    let cap = if remaining == 0 {
-        (s.len() - old_len).saturating_add(new.len())
+    let cap = if after_first == 0 {
+        s.len().saturating_sub(old_len).saturating_add(new.len())
     } else {
         s.len()
     };
@@ -4038,7 +4042,7 @@ fn replace_from_first(
     out.push_str(&s[..first]);
     out.push_str(new);
     let mut pos = first + old_len;
-    let mut rem = remaining;
+    let mut rem = after_first;
     while rem > 0 {
         let Some(rel) = finder.find(&s.as_bytes()[pos..]) else {
             break;
@@ -4065,9 +4069,9 @@ fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option
                 None => None,
                 Some(v) => Some(i64::try_from(v.clone()).ok()?),
             };
-            let remaining = match maxsplit {
+            let after_first = match maxsplit {
                 Some(0) => return Some(Value::from(vec![value.clone()])),
-                Some(n) if n > 0 => Some(n as usize - 1),
+                Some(n) if n > 0 => usize::try_from(n).ok().map(|n| n - 1),
                 _ => None,
             };
             let finder = memchr::memmem::Finder::new(sep.as_bytes());
@@ -4076,7 +4080,7 @@ fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option
                 Some(first) => Some(split_from_first(
                     s,
                     value.is_safe(),
-                    remaining,
+                    after_first,
                     first,
                     &finder,
                 )),
@@ -4110,15 +4114,11 @@ fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option
             if old.is_empty() {
                 return None;
             }
-            let remaining = if count < 0 {
-                usize::MAX
-            } else {
-                count as usize - 1
-            };
+            let after_first = usize::try_from(count).map_or(usize::MAX, |n| n - 1);
             let finder = memchr::memmem::Finder::new(old.as_bytes());
             match finder.find(s.as_bytes()) {
                 None => Some(value.clone()),
-                Some(first) => Some(replace_from_first(s, new, remaining, first, &finder)),
+                Some(first) => Some(replace_from_first(s, new, after_first, first, &finder)),
             }
         }
         _ => None,
