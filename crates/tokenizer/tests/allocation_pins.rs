@@ -2605,6 +2605,159 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
     }
 }
 
+/// DeepSeek V3.2 direct-span tool renders borrow `messages` and `tools` and avoid re-flattening:
+/// growing turns (2 vs 40), nested tool schema keys (2 vs 40), or user body size (10 B vs 100 KB)
+/// does not add message-clone, tool-clone, or flatten allocations.
+#[test]
+fn deepseek_v32_tools_render_skips_message_and_tool_clone() {
+    use serde_json::{json, Map, Value};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["DeepseekV32ForCausalLM"]}"#,
+    )
+    .expect("write config.json");
+    let specials = [
+        "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>",
+        "<\u{ff5c}User\u{ff5c}>",
+        "<\u{ff5c}Assistant\u{ff5c}>",
+        "<think>",
+        "</think>",
+        "\u{ff5c}DSML\u{ff5c}",
+    ];
+    let hf_raw = common::byte_level_bpe(&common::FEW_MERGES, &specials);
+    let tok_path = dir.path().join("tokenizer.json");
+    hf_raw.save(&tok_path, false).expect("save tokenizer.json");
+    let tok = Arc::new(
+        HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
+            .expect("load deepseek v3.2 tokenizer"),
+    );
+
+    let make_tool = |prop_count: usize| -> Value {
+        let mut props = Map::new();
+        for i in 0..prop_count {
+            props.insert(
+                format!("field_{i:02}"),
+                json!({ "type": "string", "description": format!("desc-{i:02}") }),
+            );
+        }
+        json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Search indexed records",
+                "parameters": { "type": "object", "properties": Value::Object(props) }
+            }
+        })
+    };
+    let thin_tools = vec![make_tool(2)];
+    let rich_tools = vec![make_tool(40)];
+
+    for with_sys in [true, false] {
+        let tok = Arc::clone(&tok);
+        let tools = thin_tools.clone();
+        std::thread::spawn(move || {
+            let make_conv = |turns: usize| -> Vec<Value> {
+                let mut v = Vec::with_capacity(turns + usize::from(with_sys));
+                if with_sys {
+                    v.push(json!({ "role": "system", "content": "Be terse." }));
+                }
+                for i in 0..turns {
+                    let role = if i % 2 == 0 { "user" } else { "assistant" };
+                    v.push(json!({ "role": role, "content": format!("turn-{i}-body") }));
+                }
+                v
+            };
+            let short = make_conv(2);
+            let long = make_conv(40);
+            let mk = || ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(tools.as_slice()),
+                ..Default::default()
+            };
+            let _ = tok
+                .apply_chat_template_with_encoding(&long, mk(), None)
+                .expect("warm");
+            let (s_out, s_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&short, mk(), None)
+                    .expect("short")
+            });
+            let (l_out, l_calls) = allocations_during(|| {
+                tok.apply_chat_template_with_encoding(&long, mk(), None)
+                    .expect("long")
+            });
+            assert!(s_out.text.contains("## Tools\n") && l_out.text.contains("## Tools\n"));
+            assert!(l_out.text.contains("turn-39-body"));
+            assert!(matches!(l_out.encoding, PromptEncoding::FromText));
+            assert!(
+                l_calls <= s_calls + 8,
+                "with_sys={with_sys}: 40-turn V3.2 tool render must not clone messages \
+                 ({l_calls} vs 2-turn {s_calls})"
+            );
+        })
+        .join()
+        .expect("v32 tools turns pin thread");
+    }
+
+    let tok_tools = Arc::clone(&tok);
+    std::thread::spawn(move || {
+        let msgs = vec![
+            json!({ "role": "system", "content": "Be terse." }),
+            json!({ "role": "user", "content": "hi" }),
+        ];
+        let thin_p = || ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: Some(thin_tools.as_slice()),
+            ..Default::default()
+        };
+        let rich_p = || ChatTemplateParams {
+            add_generation_prompt: true,
+            tools: Some(rich_tools.as_slice()),
+            ..Default::default()
+        };
+        let _ = tok_tools
+            .apply_chat_template_with_encoding(&msgs, rich_p(), None)
+            .expect("warm rich tools");
+        let (_, thin_calls) = allocations_during(|| {
+            tok_tools
+                .apply_chat_template_with_encoding(&msgs, thin_p(), None)
+                .expect("thin tools")
+        });
+        let (rich_out, rich_calls) = allocations_during(|| {
+            tok_tools
+                .apply_chat_template_with_encoding(&msgs, rich_p(), None)
+                .expect("rich tools")
+        });
+        assert!(rich_out.text.contains("field_39"));
+        assert!(
+            rich_calls <= thin_calls + 12,
+            "40-property tool render must not clone tools ({rich_calls} vs 2-property {thin_calls})"
+        );
+
+        let small = vec![json!({ "role": "user", "content": "0123456789" })];
+        let big = vec![json!({ "role": "user", "content": "a".repeat(100_000) })];
+        let (_, small_calls) = allocations_during(|| {
+            tok_tools
+                .apply_chat_template_with_encoding(&small, thin_p(), None)
+                .expect("small body with tools")
+        });
+        let (big_out, big_calls) = allocations_during(|| {
+            tok_tools
+                .apply_chat_template_with_encoding(&big, thin_p(), None)
+                .expect("big body with tools")
+        });
+        assert!(big_out.text.len() > 100_000);
+        assert!(
+            big_calls <= small_calls + 4,
+            "100 KB V3.2 tool render must not re-flatten or clone body ({big_calls} vs 10 B {small_calls})"
+        );
+    })
+    .join()
+    .expect("v32 tools schema & body pin thread");
+}
+
 #[test]
 fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
     use serde_json::{json, Map, Value};
