@@ -252,7 +252,8 @@ async def serve_grpc(
     # tokenizer role exactly as the upstream engine entry point does; the
     # scheduler subprocesses publish their own role when they start.
     # Re-publish is last-publish-wins upstream, so this is safe if the caller
-    # already published.
+    # already published, provided it resolved any ``auto`` parser first:
+    # SGLang refuses a declaration on a published record.
     resolve_server_args(server_args)
     resolve_auto_parsers(server_args)
     publish(server_args, role="tokenizer")

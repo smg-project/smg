@@ -8,8 +8,9 @@ import pytest
 from smg_grpc_servicer.sglang import compat
 
 
-def _stub_parser_resolution(monkeypatch, resolved_view=lambda args: args):
-    """Engine modules the parser resolution reads, recording each detection."""
+def _stub_parser_resolution(monkeypatch, resolved_view=lambda args: SimpleNamespace(**vars(args))):
+    """Engine modules the parser resolution reads, recording each detection. The
+    resolved view is a copy, so a test can tell which object detection got."""
     detected = []
     detection = ModuleType("sglang.srt.parser.template_detection")
     detection.resolve_auto_parsers = detected.append
@@ -28,7 +29,8 @@ def test_auto_parser_is_detected(monkeypatch, parsers):
     detected = _stub_parser_resolution(monkeypatch)
     args = SimpleNamespace(reasoning_parser=parsers[0], tool_call_parser=parsers[1])
     compat.resolve_auto_parsers(args)
-    assert detected == [args]
+    # Detection declares on the record itself, not on the resolved view.
+    assert len(detected) == 1 and detected[0] is args
 
 
 @pytest.mark.parametrize("parsers", [(None, None), ("qwen3", None), ("deepseek-v41", "deepseekv4")])
