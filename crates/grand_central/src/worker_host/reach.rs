@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::remainder::RowRemainder;
+#[cfg(feature = "controller")]
+use crate::engine::decision::{SUBSET_HINT, WIRES};
 #[cfg(any(test, feature = "follower", feature = "controller"))]
 use crate::store::GatewayId;
 use crate::{engine::view::WireModes, store::Reachability};
@@ -62,45 +64,95 @@ impl Reach {
 }
 
 /// One bit of a byte for each set of wires a gateway can state.
-const WIRE_SETS: u8 = WireModes::from_bits(u8::MAX).bits() + 1;
+pub(crate) const WIRE_SETS: u8 = WireModes::from_bits(u8::MAX).bits() + 1;
 const _: () = assert!(WIRE_SETS <= 8, "one bit of a byte for each set of wires");
 
+/// Each eviction steps a golden-ratio stride through the keys, so the key that came last is not
+/// the next to go and no round of asks keeps step with it.
 #[cfg(feature = "controller")]
-pub(crate) use cache::Projection;
+pub(crate) fn stride_pick(let_go: &mut u64, len: usize) -> usize {
+    *let_go += 1;
+    let stride = let_go.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    ((stride * len as u64) >> 32) as usize
+}
+
+#[cfg(feature = "controller")]
+pub(crate) use cache::Projected;
 
 #[cfg(feature = "controller")]
 mod cache {
     use parking_lot::RwLock;
-    use rustc_hash::{FxHashMap, FxHashSet};
+    use rustc_hash::FxHashMap;
 
     use super::*;
 
-    const WIRE_SLOTS: usize = WIRE_SETS as usize + 1;
     const LOCAL_ENTRIES: usize = 256;
-    const LOCAL_PLACES: usize = 1 << 16;
-    pub(super) const WHOLE: Projection = Projection::Whole;
+    const MAX_LOCAL_ENTRIES: usize = 4_096;
+    const LOCAL_PLACES: usize = 1 << 20;
     type LocalKey = (GatewayId, u8);
+    pub(super) type WireSlots = [OnceLock<Box<[u32]>>; WIRE_SETS as usize];
 
-    #[derive(Clone, Debug)]
-    pub(crate) enum Projection {
-        Unreached,
-        Emptied(u64),
-        Whole,
-        Narrowed(Arc<[u32]>, u64),
+    pub(super) fn wire_slot(
+        cell: &OnceLock<Box<WireSlots>>,
+        wires: WireModes,
+        build: impl FnOnce() -> Box<[u32]>,
+    ) -> &[u32] {
+        let slots = cell.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        slots[usize::from(wires.bits())].get_or_init(build)
     }
 
-    impl Projection {
-        fn places_len(&self) -> usize {
-            match self {
-                Self::Narrowed(places, _) => places.len(),
-                Self::Unreached | Self::Emptied(_) | Self::Whole => 0,
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Projected<'a> {
+        Unreached,
+        Emptied(&'static str, u64),
+        Whole,
+        Narrowed(&'a [u32], u64),
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct WireSet {
+        pub(super) all: Vec<u32>,
+        /// Bit `m` is set when at least one worker in `all` misses mask `m`.
+        miss: u8,
+        or: WireModes,
+        by_wire: OnceLock<Box<WireSlots>>,
+    }
+
+    impl WireSet {
+        fn push(&mut self, place: u32, wires: WireModes) {
+            self.all.push(place);
+            self.miss |= (0..WIRE_SETS).fold(0, |h, m| h | (u8::from(wires.bits() & m == 0) << m));
+            self.or = self.or.union(wires);
+        }
+
+        fn places(&self, reach: &ListReach, wires: Option<WireModes>) -> (&[u32], u64, u8) {
+            if self.all.is_empty() {
+                return (&[], 0, 0);
             }
+            let Some(w) = wires.filter(|w| self.miss & (1 << w.bits()) != 0) else {
+                return (&self.all, 0, WIRE_SETS);
+            };
+            if !w.intersects(self.or) {
+                return (&[], self.all.len() as u64, 0);
+            }
+            let slice = wire_slot(&self.by_wire, w, || {
+                #[cfg(test)]
+                reach.stats[0].fetch_add(1, Ordering::Relaxed);
+                self.all
+                    .iter()
+                    .copied()
+                    .filter(|&p| reach.workers[p as usize].wires.intersects(w))
+                    .collect()
+            });
+            (slice, (self.all.len() - slice.len()) as u64, w.bits())
         }
     }
 
-    #[derive(Debug)]
+    /// Bounded cache for owners matching both `Any` and host-local workers under one wire mask.
+    /// All-local, foreign, and single-side asks borrow immutable O(n_M) generation slices lock-free.
+    #[derive(Debug, Default)]
     pub(super) struct LocalTable {
-        pub(super) entries: FxHashMap<LocalKey, Projection>,
+        pub(super) entries: FxHashMap<LocalKey, Arc<[u32]>>,
         keys: Vec<LocalKey>,
         pub(super) places: usize,
         let_go: u64,
@@ -109,65 +161,66 @@ mod cache {
     }
 
     impl LocalTable {
-        fn insert(&mut self, key: LocalKey, projection: Projection) -> Projection {
+        fn insert(&mut self, key: LocalKey, places: Arc<[u32]>) -> Arc<[u32]> {
             if let Some(existing) = self.entries.get(&key) {
-                return existing.clone();
+                return Arc::clone(existing);
             }
-            let added = projection.places_len();
+            let added = places.len();
             if self.max_entries == 0 || added > self.max_places {
-                return projection;
+                return places;
             }
             while (self.entries.len() >= self.max_entries || self.places + added > self.max_places)
                 && !self.keys.is_empty()
             {
-                self.let_go += 1;
-                let stride = self.let_go.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-                let at = ((stride * self.keys.len() as u64) >> 32) as usize;
-                let evicted = self.keys.swap_remove(at);
-                if let Some(removed) = self.entries.remove(&evicted) {
-                    self.places -= removed.places_len();
+                let at = stride_pick(&mut self.let_go, self.keys.len());
+                if let Some(gone) = self.entries.remove(&self.keys.swap_remove(at)) {
+                    self.places -= gone.len();
                 }
             }
             self.places += added;
             self.keys.push(key);
-            self.entries.insert(key, projection.clone());
-            projection
+            self.entries.insert(key, Arc::clone(&places));
+            places
         }
     }
 
-    /// Gateways owning no host-local worker share one lock-free slot per wire mask.
+    fn merge_sorted(a: &[u32], b: &[u32]) -> Arc<[u32]> {
+        let (mut out, mut i, mut j) = (Vec::with_capacity(a.len() + b.len()), 0, 0);
+        while i < a.len() && j < b.len() {
+            let take_a = a[i] < b[j];
+            out.push(if take_a { a[i] } else { b[j] });
+            (i, j) = (i + usize::from(take_a), j + usize::from(!take_a));
+        }
+        out.extend_from_slice(&a[i..]);
+        out.extend_from_slice(&b[j..]);
+        Arc::from(out)
+    }
+
     #[derive(Debug)]
     pub(super) struct LocalReach {
-        pub(super) has_any: bool,
-        pub(super) owners: FxHashSet<GatewayId>,
-        foreign: [OnceLock<Projection>; WIRE_SLOTS],
-        pub(super) owned: RwLock<LocalTable>,
+        pub(super) any: WireSet,
+        pub(super) owners: FxHashMap<GatewayId, WireSet>,
+        pub(super) merged: RwLock<LocalTable>,
     }
 
     impl LocalReach {
         pub(super) fn of(workers: &[Reach]) -> Self {
-            let mut has_any = false;
-            let mut owners = FxHashSet::default();
-            for worker in workers {
-                match worker.from {
-                    Reachability::Any => has_any = true,
-                    Reachability::Gateway(gateway) => {
-                        owners.insert(gateway);
-                    }
+            let mut any = WireSet::default();
+            let mut owners = FxHashMap::<GatewayId, WireSet>::default();
+            for (place, w) in (0_u32..).zip(workers.iter()) {
+                match w.from {
+                    Reachability::Any => any.push(place, w.wires),
+                    Reachability::Gateway(gw) => owners.entry(gw).or_default().push(place, w.wires),
                 }
             }
             Self {
-                has_any,
-                owners,
-                foreign: std::array::from_fn(|_| OnceLock::new()),
-                owned: RwLock::new(LocalTable {
-                    entries: FxHashMap::default(),
-                    keys: Vec::new(),
-                    places: 0,
-                    let_go: 0,
-                    max_entries: LOCAL_ENTRIES,
+                any,
+                merged: RwLock::new(LocalTable {
+                    max_entries: owners.len().clamp(LOCAL_ENTRIES, MAX_LOCAL_ENTRIES),
                     max_places: LOCAL_PLACES,
+                    ..LocalTable::default()
                 }),
+                owners,
             }
         }
 
@@ -176,20 +229,38 @@ mod cache {
             reach: &ListReach,
             gateway: GatewayId,
             wires: Option<WireModes>,
-            hold: &'a mut Option<Projection>,
-        ) -> &'a Projection {
-            let slot = wires.map_or(WIRE_SETS, WireModes::bits);
-            if !self.owners.contains(&gateway) {
-                return self.foreign[usize::from(slot)]
-                    .get_or_init(|| reach.compute_projection(gateway, wires));
+            hold: &'a mut Option<Arc<[u32]>>,
+        ) -> Projected<'a> {
+            let (any, any_u, any_s) = self.any.places(reach, wires);
+            let Some(owner) = self.owners.get(&gateway) else {
+                return if self.any.all.is_empty() {
+                    Projected::Unreached
+                } else if any.is_empty() {
+                    Projected::Emptied(WIRES, any_u)
+                } else {
+                    Projected::Narrowed(any, any_u)
+                };
+            };
+            let (own, own_u, own_s) = owner.places(reach, wires);
+            if any.len() + own.len() == reach.workers.len() {
+                return Projected::Whole;
             }
-            let key = (gateway, slot);
-            let cached = self.owned.read().entries.get(&key).cloned();
-            let cached = cached.unwrap_or_else(|| {
-                let built = reach.compute_projection(gateway, wires);
-                self.owned.write().insert(key, built)
-            });
-            hold.insert(cached)
+            let undialed = any_u + own_u;
+            match (any.is_empty(), own.is_empty()) {
+                (true, true) => Projected::Emptied(WIRES, undialed),
+                (true, false) => Projected::Narrowed(own, undialed),
+                (false, true) => Projected::Narrowed(any, undialed),
+                (false, false) => {
+                    let key = (gateway, (any_s << 4) | own_s);
+                    let cached = self.merged.read().entries.get(&key).cloned();
+                    let merged = cached.unwrap_or_else(|| {
+                        #[cfg(test)]
+                        reach.stats[1].fetch_add(1, Ordering::Relaxed);
+                        self.merged.write().insert(key, merge_sorted(any, own))
+                    });
+                    Projected::Narrowed(hold.insert(merged), undialed)
+                }
+            }
         }
     }
 }
@@ -200,11 +271,11 @@ pub(crate) struct ListReach {
     locals: bool,
     dialed_whole: u8,
     #[cfg(feature = "controller")]
-    by_wire: OnceLock<Box<[OnceLock<Projection>; WIRE_SETS as usize]>>,
+    by_wire: OnceLock<Box<cache::WireSlots>>,
     #[cfg(feature = "controller")]
     local: Option<Box<cache::LocalReach>>,
     #[cfg(all(test, feature = "controller"))]
-    walks: AtomicU64,
+    stats: [AtomicU64; 3],
 }
 
 impl Clone for ListReach {
@@ -246,7 +317,7 @@ impl ListReach {
             #[cfg(feature = "controller")]
             local,
             #[cfg(all(test, feature = "controller"))]
-            walks: AtomicU64::new(0),
+            stats: Default::default(),
         }
     }
 
@@ -265,42 +336,14 @@ impl ListReach {
     pub(crate) fn worker_count(&self) -> usize {
         self.workers.len()
     }
-
-    /// Returns the number of workers the gateway dials, including those sharing no wire.
-    #[cfg(feature = "controller")]
-    fn append_places(
-        &self,
-        gateway: GatewayId,
-        wires: Option<WireModes>,
-        places: &mut Vec<u32>,
-    ) -> usize {
-        let mut dialed = 0;
-        for (place, worker) in (0_u32..).zip(self.workers.iter()) {
-            match worker.taken_by(gateway, wires) {
-                Take::Unreached => {}
-                Take::Unshared => dialed += 1,
-                Take::Place => {
-                    dialed += 1;
-                    places.push(place);
-                }
-            }
-        }
-        dialed
-    }
 }
 
 #[cfg(feature = "controller")]
 impl ListReach {
     #[inline]
-    pub(crate) fn dials_any(&self, gateway: GatewayId) -> bool {
-        match &self.local {
-            None => !self.workers.is_empty(),
-            Some(local) => local.has_any || local.owners.contains(&gateway),
-        }
-    }
-
-    #[inline]
     pub(crate) fn takes(&self, place: u32, gateway: GatewayId, wires: Option<WireModes>) -> bool {
+        #[cfg(test)]
+        self.stats[2].fetch_add(1, Ordering::Relaxed);
         self.workers
             .get(place as usize)
             .is_some_and(|worker| worker.taken_by(gateway, wires) == Take::Place)
@@ -311,39 +354,39 @@ impl ListReach {
         &'a self,
         gateway: GatewayId,
         wires: Option<WireModes>,
-        hold: &'a mut Option<Projection>,
-    ) -> &'a Projection {
+        subset: Option<u32>,
+        hold: &'a mut Option<Arc<[u32]>>,
+    ) -> Projected<'a> {
+        if subset == Some(0) {
+            return match &self.local {
+                None if self.workers.is_empty() => Projected::Unreached,
+                Some(l) if l.any.all.is_empty() && !l.owners.contains_key(&gateway) => {
+                    Projected::Unreached
+                }
+                _ => Projected::Emptied(SUBSET_HINT, 0),
+            };
+        }
         if let Some(local) = &self.local {
             return local.project(self, gateway, wires, hold);
         }
-        let Some(wires) = wires else {
-            return &cache::WHOLE;
+        let Some(wires) = wires.filter(|&w| !self.whole(Some(w))) else {
+            return Projected::Whole;
         };
-        let slots = self
-            .by_wire
-            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
-        slots[usize::from(wires.bits())]
-            .get_or_init(|| self.compute_projection(gateway, Some(wires)))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn compute_projection(&self, gateway: GatewayId, wires: Option<WireModes>) -> Projection {
-        #[cfg(test)]
-        self.walks.fetch_add(1, Ordering::Relaxed);
-        let mut places = Vec::new();
-        let dialed = self.append_places(gateway, wires, &mut places);
-        if dialed == 0 {
-            return Projection::Unreached;
-        }
-        let undialed = (dialed - places.len()) as u64;
+        let places = cache::wire_slot(&self.by_wire, wires, || {
+            #[cfg(test)]
+            self.stats[0].fetch_add(1, Ordering::Relaxed);
+            (0_u32..)
+                .zip(self.workers.iter())
+                .filter(|(_, w)| w.wires.intersects(wires))
+                .map(|(p, _)| p)
+                .collect()
+        });
+        let undialed = (self.workers.len() - places.len()) as u64;
         if places.is_empty() {
-            return Projection::Emptied(undialed);
+            Projected::Emptied(WIRES, undialed)
+        } else {
+            Projected::Narrowed(places, undialed)
         }
-        if places.len() == self.workers.len() {
-            return Projection::Whole;
-        }
-        Projection::Narrowed(Arc::from(places), undialed)
     }
 }
 

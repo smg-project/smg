@@ -441,13 +441,13 @@ fn repeated_host_local_filter_reuses_cached_places_for_owner_and_foreign() {
         ptr::eq(owner_a.as_ptr(), owner_b.as_ptr()),
         "repeated owner asks must reuse the cached list projection"
     );
-    assert_eq!(reach.walks(), 1);
+    assert_eq!((reach.walks(), reach.merges()), (0, 1));
 
     for _ in 0..100 {
         let taken = first.taken(&reach, plain(ASKER), std::iter::empty());
         assert_eq!(Answer::from(taken), held(Some(&[0, 2, 3, 4]), &[], &[]));
     }
-    assert_eq!(reach.walks(), 1);
+    assert_eq!((reach.walks(), reach.merges()), (0, 1));
 
     let Taken::Held(foreign_a) = first.taken(&reach, plain(GatewayId(3)), std::iter::empty())
     else {
@@ -466,13 +466,17 @@ fn repeated_host_local_filter_reuses_cached_places_for_owner_and_foreign() {
         ptr::eq(foreign_a.as_ptr(), foreign_b.as_ptr()),
         "foreign gateways must share one cached projection"
     );
-    assert_eq!(reach.walks(), 2);
+    assert_eq!(
+        reach.walks(),
+        0,
+        "foreign borrows the pre-indexed Any slice"
+    );
 
     for id in 100..1_100 {
         let taken = first.taken(&reach, plain(GatewayId(id)), std::iter::empty());
         assert_eq!(Answer::from(taken), held(Some(&[0, 3, 4]), &[], &[]));
     }
-    assert_eq!(reach.walks(), 2, "foreign gateway churn adds no walks");
+    assert_eq!(reach.walks(), 0, "foreign gateway churn adds no walks");
     assert_eq!(reach.local_cache_stats(), (1, 4));
 
     let emptied = first.taken(&reach, stating(ASKER, WireModes::ZMQ), std::iter::empty());
@@ -481,7 +485,11 @@ fn repeated_host_local_filter_reuses_cached_places_for_owner_and_foreign() {
     let emptied_again = second.taken(&reach, stating(ASKER, WireModes::ZMQ), std::iter::empty());
     assert_eq!(Answer::from(emptied_again), Answer::Emptied(WIRES));
     assert_eq!(second.undialed(), 4);
-    assert_eq!(reach.walks(), 3);
+    assert_eq!(
+        reach.walks(),
+        0,
+        "unmatched wire mask empties without walking"
+    );
 
     let vetoes = [
         StandingVeto {
@@ -568,7 +576,7 @@ fn generation_change_rebuilds_cache_and_drops_old_generation() {
     };
     assert_eq!(h2.places, None, "owner now takes every worker in gen2");
     assert_eq!(buffers.undialed(), 0);
-    assert_eq!(reach2.walks(), 1);
+    assert_eq!(reach2.walks(), 0);
 
     let expected_foreign: Vec<u32> = (0_u32..)
         .zip(objects.lent(&gen2, Role::Single).workers.iter())
@@ -580,12 +588,12 @@ fn generation_change_rebuilds_cache_and_drops_old_generation() {
         panic!("expected foreign gen2");
     };
     assert_eq!(f2.places, Some(expected_foreign.as_slice()));
-    assert_eq!(reach2.walks(), 2);
+    assert_eq!(reach2.walks(), 0);
     for _ in 0..20 {
         let _ = buffers.taken(reach2, stating(ASKER, HTTP), std::iter::empty());
         let _ = buffers.taken(reach2, stating(OTHER, HTTP), std::iter::empty());
     }
-    assert_eq!(reach2.walks(), 2);
+    assert_eq!(reach2.walks(), 0);
 
     drop(gen1);
     assert!(
@@ -620,14 +628,15 @@ fn local_cache_bounds_entries_and_places_under_owner_churn() {
     }
 
     let walks_before = reach.walks();
+    let merges_before = reach.merges();
     for _ in 0..50 {
         let taken = buffers.taken(&reach, stating(GatewayId(16), HTTP), std::iter::empty());
         assert_eq!(Answer::from(taken), held(Some(&[0, 17]), &[], &[]));
     }
     assert_eq!(
-        reach.walks(),
-        walks_before,
-        "cached owner stays hot with zero extra walks"
+        (reach.walks(), reach.merges()),
+        (walks_before, merges_before),
+        "cached owner stays hot with zero extra walks or merges"
     );
 
     // An entry wider than max_places is answered uncached without disturbing existing entries.
@@ -714,6 +723,215 @@ fn concurrent_callers_share_and_evict_cached_projections_safely() {
     });
     let (entries, places) = local_reach.local_cache_stats();
     assert!(entries <= 6 && places <= 24);
+}
+
+#[test]
+fn alternating_owners_beside_large_any_pool_do_not_thrash_cache() {
+    let mut workers = vec![any(HTTP); 32_768];
+    workers.push(local(ASKER, HTTP));
+    workers.push(local(OTHER, HTTP));
+    let reach = ListReach::new(workers);
+    let mut buffers = GatewayPlaces::default();
+
+    let (asker_ptr, other_ptr) = {
+        let Taken::Held(a) = buffers.taken(&reach, plain(ASKER), std::iter::empty()) else {
+            panic!("expected narrowed places for ASKER");
+        };
+        let a_places = a.places.expect("narrowed");
+        assert_eq!(a_places.len(), 32_769);
+        assert_eq!(a_places.last(), Some(&32_768));
+        let a_ptr = a_places.as_ptr();
+        assert_eq!(buffers.undialed(), 0);
+
+        let Taken::Held(b) = buffers.taken(&reach, plain(OTHER), std::iter::empty()) else {
+            panic!("expected narrowed places for OTHER");
+        };
+        let b_places = b.places.expect("narrowed");
+        assert_eq!(b_places.len(), 32_769);
+        assert_eq!(b_places.last(), Some(&32_769));
+        let b_ptr = b_places.as_ptr();
+        assert_eq!(buffers.undialed(), 0);
+        (a_ptr, b_ptr)
+    };
+
+    for _ in 0..20 {
+        let Taken::Held(a) = buffers.taken(&reach, plain(ASKER), std::iter::empty()) else {
+            panic!("expected cached ASKER");
+        };
+        let a_places = a.places.expect("narrowed");
+        assert_eq!(a_places.len(), 32_769);
+        assert_eq!(a_places.as_ptr(), asker_ptr);
+
+        let Taken::Held(b) = buffers.taken(&reach, plain(OTHER), std::iter::empty()) else {
+            panic!("expected cached OTHER");
+        };
+        let b_places = b.places.expect("narrowed");
+        assert_eq!(b_places.len(), 32_769);
+        assert_eq!(b_places.as_ptr(), other_ptr);
+    }
+    assert_eq!(
+        (reach.walks(), reach.merges()),
+        (0, 2),
+        "alternating owners over a large Any pool must do zero worker scans, merge each owner once, and never evict"
+    );
+    assert_eq!(reach.local_cache_stats(), (2, 65_538));
+}
+
+#[test]
+fn many_host_local_zmq_owners_do_not_evict_or_rescan() {
+    let reach = ListReach::new((1..=1_000_u64).map(|gw| local(GatewayId(gw), WireModes::ZMQ)));
+    let mut buffers = GatewayPlaces::default();
+
+    for round in 0..2 {
+        for gw in 1..=1_000_u64 {
+            let taken = buffers.taken(
+                &reach,
+                stating(GatewayId(gw), WireModes::ZMQ),
+                std::iter::empty(),
+            );
+            let place = u32::try_from(gw - 1).expect("fits u32");
+            assert_eq!(
+                Answer::from(taken),
+                held(Some(&[place]), &[], &[]),
+                "round {round} gw {gw}"
+            );
+            assert_eq!(buffers.undialed(), 0);
+        }
+    }
+    assert_eq!(
+        (reach.walks(), reach.merges()),
+        (0, 0),
+        "1,000 host-local ZMQ owners must borrow directly from immutable generation slices"
+    );
+    assert_eq!(reach.local_cache_stats(), (0, 0));
+
+    // Mixed-wire host-local owners and hybrid Any(HTTP) + local(ZMQ) lists also avoid merges.
+    let mixed_local = ListReach::new([
+        local(ASKER, HTTP),
+        local(ASKER, GRPC),
+        local(OTHER, WireModes::ZMQ),
+    ]);
+    let Taken::Held(http_a) = buffers.taken(&mixed_local, stating(ASKER, HTTP), std::iter::empty())
+    else {
+        panic!("expected split-owner HTTP slice");
+    };
+    let http_ptr = http_a.places.expect("narrowed").as_ptr();
+    assert_eq!(buffers.undialed(), 1);
+    let Taken::Held(http_b) = buffers.taken(&mixed_local, stating(ASKER, HTTP), std::iter::empty())
+    else {
+        panic!("expected cached split-owner HTTP slice");
+    };
+    assert_eq!(http_b.places, Some([0].as_slice()));
+    assert_eq!(http_b.places.expect("narrowed").as_ptr(), http_ptr);
+    assert_eq!((mixed_local.walks(), mixed_local.merges()), (1, 0));
+    assert_eq!(mixed_local.local_cache_stats(), (0, 0));
+
+    let hybrid = ListReach::new([
+        any(HTTP),
+        any(HTTP),
+        local(ASKER, WireModes::ZMQ),
+        local(OTHER, WireModes::ZMQ),
+    ]);
+    assert_eq!(
+        Answer::from(buffers.taken(&hybrid, stating(ASKER, HTTP), std::iter::empty())),
+        held(Some(&[0, 1]), &[], &[])
+    );
+    assert_eq!(buffers.undialed(), 1);
+    assert_eq!(
+        Answer::from(buffers.taken(&hybrid, stating(ASKER, WireModes::ZMQ), std::iter::empty())),
+        held(Some(&[2]), &[], &[])
+    );
+    assert_eq!(buffers.undialed(), 2);
+    assert_eq!((hybrid.walks(), hybrid.merges()), (0, 0));
+    assert_eq!(hybrid.local_cache_stats(), (0, 0));
+}
+
+#[test]
+fn local_cache_evicts_by_cumulative_place_limit() {
+    // Deterministic (4, 4) case: two 2-place projections fit (4 places), then a 3-place projection
+    // must evict both regardless of eviction order, leaving (1, 3).
+    let reach = ListReach::new([
+        any(HTTP),
+        local(GatewayId(1), HTTP),
+        local(GatewayId(2), HTTP),
+        local(GatewayId(3), HTTP),
+        local(GatewayId(3), HTTP),
+    ])
+    .with_local_bounds(4, 4);
+    let mut buffers = GatewayPlaces::default();
+
+    assert_eq!(
+        Answer::from(buffers.taken(&reach, stating(GatewayId(1), HTTP), std::iter::empty())),
+        held(Some(&[0, 1]), &[], &[])
+    );
+    assert_eq!(reach.local_cache_stats(), (1, 2));
+    assert_eq!(
+        Answer::from(buffers.taken(&reach, stating(GatewayId(2), HTTP), std::iter::empty())),
+        held(Some(&[0, 2]), &[], &[])
+    );
+    assert_eq!(reach.local_cache_stats(), (2, 4));
+    assert_eq!(
+        Answer::from(buffers.taken(&reach, stating(GatewayId(3), HTTP), std::iter::empty())),
+        held(Some(&[0, 3, 4]), &[], &[])
+    );
+    assert_eq!(reach.local_cache_stats(), (1, 3));
+
+    // Wide entry cap (64) with tight place cap (7): each 3-place owner projection caps entries at 2.
+    let mut workers = vec![any(HTTP), any(HTTP), any(GRPC)];
+    for gw in 1..=8_u64 {
+        workers.push(local(GatewayId(gw), HTTP));
+    }
+    let bounded = ListReach::new(workers).with_local_bounds(64, 7);
+    for gw in 1..=8_u64 {
+        let place = u32::try_from(gw + 2).expect("fits u32");
+        let taken = buffers.taken(&bounded, stating(GatewayId(gw), HTTP), std::iter::empty());
+        assert_eq!(Answer::from(taken), held(Some(&[0, 1, place]), &[], &[]));
+        assert_eq!(buffers.undialed(), 1);
+        let (entries, places) = bounded.local_cache_stats();
+        assert!(places <= 7, "places {places} exceeded cap 7");
+        assert!(entries <= 2, "entries {entries} exceeded 7/3 = 2");
+    }
+}
+
+#[test]
+fn host_local_subset_hint_zero_and_foreign_wire_slots_stay_distinct() {
+    let mut buffers = GatewayPlaces::default();
+
+    let with_any = ListReach::new([any(GRPC), local(OTHER, HTTP)]);
+    assert_eq!(
+        Answer::from(buffers.taken(&with_any, none_of(plain(ASKER)), std::iter::empty())),
+        Answer::Emptied(SUBSET_HINT)
+    );
+    assert_eq!(with_any.walks(), 0);
+
+    let local_only = ListReach::new([local(OTHER, HTTP)]);
+    assert_eq!(
+        Answer::from(buffers.taken(&local_only, none_of(plain(OTHER)), std::iter::empty())),
+        Answer::Emptied(SUBSET_HINT)
+    );
+    assert_eq!(local_only.walks(), 0);
+
+    let foreign_list = ListReach::new([any(HTTP), any(GRPC), local(OTHER, HTTP)]);
+    let foreign = GatewayId(3);
+    assert_eq!(
+        Answer::from(buffers.taken(&foreign_list, plain(foreign), std::iter::empty())),
+        held(Some(&[0, 1]), &[], &[])
+    );
+    assert_eq!(buffers.undialed(), 0);
+    assert_eq!(
+        Answer::from(buffers.taken(
+            &foreign_list,
+            stating(foreign, WireModes::NONE),
+            std::iter::empty(),
+        )),
+        Answer::Emptied(WIRES)
+    );
+    assert_eq!(buffers.undialed(), 2);
+    assert_eq!(
+        Answer::from(buffers.taken(&foreign_list, stating(foreign, HTTP), std::iter::empty())),
+        held(Some(&[0]), &[], &[])
+    );
+    assert_eq!(buffers.undialed(), 1);
 }
 
 #[derive(Clone, Copy)]

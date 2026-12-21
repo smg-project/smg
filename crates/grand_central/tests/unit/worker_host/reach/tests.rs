@@ -295,19 +295,27 @@ fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
 #[cfg(feature = "controller")]
 impl ListReach {
     pub(crate) fn walks(&self) -> u64 {
-        self.walks.load(Ordering::Relaxed)
+        self.stats[0].load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn merges(&self) -> u64 {
+        self.stats[1].load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn takes_calls(&self) -> u64 {
+        self.stats[2].load(Ordering::Relaxed)
     }
 
     pub(crate) fn local_cache_stats(&self) -> (usize, usize) {
         self.local.as_ref().map_or((0, 0), |local| {
-            let table = local.owned.read();
+            let table = local.merged.read();
             (table.entries.len(), table.places)
         })
     }
 
     pub(crate) fn with_local_bounds(self, max_entries: usize, max_places: usize) -> Self {
         if let Some(local) = &self.local {
-            let mut table = local.owned.write();
+            let mut table = local.merged.write();
             table.max_entries = max_entries;
             table.max_places = max_places;
         }

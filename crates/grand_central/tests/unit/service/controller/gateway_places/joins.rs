@@ -527,3 +527,126 @@ fn an_entry_and_a_fallen_generation_weigh_what_the_bound_states() {
     let bound = (3 << 20) + (64 << 10);
     assert!(fallen <= bound, "the fallen generations: {fallen}");
 }
+
+#[test]
+fn warm_mixed_wire_veto_join_skips_per_request_reach_takes() {
+    let (store, ids) = fleet(4);
+    let t0 = Instant::now();
+    let at = |seconds: u64| t0 + Duration::from_secs(seconds);
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[0], Some(at(60)), Some(at(10)), false, t0),
+        VetoWrite::Written
+    );
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[1], Some(at(60)), None, false, t0),
+        VetoWrite::Written
+    );
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[2], Some(at(30)), None, false, t0),
+        VetoWrite::Written
+    );
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[3], Some(at(60)), Some(at(60)), false, t0),
+        VetoWrite::Written
+    );
+    let mut list = List::of(&ids);
+    list.reach = ListReach::new([any(HTTP), any(GRPC), any(HTTP), any(GRPC)]);
+    let world = store.snapshot();
+    let vetoes = world.gateway_vetoes(ASKER);
+    let mut table = Joins::default();
+    let mut buffers = GatewayPlaces::default();
+
+    let http_cold = buffers.taken_under(
+        &mut table,
+        &list.reach,
+        stating(ASKER, HTTP),
+        vetoes,
+        list.listed(),
+        t0,
+    );
+    assert_eq!(Answer::from(http_cold), held(Some(&[0, 2]), &[0, 2], &[0]));
+    let grpc_cold = buffers.taken_under(
+        &mut table,
+        &list.reach,
+        stating(ASKER, GRPC),
+        vetoes,
+        list.listed(),
+        t0,
+    );
+    assert_eq!(Answer::from(grpc_cold), held(Some(&[1, 3]), &[1, 3], &[3]));
+    let plain_cold = buffers.taken_under(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t0,
+    );
+    assert_eq!(Answer::from(plain_cold), held(None, &[0, 1, 2, 3], &[0, 3]));
+    counts_hold(&table);
+
+    let takes_after_warm = list.reach.takes_calls();
+    for _ in 0..25 {
+        let http = buffers.taken_under(
+            &mut table,
+            &list.reach,
+            stating(ASKER, HTTP),
+            vetoes,
+            list.listed(),
+            at(11),
+        );
+        assert_eq!(Answer::from(http), held(Some(&[0, 2]), &[0, 2], &[]));
+
+        let grpc = buffers.taken_under(
+            &mut table,
+            &list.reach,
+            stating(ASKER, GRPC),
+            vetoes,
+            list.listed(),
+            at(11),
+        );
+        assert_eq!(Answer::from(grpc), held(Some(&[1, 3]), &[1, 3], &[3]));
+    }
+    let http_expired = buffers.taken_under(
+        &mut table,
+        &list.reach,
+        stating(ASKER, HTTP),
+        vetoes,
+        list.listed(),
+        at(31),
+    );
+    assert_eq!(Answer::from(http_expired), held(Some(&[0, 2]), &[0], &[]));
+    assert_eq!(
+        list.reach.takes_calls(),
+        takes_after_warm,
+        "warm mixed-wire veto joins must evaluate only expiry without re-checking ListReach::takes"
+    );
+
+    // Emptied wire masks and subset_hint=0 return before touching Joins.
+    let made_before = table.made;
+    assert_eq!(
+        Answer::from(buffers.taken_under(
+            &mut table,
+            &list.reach,
+            stating(ASKER, WireModes::NONE),
+            vetoes,
+            list.listed(),
+            t0,
+        )),
+        Answer::Emptied(WIRES)
+    );
+    assert_eq!(
+        Answer::from(buffers.taken_under(
+            &mut table,
+            &list.reach,
+            none_of(plain(ASKER)),
+            vetoes,
+            list.listed(),
+            t0,
+        )),
+        Answer::Emptied(SUBSET_HINT)
+    );
+    assert_eq!(table.made, made_before);
+    assert_eq!(list.reach.takes_calls(), takes_after_warm);
+    counts_hold(&table);
+}
