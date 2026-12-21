@@ -75,6 +75,107 @@ async fn a_request_that_fits_passes_a_waiting_ticket_under_first_fit_alone() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_lower_fifo_arrival_promoting_a_first_fit_head_wakes_the_fitting_follower_off_request() {
+    use std::time::Duration;
+
+    use crate::engine::in_process::task::tests::{settle, spawned};
+
+    let ids = [7_u32; 16];
+    let load_limits = json!({
+        "single": [{
+            "limit": 10,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let queues = json!([
+        {
+            "priority": -10,
+            "size": 8,
+            "timeout_ms": 100,
+            "starvation_threshold_ms": 60,
+            "order": "first-fit",
+        },
+        { "priority": -100, "size": 8, "timeout_ms": 1000 },
+    ]);
+    let document = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(2));
+    let task = spawned(engine.run()).await;
+
+    let place = |priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        engine.place(&PlaceRequest {
+            prompt,
+            ..request(priority, 0, None, lists)
+        })
+    };
+    let decide_held = |priority: i32, tokens: u32, seed: u64| {
+        let mut req = stated();
+        req.facts.priority = priority;
+        req.facts.prompt_tokens = tokens;
+        req.facts.seed = seed;
+        let asks = Asks::of(req, Some(&members));
+        let now = tokio::time::Instant::now().into_std();
+        let answer = engine.decide_at(&asks, || now).expect("a decision");
+        let (outcome, _) = answer.whole().expect("a held decision");
+        match outcome.decision {
+            Decision::Queue(queue) => Ticket {
+                id: queue.ticket,
+                max_wait_micros: queue.max_wait_micros,
+            },
+            other => panic!("expected queued ticket, got {other:?}"),
+        }
+    };
+    let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+
+    let w0_stay = place(-10, 5).expect("w0 5/10");
+    let w1_stay = place(-10, 5).expect("w1 5/10");
+    let w0_free = place(-10, 5).expect("w0 10/10");
+    let w1_free = place(-10, 5).expect("w1 10/10");
+    assert_eq!(stood(engine).0, vec![vec![10.0, 10.0]]);
+
+    let head_8 = decide_held(-10, 8, 1);
+    assert!(!turned(head_8));
+
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let follower_2 = decide_held(-10, 2, 2);
+    assert!(!turned(follower_2));
+
+    tokio::time::advance(Duration::from_millis(15)).await;
+    drop((w0_free, w1_free));
+    assert_eq!(stood(engine).0, vec![vec![5.0, 5.0]]);
+    assert!(!turned(head_8), "8 tokens does not fit on 5-token workers");
+    assert!(
+        !turned(follower_2),
+        "passing stopped at half timeout (50 ms)"
+    );
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    let low = decide_held(-100, 2, 3);
+    assert!(turned(head_8), "head promoted at 60 ms threshold");
+    assert!(!turned(low), "lower FIFO arrival waits");
+
+    settle().await;
+    assert!(
+        turned(follower_2),
+        "runnable 2-token follower must wake off-request without waiting for the 1 s sweep"
+    );
+    assert_eq!(engine.turn(follower_2).await, Turn::Now);
+    assert!(
+        !turned(low),
+        "both worker rooms went to head_8 and follower_2"
+    );
+
+    task.abort();
+    drop((w0_stay, w1_stay));
+}
+
 #[tokio::test]
 async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
     let ids = [7_u32; 150];

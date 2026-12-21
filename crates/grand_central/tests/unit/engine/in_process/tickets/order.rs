@@ -884,3 +884,225 @@ fn half_a_wait_is_rounded_up_to_a_whole_millisecond() {
         );
     }
 }
+
+#[test]
+fn a_starved_promotion_schedules_an_off_request_wake_without_measuring_another_band() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    struct AgedRoom(Pool);
+
+    impl Room for AgedRoom {
+        fn holds(&self, band: i32) -> bool {
+            self.0.holds(band)
+        }
+
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            if band.is_none() {
+                if self.0.booked.get() < self.0.free.get() {
+                    self.0.booked.set(self.0.booked.get() + 1);
+                    return true;
+                }
+                return false;
+            }
+            self.0.book(part, pools, band)
+        }
+
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.0.candidate(part, pools, band)
+        }
+
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.0.arrives(part, pools, band)
+        }
+
+        fn measure(&self, band: i32) -> Measure {
+            self.0.measure(band)
+        }
+
+        fn unbook(&self, part: Part, pools: u8) {
+            self.0.unbook(part, pools);
+        }
+
+        fn unstaffed(&self) -> bool {
+            self.0.unstaffed()
+        }
+
+        fn unlisted(&self) -> bool {
+            self.0.unlisted()
+        }
+
+        fn number(&self) -> u64 {
+            self.0.number()
+        }
+
+        fn waits(&self, any: bool) {
+            self.0.waits(any);
+        }
+
+        fn terms(&self) -> Terms {
+            self.0.terms()
+        }
+
+        fn entries(&self) -> &BandEntries {
+            self.0.entries()
+        }
+
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.0.ended(band, end, waited);
+        }
+
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.0.put_out(part, pools, band)
+        }
+
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.0.sought(band)
+        }
+
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.0.took_turn(part, pools, band, carried);
+        }
+
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.0.owing()
+        }
+    }
+
+    struct AgedSpec(AgedRoom);
+
+    impl Rooms for AgedSpec {
+        type Room<'a>
+            = &'a AgedRoom
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<&'a AgedRoom> {
+            (admission == ADMISSION && model == MODEL).then_some(&self.0)
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let take_wake = |notify: &Notify| {
+        let mut cx = Context::from_waker(Waker::noop());
+        pin!(notify.notified()).poll(&mut cx).is_ready()
+    };
+
+    for queue_order in [QueueOrder::FirstFit, QueueOrder::BestFit] {
+        let high = BandTerms {
+            bands: (-10, -10),
+            queue_timeout_ms: 100,
+            starvation_threshold_ms: 60,
+            queue_size: 64,
+            queue_order,
+            limit_percent: 100,
+        };
+        let low = entry((-100, -100));
+        let spec = AgedSpec(AgedRoom(Pool {
+            entries: BandEntries::of([high, low]),
+            largest: Cell::new(0),
+            terms: Terms {
+                queue_size: 64,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        }));
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let wake_orders = tickets.orders_wake();
+        let sized_ask = |band: i32, tokens: u32, seed: u64| Asked {
+            part: Part {
+                tokens,
+                uncached: 0,
+            },
+            ..asked(band, seed)
+        };
+
+        let head_8 = held(tickets.admit(&sized_ask(-10, 8, 1), &spec.0, &spec, now));
+        let follower_2 = held(tickets.admit(
+            &sized_ask(-10, 2, 2),
+            &spec.0,
+            &spec,
+            now + Duration::from_millis(40),
+        ));
+
+        spec.0 .0.free.set(2);
+        spec.0 .0.largest.set(5);
+        wake(
+            &tickets,
+            ADMISSION,
+            MODEL,
+            &spec.0,
+            now + Duration::from_millis(55),
+        );
+        assert_eq!(stands(&tickets, head_8), None, "{queue_order:?}: 8 > 5");
+        assert_eq!(
+            stands(&tickets, follower_2),
+            None,
+            "{queue_order:?}: passing stopped at 50 ms"
+        );
+        assert!(!take_wake(&wake_orders));
+
+        spec.0 .0.measures.set(0);
+        let _unpromoted = held(tickets.admit(
+            &sized_ask(-100, 2, 3),
+            &spec.0,
+            &spec,
+            now + Duration::from_millis(59),
+        ));
+        assert_eq!(
+            stands(&tickets, head_8),
+            None,
+            "{queue_order:?}: under 60 ms"
+        );
+        assert_eq!(
+            spec.0 .0.measures.get(),
+            0,
+            "{queue_order:?}: unpromoted lower arrival must not measure higher band"
+        );
+        assert!(
+            !take_wake(&wake_orders),
+            "{queue_order:?}: unpromoted lower arrival must not schedule an owed wake"
+        );
+
+        let _promoted_by = held(tickets.admit(
+            &sized_ask(-100, 2, 4),
+            &spec.0,
+            &spec,
+            now + Duration::from_millis(60),
+        ));
+        assert_eq!(
+            stands(&tickets, head_8),
+            Some(Wait::Now),
+            "{queue_order:?}: head promoted at 60 ms"
+        );
+        assert_eq!(
+            stands(&tickets, follower_2),
+            None,
+            "{queue_order:?}: follower deferred off-request"
+        );
+        assert_eq!(
+            spec.0 .0.measures.get(),
+            0,
+            "{queue_order:?}: lower arrival must not measure higher band on request path"
+        );
+        assert!(
+            take_wake(&wake_orders),
+            "{queue_order:?}: promotion exposing work must schedule an off-request wake"
+        );
+
+        tickets.reported(&spec, now + Duration::from_millis(60));
+        assert_eq!(
+            stands(&tickets, follower_2),
+            Some(Wait::Now),
+            "{queue_order:?}: off-request wake grants runnable follower"
+        );
+    }
+}

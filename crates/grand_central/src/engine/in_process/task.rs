@@ -15,7 +15,10 @@ use std::{
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
-use tokio::time::{self, MissedTickBehavior};
+use tokio::{
+    sync::Notify,
+    time::{self, MissedTickBehavior},
+};
 
 use super::{
     membership::{self, Follow},
@@ -160,6 +163,14 @@ impl InProcess {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
 
+    pub(crate) fn ticket_wake(&self) -> Arc<Notify> {
+        self.tickets.orders_wake()
+    }
+
+    pub(crate) fn wake_tickets(&self, now: Instant) {
+        let _woken = self.held(|| self.tickets.reported(&*self.in_force(), now));
+    }
+
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
         // Run the first step directly. Even an immediately due tick can wait on the timer
         // and let a host decide first after yielding once.
@@ -168,11 +179,16 @@ impl InProcess {
         let (mut taken, mut feed) = (0, None);
         let mut members = None;
         let mut told = SignalCells::default();
+        let wake_orders = self.ticket_wake();
         self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
         loop {
             tokio::select! {
                 _ = tick.tick() => {
                     self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
+                }
+                () = wake_orders.notified() => {
+                    let now = time::Instant::now().into_std();
+                    self.wake_tickets(now);
                 }
                 went_on = published(feed.as_mut()) => {
                     if went_on {

@@ -645,6 +645,7 @@ impl Turned {
 enum WakeOne {
     Waiter(Arc<Waiter>),
     Turned(Arc<Turned>),
+    Orders(Arc<Notify>),
 }
 
 impl WakeOne {
@@ -652,6 +653,7 @@ impl WakeOne {
         match self {
             Self::Waiter(waiter) => waiter.wake.notify_one(),
             Self::Turned(turned) => turned.wake.notify_one(),
+            Self::Orders(orders) => orders.notify_one(),
         }
     }
 }
@@ -754,6 +756,13 @@ impl Drop for Wakes {
 struct Told {
     gateways: FxHashMap<GatewayId, Arc<Turned>>,
     wakes: Wakes,
+    orders: Arc<Notify>,
+}
+
+impl Told {
+    fn owe_orders(&mut self) {
+        self.wakes.push(WakeOne::Orders(Arc::clone(&self.orders)));
+    }
 }
 
 impl Deref for Told {
@@ -1350,8 +1359,12 @@ impl File {
         let mut emptied = false;
         if let Some(order) = held.orders.get_mut(asked.model) {
             if lent == self.under {
+                let before = held.waiting;
                 let waiting = (&mut *order, &mut held.waiting);
                 Self::starved::<false>(&mut self.tickets, &mut self.turned, waiting, room, now);
+                if held.waiting != before && !order.is_empty() {
+                    self.turned.owe_orders();
+                }
             }
             first = order.first().copied();
             emptied = first.is_none();
@@ -1778,6 +1791,9 @@ impl File {
                 Some(band),
             );
         }
+        if held.waiting != before && order.first().is_some_and(|at| at.0 != Reverse(band)) {
+            self.turned.owe_orders();
+        }
         let emptied = order.is_empty();
         room.waits(!emptied);
         if emptied && Self::drop_empty_order(held, &mut self.spare_held, asked.model) {
@@ -2192,6 +2208,10 @@ impl Pushing<'_> {
 impl Tickets {
     pub(super) fn first_pass(&self) -> FirstPass {
         self.file.lock().first.clone()
+    }
+
+    pub(crate) fn orders_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.file.lock().turned.orders)
     }
 
     pub(crate) fn under(rooms: &impl Rooms) -> Self {
