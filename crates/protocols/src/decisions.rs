@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
-    common::{invalid, validate_batch_len, GenerationRequest},
+    common::{invalid, validate_batch_len, GenerationRequest, MAX_BATCH_PROMPTS},
     validated::Normalizable,
 };
 
@@ -261,65 +261,128 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
+const MAX_MODEL_CHARS: usize = 1_048_576;
+const MAX_SAFETY_IDENTIFIER_CHARS: usize = 128;
+const MAX_INPUT_TEXT_CHARS: usize = 10_485_760;
+const MAX_IMAGE_URL_CHARS: usize = 1_073_741_824;
+const MAX_IMAGES_PER_REQUEST: usize = 128;
+
 impl Validate for DecisionsRequest {
+    #[inline]
     fn validate(&self) -> Result<(), ValidationErrors> {
-        let mut errors = ValidationErrors::new();
-        if let Err(error) = check_length(&self.model, 1_048_576) {
-            errors.add("model", error);
+        let mut errors = None;
+        if !is_length_ok(&self.model, MAX_MODEL_CHARS) {
+            record_length_error(&mut errors, "model", MAX_MODEL_CHARS);
         }
         if let Some(identifier) = &self.safety_identifier {
-            if let Err(error) = check_length(identifier, 128) {
-                errors.add("safety_identifier", error);
+            if !is_length_ok(identifier, MAX_SAFETY_IDENTIFIER_CHARS) {
+                record_length_error(
+                    &mut errors,
+                    "safety_identifier",
+                    MAX_SAFETY_IDENTIFIER_CHARS,
+                );
             }
         }
-        if let Err(error) = validate_input(&self.input) {
-            errors.add("input", error);
-        }
-        if let Err(error) = validate_questions(&self.questions) {
-            errors.add("questions", error);
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
+        validate_input(&self.input, &mut errors);
+        validate_questions(&self.questions, &mut errors);
+        match errors {
+            None => Ok(()),
+            Some(errors) => Err(errors),
         }
     }
 }
 
-fn check_length(value: &str, max: usize) -> Result<(), ValidationError> {
-    if value.len() > max && value.chars().take(max + 1).count() > max {
-        return Err(invalid(
-            "length",
-            format!("must be at most {max} characters"),
-        ));
-    }
-    Ok(())
+#[cold]
+#[inline(never)]
+fn record_error(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    error: ValidationError,
+) {
+    errors
+        .get_or_insert_with(ValidationErrors::new)
+        .add(field, error);
 }
 
-fn validate_input(input: &DecisionInput) -> Result<(), ValidationError> {
-    let messages = match input {
-        DecisionInput::Text(text) => return check_length(text, 10_485_760),
-        DecisionInput::Messages(messages) => messages,
-    };
+#[cold]
+#[inline(never)]
+fn record_length_error(errors: &mut Option<ValidationErrors>, field: &'static str, max: usize) {
+    record_error(
+        errors,
+        field,
+        invalid("length", format!("must be at most {max} characters")),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn record_batch_len_error(errors: &mut Option<ValidationErrors>, len: usize) {
+    if let Err(error) = validate_batch_len("questions", len) {
+        record_error(errors, "questions", error);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn is_length_ok_slow(value: &str, max: usize) -> bool {
+    value.chars().take(max + 1).count() <= max
+}
+
+#[inline(always)]
+fn is_length_ok(value: &str, max: usize) -> bool {
+    value.len() <= max || is_length_ok_slow(value, max)
+}
+
+#[inline]
+fn validate_input(input: &DecisionInput, errors: &mut Option<ValidationErrors>) {
+    match input {
+        DecisionInput::Text(text) => {
+            if !is_length_ok(text, MAX_INPUT_TEXT_CHARS) {
+                record_length_error(errors, "input", MAX_INPUT_TEXT_CHARS);
+            }
+        }
+        DecisionInput::Messages(messages) => validate_input_messages(messages, errors),
+    }
+}
+
+#[inline(never)]
+fn validate_input_messages(
+    messages: &[DecisionInputMessage],
+    errors: &mut Option<ValidationErrors>,
+) {
     let mut image_count = 0;
     for message in messages {
         if let DecisionInputContent::Text(text) = &message.content {
-            check_length(text, 10_485_760)?;
+            if !is_length_ok(text, MAX_INPUT_TEXT_CHARS) {
+                record_length_error(errors, "input", MAX_INPUT_TEXT_CHARS);
+                return;
+            }
         } else if let DecisionInputContent::Parts(parts) = &message.content {
             for part in parts {
                 match part {
                     DecisionInputPart::InputText { text, .. } => {
-                        check_length(text, 10_485_760)?;
+                        if !is_length_ok(text, MAX_INPUT_TEXT_CHARS) {
+                            record_length_error(errors, "input", MAX_INPUT_TEXT_CHARS);
+                            return;
+                        }
                     }
                     DecisionInputPart::InputImage { image_url, .. } => {
                         image_count += 1;
-                        if image_count > 128 {
-                            return Err(invalid(
-                                "too_many_images",
-                                "at most 128 images are allowed per request",
-                            ));
+                        if image_count > MAX_IMAGES_PER_REQUEST {
+                            record_error(
+                                errors,
+                                "input",
+                                invalid(
+                                    "too_many_images",
+                                    "at most 128 images are allowed per request",
+                                ),
+                            );
+                            return;
                         }
-                        check_length(image_url, 1_073_741_824)?;
+                        if !is_length_ok(image_url, MAX_IMAGE_URL_CHARS) {
+                            record_length_error(errors, "input", MAX_IMAGE_URL_CHARS);
+                            return;
+                        }
                         let valid = image_url.split_once(',').is_some_and(|(header, data)| {
                             !data.is_empty()
                                 && header.strip_prefix("data:image/").is_some_and(|format| {
@@ -329,48 +392,69 @@ fn validate_input(input: &DecisionInput) -> Result<(), ValidationError> {
                                 })
                         });
                         if !valid {
-                            return Err(invalid(
-                                "invalid_image_url",
-                                "images must be inline base64 image data URLs",
-                            ));
+                            record_error(
+                                errors,
+                                "input",
+                                invalid(
+                                    "invalid_image_url",
+                                    "images must be inline base64 image data URLs",
+                                ),
+                            );
+                            return;
                         }
                     }
                 }
             }
         }
     }
-    Ok(())
 }
 
 /// Each question is scored as a prompt of its own, so the questions of one
 /// request are held to the bound of a batch of prompts.
-fn validate_questions(questions: &[DecisionQuestion]) -> Result<(), ValidationError> {
-    validate_batch_len("questions", questions.len())?;
+#[inline]
+fn validate_questions(questions: &[DecisionQuestion], errors: &mut Option<ValidationErrors>) {
+    if questions.len() > MAX_BATCH_PROMPTS {
+        record_batch_len_error(errors, questions.len());
+        return;
+    }
     for question in questions {
-        check_length(question.instructions(), 1_048_576)?;
-        if let Some(name) = question.name() {
-            check_length(name, 1_048_576)?;
+        if !is_length_ok(question.instructions(), MAX_MODEL_CHARS)
+            || question
+                .name()
+                .is_some_and(|name| !is_length_ok(name, MAX_MODEL_CHARS))
+        {
+            record_length_error(errors, "questions", MAX_MODEL_CHARS);
+            return;
         }
         match question {
             DecisionQuestion::Predicate { .. } => {}
             DecisionQuestion::Choice { choices, .. } => {
                 for choice in choices {
-                    if let Some(description) = &choice.description {
-                        check_length(description, 1_048_576)?;
+                    if choice
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| !is_length_ok(d, MAX_MODEL_CHARS))
+                    {
+                        record_length_error(errors, "questions", MAX_MODEL_CHARS);
+                        return;
                     }
                 }
             }
             DecisionQuestion::Score { levels, .. } => {
                 for level in levels {
-                    check_length(&level.label, 1_048_576)?;
-                    if let Some(description) = &level.description {
-                        check_length(description, 1_048_576)?;
+                    if !is_length_ok(&level.label, MAX_MODEL_CHARS)
+                        || level
+                            .description
+                            .as_deref()
+                            .is_some_and(|d| !is_length_ok(d, MAX_MODEL_CHARS))
+                    {
+                        record_length_error(errors, "questions", MAX_MODEL_CHARS);
+                        return;
                     }
                 }
             }
         }
     }
-    Ok(())
 }
 
 /// Ordered answers and usage returned by the Decisions endpoint.

@@ -37,6 +37,14 @@ pub(crate) struct Verdicts<'a> {
     limits: &'a Arc<LoadLimits>,
     level: usize,
     pools: u8,
+    shut: bool,
+}
+
+impl Verdicts<'_> {
+    pub(crate) const fn shut(mut self, shut: bool) -> Self {
+        self.shut = shut;
+        self
+    }
 }
 
 impl Admitted {
@@ -55,6 +63,7 @@ impl Admitted {
             limits,
             level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
             pools,
+            shut: false,
         }
     }
 
@@ -113,6 +122,9 @@ impl WorkerVerdict for Verdicts<'_> {
         let member = member_among(&self.senders, self.limits, pool, key)?;
         if member.memberships(key) == 0 {
             return None;
+        }
+        if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
+            return Some(true);
         }
         let mut word = member.load.over.load(SeqCst) & !NOT_READY;
         if word & UNREPORTED != 0 {
@@ -536,6 +548,9 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn left_of(&self, part: Part, held: Option<u32>) -> i64 {
+        if self.pool == 0 && !self.load_limits.sized() {
+            return i64::from(part.tokens);
+        }
         let sized = |_: &u32| self.pool == 0 && self.load_limits.sized();
         let left = held.filter(sized);
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))
