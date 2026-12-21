@@ -93,7 +93,9 @@ fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u32>) -> u32 
     }
 }
 
-/// Lock order: parent `children` shard before child `leaf_state`; never lock a parent shard while held.
+/// Lock order: parent `children` shard, child `leaf_state`, then the `tenant_token_count`, root
+/// tenant, or `hashed` rows taken by credit and hash registration under the guard. Never lock a
+/// parent shard while held, and never wait for a leaf guard while holding any of those rows.
 struct ExtendGuard {
     node: NodeRef,
     locked: bool,
@@ -396,23 +398,6 @@ impl Node {
             .take(MATCHED_TENANTS_CAP)
             .map(|entry| Arc::clone(entry.key()))
             .collect()
-    }
-
-    fn touch_existing_tenant(&self, tenant: &TenantKey, ts: u64, track_lfu: bool) -> bool {
-        let Some(mut entry) = self.tenant_last_access_time.get_mut(tenant) else {
-            return false;
-        };
-        *entry = ts;
-        drop(entry);
-        if track_lfu {
-            self.hit_count.fetch_add(1, Ordering::Relaxed);
-        }
-        if ts & 0xF == 0 {
-            if let Some(mut guard) = self.last_tenant.try_write() {
-                *guard = Some(TenantKey::clone(tenant));
-            }
-        }
-        true
     }
 
     /// Returns true when this call newly attached the tenant: the atomic winner under concurrency,
@@ -730,8 +715,9 @@ impl TokenTree {
         }
     }
 
-    /// The caller owns root bookkeeping; `credit` runs for each newly attached node under its guard.
-    /// Non-root `current` must arrive locked with `tenant_id` already touched or verified under it.
+    /// The caller owns root bookkeeping; `credit` runs for each newly attached node under its guard,
+    /// and the returned terminal node stays locked for hash registration. Non-root `current` must
+    /// arrive locked with `tenant_id` already touched or verified under it.
     fn insert_from(
         mut current: ExtendGuard,
         mut remaining: &[TokenId],
@@ -740,11 +726,11 @@ impl TokenTree {
         track_lfu: bool,
         page_size: usize,
         mut credit: impl FnMut(usize),
-    ) -> (usize, Option<NodeRef>) {
+    ) -> (usize, Option<ExtendGuard>) {
         let mut tokens_added = 0usize;
         // The node the sequence ends at: the one a `Done` step names, else the
         // last node a full match descended into.
-        let mut ends_at: Option<NodeRef> = None;
+        let mut ends_at: Option<ExtendGuard> = None;
 
         // Carries state out of the match so the entry guard drops before `current` changes or
         // `credit` runs.
@@ -788,14 +774,8 @@ impl TokenTree {
                         // `touch_tenant`), or repeat traffic inflates `tenant_token_count`.
                         drop(child_tokens);
                         let mut next = ExtendGuard::unlocked(child);
-                        let newly_attached = if remaining.len() - common_len < page_size
-                            && next.touch_existing_tenant(&tenant_id, ts, track_lfu)
-                        {
-                            false
-                        } else {
-                            next.acquire();
-                            next.touch_tenant(&tenant_id, ts, track_lfu)
-                        };
+                        next.acquire();
+                        let newly_attached = next.touch_tenant(&tenant_id, ts, track_lfu);
                         InsertStep::Continue {
                             next,
                             advance: common_len,
@@ -874,12 +854,12 @@ impl TokenTree {
                         credit(added);
                     }
                     tokens_added += added;
-                    ends_at = end.as_deref().map(Arc::clone);
-                    drop((end, extra));
+                    ends_at = end;
+                    drop(extra);
                     break;
                 }
                 InsertStep::Continue {
-                    mut next,
+                    next,
                     advance,
                     counted,
                 } => {
@@ -889,8 +869,8 @@ impl TokenTree {
                     tokens_added += counted;
                     remaining = &remaining[advance..];
                     if remaining.len() < page_size {
-                        next.unlock();
-                        ends_at = Some(Arc::clone(&next));
+                        ends_at = Some(next);
+                        break;
                     }
                     current = next;
                 }
@@ -1135,6 +1115,16 @@ impl TokenTree {
         path_hash: Option<u64>,
         select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
     ) -> PrefixMatchResult {
+        self.match_and_insert_inner(tokens, path_hash, select, || {})
+    }
+
+    fn match_and_insert_inner<'t>(
+        &self,
+        tokens: &[TokenId],
+        path_hash: Option<u64>,
+        select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
+        before_record: impl FnOnce(),
+    ) -> PrefixMatchResult {
         let page_size = self.page_size;
         let input_token_count = tokens.len();
 
@@ -1309,9 +1299,10 @@ impl TokenTree {
         let mut lost_edge = false;
         for (i, step) in path.into_iter().enumerate() {
             let (mut node, matched) = (ExtendGuard::unlocked(step.node), step.stamped);
-            let need_child = i + 1 < path_len || remaining.len() >= page_size;
+            let need_guard =
+                i + 1 < path_len || remaining.len() >= page_size || path_hash.is_some();
             if matched.as_ref().is_some_and(|t| t == &tenant_id) {
-                if need_child {
+                if need_guard {
                     node.acquire();
                 }
                 if node.tenant_last_access_time.contains_key(&tenant_id) {
@@ -1348,7 +1339,7 @@ impl TokenTree {
             if added > 0 {
                 self.add_tenant_tokens(TenantKey::clone(&tenant_id), added);
             }
-            if !need_child {
+            if !need_guard {
                 node.unlock();
             }
             held_leaf = Some(node);
@@ -1367,6 +1358,7 @@ impl TokenTree {
                 page_size,
                 |n| self.add_tenant_tokens(TenantKey::clone(&tenant_id), n),
             );
+            before_record();
             if let Some(end) = ends_at {
                 self.record_hash(&end, path_hash);
             }
@@ -1382,10 +1374,12 @@ impl TokenTree {
                 page_size,
                 |n| self.add_tenant_tokens(TenantKey::clone(&tenant_id), n),
             );
+            before_record();
             if let Some(end) = ends_at {
                 self.record_hash(&end, path_hash);
             }
         } else {
+            before_record();
             let end = held_leaf.as_deref().unwrap_or(&self.root);
             self.record_hash(end, path_hash);
         }
@@ -1831,20 +1825,35 @@ impl TokenTree {
                     continue;
                 };
                 after_remove();
-                if node_tokens == 0 {
-                    continue;
-                }
-                removed += node_tokens;
-                let detached_parent = self.detach_empty_ancestors(&node);
-                for parent in [parent_snapshot, detached_parent].into_iter().flatten() {
-                    let ptr = Arc::as_ptr(&parent) as usize;
-                    if !queued.contains(&ptr)
-                        && parent
+                let detached_parent = if node_tokens > 0 {
+                    removed += node_tokens;
+                    self.detach_empty_ancestors(&node)
+                } else {
+                    None
+                };
+                for mut parent in [parent_snapshot, detached_parent].into_iter().flatten() {
+                    loop {
+                        let ptr = Arc::as_ptr(&parent) as usize;
+                        if queued.contains(&ptr) {
+                            break;
+                        }
+                        if parent
                             .tenant_last_access_time
                             .contains_key(tenant_id.as_ref())
-                    {
-                        queued.insert(ptr);
-                        pending.push_back(parent);
+                        {
+                            queued.insert(ptr);
+                            pending.push_back(parent);
+                            break;
+                        }
+                        let Some(next) = parent
+                            .parent
+                            .read()
+                            .upgrade()
+                            .filter(|p| !Arc::ptr_eq(p, &self.root))
+                        else {
+                            break;
+                        };
+                        parent = next;
                     }
                 }
             }

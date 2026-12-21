@@ -4954,36 +4954,93 @@ fn remove_tenant_all_stops_draining_when_balance_exhausted_by_delayed_credit() {
     tree.insert_tokens(&full, "t1");
     tree.insert_tokens(&full, "t2");
 
-    let delayed_credit = Cell::new(0usize);
+    let in_collect = AtomicBool::new(false);
+    let resume_purge = AtomicBool::new(false);
+    let in_credit = AtomicBool::new(false);
+    let release_credit = AtomicBool::new(false);
 
-    tree.remove_tenant_all_inner(
-        &tenant("t1"),
-        |pass| {
-            if pass == 1 {
-                tree.evict_tenant(&tenant("t1"), 0);
+    thread::scope(|scope| {
+        let _resume_guard = ReleaseFlag(&resume_purge);
+        let _release_guard = ReleaseFlag(&release_credit);
+        let purger = scope.spawn(|| {
+            tree.remove_tenant_all_inner(
+                &tenant("t1"),
+                |pass| {
+                    if pass == 1 {
+                        in_collect.store(true, Ordering::Release);
+                        while !resume_purge.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                    }
+                },
+                || {},
+            );
+        });
 
-                let (added, _) = TokenTree::insert_from(
-                    ExtendGuard::unlocked(Arc::clone(&tree.root)),
-                    &full[..PAGE_SIZE],
-                    intern_tenant("t1"),
-                    next_timestamp(),
-                    false,
-                    PAGE_SIZE,
-                    |_| {},
-                );
-                delayed_credit.set(added);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !in_collect.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(
+            in_collect.load(Ordering::Acquire),
+            "purge never paused after pass-1 collection"
+        );
+
+        tree.evict_tenant(&tenant("t1"), 0);
+
+        let inserter = scope.spawn(|| {
+            let t1 = intern_tenant("t1");
+            let (added, _) = TokenTree::insert_from(
+                ExtendGuard::unlocked(Arc::clone(&tree.root)),
+                &full[..PAGE_SIZE],
+                t1.clone(),
+                next_timestamp(),
+                false,
+                PAGE_SIZE,
+                |added| {
+                    in_credit.store(true, Ordering::Release);
+                    while !release_credit.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    tree.add_tenant_tokens(t1.clone(), added);
+                },
+            );
+            assert_eq!(added, PAGE_SIZE);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !in_credit.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(
+            in_credit.load(Ordering::Acquire),
+            "inserter never paused inside guarded credit"
+        );
+
+        let (_, prefix_node) = root_child_for(&tree, &full[..PAGE_SIZE]);
+        resume_purge.store(true, Ordering::Release);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let state = prefix_node.leaf_state.load(Ordering::Acquire);
+            if state & LEAF_EVICTING != 0 && (state & !LEAF_EVICTING) > 0 {
+                break;
             }
-        },
-        || {},
-    );
+            thread::yield_now();
+        }
+        let state = prefix_node.leaf_state.load(Ordering::Acquire);
+        assert!(
+            state & LEAF_EVICTING != 0 && (state & !LEAF_EVICTING) > 0,
+            "purge never serialized behind split prefix leaf guard (state={state:#x})"
+        );
 
-    tree.add_tenant_tokens(intern_tenant("t1"), delayed_credit.get());
+        release_credit.store(true, Ordering::Release);
+        inserter.join().unwrap();
+        purger.join().unwrap();
+    });
 
-    assert_eq!(
-        tree.tenant_token_size(&tenant("t1")),
-        reachable_tokens(&tree, "t1"),
-        "t1 balance must match reachable tokens after delayed credit"
-    );
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
 
@@ -4998,34 +5055,94 @@ fn remove_tenant_all_skips_parent_of_stripped_node_before_delayed_credit() {
     tree.insert_tokens(&big, "t2");
     tree.insert_tokens(&small, "t1");
 
-    let delayed = Cell::new(0usize);
-    tree.remove_tenant_all_inner(
-        &tenant("t1"),
-        |pass| {
-            if pass == 1 {
-                tree.evict_tenant(&tenant("t1"), 2 * PAGE_SIZE);
-                let (added, _) = TokenTree::insert_from(
-                    ExtendGuard::unlocked(Arc::clone(&tree.root)),
-                    &big[..2 * PAGE_SIZE],
-                    intern_tenant("t1"),
-                    next_timestamp(),
-                    false,
-                    PAGE_SIZE,
-                    |_| {},
-                );
-                delayed.set(added);
-                tree.insert_tokens(&small[..PAGE_SIZE], "t2");
-            }
-        },
-        || {},
-    );
-    tree.add_tenant_tokens(intern_tenant("t1"), delayed.get());
+    let in_collect = AtomicBool::new(false);
+    let resume_purge = AtomicBool::new(false);
+    let in_credit = AtomicBool::new(false);
+    let release_credit = AtomicBool::new(false);
 
-    assert_eq!(
-        tree.tenant_token_size(&tenant("t1")),
-        reachable_tokens(&tree, "t1"),
-        "stripped suffix must not queue an uncredited split prefix"
-    );
+    thread::scope(|scope| {
+        let _resume_guard = ReleaseFlag(&resume_purge);
+        let _release_guard = ReleaseFlag(&release_credit);
+        let purger = scope.spawn(|| {
+            tree.remove_tenant_all_inner(
+                &tenant("t1"),
+                |pass| {
+                    if pass == 1 {
+                        in_collect.store(true, Ordering::Release);
+                        while !resume_purge.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                    }
+                },
+                || {},
+            );
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !in_collect.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(
+            in_collect.load(Ordering::Acquire),
+            "purge never paused after pass-1 collection"
+        );
+
+        tree.evict_tenant(&tenant("t1"), 2 * PAGE_SIZE);
+
+        let inserter = scope.spawn(|| {
+            let t1 = intern_tenant("t1");
+            let (added, _) = TokenTree::insert_from(
+                ExtendGuard::unlocked(Arc::clone(&tree.root)),
+                &big[..2 * PAGE_SIZE],
+                t1.clone(),
+                next_timestamp(),
+                false,
+                PAGE_SIZE,
+                |added| {
+                    in_credit.store(true, Ordering::Release);
+                    while !release_credit.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    tree.add_tenant_tokens(t1.clone(), added);
+                },
+            );
+            assert_eq!(added, 2 * PAGE_SIZE);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !in_credit.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(
+            in_credit.load(Ordering::Acquire),
+            "inserter never paused inside guarded credit"
+        );
+
+        tree.insert_tokens(&small[..PAGE_SIZE], "t2");
+        let (_, prefix_node) = root_child_for(&tree, &big[..2 * PAGE_SIZE]);
+        resume_purge.store(true, Ordering::Release);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let state = prefix_node.leaf_state.load(Ordering::Acquire);
+            if state & LEAF_EVICTING != 0 && (state & !LEAF_EVICTING) > 0 {
+                break;
+            }
+            thread::yield_now();
+        }
+        let state = prefix_node.leaf_state.load(Ordering::Acquire);
+        assert!(
+            state & LEAF_EVICTING != 0 && (state & !LEAF_EVICTING) > 0,
+            "purge never serialized behind big prefix leaf guard (state={state:#x})"
+        );
+
+        release_credit.store(true, Ordering::Release);
+        inserter.join().unwrap();
+        purger.join().unwrap();
+    });
+
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
 
@@ -5278,4 +5395,169 @@ fn remove_tenant_all_does_not_abandon_leaf_when_concurrent_insert_credit_is_dela
         "originally collected leaf A must not survive purge"
     );
     assert_prefix_ownership_and_counts(&tree, &["t1"]);
+}
+
+#[test]
+fn remove_tenant_all_queues_parent_snapshot_after_zero_token_removal() {
+    let full = make_tokens(361_000, 1)[..4].to_vec();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full, "t1");
+    tree.insert_tokens(&full, "t2");
+
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            if let Some(&n) = [3usize, 2, 1].get(pass - 1) {
+                tree.insert_tokens(&full[..n], "t2");
+                tree.evict_tenant(&tenant("t1"), n);
+            }
+        },
+        || {},
+    );
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "t1 retained prefix tokens after zero-token suffix removals"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    let full7 = make_tokens(362_000, 1)[..7].to_vec();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full7, "t1");
+    tree.insert_tokens(&full7, "t2");
+
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            if let Some(&n) = [7usize, 5, 3].get(pass - 1) {
+                tree.insert_tokens(&full7[..n - 1], "t2");
+                tree.insert_tokens(&full7[..n - 2], "t2");
+                tree.evict_tenant(&tenant("t1"), n - 2);
+            }
+        },
+        || {},
+    );
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "t1 retained grandparent token after multi-level concurrent strip"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn match_and_insert_with_hash_retains_leaf_guard_through_record_hash() {
+    for (label, preinsert_t1, select_tenant) in [
+        ("empty_tree_insert_from", false, "t1"),
+        ("replay_fast_path", true, "t1"),
+        ("replay_slow_path", true, "t2"),
+    ] {
+        let path = make_tokens(360_000, 1);
+        let hash = crate::hash_token_path(&path);
+        let tree = TokenTree::new();
+        if preinsert_t1 {
+            tree.insert_tokens(&path, "t1");
+        }
+
+        let in_before_record = AtomicBool::new(false);
+        let release_record = AtomicBool::new(false);
+        let evictor_done = AtomicBool::new(false);
+        let mut serialized = false;
+
+        thread::scope(|scope| {
+            let _release_guard = ReleaseFlag(&release_record);
+            let inserter = scope.spawn(|| {
+                tree.match_and_insert_inner(
+                    &path,
+                    Some(hash),
+                    &mut |_| Some(select_tenant),
+                    || {
+                        in_before_record.store(true, Ordering::Release);
+                        while !release_record.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                    },
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !in_before_record.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert!(
+                in_before_record.load(Ordering::Acquire),
+                "{label}: inserter never paused before record_hash"
+            );
+
+            let (_, original_leaf) = root_child_for(&tree, &path);
+            let evictor = scope.spawn(|| {
+                tree.evict_tenant_by_size(0);
+                tree.insert_tokens_with_hash(&path, "t3", hash);
+                evictor_done.store(true, Ordering::Release);
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let state = original_leaf.leaf_state.load(Ordering::Acquire);
+                if (state & LEAF_EVICTING != 0 && (state & !LEAF_EVICTING) > 0)
+                    || evictor_done.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                thread::yield_now();
+            }
+            let state = original_leaf.leaf_state.load(Ordering::Acquire);
+            serialized = state & LEAF_EVICTING != 0 && (state & !LEAF_EVICTING) > 0;
+
+            release_record.store(true, Ordering::Release);
+            inserter.join().unwrap();
+            evictor.join().unwrap();
+        });
+
+        tree.insert_tokens_with_hash(&path, "t3", hash);
+        let entry = tree.entry_by_hash(hash);
+        assert!(
+            entry.is_some(),
+            "{label}: live replacement hash mapping was overwritten by detached leaf"
+        );
+        let (recorded_path, tenants) = entry.unwrap();
+        assert_eq!(recorded_path, path);
+        assert!(tenants.iter().any(|(t, _)| t.as_ref() == "t3"));
+        assert!(
+            tree.insert_tenant_by_hash(hash, "t4"),
+            "{label}: insert_tenant_by_hash must resolve live replacement"
+        );
+        assert_hashes_name_live_nodes(&tree);
+        assert_prefix_ownership_and_counts(&tree, &["t1", "t2", "t3", "t4"]);
+        assert!(
+            serialized,
+            "{label}: eviction did not serialize behind terminal leaf guard before record_hash"
+        );
+    }
+
+    let path = make_tokens(363_000, 1);
+    let tree = TokenTree::new();
+    tree.insert_tokens(&path, "t1");
+    let (_, end) = TokenTree::insert_from(
+        ExtendGuard::unlocked(Arc::clone(&tree.root)),
+        &path,
+        intern_tenant("t1"),
+        next_timestamp(),
+        false,
+        PAGE_SIZE,
+        |_| {},
+    );
+    let end = end.expect("terminal node returned for existing path");
+    assert_eq!(
+        end.leaf_state.load(Ordering::Acquire),
+        1,
+        "insert_from must return locked terminal Continue guard for hash registration"
+    );
+    let node_ref = Arc::clone(&end);
+    drop(end);
+    assert_eq!(node_ref.leaf_state.load(Ordering::Acquire), 0);
 }
