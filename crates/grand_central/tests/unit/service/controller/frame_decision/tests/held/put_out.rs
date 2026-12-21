@@ -381,7 +381,7 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
     let bed = bed_of(crossed_at_two(true));
     let hand = open(&bed.0, GATEWAY);
     let session = session_of(&bed.0, GATEWAY);
-    let _sent = two_sent(&bed, &hand);
+    let sent = two_sent(&bed, &hand);
 
     let named_guard = session.lock_named();
     let bed_seek = (Arc::clone(&bed.0), Arc::clone(&bed.1));
@@ -389,7 +389,25 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
         let _ = answered(&bed_seek, arrival(3, None), OTHER, false);
     });
 
-    let lock_until = Instant::now() + Duration::from_millis(200);
+    let evict_until = Instant::now() + Duration::from_secs(2);
+    let mut evicted = false;
+    while Instant::now() < evict_until {
+        if bed.0.with_snapshot(|world| {
+            let admitted = world.spec().engine().admitted().expect("admission is on");
+            sent.iter()
+                .any(|lease| admitted.out_was_put_out(lease.id.0))
+        }) {
+            evicted = true;
+            break;
+        }
+        thread::yield_now();
+    }
+    assert!(
+        evicted,
+        "seeker must evict a listed request before name_out"
+    );
+
+    let lock_until = Instant::now() + Duration::from_secs(1);
     while Instant::now() < lock_until {
         let locked = bed
             .0
