@@ -1095,39 +1095,53 @@ async fn http_detection_keeps_nested_smg_gateway_generic_despite_proxied_get_ser
 #[tokio::test(start_paused = true)]
 async fn http_detection_ignores_legacy_answer_when_slow_models_reports_unrecognized_owner() {
     let models_entered = Arc::new(AtomicBool::new(false));
-    let legacy_hit = Arc::new(AtomicBool::new(false));
+    let version_consumed = Arc::new(AtomicBool::new(false));
+    let legacy_consumed = Arc::new(AtomicBool::new(false));
     let release_models = Arc::new(tokio::sync::Notify::new());
     let step_done = Arc::new(AtomicBool::new(false));
 
     let models_entered_h = Arc::clone(&models_entered);
     let release_models_h = Arc::clone(&release_models);
-    let legacy_hit_h = Arc::clone(&legacy_hit);
-    let router = Router::new()
-        .route(
-            "/v1/models",
-            get(move || {
-                let entered = Arc::clone(&models_entered_h);
-                let release = Arc::clone(&release_models_h);
-                async move {
-                    entered.store(true, Ordering::Release);
-                    release.notified().await;
-                    Json(json!({
-                        "object": "list",
-                        "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
-                    }))
-                }
-            }),
-        )
-        .route(
-            "/get_server_info",
-            get(move || {
-                let hit = Arc::clone(&legacy_hit_h);
-                async move {
-                    hit.store(true, Ordering::Release);
-                    Json(json!({"model_path": "m"}))
-                }
-            }),
-        );
+    let version_consumed_h = Arc::clone(&version_consumed);
+    let legacy_consumed_h = Arc::clone(&legacy_consumed);
+    let router =
+        Router::new()
+            .route(
+                "/v1/models",
+                get(move || {
+                    let entered = Arc::clone(&models_entered_h);
+                    let release = Arc::clone(&release_models_h);
+                    async move {
+                        entered.store(true, Ordering::Release);
+                        release.notified().await;
+                        Json(json!({
+                            "object": "list",
+                            "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/version",
+                get(move || {
+                    let consumed = Arc::clone(&version_consumed_h);
+                    async move {
+                        (
+                            StatusCode::NOT_FOUND,
+                            body_notifying_on_drop(move || consumed.store(true, Ordering::Release)),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/get_server_info",
+                get(move || {
+                    let consumed = Arc::clone(&legacy_consumed_h);
+                    async move {
+                        body_notifying_on_drop(move || consumed.store(true, Ordering::Release))
+                    }
+                }),
+            );
     let (url, server) = serve_router(router).await;
     let mut ctx = local_context(
         no_engine_host(),
@@ -1153,13 +1167,21 @@ async fn http_detection_ignores_legacy_answer_when_slow_models_reports_unrecogni
             );
             tokio::time::sleep(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS / 2)).await;
             assert!(
-                hold_clock_until(&step_done, || legacy_hit.load(Ordering::Acquire)).await,
-                "/get_server_info did not run at halfway mark"
+                hold_clock_until(&step_done, || {
+                    version_consumed.load(Ordering::Acquire)
+                        && legacy_consumed.load(Ordering::Acquire)
+                })
+                .await,
+                "fallback probes were not consumed by client at halfway mark"
+            );
+            assert!(
+                !step_done.load(Ordering::Acquire),
+                "legacy-only answer must wait for pending /v1/models"
             );
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert!(
                 !step_done.load(Ordering::Acquire),
-                "legacy-only answer must wait for pending /v1/models"
+                "legacy-only answer must remain pending until /v1/models arrives"
             );
             release_models.notify_one();
             hold_clock_until(&step_done, || step_done.load(Ordering::Acquire)).await;
@@ -1613,4 +1635,233 @@ async fn http_detection_does_not_fall_back_to_generic_on_inconclusive_probe() {
         .expect("501 means absent route");
     server.abort();
     assert_eq!(runtime, RuntimeType::Generic);
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_detection_exits_early_when_slow_models_ignores_pending_legacy_probe() {
+    let models_entered = Arc::new(AtomicBool::new(false));
+    let version_consumed = Arc::new(AtomicBool::new(false));
+    let legacy_entered = Arc::new(AtomicBool::new(false));
+    let release_models = Arc::new(tokio::sync::Notify::new());
+    let step_done = Arc::new(AtomicBool::new(false));
+
+    let models_entered_h = Arc::clone(&models_entered);
+    let release_models_h = Arc::clone(&release_models);
+    let version_consumed_h = Arc::clone(&version_consumed);
+    let legacy_entered_h = Arc::clone(&legacy_entered);
+    let router = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let entered = Arc::clone(&models_entered_h);
+                let release = Arc::clone(&release_models_h);
+                async move {
+                    entered.store(true, Ordering::Release);
+                    release.notified().await;
+                    Json(json!({
+                        "object": "list",
+                        "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/version",
+            get(move || {
+                let consumed = Arc::clone(&version_consumed_h);
+                async move {
+                    (
+                        StatusCode::NOT_FOUND,
+                        body_notifying_on_drop(move || consumed.store(true, Ordering::Release)),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/get_server_info",
+            get(move || {
+                let entered = Arc::clone(&legacy_entered_h);
+                async move {
+                    entered.store(true, Ordering::Release);
+                    std::future::pending::<StatusCode>().await
+                }
+            }),
+        );
+    let (url, server) = serve_router(router).await;
+    let mut ctx = local_context(
+        no_engine_host(),
+        WorkerSpec::new(url),
+        Some(ConnectionMode::Http),
+    );
+    ctx.data.http_client_handle = Some(worker_client());
+
+    let (result, ()) = tokio::join!(
+        async {
+            let res = tokio::time::timeout(
+                Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+                DetectRuntimeStep.execute(&mut ctx),
+            )
+            .await;
+            step_done.store(true, Ordering::Release);
+            res
+        },
+        async {
+            assert!(
+                hold_clock_until(&step_done, || models_entered.load(Ordering::Acquire)).await,
+                "/v1/models never reached server"
+            );
+            tokio::time::sleep(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS / 2)).await;
+            assert!(
+                hold_clock_until(&step_done, || {
+                    version_consumed.load(Ordering::Acquire)
+                        && legacy_entered.load(Ordering::Acquire)
+                })
+                .await,
+                "/get_server_info did not enter while /version completed at halfway mark"
+            );
+            assert!(!step_done.load(Ordering::Acquire));
+            release_models.notify_one();
+            assert!(
+                hold_clock_until(&step_done, || step_done.load(Ordering::Acquire)).await,
+                "step must exit early without waiting for hanging /get_server_info"
+            );
+        }
+    );
+    server.abort();
+
+    let result = result
+        .expect("detection must finish without advancing past halfway")
+        .unwrap();
+    assert_eq!(result, StepResult::Success);
+    assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("generic"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_detection_aborts_when_policy_rotates_before_skipped_legacy_404() {
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::atomic::AtomicUsize,
+    };
+
+    use crate::{
+        connection::backend_tls::BackendTlsPolicyConfig,
+        inference_pool::{
+            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
+        },
+        labels::DISCOVERY_PROVIDER_LABEL,
+    };
+
+    let rotated_policy = || {
+        Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v1".to_vec()],
+            sni_hostname: Some("llama.ml.svc".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        })
+    };
+
+    let run_case = |stall_version: bool| async move {
+        let host = no_engine_host();
+        let pool_key = InferencePoolKey::new("ml", "llama").unwrap();
+        host.pool_backend_tls()
+            .replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+        let guard =
+            PoolTlsPolicyGuard::plaintext(Arc::clone(host.pool_backend_tls()), pool_key.clone());
+
+        let server_info_done = Arc::new(tokio::sync::Notify::new());
+        let legacy_hits = Arc::new(AtomicUsize::new(0));
+        let registry_h = host.pool_backend_tls().clone();
+        let key_h = pool_key.clone();
+        let server_info_done_s = Arc::clone(&server_info_done);
+        let server_info_done_v = Arc::clone(&server_info_done);
+        let legacy_hits_h = Arc::clone(&legacy_hits);
+        let router = models_route(json!({
+            "object": "list",
+            "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
+        }))
+        .route(
+            "/server_info",
+            get(move || {
+                let registry = registry_h.clone();
+                let key = key_h.clone();
+                let done = Arc::clone(&server_info_done_s);
+                async move {
+                    registry.replace(HashMap::from([(key, rotated_policy())]));
+                    (
+                        StatusCode::NOT_FOUND,
+                        body_notifying_on_drop(move || done.notify_one()),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/version",
+            get(move || {
+                let done = Arc::clone(&server_info_done_v);
+                async move {
+                    if stall_version {
+                        std::future::pending::<StatusCode>().await
+                    } else {
+                        done.notified().await;
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        )
+        .route(
+            "/get_server_info",
+            get(move || {
+                let hits = Arc::clone(&legacy_hits_h);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"model_path": "m"}))
+                }
+            }),
+        );
+        let (url, server) = serve_router(router).await;
+
+        let mut spec = WorkerSpec::new(url);
+        spec.api_key = Some("secret-token".to_string());
+        spec.labels.insert(
+            DISCOVERY_PROVIDER_LABEL.to_string(),
+            INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+        );
+        spec.labels
+            .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+        let mut ctx = local_context(Arc::clone(&host), spec, Some(ConnectionMode::Http));
+        ctx.data.http_client_handle = Some(worker_client());
+        ctx.data.pool_tls_policy_guard = Some(guard);
+
+        let step_done = Arc::new(AtomicBool::new(false));
+        let (result, ()) = tokio::join!(
+            async {
+                let res = DetectRuntimeStep.execute(&mut ctx).await;
+                step_done.store(true, Ordering::Release);
+                res
+            },
+            async {
+                assert!(
+                    hold_clock_until(&step_done, || step_done.load(Ordering::Acquire)).await,
+                    "stale guard must abort immediately without waiting on /version"
+                );
+            }
+        );
+        server.abort();
+
+        let err = result.expect_err("superseded registration must fail");
+        assert_eq!(legacy_hits.load(Ordering::SeqCst), 0);
+        assert!(
+            err.to_string().contains(POOL_TLS_SUPERSEDED),
+            "stale error must carry POOL_TLS_SUPERSEDED: {err}"
+        );
+        assert!(
+            !<DetectRuntimeStep as StepExecutor<WorkerRegistrationWorkflowData<ProbingHost>>>::is_retryable(
+                &DetectRuntimeStep,
+                &err
+            ),
+            "superseded error must be non-retryable: {err}"
+        );
+    };
+
+    run_case(false).await;
+    run_case(true).await;
 }

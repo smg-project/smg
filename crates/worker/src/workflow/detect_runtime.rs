@@ -284,40 +284,42 @@ async fn detect_http_runtime(
         tokio::select! {
             biased;
             probe = &mut models_fut, if models_probe.is_none() => {
+                ensure_policy_current(policy_guard)?;
                 if let ModelsProbe::Detected(runtime) = probe {
-                    ensure_policy_current(policy_guard)?;
                     debug!("Detected HTTP backend via /v1/models owned_by: {}", runtime);
                     return Ok(runtime);
                 }
                 models_probe = Some(probe);
             }
-            Some((i, path, primary, res)) = pending.next(), if !pending.is_empty() => match (primary, res) {
-                (None, Ok(None)) => probes[i] = Some(RowProbe::Answered(path, None)),
-                (None, Err(e)) => probes[i] = Some(RowProbe::Inconclusive(e, false)),
-                (None, Ok(Some((s, smg_unknown)))) => {
-                    // Gateways proxy `/get_server_info`; skip if `/v1/models` names an owner.
-                    let skip_legacy = models_probe
-                        .as_ref()
-                        .is_some_and(ModelsProbe::has_unrecognized_owner);
-                    if let Some(legacy) = HTTP_RUNTIMES[i]
-                        .legacy_path
-                        .filter(|_| s == StatusCode::NOT_FOUND && !smg_unknown && !skip_legacy)
-                    {
-                        ensure_policy_current(policy_guard)?;
-                        probes[i] = Some(RowProbe::PendingLegacy(s, legacy));
-                        pending.push(start_probe(i, legacy, Some(s)));
-                    } else {
-                        probes[i] = Some(RowProbe::Absent(format!("returned {s}")));
+            Some((i, path, primary, res)) = pending.next(), if !pending.is_empty() => {
+                ensure_policy_current(policy_guard)?;
+                match (primary, res) {
+                    (None, Ok(None)) => probes[i] = Some(RowProbe::Answered(path, None)),
+                    (None, Err(e)) => probes[i] = Some(RowProbe::Inconclusive(e, false)),
+                    (None, Ok(Some((s, smg_unknown)))) => {
+                        // Gateways proxy `/get_server_info`; skip if `/v1/models` names an owner.
+                        let skip_legacy = models_probe
+                            .as_ref()
+                            .is_some_and(ModelsProbe::has_unrecognized_owner);
+                        if let Some(legacy) = HTTP_RUNTIMES[i]
+                            .legacy_path
+                            .filter(|_| s == StatusCode::NOT_FOUND && !smg_unknown && !skip_legacy)
+                        {
+                            probes[i] = Some(RowProbe::PendingLegacy(s, legacy));
+                            pending.push(start_probe(i, legacy, Some(s)));
+                        } else {
+                            probes[i] = Some(RowProbe::Absent(format!("returned {s}")));
+                        }
+                    }
+                    (Some(s), Ok(None)) => probes[i] = Some(RowProbe::Answered(path, Some(s))),
+                    (Some(s), Ok(Some((l, _)))) => {
+                        probes[i] = Some(RowProbe::Absent(format!("returned {s} ({path}: returned {l})")));
+                    }
+                    (Some(s), Err(e)) => {
+                        probes[i] = Some(RowProbe::Inconclusive(format!("returned {s} ({e})"), true));
                     }
                 }
-                (Some(s), Ok(None)) => probes[i] = Some(RowProbe::Answered(path, Some(s))),
-                (Some(s), Ok(Some((l, _)))) => {
-                    probes[i] = Some(RowProbe::Absent(format!("returned {s} ({path}: returned {l})")));
-                }
-                (Some(s), Err(e)) => {
-                    probes[i] = Some(RowProbe::Inconclusive(format!("returned {s} ({e})"), true));
-                }
-            },
+            }
             () = sleep_until(legacy_deadline), if legacy_only_winner && models_probe.is_none() => {
                 break;
             }
@@ -342,6 +344,7 @@ async fn detect_http_runtime(
             _ => {}
         }
     }
+    ensure_policy_current(policy_guard)?;
     let ignore_legacy = models_probe
         .as_ref()
         .is_some_and(ModelsProbe::has_unrecognized_owner);
@@ -362,7 +365,6 @@ async fn detect_http_runtime(
         })
         .collect();
     if let Some(&(row, path)) = answered.first().filter(|_| !inconclusive) {
-        ensure_policy_current(policy_guard)?;
         if let Some(&(_, later_path)) = answered.get(1) {
             debug!(
                 "Both {} and {} succeeded for {}; {} is {}-specific, detecting as {}",
