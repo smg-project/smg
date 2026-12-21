@@ -5253,6 +5253,15 @@ fn muse_spark_reuses_resized_frame_buffers_for_clips_and_batches() {
         matches!(batch_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
         "batch frame OOM must name resized frame, got {batch_err:?}"
     );
+    let spacer = DynamicImage::ImageRgb8(RgbImage::from_raw(28, 28, vec![7; 28 * 28 * 3]).unwrap());
+    let aba_refs = [&images[0], &spacer, &images[1]];
+    let aba_err = processor
+        .preprocess(&aba_refs)
+        .expect_err("refused resized frame buffer must fail non-adjacent [A, B, A]");
+    assert!(
+        matches!(aba_err, TransformError::ReserveRefused(ref m) if m.contains("resized frame")),
+        "[A, B, A] frame OOM must name resized frame, got {aba_err:?}"
+    );
 }
 
 /// Invalid Muse Spark clips refuse before allocating strip or output buffers.

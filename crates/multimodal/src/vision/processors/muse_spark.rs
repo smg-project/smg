@@ -17,10 +17,7 @@ use crate::{
         preprocessor_config::PreProcessorConfig,
         processor::{VideoClipOptions, VisionPreProcessor},
         rgb_runs::{self, RgbSplitter},
-        transforms::{
-            resize_lanczos_torch_aa_rgb_bytes, rgb_bytes, ClipBicubic, ClipResizeScratch,
-            TransformError,
-        },
+        transforms::{self, rgb_bytes, ClipBicubic, ClipResizeScratch, TransformError},
     },
 };
 
@@ -260,7 +257,24 @@ fn resized_frame<'a>(
             plan.width, plan.height
         )));
     }
-    let resized = resize_lanczos_torch_aa_rgb_bytes(
+    #[cfg(target_arch = "x86_64")]
+    let resized = {
+        let frame_bytes = frame_byte_len(plan)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(frame_bytes).map_err(refused_frame)?;
+        out.resize(frame_bytes, 0);
+        transforms::resize_lanczos_torch_aa_rgb_into(
+            &data,
+            width as u32,
+            height as u32,
+            plan.width as u32,
+            plan.height as u32,
+            &mut out,
+        )?;
+        out
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let resized = transforms::resize_lanczos_torch_aa_rgb_bytes(
         &data,
         width as u32,
         height as u32,
@@ -628,13 +642,15 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
                             .map_err(refused_frame)?;
                         run.reuse_buf.resize(frame_bytes, 0);
                     }
-                    run.resize_scratch.resize_into(
+                    let resized = run.resize_scratch.resize_into(
                         kernels,
                         source.0,
                         source.1,
                         &data,
                         &mut run.reuse_buf,
-                    )
+                    );
+                    debug_assert!(resized, "a run's kernel takes every image of the run");
+                    resized
                 }
                 None => false,
             };
@@ -744,6 +760,7 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
 
 #[cfg(test)]
 mod tests {
+    use super::transforms::resize_lanczos_torch_aa_rgb_bytes;
     #[test]
     fn independent_images_and_size_estimates_match_the_batch() {
         use std::collections::HashMap;

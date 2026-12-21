@@ -6423,6 +6423,54 @@ impl ClipBicubic {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn resize_lanczos_torch_aa_rgb_into(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+    out: &mut [u8],
+) -> Result<()> {
+    let (in_w, in_h) = (width as usize, height as usize);
+    let expected = in_w.saturating_mul(in_h).saturating_mul(3);
+    if data.len() != expected {
+        return Err(TransformError::ShapeError(format!(
+            "torch lanczos RGB source has {} bytes, expected {expected} for {width}x{height}",
+            data.len()
+        )));
+    }
+    if width == 0 || height == 0 || out_w == 0 || out_h == 0 {
+        return Err(TransformError::ShapeError(format!(
+            "torch lanczos RGB resize {width}x{height} -> {out_w}x{out_h} must be non-empty"
+        )));
+    }
+    let expected_out = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| {
+            TransformError::ShapeError(format!(
+                "torch lanczos RGB output {out_w}x{out_h} overflows byte length"
+            ))
+        })?;
+    if out.len() != expected_out {
+        return Err(TransformError::ShapeError(format!(
+            "torch lanczos RGB destination has {} bytes, expected {expected_out} for {out_w}x{out_h}",
+            out.len()
+        )));
+    }
+    resize_pil_bytes_into::<3>(
+        data,
+        (width, height),
+        (out_w, out_h),
+        (PilResizeFilter::Lanczos, KernelQuantization::TorchUint8),
+        Buffers::Fresh,
+        out,
+    );
+    Ok(())
+}
+
+#[cfg(any(not(target_arch = "x86_64"), test))]
 pub(crate) fn resize_lanczos_torch_aa_rgb_bytes(
     data: &[u8],
     width: u32,
