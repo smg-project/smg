@@ -564,11 +564,11 @@ jobs:
       - name: Install cargo-nextest
         if: matrix.shard == 'gateway-integration' || matrix.shard == 'symphony'
         run: |
-          version=0.9.150
+          version=0.9.154
           arch=$(uname -m)
           case "$arch" in
-            x86_64) sha=b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f ;;
-            aarch64) sha=9164568e9840c6509177086828ac7d3178c2d8feb0658b4d2bff62fa620e98c8 ;;
+            x86_64) sha=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 ;;
+            aarch64) sha=991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80 ;;
             *) echo "::warning::No nextest binary for $arch, using cargo test"; exit 0 ;;
           esac
           dir=$(mktemp -d)
