@@ -2139,7 +2139,6 @@ mod tests {
             assert_eq!(latched_msg(&g1).as_deref(), Some(want_latched.as_str()));
         }
 
-        // A non-panic `fail` latched by a worker must not be overwritten if that worker panics next.
         let g_nonpanic = RaceGate::new(1, GATE_TIMEOUT, "g-nonpanic");
         let p_nonpanic = catch_unwind(AssertUnwindSafe(|| {
             g_nonpanic.run(|_, gate| {
@@ -2150,7 +2149,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             p_nonpanic.downcast_ref::<String>().map(String::as_str),
-            Some("g-nonpanic: non-panic-first")
+            Some("g-nonpanic: non-panic-first"),
+            "non-panic fail must not be overwritten by a later panic"
         );
 
         let g2 = RaceGate::new(2, Duration::ZERO, "g2");
@@ -2509,61 +2509,61 @@ mod tests {
             assert_eq!(&*filled, &[300, 10, 302]);
         });
 
-        let run_cold_race = |n_threads: usize,
-                             label: &str,
-                             segs: &[PromptSegment],
-                             want: [u32; 3],
-                             use_fill_slot: bool| {
-            let shared = PendingStubCache::default();
-            let slot = shared.slot(segs).unwrap();
-            let encodes = AtomicUsize::new(0);
-            let gate = RaceGate::new(
-                n_threads,
-                GATE_TIMEOUT,
-                format!("{n_threads}-thread {label}"),
-            );
-            let results = gate.run(|_, gate| -> Result<()> {
-                gate.wait_start()?;
-                let encode = |got_segs: &[PromptSegment]| {
-                    assert_eq!(
-                        got_segs, segs,
-                        "{n_threads}-thread {label} passed wrong slice"
-                    );
-                    encodes.fetch_add(1, Ordering::SeqCst);
-                    Ok(want.to_vec())
-                };
-                let got = if use_fill_slot {
-                    shared.fill_slot(slot, segs, encode)?
-                } else {
-                    shared.get_or_encode(segs, encode)?
-                };
-                assert!(
-                    matches!(got, PendingIds::Inline { len: 3, .. }),
-                    "{n_threads}-thread {label} expected Inline"
-                );
-                assert_eq!(
-                    &*got, &want,
-                    "{n_threads}-thread {label} returned wrong IDs"
-                );
-                Ok(())
-            });
-            for (idx, res) in results.into_iter().enumerate() {
-                res.unwrap_or_else(|e| panic!("worker {idx}: {e}"));
-            }
-            assert_eq!(
-                encodes.load(Ordering::SeqCst),
-                1,
-                "{n_threads}-thread {label} must run encode exactly once"
-            );
-            shared
-        };
-
         for (n_threads, segs, want) in [
             (8usize, &think, [300u32, 10, 302]),
             (64usize, &response, [300u32, 20, 302]),
         ] {
-            let _ = run_cold_race(n_threads, "fill_slot race", segs, want, true);
-            let shared = run_cold_race(n_threads, "cold race", segs, want, false);
+            let run_cold_race = |use_fill_slot: bool| {
+                let label = if use_fill_slot {
+                    "fill_slot race"
+                } else {
+                    "cold race"
+                };
+                let shared = PendingStubCache::default();
+                let encodes = AtomicUsize::new(0);
+                let gate = RaceGate::new(
+                    n_threads,
+                    GATE_TIMEOUT,
+                    format!("{n_threads}-thread {label}"),
+                );
+                let results = gate.run(|_, gate| -> Result<()> {
+                    gate.wait_start()?;
+                    let encode = |got_segs: &[PromptSegment]| {
+                        assert_eq!(
+                            got_segs, segs,
+                            "{n_threads}-thread {label} passed wrong slice"
+                        );
+                        encodes.fetch_add(1, Ordering::SeqCst);
+                        Ok(want.to_vec())
+                    };
+                    let got = if use_fill_slot {
+                        shared.fill_slot(shared.slot(segs).unwrap(), segs, encode)?
+                    } else {
+                        shared.get_or_encode(segs, encode)?
+                    };
+                    assert!(
+                        matches!(got, PendingIds::Inline { len: 3, .. }),
+                        "{n_threads}-thread {label} expected Inline"
+                    );
+                    assert_eq!(
+                        &*got, &want,
+                        "{n_threads}-thread {label} returned wrong IDs"
+                    );
+                    Ok(())
+                });
+                for (idx, res) in results.into_iter().enumerate() {
+                    res.unwrap_or_else(|e| panic!("worker {idx}: {e}"));
+                }
+                assert_eq!(
+                    encodes.load(Ordering::SeqCst),
+                    1,
+                    "{n_threads}-thread {label} must run encode exactly once"
+                );
+                shared
+            };
+
+            let _ = run_cold_race(true);
+            let shared = run_cold_race(false);
             let ec = pending_stub_encode_calls();
             assert_eq!(
                 &*shared
