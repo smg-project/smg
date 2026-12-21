@@ -10,11 +10,26 @@ use smg_worker::{
     worker::WorkerStatus,
 };
 use tokio::sync::broadcast::error::RecvError;
+use tracing::{info, warn};
 
-use super::steps::local::{
-    submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+use super::{
+    job_queue::Job,
+    steps::local::{
+        submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
+        ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
+    },
+    tokenizer_registration::{
+        note_tokenizer_load_outcome, PendingReadyRecovery, TokenizerConfigRequest,
+    },
 };
 use crate::{app_context::AppContext, routers::common::snapshot::WorkerRegistry};
+
+#[derive(Clone, Copy)]
+enum ImportLoadMode {
+    Direct,
+    Reconcile,
+    ReadyRecovery,
+}
 
 /// Spawns the task that follows the registry's events. With tokenizer
 /// autoload on it also walks the registry at its start and after a lag, when
@@ -48,7 +63,13 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 _ if !manages_tokenizers => {}
                 None => {
                     for (worker_id, worker) in context.worker_registry.get_all_with_ids() {
-                        load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
+                        load_tokenizer_of_import(
+                            &context,
+                            &worker_id,
+                            &worker,
+                            ImportLoadMode::Reconcile,
+                        )
+                        .await;
                     }
                     // A removal that had no reader left its model's tokenizer or failure state.
                     for entry in context.tokenizer_registry.list() {
@@ -59,14 +80,16 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     }
                 }
                 Some(WorkerEvent::Registered { worker_id, worker }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &worker, false).await;
+                    load_tokenizer_of_import(&context, &worker_id, &worker, ImportLoadMode::Direct)
+                        .await;
                 }
                 Some(WorkerEvent::Replaced {
                     worker_id,
                     old,
                     new,
                 }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &new, false).await;
+                    load_tokenizer_of_import(&context, &worker_id, &new, ImportLoadMode::Direct)
+                        .await;
                     for model_id in WorkerRegistry::policy_model_ids(&old) {
                         ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
                     }
@@ -84,15 +107,14 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     new_status: WorkerStatus::Ready,
                     ..
                 }) => {
-                    if context
-                        .worker_registry
-                        .get(&worker_id)
-                        .is_some_and(|standing| {
-                            Arc::ptr_eq(&standing, &worker)
-                                && standing.status() == WorkerStatus::Ready
-                        })
-                    {
-                        load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
+                    if is_standing_ready_import(&context, &worker_id, &worker) {
+                        load_tokenizer_of_import(
+                            &context,
+                            &worker_id,
+                            &worker,
+                            ImportLoadMode::ReadyRecovery,
+                        )
+                        .await;
                     }
                 }
                 Some(WorkerEvent::StatusChanged { .. }) => {}
@@ -115,6 +137,21 @@ fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool
         || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
 }
 
+fn is_standing_ready_import(
+    context: &AppContext,
+    worker_id: &WorkerId,
+    worker: &Arc<dyn Worker>,
+) -> bool {
+    worker.connection_mode().uses_grpc_pipeline()
+        && registered_by_no_workflow(context, worker_id)
+        && context
+            .worker_registry
+            .get(worker_id)
+            .is_some_and(|standing| {
+                Arc::ptr_eq(&standing, worker) && standing.status() == WorkerStatus::Ready
+            })
+}
+
 /// Submits tokenizer jobs a local registration's step would, for a worker
 /// no workflow registered here. Any other worker is left to that step, which
 /// runs right after its event.
@@ -122,7 +159,7 @@ async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
     worker: &Arc<dyn Worker>,
-    skip_active_or_removed: bool,
+    mode: ImportLoadMode,
 ) {
     if !worker.connection_mode().uses_grpc_pipeline()
         || !registered_by_no_workflow(context, worker_id)
@@ -137,12 +174,7 @@ async fn load_tokenizer_of_import(
     // where the file stands here too; where not, this node's template is first.
     let cards = worker.models();
     for model_id in worker_model_ids(worker) {
-        if context.tokenizer_registry.contains(&model_id)
-            || (skip_active_or_removed
-                && context
-                    .tokenizer_load_failures
-                    .blocks_auto_reload(&model_id))
-        {
+        if context.tokenizer_registry.contains(&model_id) {
             continue;
         }
         let card = cards.iter().find(|c| c.id == model_id);
@@ -151,7 +183,101 @@ async fn load_tokenizer_of_import(
             card => context.router_config.chat_template.clone().or(card),
         };
         let fb = card.map(|_| model_id.as_str());
-        submit_tokenizer_job(context, job_queue, &model_id, &spec.labels, tpl, fb).await;
+        if matches!(mode, ImportLoadMode::ReadyRecovery)
+            && !is_standing_ready_import(context, worker_id, worker)
+        {
+            continue;
+        }
+        let submit_now = match (
+            mode,
+            tokenizer_source(
+                &spec.labels,
+                context.router_config.tokenizer_path.as_deref(),
+                context.router_config.model_path.as_deref(),
+                fb,
+            ),
+        ) {
+            (ImportLoadMode::Direct, _) => true,
+            (_, None) => !context
+                .tokenizer_load_failures
+                .blocks_auto_reload(&model_id),
+            (ImportLoadMode::Reconcile, Some(src)) => !context
+                .tokenizer_load_failures
+                .blocks_reconcile(&model_id, src, tpl.as_deref()),
+            (ImportLoadMode::ReadyRecovery, Some(src)) => context
+                .tokenizer_load_failures
+                .should_submit_ready_recovery(
+                    &model_id,
+                    PendingReadyRecovery {
+                        worker_id: worker_id.clone(),
+                        worker: Arc::downgrade(worker),
+                        candidate: (src.to_owned(), tpl.clone()),
+                    },
+                ),
+        };
+        if submit_now {
+            submit_tokenizer_job(context, job_queue, &model_id, &spec.labels, tpl, fb).await;
+        }
+    }
+}
+
+pub(crate) async fn finish_tokenizer_load(
+    context: &AppContext,
+    model: &str,
+    result: &Result<String, String>,
+) {
+    let Err(error) = result else {
+        note_tokenizer_load_outcome(
+            &context.tokenizer_load_failures,
+            &context.tokenizer_registry,
+            &context.worker_registry,
+            model,
+            result,
+        );
+        return;
+    };
+    let Some((job_id, (source, chat_template_path))) =
+        context.tokenizer_load_failures.finish_failed_load(
+            &context.tokenizer_registry,
+            &context.worker_registry,
+            model,
+            error,
+            |r| {
+                r.worker
+                    .upgrade()
+                    .is_some_and(|w| is_standing_ready_import(context, &r.worker_id, &w))
+            },
+        )
+    else {
+        return;
+    };
+    info!("Retrying tokenizer registration job for model {model} from {source}");
+    let config = TokenizerConfigRequest {
+        id: job_id.clone(),
+        name: model.to_owned(),
+        source,
+        chat_template_path,
+        cache_config: context.router_config.tokenizer_cache.to_option(),
+        fail_on_duplicate: false,
+        for_worker: true,
+    };
+    let submit = match context.worker_job_queue.get() {
+        Some(q) => {
+            q.submit(Job::AddTokenizer {
+                config: Box::new(config),
+            })
+            .await
+        }
+        None => Err("job queue not available".to_owned()),
+    };
+    if let Err(e) = submit {
+        warn!("Failed to submit tokenizer job for model {model}: {e}");
+        context.tokenizer_load_failures.abort_handoff(
+            &context.worker_registry,
+            model,
+            &job_id,
+            &format!("the registration job was not accepted: {e}"),
+        );
     }
 }
 

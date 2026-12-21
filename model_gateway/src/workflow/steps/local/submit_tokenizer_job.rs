@@ -155,7 +155,7 @@ pub(crate) async fn submit_tokenizer_job(
 /// `WorkerSpec.models`. After the path labels and router flags, use `labels["model_id"]`, then
 /// `fallback_model_id` unless it is blank or `UNKNOWN_MODEL_ID`. If loading that ID fails, the
 /// gateway may fetch a gRPC worker's bundle; for ZMQ it must load the ID as a path or Hub ID.
-fn tokenizer_source<'a>(
+pub(crate) fn tokenizer_source<'a>(
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,

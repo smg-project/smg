@@ -1,7 +1,11 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -16,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
     identity::basic::{is_tls_policy_current, ConnectionMode, RuntimeType, Worker},
+    registry::WorkerId,
     worker::{EngineDial, WorkerStatus},
 };
 use tracing::{debug, error, info, warn};
@@ -99,10 +104,36 @@ impl TokenizerLoadFailure {
     }
 }
 
+pub(crate) type TokenizerCandidate = (String, Option<String>);
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingReadyRecovery {
+    pub(crate) worker_id: WorkerId,
+    pub(crate) worker: Weak<dyn Worker>,
+    pub(crate) candidate: TokenizerCandidate,
+}
+
 #[derive(Debug, Default)]
 struct ModelLoadState {
     in_flight: u32,
     failure: Option<TokenizerLoadFailure>,
+    removed_during_flight: bool,
+    handoff_job_id: Option<String>,
+    active_candidates: Vec<TokenizerCandidate>,
+    pending_recoveries: Vec<PendingReadyRecovery>,
+}
+
+impl ModelLoadState {
+    fn is_removed(&self) -> bool {
+        self.removed_during_flight || matches!(self.failure, Some(TokenizerLoadFailure::Removed))
+    }
+
+    fn clear_flight(&mut self) {
+        self.removed_during_flight = false;
+        self.handoff_job_id = None;
+        self.active_candidates.clear();
+        self.pending_recoveries.clear();
+    }
 }
 
 /// A model is pending while any accepted load is in flight, regardless of earlier failures.
@@ -124,6 +155,21 @@ impl TokenizerLoadFailures {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         state.in_flight += 1;
         state.failure = None;
+        state.removed_during_flight = false;
+    }
+
+    pub(crate) fn load_started_job(&self, model: &str, job_id: &str, cand: TokenizerCandidate) {
+        let mut state = self.by_model.entry(model.to_string()).or_default();
+        if state.handoff_job_id.as_deref() == Some(job_id) {
+            state.handoff_job_id = None;
+        } else {
+            state.in_flight += 1;
+            state.failure = None;
+            state.removed_during_flight = false;
+        }
+        if !state.active_candidates.contains(&cand) {
+            state.active_candidates.push(cand);
+        }
     }
 
     /// Returns `true` when no loads remain for this model, including when [`Self::load_started`]
@@ -134,6 +180,9 @@ impl TokenizerLoadFailures {
         };
         state.in_flight = state.in_flight.saturating_sub(1);
         let last = state.in_flight == 0;
+        if last {
+            state.clear_flight();
+        }
         drop(state);
         self.forget_if_blank(model);
         last
@@ -151,15 +200,36 @@ impl TokenizerLoadFailures {
         newly
     }
 
+    pub(crate) fn record_removed(&self, model: &str) -> bool {
+        let mut state = self.by_model.entry(model.to_string()).or_default();
+        state.pending_recoveries.clear();
+        if state.in_flight > 0 {
+            state.removed_during_flight = true;
+            return false;
+        }
+        let newly = state.failure.as_ref() != Some(&TokenizerLoadFailure::Removed);
+        state.failure = Some(TokenizerLoadFailure::Removed);
+        newly
+    }
+
     /// Clear the failure after success. Returns whether there was one.
     pub fn clear(&self, model: &str) -> bool {
         let Some(mut state) = self.by_model.get_mut(model) else {
             return false;
         };
         let had = state.failure.take().is_some();
+        state.removed_during_flight = false;
+        state.pending_recoveries.clear();
         drop(state);
         self.forget_if_blank(model);
         had
+    }
+
+    /// Remove idle state for `model` only when `should_clear` still holds under the entry lock.
+    pub(crate) fn clear_if_idle(&self, model: &str, should_clear: impl FnOnce() -> bool) -> bool {
+        self.by_model
+            .remove_if(model, |_, state| state.in_flight == 0 && should_clear())
+            .is_some()
     }
 
     /// The model's recorded failure, unless a load is in flight.
@@ -172,9 +242,137 @@ impl TokenizerLoadFailures {
 
     /// Whether an automatic reload must skip `model`: a load is in flight or it was removed.
     pub(crate) fn blocks_auto_reload(&self, model: &str) -> bool {
-        self.by_model.get(model).is_some_and(|state| {
-            state.in_flight > 0 || matches!(state.failure, Some(TokenizerLoadFailure::Removed))
+        self.by_model
+            .get(model)
+            .is_some_and(|state| state.in_flight > 0 || state.is_removed())
+    }
+
+    /// Skip reconciliation for `model` only if removed or the same `(source, tpl)` is in flight.
+    pub(crate) fn blocks_reconcile(&self, model: &str, source: &str, tpl: Option<&str>) -> bool {
+        self.by_model.get(model).is_some_and(|s| {
+            s.is_removed()
+                || (s.in_flight > 0
+                    && s.active_candidates
+                        .iter()
+                        .any(|(src, t)| src == source && t.as_deref() == tpl))
         })
+    }
+
+    /// Return `true` to submit immediately; if a load is in flight, remember `recovery` under lock.
+    pub(crate) fn should_submit_ready_recovery(
+        &self,
+        model: &str,
+        recovery: PendingReadyRecovery,
+    ) -> bool {
+        let Some(mut s) = self.by_model.get_mut(model) else {
+            return true;
+        };
+        if s.is_removed() {
+            return false;
+        }
+        if s.in_flight == 0 {
+            return true;
+        }
+        s.pending_recoveries.retain(|r| r.worker.strong_count() > 0);
+        if let Some(slot) = s
+            .pending_recoveries
+            .iter_mut()
+            .find(|r| r.worker_id == recovery.worker_id)
+        {
+            *slot = recovery;
+        } else {
+            s.pending_recoveries.push(recovery);
+        }
+        false
+    }
+
+    /// Resolve a failed load under the entry lock: hand off to one standing `Ready` recovery if
+    /// last, or finish and record terminal failure.
+    pub(crate) fn finish_failed_load(
+        &self,
+        registry: &TokenizerRegistry,
+        workers: &WorkerRegistry,
+        model: &str,
+        error: &str,
+        is_ready: impl Fn(&PendingReadyRecovery) -> bool,
+    ) -> Option<(String, TokenizerCandidate)> {
+        let Some(mut s) = self.by_model.get_mut(model) else {
+            if !registry.contains(model)
+                && workers.contains_model(model)
+                && self.record(model, TokenizerLoadFailure::Failed(error.to_owned()))
+            {
+                warn!(
+                    model = %model,
+                    error = %error,
+                    "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
+                );
+            }
+            return None;
+        };
+        if s.in_flight > 1 {
+            s.in_flight -= 1;
+            return None;
+        }
+        let published = registry.contains(model);
+        let removed = s.is_removed();
+        if !published && !removed {
+            while let Some(r) = s.pending_recoveries.pop() {
+                if is_ready(&r) {
+                    s.pending_recoveries.retain(|x| x.candidate != r.candidate);
+                    let job_id = TokenizerRegistry::generate_id();
+                    s.in_flight = 1;
+                    s.handoff_job_id = Some(job_id.clone());
+                    return Some((job_id, r.candidate));
+                }
+            }
+        }
+        s.in_flight = 0;
+        s.clear_flight();
+        let mut warn_failed = false;
+        if !published && workers.contains_model(model) {
+            let failure = if removed {
+                TokenizerLoadFailure::Removed
+            } else {
+                TokenizerLoadFailure::Failed(error.to_owned())
+            };
+            warn_failed = !removed && s.failure.as_ref() != Some(&failure);
+            s.failure = Some(failure);
+        } else {
+            s.failure = None;
+        }
+        drop(s);
+        self.forget_if_blank(model);
+        if warn_failed {
+            warn!(
+                model = %model,
+                error = %error,
+                "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
+            );
+        }
+        None
+    }
+
+    pub(crate) fn abort_handoff(
+        &self,
+        workers: &WorkerRegistry,
+        model: &str,
+        job_id: &str,
+        error: &str,
+    ) {
+        if let Some(mut s) = self.by_model.get_mut(model) {
+            if s.handoff_job_id.as_deref() != Some(job_id) {
+                return;
+            }
+            s.handoff_job_id = None;
+            s.in_flight = s.in_flight.saturating_sub(1);
+            if s.in_flight == 0 {
+                s.clear_flight();
+                if workers.contains_model(model) {
+                    s.failure = Some(TokenizerLoadFailure::Failed(error.to_owned()));
+                }
+            }
+        }
+        self.forget_if_blank(model);
     }
 
     /// Models holding a terminal failure with no load in flight.
@@ -234,7 +432,7 @@ pub fn note_tokenizer_removed(
     workers: &WorkerRegistry,
     name: &str,
 ) {
-    if workers.contains_model(name) && failures.record(name, TokenizerLoadFailure::Removed) {
+    if workers.contains_model(name) && failures.record_removed(name) {
         warn!(
             model = %name,
             "Tokenizer removed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"

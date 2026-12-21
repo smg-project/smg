@@ -39,16 +39,18 @@ use smg_grpc_client::{
     },
 };
 use smg_worker::{
-    identity::basic::ConnectionMode, test_support::RefusedAddress, worker::WorkerStatus,
+    identity::basic::{ConnectionMode, RuntimeType, Worker},
+    test_support::RefusedAddress,
+    worker::WorkerStatus,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tonic::{
     transport::{Channel, Server},
     Request, Response, Status,
 };
 use zip::{write::SimpleFileOptions, ZipWriter};
 
-use super::spawn_worker_event_reactions;
+use super::{is_standing_ready_import, spawn_worker_event_reactions};
 use crate::{
     app_context::{
         testing::app_context_for_tests, worker_follower_tests::controller_config, AppContext,
@@ -67,8 +69,11 @@ use crate::{
     server::health::ProbeState,
     tenant::TenantKey,
     workflow::{
-        tokenizer_registration::test_support::tokenizer_dir, Job, JobQueue, JobQueueConfig,
-        TokenizerConfigRequest, TokenizerLoadFailure, WorkflowEngines,
+        tokenizer_registration::{
+            note_tokenizer_removed, test_support::tokenizer_dir, PendingReadyRecovery,
+        },
+        Job, JobQueue, JobQueueConfig, TokenizerConfigRequest, TokenizerLoadFailure,
+        WorkflowEngines,
     },
 };
 
@@ -76,10 +81,18 @@ const WAIT: Duration = Duration::from_secs(15);
 
 type TokenizerStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
+struct AttemptGate {
+    fail_up_to: usize,
+    pause_on: usize,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
 struct TokenizerStubEngine {
     calls: Arc<AtomicUsize>,
     bundle: Arc<StreamBundle>,
     healthy: Arc<AtomicBool>,
+    gate: Option<AttemptGate>,
 }
 
 #[tonic::async_trait]
@@ -166,7 +179,16 @@ impl TokenSpeedScheduler for TokenizerStubEngine {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(gate) = &self.gate {
+            if call == gate.pause_on {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            if call <= gate.fail_up_to {
+                return Err(Status::unavailable("engine warming up"));
+            }
+        }
         let chunk = common::GetTokenizerChunk {
             data: self
                 .bundle
@@ -219,10 +241,28 @@ async fn spawn_tokenizer_engine_with_health(
     bundle: Arc<StreamBundle>,
     healthy: Arc<AtomicBool>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    spawn_tokenizer_engine_inner(calls, bundle, healthy, None).await
+}
+
+async fn spawn_gated_tokenizer_engine(
+    calls: Arc<AtomicUsize>,
+    bundle: Arc<StreamBundle>,
+    gate: AttemptGate,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    spawn_tokenizer_engine_inner(calls, bundle, Arc::new(AtomicBool::new(true)), Some(gate)).await
+}
+
+async fn spawn_tokenizer_engine_inner(
+    calls: Arc<AtomicUsize>,
+    bundle: Arc<StreamBundle>,
+    healthy: Arc<AtomicBool>,
+    gate: Option<AttemptGate>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let service = TokenSpeedSchedulerServer::new(TokenizerStubEngine {
         calls,
         bundle,
         healthy,
+        gate,
     });
     let router = Server::builder().add_service(service);
     serve_on_loopback(router).await
@@ -249,7 +289,7 @@ async fn readiness_answer(state: &ProbeState) -> (StatusCode, Value) {
     (response.status(), json_of(response).await)
 }
 
-async fn start_followed_gateway(
+async fn build_followed_gateway(
     gateway_address: SocketAddr,
     tokenizer_path: Option<String>,
 ) -> (Arc<AppContext>, Arc<ProbeState>) {
@@ -274,9 +314,42 @@ async fn start_followed_gateway(
     app.workflow_engines
         .set(WorkflowEngines::new(&app.router_config))
         .ok();
-    spawn_worker_event_reactions(&app);
     let state = ProbeState::new(app.inflight_tracker.clone());
     (app, state)
+}
+
+async fn start_followed_gateway(
+    gateway_address: SocketAddr,
+    tokenizer_path: Option<String>,
+) -> (Arc<AppContext>, Arc<ProbeState>) {
+    let (app, state) = build_followed_gateway(gateway_address, tokenizer_path).await;
+    spawn_worker_event_reactions(&app);
+    (app, state)
+}
+
+/// Wait until `spawn_worker_event_reactions` has processed all registry events emitted so far.
+async fn wait_for_event_fence(app: &AppContext, sentinel: &str) {
+    assert!(app
+        .tokenizer_load_failures
+        .record(sentinel, TokenizerLoadFailure::Failed("fence".to_owned())));
+    let marker = Arc::new(
+        BasicWorkerBuilder::new(format!("http://{sentinel}:8000"))
+            .model(ModelCard::new(sentinel))
+            .connection_mode(ConnectionMode::Http)
+            .build(),
+    );
+    let marker_id = app
+        .worker_registry
+        .register(marker)
+        .expect("register fence worker");
+    app.worker_registry.remove(&marker_id);
+    tokio::time::timeout(WAIT, async {
+        while app.tokenizer_load_failures.get(sentinel).is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker event reactions reached fence");
 }
 
 async fn register_grpc_worker(
@@ -1030,19 +1103,19 @@ async fn status_changed_to_ready_skips_removed_in_flight_and_deregistered_import
         app.tokenizer_load_failures.load_started(&model_id);
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::Ready);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        wait_for_event_fence(&app, "phase1-fence").await;
         assert!(!app.tokenizer_registry.contains(&model_id));
         assert!(app.tokenizer_load_failures.load_ended(&model_id));
 
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::NotReady);
-        tokio::task::yield_now().await;
+        wait_for_event_fence(&app, "phase2-prep-fence").await;
         assert!(app
             .tokenizer_load_failures
             .record(&model_id, TokenizerLoadFailure::Removed));
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::Ready);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        wait_for_event_fence(&app, "phase2-fence").await;
         assert!(!app.tokenizer_registry.contains(&model_id));
         assert_eq!(
             app.tokenizer_load_failures.get(&model_id),
@@ -1051,14 +1124,248 @@ async fn status_changed_to_ready_skips_removed_in_flight_and_deregistered_import
 
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::NotReady);
-        tokio::task::yield_now().await;
+        wait_for_event_fence(&app, "phase3-prep-fence").await;
         app.tokenizer_load_failures.clear(&model_id);
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::Ready);
         app.worker_registry.remove(&worker_id);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        wait_for_event_fence(&app, "phase3-fence").await;
         assert!(!app.tokenizer_registry.contains(&model_id));
+        assert!(!app.tokenizer_load_failures.blocks_auto_reload(&model_id));
+        assert_eq!(app.tokenizer_load_failures.get(&model_id), None);
 
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served.expect("controller stops");
+}
+
+#[tokio::test]
+async fn status_changed_to_ready_while_load_in_flight_retries_once_on_final_failure() {
+    const MODEL: &str = "/engine-only/in-flight-ready-recovery";
+    let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let dir = chat_tokenizer_dir();
+    let bundle = bundle_from_dir(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (engine_addr, engine_handle) = spawn_gated_tokenizer_engine(
+        Arc::clone(&calls),
+        bundle,
+        AttemptGate {
+            fail_up_to: 3,
+            pause_on: 3,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+    )
+    .await;
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, _) = start_followed_gateway(gateway_addr, None).await;
+        wait_for_event_fence(&app, "ready-inflight-start").await;
+
+        let worker = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{engine_addr}"))
+                .model(ModelCard::new(MODEL))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .status(WorkerStatus::Pending)
+                .build(),
+        );
+        let worker_id = app
+            .worker_registry
+            .register(worker)
+            .expect("register pending worker");
+
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .expect("final attempt of initial load entered");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(app.tokenizer_load_failures.blocks_auto_reload(MODEL));
+
+        app.worker_registry
+            .transition_status(&worker_id, WorkerStatus::Ready);
+        wait_for_event_fence(&app, "ready-inflight-processed").await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "Ready event while in-flight must not start a concurrent duplicate load"
+        );
+        assert!(!app.tokenizer_registry.contains(MODEL));
+
+        release.notify_one();
+        tokio::time::timeout(WAIT, async {
+            while !app.tokenizer_registry.contains(MODEL)
+                && app.tokenizer_load_failures.get(MODEL).is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("in-flight load reached an outcome");
+
+        assert!(
+            app.tokenizer_registry.contains(MODEL),
+            "remembered Ready event must trigger one retry after final failure (failure={:?}, calls={})",
+            app.tokenizer_load_failures.get(MODEL),
+            calls.load(Ordering::SeqCst)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(app.tokenizer_load_failures.get(MODEL), None);
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    engine_handle.abort();
+    served.expect("controller stops");
+}
+
+#[tokio::test]
+async fn reconciliation_preserves_distinct_source_and_template_candidates_across_in_flight_load() {
+    const MODEL_SRC: &str = "reconcile-distinct-source";
+    const MODEL_TPL: &str = "reconcile-distinct-template";
+    let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let dir = chat_tokenizer_dir();
+    let good_dir = dir.path().to_str().expect("utf-8 path").to_owned();
+    let tpl_dir = tempfile::tempdir().expect("template dir");
+    let good_tpl_file = tpl_dir.path().join("good-template.jinja");
+    fs::write(&good_tpl_file, "from-second-worker").expect("write chat template");
+    let good_tpl = good_tpl_file.to_str().expect("utf-8 path").to_owned();
+    let bad_src = "/nonexistent/smg-reconcile-bad-source";
+    let bad_tpl = "/nonexistent/smg-reconcile-bad-template.jinja";
+    let refused_a = RefusedAddress::reserve();
+    let refused_b = RefusedAddress::reserve();
+    let refused_c = RefusedAddress::reserve();
+    let refused_d = RefusedAddress::reserve();
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, _) = build_followed_gateway(gateway_addr, None).await;
+
+        let bad_src_worker = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{}", refused_a.addr()))
+                .model(ModelCard::new(MODEL_SRC))
+                .label("tokenizer_path", bad_src)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let good_src_worker = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{}", refused_b.addr()))
+                .model(ModelCard::new(MODEL_SRC))
+                .label("tokenizer_path", &good_dir)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let bad_tpl_worker = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{}", refused_c.addr()))
+                .model(ModelCard::new(MODEL_TPL).with_chat_template(bad_tpl))
+                .label("tokenizer_path", &good_dir)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let good_tpl_worker = Arc::new(
+            BasicWorkerBuilder::new(format!("grpc://{}", refused_d.addr()))
+                .model(ModelCard::new(MODEL_TPL).with_chat_template(&good_tpl))
+                .label("tokenizer_path", &good_dir)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        app.worker_registry.register(bad_src_worker).unwrap();
+        app.worker_registry.register(good_src_worker).unwrap();
+        app.worker_registry.register(bad_tpl_worker).unwrap();
+        app.worker_registry.register(good_tpl_worker).unwrap();
+
+        let queue = app.worker_job_queue.get().expect("job queue");
+        queue
+            .submit(Job::AddTokenizer {
+                config: Box::new(TokenizerConfigRequest {
+                    id: TokenizerRegistry::generate_id(),
+                    name: MODEL_SRC.to_owned(),
+                    source: bad_src.to_owned(),
+                    chat_template_path: None,
+                    cache_config: None,
+                    fail_on_duplicate: false,
+                    for_worker: true,
+                }),
+            })
+            .await
+            .expect("submit bad source job");
+        queue
+            .submit(Job::AddTokenizer {
+                config: Box::new(TokenizerConfigRequest {
+                    id: TokenizerRegistry::generate_id(),
+                    name: MODEL_TPL.to_owned(),
+                    source: good_dir.clone(),
+                    chat_template_path: Some(bad_tpl.to_owned()),
+                    cache_config: None,
+                    fail_on_duplicate: false,
+                    for_worker: true,
+                }),
+            })
+            .await
+            .expect("submit bad template job");
+        assert!(app.tokenizer_load_failures.blocks_auto_reload(MODEL_SRC));
+        assert!(app.tokenizer_load_failures.blocks_auto_reload(MODEL_TPL));
+
+        spawn_worker_event_reactions(&app);
+        wait_for_event_fence(&app, "reconcile-walk-done").await;
+
+        tokio::time::timeout(WAIT, async {
+            while (!app.tokenizer_registry.contains(MODEL_SRC)
+                && app.tokenizer_load_failures.get(MODEL_SRC).is_none())
+                || (!app.tokenizer_registry.contains(MODEL_TPL)
+                    && app.tokenizer_load_failures.get(MODEL_TPL).is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both reconciled models reached an outcome");
+
+        assert!(
+            app.tokenizer_registry.contains(MODEL_SRC),
+            "valid second tokenizer_path must load after unreadable first fails (failure={:?})",
+            app.tokenizer_load_failures.get(MODEL_SRC)
+        );
+        assert_eq!(app.tokenizer_load_failures.get(MODEL_SRC), None);
+
+        let entry = app
+            .tokenizer_registry
+            .get_by_name(MODEL_TPL)
+            .unwrap_or_else(|| {
+                panic!(
+                    "valid second chat_template must load after unreadable first fails (failure={:?})",
+                    app.tokenizer_load_failures.get(MODEL_TPL)
+                )
+            });
+        let messages = [json!({"role": "user", "content": "hi"})];
+        assert_eq!(
+            entry
+                .tokenizer
+                .apply_chat_template(&messages, Default::default())
+                .expect("chat template"),
+            "from-second-worker"
+        );
+        assert_eq!(app.tokenizer_load_failures.get(MODEL_TPL), None);
         stop.send(()).expect("stop controller");
     };
     let (served, ()) = tokio::join!(serve, run);
@@ -1104,4 +1411,150 @@ async fn lag_reconciliation_clears_unserved_failed_tokenizer_state() {
         app.tokenizer_load_failures.get("served-failed"),
         Some(TokenizerLoadFailure::Failed(_))
     ));
+}
+
+#[tokio::test]
+async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_once() {
+    let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, _) = build_followed_gateway(gateway_addr, None).await;
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://recheck:30000")
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .build(),
+        );
+        let worker_id = app
+            .worker_registry
+            .register(Arc::clone(&worker))
+            .expect("register worker");
+
+        let cand = ("/src/a".to_owned(), None);
+        app.tokenizer_load_failures
+            .load_started_job("m", "j1", cand.clone());
+        assert!(app
+            .tokenizer_load_failures
+            .blocks_reconcile("m", "/src/a", None));
+        assert!(!app
+            .tokenizer_load_failures
+            .blocks_reconcile("m", "/src/b", None));
+        assert!(!app
+            .tokenizer_load_failures
+            .blocks_reconcile("m", "/src/a", Some("/tpl/b.jinja")));
+
+        let recovery = PendingReadyRecovery {
+            worker_id: worker_id.clone(),
+            worker: Arc::downgrade(&worker),
+            candidate: cand.clone(),
+        };
+        assert!(!app
+            .tokenizer_load_failures
+            .should_submit_ready_recovery("m", recovery.clone()));
+        app.worker_registry
+            .transition_status(&worker_id, WorkerStatus::NotReady);
+        let retry = app.tokenizer_load_failures.finish_failed_load(
+            &app.tokenizer_registry,
+            &app.worker_registry,
+            "m",
+            "boom",
+            |r| {
+                r.worker
+                    .upgrade()
+                    .is_some_and(|w| is_standing_ready_import(&app, &r.worker_id, &w))
+            },
+        );
+        assert!(
+            retry.is_none(),
+            "worker that left Ready must not be retried"
+        );
+        assert!(matches!(
+            app.tokenizer_load_failures.get("m"),
+            Some(TokenizerLoadFailure::Failed(_))
+        ));
+
+        app.worker_registry
+            .transition_status(&worker_id, WorkerStatus::Ready);
+        app.tokenizer_load_failures
+            .load_started_job("m", "j2", cand.clone());
+        assert!(!app
+            .tokenizer_load_failures
+            .should_submit_ready_recovery("m", recovery.clone()));
+        note_tokenizer_removed(&app.tokenizer_load_failures, &app.worker_registry, "m");
+        assert!(app
+            .tokenizer_load_failures
+            .blocks_reconcile("m", "/src/b", None));
+        let retry_after_remove = app.tokenizer_load_failures.finish_failed_load(
+            &app.tokenizer_registry,
+            &app.worker_registry,
+            "m",
+            "boom",
+            |r| {
+                r.worker
+                    .upgrade()
+                    .is_some_and(|w| is_standing_ready_import(&app, &r.worker_id, &w))
+            },
+        );
+        assert!(
+            retry_after_remove.is_none(),
+            "deliberately removed tokenizer must not be retried"
+        );
+        assert_eq!(
+            app.tokenizer_load_failures.get("m"),
+            Some(TokenizerLoadFailure::Removed)
+        );
+
+        app.tokenizer_load_failures.clear("m");
+        app.tokenizer_load_failures
+            .load_started_job("m", "j3", cand.clone());
+        assert!(!app
+            .tokenizer_load_failures
+            .should_submit_ready_recovery("m", recovery));
+        let (handoff_id, handoff_cand) = app
+            .tokenizer_load_failures
+            .finish_failed_load(
+                &app.tokenizer_registry,
+                &app.worker_registry,
+                "m",
+                "first failure",
+                |r| {
+                    r.worker
+                        .upgrade()
+                        .is_some_and(|w| is_standing_ready_import(&app, &r.worker_id, &w))
+                },
+            )
+            .expect("standing Ready worker gets one retry");
+        assert_eq!(handoff_cand, cand);
+        app.tokenizer_load_failures
+            .load_started_job("m", &handoff_id, handoff_cand);
+        let second_retry = app.tokenizer_load_failures.finish_failed_load(
+            &app.tokenizer_registry,
+            &app.worker_registry,
+            "m",
+            "second failure",
+            |r| {
+                r.worker
+                    .upgrade()
+                    .is_some_and(|w| is_standing_ready_import(&app, &r.worker_id, &w))
+            },
+        );
+        assert!(
+            second_retry.is_none(),
+            "remembered Ready recovery must retry at most once"
+        );
+        assert_eq!(
+            app.tokenizer_load_failures.get("m"),
+            Some(TokenizerLoadFailure::Failed("second failure".to_owned()))
+        );
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served.expect("controller stops");
 }

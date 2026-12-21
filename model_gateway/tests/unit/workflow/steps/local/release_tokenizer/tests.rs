@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use llm_multimodal::PreProcessorConfig;
 use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer, LoadOutcome, TokenizerRegistry};
@@ -22,6 +22,7 @@ use crate::{
     workflow::{
         data::WorkerRemovalWorkflowData,
         steps::local::{create_worker_removal_workflow_data, RemoveFromPolicyRegistryStep},
+        tokenizer_registration::test_support::{lock_failure_entry, model_on_other_shard},
         TokenizerLoadFailure,
     },
 };
@@ -302,6 +303,107 @@ async fn removing_last_canonical_worker_clears_terminal_failure_and_keeps_in_fli
         app_context.tokenizer_load_failures.get("c"),
         Some(TokenizerLoadFailure::Failed(_))
     ));
+}
+
+#[tokio::test]
+async fn cleanup_does_not_erase_concurrent_replacement_no_source_failure() {
+    let app_context = app_context();
+    let sentinel = model_on_other_shard(&app_context.tokenizer_load_failures, "m");
+    let first: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w1:8000")
+            .models(vec![ModelCard::new(&sentinel), ModelCard::new("m")])
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    app_context.worker_registry.register(Arc::clone(&first));
+    assert!(app_context
+        .tokenizer_load_failures
+        .record(&sentinel, TokenizerLoadFailure::Failed("old".to_owned())));
+    assert!(app_context
+        .tokenizer_load_failures
+        .record("m", TokenizerLoadFailure::Failed("old".to_owned())));
+    let mut context = remove_from_registries(&app_context, first).await;
+
+    let mut guard = lock_failure_entry(&app_context.tokenizer_load_failures, "m");
+    let cleanup = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                ReleaseTokenizerStep.execute(&mut context).await.unwrap();
+            });
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while app_context.tokenizer_load_failures.get(&sentinel).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("execute reached the failure cleanup loop");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w2:8000")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    app_context.worker_registry.register(replacement);
+    guard.set_failure(TokenizerLoadFailure::NoSource);
+    drop(guard);
+    cleanup.join().unwrap();
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("m"),
+        Some(TokenizerLoadFailure::NoSource),
+        "ReleaseTokenizerStep::execute must not erase a replacement worker's NoSource failure"
+    );
+
+    let app_context2 = app_context_for_tests(
+        RouterConfig::builder()
+            .round_robin_policy()
+            .build_unchecked(),
+        Arc::new(WorkerRegistry::new()),
+    );
+    assert!(app_context2
+        .tokenizer_load_failures
+        .record("m", TokenizerLoadFailure::Failed("old".to_owned())));
+    let mut guard2 = lock_failure_entry(&app_context2.tokenizer_load_failures, "m");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let ctx2 = Arc::clone(&app_context2);
+    let cleanup2 = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        ReleaseTokenizerStep::release_if_unserved(&ctx2, "m");
+    });
+    started_rx.recv().unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let replacement2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w3:8000")
+            .model(ModelCard::new("m"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    app_context2.worker_registry.register(replacement2);
+    guard2.set_failure(TokenizerLoadFailure::NoSource);
+    drop(guard2);
+    cleanup2.join().unwrap();
+    assert_eq!(
+        app_context2.tokenizer_load_failures.get("m"),
+        Some(TokenizerLoadFailure::NoSource),
+        "release_if_unserved must not erase a replacement worker's NoSource failure"
+    );
+
+    app_context2
+        .tokenizer_load_failures
+        .load_started("inflight-only");
+    ReleaseTokenizerStep::release_if_unserved(&app_context2, "inflight-only");
+    assert!(app_context2
+        .tokenizer_load_failures
+        .blocks_auto_reload("inflight-only"));
+    assert!(app_context2
+        .tokenizer_load_failures
+        .load_ended("inflight-only"));
 }
 
 #[tokio::test]

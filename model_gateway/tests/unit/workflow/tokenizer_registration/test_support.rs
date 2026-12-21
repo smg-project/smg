@@ -1,3 +1,7 @@
+use dashmap::mapref::one::RefMut;
+
+use super::{ModelLoadState, TokenizerLoadFailure, TokenizerLoadFailures};
+
 /// A directory holding a small real tokenizer (a two-token WordLevel
 /// `tokenizer.json`): a source the registration step loads from disk.
 pub(crate) fn tokenizer_dir() -> tempfile::TempDir {
@@ -11,4 +15,34 @@ pub(crate) fn tokenizer_dir() -> tempfile::TempDir {
     )
     .unwrap();
     dir
+}
+
+pub(crate) struct FailureEntryLock<'a>(RefMut<'a, String, ModelLoadState>);
+
+impl FailureEntryLock<'_> {
+    pub(crate) fn set_failure(&mut self, failure: TokenizerLoadFailure) {
+        self.0.failure = Some(failure);
+    }
+}
+
+pub(crate) fn lock_failure_entry<'a>(
+    failures: &'a TokenizerLoadFailures,
+    model: &str,
+) -> FailureEntryLock<'a> {
+    FailureEntryLock(failures.by_model.entry(model.to_owned()).or_default())
+}
+
+pub(crate) fn model_on_other_shard(failures: &TokenizerLoadFailures, model: &str) -> String {
+    let guard = failures.by_model.entry(model.to_owned()).or_default();
+    let found = (0..1024)
+        .map(|idx| format!("shard-sentinel-{idx}"))
+        .find(|candidate| {
+            !matches!(
+                failures.by_model.try_get(candidate),
+                dashmap::try_result::TryResult::Locked
+            )
+        });
+    drop(guard);
+    failures.forget_if_blank(model);
+    found.expect("no model name hashed to a different DashMap shard")
 }

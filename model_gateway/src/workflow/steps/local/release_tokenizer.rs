@@ -49,12 +49,13 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
             .copied()
             .flat_map(WorkerRegistry::policy_model_ids)
         {
-            if !app_context
-                .worker_registry
-                .contains_canonical_model(&model_id)
-            {
-                app_context.tokenizer_load_failures.clear(&model_id);
-            }
+            app_context
+                .tokenizer_load_failures
+                .clear_if_idle(&model_id, || {
+                    !app_context
+                        .worker_registry
+                        .contains_canonical_model(&model_id)
+                });
         }
         debug!(
             "Released {} tokenizer(s) of the removed workers' models",
@@ -171,7 +172,9 @@ impl ReleaseTokenizerStep {
         if workers.contains_canonical_model(model_id) {
             return;
         }
-        app_context.tokenizer_load_failures.clear(model_id);
+        app_context
+            .tokenizer_load_failures
+            .clear_if_idle(model_id, || !workers.contains_canonical_model(model_id));
         let Some(entry) = app_context.tokenizer_registry.get_by_name(model_id) else {
             return;
         };
