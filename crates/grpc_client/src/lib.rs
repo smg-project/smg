@@ -180,13 +180,8 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_with_request($crate::common_proto::SubscribeKvEventsRequest {
-                start_sequence_number,
-                load_records_before_first_batch: false,
-                loads_only: false,
-                content_hashes_only: false,
-            })
-            .await
+            self.subscribe_kv_events_asking(start_sequence_number, false)
+                .await
         }
 
         /// The caller must skip `load_only` batches before any sequence check; one that dedupes by
@@ -195,13 +190,8 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_with_request($crate::common_proto::SubscribeKvEventsRequest {
-                start_sequence_number,
-                load_records_before_first_batch: true,
-                loads_only: false,
-                content_hashes_only: false,
-            })
-            .await
+            self.subscribe_kv_events_asking(start_sequence_number, true)
+                .await
         }
 
         /// A servicer that predates `loads_only` streams its events too; the caller drops them.
@@ -212,6 +202,20 @@ macro_rules! impl_subscribe_kv_events {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only: true,
+                content_hashes_only: false,
+            })
+            .await
+        }
+
+        async fn subscribe_kv_events_asking(
+            &self,
+            start_sequence_number: u64,
+            load_records_before_first_batch: bool,
+        ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.subscribe_kv_events_with_request($crate::common_proto::SubscribeKvEventsRequest {
+                start_sequence_number,
+                load_records_before_first_batch,
+                loads_only: false,
                 content_hashes_only: false,
             })
             .await

@@ -139,43 +139,6 @@ impl Drop for OpenRow {
 }
 
 impl KvEventMonitor {
-    fn record_block_size(
-        block_sizes: &DashMap<String, KvBlockSize>,
-        model_id: &str,
-        tokens: usize,
-    ) {
-        if tokens == 0 {
-            return;
-        }
-        if block_sizes
-            .get(model_id)
-            .is_some_and(|size| size.from_events && tokens <= size.tokens)
-        {
-            return;
-        }
-        let mut entry = block_sizes
-            .entry(model_id.to_string())
-            .or_insert(KvBlockSize {
-                tokens: 0,
-                from_events: false,
-            });
-        if entry.from_events && tokens <= entry.tokens {
-            return;
-        }
-        let previous = (entry.tokens > 0).then_some(entry.tokens);
-        *entry = KvBlockSize {
-            tokens,
-            from_events: true,
-        };
-        Metrics::set_kv_block_size(model_id, tokens);
-        info!(
-            model_id = %model_id,
-            block_size = tokens,
-            previous,
-            "Learned block_size from KV event"
-        );
-    }
-
     pub(super) fn learn_block_size(
         block_sizes: &DashMap<String, KvBlockSize>,
         model_id: &str,
@@ -202,11 +165,47 @@ impl KvEventMonitor {
             {
                 continue;
             }
-            let Some(tokens) = store_width(stored).and_then(|width| usize::try_from(width).ok())
-            else {
-                continue;
+            Self::record_block_size(
+                block_sizes,
+                model_id,
+                store_width(stored).and_then(|width| usize::try_from(width).ok()),
+            );
+        }
+    }
+
+    fn record_block_size(
+        block_sizes: &DashMap<String, KvBlockSize>,
+        model_id: &str,
+        tokens: Option<usize>,
+    ) {
+        if let Some(tokens) = tokens.filter(|&tokens| tokens > 0) {
+            if block_sizes
+                .get(model_id)
+                .is_some_and(|size| size.from_events && tokens <= size.tokens)
+            {
+                return;
+            }
+            let mut entry = block_sizes
+                .entry(model_id.to_string())
+                .or_insert(KvBlockSize {
+                    tokens: 0,
+                    from_events: false,
+                });
+            if entry.from_events && tokens <= entry.tokens {
+                return;
+            }
+            let previous = (entry.tokens > 0).then_some(entry.tokens);
+            *entry = KvBlockSize {
+                tokens,
+                from_events: true,
             };
-            Self::record_block_size(block_sizes, model_id, tokens);
+            Metrics::set_kv_block_size(model_id, tokens);
+            info!(
+                model_id = %model_id,
+                block_size = tokens,
+                previous,
+                "Learned block_size from KV event"
+            );
         }
     }
 }
@@ -554,12 +553,13 @@ impl KvEventSink for IndexSink {
                 }
             };
             if let Some(index) = indexed {
-                if let Some(tokens) = index
-                    .block_of_record()
-                    .and_then(|width| usize::try_from(width).ok())
-                {
-                    KvEventMonitor::record_block_size(&self.block_sizes, &row.model_id, tokens);
-                }
+                KvEventMonitor::record_block_size(
+                    &self.block_sizes,
+                    &row.model_id,
+                    index
+                        .block_of_record()
+                        .and_then(|width| usize::try_from(width).ok()),
+                );
             } else {
                 KvEventMonitor::learn_block_size(&self.block_sizes, &row.model_id, batch);
             }

@@ -71,6 +71,7 @@ pub fn apply_event<I: BlockIndex>(
                 note_malformed_store(worker_blocks, worker_id, reason, stored);
                 return;
             }
+            worker_blocks.shown.show_hash_only_group(stored);
             match worker_blocks.admit(
                 stored.kv_cache_spec_kind.as_deref(),
                 stored.group_idx,
@@ -438,18 +439,9 @@ fn apply_group_stored<I: BlockIndex>(
         view.learn(group, kind, width as u32);
     }
     let hashes: Vec<SequenceHash> = if stored.blocks.is_empty() {
-        stored
-            .block_hashes
-            .iter()
-            .copied()
-            .map(SequenceHash::from)
-            .collect()
+        stored.block_hashes.iter().map(|&h| h.into()).collect()
     } else {
-        stored
-            .blocks
-            .iter()
-            .map(|block| SequenceHash::from(block.block_hash))
-            .collect()
+        stored.blocks.iter().map(|b| b.block_hash.into()).collect()
     };
     let (placed, unplaced) = view.stored(mask, &hashes);
     worker_blocks.counters.group_stores += 1;
@@ -688,6 +680,13 @@ pub fn tokenful(stored: &KvBlocksStored) -> bool {
             .all(|block| !block.token_ids.is_empty())
 }
 
+#[inline]
+fn hash_only_store(stored: &KvBlocksStored) -> bool {
+    stored_len(stored) > 0
+        && stored.content_hashes.is_empty()
+        && stored.blocks.iter().all(|block| block.token_ids.is_empty())
+}
+
 const WINDOW_KINDS: [&str; 2] = ["sliding_window", "sliding_window_mla"];
 
 const STATE_KIND: &str = "mamba";
@@ -819,6 +818,7 @@ pub struct GroupsShown {
     non_main_groups: Vec<u32>,
     /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
+    main_groups: Vec<u32>,
     main_signal_groups: Vec<u32>,
     rejected_groups: Vec<u32>,
 }
@@ -845,8 +845,7 @@ impl GroupsShown {
             (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) && tokenful => {
                 self.main_shown = true;
                 if let Some(group) = group {
-                    self.non_main_groups.retain(|&known| known != group);
-                    self.rejected_groups.retain(|&known| known != group);
+                    self.show_main_group(group);
                 }
                 Admission::Main
             }
@@ -860,9 +859,20 @@ impl GroupsShown {
                 Admission::Group(group)
             }
             (Some(_), None) => Admission::GroupNameless,
+            (None, Some(group))
+                if tokenful && !self.main_shown && self.rejected_groups.contains(&group) =>
+            {
+                self.main_signal(group);
+                Admission::MainSignal
+            }
             (None, Some(group)) => match (self.is_main_signal(group), self.knows_group(group)) {
                 (true, true) => Admission::MainAndGroup(group),
+                (true, false) if tokenful => Admission::MainSignal,
                 (false, true) => Admission::Group(group),
+                (false, false) if tokenful => {
+                    self.show_main_group(group);
+                    Admission::Main
+                }
                 _ => Admission::Main,
             },
             (None, None) => Admission::Main,
@@ -873,11 +883,36 @@ impl GroupsShown {
         self.non_main_groups.contains(&group) || self.rejected_groups.contains(&group)
     }
 
+    fn show_main_group(&mut self, group: u32) {
+        self.non_main_groups.retain(|&known| known != group);
+        self.rejected_groups.retain(|&known| known != group);
+        self.main_signal_groups.retain(|&known| known != group);
+        if !self.main_groups.contains(&group) {
+            self.main_groups.push(group);
+        }
+    }
+
     fn show_group(&mut self, group: u32) {
         self.rejected_groups.retain(|&known| known != group);
+        self.main_groups.retain(|&known| known != group);
         if !self.non_main_groups.contains(&group) {
             self.non_main_groups.push(group);
         }
+    }
+
+    fn show_hash_only_group(&mut self, stored: &KvBlocksStored) -> bool {
+        let (None, Some(group)) = (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) else {
+            return false;
+        };
+        if !foreign(stored)
+            && hash_only_store(stored)
+            && !self.main_groups.contains(&group)
+            && !self.is_main_signal(group)
+        {
+            self.show_group(group);
+            return true;
+        }
+        false
     }
 
     fn note_rejected_group(&mut self, stored: &KvBlocksStored) {
@@ -885,6 +920,7 @@ impl GroupsShown {
         {
             if !foreign(stored)
                 && !MAIN_ATTENTION_KINDS.contains(&kind)
+                && !self.main_groups.contains(&group)
                 && !self.is_main_signal(group)
                 && !self.knows_group(group)
             {
@@ -899,6 +935,7 @@ impl GroupsShown {
 
     fn main_signal(&mut self, group: u32) {
         self.rejected_groups.retain(|&known| known != group);
+        self.main_groups.retain(|&known| known != group);
         if !self.main_signal_groups.contains(&group) {
             self.main_signal_groups.push(group);
         }
@@ -915,7 +952,12 @@ impl GroupsShown {
             (Some(kind), Some(_)) => {
                 !MAIN_ATTENTION_KINDS.contains(&kind) && (self.main_shown || !tokenful(stored))
             }
-            (None, Some(group)) => self.knows_group(group) && !self.is_main_signal(group),
+            (None, Some(group)) if !self.is_main_signal(group) => {
+                self.non_main_groups.contains(&group)
+                    || (self.rejected_groups.contains(&group)
+                        && (self.main_shown || !tokenful(stored)))
+                    || (hash_only_store(stored) && !self.main_groups.contains(&group))
+            }
             _ => false,
         }
     }
@@ -945,7 +987,14 @@ impl GroupsShown {
         let mut hybrid = false;
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) || !tokenful(stored) {
+                if foreign(stored) {
+                    continue;
+                }
+                if malformed_store(stored).is_some() {
+                    self.note_rejected_group(stored);
+                    continue;
+                }
+                if !tokenful(stored) {
                     continue;
                 }
                 let main = match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
@@ -963,23 +1012,31 @@ impl GroupsShown {
                         hybrid = true;
                     }
                 }
+                if main {
+                    if let Some(group) = stored.group_idx {
+                        self.show_main_group(group);
+                    }
+                }
             }
         }
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) {
-                    continue;
-                }
-                if malformed_store(stored).is_some() {
-                    self.note_rejected_group(stored);
+                if foreign(stored) || malformed_store(stored).is_some() {
                     continue;
                 }
                 if let (None, Some(group)) =
                     (stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
                 {
-                    if self.rejected_groups.contains(&group) {
-                        self.show_group(group);
-                        hybrid = true;
+                    if !self.is_main_signal(group) {
+                        if self.rejected_groups.contains(&group)
+                            && tokenful(stored)
+                            && !self.main_shown
+                        {
+                            self.main_signal(group);
+                        } else if self.knows_group(group) || self.show_hash_only_group(stored) {
+                            self.show_group(group);
+                            hybrid = true;
+                        }
                     }
                 }
                 if let (Some(kind), Some(group)) =
