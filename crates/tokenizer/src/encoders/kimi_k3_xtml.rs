@@ -1948,9 +1948,8 @@ mod tests {
     #[derive(Default)]
     struct GateState {
         ready: usize,
-        arrived: usize,
         released: bool,
-        failure: Option<String>,
+        failure: Option<(Option<usize>, String)>,
     }
 
     struct RaceGate {
@@ -1961,11 +1960,11 @@ mod tests {
         label: String,
     }
 
-    struct PanicFail<'a>(&'a RaceGate, String);
+    struct PanicFail<'a>(&'a RaceGate, Option<usize>, String);
     impl Drop for PanicFail<'_> {
         fn drop(&mut self) {
             if thread::panicking() {
-                self.0.fail(format!("{} panicked", self.1));
+                self.0.fail(self.1, format!("{} panicked", self.2));
             }
         }
     }
@@ -1988,10 +1987,10 @@ mod tests {
             self.cv.notify_all();
         }
 
-        fn fail(&self, cause: impl Into<String>) {
+        fn fail(&self, worker: Option<usize>, cause: impl Into<String>) {
             self.update(|g| {
                 g.failure
-                    .get_or_insert_with(|| format!("{}: {}", self.label, cause.into()));
+                    .get_or_insert_with(|| (worker, format!("{}: {}", self.label, cause.into())));
             });
         }
 
@@ -2000,7 +1999,8 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .failure
-                .clone()
+                .as_ref()
+                .map(|(_, msg)| msg.clone())
         }
 
         fn wait_until(
@@ -2010,7 +2010,7 @@ mod tests {
         ) -> Result<()> {
             let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
-                if let Some(err) = &g.failure {
+                if let Some((_, err)) = &g.failure {
                     return Err(anyhow!("{err}"));
                 }
                 if pred(&mut g) {
@@ -2019,7 +2019,7 @@ mod tests {
                 let rem = self.deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     let msg = format!("{}: timed out waiting for {what}", self.label);
-                    g.failure = Some(msg.clone());
+                    g.failure = Some((None, msg.clone()));
                     drop(g);
                     self.cv.notify_all();
                     return Err(anyhow!("{msg}"));
@@ -2037,35 +2037,20 @@ mod tests {
             self.wait_until("start gate release", |g| g.released)
         }
 
-        fn arrive(&self) {
-            self.update(|g| g.arrived += 1);
-        }
-
-        fn wait_arrived(&self) -> Result<()> {
-            self.wait_until(&format!("{} threads to arrive", self.n_threads), |g| {
-                g.arrived >= self.n_threads
-            })?;
-            // Let peers step from arrive() past slot.get() onto fill_lock before encode returns.
-            for _ in 0..16 {
-                thread::yield_now();
-            }
-            Ok(())
-        }
-
         fn run<T: Send>(&self, work: impl Fn(usize, &Self) -> T + Sync) -> Vec<T> {
             thread::scope(|scope| {
-                let _main = PanicFail(self, "main".to_owned());
+                let _main = PanicFail(self, None, "main".to_owned());
                 let handles: Vec<_> = (0..self.n_threads)
                     .map(|idx| {
                         let work = &work;
                         thread::Builder::new()
                             .spawn_scoped(scope, move || {
-                                let _guard = PanicFail(self, format!("worker {idx}"));
+                                let _guard = PanicFail(self, Some(idx), format!("worker {idx}"));
                                 work(idx, self)
                             })
                             .unwrap_or_else(|e| {
                                 let msg = format!("failed to spawn worker {idx}: {e}");
-                                self.fail(&msg);
+                                self.fail(None, &msg);
                                 panic!("{}: {msg}", self.label);
                             })
                     })
@@ -2081,7 +2066,7 @@ mod tests {
                         }
                     });
                 let mut out = Vec::with_capacity(handles.len());
-                let mut first_panic = None;
+                let mut panics = Vec::new();
                 for (idx, h) in handles.into_iter().enumerate() {
                     match h.join() {
                         Ok(v) => out.push(v),
@@ -2091,14 +2076,29 @@ mod tests {
                                 .copied()
                                 .or_else(|| p.downcast_ref::<String>().map(String::as_str))
                                 .unwrap_or("unknown");
-                            first_panic.get_or_insert_with(|| {
-                                format!("{}: worker {idx} panicked: {detail}", self.label)
-                            });
+                            panics.push((
+                                idx,
+                                format!("{}: worker {idx} panicked: {detail}", self.label),
+                            ));
                         }
                     }
                 }
-                if let Some(msg) = first_panic {
+                let latched = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .failure
+                    .clone();
+                if let Some((origin, msg)) = latched {
+                    if let Some((_, pmsg)) =
+                        origin.and_then(|w| panics.iter().find(|(i, _)| *i == w))
+                    {
+                        panic!("{pmsg}");
+                    }
                     panic!("{msg}");
+                }
+                if let Some((_, pmsg)) = panics.first() {
+                    panic!("{pmsg}");
                 }
                 ready_res.unwrap_or_else(|e| panic!("{e}"));
                 out
@@ -2110,31 +2110,36 @@ mod tests {
     fn race_gate_preserves_first_failure_and_honors_release() {
         use std::panic::{catch_unwind, AssertUnwindSafe};
 
-        let peer_err = Mutex::new(None);
-        let g1 = RaceGate::new(2, GATE_TIMEOUT, "g1");
-        let p1 = catch_unwind(AssertUnwindSafe(|| {
-            g1.run(|idx, gate| {
-                assert!(idx != 0, "boom-before-start");
-                let e1 = gate.wait_start().unwrap_err().to_string();
-                gate.fail("second-failure");
-                assert_eq!(gate.wait_start().unwrap_err().to_string(), e1);
-                *peer_err.lock().unwrap_or_else(PoisonError::into_inner) = Some(e1);
-                panic!("second-panic");
-            })
-        }))
-        .unwrap_err();
-        assert_eq!(
-            p1.downcast_ref::<String>().map(String::as_str),
-            Some("g1: worker 0 panicked: boom-before-start")
-        );
-        assert_eq!(
-            peer_err
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_deref(),
-            Some("g1: worker 0 panicked")
-        );
-        assert_eq!(g1.failure().as_deref(), Some("g1: worker 0 panicked"));
+        for failing in [0usize, 1] {
+            let label = format!("g1-{failing}");
+            let want_latched = format!("{label}: worker {failing} panicked");
+            let want_panic = format!("{want_latched}: boom-before-start");
+            let peer_err = Mutex::new(None);
+            let g1 = RaceGate::new(2, GATE_TIMEOUT, &label);
+            let p1 = catch_unwind(AssertUnwindSafe(|| {
+                g1.run(|idx, gate| {
+                    assert!(idx != failing, "boom-before-start");
+                    let e1 = gate.wait_start().unwrap_err().to_string();
+                    gate.fail(None, "second-failure");
+                    assert_eq!(gate.wait_start().unwrap_err().to_string(), e1);
+                    *peer_err.lock().unwrap_or_else(PoisonError::into_inner) = Some(e1);
+                    panic!("second-panic");
+                })
+            }))
+            .unwrap_err();
+            assert_eq!(
+                p1.downcast_ref::<String>().map(String::as_str),
+                Some(want_panic.as_str())
+            );
+            assert_eq!(
+                peer_err
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_deref(),
+                Some(want_latched.as_str())
+            );
+            assert_eq!(g1.failure().as_deref(), Some(want_latched.as_str()));
+        }
 
         let g2 = RaceGate::new(2, Duration::ZERO, "g2");
         let p2 = catch_unwind(AssertUnwindSafe(|| {
@@ -2208,6 +2213,17 @@ mod tests {
         assert_eq!(&*t2, &[300, 10, 302]);
         assert_eq!(pending_stub_encode_calls() - e0, 1);
         assert_eq!(pending_stub_cache_reads() - r0, 2);
+
+        // Single-threaded locked recheck while `response` is still empty.
+        assert_eq!(
+            &*cache
+                .fill_slot(&cache.think, &think, |_| {
+                    panic!("filled slot recheck must not encode")
+                })
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
 
         let res1 = cache
             .get_or_encode(&response, |segs| {
@@ -2290,37 +2306,31 @@ mod tests {
         let err_cache = PendingStubCache::default();
         let ee = pending_stub_encode_calls();
         let err1 = err_cache
-            .get_or_encode(&think, |segs| {
+            .fill_slot(&err_cache.think, &think, |segs| {
                 assert_eq!(segs, think.as_slice());
                 Err(anyhow!("missing control"))
             })
             .err()
             .expect("first error must propagate");
         assert!(err1.to_string().contains("missing control"));
-        assert!(err_cache
-            .get_or_encode(&think, |segs| {
-                assert_eq!(segs, think.as_slice());
-                Err(anyhow!("missing control"))
-            })
-            .is_err());
-        assert_eq!(pending_stub_encode_calls() - ee, 2);
+        assert!(err_cache.think.get().is_none());
         assert_eq!(
             &*err_cache
-                .get_or_encode(&think, |segs| {
+                .fill_slot(&err_cache.think, &think, |segs| {
                     assert_eq!(segs, think.as_slice());
                     Ok(vec![300, 10, 302])
                 })
                 .unwrap(),
             &[300, 10, 302]
         );
-        assert_eq!(pending_stub_encode_calls() - ee, 3);
+        assert_eq!(pending_stub_encode_calls() - ee, 2);
         assert_eq!(
             &*err_cache
                 .get_or_encode(&think, |_| panic!("post-recovery hit must not encode"))
                 .unwrap(),
             &[300, 10, 302]
         );
-        assert_eq!(pending_stub_encode_calls() - ee, 3);
+        assert_eq!(pending_stub_encode_calls() - ee, 2);
 
         let retry_cache = PendingStubCache::default();
         let retry_attempts = AtomicUsize::new(0);
@@ -2329,11 +2339,9 @@ mod tests {
         let retry_gate = RaceGate::new(2, GATE_TIMEOUT, "contended retry");
         let retry_results = retry_gate.run(|_, gate| {
             gate.wait_start()?;
-            gate.arrive();
-            retry_cache.get_or_encode(&response, |segs| {
+            retry_cache.fill_slot(&retry_cache.response, &response, |segs| {
                 assert_eq!(segs, response.as_slice());
                 if retry_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    gate.wait_arrived()?;
                     failures.fetch_add(1, Ordering::SeqCst);
                     Err(anyhow!("transient failure"))
                 } else {
@@ -2457,6 +2465,48 @@ mod tests {
             (8usize, &think, [300u32, 10, 302]),
             (64usize, &response, [300u32, 20, 302]),
         ] {
+            let fill_cache = PendingStubCache::default();
+            let fill_slot = fill_cache.slot(segs).unwrap();
+            let fill_encodes = AtomicUsize::new(0);
+            let fill_gate = RaceGate::new(
+                n_threads,
+                GATE_TIMEOUT,
+                format!("{n_threads}-thread fill_slot race"),
+            );
+            for (idx, res) in fill_gate
+                .run(|_, gate| -> Result<()> {
+                    gate.wait_start()?;
+                    let got = fill_cache.fill_slot(fill_slot, segs, |got_segs| {
+                        assert_eq!(
+                            got_segs,
+                            segs.as_slice(),
+                            "{n_threads}-thread fill_slot race passed wrong slice"
+                        );
+                        fill_encodes.fetch_add(1, Ordering::SeqCst);
+                        Ok(want.to_vec())
+                    })?;
+                    assert!(
+                        matches!(got, PendingIds::Inline { len: 3, .. }),
+                        "{n_threads}-thread fill_slot race expected Inline"
+                    );
+                    assert_eq!(
+                        &*got, &want,
+                        "{n_threads}-thread fill_slot race returned wrong IDs"
+                    );
+                    Ok(())
+                })
+                .into_iter()
+                .enumerate()
+            {
+                res.unwrap_or_else(|e| panic!("worker {idx}: {e}"));
+            }
+            assert_eq!(
+                fill_encodes.load(Ordering::SeqCst),
+                1,
+                "{n_threads}-thread fill_slot race must run encode exactly once"
+            );
+
+            // Whole-function race; locked recheck is pinned directly via fill_slot above.
             let shared = PendingStubCache::default();
             let shared_encodes = AtomicUsize::new(0);
             let gate = RaceGate::new(
@@ -2466,7 +2516,6 @@ mod tests {
             );
             let results = gate.run(|_, gate| -> Result<()> {
                 gate.wait_start()?;
-                gate.arrive();
                 let got = shared.get_or_encode(segs, |got_segs| {
                     assert_eq!(
                         got_segs,
@@ -2474,7 +2523,6 @@ mod tests {
                         "{n_threads}-thread cold race passed wrong slice"
                     );
                     shared_encodes.fetch_add(1, Ordering::SeqCst);
-                    gate.wait_arrived()?;
                     Ok(want.to_vec())
                 })?;
                 assert!(
