@@ -424,6 +424,32 @@ impl LoadLimitRule {
         ((stated.reported(), 0.0), added)
     }
 
+    fn live_cached(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+        in_flight: i64,
+    ) -> ((f64, f64), f64) {
+        let in_f = if self.terms.in_flight == 0.0 {
+            0.0
+        } else {
+            live_count(in_flight)
+        };
+        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
+            let (r, t, l) = load.on.read();
+            return (
+                held,
+                self.weighed_units([r as f64, t as f64, l as f64, in_f]),
+            );
+        };
+        (
+            (stated.reported(), 0.0),
+            self.weighed_units([r, t, l, in_f]),
+        )
+    }
+
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
     #[inline(always)]
     pub(super) fn weighed_units(&self, [requests, tokens, left, in_flight]: [f64; 4]) -> f64 {
@@ -733,6 +759,9 @@ impl LoadLimits {
         self.unobservable_partial.load(SeqCst) & 1 != 0
     }
 
+    /// Odd while a keyed refresh leaves other unobservable members unverified; each flip bumps
+    /// the count so `available_free` can see a refresh between its reads. A load then a store:
+    /// call only under `Admitted::kept`, which serializes every writer.
     fn set_unobservable_partial(&self, partial: bool) {
         let cur = self.unobservable_partial.load(SeqCst);
         if (cur & 1 != 0) != partial {
@@ -895,6 +924,9 @@ impl LoadLimits {
         saw_partial |= self.unobservable_partial();
         if saw_partial {
             let _ = self.set_unobservable_withheld(true);
+            if !self.unobservable_partial() {
+                return self.lacking_checked(level);
+            }
         }
         (lacking, saw_unbooking || saw_partial)
     }
@@ -2703,15 +2735,46 @@ impl Admitted {
         self.restated(&mut kept, Update::Join(loads), Some(deferred), clock, now)
     }
 
+    fn confirm_unobservable(
+        members: Option<&FxHashMap<Key, Arc<Since>>>,
+        load_limits: &LoadLimits,
+        was_partial: bool,
+    ) -> (bool, bool) {
+        let Some(members) = members.filter(|m| was_partial && m.len() > 1) else {
+            return (false, true);
+        };
+        let multi_open = (0..load_limits.hold.entries.levels())
+            .any(|level| load_limits.unobservable_free[level].load(SeqCst) > 1);
+        if !multi_open {
+            return (false, true);
+        }
+        let mut reopened = false;
+        let mut consistent = true;
+        for since in members.values() {
+            let prev_over = since.load.over.load(SeqCst);
+            let prev_in_flight = since.last_unobservable_in_flight.load(SeqCst);
+            reopened |= since.recheck_unobservable(true);
+            let now_over = since.load.over.load(SeqCst);
+            let now_in_flight = since.last_unobservable_in_flight.load(SeqCst);
+            if now_over != prev_over || now_in_flight != prev_in_flight || now_in_flight == i64::MAX
+            {
+                consistent = false;
+            }
+        }
+        (reopened, consistent)
+    }
+
     /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
     /// latch publication to serialize with restates.
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
         let kept = self.kept.lock();
+        let was_partial = load_limits.unobservable_partial();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
-        if let Some(members) = kept.unobservable.get(&load_limits.number()) {
+        let members = kept.unobservable.get(&load_limits.number());
+        if let Some(members) = members {
             for since in members.values() {
                 reopened |= since.recheck_unobservable(true);
             }
@@ -2724,7 +2787,12 @@ impl Admitted {
                 }
             }
         }
-        load_limits.set_unobservable_partial(false);
+        let (confirmed_reopened, consistent) =
+            Self::confirm_unobservable(members, load_limits, was_partial);
+        reopened |= confirmed_reopened;
+        if consistent {
+            load_limits.set_unobservable_partial(false);
+        }
         if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
             reopened = true;
         }
@@ -2765,7 +2833,11 @@ impl Admitted {
             load_limits.set_unobservable_partial(false);
         }
         let checked = since.load.over.load(SeqCst);
-        booked::Verified(Some((Arc::clone(since), checked)), Cell::new(false))
+        let in_flight = since.last_unobservable_in_flight.load(SeqCst);
+        booked::Verified {
+            member: Some((Arc::clone(since), checked, in_flight)),
+            withheld: Cell::new(false),
+        }
     }
 
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
@@ -3074,9 +3146,18 @@ impl Admitted {
         };
         if whole {
             for known in known.iter() {
-                known.load_limits.set_unobservable_partial(false);
-                reopened |= known.load_limits.set_unobservable_withheld(false)
-                    && known.load_limits.has_waiters();
+                let was_partial = known.load_limits.unobservable_partial();
+                let (confirmed_reopened, consistent) = Self::confirm_unobservable(
+                    unobservable.get(&known.load_limits.number()),
+                    &known.load_limits,
+                    was_partial,
+                );
+                reopened |= confirmed_reopened;
+                if consistent {
+                    known.load_limits.set_unobservable_partial(false);
+                    reopened |= known.load_limits.set_unobservable_withheld(false)
+                        && known.load_limits.has_waiters();
+                }
             }
         }
         for (known, stale_gen) in known.iter().zip(stale_gens) {

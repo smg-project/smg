@@ -170,6 +170,7 @@ impl LoadLimits {
         let enforced = self.enforced_queue_pools();
         let on = pools & enforced & (FIRST | DECODES);
         let (mut stands, mut raw) = (true, true);
+        let mut out0 = 0i64;
         for (pool, room) in self.pools.iter().enumerate() {
             let bit = 1 << pool;
             if enforced & bit == 0 {
@@ -184,11 +185,14 @@ impl LoadLimits {
             super::tests::run_the_set_step();
             let unbooking = self.unbooking_closed();
             let (avail, full) = self.available_free(pool, level, v);
+            if pool == 0 {
+                out0 = i64::from(out);
+            }
             raw &= !unbooking && full > i64::from(out);
             stands &= !unbooking && avail > i64::from(out);
         }
         if raw && !stands {
-            self.note_withheld(v);
+            stands = self.withheld_or_retry(level, enforced, (on & 1 != 0).then_some(out0), v);
         }
         if stands && self.before_count() {
             stands = self.first.take(self.number);
@@ -235,15 +239,38 @@ impl LoadLimits {
             stands &= avail > out;
         }
         if raw && !stands {
-            self.note_withheld(v);
+            stands = self.withheld_or_retry(level, enforced, None, v);
         }
         stands
     }
 
     #[inline(always)]
+    fn withheld_or_retry(
+        &self,
+        level: usize,
+        enforced: u8,
+        out0: Option<i64>,
+        v: Option<&Verified>,
+    ) -> bool {
+        self.note_withheld(v);
+        if v.is_some() || enforced & 1 == 0 || self.unobservable_partial() {
+            return false;
+        }
+        let out = out0.unwrap_or_else(|| i64::from(self.pools[0].turns_out.load(SeqCst)));
+        let (avail, full) = self.available_free(0, level, None);
+        if !self.unbooking_closed() && avail > out {
+            return true;
+        }
+        if full > out && avail <= out {
+            self.note_withheld(None);
+        }
+        false
+    }
+
+    #[inline(always)]
     fn note_withheld(&self, v: Option<&Verified>) {
         if let Some(v) = v {
-            v.1.set(true);
+            v.withheld.set(true);
         } else if self.has_waiters() {
             let _ = self.set_unobservable_withheld(true);
         }
@@ -275,11 +302,14 @@ impl LoadLimits {
         if unobs == 0 {
             return (free, free);
         }
-        let v_free = v.and_then(|v| v.0.as_ref()).map_or(0, |(s, checked)| {
-            let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
-            let open = w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level);
-            i64::from(open && s.unobservable)
-        });
+        let v_free = v
+            .and_then(|v| v.member.as_ref())
+            .map_or(0, |(s, checked, _)| {
+                let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
+                let open =
+                    w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level);
+                i64::from(open && s.unobservable)
+            });
         ((free - (unobs - v_free).max(0)).max(v_free).min(free), free)
     }
 
@@ -416,6 +446,33 @@ impl LoadLimits {
         takes && (!steady || load.restating.load(SeqCst) == turn)
     }
 
+    fn takes_verified(&self, v: &Verified, level: usize, part: Part) -> bool {
+        let Some((s, checked, in_f)) = v.member.as_ref() else {
+            return false;
+        };
+        let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
+        if w & RETIRED != 0 || !has_room(*checked & q, level) || !has_room(w & q, level) {
+            return false;
+        }
+        let (turn, counted) = (s.load.restating.load(SeqCst), self.counted(0, part));
+        self.readings(&s.load).all(|(rule, stated)| {
+            if rule.pool != 0 || !rule.reads_sends() {
+                return true;
+            }
+            let (held, cap) = stated.read();
+            let (held, added) = rule.live_cached(&s.load, turn, held, stated, *in_f);
+            let (marks, asked) = (
+                rule.marks(&self.hold.entries, level, cap),
+                rule.added(counted),
+            );
+            if fits(asked, cap, 0.0) {
+                fits(held.0 + added + asked, marks.0, 0.0)
+            } else {
+                self.is_back(marks, held, added, 0.0)
+            }
+        })
+    }
+
     pub(super) fn counted(&self, pool: usize, part: Part) -> (i64, i64, i64) {
         let left = if pool == 0 && self.sized() {
             i64::from(Left(part).whole().uncached)
@@ -464,6 +521,45 @@ impl LoadLimits {
         Some((room / mark, measure))
     }
 
+    fn room_on_verified(
+        &self,
+        level: usize,
+        at: usize,
+        rule: &LoadLimitRule,
+        v: &Verified,
+    ) -> Option<(f64, Measure)> {
+        if rule.pool != 0 {
+            return self.room_on(level, at, rule);
+        }
+        let (s, checked, in_f) = self.pools.first()?.sizing.as_ref().and(v.member.as_ref())?;
+        let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
+        if w & RETIRED != 0 || !has_room(*checked & q, level) || !has_room(w & q, level) {
+            return None;
+        }
+        let (turn, stated) = (s.load.restating.load(SeqCst), s.load.stated.get(at)?);
+        let (held, cap) = stated.read();
+        if cap.is_infinite() {
+            return None;
+        }
+        let mark = self.hold.entries.ceiling_of(level, cap);
+        let ((used, _), added) = rule.live_cached(&s.load, turn, held, stated, *in_f);
+        let load = used + added;
+        let room = if reaches(load, mark, 0.0) {
+            (mark - load).min(0.0)
+        } else {
+            mark - load
+        };
+        let m = Measure {
+            room,
+            whole: cap,
+            request: rule.terms.sent_requests + rule.terms.in_flight,
+            token: rule.terms.sent_tokens,
+            uncached: rule.uncached,
+            pool: 1,
+        };
+        Some((room / mark, m))
+    }
+
     #[inline(never)]
     pub(crate) fn measure(&self, level: usize) -> Measure {
         if self.waiting_for_count() || self.closed() & crossed_for(level) != 0 {
@@ -480,6 +576,39 @@ impl LoadLimits {
     }
 
     #[inline(never)]
+    pub(crate) fn measure_with(&self, level: usize, v: &Verified) -> Measure {
+        let zero = Under {
+            part: Part::default(),
+            level,
+        };
+        if !self.candidate_with(zero, Some(v)) {
+            return Measure::FULL;
+        }
+        if self.pools.first().is_some_and(|p| p.sizing.is_some()) {
+            let open = v.member.as_ref().is_some_and(|(s, checked, _)| {
+                let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
+                w & RETIRED == 0 && has_room(*checked & q, level) && has_room(w & q, level)
+            });
+            if !open {
+                v.withheld.set(true);
+                return Measure::FULL;
+            }
+            if self.pools[0].free.get(level).map_or(0, |f| f.load(SeqCst)) > 1 {
+                v.withheld.set(true);
+            }
+        }
+        let rules = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.reads_sends());
+        rules
+            .filter_map(|(at, rule)| self.room_on_verified(level, at, rule, v))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(Measure::NONE, |(_, m)| m)
+    }
+
+    #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         self.fits_with(part, pools, None)
     }
@@ -487,10 +616,23 @@ impl LoadLimits {
     #[inline(never)]
     pub(crate) fn fits_with(&self, part: impl Booked, pools: u8, v: Option<&Verified>) -> bool {
         let on = pools & self.enforced_queue_pools();
-        self.candidate_with(part, v)
-            && (0..self.pools.len())
-                .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))
+        if !self.candidate_with(part, v) {
+            return false;
+        }
+        let (level, whole) = (part.level(), part.whole());
+        (0..self.pools.len())
+            .filter(|pool| on & (1 << pool) != 0)
+            .all(|pool| match v.filter(|_| pool == 0) {
+                Some(v) if self.pools[0].sizing.is_some() => {
+                    let ok = self.takes_verified(v, level, whole);
+                    if !ok {
+                        v.withheld.set(true);
+                    }
+                    ok
+                }
+                Some(_) => true,
+                None => self.taken_on(pool, (level, whole), false),
+            })
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), steady: bool) -> bool {
@@ -555,14 +697,28 @@ pub(crate) struct Reopened {
 
 impl Reopened {
     #[inline(always)]
+    pub(crate) const fn from_first((id, rank): (WorkerId, u16)) -> Self {
+        Self {
+            id,
+            rank,
+            has_first: true,
+            woke: true,
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn first(self) -> Option<(WorkerId, u16)> {
         self.has_first.then_some((self.id, self.rank))
     }
 }
 
 /// Pool-0 member checked by a keyed unobservable refresh; excludes other unobservable members.
+/// `withheld` turns true when that exclusion holds back a grant the raw counts would allow.
 #[derive(Default)]
-pub(crate) struct Verified(pub(super) Option<(Arc<Since>, u64)>, pub(crate) Cell<bool>);
+pub(crate) struct Verified {
+    pub(super) member: Option<(Arc<Since>, u64, i64)>,
+    pub(crate) withheld: Cell<bool>,
+}
 
 /// One request whose part stands on the workers that its placing call
 /// picked: the member it stands on in each pool, the pools where it still

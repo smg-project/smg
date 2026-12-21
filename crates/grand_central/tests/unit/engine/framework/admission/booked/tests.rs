@@ -14,6 +14,8 @@ thread_local! {
     static PARTIAL_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
+pub(crate) use super::super::tests::at_the_set_step_once;
+
 pub(crate) fn at_the_partial_read(step: impl FnOnce() + 'static) {
     PARTIAL_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }

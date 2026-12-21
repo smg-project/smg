@@ -841,10 +841,11 @@ impl InProcess {
         let mut reads_in_flight = false;
         if self
             .word_caught(|| {
+                let key = sent.counted().0;
                 lease_events::sent_of_host(document.spec.engine(), sent);
                 reads_in_flight = self.reads_in_flight.load(Ordering::Acquire);
                 if reads_in_flight {
-                    self.wake_owed(&document);
+                    self.wake_owed_on(&document, Some(key));
                 }
             })
             .is_none()
@@ -861,12 +862,12 @@ impl InProcess {
 
     pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
         let document = self.in_force();
+        let ((worker, rank), _) = sent.counted();
         if document.ends_unleased == ends {
             self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
-            self.wake_owed(&document);
+            self.wake_owed_on(&document, Some((worker, rank)));
         }
         if self.reads_in_flight.load(Ordering::Acquire) {
-            let ((worker, rank), _) = sent.counted();
             self.in_flight_released_at(&document, worker, rank);
         }
     }
@@ -899,7 +900,7 @@ impl InProcess {
         let (guard, state, reopened) =
             admitted.pair_primary_guard(key, target, is_ahead, make_guard);
         if reopened {
-            self.word_caught(|| self.wake_owed(&document));
+            self.word_caught(|| self.wake_owed_on(&document, target));
         }
         (guard, state)
     }
@@ -936,7 +937,7 @@ impl InProcess {
             {
                 door.word_caught(|| {
                     if admitted.judge_in_flight_for((worker, rank)) {
-                        door.wake_owed(&document);
+                        door.wake_owed_on(&document, Some((worker, rank)));
                     }
                 });
             }
@@ -993,7 +994,7 @@ impl InProcess {
         };
         self.word_caught(|| {
             admitted.rejudge_in_flight((worker, rank));
-            self.wake_owed(document);
+            self.wake_owed_on(document, Some((worker, rank)));
         });
     }
 }
@@ -1034,7 +1035,7 @@ impl InProcess {
             self.told_of(stood, sends, held, said);
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);
-            self.wake_owed(document);
+            self.wake_owed_on(document, Self::releasing_key(held));
             return;
         }
         if document.settles_alone {
@@ -1061,19 +1062,19 @@ impl InProcess {
         self.told_taken(document, held, said);
         if !document.settles {
             self.lease_said(held, said, None);
-            self.wake_owed(document);
+            self.wake_owed_on(document, Self::releasing_key(held));
             return;
         }
         let admitted = document.spec.engine().admitted();
         let untrued = self.lease_said(held, said, admitted.map(|admitted| &**admitted));
-        self.wake_owed(document);
+        self.wake_owed_on(document, Self::releasing_key(held));
         self.settling(document, held, said, untrued);
     }
 
     #[inline(always)]
     fn told_own(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         self.told_taken(document, held, said);
-        self.wake_owed(document);
+        self.wake_owed_on(document, Self::releasing_key(held));
     }
 
     #[inline(always)]

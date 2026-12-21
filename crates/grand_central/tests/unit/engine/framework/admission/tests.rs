@@ -1148,6 +1148,15 @@ fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
 
+pub(crate) fn at_the_set_step_once(step: impl FnOnce() + 'static) {
+    let mut step = Some(step);
+    between(move || {
+        if let Some(step) = step.take() {
+            step();
+        }
+    });
+}
+
 thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }

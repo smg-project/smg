@@ -237,16 +237,18 @@ impl Booking<'_> {
         };
         if let Some(admitted) = admitted {
             reopened |= admitted.recheck_unobservable_in_flight(load_limits)
-                | load_limits.set_unobservable_withheld(false);
+                | (!load_limits.unobservable_partial()
+                    && load_limits.set_unobservable_withheld(false));
         }
         hold.held = unobservable && load_limits.begin_unbook_hold();
         let Some(model) = self.turn.take() else {
-            return;
+            return self.finish_paid(false);
         };
         let released = load_limits.unbook_quiet(self.pools);
         if let Some(admitted) = admitted {
             reopened |= admitted.recheck_unobservable_in_flight(load_limits)
-                | load_limits.set_unobservable_withheld(false);
+                | (!load_limits.unobservable_partial()
+                    && load_limits.set_unobservable_withheld(false));
         }
         let lifted = hold.finish();
         if (released || lifted || reopened) && load_limits.has_waiters() {

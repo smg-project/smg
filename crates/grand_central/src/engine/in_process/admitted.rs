@@ -35,10 +35,10 @@ use crate::{
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
         },
-        view::{Phase, RequestFacts, WireModes},
+        view::{Phase, RequestFacts, WireModes, WorkerId},
         HeldDecision,
     },
-    tracking::lease::Said,
+    tracking::lease::{Said, Side},
 };
 
 /// `None` where no binding of the model names an admission that is on.
@@ -328,7 +328,8 @@ impl<'d> Loaded<'_, 'd> {
         }
         if limits.needs_unobservable_recheck() {
             let wake = admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed();
-            let withheld = limits.set_unobservable_withheld(false);
+            let withheld =
+                !limits.unobservable_partial() && limits.set_unobservable_withheld(false);
             if wake {
                 self.object.tickets.reported(self.document, now);
             } else if withheld && limits.has_waiters() {
@@ -1019,13 +1020,24 @@ impl InProcess {
     /// pick, gave one up or took a part off a worker that has room again.
     #[inline(always)]
     pub(super) fn wake_owed(&self, document: &InForce) {
+        self.wake_owed_on(document, None);
+    }
+
+    #[inline(always)]
+    pub(super) fn wake_owed_on(&self, document: &InForce, key: Option<(WorkerId, u16)>) {
         let admitted = document.spec.engine().admitted();
         if admitted.is_some_and(|admitted| admitted.takes_owed()) {
-            self.woken(document);
+            self.woken_on(document, key);
         }
         if admitted.is_some() && document.applied != self.applied.load(Acquire) {
             self.wake_in_force();
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn releasing_key(held: &HeldDecision<'_>) -> Option<(WorkerId, u16)> {
+        matches!(held.lease.side, Side::Single | Side::Prefill)
+            .then_some((held.target.id, held.target.dp_rank))
     }
 
     #[cold]
@@ -1047,7 +1059,7 @@ impl InProcess {
             }
         };
         if frees {
-            self.wake_owed(document);
+            self.wake_owed_on(document, Self::releasing_key(held));
         }
     }
 
@@ -1055,9 +1067,11 @@ impl InProcess {
     /// stands still, a wake behind a release reads the age the next pass reads.
     #[cold]
     #[inline(never)]
-    fn woken(&self, document: &InForce) {
+    fn woken_on(&self, document: &InForce, key: Option<(WorkerId, u16)>) {
         let now = tokio::time::Instant::now().into_std();
-        pair::keeping_turns(document.spec.engine(), || self.tickets.woken(document, now));
+        pair::keeping_turns(document.spec.engine(), || {
+            self.tickets.woken_on(document, now, key);
+        });
     }
 
     #[cold]

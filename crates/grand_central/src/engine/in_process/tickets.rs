@@ -45,7 +45,7 @@ use crate::{
             },
             contained,
         },
-        view::Phase,
+        view::{Phase, WorkerId},
     },
     store::{membership, GatewayId},
     tracking::lease::{LeaseId, DISPATCH_TTL},
@@ -121,6 +121,9 @@ pub(crate) trait Room {
     fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried);
     /// Each call consumes one owed room.
     fn owing(&self) -> Option<&LoadLimits>;
+    fn load_limits(&self) -> Option<&LoadLimits> {
+        None
+    }
 }
 
 impl<P: Deref<Target: Room>> Room for P {
@@ -211,6 +214,10 @@ impl<P: Deref<Target: Room>> Room for P {
     fn owing(&self) -> Option<&LoadLimits> {
         (**self).owing()
     }
+
+    fn load_limits(&self) -> Option<&LoadLimits> {
+        (**self).load_limits()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -266,10 +273,7 @@ impl Room for Handed<'_> {
 
     fn measure(&self, band: i32) -> Measure {
         if let Some(v) = self.verified {
-            let (part, level) = (Part::default(), self.entries().level_of(band));
-            if !self.room.candidate_with(Under { part, level }, Some(v)) {
-                return Measure::FULL;
-            }
+            return self.room.measure_with(self.entries().level_of(band), v);
         }
         Room::measure(self.room, band)
     }
@@ -330,8 +334,12 @@ impl Room for Handed<'_> {
         false
     }
 
-    fn sought(&self, _: i32) -> (bool, bool) {
-        (false, false)
+    fn sought(&self, band: i32) -> (bool, bool) {
+        if self.verified.is_some() {
+            Room::sought(self.room, band)
+        } else {
+            (false, false)
+        }
     }
 
     fn took_turn(&self, _: Part, _: u8, _: i32, _: Carried) {}
@@ -2035,11 +2043,42 @@ impl File {
         });
     }
 
+    fn wake_partial(
+        &mut self,
+        (admission, model): (&str, &str),
+        room: &LoadLimits,
+        verified: &Verified,
+        under: u64,
+        at: Instant,
+    ) -> Option<u64> {
+        let ages = room.entries().ages();
+        let handed = Handed {
+            room,
+            left: Cell::new(true),
+            verified: Some(verified),
+        };
+        self.wake(admission, model, &handed, ages, under, at);
+        let mut deferred = self.deferred_for(admission, model, room, under, at);
+        let skipped = deferred.is_none()
+            && self
+                .deferred_for(admission, model, &handed, under, at)
+                .is_some();
+        if (verified.withheld.get() || skipped) && self.order_has_waiting(admission, model) {
+            let _ = room.set_unobservable_withheld(true);
+            if !room.unobservable_partial() && room.set_unobservable_withheld(false) {
+                self.wake(admission, model, room, ages, under, at);
+                deferred = self.deferred_for(admission, model, room, under, at);
+            }
+        }
+        deferred
+    }
+
     fn wake_all<'a, R: Rooms>(
         locked: &mut FileLock<'_>,
         rooms: &'a R,
         now: Instant,
         refresh: bool,
+        key: Option<(WorkerId, u16)>,
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
         let mut deferred = Vec::new();
         if rooms.number() != locked.under {
@@ -2048,11 +2087,23 @@ impl File {
         let under = locked.under;
         let mut emptied = false;
         let mut to_refresh = Vec::new();
+        let mut to_keyed = Vec::new();
         locked.each_order(rooms, |tickets, told, (order, waiting), room| {
             if let Some(room) = room {
                 if refresh && rooms.needs_unobservable_refresh(&room) {
                     if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
                         to_refresh.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
+                    }
+                    return;
+                }
+                if !refresh
+                    && key.is_some()
+                    && room
+                        .load_limits()
+                        .is_some_and(LoadLimits::unobservable_partial)
+                {
+                    if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
+                        to_keyed.push((Arc::clone(&t.admission), Arc::clone(&t.model), room));
                     }
                     return;
                 }
@@ -2087,6 +2138,34 @@ impl File {
                 Self::hand_owed_of(&room, owed);
                 locked.wake(&adm, &model, &room, room.entries().ages(), under, now);
                 let id = locked.deferred_for(&adm, &model, &room, under, now);
+                deferred.extend(id.map(|id| DeferredSeek(id, under, room)));
+            }
+        }
+        if let Some(key) = key.filter(|_| !to_keyed.is_empty()) {
+            let reopened = Reopened::from_first(key);
+            let mut verified = Vec::with_capacity(to_keyed.len());
+            locked.unlocked(|| {
+                for (_, _, r) in &to_keyed {
+                    verified.push(r.load_limits().map_or_else(Verified::default, |l| {
+                        rooms.refresh_unobservable_member(l, reopened)
+                    }));
+                }
+            });
+            if rooms.number() != locked.under {
+                return Vec::new();
+            }
+            for ((adm, model, room), v) in to_keyed.into_iter().zip(verified) {
+                let owed = |h: &Handed<'_>, a| locked.wake(&adm, &model, h, a, under, now);
+                Self::hand_owed_of(&room, owed);
+                let id = match room.load_limits() {
+                    Some(limits) if limits.unobservable_partial() => {
+                        locked.wake_partial((&adm, &model), limits, &v, under, now)
+                    }
+                    _ => {
+                        locked.wake(&adm, &model, &room, room.entries().ages(), under, now);
+                        locked.deferred_for(&adm, &model, &room, under, now)
+                    }
+                };
                 deferred.extend(id.map(|id| DeferredSeek(id, under, room)));
             }
         }
@@ -3376,21 +3455,32 @@ impl Tickets {
         }
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
-        let _ = File::wake_all(locked, rooms, now, true);
+        let _ = File::wake_all(locked, rooms, now, true, None);
         let file = &mut **locked;
         file.shrink_empty_held();
         file.spare_held.clear();
     }
 
     pub(crate) fn reported(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders(rooms, now, true);
+        self.wake_orders(rooms, now, true, None);
     }
 
+    #[cfg(test)]
     pub(crate) fn woken(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders(rooms, now, false);
+        self.wake_orders(rooms, now, false, None);
     }
 
-    fn wake_orders(&self, rooms: &impl Rooms, now: Instant, refresh: bool) {
+    pub(crate) fn woken_on(&self, rooms: &impl Rooms, now: Instant, key: Option<(WorkerId, u16)>) {
+        self.wake_orders(rooms, now, false, key);
+    }
+
+    fn wake_orders(
+        &self,
+        rooms: &impl Rooms,
+        now: Instant,
+        refresh: bool,
+        key: Option<(WorkerId, u16)>,
+    ) {
         #[cfg(test)]
         tests::run_at_the_file();
         let deferred = {
@@ -3398,7 +3488,7 @@ impl Tickets {
             if file.tickets.is_empty() {
                 return;
             }
-            File::wake_all(&mut file, rooms, now, refresh)
+            File::wake_all(&mut file, rooms, now, refresh, key)
         };
         self.seek_all(deferred, now);
     }
@@ -3445,34 +3535,15 @@ impl Tickets {
                 room.waits(false);
                 return;
             }
-            let ages = room.entries().ages();
             let was_partial = matches!(refresh, Wake::Keyed(_)) && room.unobservable_partial();
-            let wake_and_defer = |file: &mut File, r: &dyn Room| {
-                file.wake(admission, model, r, ages, under, at);
-                file.deferred_for(admission, model, &**room, under, at)
-                    .map(|id| DeferredSeek(id, under, Arc::clone(room)))
-            };
-            if was_partial {
-                let handed = Handed {
-                    room,
-                    left: Cell::new(true),
-                    verified: Some(&verified),
-                };
-                let mut deferred = wake_and_defer(&mut file, &handed);
-                let skipped = deferred.is_none()
-                    && file
-                        .deferred_for(admission, model, &handed, under, at)
-                        .is_some();
-                if (verified.1.get() || skipped) && file.order_has_waiting(admission, model) {
-                    let _ = room.set_unobservable_withheld(true);
-                    if !room.unobservable_partial() && room.set_unobservable_withheld(false) {
-                        deferred = wake_and_defer(&mut file, &**room);
-                    }
-                }
-                deferred
+            let id = if was_partial {
+                file.wake_partial((admission, model), room, &verified, under, at)
             } else {
-                wake_and_defer(&mut file, &**room)
-            }
+                let ages = room.entries().ages();
+                file.wake(admission, model, &**room, ages, under, at);
+                file.deferred_for(admission, model, &**room, under, at)
+            };
+            id.map(|id| DeferredSeek(id, under, Arc::clone(room)))
         };
         self.seek_deferred(deferred, at);
     }
@@ -3508,7 +3579,7 @@ impl Tickets {
                 ((end, ticket.waiter.deadline), ticket)
             });
             let mut deferred = drain_left((self, &mut file), gone, (rooms, now));
-            for seek in File::wake_all(&mut file, rooms, now, true) {
+            for seek in File::wake_all(&mut file, rooms, now, true, None) {
                 if !deferred
                     .iter()
                     .any(|DeferredSeek(d_id, _, _)| *d_id == seek.0)
@@ -3670,7 +3741,9 @@ impl Rooms for InForce {
         }
         if let Some(admitted) = self.spec.engine().admitted() {
             let _ = admitted.recheck_unobservable_in_flight(room);
-            let _ = room.set_unobservable_withheld(false);
+            if !room.unobservable_partial() {
+                let _ = room.set_unobservable_withheld(false);
+            }
         }
     }
 
