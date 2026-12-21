@@ -325,10 +325,13 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
     let c15 = "abcdefghijklmno";
     let c16 = "abcdefghijklmnop";
     let c17 = "abcdefghijklmnopq";
+    let mb15 = "αβγδεζηθικλμνξο";
+    let mb16 = "αβγδεζηθικλμνξοπ";
+    let mb17 = "αβγδεζηθικλμνξοπρ";
     let plain = Value::from("hello,world");
     let safe = Value::from_safe_string("<b>hello</b>".to_owned());
+    let kw = Value::from(Kwargs::from_iter([("k", Value::from(1))]));
     let cases: Vec<(Value, &str, Vec<Value>, bool)> = vec![
-        // split: absent, present, boundaries, empty sep, None/whitespace, maxsplit, safe, errors
         (
             plain.clone(),
             "split",
@@ -365,6 +368,43 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
             "split",
             vec![Value::from(","), Value::UNDEFINED],
             true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(false)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(true)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(0.0f64)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(u64::MAX)],
+            false,
+        ),
+        (plain.clone(), "split", vec![kw.clone()], false),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), kw.clone()],
+            false,
+        ),
+        (
+            plain.clone(),
+            "split",
+            vec![Value::from(","), Value::from(0), kw.clone()],
+            false,
         ),
         (Value::from(",abc"), "split", vec![Value::from(",")], true),
         (Value::from("abc,"), "split", vec![Value::from(",")], true),
@@ -423,14 +463,49 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
             vec![Value::from(","), Value::from(1), Value::from(2)],
             false,
         ),
-        // strip/lstrip/rstrip: no-op vs changed, 15/16/17 stack-buffer boundary, safe, errors
         (Value::from("clean"), "strip", vec![], true),
         (Value::from("clean"), "strip", vec![Value::from(())], true),
         (Value::from("clean"), "strip", vec![Value::UNDEFINED], true),
         (Value::from("  pad  "), "strip", vec![], true),
         (Value::from("  pad  "), "lstrip", vec![], true),
         (Value::from("  pad  "), "rstrip", vec![], true),
+        (
+            Value::from("\u{001c}\u{001d}mid\u{001e}\u{001f}"),
+            "strip",
+            vec![],
+            true,
+        ),
+        (
+            Value::from("\u{001c}\u{001d}mid\u{001e}\u{001f}"),
+            "lstrip",
+            vec![],
+            true,
+        ),
+        (
+            Value::from("\u{001c}\u{001d}mid\u{001e}\u{001f}"),
+            "rstrip",
+            vec![],
+            true,
+        ),
         (Value::from("  pad  "), "strip", vec![Value::from("")], true),
+        (
+            Value::from("\0clean\0"),
+            "strip",
+            vec![Value::from("xy")],
+            true,
+        ),
+        (
+            Value::from("\0clean\0"),
+            "lstrip",
+            vec![Value::from("xy")],
+            true,
+        ),
+        (
+            Value::from("\0clean\0"),
+            "rstrip",
+            vec![Value::from("xy")],
+            true,
+        ),
         (
             Value::from("clean"),
             "strip",
@@ -475,17 +550,64 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
         (Value::from("aqZqa"), "strip", vec![Value::from(c17)], true),
         (Value::from("aqZqa"), "lstrip", vec![Value::from(c17)], true),
         (Value::from("aqZqa"), "rstrip", vec![Value::from(c17)], true),
+        (Value::from("αοZοα"), "strip", vec![Value::from(mb15)], true),
+        (
+            Value::from("αοZοα"),
+            "lstrip",
+            vec![Value::from(mb15)],
+            true,
+        ),
+        (
+            Value::from("αοZοα"),
+            "rstrip",
+            vec![Value::from(mb15)],
+            true,
+        ),
+        (Value::from("απZπα"), "strip", vec![Value::from(mb16)], true),
+        (
+            Value::from("απZπα"),
+            "lstrip",
+            vec![Value::from(mb16)],
+            true,
+        ),
+        (
+            Value::from("απZπα"),
+            "rstrip",
+            vec![Value::from(mb16)],
+            true,
+        ),
+        (Value::from("αρZρα"), "strip", vec![Value::from(mb17)], true),
+        (
+            Value::from("αρZρα"),
+            "lstrip",
+            vec![Value::from(mb17)],
+            true,
+        ),
+        (
+            Value::from("αρZρα"),
+            "rstrip",
+            vec![Value::from(mb17)],
+            true,
+        ),
         (safe.clone(), "strip", vec![], true),
         (safe.clone(), "lstrip", vec![], true),
         (safe.clone(), "rstrip", vec![], true),
         (plain.clone(), "strip", vec![Value::from(42)], false),
+        (plain.clone(), "strip", vec![kw.clone()], false),
+        (plain.clone(), "lstrip", vec![kw.clone()], false),
+        (plain.clone(), "rstrip", vec![kw.clone()], false),
+        (
+            plain.clone(),
+            "strip",
+            vec![Value::from("a"), kw.clone()],
+            false,
+        ),
         (
             plain.clone(),
             "strip",
             vec![Value::from("a"), Value::from("b")],
             false,
         ),
-        // replace: absent, equal, count=0, empty pattern, i32 overflow, safe, errors
         (
             plain.clone(),
             "replace",
@@ -503,6 +625,30 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
             "replace",
             vec![Value::from("l"), Value::from("L"), Value::from(0)],
             true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(false)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(true)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(0.0f64)],
+            true,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("l"), Value::from("L"), Value::from(u64::MAX)],
+            false,
         ),
         (
             plain.clone(),
@@ -580,6 +726,18 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
             vec![Value::from("z"), Value::from("Z"), Value::from("bad")],
             false,
         ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("z"), Value::from("Z"), kw.clone()],
+            false,
+        ),
+        (
+            plain.clone(),
+            "replace",
+            vec![Value::from("z"), Value::from("Z"), Value::from(0), kw],
+            false,
+        ),
         (plain.clone(), "replace", vec![Value::from("z")], false),
         (
             plain.clone(),
@@ -619,11 +777,105 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
             ("rstrip", vec![]),
             ("replace", vec![Value::from("a"), Value::from("b")]),
         ] {
+            let ctx = format!("{method} on {recv:?}");
             let (ours, fallback) = eval_method_pair(recv, method, &args);
-            let fb_err = fallback.expect_err("non-string receiver must fail");
-            let our_err = ours.expect_err("non-string receiver must match fallback error");
-            assert_eq!(our_err.kind(), fb_err.kind());
-            assert_eq!(our_err.to_string(), fb_err.to_string());
+            let fb_err = fallback
+                .err()
+                .unwrap_or_else(|| panic!("fallback must fail for {ctx}"));
+            let our_err = ours
+                .err()
+                .unwrap_or_else(|| panic!("ours must match fallback error for {ctx}"));
+            assert_eq!(our_err.kind(), fb_err.kind(), "err kind for {ctx}");
+            assert_eq!(our_err.to_string(), fb_err.to_string(), "err msg for {ctx}");
+        }
+    }
+}
+
+#[test]
+fn python_string_methods_seeded_sweep_matches_pycompat() {
+    let mut env = Environment::new();
+    env.add_template("t", "").unwrap();
+    let tmpl = env.get_template("t").unwrap();
+    let captured = tmpl.render_captured(Value::UNDEFINED).unwrap();
+    let state = captured.state();
+
+    let alphabet = [
+        "a",
+        "b",
+        ",",
+        " ",
+        "\n",
+        "\0",
+        "\u{001c}",
+        "\u{001f}",
+        "\u{0085}",
+        "\u{200b}",
+        "α",
+        "日",
+        "\u{fdd0}",
+        "\u{fdd1}",
+        "<channel|>",
+    ];
+    let methods = ["split", "strip", "lstrip", "rstrip", "replace"];
+    let mut rng = 0x5EED_CAFE_1234_5678u64;
+    let next = |r: &mut u64| {
+        *r ^= *r << 13;
+        *r ^= *r >> 7;
+        *r ^= *r << 17;
+        *r
+    };
+    let rand_str = |r: &mut u64, max_pieces: usize| {
+        let n = (next(r) as usize) % (max_pieces + 1);
+        let mut s = String::new();
+        for _ in 0..n {
+            s.push_str(alphabet[(next(r) as usize) % alphabet.len()]);
+        }
+        s
+    };
+    let kw = Value::from(Kwargs::from_iter([("k", Value::from(1))]));
+
+    for step in 0..4000usize {
+        let recv = match (next(&mut rng) as usize) % 10 {
+            0..=5 => Value::from(rand_str(&mut rng, 8)),
+            6 => Value::from_safe_string(rand_str(&mut rng, 6)),
+            7 => Value::from(format!("{}{}", "x".repeat(26), rand_str(&mut rng, 4))),
+            8 => Value::from_bytes(rand_str(&mut rng, 4).into_bytes()),
+            _ => match (next(&mut rng) as usize) % 4 {
+                0 => Value::UNDEFINED,
+                1 => Value::from(()),
+                2 => Value::from(7),
+                _ => Value::from(vec!["a"]),
+            },
+        };
+        let method = methods[(next(&mut rng) as usize) % methods.len()];
+        let arity = (next(&mut rng) as usize) % 4;
+        let mut args = Vec::with_capacity(arity);
+        for _ in 0..arity {
+            let v = match (next(&mut rng) as usize) % 14 {
+                0..=4 => Value::from(rand_str(&mut rng, 4)),
+                5 => Value::from(()),
+                6 => Value::UNDEFINED,
+                7 => Value::from(0i64),
+                8 => Value::from(-1i64),
+                9 => Value::from(2i64),
+                10 => Value::from((next(&mut rng) & 1) == 0),
+                11 => Value::from(0.0f64),
+                12 => Value::from(u64::MAX),
+                _ => kw.clone(),
+            };
+            args.push(v);
+        }
+        let label = format!("step={step} {method}({args:?}) on {recv:?}");
+        let ours = python_method_callback(state, &recv, method, &args);
+        let fallback =
+            minijinja_contrib::pycompat::unknown_method_callback(state, &recv, method, &args);
+        match (ours, fallback) {
+            (Ok(a), Ok(b)) => assert_value_eq_strict(&a, &b, &label),
+            (Err(a), Err(b)) => {
+                assert_eq!(a.kind(), b.kind(), "err kind: {label}");
+                assert_eq!(a.to_string(), b.to_string(), "err msg: {label}");
+            }
+            (a, b) => panic!("mismatch on {label}: ours={a:?} fallback={b:?}"),
         }
     }
 }
@@ -633,6 +885,7 @@ fn zero_copy_string_methods_return_the_input_buffer() {
     // Longer than MiniJinja's 22-byte SmallStr so the buffer lives in a shared `Arc<str>`.
     let long = Value::from("unchanged_shared_arc_string_payload_12345");
     let safe_long = Value::from_safe_string("<b>unchanged_safe_arc_payload_12345</b>".to_owned());
+    let c17 = "ABCDEFGHIJKLMNOPQ";
     let ptr_of = |v: &Value| v.as_str().unwrap().as_ptr();
     let check_same = |name: &str, input: &Value, method: &str, args: &[Value]| {
         let (ours, fallback) = eval_method_pair(input, method, args);
@@ -658,14 +911,34 @@ fn zero_copy_string_methods_return_the_input_buffer() {
         &[Value::from("_"), Value::from(0)],
     );
     check_same(
+        "split maxsplit=None",
+        &long,
+        "split",
+        &[Value::from("<channel|>"), Value::from(())],
+    );
+    check_same(
+        "split maxsplit=undef",
+        &long,
+        "split",
+        &[Value::from("<channel|>"), Value::UNDEFINED],
+    );
+    check_same(
         "split safe",
         &safe_long,
         "split",
         &[Value::from("<channel|>")],
     );
     check_same("strip", &long, "strip", &[]);
+    check_same("strip None", &long, "strip", &[Value::from(())]);
+    check_same("strip undef", &long, "strip", &[Value::UNDEFINED]);
+    check_same("strip c17", &long, "strip", &[Value::from(c17)]);
     check_same("lstrip", &long, "lstrip", &[Value::from("xyz")]);
-    check_same("rstrip", &long, "rstrip", &[Value::from("")]);
+    check_same("lstrip None", &long, "lstrip", &[Value::from(())]);
+    check_same("lstrip undef", &long, "lstrip", &[Value::UNDEFINED]);
+    check_same("rstrip empty", &long, "rstrip", &[Value::from("")]);
+    check_same("rstrip chars", &long, "rstrip", &[Value::from("xyz")]);
+    check_same("rstrip None", &long, "rstrip", &[Value::from(())]);
+    check_same("rstrip undef", &long, "rstrip", &[Value::UNDEFINED]);
     check_same(
         "replace absent",
         &long,
@@ -683,6 +956,18 @@ fn zero_copy_string_methods_return_the_input_buffer() {
         &long,
         "replace",
         &[Value::from("arc"), Value::from("X"), Value::from(0)],
+    );
+    check_same(
+        "replace count=None",
+        &long,
+        "replace",
+        &[Value::from("missing"), Value::from("X"), Value::from(())],
+    );
+    check_same(
+        "replace count=undef",
+        &long,
+        "replace",
+        &[Value::from("missing"), Value::from("X"), Value::UNDEFINED],
     );
 }
 
@@ -790,6 +1075,34 @@ fn python_formatter_matches_escape_formatter_across_autoescape_modes() {
         .unwrap_err();
     assert_eq!(custom_err.kind(), base_custom_err.kind());
     assert_eq!(custom_err.to_string(), base_custom_err.to_string());
+
+    struct FailIoWriter;
+    impl io::Write for FailIoWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("sink full"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut ours_env = Environment::new();
+    ours_env.set_formatter(python_formatter);
+    ours_env.add_template("w", "{{ x }}").unwrap();
+    let mut base_env = Environment::new();
+    base_env.add_template("w", "{{ x }}").unwrap();
+    let ours_err = ours_env
+        .get_template("w")
+        .unwrap()
+        .render_captured_to(minijinja::context!(x => "hello"), FailIoWriter)
+        .unwrap_err();
+    let base_err = base_env
+        .get_template("w")
+        .unwrap()
+        .render_captured_to(minijinja::context!(x => "hello"), FailIoWriter)
+        .unwrap_err();
+    assert_eq!(ours_err.kind(), ErrorKind::WriteFailure);
+    assert_eq!(ours_err.kind(), base_err.kind());
+    assert_eq!(ours_err.to_string(), base_err.to_string());
 }
 
 #[test]
@@ -797,15 +1110,23 @@ fn all_render_entries_agree_on_string_methods_and_formatter() {
     let tmpl = concat!(
         "{% if tools %}[T:{{ tools | length }}]{% endif %}",
         "{% for m in messages %}",
-        "{{ m.role }}:{{ m.content.split('<channel|>')[0].strip().lstrip('!').rstrip('?').replace('missing', 'X') }};",
+        "{{ m.role }}:{{ m.content.split('<channel|>')[0].strip().lstrip('!').rstrip('?').replace('missing', 'X') }}",
+        "{% if m.f14 is defined %}/{{ m.f14.split('<channel|>')[0].strip().lstrip('!').rstrip('?').replace('missing', 'X') }}{% endif %};",
         "{% endfor %}",
         "{% if tag is defined %}[K:{{ tag }}]{% endif %}",
         "{% if add_generation_prompt %}<gen>{% endif %}",
     );
     let state = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
+    let mut wide_map = serde_json::Map::new();
+    wide_map.insert("role".to_owned(), serde_json::json!("assistant"));
+    wide_map.insert("content".to_owned(), serde_json::json!("pref"));
+    for i in 0..15 {
+        wide_map.insert(format!("f{i}"), serde_json::json!(format!("  !tail{i}?  ")));
+    }
     let messages = vec![
         serde_json::json!({"role": "user", "content": "  !hello?  "}),
-        serde_json::json!({"role": "assistant", "content": "pref"}),
+        serde_json::json!({"role": "assistant", "content": "  !box?  ", "extra": "unused"}),
+        JsonValue::Object(wide_map),
     ];
     let tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
     let prep = PreparedTools::new(tools.clone());
@@ -815,7 +1136,7 @@ fn all_render_entries_agree_on_string_methods_and_formatter() {
     for add_gen in [false, true] {
         for use_tools in [false, true] {
             let expected = format!(
-                "{}user:hello;assistant:pref;[K:v1]{}",
+                "{}user:hello;assistant:box;assistant:pref/tail14;[K:v1]{}",
                 if use_tools { "[T:1]" } else { "" },
                 if add_gen { "<gen>" } else { "" },
             );
@@ -832,7 +1153,17 @@ fn all_render_entries_agree_on_string_methods_and_formatter() {
                 template_kwargs: Some(&kw),
                 ..Default::default()
             };
-            assert_eq!(state.apply(&messages, mk_raw()).unwrap(), expected);
+            assert_eq!(
+                state.apply(&messages, mk_raw()).unwrap(),
+                expected,
+                "apply add_gen={add_gen} use_tools={use_tools}"
+            );
+
+            let (in0, bx0, hs0) = (
+                OWNED_MESSAGE_INLINE_CALLS.with(std::cell::Cell::get),
+                OWNED_MESSAGE_BOXED_CALLS.with(std::cell::Cell::get),
+                OWNED_MESSAGE_HASHED_CALLS.with(std::cell::Cell::get),
+            );
             assert_eq!(
                 state
                     .apply_messages(
@@ -842,7 +1173,29 @@ fn all_render_entries_agree_on_string_methods_and_formatter() {
                     )
                     .unwrap()
                     .0,
-                expected
+                expected,
+                "Lazy add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_INLINE_CALLS.with(std::cell::Cell::get) - in0,
+                1,
+                "Lazy inline count add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_BOXED_CALLS.with(std::cell::Cell::get) - bx0,
+                2,
+                "Lazy boxed count add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_HASHED_CALLS.with(std::cell::Cell::get) - hs0,
+                0,
+                "Lazy hashed count add_gen={add_gen} use_tools={use_tools}"
+            );
+
+            let (in1, bx1, hs1) = (
+                OWNED_MESSAGE_INLINE_CALLS.with(std::cell::Cell::get),
+                OWNED_MESSAGE_BOXED_CALLS.with(std::cell::Cell::get),
+                OWNED_MESSAGE_HASHED_CALLS.with(std::cell::Cell::get),
             );
             assert_eq!(
                 state
@@ -853,7 +1206,23 @@ fn all_render_entries_agree_on_string_methods_and_formatter() {
                     )
                     .unwrap()
                     .0,
-                expected
+                expected,
+                "Hashed add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_INLINE_CALLS.with(std::cell::Cell::get) - in1,
+                1,
+                "Hashed inline count add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_BOXED_CALLS.with(std::cell::Cell::get) - bx1,
+                1,
+                "Hashed boxed count add_gen={add_gen} use_tools={use_tools}"
+            );
+            assert_eq!(
+                OWNED_MESSAGE_HASHED_CALLS.with(std::cell::Cell::get) - hs1,
+                1,
+                "Hashed hashed count add_gen={add_gen} use_tools={use_tools}"
             );
         }
     }

@@ -3980,11 +3980,12 @@ fn trim_method_chars<'a>(text: &'a str, chars: &str, method: &str) -> &'a str {
     apply(&stack[..count])
 }
 
+#[inline]
 fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option<Value> {
+    let s = value.as_str()?;
     if value.kind() != ValueKind::String {
         return None;
     }
-    let s = value.as_str()?;
     match method {
         "split" if matches!(args.len(), 1 | 2) => {
             let sep = args[0].as_str().filter(|sep| !sep.is_empty())?;
@@ -4037,32 +4038,29 @@ fn python_method_callback(
     method: &str,
     args: &[Value],
 ) -> std::result::Result<Value, MinijinjaError> {
-    if let Some(s) = value.as_str() {
-        if value.kind() == ValueKind::String {
-            // Must precede try_fast_string_method so marked replace hits
-            // replace_preserving_marks.
-            if method == "replace"
-                && PRESERVE_MARKS.with(std::cell::Cell::get)
-                && marks::has_marks(s)
-                && matches!(args.len(), 2 | 3)
-            {
-                if let (Some(old), Some(new)) = (args[0].as_str(), args[1].as_str()) {
-                    let count = match args.get(2) {
-                        Some(v) => Some(i64::try_from(v.clone())?),
-                        None => None,
-                    };
-                    return python_replace_filter(
-                        value.clone(),
-                        Cow::Borrowed(old),
-                        Cow::Borrowed(new),
-                        count,
-                    );
-                }
-            }
-            if let Some(result) = try_fast_string_method(value, method, args) {
-                return Ok(result);
-            }
+    // Must precede try_fast_string_method so marked replace hits
+    // replace_preserving_marks.
+    if method == "replace"
+        && value.kind() == ValueKind::String
+        && PRESERVE_MARKS.with(std::cell::Cell::get)
+        && marks::has_marks(value.as_str().unwrap_or_default())
+        && matches!(args.len(), 2 | 3)
+    {
+        if let (Some(old), Some(new)) = (args[0].as_str(), args[1].as_str()) {
+            let count = match args.get(2) {
+                Some(v) => Some(i64::try_from(v.clone())?),
+                None => None,
+            };
+            return python_replace_filter(
+                value.clone(),
+                Cow::Borrowed(old),
+                Cow::Borrowed(new),
+                count,
+            );
         }
+    }
+    if let Some(result) = try_fast_string_method(value, method, args) {
+        return Ok(result);
     }
     minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
 }
