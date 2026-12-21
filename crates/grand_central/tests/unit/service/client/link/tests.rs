@@ -21,6 +21,7 @@ use tonic::Status;
 use super::{session::SessionPlace, *};
 use crate::{
     document::spec::MAX_HEADERS,
+    engine::view::fingerprint,
     service::{
         client::{numbered, tests::sized, GrandCentralClient, Principal, MAX_FRAME},
         proto::{
@@ -1576,10 +1577,17 @@ async fn a_hashing_push_takes_the_place_of_the_block_sizes_its_welcome_told() {
 
 thread_local! {
     static AT_THE_MAKING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_CLOSE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_at_the_making() {
     if let Some(step) = AT_THE_MAKING.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(super) fn run_at_the_close() {
+    if let Some(step) = AT_THE_CLOSE.with(RefCell::take) {
         step();
     }
 }
@@ -1641,8 +1649,9 @@ fn decide_streams_clamps_advertised_cap() {
         told.max_decide_streams = advertised;
         assert_eq!(decide_streams(&told), expected, "cap {advertised}");
     }
-    assert_eq!(lane_of(b"req", 0), 0);
-    assert_eq!(lane_of(b"req", 1), 0);
+    let print = fingerprint(b"req");
+    assert_eq!(lane_of(print, 0), 0);
+    assert_eq!(lane_of(print, 1), 0);
 }
 
 #[tokio::test]
@@ -1693,8 +1702,9 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
     for (lane, stream) in req_streams.iter_mut().enumerate() {
         while let Poll::Ready(Some(req)) = poll(pin!(stream.next())) {
             let id = req.request_id[0];
-            let expected = usize::try_from(fingerprint(&[id]) % 4).expect("lane in range");
-            assert_eq!(lane, lane_of(&[id], 4), "home lane for id {id}");
+            let print = fingerprint(&[id]);
+            let expected = usize::try_from(print % 4).expect("lane in range");
+            assert_eq!(lane, lane_of(print, 4), "home lane for id {id}");
             assert_eq!(lane, expected, "fingerprint lane for id {id}");
             seen_per_lane[lane] += 1;
             lane_of_id.insert(id, lane);
@@ -1741,7 +1751,7 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
     .await;
 
     let spill_id = (65..=u8::MAX)
-        .find(|&id| lane_of(&[id], 4) == 3)
+        .find(|&id| lane_of(fingerprint(&[id]), 4) == 3)
         .expect("an id whose home lane wraps onto lane 2");
     let mut spilled = Box::pin(link.ask(request(spill_id), WAIT));
     assert!(poll(spilled.as_mut()).is_pending());
@@ -1800,12 +1810,24 @@ async fn is_current_session_tracks_seat_start_unseat_and_close() {
     for _ in 0..FRAME_QUEUE {
         peer.link.queue_frame(gone(7));
     }
+    let ended_at_close = Rc::new(Cell::new(None));
+    let observed = Rc::clone(&ended_at_close);
+    let mut requests = peer.requests;
+    AT_THE_CLOSE.with(|at| {
+        *at.borrow_mut() = Some(Box::new(move || {
+            observed.set(Some(matches!(
+                poll(pin!(requests.next())),
+                Poll::Ready(None)
+            )));
+        }));
+    });
     closes(&peer.link, || peer.link.queue_frame(gone(8))).await;
+    assert_eq!(
+        ended_at_close.get(),
+        Some(true),
+        "decide_requests ended before hand_back"
+    );
     assert!(!peer.link.shared.is_current_session(session));
-    assert!(matches!(
-        poll(pin!(peer.requests.next())),
-        Poll::Ready(None)
-    ));
     assert!(matches!(
         within(buffered).await,
         Err(DecisionUnavailable::Ended)

@@ -38,7 +38,7 @@ use crate::{
             overlap::{ModelBlockSizes, ToldBlockSizes},
             DigestInForce, Waiter,
         },
-        view::WorkerId,
+        view::{fingerprint, WorkerId},
     },
     service::{
         client::{
@@ -897,6 +897,7 @@ impl Shared {
         deadline: Option<Instant>,
         mut cut: usize,
     ) -> Result<(u64, Id, oneshot::Receiver<Answer>), DecisionUnavailable> {
+        let print = fingerprint(&request.request_id);
         let mut state = self.state.lock();
         let state = &mut *state;
         let protocol = state.welcome.protocol;
@@ -918,7 +919,7 @@ impl Shared {
         if open.pending.contains_key(request.request_id.as_slice()) {
             return Err(DecisionUnavailable::InFlight);
         }
-        let Some(lane) = open.pick_lane(request.request_id.as_slice()) else {
+        let Some(lane) = open.pick_lane(print) else {
             return Err(DecisionUnavailable::NoCredit);
         };
         let id = Id::of(request.request_id.as_slice());

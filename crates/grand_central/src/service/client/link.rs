@@ -30,7 +30,7 @@ use crate::{
     engine::{
         framework::admission::put_out::Mark,
         in_process::{overlap::ToldBlockSizes, DigestInForce, Waiter},
-        view::{fingerprint, Phase, WorkerId},
+        view::{Phase, WorkerId},
     },
     service::{
         proto::{
@@ -96,14 +96,14 @@ fn decide_streams(welcome: &Welcome) -> usize {
     usize::try_from(welcome.max_decide_streams.clamp(1, DECIDE_STREAMS)).unwrap_or(1)
 }
 
-fn lane_of(request_id: &[u8], count: usize) -> usize {
+fn lane_of(print: u64, count: usize) -> usize {
     let Ok(lanes) = u64::try_from(count) else {
         return 0;
     };
     if lanes == 0 {
         return 0;
     }
-    usize::try_from(fingerprint(request_id) % lanes).unwrap_or(0)
+    usize::try_from(print % lanes).unwrap_or(0)
 }
 
 async fn open_decides<T, Fut>(
@@ -677,6 +677,8 @@ impl State {
         self.open.as_ref()?;
         current.store(0, Ordering::Release);
         let mut open = self.open.take()?;
+        #[cfg(test)]
+        tests::run_at_the_close();
         self.hand_back(open.unread.as_mut());
         self.refused(&why);
         self.ended = Some(Arc::new(why));
@@ -867,9 +869,9 @@ impl Open {
             .fold(0u32, |sum, lane| sum.saturating_add(lane.credit))
     }
 
-    fn pick_lane(&self, request_id: &[u8]) -> Option<usize> {
+    fn pick_lane(&self, print: u64) -> Option<usize> {
         let count = self.lanes.len();
-        let home = lane_of(request_id, count);
+        let home = lane_of(print, count);
         (0..count)
             .map(|offset| (home + offset) % count)
             .find(|&idx| self.lanes[idx].credit > 0)
