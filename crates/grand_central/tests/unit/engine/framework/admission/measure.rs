@@ -416,12 +416,9 @@ fn sizing_dirty_marks_cover_every_mutation_and_unconditional_restate() {
         ..Lease::default()
     };
     tally.dispatched(&l1, &target, Side::Single, 0, || true);
-    assert!(room.admitted.sent_booked(
-        (0, Key::Seed(1)),
-        (FIRST, false),
-        (room.ids[0], 0),
-        (of(400), None),
-    ));
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (of(400), None)));
     assert_eq!(
         sizing_tests::dirty_slots(limits, 0),
         vec![0],
@@ -439,12 +436,9 @@ fn sizing_dirty_marks_cover_every_mutation_and_unconditional_restate() {
         ..Lease::default()
     };
     tally.dispatched(&l2, &target, Side::Single, 0, || true);
-    assert!(room.admitted.sent_booked(
-        (0, Key::Seed(2)),
-        (FIRST, false),
-        (room.ids[0], 0),
-        (of(250), None),
-    ));
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(2)), FIRST, (room.ids[0], 0), (of(250), None)));
     assert_eq!(
         sizing_tests::dirty_slots(limits, 0),
         vec![0],
@@ -696,12 +690,9 @@ fn sizing_share_round_trip_keeps_live_room_and_fit() {
     };
     assert!(room.pick(1, 0, of(30)));
     tally.dispatched(&lease, &target, Side::Single, 0, || true);
-    assert!(room.admitted.sent_booked(
-        (0, Key::Seed(1)),
-        (FIRST, false),
-        (room.ids[0], 0),
-        (of(30), None),
-    ));
+    assert!(room
+        .admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (of(30), None)));
     room.admitted.swept(&room.clock, send_at);
 
     room.admitted.turn(|| 2, &room.clock, send_at);

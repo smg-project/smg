@@ -192,12 +192,8 @@ fn a_panicking_dispatch_completes_its_transfer_and_keeps_the_crossing() {
         ..Target::default()
     };
     tally.dispatched(&lease, &target, Side::Single, 0, || true);
-    room.admitted.sent_booked(
-        (0, Key::Seed(1)),
-        (FIRST, false),
-        (room.ids[0], 0),
-        (of(10), None),
-    );
+    room.admitted
+        .sent_booked((0, Key::Seed(1)), FIRST, (room.ids[0], 0), (of(10), None));
     let word = member.load.over.load(SeqCst);
     assert_ne!(word & over_bit(0, 0), 0, "ten tokens of ten stands");
     assert_ne!(word & over_bit(1, 0), 0, "live limit reads as full");
