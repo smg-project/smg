@@ -9,7 +9,9 @@ use serde::{
     Deserialize, Serialize,
 };
 use serde_json::Value;
-use validator::{Validate, ValidationError};
+#[cfg(test)]
+use validator::Validate;
+use validator::ValidationError;
 
 use super::{
     common::{
@@ -4567,9 +4569,8 @@ fn default_temperature() -> Option<f32> {
 /// Unknown top-level parameters are rejected (`deny_unknown_fields`), as the
 /// public API rejects them with `unknown_parameter`; a parameter the gateway
 /// accepts must be declared here, including the sampling extensions below.
-#[derive(Debug, Clone, Serialize, Validate, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[validate(schema(function = "validate_responses_cross_parameters"))]
 pub struct ResponsesRequest {
     /// Fields to include in the response
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4584,7 +4585,6 @@ pub struct ResponsesRequest {
     pub background: Option<bool>,
 
     /// Input content - can be string or structured items
-    #[validate(custom(function = "validate_response_input"))]
     pub input: ResponseInput,
 
     /// System instructions for the model
@@ -4596,18 +4596,17 @@ pub struct ResponsesRequest {
     /// (a one-word answer under 8), so the public API's own floor of 16 is
     /// not imposed on the models served here.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(range(min = 1))]
+    #[schemars(range(min = 1))]
     pub max_output_tokens: Option<u32>,
 
     /// Maximum number of tool calls
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(range(min = 1))]
+    #[schemars(range(min = 1))]
     pub max_tool_calls: Option<u32>,
 
     /// Additional metadata: at most 16 pairs, keys up to 64 characters,
     /// string values up to 512 characters (the public API's limits)
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(custom(function = "validate_metadata"))]
     #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub metadata: Option<HashMap<String, Value>>,
 
@@ -4621,7 +4620,6 @@ pub struct ResponsesRequest {
     /// [`ConversationRef`]; downstream code reads the id via
     /// [`ConversationRef::as_id`].
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(custom(function = "validate_conversation_id"))]
     pub conversation: Option<ConversationRef>,
 
     /// Whether to enable parallel tool calls
@@ -4653,7 +4651,7 @@ pub struct ResponsesRequest {
         default = "default_temperature",
         skip_serializing_if = "Option::is_none"
     )]
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub temperature: Option<f32>,
 
     /// Tool choice behavior (Responses-spec enum — see `ResponsesToolChoice`).
@@ -4662,17 +4660,15 @@ pub struct ResponsesRequest {
 
     /// Available tools
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(custom(function = "validate_response_tools"))]
     pub tools: Option<Vec<ResponseTool>>,
 
     /// Number of top logprobs to return
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(range(min = 0, max = 20))]
+    #[schemars(range(min = 0, max = 20))]
     pub top_logprobs: Option<u32>,
 
     /// Top-p sampling parameter
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(custom(function = "validate_top_p_value"))]
     pub top_p: Option<f32>,
 
     /// Truncation behavior
@@ -4681,7 +4677,6 @@ pub struct ResponsesRequest {
 
     /// Text format for structured outputs (text, json_object, json_schema)
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(custom(function = "validate_text_format"))]
     pub text: Option<TextConfig>,
 
     /// User identifier
@@ -4698,17 +4693,16 @@ pub struct ResponsesRequest {
 
     /// Frequency penalty
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub frequency_penalty: Option<f32>,
 
     /// Presence penalty
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub presence_penalty: Option<f32>,
 
     /// Stop sequences
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[validate(custom(function = "validate_stop"))]
     pub stop: Option<StringOrArray>,
 
     /// Reference to a prompt template and its variables.
@@ -4772,18 +4766,40 @@ pub struct ResponsesRequest {
 
     /// Top-k sampling parameter (an engine extension)
     #[serde(default = "default_top_k")]
-    #[validate(custom(function = "validate_top_k_value"))]
     pub top_k: i32,
 
     /// Min-p sampling parameter (an engine extension)
     #[serde(default)]
-    #[validate(range(min = 0.0, max = 1.0))]
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub min_p: f32,
 
     /// Repetition penalty (an engine extension)
     #[serde(default = "default_repetition_penalty")]
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub repetition_penalty: f32,
+}
+
+crate::common::impl_lazy_validate! {
+    ResponsesRequest,
+    schema = validate_responses_cross_parameters,
+    fields = [
+        (custom input, "input", validate_response_input),
+        (opt_range max_output_tokens, "max_output_tokens", Some(1_u32), None),
+        (opt_range max_tool_calls, "max_tool_calls", Some(1_u32), None),
+        (opt_custom metadata, "metadata", validate_metadata),
+        (opt_custom conversation, "conversation", validate_conversation_id),
+        (opt_range temperature, "temperature", Some(0.0_f32), Some(2.0_f32)),
+        (opt_custom tools, "tools", validate_response_tools),
+        (opt_range top_logprobs, "top_logprobs", Some(0_u32), Some(20_u32)),
+        (opt_custom_copy top_p, "top_p", validate_top_p_value),
+        (opt_custom text, "text", validate_text_format),
+        (opt_range frequency_penalty, "frequency_penalty", Some(-2.0_f32), Some(2.0_f32)),
+        (opt_range presence_penalty, "presence_penalty", Some(-2.0_f32), Some(2.0_f32)),
+        (opt_custom stop, "stop", validate_stop),
+        (custom_copy top_k, "top_k", validate_top_k_value),
+        (range min_p, "min_p", Some(0.0_f32), Some(1.0_f32)),
+        (range repetition_penalty, "repetition_penalty", Some(0.0_f32), Some(2.0_f32)),
+    ]
 }
 
 #[inline(always)]
@@ -5166,6 +5182,22 @@ pub enum ResponseInput {
 /// refusal under its index, each item read by its shape (see `InputItem`).
 impl<'de> Deserialize<'de> for ResponseInput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PushInputItem<'a>(&'a mut Vec<ResponseInputOutputItem>);
+
+        impl<'de> serde::de::DeserializeSeed<'de> for PushInputItem<'_> {
+            type Value = ();
+
+            #[inline(always)]
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<(), D::Error> {
+                let InputItem(item) = InputItem::deserialize(deserializer)?;
+                self.0.push(item);
+                Ok(())
+            }
+        }
+
         struct InputVisitor;
 
         impl<'de> serde::de::Visitor<'de> for InputVisitor {
@@ -5175,10 +5207,20 @@ impl<'de> Deserialize<'de> for ResponseInput {
                 formatter.write_str("a string or an array of input items")
             }
 
+            #[inline(always)]
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                text: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(ResponseInput::Text(text.to_owned()))
+            }
+
+            #[inline(always)]
             fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
                 Ok(ResponseInput::Text(text.to_owned()))
             }
 
+            #[inline(always)]
             fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
                 Ok(ResponseInput::Text(text))
             }
@@ -5188,9 +5230,7 @@ impl<'de> Deserialize<'de> for ResponseInput {
                 mut items: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut read = Vec::new();
-                while let Some(InputItem(item)) = items.next_element()? {
-                    read.push(item);
-                }
+                while items.next_element_seed(PushInputItem(&mut read))?.is_some() {}
                 Ok(ResponseInput::Items(read))
             }
         }
@@ -5405,9 +5445,9 @@ impl GenerationRequest for ResponsesRequest {
 
 /// Validate the conversation reference's ID format.
 ///
-/// The validator crate auto-unwraps `Option<ConversationRef>` for the
-/// `#[validate(custom(...))]` attribute, so this function only runs when
-/// the field is present. Both wire shapes (bare string or `{ id }` object)
+/// `ResponsesRequest`'s `opt_custom` rule unwraps `Option<ConversationRef>`,
+/// so this function only runs when `conversation` is present.
+/// Both wire shapes (bare string or `{ id }` object)
 /// are validated against the same rule by extracting the underlying id via
 /// [`ConversationRef::as_id`].
 pub fn validate_conversation_id(conv: &ConversationRef) -> Result<(), ValidationError> {
@@ -5963,24 +6003,40 @@ pub fn validate_input_message_role(role: &str) -> Result<(), ValidationError> {
     ))
 }
 
+#[cold]
+#[inline(never)]
+fn empty_input_text_error() -> ValidationError {
+    invalid("input_text_empty", "Input text cannot be empty")
+}
+
+#[cold]
+#[inline(never)]
+fn empty_input_items_error() -> ValidationError {
+    invalid("input_items_empty", "Input items cannot be empty")
+}
+
+fn validate_response_input_items(items: &[ResponseInputOutputItem]) -> Result<(), ValidationError> {
+    if items.is_empty() {
+        return Err(empty_input_items_error());
+    }
+    for (item_idx, item) in items.iter().enumerate() {
+        validate_input_item(item, item_idx)?;
+    }
+    Ok(())
+}
+
 /// Validates response input is not empty and has valid content
+#[inline]
 fn validate_response_input(input: &ResponseInput) -> Result<(), ValidationError> {
     match input {
         ResponseInput::Text(text) => {
             if text.is_empty() {
-                return Err(invalid("input_text_empty", "Input text cannot be empty"));
+                return Err(empty_input_text_error());
             }
+            Ok(())
         }
-        ResponseInput::Items(items) => {
-            if items.is_empty() {
-                return Err(invalid("input_items_empty", "Input items cannot be empty"));
-            }
-            for (item_idx, item) in items.iter().enumerate() {
-                validate_input_item(item, item_idx)?;
-            }
-        }
+        ResponseInput::Items(items) => validate_response_input_items(items),
     }
-    Ok(())
 }
 
 /// Validates individual input items have valid content
