@@ -324,8 +324,13 @@ impl<'d> Loaded<'_, 'd> {
                 continue;
             }
             let r = m.records(spec, &self.clock);
-            let cut = (labels != 0).then_some(r.carrying(labels));
-            joins[pool] = Some((pool, (&m.workers, r.ids(), cut, labels)));
+            let (cut, ids_key) = if labels == 0 {
+                (None, r.whole_key())
+            } else {
+                let (places, key) = r.carrying_with_key(labels);
+                (Some(places), key)
+            };
+            joins[pool] = Some((pool, (&m.workers, r.ids(), cut, (labels, ids_key))));
         }
         if joins.iter().any(Option::is_some) {
             let load_limits = admitted.load_limits(admission, place.0)?;

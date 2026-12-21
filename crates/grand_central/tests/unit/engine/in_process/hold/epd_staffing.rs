@@ -23,8 +23,8 @@ use crate::{
             admission::{self, LoadLimits},
             EncodeItems, EncodePlaced,
         },
-        in_process::{tickets::tests::at_the_file, LendsLists},
-        view::{Constraints, Identity},
+        in_process::{hold::take_unfiled, tickets::tests::at_the_file, LendsLists},
+        view::{Constraints, FixedFacts, Identity, WorkerId},
         EncodeLists, EncoderFacts,
     },
     store::EncodeHandoff,
@@ -95,15 +95,19 @@ fn list_kept(engine: &InProcess, list: &PublishedList) -> bool {
     engine.loaded().members_kept(list.lent()).is_some()
 }
 
-fn arm_rebind_panic_on(target_url: String) {
-    admission::on_rebind(move |worker| {
-        assert_ne!(
-            worker.url(),
-            target_url,
-            "simulated decode rebind metadata panic"
-        );
-        arm_rebind_panic_on(target_url);
-    });
+fn arm_rebind_panic_on(target_url: String) -> Arc<AtomicBool> {
+    let panicked = Arc::new(AtomicBool::new(false));
+    fn rearm(target_url: String, panicked: Arc<AtomicBool>) {
+        admission::on_rebind(move |worker| {
+            if worker.url() == target_url {
+                panicked.store(true, SeqCst);
+                panic!("simulated decode rebind metadata panic");
+            }
+            rearm(target_url, panicked);
+        });
+    }
+    rearm(target_url, Arc::clone(&panicked));
+    panicked
 }
 
 fn two_model_epd(batch_a: Admission, batch_b: Admission) -> PolicySpec {
@@ -146,6 +150,7 @@ fn disarm_file_counter() {
 struct DropsLoudly {
     armed: Arc<AtomicBool>,
     fired: Arc<AtomicBool>,
+    unwinding: Option<Arc<AtomicBool>>,
 }
 
 impl RequestCompletionSink for DropsLoudly {
@@ -156,6 +161,9 @@ impl Drop for DropsLoudly {
     fn drop(&mut self) {
         if self.armed.load(SeqCst) {
             self.fired.store(true, SeqCst);
+            if let Some(unwinding) = &self.unwinding {
+                unwinding.store(thread::panicking(), SeqCst);
+            }
             panic!("retired encoder drop");
         }
     }
@@ -539,6 +547,7 @@ async fn panicking_retired_encoder_during_saturated_pair_is_caught_without_orpha
     outgoing.set_completion_sink(Some(Arc::new(DropsLoudly {
         armed: Arc::clone(&armed),
         fired: Arc::clone(&fired),
+        unwinding: None,
     })));
 
     let prefill1 = PublishedList::new(Arc::from([Arc::clone(&prefill)]));
@@ -589,6 +598,7 @@ async fn panicking_retired_encoder_during_saturated_pair_is_caught_without_orpha
     enc2_worker.set_completion_sink(Some(Arc::new(DropsLoudly {
         armed: Arc::clone(&armed2),
         fired: Arc::clone(&fired2),
+        unwinding: None,
     })));
     drop(enc2);
     drop(enc2_worker);
@@ -1292,10 +1302,14 @@ async fn panic_in_later_pool_rebind_still_flushes_earlier_pool_wake() {
         lists: epd_lists(&p2, &d2, &e2, &classes),
         loads: Some(snap(0)),
     };
-    arm_rebind_panic_on(d_url.to_owned());
+    let decode_panicked = arm_rebind_panic_on(d_url.to_owned());
     let mut placed = EncodePlaced::new();
     let res = engine.decide_encode_at(&asks, EncodeItems::default(), &mut placed, Instant::now);
     admission::on_rebind(|_| {});
+    assert!(
+        decode_panicked.load(SeqCst),
+        "decode rebind panic hook must fire"
+    );
     assert!(
         matches!(res, Err(DecisionRefused::Faulted)),
         "decode rebind panic must surface as Faulted: {res:?}"
@@ -1618,9 +1632,11 @@ async fn panic_in_later_pool_rebind_contains_retired_prefill_drop_panic_without_
 
     let armed = Arc::new(AtomicBool::new(false));
     let fired = Arc::new(AtomicBool::new(false));
+    let unwinding = Arc::new(AtomicBool::new(false));
     p1_w.set_completion_sink(Some(Arc::new(DropsLoudly {
         armed: Arc::clone(&armed),
         fired: Arc::clone(&fired),
+        unwinding: Some(Arc::clone(&unwinding)),
     })));
 
     let snap = |prefill_queued: i32| {
@@ -1676,12 +1692,16 @@ async fn panic_in_later_pool_rebind_contains_retired_prefill_drop_panic_without_
         lists: epd_lists(&p2, &d2, &e2, &classes),
         loads: Some(snap(0)),
     };
-    arm_rebind_panic_on(d_url.to_owned());
+    let decode_panicked = arm_rebind_panic_on(d_url.to_owned());
     let mut placed = EncodePlaced::new();
     let res = engine.decide_encode_at(&asks, EncodeItems::default(), &mut placed, Instant::now);
     admission::on_rebind(|_| {});
     armed.store(false, SeqCst);
 
+    assert!(
+        decode_panicked.load(SeqCst),
+        "decode rebind panic hook must fire before retired prefill drop"
+    );
     assert!(
         matches!(res, Err(DecisionRefused::Faulted)),
         "decode rebind panic must surface as Faulted without abort: {res:?}"
@@ -1689,6 +1709,10 @@ async fn panic_in_later_pool_rebind_contains_retired_prefill_drop_panic_without_
     assert!(
         fired.load(SeqCst),
         "retired prefill worker destructor must have run during unwind"
+    );
+    assert!(
+        unwinding.load(SeqCst),
+        "retired prefill worker destructor must run while thread::panicking() is true"
     );
     tokio::select! {
         biased;
@@ -1975,6 +1999,7 @@ fn keyless_controller_rate_limit_refusal_skips_encoder_registration() {
         matches!(refused, Decision::Shed(s) if s.emptied_by == ADMISSION_LIMIT),
         "over-budget keyless controller encode request must shed ADMISSION_LIMIT: {refused:?}"
     );
+    assert!(!take_unfiled().any(), "a refusal leaves no settlement word");
     assert!(
         !list_kept(engine, &e1) && !pool_asked(engine, &p1, 0) && !pool_asked(engine, &d1, 1),
         "token-rate refusal must not register encoders or pair pools before refusing"
@@ -1997,6 +2022,10 @@ fn keyless_controller_rate_limit_refusal_skips_encoder_registration() {
     assert!(
         matches!(refused_pair, Decision::Shed(s) if s.emptied_by == ADMISSION_LIMIT),
         "over-budget controller pair/text-only EPD request must shed ADMISSION_LIMIT: {refused_pair:?}"
+    );
+    assert!(
+        !take_unfiled().any(),
+        "a pair refusal leaves no settlement word"
     );
     assert!(
         !list_kept(engine, &e2) && !pool_asked(engine, &p2, 0) && !pool_asked(engine, &d2, 1),
@@ -2029,6 +2058,14 @@ fn keyless_controller_rate_limit_refusal_skips_encoder_registration() {
     assert!(
         matches!(picked, Decision::Pick(_)),
         "in-budget priority-0 keyless request must charge once and pick: {picked:?}"
+    );
+    assert!(
+        take_unfiled().any(),
+        "in-budget keyless pick must keep its charge for controller settlement"
+    );
+    assert!(
+        !take_unfiled().any(),
+        "settlement charge must be taken once"
     );
 
     // Asker-less Entry::Unleased path with 1-rpm budget: first picks (no double charge), second skips encoders.
@@ -2110,4 +2147,178 @@ fn keyless_controller_rate_limit_refusal_skips_encoder_registration() {
             && !pool_asked(engine_rpm, &dr2, 1),
         "rate-limited asker-less request must not initialize fresh encoder list"
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn republishing_same_arc_with_changed_stated_id_tracks_and_enforces_bookings() {
+    let fact = |id: u64| FixedFacts {
+        id: Some(WorkerId(id)),
+        ..FixedFacts::default()
+    };
+    let labelled = |url: &str, kind: WorkerType, gold: bool| -> Arc<dyn Worker> {
+        let spec = WorkerSpec {
+            worker_type: kind,
+            ..WorkerSpec::new(url)
+        };
+        let mut built = <BasicWorkerBuilder>::from_spec(spec).health_config(no_health_check());
+        if gold {
+            built = built.label("tier", "gold");
+        }
+        let worker = built.build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+
+    for with_labels in [false, true] {
+        let load_limits = json!({
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+            "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+        });
+        let mut doc = holding(epd_stock(), 1, load_limits, 8);
+        if with_labels {
+            doc.view.labels = vec!["tier=gold".to_owned()];
+            doc.bindings[0].labels = vec!["tier=gold".to_owned()];
+        }
+        let catalog = StageRegistry::builtin().holding_requests().holding_labels();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+        let p_workers: Arc<[Arc<dyn Worker>]> = if with_labels {
+            Arc::from([
+                labelled("http://repub-id-p0:8000", WorkerType::Prefill, true),
+                labelled("http://repub-id-p1:8000", WorkerType::Prefill, false),
+            ])
+        } else {
+            Arc::from([labelled(
+                "http://repub-id-p0:8000",
+                WorkerType::Prefill,
+                false,
+            )])
+        };
+        let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([labelled(
+            "http://repub-id-d0:8000",
+            WorkerType::Decode,
+            with_labels,
+        )]);
+        let e_workers: Arc<[Arc<dyn Worker>]> = Arc::from([labelled(
+            "http://repub-id-e0:8000",
+            WorkerType::Regular,
+            with_labels,
+        )]);
+        let classes = if with_labels {
+            PartnerClasses::number(1, [&[0_u32][..], &[0_u32][..]])
+        } else {
+            PartnerClasses::number(1, [&[0_u32][..]])
+        };
+        let p_facts = |id: u64| -> Box<[FixedFacts]> {
+            if with_labels {
+                Box::from([fact(id), fact(99)])
+            } else {
+                Box::from([fact(id)])
+            }
+        };
+
+        let p1 = PublishedList::stating(Arc::clone(&p_workers), p_facts(11));
+        let d1 = PublishedList::stating(Arc::clone(&d_workers), Box::from([fact(21)]));
+        let e1 = PublishedList::stating(Arc::clone(&e_workers), Box::from([fact(31)]));
+        let mut placed = EncodePlaced::new();
+        let ask =
+            |p: &PublishedList, d: &PublishedList, e: &PublishedList, placed: &mut EncodePlaced| {
+                let asks = EncodeAsks {
+                    model: MODEL,
+                    priority: -100,
+                    prompt_tokens: 0,
+                    lists: epd_lists(p, d, e, &classes),
+                    loads: None,
+                };
+                let now = Instant::now();
+                let (decided, later) = engine
+                    .decide_encode_at(&asks, EncodeItems::default(), placed, || now)
+                    .expect("decide_encode_at");
+                (decided, later, now)
+            };
+
+        let (dec1, later1, now1) = ask(&p1, &d1, &e1, &mut placed);
+        let pick1 = dec1.decision.pick().expect("picks initial stated id 11");
+        assert_eq!(
+            pick1.targets.first().expect("target").id,
+            WorkerId(11),
+            "with_labels={with_labels}"
+        );
+        let g1 = DecisionGuard::holding(engine, GatewayId::LOCAL, dec1, later1, now1);
+        assert_eq!(held(engine).0[0], 1.0, "with_labels={with_labels}");
+
+        let p2 = PublishedList::stating(Arc::clone(&p_workers), p_facts(12));
+        let d2 = PublishedList::stating(Arc::clone(&d_workers), Box::from([fact(21)]));
+        let e2 = PublishedList::stating(Arc::clone(&e_workers), Box::from([fact(31)]));
+        let (dec2, later2, now2) = ask(&p2, &d2, &e2, &mut placed);
+        let Some(pick2) = dec2.decision.pick() else {
+            panic!(
+                "republished same Arc with id 12 must stand and pick (with_labels={with_labels}): {:?}",
+                dec2.decision
+            );
+        };
+        assert_eq!(
+            pick2.targets.first().expect("target").id,
+            WorkerId(12),
+            "with_labels={with_labels}"
+        );
+        let g2 = DecisionGuard::holding(engine, GatewayId::LOCAL, dec2, later2, now2);
+        assert_eq!(
+            held(engine).0[0],
+            2.0,
+            "booking for republished id 12 must be tracked (with_labels={with_labels})"
+        );
+
+        let (dec3, _, _) = ask(&p2, &d2, &e2, &mut placed);
+        let Decision::Queue(queue) = dec3.decision else {
+            panic!(
+                "limit 1 must be enforced once id 12 is booked (with_labels={with_labels}): {:?}",
+                dec3.decision
+            );
+        };
+        let ticket3 = Ticket {
+            id: queue.ticket,
+            max_wait_micros: queue.max_wait_micros,
+        };
+        let turn3 = engine.turn(ticket3);
+        tokio::pin!(turn3);
+        tokio::select! {
+            biased;
+            turn = &mut turn3 => panic!("ticket woke before id 12 booking ended: {turn:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        drop(g2);
+        assert_eq!(held(engine).0[0], 1.0, "with_labels={with_labels}");
+        tokio::select! {
+            biased;
+            turn = &mut turn3 => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => {
+                panic!("releasing id 12 booking must wake held ticket (with_labels={with_labels})");
+            }
+        }
+        engine.give_up(ticket3, ReleaseReason::ClientGone);
+
+        let (dec4, later4, now4) = ask(&p2, &d2, &e2, &mut placed);
+        let pick4 = dec4
+            .decision
+            .pick()
+            .expect("id 12 accepts a new booking after release");
+        assert_eq!(
+            pick4.targets.first().expect("target").id,
+            WorkerId(12),
+            "with_labels={with_labels}"
+        );
+        let g2_again = DecisionGuard::holding(engine, GatewayId::LOCAL, dec4, later4, now4);
+        drop(g1);
+        assert_eq!(
+            held(engine).0[0],
+            1.0,
+            "id 12 booking must remain tracked after id 11 ends (with_labels={with_labels})"
+        );
+        drop(g2_again);
+        assert_eq!(held(engine).0[0], 0.0, "with_labels={with_labels}");
+    }
 }

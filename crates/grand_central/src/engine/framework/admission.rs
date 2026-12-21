@@ -1974,8 +1974,10 @@ impl Held {
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// Weak pool list, its cut key, and original positions and keys for the included workers.
-type Listed = (Weak<[Arc<dyn Worker>]>, u64, Box<[(u32, Key)]>);
+pub(crate) type ListKey = (u64, u64);
+
+/// Weak pool list, its cut and ID key, and original positions and keys for the included workers.
+type Listed = (Weak<[Arc<dyn Worker>]>, ListKey, Box<[(u32, Key)]>);
 
 #[derive(Debug)]
 struct Known {
@@ -2233,7 +2235,10 @@ fn sync_senders(
     senders.store(Arc::new(next));
 }
 
-pub(crate) type PoolJoin<'a> = (usize, (&'a Workers, &'a [WorkerId], Option<&'a [u32]>, u64));
+pub(crate) type PoolJoin<'a> = (
+    usize,
+    (&'a Workers, &'a [WorkerId], Option<&'a [u32]>, ListKey),
+);
 
 enum Update<'a> {
     Join(
@@ -2808,7 +2813,7 @@ impl Admitted {
         known_idx: usize,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        (workers, ids, cut, cut_id): (&Workers, &[WorkerId], Option<&[u32]>, u64),
+        (workers, ids, cut, list_key): (&Workers, &[WorkerId], Option<&[u32]>, ListKey),
         deferred: &mut DeferredDrops,
     ) {
         let Kept {
@@ -2867,9 +2872,9 @@ impl Admitted {
         let standing = &mut known[known_idx].lists[pool];
         if !standing
             .iter()
-            .any(|(list, kept_cut, _)| list.ptr_eq(&listed) && *kept_cut == cut_id)
+            .any(|(list, kept_key, _)| list.ptr_eq(&listed) && *kept_key == list_key)
         {
-            standing.push((listed, cut_id, keys));
+            standing.push((listed, list_key, keys));
         }
     }
 

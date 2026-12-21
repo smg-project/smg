@@ -83,7 +83,20 @@ impl Admitted {
                 h
             }
         });
-        let list = (listed.0, listed.1, listed.2, cut_id);
+        let of_cut = |at: usize| {
+            listed
+                .2
+                .is_none_or(|cut| u32::try_from(at).is_ok_and(|p| cut.binary_search(&p).is_ok()))
+        };
+        let ids_key = listed
+            .1
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| of_cut(*at))
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, (_, id)| {
+                (h ^ id.0).wrapping_mul(0x0100_0000_01b3)
+            });
+        let list = (listed.0, listed.1, listed.2, (cut_id, ids_key));
         let mut deferred = super::DeferredDrops::default();
         self.staffed_into_pools(
             load_limits,

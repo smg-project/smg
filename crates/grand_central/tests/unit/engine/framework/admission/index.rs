@@ -1133,12 +1133,35 @@ fn standing_list_dedup_uses_arc_and_cut_identity() {
         &f.clock,
         f.now,
     );
+    {
+        let kept = f.admitted.kept.lock();
+        let idx = kept.known_by_number[&f.plain.number()];
+        assert_eq!(
+            kept.known[idx].lists[0].len(),
+            2,
+            "distinct cut on the same Arc must retain both entries"
+        );
+    }
+
+    let changed = [WorkerId(12), ids[1]];
+    f.admitted.staffed(
+        &f.plain,
+        0,
+        (&list, &changed, Some(&[0])),
+        None,
+        &f.clock,
+        f.now,
+    );
     let kept = f.admitted.kept.lock();
     let idx = kept.known_by_number[&f.plain.number()];
     assert_eq!(
         kept.known[idx].lists[0].len(),
-        2,
-        "distinct cut on the same Arc must retain both entries"
+        3,
+        "changed worker ID on the same Arc and cut must retain a distinct entry"
+    );
+    assert!(
+        kept.workers.contains_key(&(WorkerId(12), 0)),
+        "republished worker ID must stay standing in kept.workers"
     );
 }
 
