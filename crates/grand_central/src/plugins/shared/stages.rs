@@ -115,12 +115,12 @@ pub(crate) struct Shown {
 
 pub(crate) struct BuildHold<B>(
     pub(crate) Box<dyn Fn() -> Arc<B>>,
-    pub(crate) bool,
+    pub(crate) EventSet,
     pub(crate) Box<dyn Fn(StageKind) -> bool>,
 );
 
 impl<B: BoundPlugin> PluginHold for BuildHold<B> {
-    fn listens(&self) -> bool {
+    fn observes(&self) -> EventSet {
         self.1
     }
 
@@ -544,6 +544,13 @@ macro_rules! forward_lifecycle {
                 self.fallback
                     .as_ref()
                     .map_or(forwards, |fallback| forwards.union(fallback.hears()))
+            }
+
+            fn observes(&self) -> EventSet {
+                let own = self.bound.observes();
+                self.fallback
+                    .as_ref()
+                    .map_or(own, |fallback| own.union(fallback.observes()))
             }
 
             // The plugin outlives the stage, and a fallback does not.

@@ -8208,7 +8208,7 @@ impl Engine {
         self.phase_needs[slot(phase)]
     }
 
-    /// Whether any reachable [`Phase::Prefill`] binding reads token-sized send counts on prefill workers.
+    /// Whether any reachable [`Phase::Prefill`] binding reads prompt-sized send counts or bookings on prefill workers.
     pub fn sizes_prefill_sends(&self) -> bool {
         let sizes = |i: u16| self.profile_sizes_sends.get(usize::from(i)) == Some(&true);
         for (at, entry) in (0_u32..).zip(&self.bindings) {

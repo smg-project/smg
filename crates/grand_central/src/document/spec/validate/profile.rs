@@ -539,7 +539,7 @@ fn no_cells_in_a_plugins_row(needs: Needs, path: impl FnOnce() -> String) -> Res
 
 enum Filtered<'a> {
     Typed(&'a FilterStage),
-    Built(Box<dyn Filter>),
+    Built(Box<dyn Filter>, EventSet),
 }
 
 fn filtered<'a>(
@@ -563,7 +563,7 @@ fn filtered<'a>(
         if answers != name {
             return Err(misnamed(path(), StageKind::Filter, name, answers));
         }
-        Ok(Filtered::Built(filter))
+        Ok(Filtered::Built(filter, EventSet::NONE))
     };
     match (from.catalog.find_filter(name), entry) {
         (Some(Found::Kept), _) => Err(kept_name(path(), StageKind::Filter, name)),
@@ -586,7 +586,7 @@ fn filtered<'a>(
                 "register it by filter_with to resolve one, or leave the need unset",
                 path,
             )?;
-            Ok(Filtered::Built(filter))
+            Ok(Filtered::Built(filter, EventSet::NONE))
         }
         (Some(Found::Built(_)), FilterSpec::Added { written, .. }) => Err(SpecError::BadField {
             path: path(),
@@ -608,7 +608,7 @@ fn filtered<'a>(
             (Some(plugin), FilterSpec::Name(_)) => {
                 let filter = plugin.hold.filter(plugin.failure);
                 no_cells_in_a_plugins_row(filter.needs(), path)?;
-                Ok(Filtered::Built(filter))
+                Ok(Filtered::Built(filter, plugin.hold.observes()))
             }
             (Some(_), FilterSpec::Added { written, .. }) => Err(SpecError::BadField {
                 path: path(),
@@ -934,8 +934,9 @@ pub(super) fn check_profile(
     for (index, entry) in p.filter.iter().enumerate() {
         sent.touched = false;
         let filter = match filtered(entry, name, &at, index, from, settings, &mut sent)? {
-            Filtered::Built(filter) => {
-                sizes_sends |= sent.touched && filter.needs().prompt_size;
+            Filtered::Built(filter, observes) => {
+                sizes_sends |= (sent.touched || observes.intersects(EventSet::LEASE))
+                    && filter.needs().prompt_size;
                 filter
             }
             Filtered::Typed(stage) => {
@@ -956,14 +957,10 @@ pub(super) fn check_profile(
         sent.touched = false;
         let entry_at = At::new(format!("{}.score[{i}]", at.0));
         let stage = match scored(entry, name, &entry_at, from, settings, &mut sent)? {
-            Scored::Typed(stage) => {
-                sizes_sends |= matches!(&stage, ScoreStage::Bucket(_))
-                    || matches!(&stage, ScoreStage::LeastCost(p) if p.terms.contains_key("sent.tokens"));
-                stage
-            }
+            Scored::Typed(stage) => stage,
             Scored::Built(weighted) => {
                 sizes_sends |= (sent.touched
-                    || weighted.scorer.hears().intersects(EventSet::LEASE))
+                    || weighted.scorer.observes().intersects(EventSet::LEASE))
                     && weighted.scorer.needs().prompt_size;
                 depth.deepen(HashDepth::of(weighted.scorer.needs()), true);
                 scorers.push(weighted);
@@ -1013,6 +1010,8 @@ pub(super) fn check_profile(
             count,
             &stage_at,
         )?;
+        sizes_sends |= (sent.touched || scorer.observes().intersects(EventSet::LEASE))
+            && scorer.needs().prompt_size;
         let read = HashDepth::of_scorer(&stage, &view.boundaries, scorer.needs());
         depth.deepen(read, !matches!(stage, ScoreStage::PrefixAffinity(_)));
         scorers.push(WeightedScorer {
@@ -1022,8 +1021,8 @@ pub(super) fn check_profile(
     }
     sent.touched = false;
     let picker = picker_of(&p.pick, name, &at, from, settings, &mut sent)?;
-    sizes_sends |=
-        (sent.touched || picker.hears().intersects(EventSet::LEASE)) && picker.needs().prompt_size;
+    sizes_sends |= (sent.touched || picker.observes().intersects(EventSet::LEASE))
+        && picker.needs().prompt_size;
     let sent_read = sent.asked.is_some() || sent_by_load_limit;
     if let Some(ms) = p.sent_ttl_ms.filter(|_| !sent_read) {
         return Err(at.bad(

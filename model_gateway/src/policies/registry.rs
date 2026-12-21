@@ -1384,6 +1384,9 @@ impl PolicyRegistry {
     }
 
     fn refresh_text_needs(&self) {
+        #[cfg(test)]
+        let _one_at_a_time = tests::lock_text_needs_refresh(&self.text_needs_refresh);
+        #[cfg(not(test))]
         let _one_at_a_time = self.text_needs_refresh.lock();
         match self.engine() {
             Some(engine) => self.store_engine_text_needs(&engine.spec()),
@@ -1638,7 +1641,10 @@ impl LoadConsumer for PolicyRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::mpsc::SyncSender,
+        time::{Duration, Instant},
+    };
 
     use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
     use smg_grand_central::document::{AppliedSpec, Pairing, PolicySpec};
@@ -4764,6 +4770,22 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static PUT_PUSHED_BEFORE_APPLY: std::cell::RefCell<Option<BeforeApplyHook>> =
             const { std::cell::RefCell::new(None) };
+        static REFRESH_CONTENDED: std::cell::RefCell<Option<SyncSender<bool>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn lock_text_needs_refresh(lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
+        let notify = REFRESH_CONTENDED.with(|cell| cell.borrow_mut().take());
+        let Some(tx) = notify else {
+            return lock.lock();
+        };
+        if let Some(guard) = lock.try_lock() {
+            let _ = tx.send(false);
+            guard
+        } else {
+            let _ = tx.send(true);
+            lock.lock()
+        }
     }
 
     pub(super) fn on_put_pushed_step(engine: &InProcess, reg: &PolicyRegistry, after_apply: bool) {
@@ -4795,7 +4817,7 @@ mod tests {
 
     #[test]
     fn put_pushed_publishes_text_needs_before_apply_and_restores_on_stale() {
-        use std::{sync::Barrier, thread, time::Duration};
+        use std::{sync::mpsc, thread, time::Duration};
 
         use smg_grand_central::document::PolicySpec;
 
@@ -4973,17 +4995,21 @@ mod tests {
         let handle_hook = Arc::clone(&handle_slot);
         PUT_PUSHED_BEFORE_APPLY.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move |_engine, reg| {
-                let started = Arc::new(Barrier::new(2));
-                let started_bg = Arc::clone(&started);
+                let (tx, rx) = mpsc::sync_channel::<bool>(1);
                 let reg_bg = reg.clone();
                 let done_bg = Arc::clone(&clear_done_hook);
                 let handle = thread::spawn(move || {
-                    started_bg.wait();
+                    REFRESH_CONTENDED.with(|cell| *cell.borrow_mut() = Some(tx));
                     reg_bg.clear();
                     done_bg.store(true, Ordering::Release);
                 });
-                started.wait();
-                thread::sleep(Duration::from_millis(10));
+                let contended = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("refresh_text_needs must reach text_needs_refresh before apply");
+                assert!(
+                    contended,
+                    "concurrent refresh via clear() must encounter the held text_needs_refresh mutex"
+                );
                 assert!(
                     !clear_done_hook.load(Ordering::Acquire),
                     "concurrent refresh via clear() must wait until put_pushed finishes engine.apply"

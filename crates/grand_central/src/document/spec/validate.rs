@@ -570,7 +570,7 @@ fn check_plugins<'a>(
             let reason = "a scorer's plugin scores flat when it fails; `closed` holds for a filter or a picker";
             return Err(refused(".failure", reason));
         }
-        if hold.listens() && !(scores || picks) {
+        if !hold.observes().is_empty() && !(scores || picks) {
             let reason = "the plugin hears lifecycle events, and this spec names it under `filter` alone, where it is told none";
             return Err(refused("", reason));
         }

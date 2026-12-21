@@ -58,6 +58,11 @@ pub trait Lifecycle: Send + Sync {
         }
     }
 
+    /// Events this stage or a shared plugin behind it observes, regardless of forwarding ownership.
+    fn observes(&self) -> EventSet {
+        self.hears()
+    }
+
     /// A part later builds share, as a plugin's stage shares its plugin: it hears the rest of a
     /// lease issued under an earlier build, of which a stage built anew hears nothing.
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {
@@ -106,6 +111,10 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
 
     fn hears(&self) -> EventSet {
         (**self).hears()
+    }
+
+    fn observes(&self) -> EventSet {
+        (**self).observes()
     }
 
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {

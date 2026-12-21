@@ -83,6 +83,7 @@ impl BoundPlugin for Quiet {
 #[derive(Debug, Default)]
 struct Told {
     observes: EventSet,
+    needs: Needs,
     observer_taken: AtomicBool,
     told: [AtomicU32; 6],
     bound: Mutex<Vec<Stage>>,
@@ -90,8 +91,13 @@ struct Told {
 
 impl Told {
     fn listing(observes: EventSet) -> Arc<Self> {
+        Self::listing_with(observes, Needs::default())
+    }
+
+    fn listing_with(observes: EventSet, needs: Needs) -> Arc<Self> {
         Arc::new(Self {
             observes,
+            needs,
             ..Self::default()
         })
     }
@@ -136,7 +142,7 @@ impl BoundPlugin for Told {
     }
 
     fn needs(&self) -> Needs {
-        Needs::default()
+        self.needs
     }
 
     fn observes(&self) -> EventSet {
@@ -1285,4 +1291,189 @@ fn a_fallback_whose_answer_panics_leaves_the_lifecycle_unclaimed() {
     assert!(admitted.is_err(), "the name check runs the factory");
     let free = catalog.scorer("told", factory(false));
     assert!(free.is_ok(), "the name stays free");
+}
+
+#[test]
+fn shared_plugin_sizes_prefill_sends_regardless_of_profile_order() {
+    let sized = Needs {
+        prompt_size: true,
+        ..Needs::default()
+    };
+    let issued = EventSet::of([EventKind::Issued]);
+    let signal = EventSet::of([EventKind::Signal]);
+
+    let shared = Told::listing_with(issued, sized);
+    let first = PluginScorer::new(Arc::clone(&shared), None);
+    let second = PluginPicker::new(Arc::clone(&shared), None);
+    assert_eq!(first.hears(), issued);
+    assert_eq!(second.hears(), EventSet::NONE);
+    assert_eq!(first.observes(), issued);
+    assert_eq!(second.observes(), issued);
+
+    let via_plugin = |observes: EventSet, needs: Needs, json: &str| {
+        let mut catalog = StageRegistry::builtin();
+        let loaded = Arc::new(Loads(Told::listing_with(observes, needs)));
+        catalog.plugin(&loaded).expect("a free name");
+        let document: PolicySpec = serde_json::from_str(json).expect("valid policy spec");
+        document
+            .validate_in(&catalog, &[])
+            .expect("spec validates")
+            .sizes_prefill_sends()
+    };
+
+    for (prefill, decode) in [("a_prefill", "z_decode"), ("z_prefill", "a_decode")] {
+        let scorer_json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plugins":{{"told":{{}}}},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy"],"score":["told"],"pick":"best"}},
+                    "{decode}":{{"filter":["healthy"],"score":["told"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        assert!(
+            via_plugin(issued, sized, &scorer_json),
+            "shared plugin scorer ({prefill}, {decode}) must size prefill sends"
+        );
+        assert!(
+            !via_plugin(signal, sized, &scorer_json),
+            "signal-only plugin scorer ({prefill}, {decode}) must not size prefill sends"
+        );
+        assert!(
+            !via_plugin(issued, Needs::default(), &scorer_json),
+            "unsized plugin scorer ({prefill}, {decode}) must not size prefill sends"
+        );
+    }
+
+    for (prefill, decode) in [("a_prefill", "z_decode"), ("z_prefill", "a_decode")] {
+        let picker_json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plugins":{{"told":{{}}}},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy"],"pick":"told"}},
+                    "{decode}":{{"filter":["healthy"],"pick":"told"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        assert!(
+            via_plugin(issued, sized, &picker_json),
+            "shared plugin picker ({prefill}, {decode}) must size prefill sends"
+        );
+        assert!(
+            !via_plugin(signal, sized, &picker_json),
+            "signal-only plugin picker ({prefill}, {decode}) must not size prefill sends"
+        );
+
+        let filter_and_scorer_json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plugins":{{"told":{{}}}},
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy","told"],"pick":"round-robin"}},
+                    "{decode}":{{"filter":["healthy"],"score":["told"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        assert!(
+            via_plugin(issued, sized, &filter_and_scorer_json),
+            "shared plugin filter+scorer ({prefill}, {decode}) must size prefill sends"
+        );
+        assert!(
+            !via_plugin(signal, sized, &filter_and_scorer_json),
+            "signal-only plugin filter+scorer ({prefill}, {decode}) must not size prefill sends"
+        );
+
+        // Direct PluginScorer / PluginPicker registration sharing one BoundPlugin across profiles.
+        let direct_scorer_json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy"],"score":["told"],"pick":"best"}},
+                    "{decode}":{{"filter":["healthy"],"score":["told"],"pick":"best"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let shared = Told::listing_with(issued, sized);
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .scorer("told", {
+                let shared = Arc::clone(&shared);
+                move || Box::new(PluginScorer::new(Arc::clone(&shared), None))
+            })
+            .expect("a free name");
+        let document: PolicySpec =
+            serde_json::from_str(&direct_scorer_json).expect("valid policy spec");
+        assert!(
+            document
+                .validate_in(&catalog, &[])
+                .expect("spec validates")
+                .sizes_prefill_sends(),
+            "direct shared PluginScorer ({prefill}, {decode}) must size prefill sends"
+        );
+
+        let direct_picker_json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "{prefill}":{{"filter":["healthy"],"pick":"told"}},
+                    "{decode}":{{"filter":["healthy"],"pick":"told"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"{prefill}","decode":"{decode}"}}}},
+                    {{"match":{{"model":"*"}},"profile":"plain"}}
+                ]}}"#
+        );
+        let shared = Told::listing_with(issued, sized);
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .picker("told", {
+                let shared = Arc::clone(&shared);
+                move || Box::new(PluginPicker::new(Arc::clone(&shared), None))
+            })
+            .expect("a free name");
+        let document: PolicySpec =
+            serde_json::from_str(&direct_picker_json).expect("valid policy spec");
+        assert!(
+            document
+                .validate_in(&catalog, &[])
+                .expect("spec validates")
+                .sizes_prefill_sends(),
+            "direct shared PluginPicker ({prefill}, {decode}) must size prefill sends"
+        );
+    }
+
+    let decode_only_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "plugins":{"told":{}},
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{
+            "a_decode":{"filter":["healthy"],"score":["told"],"pick":"best"},
+            "z_prefill":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[
+            {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"z_prefill","decode":"a_decode"}},
+            {"match":{"model":"*"},"profile":"z_prefill"}
+        ]}"#;
+    assert!(
+        !via_plugin(issued, sized, decode_only_json),
+        "decode-only plugin must not size prefill sends"
+    );
 }
