@@ -13,6 +13,7 @@ mod kimi_endless;
 mod messages;
 mod models;
 mod provider_ext;
+mod rerank;
 mod responses;
 mod sampling_params;
 mod systemone;
