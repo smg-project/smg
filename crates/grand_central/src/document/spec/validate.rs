@@ -1590,11 +1590,11 @@ const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
     "a picker that places by the sessions rule on a side the rule's `sides` leaves out";
 
 impl PolicySpec {
-    /// Whether any binding can reach `name`, directly, as a shadow or canary, or through
-    /// `override: allowed`; an empty bindings list reaches every profile.
-    #[must_use]
-    pub fn reaches_profile(&self, name: &str) -> bool {
-        self.bindings.is_empty() || Reached::by(&self.bindings).takes(name)
+    /// Predicate for whether any binding can reach a profile name, directly, as a shadow or
+    /// canary, or through `override: allowed`; an empty bindings list reaches every profile.
+    pub fn reached_profiles(&self) -> impl Fn(&str) -> bool + '_ {
+        let reached = (!self.bindings.is_empty()).then(|| Reached::by(&self.bindings));
+        move |name| reached.as_ref().is_none_or(|r| r.takes(name))
     }
 
     /// Validate the document and build the engine; the needs summary comes with it.
@@ -1685,7 +1685,7 @@ impl PolicySpec {
         let mut holders = Vec::new();
         let mut rings = Vec::new();
         let mut plain = Vec::new();
-        let reached = matches_requests.then(|| Reached::by(&self.bindings));
+        let mut reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
         for (name, profile) in &self.profiles {
             let (built, by_key, asked) = check_profile(
@@ -1738,9 +1738,10 @@ impl PolicySpec {
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         if !host.answers_refusal_blocks {
+            let b = &self.bindings;
             for (name, profile) in &self.profiles {
                 if let Some(path) = capacity_written_at(profile, name) {
-                    if self.reaches_profile(name) {
+                    if b.is_empty() || reached.get_or_insert_with(|| Reached::by(b)).takes(name) {
                         deferred.note(path, BLOCK_WITH_NO_ANSWER);
                     }
                 }

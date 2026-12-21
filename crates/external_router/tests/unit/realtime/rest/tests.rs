@@ -91,7 +91,7 @@ async fn realtime_refused_selection_classifies_overload_shed_by_code_not_status(
     for status in [StatusCode::NOT_FOUND, StatusCode::NOT_IMPLEMENTED] {
         let refusal = crate::error::create_error(
             status,
-            "worker_overload_protection_shed",
+            crate::error::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
             "All workers for model 'realtime-model' are overloaded",
         );
         let response = forward_realtime_rest(

@@ -30,6 +30,7 @@ pub const HEADER_X_SMG_ERROR_CODE: &str = "X-SMG-Error-Code";
 pub const POLICY_RATE_LIMIT_CODE: &str = "policy_rate_limit_exceeded";
 pub const HOLD_FULL_CODE: &str = "policy_hold_full";
 pub const HOLD_TIMEOUT_CODE: &str = "policy_hold_timeout";
+pub const WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE: &str = "worker_overload_protection_shed";
 
 /// Policy admission codes stay the same when a refusal block changes the status.
 pub fn is_admission_refusal(code: &str) -> bool {

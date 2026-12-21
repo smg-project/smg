@@ -13,8 +13,6 @@ use crate::{
     metrics::{error_reason_for_refused_selection, metrics_labels, Metrics},
 };
 
-const WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE: &str = "worker_overload_protection_shed";
-
 /// Each router passes its own labels: the HTTP router's local workers are `regular`, not
 /// `external`.
 #[derive(Clone, Copy)]
@@ -49,7 +47,7 @@ impl RealtimeLabels {
                 metrics_labels::ERROR_RATE_LIMIT,
                 metrics_labels::REASON_OVERLOAD_SHED,
             )
-        } else if code == WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE {
+        } else if code == crate::error::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE {
             (
                 metrics_labels::ERROR_UNAVAILABLE,
                 metrics_labels::REASON_OVERLOAD_SHED,

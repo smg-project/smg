@@ -358,21 +358,20 @@ impl RouterConfig {
                 return Err(conflict("scheduler", header));
             }
         }
-        for (name, profile) in document
-            .profiles
-            .iter()
-            .filter(|(n, _)| document.reaches_profile(n))
-        {
+        let mut reached = None;
+        for (name, profile) in &document.profiles {
             for (index, filter) in profile.filter.iter().enumerate() {
                 if let FilterSpec::Params(FilterStage::HasCapacity(p)) = filter {
                     if let Some(header) = reserved(&p.refusal) {
-                        return Err(SpecError::BadField {
-                            path: format!(
-                                "profiles.{name}.filter[{index}].has-capacity.refusal.headers"
-                            ),
-                            value: header.to_owned(),
-                            reason: RESERVED,
-                        });
+                        if reached.get_or_insert_with(|| document.reached_profiles())(name) {
+                            return Err(SpecError::BadField {
+                                path: format!(
+                                    "profiles.{name}.filter[{index}].has-capacity.refusal.headers"
+                                ),
+                                value: header.to_owned(),
+                                reason: RESERVED,
+                            });
+                        }
                     }
                 }
             }

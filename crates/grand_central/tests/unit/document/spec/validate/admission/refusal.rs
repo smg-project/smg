@@ -329,3 +329,48 @@ fn has_capacity_refusal_validates_bounds_agreement_and_host_support() {
         }
     }
 }
+
+#[test]
+fn reached_profiles_covers_direct_shadow_canary_override_and_empty_bindings() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "direct": { "pick": "round-robin" },
+            "shadowed": { "pick": "round-robin" },
+            "canaried": { "pick": "round-robin" },
+            "unused": { "pick": "round-robin" }
+        },
+        "bindings": [{
+            "profile": "direct",
+            "shadow": "shadowed",
+            "canary": { "profile": "canaried", "percent": 10 }
+        }]
+    }))
+    .expect("spec parses");
+    let reached = spec.reached_profiles();
+    assert!(reached("direct"));
+    assert!(reached("shadowed"));
+    assert!(reached("canaried"));
+    assert!(!reached("unused"));
+
+    let empty: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "only": { "pick": "round-robin" } }
+    }))
+    .expect("spec parses");
+    assert!(empty.reached_profiles()("only"));
+
+    let with_override: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "direct": { "pick": "round-robin" },
+            "alt": { "pick": "round-robin" }
+        },
+        "bindings": [{ "profile": "direct", "override": "allowed" }]
+    }))
+    .expect("spec parses");
+    assert!(with_override.reached_profiles()("alt"));
+}

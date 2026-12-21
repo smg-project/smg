@@ -36,8 +36,7 @@ use crate::{
 static SHED_RETRY_AFTER_SECS: AtomicU64 = AtomicU64::new(10);
 
 /// Client-visible, gateway-owned code for a worker-overload-protection shed.
-pub(crate) const WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE: &str =
-    "worker_overload_protection_shed";
+pub(crate) use smg_external_router::error::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE;
 
 /// Sets the Retry-After seconds that shed responses advertise, raised to at least 1.
 pub fn set_shed_retry_after_secs(secs: u64) {
