@@ -54,6 +54,7 @@ impl Turned {
     #[cfg(feature = "controller")]
     pub(crate) fn tell(&self, id: u64) {
         self.list((Instant::now(), Reverse(0), id));
+        self.wake.notify_one();
     }
 
     pub(crate) fn take(&self) -> Vec<u64> {

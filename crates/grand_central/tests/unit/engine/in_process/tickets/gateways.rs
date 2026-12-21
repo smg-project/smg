@@ -349,3 +349,65 @@ fn a_take_with_no_lease_named_takes_no_lock() {
     assert_eq!(turned.take_named(), [41], "a lease named is taken");
     assert_eq!(taken_under_the_lock(&turned), none, "the word is clear");
 }
+
+#[test]
+fn a_turned_waker_runs_after_the_file_lock_is_released() {
+    use std::{
+        pin::pin,
+        task::{Context, Wake, Waker},
+    };
+
+    struct CheckUnlocked {
+        tickets: Arc<Tickets>,
+        woke: AtomicBool,
+        unlocked: AtomicBool,
+    }
+
+    impl Wake for CheckUnlocked {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            self.unlocked
+                .store(self.tickets.file.0.try_lock().is_some(), Ordering::SeqCst);
+        }
+    }
+
+    let tickets = Arc::new(Tickets::default());
+    let (spec, now) = (Spec::of(0), Instant::now());
+    let north = GatewayId(7);
+    let _id = held(tickets.admit(
+        &Asked {
+            gateway: north,
+            ..asked(-100, 1)
+        },
+        spec.pool(),
+        &spec,
+        now,
+    ));
+    let turns = tickets.turned_of(north);
+    let check = Arc::new(CheckUnlocked {
+        tickets: Arc::clone(&tickets),
+        woke: AtomicBool::new(false),
+        unlocked: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&check));
+    let mut cx = Context::from_waker(&waker);
+    let mut told = pin!(turns.told());
+    assert!(told.as_mut().poll(&mut cx).is_pending());
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert!(check.woke.load(Ordering::SeqCst));
+    assert!(check.unlocked.load(Ordering::SeqCst));
+
+    check.woke.store(false, Ordering::SeqCst);
+    check.unlocked.store(false, Ordering::SeqCst);
+    let mut told_again = pin!(turns.told());
+    assert!(told_again.as_mut().poll(&mut cx).is_pending());
+    let _ = tickets.turned_of(north);
+    assert!(check.woke.load(Ordering::SeqCst));
+    assert!(check.unlocked.load(Ordering::SeqCst));
+}

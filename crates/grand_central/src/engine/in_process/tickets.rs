@@ -6,7 +6,7 @@ use std::{
     cmp::Reverse,
     collections::BTreeSet,
     future::Future,
-    ops::Deref,
+    ops::{Deref, DerefMut},
     sync::{
         atomic::{fence, AtomicBool, AtomicU32, Ordering},
         Arc,
@@ -482,22 +482,16 @@ pub(crate) struct Waiter {
 }
 
 impl Waiter {
-    fn end(&self, word: u32) {
+    fn mark(&self, word: u32) {
         self.end.store(word, Ordering::Release);
-        // A notification sent before the host's first poll keeps its permit.
-        self.wake.notify_one();
     }
 
     #[cfg(feature = "follower")]
-    fn close(&self) -> bool {
+    fn mark_closed(&self) -> bool {
         let word = CLOSED | u32::from(self.hint()) << 8;
-        let waited = self
-            .end
-            .compare_exchange(0, word, Ordering::AcqRel, Ordering::Acquire);
-        if waited.is_ok() {
-            self.wake.notify_one();
-        }
-        waited.is_ok()
+        self.end
+            .compare_exchange(0, word, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     fn take(&self) {
@@ -568,8 +562,6 @@ const NAMED_MOST: usize = 1_024;
 impl Turned {
     fn list(&self, place: Place) {
         self.tickets.lock().insert(place);
-        // A notification while no session waits keeps its permit.
-        self.wake.notify_one();
     }
 
     #[cfg(feature = "controller")]
@@ -615,12 +607,10 @@ impl Turned {
     }
 
     #[cfg(any(test, feature = "controller"))]
-    fn also(&self, standing: impl IntoIterator<Item = Place>) {
+    fn also(&self, standing: impl IntoIterator<Item = Place>) -> bool {
         let mut listed = self.tickets.lock();
         listed.extend(standing);
-        if !listed.is_empty() {
-            self.wake.notify_one();
-        }
+        !listed.is_empty()
     }
 
     fn left(&self, place: Place) {
@@ -630,6 +620,112 @@ impl Turned {
     #[cfg(feature = "controller")]
     pub(crate) fn again(&self) {
         self.wake.notify_one();
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) enum Wakes {
+    #[default]
+    None,
+    Waiter(Arc<Waiter>),
+    Turned(Arc<Turned>),
+    Many(Vec<Self>),
+}
+
+impl Wakes {
+    #[cold]
+    #[inline(never)]
+    fn push(&mut self, next: Self) {
+        match self {
+            Self::None => *self = next,
+            Self::Many(list) => list.push(next),
+            slot => *slot = Self::Many(vec![std::mem::take(slot), next]),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_cold(&mut self) {
+        match self {
+            Self::None => {}
+            Self::Waiter(waiter) => waiter.wake.notify_one(),
+            Self::Turned(turned) => turned.wake.notify_one(),
+            Self::Many(list) => drop(std::mem::take(list)),
+        }
+    }
+}
+
+impl Drop for Wakes {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if !matches!(self, Self::None) {
+            self.notify_cold();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Told {
+    gateways: FxHashMap<GatewayId, Arc<Turned>>,
+    wakes: Wakes,
+}
+
+impl Deref for Told {
+    type Target = FxHashMap<GatewayId, Arc<Turned>>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.gateways
+    }
+}
+
+impl DerefMut for Told {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.gateways
+    }
+}
+
+#[derive(Debug, Default)]
+struct FileMutex(Mutex<File>);
+
+impl FileMutex {
+    #[inline(always)]
+    fn lock(&self) -> FileLock<'_> {
+        FileLock(self.0.lock(), Wakes::None)
+    }
+}
+
+/// Releases `File` before dropping `Wakes` so wakers never execute under `Tickets::file`.
+#[derive(Debug)]
+struct FileLock<'a>(MutexGuard<'a, File>, Wakes);
+
+impl FileLock<'_> {
+    fn into_wakes(mut self) -> Wakes {
+        std::mem::take(&mut self.0.turned.wakes)
+    }
+}
+
+impl Deref for FileLock<'_> {
+    type Target = File;
+    #[inline(always)]
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl DerefMut for FileLock<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for FileLock<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if !matches!(self.0.turned.wakes, Wakes::None) {
+            self.1 = std::mem::take(&mut self.0.turned.wakes);
+        }
     }
 }
 
@@ -722,7 +818,7 @@ struct Ticket {
 impl Ticket {
     fn turn(&mut self, now: Instant, booked: TurnBooking) {
         self.stands = Stands::Turned(now, booked);
-        self.waiter.end(NOW);
+        self.waiter.mark(NOW);
     }
 
     fn booked_room(&self) -> Option<u64> {
@@ -855,7 +951,7 @@ struct File {
     base: u64,
     tickets: FxHashMap<u64, Ticket>,
     held: FxHashMap<Arc<str>, Held>,
-    turned: FxHashMap<GatewayId, Arc<Turned>>,
+    turned: Told,
     spare_waiters: SpareWaiters,
     charged_here: ChargedHere,
     led: u64,
@@ -894,7 +990,7 @@ impl File {
 
     fn wake_order(
         tickets: &mut FxHashMap<u64, Ticket>,
-        told: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        told: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         ages: bool,
@@ -944,7 +1040,7 @@ impl File {
     #[inline(never)]
     fn turns_aside(
         tickets: &mut FxHashMap<u64, Ticket>,
-        told: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        told: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         (unstaffed, unlisted): (bool, bool),
@@ -981,7 +1077,7 @@ impl File {
     #[inline(never)]
     fn starved<const TURN: bool>(
         tickets: &mut FxHashMap<u64, Ticket>,
-        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        turned: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
@@ -1236,7 +1332,7 @@ impl File {
     #[inline(never)]
     fn fits_ahead(
         tickets: &mut FxHashMap<u64, Ticket>,
-        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        turned: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
@@ -1265,7 +1361,7 @@ impl File {
     #[inline(never)]
     fn turns_ahead(
         tickets: &mut FxHashMap<u64, Ticket>,
-        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        turned: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
@@ -1308,7 +1404,7 @@ impl File {
     #[inline(never)]
     fn chosen(
         tickets: &mut FxHashMap<u64, Ticket>,
-        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        turned: &mut Told,
         waiting: (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
@@ -1337,7 +1433,7 @@ impl File {
     #[inline(never)]
     fn pass_by_size(
         tickets: &mut FxHashMap<u64, Ticket>,
-        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        turned: &mut Told,
         waiting: (&mut Order, &mut u32),
         room: &dyn Room,
         asks: Asks,
@@ -1351,7 +1447,7 @@ impl File {
     #[inline(always)]
     fn pass<C: Chooses>(
         tickets: &mut FxHashMap<u64, Ticket>,
-        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        turned: &mut Told,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         asks: Asks,
@@ -1476,20 +1572,17 @@ impl File {
     }
 
     #[inline(always)]
-    fn tell(turned: &mut FxHashMap<GatewayId, Arc<Turned>>, ticket: &Ticket, id: u64) {
+    fn tell(turned: &mut Told, ticket: &Ticket, id: u64) {
+        if Arc::strong_count(&ticket.waiter) > 1 {
+            turned.wakes.push(Wakes::Waiter(Arc::clone(&ticket.waiter)));
+        }
         if ticket.gateway != GatewayId::LOCAL {
             if let Some(place) = ticket.place(id) {
-                turned.entry(ticket.gateway).or_default().list(place);
+                let list = turned.gateways.entry(ticket.gateway).or_default();
+                list.list(place);
+                turned.wakes.push(Wakes::Turned(Arc::clone(list)));
             }
         }
-    }
-
-    #[cfg(feature = "controller")]
-    #[cold]
-    #[inline(never)]
-    fn name_out(&self, gateway: GatewayId, lease: u64) -> bool {
-        let turned = self.turned.get(&gateway);
-        turned.is_some_and(|turned| turned.name(lease))
     }
 
     fn leave(&mut self, id: u64) -> Option<(Ticket, bool)> {
@@ -1651,7 +1744,7 @@ impl File {
         rooms: &'a R,
         mut each: impl FnMut(
             &mut FxHashMap<u64, Ticket>,
-            &mut FxHashMap<GatewayId, Arc<Turned>>,
+            &mut Told,
             (&mut Order, &mut u32),
             Option<R::Room<'a>>,
         ),
@@ -1774,7 +1867,7 @@ impl Tries {
 
 #[derive(Debug, Default)]
 pub(crate) struct Tickets {
-    file: Mutex<File>,
+    file: FileMutex,
     #[cfg(feature = "follower")]
     asked: asked::AskedTickets,
     #[cfg(feature = "controller")]
@@ -1782,7 +1875,7 @@ pub(crate) struct Tickets {
 }
 
 #[derive(Debug)]
-pub(crate) struct Pushing<'a>(MutexGuard<'a, File>);
+pub(crate) struct Pushing<'a>(FileLock<'a>);
 
 impl Pushing<'_> {
     pub(crate) fn tells(&self, rooms: &impl Rooms) {
@@ -1797,8 +1890,9 @@ impl Pushing<'_> {
         }
     }
 
-    pub(crate) fn applied(mut self, rooms: &impl Rooms, now: Instant) {
+    pub(crate) fn applied(mut self, rooms: &impl Rooms, now: Instant) -> Wakes {
         Tickets::applied(&mut self.0, rooms, now);
+        self.0.into_wakes()
     }
 }
 
@@ -1814,7 +1908,7 @@ impl Tickets {
             ..File::default()
         };
         Self {
-            file: Mutex::new(file),
+            file: FileMutex(Mutex::new(file)),
             #[cfg(feature = "follower")]
             asked: asked::AskedTickets::default(),
             #[cfg(feature = "controller")]
@@ -2199,7 +2293,7 @@ impl Tickets {
     )]
     fn sought_behind<R: Room>(
         &self,
-        mut locked: MutexGuard<'_, File>,
+        mut locked: FileLock<'_>,
         asked: &Asked<'_>,
         room: &dyn Room,
         lent: u64,
@@ -2271,7 +2365,8 @@ impl Tickets {
                 PutOut::Evicted(_) => {
                     #[cfg(feature = "controller")]
                     if let Some((gateway, lease)) = put_out::take_named() {
-                        if !self.file.lock().name_out(gateway, lease) {
+                        let turned = self.file.lock().turned.get(&gateway).cloned();
+                        if !turned.is_some_and(|turned| turned.name(lease)) {
                             self.tries.untold();
                         }
                     }
@@ -2323,11 +2418,11 @@ impl Tickets {
         (model, pools): (&str, u8),
         rooms: &'a R,
         now: Instant,
-    ) -> (bool, Option<DeferredSeek<R::Room<'a>>>) {
+    ) -> (bool, Option<DeferredSeek<R::Room<'a>>>, Wakes) {
         let mut file = self.file.lock();
         let lent = rooms.room(room.name(), model, pools);
         let Some(lent) = lent.filter(|lent| lent.number() == room.number()) else {
-            return (true, None);
+            return (true, None, Wakes::default());
         };
         rooms.refresh_unobservable(&lent);
         let handed = Handed {
@@ -2339,7 +2434,7 @@ impl Tickets {
         let deferred = file
             .deferred_for(room.name(), model, &lent, rooms.number(), now)
             .map(|id| DeferredSeek(id, rooms.number(), lent));
-        (!handed.left.get(), deferred)
+        (!handed.left.get(), deferred, file.into_wakes())
     }
 
     #[cold]
@@ -2446,6 +2541,7 @@ impl Tickets {
                     }
                     if ticket.stands == Stands::Waiting {
                         ticket.turn(now, TurnBooking::None);
+                        File::tell(&mut file.turned, ticket, id);
                         if let Some(held) = file.held.get_mut(admission) {
                             if let Some(order) = held.orders.get_mut(back.model) {
                                 order.leave(&(Reverse(ticket.band), id), ticket);
@@ -2736,7 +2832,9 @@ impl Tickets {
             let own = theirs && ticket.gateway == gateway;
             ticket.place(id).filter(|_| own)
         };
-        turned.also(file.tickets.iter().filter_map(stands));
+        if turned.also(file.tickets.iter().filter_map(stands)) {
+            file.turned.wakes.push(Wakes::Turned(Arc::clone(&turned)));
+        }
         turned
     }
 
@@ -2842,7 +2940,12 @@ impl Tickets {
                 let terms = room.map_or(ticket.waiter.terms, |room| room.terms());
                 let hint = u32::from(terms.hint(ticket.waiter.seed));
                 ticket.stands = Stands::Closed;
-                ticket.waiter.end(CLOSED | hint << 8);
+                ticket.waiter.mark(CLOSED | hint << 8);
+                if Arc::strong_count(&ticket.waiter) > 1 {
+                    file.turned
+                        .wakes
+                        .push(Wakes::Waiter(Arc::clone(&ticket.waiter)));
+                }
                 ended += 1;
             }
         }
