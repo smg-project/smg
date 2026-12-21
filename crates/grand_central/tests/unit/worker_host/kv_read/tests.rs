@@ -500,6 +500,7 @@ fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
     index.deepest_into(&[11, 22, 33], 4, &mask_of(&nums), 0, &mut |_| 0, &mut kept);
     assert!(kept.is_empty());
 
+    let departed = *nums.last().expect("last worker number");
     let reused_before = index.numbers_reused();
     bed.leaves(*rows.last().expect("last row"));
     let fresh_row = bed.row("http://replacement:8000", MODEL);
@@ -507,6 +508,133 @@ fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
     let fresh = index
         .worker_number("http://replacement:8000")
         .expect("replacement number");
-    assert!(fresh < 1_024);
-    assert!(index.numbers_reused() > reused_before);
+    assert_eq!(fresh, departed);
+    assert_eq!(index.numbers_reused(), reused_before + 1);
+    index.deepest_into(&[11, 22], 4, &mask_of(&[fresh]), 4, &mut |_| 0, &mut kept);
+    assert_eq!(kept, [(fresh, 1)]);
+    let peer = nums
+        .iter()
+        .copied()
+        .find(|&id| id != fresh && id % 128 == fresh % 128)
+        .expect("same local id on another shard");
+    assert_ne!(peer / 128, fresh / 128);
+    index.deepest_into(&[11, 22], 4, &mask_of(&[peer]), 4, &mut |_| 0, &mut kept);
+    assert_eq!(kept, [(peer, 2)]);
+}
+
+#[test]
+fn cross_shard_handoff_keeps_holds_a_block_true() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    use kv_index::SequenceHash;
+    use smg_worker::kv_events::port::BatchFacts;
+
+    let bed = Bed::new();
+    let rows: Vec<_> = (0..9usize)
+        .map(|at| bed.row(&format!("http://h{at}:8000"), MODEL))
+        .collect();
+    let index = bed.index();
+    let n0 = index.worker_number("http://h0:8000").expect("shard 0");
+    let n8 = index.worker_number("http://h8:8000").expect("shard 1");
+    assert!(n0 < 128 && (128..256).contains(&n8));
+    assert!(!index.holds_a_block());
+
+    let remove_one = |row: WorkerId, seq: u64, stored_seq: u64, content: u64| {
+        let facts = BatchFacts {
+            sequence: seq,
+            ..BatchFacts::default()
+        };
+        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
+            let mut map = std::mem::take(lane.map());
+            lane.removed(&[SequenceHash(1_000 * stored_seq + content)], &mut map);
+            *lane.map() = map;
+        });
+        assert_eq!(outcome, BatchOutcome::Applied);
+    };
+    let clear_lane = |row: WorkerId, seq: u64| {
+        let facts = BatchFacts {
+            sequence: seq,
+            ..BatchFacts::default()
+        };
+        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
+            let mut map = std::mem::take(lane.map());
+            lane.cleared(&mut map);
+            *lane.map() = map;
+        });
+        assert_eq!(outcome, BatchOutcome::Applied);
+    };
+
+    assert_eq!(
+        stored_chain(&bed.tables, rows[0], 1, &[11, 22]),
+        BatchOutcome::Applied
+    );
+    assert!(index.holds_a_block());
+    assert_eq!(
+        stored_chain(&bed.tables, rows[0], 2, &[33]),
+        BatchOutcome::Applied
+    );
+    assert!(index.holds_a_block());
+    remove_one(rows[0], 3, 1, 22);
+    assert!(index.holds_a_block());
+    remove_one(rows[0], 4, 2, 33);
+    assert!(index.holds_a_block());
+
+    let started = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let (mut seq0, mut seq8) = (4u64, 0u64);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            started.wait();
+            loop {
+                assert!(index.holds_a_block());
+                reads.fetch_add(1, Ordering::Relaxed);
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        started.wait();
+        for _ in 0..500 {
+            seq8 += 1;
+            assert_eq!(
+                stored_chain(&bed.tables, rows[8], seq8, &[44]),
+                BatchOutcome::Applied
+            );
+            seq0 += 1;
+            clear_lane(rows[0], seq0);
+
+            seq0 += 1;
+            assert_eq!(
+                stored_chain(&bed.tables, rows[0], seq0, &[11]),
+                BatchOutcome::Applied
+            );
+            seq8 += 1;
+            remove_one(rows[8], seq8, seq8 - 1, 44);
+        }
+        done.store(true, Ordering::Release);
+    });
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    assert!(index.holds_a_block());
+
+    seq0 += 1;
+    remove_one(rows[0], seq0, seq0 - 1, 11);
+    assert!(!index.holds_a_block());
+    seq0 += 1;
+    remove_one(rows[0], seq0, 99, 99);
+    assert!(!index.holds_a_block());
+    bed.leaves(rows[1]);
+    assert!(!index.holds_a_block());
+
+    seq8 += 1;
+    assert_eq!(
+        stored_chain(&bed.tables, rows[8], seq8, &[55]),
+        BatchOutcome::Applied
+    );
+    assert!(index.holds_a_block());
+    bed.leaves(rows[8]);
+    assert!(!index.holds_a_block());
 }

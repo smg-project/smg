@@ -69,6 +69,7 @@ fn pick_shard(live: &[u64; INDEX_WORKERS / 64]) -> Option<usize> {
 struct DenseSharded {
     index: ShardedChainIndex,
     live: Mutex<[u64; INDEX_WORKERS / 64]>,
+    nonempty_workers: AtomicU32,
 }
 
 impl DenseSharded {
@@ -84,6 +85,19 @@ impl DenseSharded {
         Some(dense)
     }
 
+    fn track_blocks<R>(&self, worker: u32, op: impl FnOnce(u32) -> R) -> Option<R> {
+        let id = to_sharded(worker)?;
+        let had = self.index.worker_block_count(id) != 0;
+        let out = op(id);
+        let has = self.index.worker_block_count(id) != 0;
+        if !had && has {
+            self.nonempty_workers.fetch_add(1, Ordering::Release);
+        } else if had && !has {
+            self.nonempty_workers.fetch_sub(1, Ordering::Release);
+        }
+        Some(out)
+    }
+
     fn apply_stored(
         &self,
         worker: u32,
@@ -91,20 +105,18 @@ impl DenseSharded {
         parent: Option<SequenceHash>,
         map: &mut ChainBlockMap,
     ) -> Result<(), ApplyError> {
-        let id = to_sharded(worker).ok_or(ApplyError::WorkerNotTracked)?;
-        self.index.apply_stored(id, blocks, parent, map)
+        self.track_blocks(worker, |id| {
+            self.index.apply_stored(id, blocks, parent, map)
+        })
+        .unwrap_or(Err(ApplyError::WorkerNotTracked))
     }
 
     fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        if let Some(id) = to_sharded(worker) {
-            self.index.apply_removed(id, hashes, map);
-        }
+        self.track_blocks(worker, |id| self.index.apply_removed(id, hashes, map));
     }
 
     fn apply_cleared(&self, worker: u32, map: &mut ChainBlockMap) {
-        if let Some(id) = to_sharded(worker) {
-            self.index.apply_cleared(id, map);
-        }
+        self.track_blocks(worker, |id| self.index.apply_cleared(id, map));
     }
 
     fn remove_worker(&self, worker: u32, mut map: ChainBlockMap) {
@@ -112,7 +124,7 @@ impl DenseSharded {
             return;
         };
         // Cleared ahead of `live` so bulk block removal never holds the leaf lock.
-        self.index.apply_cleared(id, &mut map);
+        self.apply_cleared(worker, &mut map);
         let mut live = self.live.lock();
         self.index.remove_worker(id, map);
         live[worker as usize / 64] &= !(1u64 << (worker % 64));
@@ -129,9 +141,9 @@ impl DenseSharded {
             .sum()
     }
 
-    #[cfg(test)]
+    #[cfg(any(feature = "controller", test))]
     fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.nonempty_workers.load(Ordering::Acquire) == 0
     }
 
     #[cfg(test)]
@@ -381,6 +393,7 @@ impl Index {
             chain: DenseSharded {
                 index: ShardedChainIndex::new(INDEX_SHARDS, SHARD_WORKERS),
                 live: Mutex::new([0u64; INDEX_WORKERS / 64]),
+                nonempty_workers: AtomicU32::new(0),
             },
             groups: GroupViews::new(),
         }
@@ -403,7 +416,7 @@ pub(super) struct LentIndex {
 #[cfg(feature = "controller")]
 impl LentIndex {
     pub(super) fn is_empty(&self) -> bool {
-        self.index.chain.index.is_empty()
+        self.index.chain.is_empty()
     }
 
     pub(super) fn number_of(&self, row: WorkerId) -> Option<u32> {
