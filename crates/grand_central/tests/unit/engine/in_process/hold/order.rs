@@ -1,4 +1,7 @@
+use std::{cell::Cell, rc::Rc, time::Duration};
+
 use super::*;
+use crate::engine::framework::admission::at_the_put_out_look;
 
 fn ordered(order: Option<&str>) -> &'static InProcess {
     let load_limits =
@@ -296,4 +299,80 @@ fn a_first_fit_pair_puts_nobody_out_where_no_decode_takes_its_part_behind_the_en
         assert_eq!(out, goes, "{tokens} tokens beside the 8 that stay");
         drop((stays, listed, wait));
     }
+}
+
+#[test]
+fn first_fit_does_not_admit_against_dispatched_sends_drained_mid_restate() {
+    let ids = [7_u32; 150];
+    let engine = ordered(Some("first-fit"));
+    let members = Arc::new(PublishedList::new(pool(1)));
+    let place = |tokens: usize, ticket: Option<Ticket>| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        engine.place(&PlaceRequest {
+            prompt,
+            ..request(-100, 0, ticket, lists)
+        })
+    };
+    let waits = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("no room for it: {other:?}"),
+    };
+    let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+
+    // 90 tokens dispatched plus 10 booked fill the 100-token limit, then 10 release.
+    let mut stays = place(90, None).expect("room").kept();
+    stays.sent(Side::Single);
+    let ends = place(10, None).expect("room");
+    let large = waits(place(50, None));
+    drop(ends);
+    assert!(!turned(large), "50 tokens do not fit behind 90 dispatched");
+
+    // During restate's mid-drain window, 50- and 10-token arrivals enter `fits_behind` -> `fits`.
+    let arrived = Rc::new(Cell::new(None));
+    let (captured, members_in) = (Rc::clone(&arrived), Arc::clone(&members));
+    at_the_put_out_look(move || {
+        let ask = |tokens: usize| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members_in.lent());
+            match engine
+                .place(&PlaceRequest {
+                    prompt,
+                    ..request(-100, 0, None, lists)
+                })
+                .map(|_| ())
+            {
+                Err(Unplaced::Held(ticket)) => ticket,
+                other => panic!("expected held ticket for {tokens}: {other:?}"),
+            }
+        };
+        let second = ask(50);
+        let small = ask(10);
+        captured.set(Some((
+            second,
+            small,
+            engine.tickets.turned_for(large.id, MODEL, 1),
+            engine.tickets.turned_for(second.id, MODEL, 1),
+            engine.tickets.turned_for(small.id, MODEL, 1),
+        )));
+    });
+    engine.sweep(Instant::now() + Duration::from_secs(1));
+
+    let (second, small, large_mid, second_mid, small_mid) = arrived.get().expect("look hook ran");
+    assert!(!large_mid, "large ticket must not turn mid-restate");
+    assert!(
+        !second_mid,
+        "second 50-token ticket must not turn mid-restate"
+    );
+    assert!(!small_mid, "10-token ticket defers during odd restate turn");
+    assert!(!turned(large), "large ticket stays waiting after restate");
+    assert!(!turned(second), "second ticket stays waiting after restate");
+    assert!(turned(small), "10-token ticket turns once restate finishes");
+    drop(stays);
 }
