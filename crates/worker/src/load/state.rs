@@ -137,6 +137,7 @@ impl Reading {
                         s_at
                     };
                     OverlapRank {
+                        dp_rank: row.dp_rank,
                         observe_at,
                         sampled_at: s_at,
                         waiting_tokens: row.num_waiting_uncached_tokens.max(0) as u32,
@@ -301,6 +302,8 @@ pub struct LoadSample<'a> {
 /// ([`LoadSnapshot::has_placeholder_waiting`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlapRank {
+    /// Data-parallel rank identifier (`SchedulerLoadSnapshot::dp_rank`).
+    pub dp_rank: i32,
     /// Gateway-clock observation instant: un-margined receipt minus age for pushed
     /// non-ZMQ placeholders, and `sampled_at` for reported, ZMQ, and polled ranks.
     pub observe_at: Instant,
@@ -1297,6 +1300,19 @@ fn collect_gauge_updates(
     }
 }
 
+fn same_overlap(old: Option<&[OverlapRank]>, new: Option<&[OverlapRank]>) -> bool {
+    match (old, new) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .enumerate()
+                    .all(|(i, oa)| a[..i].iter().all(|p| p.dp_rank != oa.dp_rank) && b.contains(oa))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a replayed push repeats the live report: rows pair one-to-one by
 /// `dp_rank` in any order, so a rank listed twice on file never matches.
 fn same_published_push(old: &Reading, new: &Reading) -> bool {
@@ -1304,7 +1320,7 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
     old.state == SampleState::Live
         && new.state == SampleState::Live
         && old.sampled_at == new.sampled_at
-        && old.overlap == new.overlap
+        && same_overlap(old.overlap.as_deref(), new.overlap.as_deref())
         && ol.source == nl.source
         && ol.dp_rank_count == nl.dp_rank_count
         && ol.dp_rank_count_unverified == nl.dp_rank_count_unverified

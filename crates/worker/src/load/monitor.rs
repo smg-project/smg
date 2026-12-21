@@ -1300,13 +1300,13 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             PUSHED_ONE_WAY_MARGIN
         };
-        let sampled_at = record
-            .age()
+        let age = record.age();
+        let sampled_at = age
             .checked_add(margin)
-            .and_then(|age| received_at.checked_sub(age))
+            .and_then(|d| received_at.checked_sub(d))
             .unwrap_or(received_at);
         let observe_at = received_at
-            .checked_sub(record.age())
+            .checked_sub(age)
             .unwrap_or(received_at)
             .max(sampled_at);
         let url = worker.url();
@@ -1748,7 +1748,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     } else {
                         &mut retained_rep
                     };
-                    *slot = Some(slot.map_or(at, |prev: Instant| prev.min(at)));
+                    *slot = Some(slot.map_or(at, |prev: Instant| prev.max(at)));
                 }
                 if row.is_placeholder {
                     if let Some(obs) = sample.observe_at {
