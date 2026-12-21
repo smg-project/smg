@@ -693,14 +693,14 @@ impl Wakes {
     #[cold]
     #[inline(never)]
     fn append(&mut self, mut other: Self) {
-        match std::mem::take(&mut other.0) {
-            WakesInner::None => {}
-            WakesInner::One(one) => self.push(one),
-            WakesInner::Many(list) => match &mut self.0 {
-                WakesInner::None => self.0 = WakesInner::Many(list),
-                WakesInner::Many(own) => own.extend(list),
-                WakesInner::One(_) => list.into_iter().for_each(|one| self.push(one)),
-            },
+        match (std::mem::take(&mut other.0), &mut self.0) {
+            (WakesInner::None, _) => {}
+            (WakesInner::One(one), _) => self.push(one),
+            (WakesInner::Many(list), WakesInner::None) => self.0 = WakesInner::Many(list),
+            (WakesInner::Many(list), WakesInner::Many(own)) => own.extend(list),
+            (WakesInner::Many(list), WakesInner::One(_)) => {
+                list.into_iter().for_each(|one| self.push(one));
+            }
         }
     }
 
@@ -787,19 +787,14 @@ struct FileLock<'a>(MutexGuard<'a, File>, Wakes);
 
 impl FileLock<'_> {
     fn into_wakes(mut self) -> Wakes {
-        self.take_wakes();
+        self.1.append(std::mem::take(&mut self.0.turned.wakes));
         std::mem::take(&mut self.1)
     }
 
-    #[inline(always)]
-    fn take_wakes(&mut self) {
+    fn unlocked<T>(&mut self, f: impl FnOnce() -> T) -> T {
         if !self.0.turned.wakes.is_empty() {
             self.1.append(std::mem::take(&mut self.0.turned.wakes));
         }
-    }
-
-    fn unlocked<T>(&mut self, f: impl FnOnce() -> T) -> T {
-        self.take_wakes();
         MutexGuard::unlocked(&mut self.0, f)
     }
 }
@@ -822,7 +817,9 @@ impl DerefMut for FileLock<'_> {
 impl Drop for FileLock<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.take_wakes();
+        if !self.0.turned.wakes.is_empty() {
+            self.1.append(std::mem::take(&mut self.0.turned.wakes));
+        }
     }
 }
 
@@ -1892,6 +1889,7 @@ impl File {
         (under == file.under).then_some(room)
     }
 
+    /// May release `Tickets::file`; callers must revalidate state read before the call.
     fn left<'a, R: Rooms>(
         (tickets, file): (&Tickets, &mut FileLock<'_>),
         (ticket, emptied): (&Ticket, bool),
