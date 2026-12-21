@@ -448,16 +448,20 @@ impl Sides {
             SessionVerdict::Claimed(first) => first,
             _ => decode.target,
         };
+        let issued_at = decode
+            .target_at(0)
+            .filter(|&(id, _)| id == issued_on)
+            .unwrap_or((issued_on, 0));
         let (untold, empty, placing) = self.words(decode);
         let verdict = DecodeVerdict::of(decode.session_verdict);
-        let first_alone = |first: WorkerId| {
-            let verdict = if first == issued_on {
+        let first_alone = |first: (WorkerId, u16)| {
+            let verdict = if first.0 == issued_on {
                 verdict
             } else {
                 DecodeVerdict::NONE
             };
             let mut targets = targets_under(untold);
-            targets.push(pair_target(prefill, Some((first, 0)), verdict, placing));
+            targets.push(pair_target(prefill, Some(first), verdict, placing));
             lent_pick(targets, lease.generation)
         };
         let named = match said {
@@ -476,7 +480,7 @@ impl Sides {
                         lend(&pick, index, target, said);
                     }
                     Side::Decode if paired.is_some() => {
-                        lend(&first_alone(issued_on), index, target, said);
+                        lend(&first_alone(issued_at), index, target, said);
                     }
                     _ => {}
                 }
@@ -496,13 +500,13 @@ impl Sides {
         let ends_decode = ends(Side::Decode) && (decode.state.is_live() || named_chosen);
         if ends_prefill && ends_decode {
             // Lent once, as said: the session table then hears both sides ahead of any stage.
-            let pick = first_alone(decode.target);
+            let pick = first_alone(stands);
             lend(&pick, lease.target_index, target, said);
             return;
         }
         if ends_prefill {
             let leaves = side.chosen && matches!(said, Said::Released(..));
-            let pick = leaves.then(|| first_alone(decode.target));
+            let pick = leaves.then(|| first_alone(stands));
             let pick = pick.as_ref().unwrap_or(empty);
             lend(pick, lease.target_index, target, of(Side::Prefill));
         }
@@ -510,8 +514,8 @@ impl Sides {
             // A release names the worker the side stands on, so behind a move it states no claim; a
             // completion names the decode the side was issued on and states the claim.
             let first = match said {
-                Said::Released(..) => decode.target,
-                _ => issued_on,
+                Said::Released(..) => stands,
+                _ => issued_at,
             };
             let pick = first_alone(first);
             lend(&pick, decode.target_index, target, of(Side::Decode));

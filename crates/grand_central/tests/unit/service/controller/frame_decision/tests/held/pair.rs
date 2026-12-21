@@ -69,13 +69,12 @@ fn pair_answered((store, objects): &Bed, frame: proto::DecideRequest, older: boo
     decided.expect("the engine decides").0
 }
 
-/// The first lease is the prefill's. The second is present only if the decode was issued.
-fn filed_pair(
+fn filed_frame(
     (store, objects): &Bed,
-    (n, later): (u8, bool),
+    frame: proto::DecideRequest,
     term: u64,
 ) -> Result<Option<(Lease, Option<Lease>)>, LeaseRefused> {
-    let request = Checked::new(pair_frame(n, later)).expect("a frame the record holds");
+    let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
     let taken = taken_at(&request, GATEWAY, (now, now), None);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
@@ -85,6 +84,15 @@ fn filed_pair(
         let (decision, booked) = decided.expect("the engine decides");
         issue_pair(store, world, objects, &taken, term, &decision, booked)
     })
+}
+
+/// The first lease is the prefill's. The second is present only if the decode was issued.
+fn filed_pair(
+    bed: &Bed,
+    (n, later): (u8, bool),
+    term: u64,
+) -> Result<Option<(Lease, Option<Lease>)>, LeaseRefused> {
+    filed_frame(bed, pair_frame(n, later), term)
 }
 
 fn released_side(lease: &Lease, side: proto::Side) -> proto::Released {

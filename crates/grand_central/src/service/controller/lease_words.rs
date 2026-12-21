@@ -167,31 +167,33 @@ impl Drop for OutWord<'_> {
     }
 }
 
-/// `None` for a send counted nowhere.
-fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<(u32, u32)>) {
+/// `None` for a send counted nowhere; the bool marks a newly counted decode send.
+fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<(u32, u32)>, bool) {
     let index = dispatch.target_index;
     let Some(decode) = found.decode else {
         let single = lease_events::SINGLE_SEND;
         let of = |held: &HeldDecision<'_>| lease_events::held_at_send(held, single, index);
-        return (single, found.with_held_single(said, of));
+        return (single, found.with_held_single(said, of), false);
     };
     let side = dispatch.side;
     if side == Side::Decode {
-        let counted =
-            (decode.state.is_issued() && !decode.untold) || decode.target_at(index).is_some();
-        return (side, counted.then_some((decode.tokens, 0)));
+        let at_issue = decode.state.is_issued() && !decode.untold;
+        let newly_counted = decode.target_at(index).is_some() && !(at_issue && index == 0);
+        let counted = at_issue || newly_counted;
+        return (side, counted.then_some((decode.tokens, 0)), newly_counted);
     }
     let mut held = None;
     found.with_held_pair(said, |lent, _| {
         held = Some(lease_events::held_at_send(lent, side, index));
     });
-    (side, held)
+    (side, held, false)
 }
 
 fn stood_on(found: &Sides, said: Said) -> Target {
     let record = &found.record;
     let own = record.target_at(record.lease.target_index);
     let (id, dp_rank) = own.unwrap_or((record.target, 0));
+    // `found` stands as before the word: a decode's dispatch names its worker by its own index.
     let decode_index = match said {
         Said::Dispatched(dispatch, _) if dispatch.side == Side::Decode => {
             Some(dispatch.target_index)

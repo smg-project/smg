@@ -197,16 +197,26 @@ fn a_pair_given_up_a_side_at_a_time_frees_its_prefill_first_and_counts_at_its_la
     assert_eq!(tries(store), [0, 1, 0], "the try put the pair out");
 }
 
-fn call_decode((store, objects): &Bed, lease: LeaseId, tokens: u32) -> DecodeIssue {
+fn call_decode_reading(
+    (store, objects): &Bed,
+    lease: LeaseId,
+    tokens: u32,
+    loads: &Arc<LoadSnapshot>,
+) -> (Lease, DecodeIssue) {
     let mut call = at_call(2, lease, WireModes::NONE, None);
     let facts = call.facts.as_mut().expect("the frame's facts");
     facts.priority = -100;
     facts.prompt_tokens = tokens;
     call.holds_requests = true;
-    let (_, issued) = leased_call(store, objects, call, Instant::now());
+    let (_, issued) = leased_call_reading(store, objects, call, Instant::now(), loads);
     let (side, issue) = issued.expect("the call issues the side");
     assert_eq!(side.tokens, tokens);
-    issue
+    (side, issue)
+}
+
+fn call_decode(bed: &Bed, lease: LeaseId, tokens: u32) -> DecodeIssue {
+    let unread = Arc::new(LoadSnapshot::default());
+    call_decode_reading(bed, lease, tokens, &unread).1
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -374,45 +384,59 @@ fn a_pair_put_out_frees_its_decodes_room_at_its_last_word() {
     );
 }
 
-fn filed_pair_frame((store, objects): &Bed, frame: proto::DecideRequest) -> (Lease, Option<Lease>) {
-    let request = Checked::new(frame).expect("a frame the record holds");
-    let now = Instant::now();
-    let taken = taken_at(&request, GATEWAY, (now, now), None);
-    let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let loads = Arc::new(LoadSnapshot::default());
-    let filed = store.deciding(|world| {
-        let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
-        let (decision, booked) = decided.expect("the engine decides");
-        issue_pair(store, world, objects, &taken, 1, &decision, booked)
-    });
-    filed.expect("the store files the leases").expect("a pick")
+fn filed_pair_frame(bed: &Bed, frame: proto::DecideRequest) -> (Lease, Option<Lease>) {
+    filed_frame(bed, frame, 1)
+        .expect("the store files the leases")
+        .expect("a pick")
 }
 
 fn call_decode_away(
-    (store, objects): &Bed,
+    bed: &Bed,
     lease: LeaseId,
     tokens: u32,
     (away_from, toward): (WorkerId, WorkerId),
 ) -> WorkerId {
-    let busy = objects.read_row(away_from).expect("row").facts.engine;
-    let idle = objects.read_row(toward).expect("row").facts.engine;
+    let objects = &bed.1;
+    let busy_row = objects.read_row(away_from).expect("row").facts;
+    let idle_row = objects.read_row(toward).expect("row").facts;
+    let mut busy = one_rank_load(5, 0.1, 10.0);
+    busy.loads[0].dp_rank = i32::from(busy_row.dp_rank);
+    let mut idle = one_rank_load(0, 0.1, 10.0);
+    idle.loads[0].dp_rank = i32::from(idle_row.dp_rank);
     let loads = LoadSnapshot::from_loads_for_test(
-        [
-            (busy, one_rank_load(5, 0.1, 10.0)),
-            (idle, one_rank_load(0, 0.1, 10.0)),
-        ]
-        .into_iter()
-        .collect(),
+        [(busy_row.engine, busy), (idle_row.engine, idle)]
+            .into_iter()
+            .collect(),
     );
-    let mut call = at_call(2, lease, WireModes::NONE, None);
-    let facts = call.facts.as_mut().expect("the frame's facts");
-    facts.priority = -100;
-    facts.prompt_tokens = tokens;
-    call.holds_requests = true;
-    let (_, issued) = leased_call_reading(store, objects, call, Instant::now(), &loads);
-    let (side, _) = issued.expect("the call issues the side");
-    assert_eq!(side.tokens, tokens);
-    side.booked
+    call_decode_reading(bed, lease, tokens, &loads).0.booked
+}
+
+fn abandoned_decode(lease: &Lease) -> proto::Released {
+    proto::Released {
+        reason: Reason::Abandoned.into(),
+        ..released_side(lease, proto::Side::Decode)
+    }
+}
+
+fn ranked_decode_facts(name: &str, dp_size: u16, dp_rank: u16) -> WorkerFacts {
+    let engine = format!("http://{name}:8000");
+    let key = if dp_rank == 0 {
+        engine.clone()
+    } else {
+        format!("{engine}@{dp_rank}")
+    };
+    WorkerFacts {
+        key,
+        engine,
+        incarnation: 1,
+        role: Role::Decode,
+        wire_modes: WireModes::HTTP,
+        models: vec![PAIRED.to_owned()],
+        dp_size,
+        dp_rank,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -512,8 +536,13 @@ fn a_moved_controller_decode_updates_its_preemption_listing_worker() {
                     [moved.id.0],
                     "{label}: arrival blocked on actual d1 must evict the moved decode"
                 );
-                let last = given_up(&moved, proto::Side::Decode, d1);
-                completed(store, &hand, &last).expect("the frame reads");
+                if matches!(kind, DeferredCall { dispatched: false }) {
+                    let released = abandoned_decode(&moved);
+                    lifecycle::released(store, &hand, &released).expect("the frame reads");
+                } else {
+                    let last = given_up(&moved, proto::Side::Decode, d1);
+                    completed(store, &hand, &last).expect("the frame reads");
+                }
                 assert_eq!(counted_out(store), Some(1), "{label}: counted once");
                 assert_eq!(
                     turned(store, GATEWAY),
@@ -523,6 +552,159 @@ fn a_moved_controller_decode_updates_its_preemption_listing_worker() {
             }
         }
     }
+}
+
+#[test]
+fn an_index_zero_decode_dispatch_after_resize_does_not_rebind_discarded_credit() {
+    use crate::store::{MembershipChange, Registrant};
+
+    for (deferred, chosen) in [(false, false), (true, false), (false, true)] {
+        let document = PolicySpec::pair_presets(TURNS, "least_load").expect("the pair");
+        let limits = serde_json::json!({
+            "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        });
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(granting(document, limits, true))
+            .expect("above the unbound start");
+        for name in ["p0", "p1"] {
+            side_member(&store, &objects, name, Role::Prefill, None);
+        }
+        let d0_facts = ranked_decode_facts("d0", 2, 0);
+        let d1_facts = ranked_decode_facts("d1", 2, 0);
+        let d0 = written_ready(&store, &objects, d0_facts.clone());
+        let _d1 = written_ready(&store, &objects, d1_facts.clone());
+        MemoryStore::set_term(&store, 1);
+        let bed = (store, objects);
+        let (store, objects) = &bed;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let (moved, _) = pair_of(&bed, 1, deferred || chosen);
+        let sides = store.sides(GATEWAY, moved.id).expect("pair on file");
+        let decode = sides.decode.expect("decode side");
+        let (first, second) = (
+            decode.target_at(0).expect("first decode").0,
+            decode.target_at(1).expect("second decode").0,
+        );
+        send(&bed, &hand, &moved, proto::Side::Prefill);
+        let (resized_id, other_id) = if deferred {
+            let current = call_decode_away(&bed, moved.id, 128, (first, second));
+            assert_eq!(current, second, "deferred call moved decode to second");
+            (second, first)
+        } else {
+            (first, second)
+        };
+        pass(store);
+
+        let base_facts = if resized_id == d0 { d0_facts } else { d1_facts };
+        let resized = WorkerFacts {
+            dp_size: 1,
+            dp_rank: 0,
+            ..base_facts
+        };
+        let change = objects.upsert(store, resized, Registrant::Control);
+        assert_eq!(change, Some(MembershipChange::Resized { id: resized_id }));
+        stand(objects, store, other_id, WorkerStatus::NotReady);
+        pass(store);
+
+        let (other_pair, other_decode) = filed_pair_frame(&bed, arrival(2));
+        assert_eq!(
+            other_decode.expect("issued decode").booked,
+            resized_id,
+            "decision after resize joins the replacement worker load"
+        );
+        if chosen {
+            let drop_probe = a_released(other_pair.id.0);
+            lifecycle::released(store, &hand, &drop_probe).expect("the frame reads");
+        } else {
+            send(&bed, &hand, &other_pair, proto::Side::Prefill);
+            send(&bed, &hand, &other_pair, proto::Side::Decode);
+        }
+        pass(store);
+
+        send(&bed, &hand, &moved, proto::Side::Decode);
+        completed(store, &hand, &prefill_ended(&moved)).expect("the prefill ends");
+        pass(store);
+
+        let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+        let named = session.take_named();
+        if chosen {
+            assert_eq!(
+                named,
+                [moved.id.0],
+                "chosen decode dispatch after resize adds new credit and binds to the replacement load"
+            );
+            let last = given_up(&moved, proto::Side::Decode, resized_id);
+            completed(store, &hand, &last).expect("the frame reads");
+            assert_eq!(counted_out(store), Some(1), "chosen eviction counted once");
+        } else {
+            assert!(
+                named.is_empty(),
+                "deferred={deferred}: index-zero dispatch of issue-counted decode after resize must not rebind to replacement load"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_undispatched_moved_decode_on_a_nonzero_dp_rank_frees_that_rank_on_release() {
+    let document = PolicySpec::pair_presets(TURNS, "least_load").expect("the pair");
+    let limits = serde_json::json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(granting(document, limits, true))
+        .expect("above the unbound start");
+    for name in ["p0", "p1"] {
+        side_member(&store, &objects, name, Role::Prefill, None);
+    }
+    let d0 = written_ready(&store, &objects, ranked_decode_facts("d0", 1, 0));
+    let d1 = written_ready(&store, &objects, ranked_decode_facts("d1", 2, 1));
+    MemoryStore::set_term(&store, 1);
+    let bed = (store, objects);
+    let (store, objects) = &bed;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+
+    stand(objects, store, d1, WorkerStatus::NotReady);
+    pass(store);
+    let (moved, _) = pair_of(&bed, 1, true);
+    send(&bed, &hand, &moved, proto::Side::Prefill);
+    stand(objects, store, d1, WorkerStatus::Ready);
+    pass(store);
+
+    let current = call_decode_away(&bed, moved.id, 128, (d0, d1));
+    assert_eq!(current, d1, "deferred call moved decode to nonzero rank d1");
+    let sides = store.sides(GATEWAY, moved.id).expect("pair on file");
+    assert_eq!(
+        sides.decode.expect("decode side").target_at(0),
+        Some((d1, 1)),
+        "decode stands on nonzero DP rank 1"
+    );
+    completed(store, &hand, &prefill_ended(&moved)).expect("the prefill ends");
+    stand(objects, store, d0, WorkerStatus::NotReady);
+    pass(store);
+
+    let ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    assert_eq!(
+        session.take_named(),
+        [moved.id.0],
+        "arrival blocked on (d1, rank 1) evicts the undispatched decode"
+    );
+    let released = abandoned_decode(&moved);
+    lifecycle::released(store, &hand, &released).expect("the frame reads");
+    assert_eq!(counted_out(store), Some(1), "counted once");
+    assert_eq!(
+        turned(store, GATEWAY),
+        [ticket],
+        "releasing the undispatched decode frees nonzero DP rank 1 for the waiting ticket"
+    );
 }
 
 #[test]

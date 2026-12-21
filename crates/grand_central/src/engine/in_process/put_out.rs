@@ -347,7 +347,6 @@ pub(crate) fn take_offered() -> Option<OfLease> {
         pools,
         band,
         ended: None,
-        decode_tokens: None,
     })
 }
 
@@ -396,7 +395,7 @@ impl Loaded<'_, '_> {
         (gateway, lease): (GatewayId, u64),
         said: &Said,
         went: impl FnOnce() -> Target,
-        sent: impl FnOnce(Dispatch) -> (Side, Option<(u32, u32)>),
+        sent: impl FnOnce(Dispatch) -> (Side, Option<(u32, u32)>, bool),
     ) {
         let Some(admitted) = self.document.spec.engine().admitted() else {
             return;
@@ -412,7 +411,6 @@ impl Loaded<'_, '_> {
                     pools,
                     band,
                     ended,
-                    decode_tokens,
                 },
                 Said::Dispatched(dispatch, _),
             ) => {
@@ -422,10 +420,7 @@ impl Loaded<'_, '_> {
                     if let Some(ended) = ended {
                         room.sent_listed(listed, ended, None);
                     }
-                    if let Some(tokens) = decode_tokens {
-                        room.sent_listed(listed, Side::Decode, Some((tokens, 0)));
-                    }
-                    let (side, held) = sent(*dispatch);
+                    let (side, held, _) = sent(*dispatch);
                     room.sent_listed(listed, side, held);
                 };
                 let listed = admitted.list_named(&room, (part, pools, band), &placed, waker, first);
@@ -435,9 +430,9 @@ impl Loaded<'_, '_> {
             }
             (OfLease::Offered { .. }, _) => {}
             (OfLease::Listed { room, listed }, Said::Dispatched(dispatch, _)) => {
-                let (side, counted) = sent(*dispatch);
-                match (side, counted) {
-                    (Side::Decode, Some((tokens, _))) => {
+                let (side, counted, rebind) = sent(*dispatch);
+                match (side, counted, rebind) {
+                    (Side::Decode, Some((tokens, _)), true) => {
                         let placed = went();
                         listed.set_decode(Some(admitted), &room, &placed, tokens);
                     }
