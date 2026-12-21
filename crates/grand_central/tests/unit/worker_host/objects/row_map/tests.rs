@@ -6,7 +6,7 @@ use crate::engine::view::WorkerId;
 #[test]
 fn row_map_shares_unrelated_subtrees_and_collapses_deep_collisions() {
     fn key_for_hash(mut z: u64) -> WorkerId {
-        z ^= z >> 31;
+        z ^= (z >> 31) ^ (z >> 62);
         z = z.wrapping_mul(0x3196_42b2_d24d_8ec3);
         z ^= z >> 27;
         z ^= z >> 54;
@@ -76,6 +76,14 @@ fn row_map_shares_unrelated_subtrees_and_collapses_deep_collisions() {
     assert_eq!(hash_key(k2), base_hash ^ (1 << 60));
     assert_eq!(hash_key(k3), base_hash ^ (1 << 56));
     assert_eq!(hash_key(k4), base_hash ^ (1 << 4));
+    for high in [
+        1u64 << 62,
+        1u64 << 63,
+        (1u64 << 62) | (1u64 << 63),
+        u64::MAX,
+    ] {
+        assert_eq!(hash_key(key_for_hash(high)), high);
+    }
 
     let (deep, _) = RowMap::<u64>::default().insert(k1, Arc::new(1));
     let (deep, _) = deep.insert(k2, Arc::new(2));

@@ -235,8 +235,8 @@ impl Held {
     }
 
     /// The old object's `by_object` entry leaves before the new one's is written, so a lay that
-    /// writes one object twice keeps its entry. Callers drop the returned prior snapshot after
-    /// releasing `held`.
+    /// writes one object twice keeps its entry. Callers pass the returned prior snapshot to
+    /// `Objects::retire` after releasing `held`.
     fn replace(
         &mut self,
         row: WorkerId,
@@ -301,6 +301,8 @@ pub struct Objects<G> {
     held: RwLock<Held>,
     /// Shares `held.objects`'s root; written only by `Held::replace` under `held`'s write lock.
     published: PublishedRows,
+    /// Replaced `published` snapshots still borrowed at swap time; leaf lock, taken outside `held`.
+    retired: Mutex<Vec<Arc<RowTable>>>,
     leaving: AtomicU32,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
@@ -375,6 +377,7 @@ impl<G: Generation> Objects<G> {
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
             published: ArcSwap::from_pointee(RowMap::default()),
+            retired: Mutex::new(Vec::new()),
             leaving: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
@@ -831,7 +834,7 @@ impl<G: Generation> Objects<G> {
             }
         }
         let (stood, prev) = { self.held.write().end(id, &self.published) };
-        drop(prev);
+        self.retire(prev);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
     }
 
@@ -856,7 +859,7 @@ impl<G: Generation> Objects<G> {
             held.state(row);
         }
         drop(held);
-        drop(prev);
+        self.retire(prev);
     }
 
     fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
@@ -971,7 +974,7 @@ impl<G: Generation> Objects<G> {
                     held.tell_a_list_left(other.row, &object, &row.facts);
                     held.leave(other.row, &self.published)
                 };
-                drop(prev);
+                self.retire(prev);
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
             }
         }
@@ -1025,7 +1028,7 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)), &self.published)
         };
-        drop(prev);
+        self.retire(prev);
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         #[cfg(feature = "controller")]
@@ -1089,8 +1092,28 @@ impl<G: Generation> Objects<G> {
 
     fn replace_held(&self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
         let (stood, prev) = { self.held.write().replace(row, laid, &self.published) };
-        drop(prev);
+        self.retire(prev);
         stood
+    }
+
+    fn retire(&self, prev: Option<Arc<RowTable>>) {
+        let Some(prev) = prev else {
+            return;
+        };
+        let _reclaimed = {
+            let mut retired = self.retired.lock();
+            let reclaimed: Vec<Arc<RowTable>> = retired
+                .extract_if(.., |table| Arc::get_mut(table).is_some())
+                .collect();
+            let unborrowed = match Arc::try_unwrap(prev) {
+                Ok(table) => Some(table),
+                Err(borrowed) => {
+                    retired.push(borrowed);
+                    None
+                }
+            };
+            (reclaimed, unborrowed)
+        };
     }
 }
 

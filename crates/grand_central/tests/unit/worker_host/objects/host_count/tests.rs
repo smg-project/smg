@@ -1002,3 +1002,70 @@ fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
     assert_row_table_parity(&replica.objects);
     assert!(replica.objects.published.load().is_empty());
 }
+
+#[test]
+fn borrowed_published_snapshots_stay_retained_until_subsequent_publication() {
+    let replica = Replica::new();
+    let transient = replica.write("http://transient:8000");
+    let transient_rem = Arc::downgrade(
+        &replica
+            .objects
+            .published
+            .load()
+            .get(&transient)
+            .expect("transient row")
+            .1
+            .remainder,
+    );
+    let row = replica.objects.read_row(transient).expect("transient row");
+    assert!(replica
+        .objects
+        .remove(&replica.store, row.id, row.revision)
+        .is_some());
+    assert!(replica.objects.retired.lock().is_empty());
+    assert!(transient_rem.upgrade().is_none());
+
+    let ids: Vec<WorkerId> = (0..8)
+        .map(|i| replica.write(&format!("http://retire-{i}:8000")))
+        .collect();
+    let guard = replica.objects.published.load();
+    let remainders: Vec<_> = ids
+        .iter()
+        .map(|id| Arc::downgrade(&guard.get(id).expect("standing row").1.remainder))
+        .collect();
+
+    for &id in &ids {
+        let row = replica.objects.read_row(id).expect("row to remove");
+        assert!(replica
+            .objects
+            .remove(&replica.store, row.id, row.revision)
+            .is_some());
+    }
+    assert!(replica.objects.published.load().is_empty());
+    assert_eq!(replica.objects.retired.lock().len(), 1);
+    assert_eq!(Arc::strong_count(&guard), 2);
+    for &id in &ids {
+        assert!(guard.get(&id).is_some());
+    }
+
+    let probe = replica.write("http://probe:8000");
+    assert_eq!(replica.objects.retired.lock().len(), 1);
+    assert_eq!(Arc::strong_count(&guard), 2);
+
+    drop(guard);
+    assert_eq!(replica.objects.retired.lock().len(), 1);
+    for weak in &remainders {
+        assert!(weak.upgrade().is_some());
+    }
+
+    let probe_row = replica.objects.read_row(probe).expect("probe row");
+    assert!(replica
+        .objects
+        .remove(&replica.store, probe_row.id, probe_row.revision)
+        .is_some());
+    assert!(replica.objects.retired.lock().is_empty());
+    for weak in &remainders {
+        assert!(weak.upgrade().is_none());
+    }
+    assert_row_table_parity(&replica.objects);
+}
