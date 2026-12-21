@@ -346,6 +346,10 @@ struct TransitionTestHooks {
     #[cfg(test)]
     after_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
+    after_leave_prepare: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    after_replace_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
 
@@ -1703,6 +1707,8 @@ impl<G: Generation> WorkerRegistry<G> {
                     }
                 }
             }
+            // Supersede before the swap only when retiring engine state, so the old stream's late
+            // records cannot undo the retirement; `write_worker_entry` supersedes the others.
             if retire_engine {
                 if !Arc::ptr_eq(&old_worker, &new_worker) {
                     old_worker.abort_background_tasks();
@@ -3574,6 +3580,7 @@ mod overload_edge {
     use super::{
         worker_model_ids, FleetUpdate, Generation, Metrics, Worker, WorkerId, WorkerRegistry,
     };
+    use crate::runtime::WorkerRuntime;
 
     pub(super) type CountedModels = FxHashMap<String, FxHashSet<String>>;
 
@@ -3636,6 +3643,8 @@ mod overload_edge {
                 _ => leaving.and_then(|w| self.apply_overload_edge(&mut edge, w, false)),
             };
             prepare();
+            #[cfg(test)]
+            self.pause_at_hook(|h| &mut h.after_leave_prepare);
             let (left, update) = self.write_worker_entry(&edge, worker_id, entering);
             drop(edge);
             self.forget_emptied_overload_counts(empty);
@@ -3654,7 +3663,13 @@ mod overload_edge {
             let update = self.global_routing_update.lock();
             let left = match &entering {
                 Some(worker) => {
+                    // Supersede replacements that retain engine state under `liveness_lock`
+                    // across the swap so a late push cannot re-wedge the shared runtime.
+                    let runtime = worker.runtime_state();
+                    let _liveness = runtime.as_deref().map(WorkerRuntime::liveness_lock);
                     let left = self.workers.insert(worker_id.clone(), Arc::clone(worker));
+                    #[cfg(test)]
+                    self.pause_at_hook(|h| &mut h.after_replace_worker_insert);
                     if let Some(old) = left.as_ref().filter(|old| !Arc::ptr_eq(old, worker)) {
                         old.abort_background_tasks();
                     }

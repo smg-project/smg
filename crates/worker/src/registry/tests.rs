@@ -6323,6 +6323,26 @@ impl<G: Generation> super::WorkerRegistry<G> {
         (reached_rx, resume_tx)
     }
 
+    pub(crate) fn arm_after_leave_prepare_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().after_leave_prepare = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_after_replace_worker_insert_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks
+            .lock()
+            .after_replace_worker_insert = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
     pub(crate) fn arm_reservation_lock_contended(&self, tx: test_mpsc::Sender<bool>) {
         self.transition_test_hooks
             .lock()

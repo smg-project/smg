@@ -5,7 +5,10 @@ mod worker_load_manager;
 
 use std::{
     collections::HashMap,
-    sync::{atomic::AtomicUsize, mpsc},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize},
+        mpsc,
+    },
 };
 
 use super::*;
@@ -6074,7 +6077,28 @@ async fn start_anew_replacement_retires_inherited_push_marker_before_exposing_re
         None
     };
 
+    let after_prepare_pause =
+        (!exposed_before_retire).then(|| registry.arm_after_leave_prepare_pause());
     drop(liveness_guard);
+    if let Some((prepared_rx, prepare_resume_tx)) = after_prepare_pause {
+        prepared_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("StartAnew replacement paused after prepare and before swap");
+        assert!(
+            registry.is_current_handle(&old) && !registry.is_current_handle(&next),
+            "old handle must remain current until write_worker_entry swaps workers"
+        );
+        assert!(
+            !old_rt.pushes_load_records(),
+            "StartAnew prepare must retire inherited pushed_loads before swap"
+        );
+        monitor.apply_pushed_load(&old, 0, &pushed(98), Instant::now());
+        assert!(
+            !old_rt.pushes_load_records(),
+            "late old-handle load record arriving before swap must not restore pushed_loads after StartAnew"
+        );
+        let _ = prepare_resume_tx.send(());
+    }
     replace_handle
         .join()
         .expect("StartAnew replacement completes");
@@ -6123,9 +6147,6 @@ async fn same_backend_grpc_replacement_preserves_recovery_report_before_swap() {
         w
     };
 
-    let blocker = make("grpc://w-same-backend-blocker:8000");
-    let blocker_id = registry.register(Arc::clone(&blocker)).unwrap();
-
     let url = "grpc://w-same-backend-recovery:8000";
     let old = make(url);
     let old_id = registry.register(Arc::clone(&old)).unwrap();
@@ -6137,34 +6158,21 @@ async fn same_backend_grpc_replacement_preserves_recovery_report_before_swap() {
     monitor.apply_pushed_load(&old, 0, &wedged, Instant::now());
     assert_eq!(old.stall_reason(), Some(StallReason::Wedged));
     assert!(old_rt.engine_stalled());
-    let rev_before = old_rt.revision();
 
-    // Hold global_routing_update so replacement pauses after prepare and before swapping workers.
-    let (reached_rx, resume_tx) = registry.arm_after_worker_leave_pause();
-    let reg_block = Arc::clone(&registry);
-    let blocker_id_bg = blocker_id.clone();
-    let block_handle = std::thread::spawn(move || reg_block.remove(&blocker_id_bg).unwrap());
-    reached_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("blocker removal holds global_routing_update");
-
+    // Pause immediately after `prepare()` and before `write_worker_entry` swaps `workers`.
+    let (prepared_rx, prepare_resume_tx) = registry.arm_after_leave_prepare_pause();
     let next = make(url);
     let reg_replace = Arc::clone(&registry);
     let old_id_bg = old_id.clone();
     let next_bg = Arc::clone(&next);
     let replace_handle = std::thread::spawn(move || reg_replace.replace(&old_id_bg, next_bg));
 
-    let prepare_deadline = Instant::now() + Duration::from_secs(5);
-    while old_rt.revision() == rev_before {
-        assert!(
-            Instant::now() < prepare_deadline,
-            "same-backend replacement never entered prepare"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    prepared_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("same-backend replacement paused immediately after prepare");
     assert!(
         registry.is_current_handle(&old),
-        "old handle must remain current while replacement waits for global_routing_update"
+        "old handle must remain current until write_worker_entry swaps workers"
     );
 
     // Deliver recovery report on the still-current old handle while replacement waits to swap.
@@ -6173,8 +6181,7 @@ async fn same_backend_grpc_replacement_preserves_recovery_report_before_swap() {
     recovered.reports_every_step = true;
     monitor.apply_pushed_load(&old, 0, &recovered, Instant::now());
 
-    let _ = resume_tx.send(());
-    block_handle.join().expect("blocker removal completes");
+    let _ = prepare_resume_tx.send(());
     assert!(
         replace_handle
             .join()
@@ -6202,4 +6209,101 @@ async fn same_backend_grpc_replacement_preserves_recovery_report_before_swap() {
         "superseded old handle must not re-wedge the replacement after swap"
     );
     assert!(!next_rt.engine_stalled());
+}
+
+#[tokio::test]
+async fn same_backend_grpc_replacement_blocks_old_push_from_rewedging_exposed_successor() {
+    use crate::identity::basic::RuntimeType;
+
+    let (registry, monitor) = build_monitor();
+    let make = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(crate::test_support::no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let url = "grpc://w-same-backend-swap-race:8000";
+    let old = make(url);
+    let old_id = registry.register(Arc::clone(&old)).unwrap();
+    let old_rt = old.runtime_state().expect("old runtime");
+
+    // Establish an existing pushed file for `old` so a late push skips `is_current_handle`.
+    let mut healthy = pushed(1);
+    healthy.engine_silence = None;
+    healthy.reports_every_step = true;
+    monitor.apply_pushed_load(&old, 0, &healthy, Instant::now());
+    assert_eq!(old.stall_reason(), None);
+    assert!(!old_rt.engine_stalled());
+
+    let (inserted_rx, insert_resume_tx) = registry.arm_after_replace_worker_insert_pause();
+    let next = make(url);
+    let reg_replace = Arc::clone(&registry);
+    let old_id_bg = old_id.clone();
+    let next_bg = Arc::clone(&next);
+    let replace_handle = std::thread::spawn(move || reg_replace.replace(&old_id_bg, next_bg));
+
+    inserted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused between workers.insert and supersession");
+    assert!(
+        registry.is_current_handle(&next),
+        "successor must already be exposed in workers at the post-insert hook"
+    );
+    assert!(!registry.is_current_handle(&old));
+
+    let mut wedged = pushed(1);
+    wedged.engine_silence = Some(Duration::from_millis(5_000));
+    wedged.reports_every_step = true;
+    let push_done = Arc::new(AtomicBool::new(false));
+    let (push_done_tx, push_done_rx) = mpsc::channel();
+    let monitor_bg = Arc::clone(&monitor);
+    let old_bg = Arc::clone(&old);
+    let push_done_bg = Arc::clone(&push_done);
+    let push_handle = std::thread::spawn(move || {
+        monitor_bg.apply_pushed_load(&old_bg, 0, &wedged, Instant::now());
+        push_done_bg.store(true, Ordering::Release);
+        let _ = push_done_tx.send(());
+    });
+
+    let enter_deadline = Instant::now() + Duration::from_secs(5);
+    while monitor.pushed_reports.try_lock().is_some() && !push_done.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < enter_deadline,
+            "late push never entered apply_pushed_load"
+        );
+        std::thread::yield_now();
+    }
+    let completed_before_supersession =
+        push_done_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+
+    let _ = insert_resume_tx.send(());
+    assert!(
+        replace_handle
+            .join()
+            .expect("same-backend replacement completes"),
+        "same-backend replacement must succeed"
+    );
+    push_handle.join().expect("late push completes");
+
+    let next_rt = next.runtime_state().expect("next runtime");
+    assert!(Arc::ptr_eq(&old_rt, &next_rt));
+    assert_eq!(
+        next.stall_reason(),
+        None,
+        "late predecessor push after successor exposure must not re-wedge shared runtime"
+    );
+    assert!(
+        !next_rt.engine_stalled(),
+        "late predecessor push after successor exposure must not set engine_stalled"
+    );
+    assert!(
+        !completed_before_supersession,
+        "late predecessor push must stay blocked on liveness_lock until supersession completes"
+    );
 }
