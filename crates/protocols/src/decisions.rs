@@ -5,18 +5,24 @@
 //!
 //! Reference: <https://developers.openai.com/api/reference/resources/decisions/methods/create>
 
-use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+
+use serde::{de, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
-    common::{invalid, validate_batch_len, GenerationRequest, MAX_BATCH_PROMPTS},
+    common::{
+        insert_other, invalid, read_direct, read_once, req_field, validate_batch_len, DirectSeq,
+        FastUnion, GenerationRequest, TaggedFields, MAX_BATCH_PROMPTS,
+    },
+    kind_read::KEY as Key,
     validated::Normalizable,
 };
 
 /// A non-streaming request to classify or score shared text/image evidence.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct DecisionsRequest {
     pub model: String,
     pub input: DecisionInput,
@@ -24,6 +30,41 @@ pub struct DecisionsRequest {
     pub safety_identifier: Option<String>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for DecisionsRequest {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = DecisionsRequest;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("struct DecisionsRequest")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+                let (mut model, mut input, mut qs) = (None, None, None);
+                let (mut sid, mut other) = (None::<Option<String>>, Map::new());
+                while let Some(key) = m.next_key_seed(Key)? {
+                    let inp = FastUnion(DecisionInput::Text, DecisionInput::Messages, None);
+                    let qs_seed = DirectSeq::<QFields>::default();
+                    match key.as_ref() {
+                        "model" => read_once(&mut model, "model", &mut m)?,
+                        "input" => read_direct(&mut input, "input", &mut m, inp)?,
+                        "questions" => read_direct(&mut qs, "questions", &mut m, qs_seed)?,
+                        "safety_identifier" => read_once(&mut sid, "safety_identifier", &mut m)?,
+                        _ => insert_other(&mut other, key, &mut m)?,
+                    }
+                }
+                Ok(DecisionsRequest {
+                    model: req_field(model, "model")?,
+                    input: req_field(input, "input")?,
+                    questions: req_field(qs, "questions")?,
+                    safety_identifier: sid.flatten(),
+                    other,
+                })
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 impl Normalizable for DecisionsRequest {}
@@ -210,6 +251,66 @@ pub enum DecisionQuestion {
         #[serde(flatten)]
         other: Map<String, Value>,
     },
+}
+
+#[derive(Default)]
+struct QFields {
+    instructions: Option<String>,
+    name: Option<String>,
+    choices: Option<Vec<DecisionChoice>>,
+    levels: Option<Vec<DecisionScoreLevel>>,
+    other: Map<String, Value>,
+}
+
+impl TaggedFields for QFields {
+    type Output = DecisionQuestion;
+    const VARIANTS: &'static [&'static str] = &["predicate", "choice", "score"];
+
+    fn should_defer(key: &str, d: bool) -> bool {
+        matches!(key, "choices" | "levels") || (d && !matches!(key, "instructions" | "name"))
+    }
+
+    fn apply<'de, A: de::MapAccess<'de>>(
+        &mut self,
+        kind: Option<usize>,
+        key: std::borrow::Cow<'de, str>,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        match (kind, key.as_ref()) {
+            (_, "instructions") => read_once(&mut self.instructions, "instructions", map)?,
+            (_, "name") => read_once(&mut self.name, "name", map)?,
+            (Some(1), "choices") => read_once(&mut self.choices, "choices", map)?,
+            (Some(2), "levels") => read_once(&mut self.levels, "levels", map)?,
+            _ => insert_other(&mut self.other, key, map)?,
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn finish<E: de::Error>(self, kind: usize) -> Result<DecisionQuestion, E> {
+        use DecisionQuestion::{Choice, Predicate, Score};
+        let instructions = req_field(self.instructions, "instructions")?;
+        let (name, other) = (self.name, self.other);
+        Ok(match kind {
+            0 => Predicate {
+                instructions,
+                name,
+                other,
+            },
+            1 => Choice {
+                instructions,
+                name,
+                choices: req_field(self.choices, "choices")?,
+                other,
+            },
+            _ => Score {
+                instructions,
+                name,
+                levels: req_field(self.levels, "levels")?,
+                other,
+            },
+        })
+    }
 }
 
 impl DecisionQuestion {
