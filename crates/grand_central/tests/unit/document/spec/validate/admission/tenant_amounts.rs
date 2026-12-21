@@ -375,17 +375,26 @@ fn an_entrys_amount_under_one_request_a_host_is_refused_as_the_limits_is() {
 
 #[cfg(feature = "controller")]
 #[test]
-fn a_host_of_frames_refuses_a_limit_that_names_tenants() {
+fn a_host_of_frames_accepts_a_limit_that_names_tenants() {
     let limit = of_sixty(json!({ "team-a": { "requests_per_minute": 300 } }));
     let frames = stating().stating_places_by_frames();
-    let refused = naming(limit.clone(), &["team-a"]).validate_in(&frames, &[]);
-    let refused = refused.expect_err("a limit that names tenants");
-    assert!(matches!(refused, SpecError::NotInBuild { .. }), "{refused}");
-    assert_eq!(refused.field_path(), OF_LIMIT);
-    let mut off = listing(json!({ "rate_limits": [limit] }));
+    assert!(taken_where_built(
+        &naming(limit.clone(), &["team-a"]),
+        &frames
+    ));
+    let mut off = listing(json!({ "rate_limits": [limit.clone()] }));
     off.tenants
         .insert("team-a".to_owned(), TenantSpec::default());
     assert!(off.validate_in(&frames, &[]).is_ok());
+
+    let no_tenants = StageRegistry::builtin().stating_places_by_frames();
+    let refused = naming(limit, &["team-a"])
+        .validate_in(&no_tenants, &[])
+        .expect_err("a host that states no tenant refuses per-tenant limits");
+    assert_eq!(
+        refused.field_path(),
+        "admissions.held.rate_limits[0].shared"
+    );
 }
 
 #[cfg(feature = "in-process")]

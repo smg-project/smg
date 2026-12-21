@@ -137,8 +137,6 @@ fn a_keyed_request_follows_its_settled_pin_under_no_lease() {
 fn a_followed_pin_names_the_key_its_document_derived() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.rule_mut(0);
-    rule.expect("the stock rule").sticky_header = String::new();
     document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,

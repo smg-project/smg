@@ -616,9 +616,12 @@ fn resized_dispatch_behind_an_ended_send_is_not_double_counted() {
         ..Target::default()
     };
     tally.dispatched(&lease, &target, Side::Single, 0, || true);
-    assert!(room
-        .admitted
-        .sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (sized(60), None)));
+    assert!(room.admitted.sent_booked(
+        (0, Key::Seed(1)),
+        (FIRST, false),
+        (room.ids[0], 0),
+        (sized(60), None)
+    ));
     assert_eq!(
         both(&room.load_limits),
         [true, true],

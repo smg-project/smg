@@ -36,6 +36,11 @@ In ``EngineCore`` processes, :func:`register` also wraps
 a cache reset succeeds, pending KV events (including ``AllBlocksCleared``) are
 drained and published immediately instead of waiting for the next scheduler
 step.
+
+In the frontend process, :func:`register` (and ``smg_grpc_servicer.vllm.servicer``
+at import time) wraps ``MPClient._apply_ready_response``
+(:func:`smg_grpc_servicer.vllm.ready_capacity.install_ready_capacity_hook`) so
+each data-parallel rank retains its own profiled ``kv_cache_size_tokens``.
 """
 
 from __future__ import annotations
@@ -66,6 +71,7 @@ from smg_grpc_servicer.vllm.launcher_switch import (
     SUPPORTED_VLLM_RELEASES,
     install_launcher_switch,
 )
+from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
 
 logger = logging.getLogger(__name__)
 
@@ -413,11 +419,13 @@ def install_kv_flush_hook() -> bool:
 def register() -> None:
     """The ``vllm.general_plugins`` entry point. Idempotent, and loaded in
     every vLLM process: it wraps the parser class's parse step, installs the
-    launcher switch's import hook, and hooks ``EngineCore.reset_prefix_cache``
-    to publish pending KV events."""
+    launcher switch's import hook, hooks ``EngineCore.reset_prefix_cache`` to
+    publish pending KV events, and hooks ``MPClient._apply_ready_response`` to
+    retain per-rank KV capacities."""
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     install_kv_flush_hook()
+    install_ready_capacity_hook()
     if getattr(FlexibleArgumentParser, _FLAG_MARK, False):
         return
     original = FlexibleArgumentParser.parse_known_args

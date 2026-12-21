@@ -1323,3 +1323,333 @@ async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_s
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("a clean stop");
 }
+
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_remote_gateway_hashes_with_the_controllers_learned_block_size_from_welcome() {
+    use std::sync::{Arc, Mutex};
+
+    use mock_worker::{grpc::serve_with_listener_until, overrides::fresh_for_port};
+    use smg_grand_central::{
+        document::Needs,
+        engine::{
+            Candidate, InProcess, LentList, ListCell, PlaceRequest, RequestFacts, Scorer, TieBand,
+            WireModes, WorkerData, WorkerLists,
+        },
+        service::{
+            client::Link,
+            proto::{HashKind, ModelHashing},
+            watcher::Watcher,
+        },
+        stages::{Lifecycle, StageRegistry},
+        store::{HealthPolicy, Signals},
+        worker_host::{Members, Objects},
+    };
+    use smg_grpc_client::{vllm_proto, VllmEngineClient};
+    use smg_worker::{
+        identity::basic::{RuntimeType, Worker},
+        registry::WorkerRegistry,
+    };
+    use tokio::net::TcpListener;
+    use tokio_stream::StreamExt as _;
+    use tonic::transport::Endpoint;
+
+    use crate::{engines::engine_config, net::loopback};
+
+    #[derive(Debug)]
+    struct SeenBlocks(Arc<Mutex<Vec<(u32, usize, u32)>>>);
+    impl Lifecycle for SeenBlocks {}
+    impl Scorer for SeenBlocks {
+        fn name(&self) -> &'static str {
+            "seen-blocks"
+        }
+        fn needs(&self) -> Needs {
+            let mut needs = Needs::default();
+            needs.affinity = true;
+            needs
+        }
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            _candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            let from_col = kept
+                .iter()
+                .filter_map(|&index| facts.affinity.get(index as usize))
+                .map(|a| a.overlap_blocks)
+                .max()
+                .unwrap_or(0);
+            let from_named = facts
+                .named
+                .map(|named| {
+                    named
+                        .holders
+                        .iter()
+                        .map(|h| h.overlap_blocks)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            self.0.lock().expect("lock").push((
+                facts.block_size,
+                facts.block_hashes.len(),
+                from_col.max(from_named),
+            ));
+            out.fill(0.5);
+            TieBand::NORMALIZED
+        }
+    }
+
+    const GATEWAY: &str = "gateway-hashing";
+    const MODEL: &str = "m";
+    const BLOCK: u32 = 256;
+    const EXPLICIT: u32 = 64;
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let listener = TcpListener::bind(loopback())
+        .await
+        .expect("a loopback port");
+    let engine_addr = listener.local_addr().expect("bound engine port");
+    fresh_for_port(engine_addr.port());
+    let mut mock_cfg = engine_config(engine_addr.port(), 1);
+    mock_cfg.model_id = MODEL.to_owned();
+    mock_cfg.engine.block_size = BLOCK;
+    let (stop_engine, stopped_engine) = oneshot::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test engine server shuts down on stop_engine drop"
+    )]
+    let engine_task = tokio::spawn(serve_with_listener_until(
+        Arc::new(mock_cfg),
+        listener,
+        async move {
+            let _ = stopped_engine.await;
+        },
+    ));
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut catalog = StageRegistry::builtin();
+    let seen_for_stage = Arc::clone(&seen);
+    catalog
+        .scorer_with("seen-blocks", move |_| {
+            Ok(Box::new(SeenBlocks(Arc::clone(&seen_for_stage))))
+        })
+        .expect("free scorer name");
+
+    let mut cfg = config();
+    cfg.decide_shards = 1;
+    let mut controller = Controller::bind_with(cfg, catalog).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder, tables) = (
+        controller.store(),
+        controller.workers(),
+        controller.kv_tables(),
+    );
+
+    let w0_url = "http://w0.fleet:8000".to_owned();
+    let w1_url = format!("http://{engine_addr}");
+    let _w0 = ready(
+        &holder,
+        &store,
+        WorkerFacts {
+            key: w0_url.clone(),
+            engine: w0_url,
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(256),
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..WorkerFacts::default()
+        },
+    )
+    .expect("w0 ready");
+    let w1_id = ready(
+        &holder,
+        &store,
+        WorkerFacts {
+            key: w1_url.clone(),
+            engine: w1_url.clone(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            engine_kind: RuntimeType::Vllm.as_str().to_owned(),
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(256),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..WorkerFacts::default()
+        },
+    )
+    .expect("w1 ready");
+
+    let spec_json = |generation: u64, block_size: Option<u32>, scorer: &str| {
+        let view = match block_size {
+            Some(bs) => format!(r#","view":{{"block_size":{bs}}}"#),
+            None => String::new(),
+        };
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation}{view},
+               "profiles":{{"p":{{"filter":["healthy"],"score":["prefix-affinity","{scorer}"],"pick":"best"}}}},
+               "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("valid policy spec")
+    };
+    let ctrl_doc = spec_json(1, None, "seen-blocks");
+    let mut ctrl_catalog = StageRegistry::builtin();
+    let seen_for_spec = Arc::clone(&seen);
+    ctrl_catalog
+        .scorer_with("seen-blocks", move |_| {
+            Ok(Box::new(SeenBlocks(Arc::clone(&seen_for_spec))))
+        })
+        .expect("free scorer name");
+    let ctrl_spec =
+        AppliedSpec::validate_in(&ctrl_doc, &ctrl_catalog, &[]).expect("ctrl spec validates");
+    store.apply(ctrl_spec).expect("apply gen 1");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+
+        let prompt: Vec<u32> = (1..=2 * BLOCK).collect();
+        let client = VllmEngineClient::connect(&w1_url)
+            .await
+            .expect("connect mock engine");
+        let mut stream = client
+            .generate(vllm_proto::GenerateRequest {
+                request_id: "seed-256".to_owned(),
+                input: Some(vllm_proto::generate_request::Input::Tokenized(
+                    vllm_proto::TokenizedInput {
+                        original_text: String::new(),
+                        input_ids: prompt.clone(),
+                    },
+                )),
+                sampling_params: Some(vllm_proto::SamplingParams {
+                    max_tokens: Some(4),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            })
+            .await
+            .expect("generate starts");
+        while let Some(frame) = stream.next().await {
+            frame.expect("stream frame");
+        }
+
+        let started = Instant::now();
+        while tables.block_size(MODEL) != Some(BLOCK) || tables.indexed_blocks(w1_id, 0) < 2 {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "controller did not learn 256-token blocks: size={:?} indexed={}",
+                tables.block_size(MODEL),
+                tables.indexed_blocks(w1_id, 0)
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let gateway_addr = addresses.of(Scope::Gateway).expect("gateway listener");
+        let endpoint =
+            Endpoint::from_shared(format!("http://{gateway_addr}")).expect("gateway endpoint");
+        let link = Link::connect(endpoint, GATEWAY)
+            .await
+            .expect("connect link");
+        let mut expected = ModelHashing::default();
+        expected.model = MODEL.to_owned();
+        expected.block_size = BLOCK;
+        expected.kind = HashKind::Token.into();
+        assert_eq!(link.welcome().hashing, vec![expected]);
+
+        let gw_registry = Arc::new(WorkerRegistry::<Members>::new());
+        let gw_store = Arc::new(MemoryStore::new());
+        let gw_objects = Arc::new(Objects::new(Arc::clone(&gw_registry)));
+        let mut watcher = Watcher::new(Arc::clone(&gw_store), Arc::clone(&gw_objects));
+        let mut watch = watcher.open_on(&link).await.expect("open watch");
+        while gw_registry.get_all().len() < 2 {
+            assert!(watch.next().await.expect("watch event"));
+        }
+        drop(watch);
+
+        let mut gw_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+        gw_doc.generation = 1;
+        gw_doc.view.block_size = None;
+        let gw_spec = AppliedSpec::validate(&gw_doc).expect("gw spec validates");
+        let (gw_engine, gw_task) = InProcess::start(
+            gw_spec,
+            WorkerData::of(Arc::clone(&gw_registry) as _, None, None),
+        );
+        #[expect(clippy::disallowed_methods, reason = "aborted at test end")]
+        let gw_task = tokio::spawn(gw_task);
+
+        let workers: Arc<[Arc<dyn Worker>]> = gw_registry.get_all().into();
+        let cell = ListCell::default();
+
+        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&workers, &cell)));
+        req.prompt.tokens = Some(&prompt);
+        req.request_id = Some("req-welcome-256");
+        let asked = gw_engine
+            .place_asked(&link, &gw_objects, &req, Duration::from_secs(5))
+            .await;
+        let placed = asked.place(&req).expect("placed by controller");
+        assert_eq!(
+            placed.worker.url(),
+            w1_url,
+            "256-token prompt must match w1's cached blocks in the controller's index"
+        );
+        drop(placed);
+
+        let first = seen
+            .lock()
+            .expect("lock")
+            .pop()
+            .expect("controller scored req 1");
+        assert_eq!(first, (BLOCK, 2, 2));
+
+        let mut explicit_gw = gw_doc.clone();
+        explicit_gw.generation = 2;
+        explicit_gw.view.block_size = Some(EXPLICIT);
+        let gw_explicit = AppliedSpec::validate(&explicit_gw).expect("gw explicit spec");
+        gw_engine.apply(gw_explicit).expect("gw gen 2");
+
+        let mut req2 = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&workers, &cell)));
+        req2.prompt.tokens = Some(&prompt);
+        req2.request_id = Some("req-explicit-64");
+        let asked2 = gw_engine
+            .place_asked(&link, &gw_objects, &req2, Duration::from_secs(5))
+            .await;
+        let _placed2 = asked2.place(&req2).expect("placed under explicit view");
+
+        let second = seen
+            .lock()
+            .expect("lock")
+            .pop()
+            .expect("controller scored req 2");
+        assert_eq!(second, (EXPLICIT, (2 * BLOCK / EXPLICIT) as usize, 0));
+
+        gw_task.abort();
+        drop(stop_engine);
+        let _ = engine_task.await;
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
