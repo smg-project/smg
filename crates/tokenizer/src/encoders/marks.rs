@@ -404,11 +404,135 @@ pub(crate) fn segments(marked: &str) -> Result<Vec<PromptSegment>> {
     Ok(segments)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FLATTEN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DIRECT_SPAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Strips the wrapping [`START`] and [`END`] marks from a [`control!`] literal.
+#[inline]
+pub(crate) fn unmark(marked: &str) -> &str {
+    marked
+        .strip_prefix(START)
+        .and_then(|rest| rest.strip_suffix(END))
+        .unwrap_or(marked)
+}
+
+/// Flat prompt built directly with its control-token byte ranges, bypassing
+/// sentinel marks and [`flatten`]. Spans are recorded from `text.len()` at push
+/// time, so request text pushed via `push_str` cannot enter or shift one.
+pub(crate) struct SpanPrompt {
+    pub(crate) text: String,
+    pub(crate) controls: Vec<Range<usize>>,
+}
+
+impl SpanPrompt {
+    #[inline]
+    pub(crate) fn with_capacity(text_bytes: usize, control_count: usize) -> Self {
+        #[cfg(test)]
+        DIRECT_SPAN_CALLS.with(|c| c.set(c.get() + 1));
+        Self {
+            text: String::with_capacity(text_bytes),
+            controls: Vec::with_capacity(control_count),
+        }
+    }
+}
+
+impl std::fmt::Write for SpanPrompt {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
+/// Output sink shared by marked-string rendering (`String`) and direct span
+/// emission ([`SpanPrompt`]).
+pub(crate) trait PromptSink: std::fmt::Write {
+    fn push_str(&mut self, text: &str);
+    fn push_control(&mut self, marked_token: &str);
+    fn push_marked(&mut self, marked: &str);
+}
+
+impl PromptSink for String {
+    #[inline]
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+    #[inline]
+    fn push_control(&mut self, marked_token: &str) {
+        String::push_str(self, marked_token);
+    }
+    #[inline]
+    fn push_marked(&mut self, marked: &str) {
+        String::push_str(self, marked);
+    }
+}
+
+impl PromptSink for SpanPrompt {
+    #[inline]
+    fn push_str(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+    #[inline]
+    fn push_control(&mut self, marked_token: &str) {
+        let start = self.text.len();
+        self.text.push_str(unmark(marked_token));
+        self.controls.push(start..self.text.len());
+    }
+    fn push_marked(&mut self, marked: &str) {
+        // Callers pass only renderer-marked fragments whose marks are paired.
+        let _ = pieces(marked, |control, piece| {
+            let start = self.text.len();
+            self.text.push_str(piece);
+            if control {
+                self.controls.push(start..self.text.len());
+            }
+        });
+    }
+}
+
+impl<S: PromptSink + ?Sized> PromptSink for &mut S {
+    #[inline]
+    fn push_str(&mut self, text: &str) {
+        (**self).push_str(text);
+    }
+    #[inline]
+    fn push_control(&mut self, marked_token: &str) {
+        (**self).push_control(marked_token);
+    }
+    #[inline]
+    fn push_marked(&mut self, marked: &str) {
+        (**self).push_marked(marked);
+    }
+}
+
+/// The segments of a flat `text` whose control tokens stand at `controls`
+/// (sorted, non-overlapping, in bounds), matching [`segments`].
+pub(crate) fn segments_from_spans(text: &str, controls: &[Range<usize>]) -> Vec<PromptSegment> {
+    let mut out = Vec::with_capacity(controls.len() * 2 + 1);
+    let mut cursor = 0;
+    for span in controls {
+        if cursor < span.start {
+            out.push(PromptSegment::text(&text[cursor..span.start]));
+        }
+        out.push(PromptSegment::control(&text[span.start..span.end]));
+        cursor = span.end;
+    }
+    if cursor < text.len() {
+        out.push(PromptSegment::text(&text[cursor..]));
+    }
+    out
+}
+
 /// The flat prompt a marked prompt spells (the marks removed) and the byte
 /// ranges of the control tokens in it, in order: what [`segments`] would
 /// yield, in one pass and one copy, for the common case where the flat text
 /// is what gets encoded. An error when the marks do not pair up.
 pub(crate) fn flatten(marked: &str) -> Result<(String, Vec<Range<usize>>)> {
+    #[cfg(test)]
+    FLATTEN_CALLS.with(|c| c.set(c.get() + 1));
     let mut text = String::with_capacity(marked.len());
     // The controls of a few turns stand in the first allocation.
     let mut controls = Vec::with_capacity(32);
@@ -789,6 +913,69 @@ mod tests {
         assert_eq!(text, strip(&marked));
         assert_eq!(flatten("").unwrap(), (String::new(), vec![]));
         assert_eq!(flatten("plain").unwrap(), ("plain".to_owned(), vec![]));
+    }
+
+    #[test]
+    fn span_prompt_and_segments_from_spans_match_flatten_and_segments() {
+        let before_direct = DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
+        let empty = SpanPrompt::with_capacity(0, 0);
+        assert_eq!(
+            DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - before_direct,
+            1
+        );
+        assert!(empty.text.is_empty());
+        assert!(empty.controls.is_empty());
+        assert_eq!(segments_from_spans(&empty.text, &empty.controls), vec![]);
+
+        // Offset-0, adjacent, look-alike plain text, push_marked after prior bytes, and trailing control.
+        let before_flatten = FLATTEN_CALLS.with(std::cell::Cell::get);
+        let mut spans = SpanPrompt::with_capacity(128, 8);
+        spans.push_control(control!("<bos>"));
+        spans.push_control(control!("<usr>"));
+        spans.push_str("plain</think>text");
+        spans.push_marked(&format!(
+            "mid{}<end>{}tail",
+            control!("<c1>"),
+            control!("<c2>")
+        ));
+        spans.push_control(control!("<eos>"));
+        assert_eq!(
+            FLATTEN_CALLS.with(std::cell::Cell::get),
+            before_flatten,
+            "SpanPrompt must not call flatten"
+        );
+
+        let marked = format!(
+            "{}{}plain</think>textmid{}<end>{}tail{}",
+            control!("<bos>"),
+            control!("<usr>"),
+            control!("<c1>"),
+            control!("<c2>"),
+            control!("<eos>"),
+        );
+        let (flat_text, flat_controls) = flatten(&marked).expect("paired marks");
+        assert_eq!(FLATTEN_CALLS.with(std::cell::Cell::get) - before_flatten, 1);
+        assert_eq!(spans.text, flat_text);
+        assert_eq!(spans.controls, flat_controls);
+        assert_eq!(spans.controls[0], 0..5);
+        assert_eq!(&spans.text[spans.controls[0].clone()], "<bos>");
+        assert_eq!(spans.controls[1], 5..10);
+        assert_eq!(&spans.text[spans.controls[1].clone()], "<usr>");
+        let lookalike_pos = spans.text.find("</think>").expect("look-alike text");
+        assert!(
+            spans
+                .controls
+                .iter()
+                .all(|r| r.end <= lookalike_pos || r.start >= lookalike_pos + "</think>".len()),
+            "plain look-alike must not fall inside any control span"
+        );
+        let last = spans.controls.last().expect("trailing eos span");
+        assert_eq!(last.end, spans.text.len());
+        assert_eq!(&spans.text[last.clone()], "<eos>");
+
+        let from_spans = segments_from_spans(&spans.text, &spans.controls);
+        let from_marked = segments(&marked).expect("paired marks");
+        assert_eq!(from_spans, from_marked);
     }
 
     /// The one scan of a marked prompt, held to the reading by two searches a
