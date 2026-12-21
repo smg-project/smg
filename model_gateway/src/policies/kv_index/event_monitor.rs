@@ -39,7 +39,7 @@ pub(crate) struct KvBlockSize {
     pub(crate) from_events: bool,
 }
 
-/// Manages per-worker KV cache event subscriptions: one tokio task per gRPC worker feeds the
+/// Manages KV cache event subscriptions: one tokio task per gRPC engine feeds the
 /// backend's KV cache event stream into a [`KvIndex`] shared by the workers of a `model_id`.
 pub struct KvEventMonitor {
     /// `Arc` so the stats task shares the map without the monitor: `PeriodicTask` joins its thread
@@ -54,7 +54,6 @@ struct IndexHost {
     indexers: Arc<DashMap<String, Arc<KvIndex>>>,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
     sink: Arc<IndexSink>,
-    /// Stays `false` until shared engine streams (#12782) enroll DP siblings as members.
     shared_engines: bool,
 }
 
@@ -179,7 +178,7 @@ impl KvEventMonitor {
             indexers: Arc::clone(&indexers),
             sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
             block_sizes: Arc::clone(&block_sizes),
-            shared_engines: false,
+            shared_engines: true,
         });
         Self {
             indexers,

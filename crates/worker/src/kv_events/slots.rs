@@ -14,6 +14,8 @@ pub(super) struct Member {
     pub unavailable: Option<metrics::Gauge>,
     pub model_id: String,
     pub kind: SubscriptionKind,
+    pub refused: bool,
+    pub waiting_for_place: bool,
 }
 
 /// Whether a stream may reach a worker object: the registry holds it.
@@ -36,10 +38,11 @@ impl<T> Default for EngineSlot<T> {
 
 impl<T> EngineSlot<T> {
     /// Events where a member asks for them, carried by the lowest rank that asks for that kind;
-    /// only a member whose object `held` passes asks.
+    /// only a live, non-refused member whose object `held` passes asks.
     fn wants(&self, held: Held<'_>) -> Option<Wanted> {
         self.members
             .iter()
+            .filter(|(_, member)| !member.refused)
             .filter_map(|(url, member)| Some((url, member, member.worker.upgrade().filter(held)?)))
             .min_by_key(|(url, member, worker)| {
                 let loads = member.kind != SubscriptionKind::Events;
@@ -109,7 +112,7 @@ impl<T> Slots<T> {
         worker: &Arc<dyn Worker>,
         model_id: String,
         kind: SubscriptionKind,
-    ) {
+    ) -> Option<Member> {
         let member = Member {
             worker: Arc::downgrade(worker),
             runtime: worker.runtime_state().as_ref().map(Arc::downgrade),
@@ -117,6 +120,8 @@ impl<T> Slots<T> {
                 .then(|| Metrics::kv_events_unavailable_gauge(worker.url())),
             model_id,
             kind,
+            refused: false,
+            waiting_for_place: false,
         };
         let filed = self.keys.get(worker.url()).filter(|old| *old != key);
         if let Some(old) = filed.cloned() {
@@ -124,11 +129,22 @@ impl<T> Slots<T> {
         }
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
-        slot.members.insert(worker.url().to_string(), member);
+        slot.members.insert(worker.url().to_string(), member)
     }
 
     pub(super) fn member(&self, key: &str, url: &str) -> Option<&Member> {
         self.engines.get(key)?.members.get(url)
+    }
+
+    pub(super) fn member_mut(&mut self, key: &str, url: &str) -> Option<&mut Member> {
+        self.engines.get_mut(key)?.members.get_mut(url)
+    }
+
+    pub(super) fn set_waiting(&mut self, key: &str, url: &str, waiting: bool) -> bool {
+        self.member_mut(key, url).is_some_and(|m| {
+            m.waiting_for_place = waiting && !m.refused && m.kind == SubscriptionKind::Events;
+            m.waiting_for_place
+        })
     }
 
     pub(super) fn leave(&mut self, key: &str, worker_url: &str) -> Option<Member> {
@@ -145,7 +161,9 @@ impl<T> Slots<T> {
     pub(super) fn workers(&self, key: &str, held: Held<'_>) -> Vec<Arc<dyn Worker>> {
         let slot = self.engines.get(key);
         let members = slot.into_iter().flat_map(|slot| slot.members.values());
-        let live = members.filter_map(|member| member.worker.upgrade().filter(held));
+        let live = members
+            .filter(|m| !m.refused)
+            .filter_map(|member| member.worker.upgrade().filter(held));
         live.collect()
     }
 
@@ -154,14 +172,15 @@ impl<T> Slots<T> {
             .get(key)
             .into_iter()
             .flat_map(|s| s.members.values())
-            .filter(|m| m.kind == SubscriptionKind::Events)
+            .filter(|m| !m.refused && m.kind == SubscriptionKind::Events)
             .filter_map(|m| m.worker.upgrade().filter(held))
             .collect()
     }
 
     pub(super) fn has_events_member(&self, model: &str, held: Held<'_>) -> bool {
         let ok = |m: &Member| {
-            m.kind == SubscriptionKind::Events
+            !m.refused
+                && m.kind == SubscriptionKind::Events
                 && m.model_id == model
                 && m.worker.upgrade().as_ref().is_some_and(held)
         };
@@ -169,6 +188,13 @@ impl<T> Slots<T> {
             .values()
             .flat_map(|s| s.members.values())
             .any(ok)
+    }
+
+    pub(super) fn any_waiting(&self) -> bool {
+        self.engines
+            .values()
+            .flat_map(|s| s.members.values())
+            .any(|m| !m.refused && m.kind == SubscriptionKind::Events && m.waiting_for_place)
     }
 
     /// Whether the slot's member under `worker`'s URL is this object (the
@@ -409,5 +435,41 @@ mod tests {
         assert!(!slots.has_events_member("m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
+    }
+
+    #[test]
+    fn a_refused_member_asks_for_nothing_until_another_object_joins_in_its_place() {
+        let mut slots = Slots::<u8>::default();
+        let (events, loads) = (rank_worker(0), rank_worker(1));
+        slots.join(ENGINE, &events, "m".to_string(), Events);
+        slots.join(ENGINE, &loads, "m".to_string(), Loads);
+        assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
+        assert!(slots.has_events_member("m", &|_| true));
+
+        assert!(slots.set_waiting(ENGINE, events.url(), true));
+        assert!(slots.any_waiting());
+        assert!(slots
+            .member(ENGINE, events.url())
+            .is_some_and(|m| m.waiting_for_place));
+        let m = slots.member_mut(ENGINE, events.url()).unwrap();
+        m.refused = true;
+        m.waiting_for_place = false;
+        assert!(!slots.any_waiting());
+        assert!(slots
+            .member(ENGINE, events.url())
+            .is_some_and(|m| m.refused));
+        assert_eq!(wanted(&slots), Some((Loads, Some(1), "m".to_string())));
+        assert!(!slots.has_events_member("m", &|_| true));
+        assert!(slots.events_members(ENGINE, &|_| true).is_empty());
+        assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
+        assert!(slots.holds(ENGINE, &events));
+
+        slots.leave(ENGINE, loads.url());
+        assert_eq!(wanted(&slots), None);
+
+        let again = rank_worker(0);
+        slots.join(ENGINE, &again, "m".to_string(), Events);
+        assert!(!slots.member(ENGINE, again.url()).is_some_and(|m| m.refused));
+        assert_eq!(wanted(&slots), Some((Events, Some(0), "m".to_string())));
     }
 }

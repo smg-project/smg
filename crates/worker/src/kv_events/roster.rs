@@ -16,6 +16,8 @@ pub(super) struct EngineRoster {
     all: Vec<Arc<dyn Worker>>,
     /// Paired 1:1 with `all`: `gauges[i]` is `all[i]`'s enrollment availability gauge.
     gauges: Vec<Option<metrics::Gauge>>,
+    /// Filed `Events` members no longer held by the registry, retained until purged.
+    retained: Vec<Arc<dyn Worker>>,
 }
 
 impl EngineRoster {
@@ -52,6 +54,11 @@ impl EngineRoster {
             }
         }
         roster
+    }
+
+    pub(super) fn with_retained(mut self, retained: Vec<Arc<dyn Worker>>) -> Self {
+        self.retained = retained;
+        self
     }
 
     #[cfg(test)]
