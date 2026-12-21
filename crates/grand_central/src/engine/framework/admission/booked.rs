@@ -773,9 +773,9 @@ impl Standing {
 
 pub(in crate::engine) type KeptBookings = Vec<(u64, Arc<Bookings>)>;
 
-/// Living documents' booking tables by generation, published whole so readers take no lock.
-/// Unset until a document keeps a booking, and again behind an apply that finds none.
-/// Single writer: the in-process engine's `keep_bookings`, under `telling`.
+/// Retained booking tables by generation, published whole so readers take no lock.
+/// Keeps holding documents' tables before their first booking and orphaned tables while
+/// records remain; `None` means no retained tables. Writer: `keep_bookings` under `telling`.
 #[derive(Debug, Default)]
 pub(crate) struct ActiveBookings {
     documents: ArcSwapOption<KeptBookings>,
