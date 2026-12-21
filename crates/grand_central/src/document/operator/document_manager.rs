@@ -1,6 +1,8 @@
 //! On a replica, one number must never identify two documents. Keep store entry outside [`holding`]
 //! because a panic there may leave a partial write.
 
+#[cfg(feature = "controller")]
+use std::collections::VecDeque;
 use std::{
     any::Any,
     fmt,
@@ -374,6 +376,9 @@ fn no_spec_store() -> SpecRejected {
 /// Generation, digest and host requirements. `None` means the document was unchanged.
 type Written = (u64, Digest, Option<Vec<NeedsRow>>);
 
+#[cfg(feature = "controller")]
+const SEEN_DIGESTS_MAX: usize = 64;
+
 /// Manages one policy source and, for a spec store, owns its directory and rollback history.
 pub struct DocumentManager {
     store: Arc<MemoryStore>,
@@ -393,6 +398,8 @@ pub struct DocumentManager {
     /// Locked across store entry and the swap so readers see matching numbers and bytes
     /// without waiting for validation. Initially `None`.
     held: Mutex<Option<Held>>,
+    #[cfg(feature = "controller")]
+    seen: Mutex<VecDeque<Digest>>,
     /// Highest number on file at bind, including refusals. Zero without a spec store.
     highest_at_bind: AtomicU64,
     #[cfg(any(test, feature = "controller"))]
@@ -433,6 +440,8 @@ impl DocumentManager {
             dir: OnceLock::new(),
             on_file: Mutex::new(Vec::new()),
             held: Mutex::new(None),
+            #[cfg(feature = "controller")]
+            seen: Mutex::new(VecDeque::new()),
             highest_at_bind: AtomicU64::new(0),
             #[cfg(any(test, feature = "controller"))]
             refused_at_bind: OnceLock::new(),
@@ -531,6 +540,8 @@ impl DocumentManager {
     ) -> Result<bool, StaleGeneration> {
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let bytes = kept.document.len();
+        #[cfg(feature = "controller")]
+        let previous = self.standing().1;
         {
             let mut held = self.held.lock();
             if !publish(&self.store, next)? {
@@ -538,6 +549,13 @@ impl DocumentManager {
             }
             *held = Some(kept);
             on_standing(generation, digest);
+        }
+        #[cfg(feature = "controller")]
+        {
+            if let Some(previous) = previous {
+                self.record_digest(previous);
+            }
+            self.record_digest(digest);
         }
         self.applied.fetch_add(1, Ordering::Relaxed);
         info!(
@@ -626,6 +644,22 @@ impl DocumentManager {
     #[cfg(feature = "controller")]
     pub(crate) fn catalog(&self) -> &StageRegistry {
         &self.catalog
+    }
+
+    #[cfg(feature = "controller")]
+    fn record_digest(&self, digest: Digest) {
+        let mut seen = self.seen.lock();
+        if let Some(pos) = seen.iter().position(|&existing| existing == digest) {
+            seen.remove(pos);
+        } else if seen.len() == SEEN_DIGESTS_MAX {
+            seen.pop_front();
+        }
+        seen.push_back(digest);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn seen_digests(&self) -> Vec<Digest> {
+        self.seen.lock().iter().copied().collect()
     }
 
     #[cfg(feature = "controller")]
@@ -736,6 +770,10 @@ impl DocumentManager {
                     "a generation on file is no document of this build: the read call does not answer it"
                 ),
             }
+        }
+        #[cfg(feature = "controller")]
+        for digest in on_file.iter().filter_map(|retained| retained.digest) {
+            self.record_digest(digest);
         }
         *self.on_file.lock() = on_file;
         let highest = dir.newest_first().next().map_or(0, |file| file.generation);

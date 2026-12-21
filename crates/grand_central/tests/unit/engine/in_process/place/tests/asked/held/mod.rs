@@ -22,6 +22,7 @@ mod own_counts;
 mod own_ticket;
 mod pauses;
 mod refusal_block;
+mod resized;
 mod room;
 mod waits;
 mod would_refuse;

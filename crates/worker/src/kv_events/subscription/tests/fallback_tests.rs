@@ -66,7 +66,7 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
             &mut leaving,
             Some(weak_loads),
             &mut backoff,
-            || {},
+            |_| {},
         )
         .await;
     });
@@ -177,7 +177,7 @@ async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster()
             &mut leaving,
             Some(weak_loads),
             &mut backoff,
-            || {},
+            |_| {},
         )
         .await;
     });
@@ -241,7 +241,7 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
                 &mut leaving,
                 Some(weak_loads),
                 &mut backoff,
-                || {},
+                |_| {},
             )
             .await;
         });
@@ -307,7 +307,7 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
             &mut leaving,
             None,
             &mut backoff,
-            || {},
+            |_| {},
         );
         tokio::pin!(loop_fut);
 
@@ -359,7 +359,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
             &mut leaving,
             None,
             &mut backoff,
-            || {},
+            |_| {},
         );
         tokio::pin!(loop_fut);
 
@@ -424,7 +424,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             &mut leaving,
             None,
             &mut backoff,
-            || {},
+            |_| {},
         )
         .await
     );
@@ -438,7 +438,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             &mut leaving,
             None,
             &mut backoff,
-            || {},
+            |_| {},
         )
         .await
     );
@@ -517,7 +517,7 @@ async fn loads_only_unimplemented_logs_servicer_reason_and_stops() {
                 &mut leaving,
                 None,
                 &mut backoff,
-                || {},
+                |_| {},
             ),
         )
         .await
@@ -611,7 +611,7 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
             &mut leaving,
             Some(weak_loads),
             &mut backoff,
-            || {},
+            |_| {},
         ),
     )
     .await

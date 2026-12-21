@@ -879,7 +879,7 @@ Built too: a controller's side: it names the request's lease to the gateway that
 
 The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in the list `scheduler.queues`, of one to eight queues.
-Write a scheduler exactly when a load limit counts sends.
+A scheduler is optional with load limits; when written, each non-`encode` role under `load_limits` needs a `sent.` metric.
 A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
 Decisions 29 to 34 are this section's.
 
@@ -2728,9 +2728,9 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
     It also refuses a profile that reads a ring on that binding.
 
     A frame that hashes text matches no block of that index.
-    A gateway under a controller hears no cache event, so it hashes a prompt by `view.block_size`, or by 16 tokens where the spec states none.
+    With `view.block_size` unset, a gateway hashes by the size its controller told last, or 16 tokens where it told none; an explicit `view.block_size` wins.
     Where a model's workers publish another size, no block of a frame matches the controller's index.
-    The controller's leader writes one warning for a model whose recorded size is another, with both sizes.
+    Under an explicit `view.block_size`, the leader warns once per model whose recorded size differs, with both sizes.
     A request that its gateway decides by itself is matched by its whole prompt, and can take another binding there than at its controller.
     So is a frame that names its worker, and one that is decided over no list.
 
