@@ -210,7 +210,6 @@ impl LentRing for MembersRing {
 impl MembersRing {
     /// Carry from a larger ring off-thread only when the target spans at least 1/4 of it.
     const CARRY_MAX_RATIO: usize = 4;
-
     pub(crate) fn carry_within(&self, count: usize) -> bool {
         self.workers.len() <= count.saturating_mul(Self::CARRY_MAX_RATIO)
     }
@@ -282,7 +281,6 @@ impl MembersRing {
 thread_local! {
     static COUNTS: [std::cell::Cell<usize>; 3] = const { [const { std::cell::Cell::new(0) }; 3] };
 }
-
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn take_ring_counts() -> [usize; 3] {
     COUNTS.with(|c| c.each_ref().map(|x| x.replace(0)))

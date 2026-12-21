@@ -2112,3 +2112,78 @@ fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flig
     let g_after = registry.external_readiness_generation(scope);
     assert!(g_after > g0);
 }
+
+#[test]
+fn of_model_receives_exact_model_index_key() {
+    #[derive(Debug)]
+    struct Keyed {
+        members: Arc<[Arc<dyn Worker>]>,
+        key: Option<String>,
+    }
+
+    impl Generation for Keyed {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self { members, key: None }
+        }
+
+        fn of_model(model_id: &str, members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                key: Some(model_id.to_owned()),
+            }
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let registry = WorkerRegistry::<Keyed>::new();
+    let w1: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://w1:8000")
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    let w2: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://w2:8000")
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    let u1: Arc<dyn Worker> =
+        Arc::new(crate::test_support::BasicWorkerBuilder::new("http://u1:8000").build());
+    let id1 = registry.register(Arc::clone(&w1)).expect("w1");
+    assert_eq!(
+        registry.model_generation("m").unwrap().key.as_deref(),
+        Some("m")
+    );
+    assert_eq!(registry.global_generation().key.as_deref(), None);
+
+    registry.register(Arc::clone(&w2)).expect("w2");
+    assert_eq!(
+        registry.model_generation("m").unwrap().key.as_deref(),
+        Some("m")
+    );
+
+    registry.register(Arc::clone(&u1)).expect("u1");
+    assert_eq!(
+        registry
+            .model_generation(UNKNOWN_MODEL_ID)
+            .unwrap()
+            .key
+            .as_deref(),
+        Some(UNKNOWN_MODEL_ID)
+    );
+    assert_eq!(registry.global_generation().key.as_deref(), None);
+
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m"), ModelCard::new("m2")]));
+    assert_eq!(
+        registry.model_generation("m").unwrap().key.as_deref(),
+        Some("m")
+    );
+
+    registry.remove(&id1);
+    assert_eq!(
+        registry.model_generation("m").unwrap().key.as_deref(),
+        Some("m")
+    );
+}

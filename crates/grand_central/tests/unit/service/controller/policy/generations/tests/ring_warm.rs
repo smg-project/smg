@@ -40,6 +40,16 @@ use crate::{
 const MODEL: &str = "m";
 const SECOND_MODEL: &str = "m2";
 
+trait RingCheck {
+    fn has_ring(&self) -> bool;
+}
+
+impl RingCheck for Members {
+    fn has_ring(&self) -> bool {
+        self.ring_weak().is_some()
+    }
+}
+
 const START: OverloadThresholds = OverloadThresholds {
     waiting_requests: Some(8),
     token_usage: Some(0.8),
@@ -405,7 +415,7 @@ fn overload_switch_flip_keeps_every_replacement_generation_ring_warm() {
     let m2_ring_before = holder.ring(&m2_before, SECOND_MODEL) as *const _;
     let fleet_ring_before = holder.ring(&fleet_before, UNKNOWN_MODEL_ID) as *const _;
 
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let seen_fleet = parking_lot::Mutex::new(Vec::new());
     let laid = holder.state_overload_switch(&store, false, &|| {
         let m1 = model_gen(&holder, MODEL);
@@ -441,7 +451,7 @@ fn overload_switch_flip_keeps_every_replacement_generation_ring_warm() {
         }
         true
     });
-    let [carried_points, workers_hashed, _] = Objects::<Members>::take_ring_counts();
+    let [carried_points, workers_hashed, _] = Members::take_ring_counts();
     assert_eq!(
         (carried_points, workers_hashed),
         (0, 0),
@@ -552,9 +562,9 @@ fn deciding_thread_cold_ring_after_same_size_replacement_skips_same_workers() {
     assert_eq!(cold.members().len(), 4);
     assert!(!cold.has_ring(), "ordinary replacement leaves ring cold");
 
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let ring = holder.ring(&cold, MODEL);
-    let [_, _, same_workers_calls] = Objects::<Members>::take_ring_counts();
+    let [_, _, same_workers_calls] = Members::take_ring_counts();
     assert_eq!(
         same_workers_calls, 0,
         "deciding-thread cold ring build must not run same_workers before over"
@@ -582,9 +592,9 @@ fn cold_reload_with_many_single_worker_models_avoids_fleet_point_scans() {
     }
     yaml(&door, POWER_OF_TWO).expect("power_of_two applies");
 
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
-    let [carried_points, workers_hashed, _] = Objects::<Members>::take_ring_counts();
+    let [carried_points, workers_hashed, _] = Members::take_ring_counts();
     assert_eq!(
         carried_points, 0,
         "cold subset warm must build subsets independently instead of scanning fleet ring per model"
@@ -669,9 +679,9 @@ fn mixed_untagged_and_tagged_reload_keeps_fleet_carry_entry() {
     assert_eq!(global.members().len(), 9);
     assert!(!global.has_ring());
 
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let _ = holder.ring(&global, UNKNOWN_MODEL_ID);
-    let [_, workers_hashed, _] = Objects::<Members>::take_ring_counts();
+    let [_, workers_hashed, _] = Members::take_ring_counts();
     assert_eq!(
         workers_hashed, 1,
         "fleet ring carry must keep all 8 prior workers instead of being overwritten by untagged subset"
@@ -711,9 +721,9 @@ fn reload_with_more_than_eight_models_preserves_hot_entries_and_fleet_carry() {
         Role::Single,
         WireModes::GRPC,
     );
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let _ = holder.ring(&model_gen(&holder, "m0"), "m0");
-    let [carried_hot, hashed_hot, _] = Objects::<Members>::take_ring_counts();
+    let [carried_hot, hashed_hot, _] = Members::take_ring_counts();
     assert_eq!(hashed_hot, 1, "hot model only hashes its joiner");
     assert_eq!(
         carried_hot,
@@ -733,9 +743,9 @@ fn reload_with_more_than_eight_models_preserves_hot_entries_and_fleet_carry() {
         Role::Single,
         WireModes::GRPC,
     );
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let _ = holder.ring(&model_gen(&holder, &uncached), &uncached);
-    let [carried_uncached, hashed_uncached, _] = Objects::<Members>::take_ring_counts();
+    let [carried_uncached, hashed_uncached, _] = Members::take_ring_counts();
     assert_eq!(
         carried_uncached, 0,
         "named-model cache miss on deciding thread must not scan the cached fleet ring"
@@ -746,9 +756,9 @@ fn reload_with_more_than_eight_models_preserves_hot_entries_and_fleet_carry() {
     );
 
     let global = holder.registry().global_generation();
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let _ = holder.ring(&global, UNKNOWN_MODEL_ID);
-    let [_, hashed_global, _] = Objects::<Members>::take_ring_counts();
+    let [_, hashed_global, _] = Members::take_ring_counts();
     assert_eq!(
         hashed_global, 2,
         "fleet carry entry still carries all 24 prior workers and hashes only the 2 joiners"
@@ -807,9 +817,9 @@ fn overload_switch_flip_warms_newly_indexed_refreshed_model_cards() {
         holder.ring(&added, "added"),
         holder.ring(&added2, "added2"),
     ));
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let walked = walk_ids(holder.ring(&added, "added"), 0);
-    let [carried, hashed, _] = Objects::<Members>::take_ring_counts();
+    let [carried, hashed, _] = Members::take_ring_counts();
     assert_eq!((carried, hashed), (0, 0));
     assert_eq!(walked.len(), 2);
     assert!(walked.contains(&ids[0]) && walked.contains(&ids[1]));
@@ -862,9 +872,9 @@ fn cold_reload_shares_rings_across_same_membership_cards_and_carries_large_subse
         .collect();
     yaml(&door, POWER_OF_TWO).expect("power_of_two applies");
 
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
-    let [carried, hashed, _] = Objects::<Members>::take_ring_counts();
+    let [carried, hashed, _] = Members::take_ring_counts();
     assert_eq!(
         hashed, 8,
         "cold warm hashes only the 8 fleet workers; both 4-worker groups carry from fleet and share across cards"
@@ -905,9 +915,9 @@ fn cold_reload_shares_rings_across_same_membership_cards_and_carries_large_subse
     }
     yaml(&small_door, POWER_OF_TWO).expect("small power_of_two");
 
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     yaml(&small_door, CONSISTENT_HASHING).expect("small consistent_hashing");
-    let [small_carried, small_hashed, _] = Objects::<Members>::take_ring_counts();
+    let [small_carried, small_hashed, _] = Members::take_ring_counts();
     assert_eq!(
         small_carried, 0,
         "subsets smaller than 1/4 of the fleet avoid fleet point scans"
@@ -933,9 +943,9 @@ fn cold_reload_shares_rings_across_same_membership_cards_and_carries_large_subse
     write_multi(&almost_store, &almost_holder, "extra", &["extra"]);
     yaml(&almost_door, POWER_OF_TWO).expect("almost power_of_two");
 
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     yaml(&almost_door, CONSISTENT_HASHING).expect("almost consistent_hashing");
-    let [almost_carried, almost_hashed, _] = Objects::<Members>::take_ring_counts();
+    let [almost_carried, almost_hashed, _] = Members::take_ring_counts();
     assert_eq!(
         almost_carried,
         10 * 150,
@@ -964,7 +974,7 @@ fn overload_switch_flip_drops_superseded_refreshed_rings_and_hashes_linearly() {
         assert!(registry.refresh_models(&worker, vec![card(MODEL), card("added"), card("added2")]));
     }
 
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let observed = parking_lot::Mutex::new(Vec::<(usize, std::sync::Weak<_>)>::new());
     let retained_mid_flip = parking_lot::Mutex::new(Vec::new());
     let laid = holder.state_overload_switch(&store, false, &|| {
@@ -989,7 +999,7 @@ fn overload_switch_flip_drops_superseded_refreshed_rings_and_hashes_linearly() {
         true
     });
     assert_eq!(laid, 8);
-    let [_, hashed, _] = Objects::<Members>::take_ring_counts();
+    let [_, hashed, _] = Members::take_ring_counts();
 
     let mut sizes: Vec<usize> = observed.lock().iter().map(|(len, _)| *len).collect();
     sizes.sort_unstable();
@@ -1012,9 +1022,9 @@ fn overload_switch_flip_drops_superseded_refreshed_rings_and_hashes_linearly() {
         holder.ring(&added, "added"),
         holder.ring(&added2, "added2"),
     ));
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let walked = walk_ids(holder.ring(&added, "added"), 0);
-    let [carried, final_hashed, _] = Objects::<Members>::take_ring_counts();
+    let [carried, final_hashed, _] = Members::take_ring_counts();
     assert_eq!((carried, final_hashed), (0, 0));
     assert_eq!(walked.len(), 6);
     for id in &ids[..6] {
@@ -1053,10 +1063,10 @@ fn overload_switch_flip_in_mixed_untagged_and_tagged_fleet_skips_unknown_ring() 
     let registry = holder.registry();
     let fleet_before = holder.ring(&registry.global_generation(), UNKNOWN_MODEL_ID) as *const _;
     let model_before = holder.ring(&model_gen(&holder, MODEL), MODEL) as *const _;
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let laid = holder.state_overload_switch(&store, false, &|| true);
     assert_eq!(laid, 8);
-    let [carried, hashed, _] = Objects::<Members>::take_ring_counts();
+    let [carried, hashed, _] = Members::take_ring_counts();
     assert_eq!(
         (carried, hashed),
         (0, 0),
@@ -1096,12 +1106,12 @@ fn overload_switch_flip_in_mixed_untagged_and_tagged_fleet_skips_unknown_ring() 
     facts.ring_positions = vec![position];
     let request = Checked::new(frame).expect("valid frame");
     let taken = taken_at(&request, GATEWAY, (now, now), None);
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let decided = store
         .deciding(|world| decide(&store, world, &holder, &taken, &mut buffers, &loads, &own))
         .expect("engine decides")
         .0;
-    let [wild_carried, wild_hashed, _] = Objects::<Members>::take_ring_counts();
+    let [wild_carried, wild_hashed, _] = Members::take_ring_counts();
     assert_eq!((wild_carried, wild_hashed), (0, 0));
     assert_eq!(
         decided.pick().and_then(|p| p.targets.first().map(|t| t.id)),
@@ -1124,12 +1134,12 @@ fn overload_switch_flip_in_mixed_untagged_and_tagged_fleet_skips_unknown_ring() 
     let u_reg = all_untagged_holder.registry();
     let u_before =
         all_untagged_holder.ring(&u_reg.global_generation(), UNKNOWN_MODEL_ID) as *const _;
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     assert_eq!(
         all_untagged_holder.state_overload_switch(&all_untagged_store, false, &|| true),
         2
     );
-    assert_eq!(Objects::<Members>::take_ring_counts()[..2], [0, 0]);
+    assert_eq!(Members::take_ring_counts()[..2], [0, 0]);
     let u_after = u_reg.global_generation();
     assert!(u_after.has_ring());
     assert!(ptr::eq(
@@ -1204,9 +1214,9 @@ fn overload_switch_flip_warms_named_ring_when_unrebuilt_member_refreshed_to_unkn
         named.has_ring(),
         "named model generation remaining after b drops m must be warmed before publication"
     );
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let walked = walk_ids(holder.ring(&named, MODEL), 0);
-    let [carried, hashed, _] = Objects::<Members>::take_ring_counts();
+    let [carried, hashed, _] = Members::take_ring_counts();
     assert_eq!((carried, hashed), (0, 0));
     assert_eq!(walked, vec![id_a]);
 }
@@ -1282,10 +1292,10 @@ fn overload_switch_flip_deduplicates_alternating_dropped_card_pools() {
     assert!(registry.refresh_models(&shared_worker, vec![card("keep")]));
     holder.warm_rings();
 
-    let _ = Objects::<Members>::take_ring_counts();
+    let _ = Members::take_ring_counts();
     let laid = holder.state_overload_switch(&store, false, &|| true);
     assert_eq!(laid, 1, "only shared inherits overload defaults");
-    let [_, hashed, _] = Objects::<Members>::take_ring_counts();
+    let [_, hashed, _] = Members::take_ring_counts();
 
     let a0 = model_gen(&holder, &a_models[0]);
     let b0 = model_gen(&holder, &b_models[0]);
@@ -1315,4 +1325,150 @@ fn overload_switch_flip_deduplicates_alternating_dropped_card_pools() {
         hashed, 6,
         "two distinct 3-worker remaining pools must hash each worker once across all 32 dropped cards"
     );
+}
+
+#[test]
+fn overload_switch_flip_refreshed_from_model_to_explicit_unknown_hashes_linearly() {
+    let (store, holder, door) = stating();
+    register_on(&store, &holder, "w", MODEL, 6);
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+
+    let registry = holder.registry();
+    let fleet_before = holder.ring(&registry.global_generation(), UNKNOWN_MODEL_ID) as *const _;
+    let card = openai_protocol::model_card::ModelCard::new;
+    for i in 0..6 {
+        let object = registry
+            .get_id_by_url(&format!("http://w{i}:8000"))
+            .expect("registered object");
+        let worker = registry.get(&object).expect("registered worker");
+        assert!(registry.refresh_models(&worker, vec![card(UNKNOWN_MODEL_ID)]));
+    }
+
+    let _ = Members::take_ring_counts();
+    let seen_m = parking_lot::Mutex::new(Vec::<(usize, std::sync::Weak<_>)>::new());
+    let retained_m = parking_lot::Mutex::new(Vec::new());
+    let seen_u = parking_lot::Mutex::new(Vec::<usize>::new());
+    let warm_u = parking_lot::Mutex::new(Vec::<usize>::new());
+    let laid = holder.state_overload_switch(&store, false, &|| {
+        if let Some(m) = registry.model_generation(MODEL) {
+            assert!(m.has_ring(), "shrinking named model ring stays warm");
+            let len = m.members().len();
+            let mut seen = seen_m.lock();
+            for (prev_len, prev_weak) in seen.iter() {
+                if *prev_len > len && prev_weak.upgrade().is_some() {
+                    retained_m.lock().push((*prev_len, len));
+                }
+            }
+            if !seen.iter().any(|(seen_len, _)| *seen_len == len) {
+                seen.push((len, m.ring_weak().expect("warm m ring")));
+            }
+        }
+        if let Some(u) = registry.model_generation(UNKNOWN_MODEL_ID) {
+            let len = u.members().len();
+            let mut seen = seen_u.lock();
+            if !seen.contains(&len) {
+                seen.push(len);
+            }
+            if u.has_ring() {
+                warm_u.lock().push(len);
+            }
+        }
+        true
+    });
+    assert_eq!(laid, 6);
+    let [_, hashed, _] = Members::take_ring_counts();
+
+    assert_eq!(
+        hashed, 5,
+        "refreshing 6 workers from m to explicit [\"unknown\"] must hash linearly (5), not quadratically"
+    );
+    assert!(
+        warm_u.lock().is_empty(),
+        "unread unknown model-index ring must never be built during flip: {:?}",
+        *warm_u.lock()
+    );
+    assert!(
+        retained_m.lock().is_empty(),
+        "superseded intermediate m rings must drop mid-flip: {:?}",
+        *retained_m.lock()
+    );
+    let mut m_sizes: Vec<usize> = seen_m.lock().iter().map(|(len, _)| *len).collect();
+    m_sizes.sort_unstable();
+    assert_eq!(m_sizes, vec![1, 2, 3, 4, 5]);
+    let mut u_sizes = seen_u.lock().clone();
+    u_sizes.sort_unstable();
+    assert_eq!(u_sizes, vec![1, 2, 3, 4, 5, 6]);
+    assert!(registry.model_generation(MODEL).is_none());
+    assert!(
+        !registry
+            .model_generation(UNKNOWN_MODEL_ID)
+            .expect("unknown model-index entry exists")
+            .has_ring(),
+        "final unknown model-index generation stays cold"
+    );
+    let fleet_after = registry.global_generation();
+    assert!(fleet_after.has_ring());
+    assert!(ptr::eq(
+        holder.ring(&fleet_after, UNKNOWN_MODEL_ID),
+        fleet_before
+    ));
+}
+
+#[test]
+fn overload_switch_flip_refreshed_between_named_models_hashes_linearly() {
+    let (store, holder, door) = stating();
+    register_on(&store, &holder, "w", MODEL, 6);
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+
+    let registry = holder.registry();
+    let fleet_before = holder.ring(&registry.global_generation(), UNKNOWN_MODEL_ID) as *const _;
+    let card = openai_protocol::model_card::ModelCard::new;
+    for i in 0..6 {
+        let object = registry
+            .get_id_by_url(&format!("http://w{i}:8000"))
+            .expect("registered object");
+        let worker = registry.get(&object).expect("registered worker");
+        assert!(registry.refresh_models(&worker, vec![card(SECOND_MODEL)]));
+    }
+
+    let _ = Members::take_ring_counts();
+    let seen_m = parking_lot::Mutex::new(Vec::<usize>::new());
+    let seen_m2 = parking_lot::Mutex::new(Vec::<usize>::new());
+    let laid = holder.state_overload_switch(&store, false, &|| {
+        if let Some(m) = registry.model_generation(MODEL) {
+            assert!(m.has_ring());
+            let len = m.members().len();
+            let mut seen = seen_m.lock();
+            if !seen.contains(&len) {
+                seen.push(len);
+            }
+        }
+        if let Some(m2) = registry.model_generation(SECOND_MODEL) {
+            assert!(m2.has_ring());
+            let len = m2.members().len();
+            let mut seen = seen_m2.lock();
+            if !seen.contains(&len) {
+                seen.push(len);
+            }
+        }
+        true
+    });
+    assert_eq!(laid, 6);
+    let [_, hashed, _] = Members::take_ring_counts();
+
+    assert_eq!(
+        hashed, 10,
+        "refreshing 6 workers from m to m2 must hash linearly (5 shrinking m + 5 growing m2; size 6 reuses fleet)"
+    );
+    let mut m_sizes = seen_m.lock().clone();
+    m_sizes.sort_unstable();
+    assert_eq!(m_sizes, vec![1, 2, 3, 4, 5]);
+    let mut m2_sizes = seen_m2.lock().clone();
+    m2_sizes.sort_unstable();
+    assert_eq!(m2_sizes, vec![1, 2, 3, 4, 5, 6]);
+    assert!(registry.model_generation(MODEL).is_none());
+    let final_m2 = model_gen(&holder, SECOND_MODEL);
+    assert_eq!(final_m2.members().len(), 6);
+    assert!(final_m2.has_ring());
+    assert!(ptr::eq(holder.ring(&final_m2, SECOND_MODEL), fleet_before));
 }

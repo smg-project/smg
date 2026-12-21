@@ -506,7 +506,6 @@ impl<G: Generation> Objects<G> {
             .then(|| (self as &dyn Any).downcast_ref::<Objects<Members>>())
             .flatten()
             .map(|this| this.warm_all(true))
-            .filter(|r| !r.strong.is_empty())
             .map(CarriedRings::stage);
         let mut laid = 0;
         for object in changed.into_iter().filter_map(|id| self.object(id)) {
@@ -1193,33 +1192,13 @@ impl Objects<Members> {
 
     fn warm_all(&self, collect: bool) -> CarriedRings {
         let mut seen = CarriedRings::default();
-        let g = self.registry.global_generation();
-        let fleet = self.warm_one(&g, UNKNOWN_MODEL_ID, None, &mut seen, collect);
-        let models = self.registry.get_models();
-        for model in models.iter().filter(|m| m.as_str() != UNKNOWN_MODEL_ID) {
-            if let Some(m) = self.registry.model_generation(model) {
-                self.warm_one(&m, model, fleet.as_ref(), &mut seen, collect);
+        let mut warm = |members: &Members, model: &str, fleet: Option<&Arc<MembersRing>>| {
+            if members.members().is_empty() {
+                return None;
             }
-        }
-        seen
-    }
-
-    fn warm_one(
-        &self,
-        members: &Members,
-        model: &str,
-        fleet: Option<&Arc<MembersRing>>,
-        seen: &mut CarriedRings,
-        collect: bool,
-    ) -> Option<Arc<MembersRing>> {
-        if members.members().is_empty() {
-            return None;
-        }
-        let is_fleet = model == UNKNOWN_MODEL_ID;
-        let (mut built, mut reused) = (false, false);
-        let ring = members.warm_ring(
-            |m| self.fixed_facts(m),
-            |lists| {
+            let is_fleet = model == UNKNOWN_MODEL_ID;
+            let (mut built, mut reused) = (false, false);
+            let build = |lists: [LentList<'_>; 4]| {
                 built = true;
                 if let Some(f) = fleet.filter(|f| f.same_workers(&lists)) {
                     reused = true;
@@ -1233,31 +1212,38 @@ impl Objects<Members> {
                 let prev = {
                     let r = self.rings.lock();
                     let hit = r.iter().find(|(k, _)| &**k == model);
-                    hit.or_else(|| is_fleet.then(|| r.first()).flatten())
-                        .map(|(_, ring)| Arc::clone(ring))
+                    let hit = hit.or_else(|| is_fleet.then(|| r.first()).flatten());
+                    hit.map(|(_, ring)| Arc::clone(ring))
                 };
-                let before = prev
-                    .as_ref()
-                    .or_else(|| fleet.filter(|f| f.carry_within(key.0)));
-                MembersRing::carry_or_over(lists, before)
-            },
-        );
-        if !reused && (built || collect) {
-            seen.insert(Arc::clone(ring));
-        }
-        if is_fleet || built {
-            let mut rings = self.rings.lock();
-            if is_fleet {
-                rings.retain(|(k, _)| &**k != model);
-                rings.insert(0, (model.into(), Arc::clone(ring)));
-                rings.truncate(RINGS_KEPT);
-            } else if let Some((_, kept)) = rings.iter_mut().find(|(k, _)| &**k == model) {
-                *kept = Arc::clone(ring);
-            } else if rings.len() < RINGS_KEPT {
-                rings.push((model.into(), Arc::clone(ring)));
+                let fit = fleet.filter(|f| f.carry_within(key.0));
+                MembersRing::carry_or_over(lists, prev.as_ref().or(fit))
+            };
+            let ring = members.warm_ring(|m| self.fixed_facts(m), build);
+            if !reused && (built || collect) {
+                seen.insert(Arc::clone(ring));
+            }
+            if is_fleet || built {
+                let mut rings = self.rings.lock();
+                if is_fleet {
+                    rings.retain(|(k, _)| &**k != model);
+                    rings.insert(0, (model.into(), Arc::clone(ring)));
+                    rings.truncate(RINGS_KEPT);
+                } else if let Some((_, kept)) = rings.iter_mut().find(|(k, _)| &**k == model) {
+                    *kept = Arc::clone(ring);
+                } else if rings.len() < RINGS_KEPT {
+                    rings.push((model.into(), Arc::clone(ring)));
+                }
+            }
+            Some(Arc::clone(ring))
+        };
+        let fleet = warm(&self.registry.global_generation(), UNKNOWN_MODEL_ID, None);
+        let models = self.registry.get_models();
+        for model in models.iter().filter(|m| m.as_str() != UNKNOWN_MODEL_ID) {
+            if let Some(m) = self.registry.model_generation(model) {
+                warm(&m, model, fleet.as_ref());
             }
         }
-        Some(Arc::clone(ring))
+        seen
     }
 }
 
@@ -1502,11 +1488,6 @@ impl<G> Objects<G> {
     #[cfg(feature = "controller")]
     pub(crate) fn ring_cache_contains(&self, model: &str) -> bool {
         self.rings.lock().iter().any(|(kept, _)| &**kept == model)
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn take_ring_counts() -> [usize; 3] {
-        super::members::take_ring_counts()
     }
 }
 
