@@ -3254,18 +3254,61 @@ fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
         assert_eq!(shape, [1, 5, 3, 336, 336], "{dtype}");
         assert_eq!(
             count.large,
-            LLAVA_NEXT_WIRE_LARGE.here(),
+            llava_next_wire_large(dtype),
             "{dtype}: {count:?}"
         );
     }
 }
 
-// Off x86_64 all three float formulas return None and take the table road (10 large allocs);
-// update `other` when a non-x86_64 formula routes a dtype onto the direct canvas road.
-const LLAVA_NEXT_WIRE_LARGE: Large = Large {
-    x86_64: 4,
-    other: 10,
-};
+fn llava_next_wire_large(dtype: EncoderDtype) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let direct = match dtype {
+            EncoderDtype::BFloat16 | EncoderDtype::Float32 => {
+                matches!(row_path(), "avx2" | "avx512")
+            }
+            EncoderDtype::Float16 => runtime_f16c_dispatch_active(),
+            EncoderDtype::Uint8 => false,
+        };
+        if direct {
+            4
+        } else {
+            11
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = dtype;
+        10
+    }
+}
+
+#[test]
+fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
+    use llm_multimodal::vision::{LlavaNextProcessor, TransformError};
+
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let mut processor = LlavaNextProcessor::default();
+    processor.image_grid_pinpoints = vec![(336, 336), (1 << 30, 1 << 30)];
+    let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, image::Rgb([9, 18, 27])));
+    let (pre_res, pre_count) = counted(|| processor.preprocess(&[&image]));
+    assert!(matches!(pre_res, Err(TransformError::ReserveRefused(_))));
+    assert_eq!(
+        pre_count.large, 0,
+        "preprocess refusal allocated: {pre_count:?}"
+    );
+    let (wire_res, wire_count) =
+        counted(|| processor.preprocess_wire(&[&image], EncoderDtype::BFloat16));
+    assert!(matches!(
+        wire_res,
+        Some(Err(TransformError::ReserveRefused(_)))
+    ));
+    assert_eq!(
+        wire_count.large, 0,
+        "wire refusal allocated: {wire_count:?}"
+    );
+}
 
 #[test]
 fn a_llava_next_wire_is_reserved_after_its_first_patch_on_each_road() {
