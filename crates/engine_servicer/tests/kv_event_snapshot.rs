@@ -139,9 +139,9 @@ impl Generator {
     fn tail(&self, host: bool) -> EventTail {
         let vllm = self.engine == EngineHash::VllmSha256Cbor;
         EventTail {
-            medium: Some(self.medium(host).to_string()),
+            medium: Some(self.medium(host).into()),
             group_idx: vllm.then_some(0),
-            kv_cache_spec_kind: vllm.then(|| "full_attention".to_string()),
+            kv_cache_spec_kind: vllm.then(|| "full_attention".into()),
             ..EventTail::default()
         }
     }
@@ -452,9 +452,9 @@ fn wire_stored(stored: &KvBlocksStored) -> WireEvent {
                 .collect(),
         ),
         tail: EventTail {
-            medium: stored.medium.clone(),
+            medium: stored.medium.clone().map(Into::into),
             group_idx: stored.group_idx,
-            kv_cache_spec_kind: stored.kv_cache_spec_kind.clone(),
+            kv_cache_spec_kind: stored.kv_cache_spec_kind.clone().map(Into::into),
             kv_cache_spec_sliding_window: stored.kv_cache_spec_sliding_window,
             locality: None,
             ownership: stored.ownership.clone(),
