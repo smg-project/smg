@@ -1559,7 +1559,7 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
-    /// Pending restate after a report update, join, or caught unwind; cleared by `refresh_until`.
+    /// Pending restate after a report update or caught unwind; cleared by `refresh_until`.
     needs_restate: bool,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
@@ -1581,7 +1581,7 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
-            needs_restate: true,
+            needs_restate: false,
             usage_panic_state: AtomicU8::new(0),
             of: Vec::new(),
         }
@@ -1918,7 +1918,6 @@ impl Held {
                 unobservable,
                 _observer: observer,
             });
-            self.needs_restate = true;
             return true;
         }
         false
@@ -3072,12 +3071,8 @@ impl Admitted {
                         if let Some(held) = workers.get_mut(&key) {
                             let old = held.valid_through;
                             let new = held.read(None, published, clock, &self.columns);
-                            let (until, woke) = held.refresh_until(
-                                key,
-                                now_micros,
-                                &self.columns,
-                                new || held.needs_restate,
-                            );
+                            let (until, woke) =
+                                held.refresh_until(key, now_micros, &self.columns, new);
                             update_expiry(expiries, key, old, until);
                             reopened |= woke;
                         }
@@ -3108,8 +3103,7 @@ impl Admitted {
                 let new = held.read(given, published, clock, &self.columns);
                 let changed = new
                     || force_all
-                    || (!refresh && held.needs_restate)
-                    || (is_sweep && held.readiness_changed());
+                    || (is_sweep && (held.needs_restate || held.readiness_changed()));
                 let (until, woke) = held.refresh_until(key, now_micros, &self.columns, changed);
                 if whole || published.is_some() {
                     update_expiry(expiries, key, old, until);
