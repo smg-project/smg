@@ -25,7 +25,7 @@ use crate::{
     path::{passthrough_query, validate_engine_path},
     selector::Selector,
     state::{RlCacheClear, RlState},
-    view::RlWorkerInfo,
+    view::{RlWorkerInfo, RlWorkerView},
 };
 
 /// Largest response body kept in the envelope (bytes).
@@ -146,16 +146,19 @@ impl From<RlError> for ProxyCallError {
     }
 }
 
-async fn clear_cache(
-    state: &RlState,
-    worker: &RlWorkerInfo,
-    req: &ProxyRequest,
-    ok_ranks: Option<&[usize]>,
-) -> Option<String> {
-    let hook = state.cache_clear.as_deref().filter(|h| h.needs_clear())?;
+fn active_cache_clear<'a>(state: &'a RlState, req: &ProxyRequest) -> Option<&'a dyn RlCacheClear> {
     if !request_flushes_cache(req) {
         return None;
     }
+    state.cache_clear.as_deref().filter(|h| h.needs_clear())
+}
+
+async fn clear_cache(
+    view: &dyn RlWorkerView,
+    hook: &dyn RlCacheClear,
+    worker: &RlWorkerInfo,
+    ok_ranks: Option<&[usize]>,
+) -> Option<String> {
     let mut urls = if !worker.is_dp_aware {
         vec![worker.url.clone()]
     } else if let Some(ranks) = ok_ranks {
@@ -166,14 +169,12 @@ async fn clear_cache(
         ranks
             .iter()
             .filter_map(|&r| {
-                state
-                    .view
-                    .dp_rank_url(&worker.base_url, r)
+                view.dp_rank_url(&worker.base_url, r)
                     .or_else(|| (target == Some(r)).then(|| worker.url.clone()))
             })
             .collect()
     } else {
-        let mut urls = state.view.dp_rank_urls(&worker.base_url);
+        let mut urls = view.dp_rank_urls(&worker.base_url);
         if !urls.iter().any(|u| u == &worker.url) {
             urls.push(worker.url.clone());
         }
@@ -370,7 +371,11 @@ pub(crate) async fn call_worker_matching(
     );
     let cleanup_error =
         if outcome.is_success() && outcome.body.get("success") != Some(&Value::Bool(false)) {
-            clear_cache(state, worker, req, None).await
+            if let Some(hook) = active_cache_clear(state, req) {
+                clear_cache(state.view.as_ref(), hook, worker, None).await
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -442,15 +447,12 @@ async fn call_over_engine_connection(
     let any_ok = replies
         .iter()
         .any(|(_, res)| matches!(res, Ok(r) if r.success));
-    let all_ok = !replies.is_empty()
-        && replies
-            .iter()
-            .all(|(_, res)| matches!(res, Ok(r) if r.success));
-    let hook_active = state
-        .cache_clear
-        .as_deref()
-        .is_some_and(RlCacheClear::needs_clear);
-    let cleanup_error = if any_ok && hook_active && request_flushes_cache(req) {
+    let cleanup_error = if let Some(hook) = any_ok.then(|| active_cache_clear(state, req)).flatten()
+    {
+        let all_ok = !replies.is_empty()
+            && replies
+                .iter()
+                .all(|(_, res)| matches!(res, Ok(r) if r.success));
         let partial = worker.is_dp_aware && !all_ok;
         let unmapped = partial
             && replies
@@ -460,7 +462,13 @@ async fn call_over_engine_connection(
             .iter()
             .filter_map(|(rank, res)| matches!(res, Ok(r) if r.success).then_some(*rank).flatten())
             .collect();
-        let hook_err = clear_cache(state, worker, req, partial.then_some(ok.as_slice())).await;
+        let hook_err = clear_cache(
+            state.view.as_ref(),
+            hook,
+            worker,
+            partial.then_some(ok.as_slice()),
+        )
+        .await;
         let unmapped_err =
             unmapped.then(|| "one or more flushed ranks had no mapped DP rank".to_string());
         match (hook_err, unmapped_err) {

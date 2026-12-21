@@ -664,18 +664,12 @@ fn control_ranks_of(engines: &[ConnectedEngine], ranks: &RankIndices) -> Vec<Opt
     if engines.len() > 1 && ranks.len() <= 1 {
         return vec![None; engines.len()];
     }
-    let by_idx: std::collections::HashMap<u32, u32> = ranks
-        .indices
-        .iter()
-        .enumerate()
-        .filter_map(|(r, &i)| u32::try_from(r).ok().map(|r| (i, r)))
-        .collect();
     engines
         .iter()
         .map(|e| {
             e.engine_id
                 .engine_index()
-                .and_then(|i| by_idx.get(&i).copied())
+                .and_then(|i| ranks.rank_of_index(i))
         })
         .collect()
 }

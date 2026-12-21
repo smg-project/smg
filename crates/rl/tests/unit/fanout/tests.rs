@@ -413,6 +413,17 @@ async fn fanout_dp_flush_does_not_rescan_worker_list_per_group() {
                 .map(|w| w.url.clone())
                 .collect()
         }
+
+        fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String> {
+            self.workers
+                .iter()
+                .find(|w| {
+                    w.is_dp_aware
+                        && w.base_url == base_url
+                        && w.url.rsplit_once('@').and_then(|(_, r)| r.parse().ok()) == Some(rank)
+                })
+                .map(|w| w.url.clone())
+        }
     }
 
     let dp_worker = |id: &str, url: &str| {
@@ -489,6 +500,17 @@ async fn fanout_dp_flush_does_not_rescan_worker_list_when_dp_size_is_missing() {
                 .filter(|w| w.is_dp_aware && w.base_url == base_url)
                 .map(|w| w.url.clone())
                 .collect()
+        }
+
+        fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String> {
+            self.workers
+                .iter()
+                .find(|w| {
+                    w.is_dp_aware
+                        && w.base_url == base_url
+                        && w.url.rsplit_once('@').and_then(|(_, r)| r.parse().ok()) == Some(rank)
+                })
+                .map(|w| w.url.clone())
         }
     }
 

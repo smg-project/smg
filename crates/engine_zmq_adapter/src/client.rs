@@ -4300,6 +4300,7 @@ mod tests {
             let ready_for = |declared_rank: u32| EngineCoreReadyResponse {
                 data_parallel_rank: declared_rank,
                 data_parallel_size: 2,
+                request_types: vec!["encode".to_string()],
                 positional_layouts: BTreeMap::from([(
                     "ControlReplySlim".to_string(),
                     ["call_id", "success", "message", "engine_index"]
@@ -4459,6 +4460,7 @@ mod tests {
             let ready_for = |declared_rank: u32| EngineCoreReadyResponse {
                 data_parallel_rank: declared_rank,
                 data_parallel_size: 3,
+                request_types: vec!["encode".to_string()],
                 positional_layouts: BTreeMap::from([(
                     "ControlReplySlim".to_string(),
                     ["call_id", "success", "message", "engine_index"]

@@ -1198,7 +1198,7 @@ async fn partial_dp_flush_resolves_only_acknowledged_rank_without_listing_siblin
         all_calls: Arc<AtomicUsize>,
     }
 
-    impl crate::view::RlWorkerView for RankLookupView {
+    impl RlWorkerView for RankLookupView {
         fn list(&self) -> Vec<RlWorkerInfo> {
             self.workers.clone()
         }
@@ -1290,7 +1290,7 @@ async fn dp_flush_falls_back_to_target_url_when_dp_rank_urls_omits_it() {
 
     struct MissingRankView(RlWorkerInfo);
 
-    impl crate::view::RlWorkerView for MissingRankView {
+    impl RlWorkerView for MissingRankView {
         fn list(&self) -> Vec<RlWorkerInfo> {
             vec![self.0.clone()]
         }
@@ -1299,6 +1299,9 @@ async fn dp_flush_falls_back_to_target_url_when_dp_rank_urls_omits_it() {
         }
         fn dp_rank_urls(&self, _base_url: &str) -> Vec<String> {
             Vec::new()
+        }
+        fn dp_rank_url(&self, _base_url: &str, _rank: usize) -> Option<String> {
+            None
         }
     }
 
@@ -1354,4 +1357,83 @@ async fn proxy_surfaces_cache_cleanup_failure_preserving_engine_outcome() {
     assert_eq!(body["outcome"]["worker_id"], "w1");
     assert_eq!(body["outcome"]["status"], 200);
     assert_eq!(body["outcome"]["body"]["success"], true);
+}
+
+#[tokio::test]
+async fn needs_clear_is_skipped_for_non_flushing_requests_and_checked_once_per_flush() {
+    use crate::testing::FakeCacheClear;
+
+    let ok = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
+    let zmq_ok = FakeCalls::succeeding(2);
+    let zmq_fail = FakeCalls::answering(Ok(vec![RankReply {
+        success: false,
+        message: "busy".to_string(),
+    }]));
+    let hook = FakeCacheClear::new();
+    let app = router::<()>(state_with_cache_clear(
+        vec![
+            worker("http1", &ok.url, RuntimeType::Sglang),
+            zmq_worker("zmq1", zmq_ok),
+            zmq_worker("zmq_fail", zmq_fail),
+        ],
+        5,
+        Arc::clone(&hook),
+    ));
+
+    for (path, body) in [
+        ("/workers/http1/engine/pause_generation", ""),
+        (
+            "/workers/http1/engine/update_weights_from_disk",
+            r#"{"flush_cache":false}"#,
+        ),
+        ("/workers/zmq1/engine/pause_generation", "{}"),
+        (
+            "/workers/zmq1/engine/update_weights_from_disk",
+            r#"{"flush_cache":false}"#,
+        ),
+        ("/workers/zmq_fail/engine/flush_cache", "{}"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp.status().is_success() || path.contains("zmq_fail"),
+            "unexpected status for {path}: {}",
+            resp.status()
+        );
+        assert_eq!(
+            hook.take_needs_clear_calls(),
+            0,
+            "needs_clear must not run for {path}"
+        );
+    }
+
+    for path in [
+        "/workers/http1/engine/flush_cache",
+        "/workers/zmq1/engine/flush_cache",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            hook.take_needs_clear_calls(),
+            1,
+            "needs_clear must run exactly once for flushing {path}"
+        );
+    }
 }

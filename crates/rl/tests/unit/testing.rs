@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 use axum::{
@@ -29,6 +32,23 @@ impl RlWorkerView for FakeView {
     }
     fn get(&self, id: &str) -> Option<RlWorkerInfo> {
         self.0.iter().find(|w| w.id == id).cloned()
+    }
+    fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|w| w.is_dp_aware && w.base_url == base_url)
+            .map(|w| w.url.clone())
+            .collect()
+    }
+    fn dp_rank_url(&self, base_url: &str, rank: usize) -> Option<String> {
+        self.0
+            .iter()
+            .find(|w| {
+                w.is_dp_aware
+                    && w.base_url == base_url
+                    && w.url.rsplit_once('@').and_then(|(_, r)| r.parse().ok()) == Some(rank)
+            })
+            .map(|w| w.url.clone())
     }
 }
 
@@ -234,6 +254,7 @@ pub struct FakeCacheClear {
     cleared: Mutex<Vec<Vec<String>>>,
     error: Option<String>,
     inactive: bool,
+    needs_clear_calls: AtomicUsize,
 }
 
 impl FakeCacheClear {
@@ -246,6 +267,7 @@ impl FakeCacheClear {
             cleared: Mutex::new(Vec::new()),
             error: Some(message.to_string()),
             inactive: false,
+            needs_clear_calls: AtomicUsize::new(0),
         })
     }
 
@@ -254,7 +276,12 @@ impl FakeCacheClear {
             cleared: Mutex::new(Vec::new()),
             error: None,
             inactive: true,
+            needs_clear_calls: AtomicUsize::new(0),
         })
+    }
+
+    pub fn take_needs_clear_calls(&self) -> usize {
+        self.needs_clear_calls.swap(0, Ordering::SeqCst)
     }
 
     pub fn flattened(&self) -> Vec<String> {
@@ -289,6 +316,7 @@ impl crate::state::RlCacheClear for FakeCacheClear {
     }
 
     fn needs_clear(&self) -> bool {
+        self.needs_clear_calls.fetch_add(1, Ordering::SeqCst);
         !self.inactive
     }
 }

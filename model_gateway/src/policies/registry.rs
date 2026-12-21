@@ -226,6 +226,8 @@ pub struct PolicyRegistry {
     /// addition's insert must not publish over the bits that addition published.
     text_needs_refresh: Arc<Mutex<()>>,
 
+    has_cache_aware: Arc<AtomicBool>,
+
     /// Only ever set, and set before the policy is published; the completion sink reports to no
     /// policy while it reads no.
     completion_heard: Arc<AtomicBool>,
@@ -421,10 +423,12 @@ impl PolicyRegistry {
             .collect();
         let text_needs = TextNeeds::of(default_policy.as_ref());
         let completion_heard = default_policy.hears_request_complete();
+        let has_cache_aware = classic && as_cache_aware(default_policy.as_ref()).is_some();
         Self {
             model_policies: Arc::new(DashMap::with_hasher(FxBuildHasher)),
             text_needs: Arc::new(AtomicU8::new(text_needs.0)),
             text_needs_refresh: Arc::new(Mutex::new(())),
+            has_cache_aware: Arc::new(AtomicBool::new(has_cache_aware)),
             completion_heard: Arc::new(AtomicBool::new(completion_heard)),
             pair_text_needs: Arc::default(),
             default_policy,
@@ -892,7 +896,9 @@ impl PolicyRegistry {
         page: u32,
         workers: &WorkerRegistry,
     ) -> Arc<LentTrees> {
-        LentTrees::lend(&self.lent_trees, document, page, workers)
+        let trees = LentTrees::lend(&self.lent_trees, document, page, workers);
+        self.refresh_cache_aware();
+        trees
     }
 
     pub(crate) fn lent_cell(&self) -> Arc<OnceLock<Arc<LentTrees>>> {
@@ -1261,6 +1267,7 @@ impl PolicyRegistry {
         self.publish_with_shared_state(&policy, || {
             let _ = self.prefill_policy.set(Arc::clone(&policy));
         });
+        self.refresh_cache_aware();
     }
 
     pub fn set_dp_rank_policy(&self, policy: Arc<dyn DPRankLoadPolicy>) {
@@ -1286,6 +1293,7 @@ impl PolicyRegistry {
         self.publish_with_shared_state(&policy, || {
             let _ = self.decode_policy.set(Arc::clone(&policy));
         });
+        self.refresh_cache_aware();
     }
 
     /// Sets the encode policy for EPD mode; a later call, or one where Grand Central places
@@ -1298,6 +1306,7 @@ impl PolicyRegistry {
         self.publish_with_shared_state(&policy, || {
             let _ = self.encode_policy.set(Arc::clone(&policy));
         });
+        self.refresh_cache_aware();
     }
 
     /// The prefill policy for PD mode, or the default policy when none is set.
@@ -1371,6 +1380,37 @@ impl PolicyRegistry {
             None => self.policies_text_needs(),
         };
         self.text_needs.store(needs.0, Ordering::Release);
+        self.store_cache_aware();
+    }
+
+    fn refresh_cache_aware(&self) {
+        let _one_at_a_time = self.text_needs_refresh.lock();
+        self.store_cache_aware();
+    }
+
+    fn store_cache_aware(&self) {
+        let has = if self.classic {
+            as_cache_aware(self.default_policy.as_ref()).is_some()
+                || [
+                    &self.prefill_policy,
+                    &self.decode_policy,
+                    &self.encode_policy,
+                ]
+                .into_iter()
+                .any(|slot| {
+                    slot.get()
+                        .is_some_and(|p| as_cache_aware(p.as_ref()).is_some())
+                })
+                || self
+                    .model_policies
+                    .iter()
+                    .any(|entry| as_cache_aware(entry.value().as_ref()).is_some())
+        } else {
+            self.engine()
+                .is_some_and(|engine| engine.spec().needs().sent_prefixes)
+                || self.lent_trees.get().is_some()
+        };
+        self.has_cache_aware.store(has, Ordering::Release);
     }
 
     fn policies_text_needs(&self) -> TextNeeds {
@@ -1505,11 +1545,7 @@ impl PolicyRegistry {
     }
 
     pub(crate) fn has_cache_aware_policy(&self) -> bool {
-        let mut found = false;
-        if self.classic {
-            self.each_policy(|p| found |= as_cache_aware(p.as_ref()).is_some());
-        }
-        found
+        self.has_cache_aware.load(Ordering::Acquire)
     }
 
     pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
@@ -3532,6 +3568,65 @@ mod tests {
         );
         engine.clear_cache_for_workers(&["http://w1:8000".to_string()]);
         assert_eq!(engine.classic_made_or_asked(), 0);
+    }
+
+    #[test]
+    fn has_cache_aware_policy_updates_across_set_reset_clear_and_engine() {
+        let reg = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        assert!(!reg.has_cache_aware_policy());
+
+        reg.on_worker_added("m1", Some("cache_aware"));
+        assert!(reg.has_cache_aware_policy());
+
+        reg.on_worker_added("m2", Some("round_robin"));
+        assert!(reg.has_cache_aware_policy());
+
+        reg.on_model_unserved("m1");
+        assert!(!reg.has_cache_aware_policy());
+
+        reg.on_worker_added("m3", Some("cache_aware"));
+        assert!(reg.has_cache_aware_policy());
+
+        reg.clear();
+        assert!(!reg.has_cache_aware_policy());
+
+        for set_side in [
+            |r: &PolicyRegistry| r.set_prefill_policy(cache_aware_policy()),
+            |r: &PolicyRegistry| r.set_decode_policy(cache_aware_policy()),
+            |r: &PolicyRegistry| r.set_encode_policy(cache_aware_policy()),
+            |r: &PolicyRegistry| r.set_side_policy(Side::Prefill, &cache_aware_config()),
+        ] {
+            let side_reg = PolicyRegistry::new(PolicyConfig::RoundRobin);
+            assert!(!side_reg.has_cache_aware_policy());
+            set_side(&side_reg);
+            assert!(side_reg.has_cache_aware_policy());
+            side_reg.clear();
+            assert!(side_reg.has_cache_aware_policy());
+        }
+
+        let default_ca = PolicyRegistry::new(cache_aware_config());
+        assert!(default_ca.has_cache_aware_policy());
+        default_ca.clear();
+        assert!(default_ca.has_cache_aware_policy());
+
+        let rr_engine = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        assert!(!rr_engine.has_cache_aware_policy());
+        let rr_doc = PolicySpec::preset("round_robin").expect("round_robin preset");
+        let rr_spec = AppliedSpec::validate(&rr_doc).expect("valid round_robin spec");
+        rr_engine.set_engine(Box::leak(Box::new(InProcess::new(rr_spec))));
+        assert!(!rr_engine.has_cache_aware_policy());
+
+        let ca_engine = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let ca_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+        let ca_spec = AppliedSpec::validate(&ca_doc).expect("valid cache_aware spec");
+        ca_engine.set_engine(Box::leak(Box::new(InProcess::new(ca_spec))));
+        assert!(ca_engine.has_cache_aware_policy());
     }
 
     #[tokio::test]
