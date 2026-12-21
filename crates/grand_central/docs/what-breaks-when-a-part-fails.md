@@ -113,8 +113,8 @@ This table says what each section of this page means for such a gateway:
 - Its gateway then decides it by itself, and a [held request](#a-held-request) keeps waiting, as above.
 - With a worker registered for its model and none ready yet, the controller still refuses that request, as under a proven list.
 - A request for a model that still has no worker once the list is proven is refused then, at most 120 seconds after the controller becomes the leader.
-- The gateway answers a request that waited across the restart, or arrived before it read the new list, 503 with `no_available_workers` and a `Retry-After` header.
-- Once a gateway has read the new list without that model, a new request answers as for any unserved model, 404 with `model_not_found` on most routes.
+- Where a gateway held workers for that model, a request held across the restart or refused before relist answers 503 with `no_available_workers` and `Retry-After`.
+- Where a gateway holds no worker for that model (never served, or after reading the new list), a request answers 404 `model_not_found` on most routes.
 - A request refused in this way was sent to no worker: a client that retries it does not run it twice.
 - A standby that copies the worker list avoids that wait: [The leader changes](#the-leader-changes) has its rules.
 - Without such a standby no setting shortens it.

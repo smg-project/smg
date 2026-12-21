@@ -1145,6 +1145,10 @@ impl Router {
             model_id
         };
         let shed = matches!(miss, placement::SingleMiss::Shed(_));
+        let miss = match (scope, pool.as_slice()) {
+            (Some(_), []) => placement::SingleMiss::UNSAID,
+            _ => miss,
+        };
         let shedding = self.worker_registry.overload_shed_enabled();
         let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
             MissVerdict::AllOverloaded => return SelectionRefusal::AllOverloaded,

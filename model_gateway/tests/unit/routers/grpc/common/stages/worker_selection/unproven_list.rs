@@ -1,24 +1,24 @@
-use std::path::Path;
-
 use axum::http::header::RETRY_AFTER;
 use futures::future::{select, Either};
-use smg_grand_central::service::controller::LeasePlace;
-use tokio::sync::watch;
 
 use super::*;
+use crate::app_context::worker_follower_tests::{front_address, lease_dir, replica_over};
 
 const MODEL_A: &str = "model-a";
 const MODEL_B: &str = "model-b";
 const GHOST: &str = "ghost-model";
 
-fn holding_spec_wide(pair: bool) -> PolicySpec {
-    let (pool, plan) = if pair {
-        (
+fn holding_spec_wide(mode: WorkerSelectionMode) -> PolicySpec {
+    let (pool, plan) = match mode {
+        WorkerSelectionMode::Regular => ("single", r#""profile":"p""#),
+        WorkerSelectionMode::PrefillDecode => (
             "prefill",
             r#""plan":"pd-pair","profile":{"prefill":"p","decode":"p"}"#,
-        )
-    } else {
-        ("single", r#""profile":"p""#)
+        ),
+        WorkerSelectionMode::EncodePrefillDecode => (
+            "prefill",
+            r#""plan":"epd","profile":{"encode":"p","prefill":"p","decode":"p"}"#,
+        ),
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -33,52 +33,14 @@ fn holding_spec_wide(pair: bool) -> PolicySpec {
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-async fn replica_on(lease: &Path, spec: &Path) -> Controller {
-    let mut config = controller_config();
-    config.election.lease = LeasePlace::File(lease.to_owned());
-    let mut controller = Controller::bind(config)
-        .await
-        .expect("the controller binds");
-    for listener in ["gateway", "control"] {
-        controller
-            .identity_as_told(listener)
-            .expect("a listener of the configuration");
-    }
-    controller
-        .spec_file(spec)
-        .await
-        .expect("the controller takes the file's spec");
-    controller
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test stub proxy lives for the duration of the test"
-)]
-async fn proxy_to(first: SocketAddr) -> (SocketAddr, watch::Sender<SocketAddr>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a loopback port");
-    let address = listener.local_addr().expect("the port's address");
-    let (behind, named) = watch::channel(first);
-    tokio::spawn(async move {
-        while let Ok((mut taken, _)) = listener.accept().await {
-            let replica = *named.borrow();
-            tokio::spawn(async move {
-                if let Ok(mut dialed) = tokio::net::TcpStream::connect(replica).await {
-                    let _ = tokio::io::copy_bidirectional(&mut taken, &mut dialed).await;
-                }
-            });
-        }
-    });
-    (address, behind)
-}
-
-fn ctx_for(app: &AppContext, model: &str) -> RequestContext {
+fn ctx_for(app: &AppContext, model: &str, epd: bool) -> RequestContext {
     let body = serde_json::json!({"model": model, "text": "Hello"});
     let registry = Arc::clone(&app.worker_registry);
     let mut ctx = prepared_ctx_of(registry, Some(AcceptedAt::clock_now()), body);
     ctx.input.model_id = model.to_owned();
+    if epd {
+        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+    }
     ctx
 }
 
@@ -96,32 +58,65 @@ async fn while_pending<S: Future, R: std::fmt::Debug>(
 fn tell_model(
     store: &MemoryStore,
     holder: &Objects<Members>,
-    pair: bool,
+    mode: WorkerSelectionMode,
     model: &str,
-    urls: [&str; 2],
+    base_port: u16,
 ) {
-    if pair {
-        tell_over(
-            store,
-            holder,
-            urls[0],
-            Role::Prefill,
-            model,
-            WireModes::GRPC,
-        );
-        tell_over(store, holder, urls[1], Role::Decode, model, WireModes::GRPC);
-    } else {
-        tell_over(store, holder, urls[0], Role::Single, model, WireModes::GRPC);
+    match mode {
+        WorkerSelectionMode::Regular => {
+            let url = format!("grpc://127.0.0.1:{base_port}");
+            tell_over(store, holder, &url, Role::Single, model, WireModes::GRPC);
+        }
+        WorkerSelectionMode::PrefillDecode => {
+            let prefill = format!("grpc://127.0.0.1:{base_port}");
+            let decode = format!("grpc://127.0.0.1:{}", base_port + 1);
+            tell_over(
+                store,
+                holder,
+                &prefill,
+                Role::Prefill,
+                model,
+                WireModes::GRPC,
+            );
+            tell_over(store, holder, &decode, Role::Decode, model, WireModes::GRPC);
+        }
+        WorkerSelectionMode::EncodePrefillDecode => {
+            let fleet = ec_registry(
+                model,
+                &[
+                    (base_port, WorkerType::Encode, "ECCPUConnector"),
+                    (base_port + 1, WorkerType::Prefill, "ECCPUConnector"),
+                    (base_port + 2, WorkerType::Decode, "ECCPUConnector"),
+                ],
+            );
+            for worker in fleet.get_all() {
+                let mut stated = worker_host::facts(worker.as_ref(), None);
+                stated.incarnation = 1;
+                stated.encode = encode_offer(worker.as_ref());
+                let id = holder
+                    .upsert(store, stated, Registrant::Control)
+                    .expect("the controller's store takes the row")
+                    .id();
+                let revision = holder.read_row(id).expect("the row stands").revision;
+                holder.connect_row(store, id, revision);
+            }
+        }
     }
 }
 
-fn pool_empty(app: &AppContext, pair: bool, model: &str) -> bool {
+fn pool_empty(app: &AppContext, mode: WorkerSelectionMode, model: &str) -> bool {
     let snapshot = app.worker_registry.get_canonical_routing_snapshot(model);
-    if pair {
-        snapshot.pool(RoutingPool::GrpcPrefill).is_empty()
-            && snapshot.pool(RoutingPool::GrpcDecode).is_empty()
-    } else {
-        snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty()
+    match mode {
+        WorkerSelectionMode::Regular => snapshot.pool(RoutingPool::GrpcPipelineRegular).is_empty(),
+        WorkerSelectionMode::PrefillDecode => {
+            snapshot.pool(RoutingPool::GrpcPrefill).is_empty()
+                && snapshot.pool(RoutingPool::GrpcDecode).is_empty()
+        }
+        WorkerSelectionMode::EncodePrefillDecode => {
+            snapshot.pool(RoutingPool::GrpcEncode).is_empty()
+                && snapshot.pool(RoutingPool::GrpcPrefill).is_empty()
+                && snapshot.pool(RoutingPool::GrpcDecode).is_empty()
+        }
     }
 }
 
@@ -149,18 +144,16 @@ fn assert_404_not_found(refusal: &Response, label: &str) {
     assert!(!refusal.headers().contains_key(RETRY_AFTER), "{label}");
 }
 
-async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, urls: [[&str; 2]; 2]) {
-    let pair = !matches!(mode, WorkerSelectionMode::Regular);
-    let spec_doc = holding_spec_wide(pair);
+async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, base_ports: [u16; 2]) {
+    let epd = matches!(mode, WorkerSelectionMode::EncodePrefillDecode);
+    let spec_doc = holding_spec_wide(mode);
     let pushed = spec_doc.digest().expect("the spec's digest");
-    let dir = tempfile::tempdir_in("/dev/shm")
-        .or_else(|_| tempfile::tempdir())
-        .expect("a temp dir");
+    let dir = lease_dir();
     let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
     let written = serde_json::to_vec(&spec_doc).expect("the spec's text");
     std::fs::write(&spec, written).expect("the spec is written");
 
-    let first = replica_on(&lease, &spec).await;
+    let first = replica_over(&lease, &spec).await;
     let first_addr = first
         .addresses()
         .of(Scope::Gateway)
@@ -177,18 +170,20 @@ async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, urls: 
             first_ready.wait_for(State::Leader).await,
             Some(State::Leader)
         );
-        tell_model(&store1, &holder1, pair, MODEL_A, urls[0]);
-        tell_model(&store1, &holder1, pair, MODEL_B, urls[1]);
-        let (front, behind) = proxy_to(first_addr).await;
-        let expected_workers = if pair { 4 } else { 2 };
-        let (app, stage) = stage_at(
-            front,
-            RouterConfig::default(),
-            pushed,
-            expected_workers,
-            mode,
-        )
-        .await;
+        tell_model(&store1, &holder1, mode, MODEL_A, base_ports[0]);
+        tell_model(&store1, &holder1, mode, MODEL_B, base_ports[1]);
+        let (front, behind) = front_address(first_addr).await;
+        let expected_workers = match mode {
+            WorkerSelectionMode::Regular => 2,
+            WorkerSelectionMode::PrefillDecode => 4,
+            WorkerSelectionMode::EncodePrefillDecode => 6,
+        };
+        let settings = if epd {
+            encode_config(None)
+        } else {
+            RouterConfig::default()
+        };
+        let (app, stage) = stage_at(front, settings, pushed, expected_workers, mode).await;
         let led = app
             .policy_registry
             .controller()
@@ -199,7 +194,7 @@ async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, urls: 
         stop1.send(()).expect("the first run still serves");
         until("the session's end", || !stands(&app)).await;
 
-        let second = replica_on(&lease, &spec).await;
+        let second = replica_over(&lease, &spec).await;
         let second_addr = second
             .addresses()
             .of(Scope::Gateway)
@@ -225,16 +220,16 @@ async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, urls: 
                         .is_some_and(|under| under.link.term_floor() > led)
             };
             until("the session with the restarted controller", reconnected).await;
-            tell_model(&store2, &holder2, pair, MODEL_A, urls[0]);
+            tell_model(&store2, &holder2, mode, MODEL_A, base_ports[0]);
 
-            let mut ctx_b = ctx_for(&app, MODEL_B);
+            let mut ctx_b = ctx_for(&app, MODEL_B, epd);
             let mut held_b = Box::pin(stage.execute(&mut ctx_b));
             let past_one_ask = Duration::from_millis(1_300);
             while_pending(&mut held_b, tokio::time::sleep(past_one_ask)).await;
 
             // Leave `held_b` unpolled until the proven list's relist drops `MODEL_B`.
             until("the restarted controller drops model-b", || {
-                pool_empty(&app, pair, MODEL_B)
+                pool_empty(&app, mode, MODEL_B)
             })
             .await;
 
@@ -245,20 +240,20 @@ async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, urls: 
             assert_503_with_retry_after(&refusal_b, "held gRPC request for missing model-b");
             assert!(ctx_b.state.workers.is_none());
 
-            let mut fresh_a = ctx_for(&app, MODEL_A);
+            let mut fresh_a = ctx_for(&app, MODEL_A, epd);
             stage
                 .execute(&mut fresh_a)
                 .await
                 .expect("re-registered model-a still serves");
 
-            let mut fresh_b = ctx_for(&app, MODEL_B);
+            let mut fresh_b = ctx_for(&app, MODEL_B, epd);
             let refusal_fresh = stage
                 .execute(&mut fresh_b)
                 .await
                 .expect_err("fresh request after relist sees no model-b");
             assert_404_not_found(&refusal_fresh, "fresh gRPC request after relist");
 
-            let mut fresh_ghost = ctx_for(&app, GHOST);
+            let mut fresh_ghost = ctx_for(&app, GHOST, epd);
             let refusal_ghost = stage
                 .execute(&mut fresh_ghost)
                 .await
@@ -276,26 +271,27 @@ async fn held_grpc_missing_model_after_restart(mode: WorkerSelectionMode, urls: 
 
 #[tokio::test]
 async fn a_held_grpc_single_request_whose_model_is_absent_once_proven_answers_503() {
-    let urls = [
-        ["grpc://127.0.0.1:8501", "grpc://127.0.0.1:8502"],
-        ["grpc://127.0.0.1:8503", "grpc://127.0.0.1:8504"],
-    ];
     Box::pin(held_grpc_missing_model_after_restart(
         WorkerSelectionMode::Regular,
-        urls,
+        [8501, 8503],
     ))
     .await;
 }
 
 #[tokio::test]
 async fn a_held_grpc_pair_request_whose_model_is_absent_once_proven_answers_503() {
-    let urls = [
-        ["grpc://127.0.0.1:8511", "grpc://127.0.0.1:8512"],
-        ["grpc://127.0.0.1:8513", "grpc://127.0.0.1:8514"],
-    ];
     Box::pin(held_grpc_missing_model_after_restart(
         WorkerSelectionMode::PrefillDecode,
-        urls,
+        [8511, 8513],
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_held_grpc_epd_request_whose_model_is_absent_once_proven_answers_503() {
+    Box::pin(held_grpc_missing_model_after_restart(
+        WorkerSelectionMode::EncodePrefillDecode,
+        [8521, 8524],
     ))
     .await;
 }

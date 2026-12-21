@@ -789,6 +789,10 @@ pub(crate) struct KeptAsk {
 
 #[cfg(feature = "follower")]
 impl KeptAsk {
+    pub(crate) const fn session(&self) -> u64 {
+        self.end.session()
+    }
+
     pub(crate) const fn left(&self) -> Instant {
         self.left
     }

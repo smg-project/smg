@@ -1658,6 +1658,8 @@ impl WorkerSelectionStage {
                 }
             }
         }
+        let session = placement::controller_session(&self.policy_registry);
+        let asked_lost = answer.as_ref().is_some_and(|a| a.lost_pool(session));
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1712,19 +1714,17 @@ impl WorkerSelectionStage {
                         return partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
                     }
                     EpdSelectionFailure::Unavailable => {
-                        if inputs()
-                            .hold
-                            .is_some_and(placement::RequestHold::waited_across_unavailability)
-                            && self
-                                .canonical_snapshot(model_id)
-                                .pool(RoutingPool::GrpcPrefill)
-                                .is_empty()
-                            && self
-                                .canonical_snapshot(model_id)
-                                .pool(RoutingPool::GrpcDecode)
-                                .is_empty()
-                        {
-                            return Self::workers_unavailable(model_id);
+                        let waited = asked_lost
+                            || inputs()
+                                .hold
+                                .is_some_and(|h| h.waited_across_restart(session));
+                        if waited {
+                            let snapshot = self.canonical_snapshot(model_id);
+                            if snapshot.pool(RoutingPool::GrpcPrefill).is_empty()
+                                && snapshot.pool(RoutingPool::GrpcDecode).is_empty()
+                            {
+                                return Self::workers_unavailable(model_id);
+                            }
                         }
                     }
                 }
@@ -2346,10 +2346,8 @@ impl WorkerSelectionStage {
         let mut capable = self.capable_regular(model_id, wire, media, scope);
         if capable.is_empty() {
             if let Some(name) = miss.shed_after_controller_wait() {
-                return Self::workers_unavailable_because(
-                    model_id,
-                    placement::shed_under(name, None),
-                );
+                let reason = placement::shed_under(name, None);
+                return Self::workers_unavailable_because(model_id, reason);
             }
             return self.selection_failure_scoped(
                 model_id,

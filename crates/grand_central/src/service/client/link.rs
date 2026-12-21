@@ -192,6 +192,11 @@ impl Link {
         self.shared.stands()
     }
 
+    /// The open session's sequence number, incremented on each dial; `None` while no session stands.
+    pub fn session(&self) -> Option<u64> {
+        self.shared.standing_session().map(|(session, _)| session)
+    }
+
     /// Why the last session ended: the first cause, with its whole status (a clean end is an `OK`
     /// status naming the stream).
     pub fn ended(&self) -> Option<Arc<Error>> {
@@ -793,6 +798,10 @@ impl Waiting {
 pub(crate) struct Kept(Pending<Arc<Shared>>);
 
 impl Kept {
+    pub(crate) const fn session(&self) -> u64 {
+        self.0.session
+    }
+
     pub(crate) fn wait_at_most(&mut self, left: Duration) {
         self.0.wait_at_most(left);
     }
