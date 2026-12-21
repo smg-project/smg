@@ -1408,6 +1408,8 @@ fn limbs_to_f64x4_avx2(p00: __m256i, p01: __m256i, p10: __m256i, p11: __m256i) -
     }
 }
 
+/// Inlined (~490 B/site) so phase loops hoist carry/conversion constants and keep ymm
+/// accumulators live while [`i128x4_to_f64x4_cold`] stays out of line.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -3190,42 +3192,75 @@ mod tests {
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        #[multiversion::multiversion(targets("x86_64+avx2"))]
+        fn eval_quad(
+            p00: [i64; 4],
+            p01: [i64; 4],
+            p10: [i64; 4],
+            p11: [i64; 4],
+            sc: f64,
+        ) -> ([u64; 4], [i64; 4], [f64; 4], [f32; 4]) {
+            multiversion::target::match_target! {
+                "x86_64+avx2" => {
+                    let acc = [
+                        bytemuck::must_cast(p00),
+                        bytemuck::must_cast(p01),
+                        bytemuck::must_cast(p10),
+                        bytemuck::must_cast(p11),
+                    ];
+                    let (lo_v, hi_v) = super::super::recombine_limbs_4_vec_avx2(acc);
+                    let f64s: [f64; 4] = bytemuck::must_cast(
+                        super::super::limbs_to_f64x4_avx2(acc[0], acc[1], acc[2], acc[3]),
+                    );
+                    let f32s =
+                        super::super::limbs_to_f32x4_avx2(acc[0], acc[1], acc[2], acc[3], sc);
+                    (bytemuck::must_cast(lo_v), bytemuck::must_cast(hi_v), f64s, f32s)
+                },
+                _ => {
+                    let _ = (p00, p01, p10, p11, sc);
+                    panic!("AVX2 checked by caller")
+                }
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        fn assert_quad_matches_scalar(
+            tag: &str,
+            idx: isize,
+            [p00, p01, p10, p11]: [[i64; 4]; 4],
+            sc: f64,
+        ) {
+            let (lo, hi, got_f64, got_f32) = eval_quad(p00, p01, p10, p11, sc);
+            for lane in 0..4 {
+                let want = i128::from(p00[lane])
+                    + (i128::from(p01[lane]) << super::super::EXACT_SAMPLE_BITS)
+                    + (i128::from(p10[lane]) << super::super::EXACT_TAP_BITS)
+                    + (i128::from(p11[lane])
+                        << (super::super::EXACT_TAP_BITS + super::super::EXACT_SAMPLE_BITS));
+                let got = (i128::from(hi[lane]) << 64) | i128::from(lo[lane]);
+                let limbs = (p00[lane], p01[lane], p10[lane], p11[lane]);
+                assert_eq!(got, want, "{tag}[{idx}] lane={lane} limbs={limbs:?} i128");
+                let want_f64 = want as f64;
+                assert_eq!(
+                    got_f64[lane].to_bits(),
+                    want_f64.to_bits(),
+                    "{tag}[{idx}] lane={lane} limbs={limbs:?} f64 x={want:#x}"
+                );
+                let want_f32 = (want_f64 * sc) as f32;
+                assert_eq!(
+                    got_f32[lane].to_bits(),
+                    want_f32.to_bits(),
+                    "{tag}[{idx}] lane={lane} limbs={limbs:?} f32 x={want:#x}"
+                );
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         #[test]
         fn exact_limbs_vector_recombine_and_f64_sticky_match_scalar_edges() {
             if !exact_limbs_supported() {
                 return;
             }
-            #[multiversion::multiversion(targets("x86_64+avx2"))]
-            fn eval_quad(
-                p00: [i64; 4],
-                p01: [i64; 4],
-                p10: [i64; 4],
-                p11: [i64; 4],
-                sc: f64,
-            ) -> ([u64; 4], [i64; 4], [f64; 4], [f32; 4]) {
-                multiversion::target::match_target! {
-                    "x86_64+avx2" => {
-                        let acc = [
-                            bytemuck::must_cast(p00),
-                            bytemuck::must_cast(p01),
-                            bytemuck::must_cast(p10),
-                            bytemuck::must_cast(p11),
-                        ];
-                        let (lo_v, hi_v) = super::super::recombine_limbs_4_vec_avx2(acc);
-                        let f64s: [f64; 4] = bytemuck::must_cast(
-                            super::super::limbs_to_f64x4_avx2(acc[0], acc[1], acc[2], acc[3]),
-                        );
-                        let f32s =
-                            super::super::limbs_to_f32x4_avx2(acc[0], acc[1], acc[2], acc[3], sc);
-                        (bytemuck::must_cast(lo_v), bytemuck::must_cast(hi_v), f64s, f32s)
-                    },
-                    _ => {
-                        let _ = (p00, p01, p10, p11, sc);
-                        panic!("AVX2 checked above")
-                    }
-                }
-            }
-
             let max_lane = (1_i64 << 63).wrapping_sub(1_i64 << 32);
             let mut quads: Vec<([[i64; 4]; 4], f64)> = Vec::new();
             let edges = [
@@ -3293,86 +3328,23 @@ mod tests {
                 }
             }
 
-            for (idx, ([p00, p01, p10, p11], sc)) in quads.into_iter().enumerate() {
-                let (lo, hi, got_f64, got_f32) = eval_quad(p00, p01, p10, p11, sc);
-                for lane in 0..4 {
-                    let want_i128 = i128::from(p00[lane])
-                        + (i128::from(p01[lane]) << super::super::EXACT_SAMPLE_BITS)
-                        + (i128::from(p10[lane]) << super::super::EXACT_TAP_BITS)
-                        + (i128::from(p11[lane])
-                            << (super::super::EXACT_TAP_BITS + super::super::EXACT_SAMPLE_BITS));
-                    let got_i128 = (i128::from(hi[lane]) << 64) | i128::from(lo[lane]);
-                    assert_eq!(got_i128, want_i128, "quad={idx} lane={lane} i128");
-                    let want_f64 = super::super::i128_to_f64_exact(want_i128);
-                    assert_eq!(
-                        got_f64[lane].to_bits(),
-                        want_f64.to_bits(),
-                        "quad={idx} lane={lane} f64 x={want_i128:#x}"
-                    );
-                    let want_f32 = (want_f64 * sc) as f32;
-                    assert_eq!(
-                        got_f32[lane].to_bits(),
-                        want_f32.to_bits(),
-                        "quad={idx} lane={lane} f32 x={want_i128:#x}"
-                    );
-                }
+            for (idx, (limbs, sc)) in quads.into_iter().enumerate() {
+                assert_quad_matches_scalar("sticky_edges", idx as isize, limbs, sc);
             }
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
         #[test]
         fn exact_limbs_two_stage_recombine_matches_scalar_edges_and_two_million_random() {
-            if !exact_limbs_supported() {
+            if !std::arch::is_x86_feature_detected!("avx2") {
                 return;
             }
-            #[multiversion::multiversion(targets("x86_64+avx2"))]
-            fn eval_batch(
-                p00: [i64; 4],
-                p01: [i64; 4],
-                p10: [i64; 4],
-                p11: [i64; 4],
-                sc: f64,
-            ) -> ([u64; 4], [i64; 4], [f32; 4]) {
-                multiversion::target::match_target! {
-                    "x86_64+avx2" => {
-                        let acc = [
-                            bytemuck::must_cast(p00),
-                            bytemuck::must_cast(p01),
-                            bytemuck::must_cast(p10),
-                            bytemuck::must_cast(p11),
-                        ];
-                        let (lo_v, hi_v) = super::super::recombine_limbs_4_vec_avx2(acc);
-                        let f32s =
-                            super::super::limbs_to_f32x4_avx2(acc[0], acc[1], acc[2], acc[3], sc);
-                        (bytemuck::must_cast(lo_v), bytemuck::must_cast(hi_v), f32s)
-                    },
-                    _ => {
-                        let _ = (p00, p01, p10, p11, sc);
-                        panic!("AVX2 checked above")
-                    }
-                }
-            }
-
-            let check_quad =
-                |tag: &str, p00: [i64; 4], p01: [i64; 4], p10: [i64; 4], p11: [i64; 4], sc: f64| {
-                    let (lo, hi, got_f32) = eval_batch(p00, p01, p10, p11, sc);
-                    for lane in 0..4 {
-                        let want = i128::from(p00[lane])
-                            + (i128::from(p01[lane]) << super::super::EXACT_SAMPLE_BITS)
-                            + (i128::from(p10[lane]) << super::super::EXACT_TAP_BITS)
-                            + (i128::from(p11[lane])
-                                << (super::super::EXACT_TAP_BITS
-                                    + super::super::EXACT_SAMPLE_BITS));
-                        let got = (i128::from(hi[lane]) << 64) | i128::from(lo[lane]);
-                        assert_eq!(got, want, "{tag} lane={lane} i128");
-                        let want_f32 = (super::super::i128_to_f64_exact(want) * sc) as f32;
-                        assert_eq!(
-                            got_f32[lane].to_bits(),
-                            want_f32.to_bits(),
-                            "{tag} lane={lane} f32 want={want:#x}"
-                        );
-                    }
-                };
+            assert!(
+                exact_limbs_supported(),
+                "AVX2 host must enable exact_limbs_supported"
+            );
+            let fast_before = fast_f64_entries();
+            let cold_before = cold_f64_entries();
 
             let max_4096 = 4096_i64 * ((1_i64 << 31) - 1) * (1_i64 << 20);
             let vals = [
@@ -3396,32 +3368,52 @@ mod tests {
                 let v1 = vals[(i + 3) % vals.len()];
                 let v2 = vals[(i + 7) % vals.len()];
                 let v3 = vals[(i + 11) % vals.len()];
-                check_quad(
+                assert_quad_matches_scalar(
                     "edge_asymmetric",
-                    [v0, v1, v2, v3],
-                    [v1, v2, v3, v0],
-                    [v2, v3, v0, v1],
-                    [v3, v0, v1, v2],
+                    i as isize,
+                    [
+                        [v0, v1, v2, v3],
+                        [v1, v2, v3, v0],
+                        [v2, v3, v0, v1],
+                        [v3, v0, v1, v2],
+                    ],
                     2f64.powi(-102),
                 );
             }
-            // Explicit lo32->hi32 and hi32->hi64 carries, negative-to-positive borrows, and hi cold edges.
-            check_quad(
+            assert_quad_matches_scalar(
+                "zero_borrow_and_min",
+                0,
+                [
+                    [0, (1_i64 << 20) - 1, i64::MIN + (1_i64 << 20) - 1, i64::MIN],
+                    [0, -1, -1, i64::MIN],
+                    [0, 0, 0, i64::MIN],
+                    [0, 0, 0, i64::MIN],
+                ],
+                2f64.powi(-102),
+            );
+            // Lane 3 hits max lo32 (0x2_7fef_ffff, carry 2) and max hi32 (0x3_fff7_ffff, carry 3) at once.
+            assert_quad_matches_scalar(
                 "carry_and_borrow",
-                [0xffff_ffff, -1, i64::MIN, 0x7fff_ffff_ffff_ffff],
-                [0x0fff, 0x0fff_ffff_ffff, -1, 0x0fff_ffff_ffff],
-                [1, -1, 1, -1],
-                [0, 1, 1, 0x1fff],
+                0,
+                [
+                    [0xffff_ffff, -1, i64::MIN, 0x7fff_ffff_ffff_ffff],
+                    [0x0fff, 0x0fff_ffff_ffff, -1, 0x0fff_ffff_ffff],
+                    [1, -1, 1, -1],
+                    [0, 1, 1, 0x1fff],
+                ],
                 2f64.powi(-102),
             );
             for hi_step in -10_i64..=10 {
                 let p11 = hi_step << 13;
-                check_quad(
+                assert_quad_matches_scalar(
                     "hi_fast_cold_sweep",
-                    [-1, 0, 1, (1_i64 << 62)],
-                    [0, -1, 1, 0x1000],
-                    [1, 0, -1, 1],
-                    [p11, p11 + 1, p11 - 1, p11 + (1 << 13)],
+                    hi_step as isize,
+                    [
+                        [-1, 0, 1, (1_i64 << 62)],
+                        [0, -1, 1, 0x1000],
+                        [1, 0, -1, 1],
+                        [p11, p11 + 1, p11 - 1, p11 + (1 << 13)],
+                    ],
                     2f64.powi(-66),
                 );
             }
@@ -3442,7 +3434,7 @@ mod tests {
                         p00[lane] = next_u64() as i64;
                         p01[lane] = (next_u64() as i64) >> 40;
                         p10[lane] = (next_u64() as i64) >> 50;
-                        p11[lane] = (((next_u64() % 13) as i64) - 6) << 13;
+                        p11[lane] = (next_u64() % (13 << 13)) as i64 - (6 << 13);
                     } else {
                         p00[lane] = next_u64() as i64;
                         p01[lane] = next_u64() as i64;
@@ -3450,8 +3442,16 @@ mod tests {
                         p11[lane] = next_u64() as i64;
                     }
                 }
-                check_quad("random_2m", p00, p01, p10, p11, sc);
+                assert_quad_matches_scalar("random_2m", batch as isize, [p00, p01, p10, p11], sc);
             }
+            assert!(
+                fast_f64_entries() > fast_before,
+                "fast AVX2 f64 road must advance across the test"
+            );
+            assert!(
+                cold_f64_entries() > cold_before,
+                "cold i128 f64 road must advance across the test"
+            );
         }
 
         #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
