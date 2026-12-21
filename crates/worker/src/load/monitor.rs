@@ -828,6 +828,7 @@ impl PushedFile {
         {
             return;
         }
+        // `FetchClaims` serializes fetches through publication (see `same_version_poll`).
         let asked = match self.coverage.reading {
             Some((v, t)) if v == ver => asked.max(t),
             _ => asked,
@@ -1018,6 +1019,9 @@ impl RankSample {
         self.keeps_rank(version, older) || self.excluded.is_some_and(|ex| ex > (version, at))
     }
 
+    /// Ask instant to date a same-version refresh with: at least this rank's last same-version ask
+    /// or exclusion. `FetchClaims` holds a worker's one open fetch until its answer is published,
+    /// so a later delivery was fetched after every earlier answer was asked.
     fn same_version_poll(&self, version: Option<(u64, u64)>, asked: Instant) -> Instant {
         let prev = self.belongs_to(version).then_some(self.asked).flatten();
         let excl = self.excluded.and_then(|(v, t)| (v == version).then_some(t));
@@ -12147,6 +12151,10 @@ mod native_loads_tests {
 
         mon.apply_pushed_load(&w, 2, &masked_record(10, 64, Some(2), Some(0b0110)), t0);
         mon.flush_pushed();
+        let kept = mon.load_state.snapshot().get(w.url()).unwrap().clone();
+        assert_eq!(rank_ids_of(&kept), [1]);
+        assert_eq!(shape(&kept), (1, 2, false));
+        assert_eq!(w.max_running_requests(), None);
         let mut stale_fb = polled_with_load(2, &[1, 2], 10, 64, 1000);
         stale_fb.loads[1].num_waiting_reqs = 20;
         let _ = publish_poll_under(
