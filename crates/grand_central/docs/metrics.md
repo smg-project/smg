@@ -151,9 +151,9 @@ A spec source adds the four spec series.
 | `smg_kv_event_degraded_ranks` | Degraded KV event ranks per indexed `worker`: 1 while the index may be stale after a kept unreplayed gap or partial relay snapshot (`unknown_before`), 0 otherwise. |
 | `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` or `FAILED_PRECONDITION` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
 
-After a failed poll, the engine load gauges disappear if every rank last reported zero running and waiting requests, or if every rank with work was sampled at least 30 seconds ago.
-If any rank reported work sampled within the last 30 seconds, they keep their last values.
-The controller drops that report when the worker answers again or leaves, or on the first poll that finds the report or that work at least 30 seconds old.
+After a failed poll, the engine load gauges disappear unless the report and its newest running or waiting work were sampled within the last 30 seconds.
+While that report stands, the gauges keep their last values.
+The controller drops it when the worker answers again or leaves, or on the first poll finding either the report or that work 30 seconds old.
 A rank the load report excludes (omitted by a newer poll with no push since) shows no engine load gauges and adds nothing to a gateway rollup.
 
 The `worker` label masks URL user information and drops the query and fragment.
