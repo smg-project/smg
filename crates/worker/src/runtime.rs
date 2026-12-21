@@ -643,9 +643,19 @@ const ENGINE_STALLED_BIT: u64 = 1 << 4;
 const FAILED_MS_SHIFT: u32 = 5;
 const FLAGS_MASK: u64 = (1 << FAILED_MS_SHIFT) - 1;
 const KEEP_FLAGS: u64 = OVERLOADED_BIT | ENGINE_STALLED_BIT;
+const ACTIVE_MASK: u64 = (1 << 20) - 1;
+const VER_STEP: u64 = 1 << 20;
 
 const fn stall_of(word: u64) -> Option<StallReason> {
     StallReason::from_u8((word & STALL_MASK) as u8)
+}
+
+pub(crate) struct RoutingWriteGuard<'a>(&'a AtomicU64);
+
+impl Drop for RoutingWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(VER_STEP - 1, Ordering::AcqRel);
+    }
 }
 
 /// Shared mutable worker state preserved across same-URL replacements.
@@ -679,7 +689,7 @@ pub struct WorkerRuntime {
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
     /// and `STALE_BIT` when a retired instance marked it.
     published_state: AtomicU8,
-    publish_seq: AtomicU64,
+    routing_seq: AtomicU64,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
@@ -1033,7 +1043,7 @@ impl WorkerRuntime {
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
-            publish_seq: AtomicU64::new(0),
+            routing_seq: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries::default()),
@@ -1094,9 +1104,13 @@ impl WorkerRuntime {
         indexed - base
     }
 
-    fn update_liveness(&self, f: impl FnMut(u64) -> Option<u64>) -> Option<u64> {
+    fn update_liveness(&self, mut f: impl FnMut(u64) -> Option<u64>) -> Option<u64> {
         let w = &self.liveness_word;
-        w.try_update(Ordering::AcqRel, Ordering::Acquire, f).ok()
+        let cur = w.load(Ordering::Acquire);
+        f(cur).filter(|&n| n != cur)?;
+        let _g = self.begin_routing_write();
+        let step = |o| f(o).filter(|&n| n != o);
+        w.try_update(Ordering::AcqRel, Ordering::Acquire, step).ok()
     }
 
     pub fn note_transport_failure(&self) {
@@ -1123,11 +1137,8 @@ impl WorkerRuntime {
         })?))
     }
 
-    pub(crate) fn note_request_transport_failure(
-        &self,
-        now_ms: u64,
-    ) -> Option<Option<StallReason>> {
-        let now = now_ms.max(1) << FAILED_MS_SHIFT;
+    pub(crate) fn note_request_transport_failure(&self, now: u64) -> Option<Option<StallReason>> {
+        let now = now.max(1) << FAILED_MS_SHIFT;
         let prev = self.update_liveness(|w| {
             let mon = ((w & STALL_MASK) == UNREACH || w > FLAGS_MASK) && w & REQUEST_ONLY_BIT == 0;
             let ts = (w & !FLAGS_MASK).max(now);
@@ -1151,15 +1162,29 @@ impl WorkerRuntime {
         Some((stall_of(p)?, p & REQUEST_ONLY_BIT != 0))
     }
 
-    pub(crate) fn try_expire_request_veto(&self, max: Duration, now_ms: u64) -> bool {
+    pub(crate) fn try_expire_request_veto(
+        &self,
+        max: Option<Duration>,
+        stale: Duration,
+        t: u64,
+    ) -> bool {
         let (m, q) = (STALL_MASK | REQUEST_ONLY_BIT, UNREACH | REQUEST_ONLY_BIT);
-        let ok = |w: u64| {
-            w & m == q
-                && w > FLAGS_MASK
-                && Duration::from_millis(now_ms.saturating_sub(w >> FAILED_MS_SHIFT)) >= max
-        };
-        self.update_liveness(|w| ok(w).then_some(w & KEEP_FLAGS))
-            .is_some()
+        let age = |ms: u64| Duration::from_millis(t.saturating_sub(ms));
+        let mut expired = false;
+        self.update_liveness(|w| {
+            expired = false;
+            if w & m != q || w <= FLAGS_MASK {
+                return None;
+            }
+            let c = self.last_contact_ms.load(Ordering::Acquire);
+            if self.pushes_load_records() && !stale.is_zero() && age(c) >= stale {
+                return Some((w & OVERLOADED_BIT) | UNREACH);
+            }
+            expired = max.is_some_and(|b| age(w >> FAILED_MS_SHIFT) >= b);
+            expired.then_some(w & KEEP_FLAGS)
+        })
+        .is_some()
+            && expired
     }
 
     pub(crate) fn veto_snapshot(&self) -> (bool, Option<StallReason>) {
@@ -1196,8 +1221,21 @@ impl WorkerRuntime {
         self.published_state.load(Ordering::Acquire)
     }
 
-    pub(crate) fn publish_seq(&self) -> u64 {
-        self.publish_seq.load(Ordering::Acquire)
+    pub(crate) fn routing_seq(&self) -> u64 {
+        self.routing_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn routing_seq_stable(&self, start: u64) -> bool {
+        start & ACTIVE_MASK == 0 && {
+            fence(Ordering::Acquire);
+            self.routing_seq.load(Ordering::Acquire) == start
+        }
+    }
+
+    pub(crate) fn begin_routing_write(&self) -> RoutingWriteGuard<'_> {
+        self.routing_seq.fetch_add(VER_STEP + 1, Ordering::AcqRel);
+        fence(Ordering::Release);
+        RoutingWriteGuard(&self.routing_seq)
     }
 
     /// Classify the last published routing state for O(1) pool-level checks.
@@ -1350,7 +1388,7 @@ impl WorkerRuntime {
         } else {
             summaries.notify(before, after, store);
         }
-        self.publish_seq.fetch_add(1, Ordering::AcqRel);
+        self.routing_seq.fetch_add(VER_STEP, Ordering::AcqRel);
         PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
         self.unlock_and_drain(summaries);
         previous
@@ -1611,6 +1649,7 @@ impl WorkerRuntime {
         if status == WorkerStatus::Draining && self.status() != WorkerStatus::Draining {
             self.drained_at.store(self.revision(), Ordering::Release);
         }
+        let _guard = self.begin_routing_write();
         self.status.store(status as u8, Ordering::Release);
     }
 
@@ -2016,8 +2055,8 @@ impl WorkerRuntime {
     /// Returns `true` when the flag transitioned.
     pub fn set_overloaded(&self, overloaded: bool) -> bool {
         let b = OVERLOADED_BIT;
-        let prev = self.update_liveness(|w| Some(if overloaded { w | b } else { w & !b }));
-        prev.is_some_and(|p| (p & b != 0) != overloaded)
+        self.update_liveness(|w| Some(if overloaded { w | b } else { w & !b }))
+            .is_some()
     }
 }
 

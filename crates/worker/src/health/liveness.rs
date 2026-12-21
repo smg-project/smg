@@ -13,9 +13,9 @@
 //!
 //! - **unreachable**: a connection failure (load poll, KV event stream) after the stall threshold,
 //!   or an immediate request-path transport failure. Any contact clears it; a request-only veto on
-//!   a health-disabled, non-ZMQ worker also expires after the stall bound without contact, and
-//!   neither request-only clears nor HTTP response heads reset the breaker. Passing health probes
-//!   count as contact; failed probes stay with the health state machine (slow probes are not dead).
+//!   a health-disabled, non-ZMQ worker expires after the stall bound unless pushed load records
+//!   went stale, and neither request-only clears nor HTTP response heads reset the breaker. Passing
+//!   health probes count as contact; failed probes stay with the health state machine.
 //! - **wedged**: the worker still answers polls but has produced no token or
 //!   completion for the wedge bound while it holds in-flight requests and
 //!   its waiting queue grows. Progress clears it; so does an empty pile (the
@@ -662,12 +662,24 @@ pub fn on_response_head(worker: &Arc<dyn Worker>) {
     clear_unreachable(worker, state, "response head", false);
 }
 
-pub(crate) fn expire_unreachable(w: &BasicWorker, rt: &WorkerRuntime, s: Option<Duration>) -> bool {
+pub(crate) fn expire_unreachable(
+    w: &BasicWorker,
+    rt: &WorkerRuntime,
+    bounds: Option<(Duration, Duration)>,
+) -> bool {
     use crate::identity::basic::ConnectionMode;
-    let b = s.unwrap_or_else(|| thresholds().0);
-    let expired = w.metadata.spec.connection_mode != ConnectionMode::Zmq
-        && w.metadata.health_config.disable_health_check
-        && rt.try_expire_request_veto(if b.is_zero() { DEFAULT_STALL } else { b }, now_ms());
+    let (stall, stale) = bounds.unwrap_or_else(|| {
+        let (s, _, st) = thresholds();
+        (s, st)
+    });
+    let max = (w.metadata.spec.connection_mode != ConnectionMode::Zmq
+        && w.metadata.health_config.disable_health_check)
+        .then_some(if stall.is_zero() {
+            DEFAULT_STALL
+        } else {
+            stall
+        });
+    let expired = rt.try_expire_request_veto(max, stale, now_ms());
     if expired {
         info!(worker_url = %w.redacted_url(), cause = "re-entry", "Worker re-admitted by liveness");
         rt.note_admitted();
@@ -757,7 +769,9 @@ pub(crate) fn sweep_with(
     match worker.stall_reason() {
         Some(StallReason::Unreachable) => {
             if let Some((b, s)) = worker.as_any().downcast_ref::<BasicWorker>().zip(state) {
-                expire_unreachable(b, s, Some(stall));
+                expire_unreachable(b, s, Some((stall, stale)));
+            } else if let Some(s) = state.filter(|_| records_stopped) {
+                s.try_expire_request_veto(None, stale, now_ms());
             }
             return;
         }
@@ -3474,7 +3488,7 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         on_transport_failure(&w, "http request");
         assert!(
-            !rt.try_expire_request_veto(Duration::from_millis(200), now_ms()),
+            !rt.try_expire_request_veto(Some(Duration::from_millis(200)), DEFAULT_STALE, now_ms()),
             "fresh failure stamp must reject expiry against a bound that would expire the first"
         );
         assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
@@ -3978,7 +3992,11 @@ mod tests {
         assert!(w.routing_state().overloaded);
 
         thread::sleep(Duration::from_millis(5));
-        assert!(rt.try_expire_request_veto(Duration::from_millis(1), now_ms()));
+        assert!(rt.try_expire_request_veto(
+            Some(Duration::from_millis(1)),
+            DEFAULT_STALE,
+            now_ms()
+        ));
         assert!(
             rt.is_overloaded(),
             "request veto expiry must keep OVERLOADED_BIT"
@@ -4181,9 +4199,9 @@ mod tests {
         start.wait();
         for _ in 0..40_000 {
             on_transport_failure(&w, "http request");
-            let _ = rt.try_expire_request_veto(Duration::ZERO, now_ms());
+            let _ = rt.try_expire_request_veto(Some(Duration::ZERO), DEFAULT_STALE, now_ms());
             if w.stall_reason() == Some(StallReason::Unreachable)
-                && !rt.try_expire_request_veto(Duration::ZERO, now_ms())
+                && !rt.try_expire_request_veto(Some(Duration::ZERO), DEFAULT_STALE, now_ms())
             {
                 done.store(true, Ordering::Relaxed);
                 for s in sweepers {
@@ -4344,12 +4362,12 @@ mod tests {
         assert_eq!(rt.note_request_transport_failure(500), Some(None));
         assert_eq!(rt.note_request_transport_failure(100), None);
         assert!(
-            !rt.try_expire_request_veto(Duration::from_millis(200), 600),
+            !rt.try_expire_request_veto(Some(Duration::from_millis(200)), DEFAULT_STALE, 600),
             "older delayed failure timestamp must not overwrite newer cooldown"
         );
         assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
         assert!(
-            rt.try_expire_request_veto(Duration::from_millis(200), 700),
+            rt.try_expire_request_veto(Some(Duration::from_millis(200)), DEFAULT_STALE, 700),
             "cooldown expires once the newer failure timestamp ages past the bound"
         );
         assert_eq!(w.stall_reason(), None);
@@ -4623,5 +4641,104 @@ mod tests {
             Some(StallReason::Wedged),
             "next empty-pile sweep must keep the still-silent engine vetoed"
         );
+    }
+
+    #[test]
+    fn stale_contact_preserves_unreachable_veto_across_request_cooldown_expiry() {
+        use crate::identity::basic::{ConnectionMode, RuntimeType};
+
+        let make = |url: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        ..CircuitBreakerConfig::DEFAULT
+                    })
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let w_sweep = make("grpc://w-overlap-sweep:8000");
+        let w_read = make("grpc://w-overlap-read:8000");
+        for w in [&w_sweep, &w_read] {
+            w.runtime_state().expect("runtime").note_load_record();
+            on_contact(w);
+        }
+        thread::sleep(Duration::from_millis(28));
+        for w in [&w_sweep, &w_read] {
+            on_transport_failure(w, "grpc request");
+            w.record_outcome(502);
+        }
+        thread::sleep(Duration::from_millis(15));
+
+        sweep_with(
+            &w_sweep,
+            Duration::from_millis(10),
+            DEFAULT_WEDGE,
+            Duration::from_millis(35),
+        );
+        let read_basic = w_read
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("basic");
+        let read_rt = w_read.runtime_state().expect("runtime");
+        assert!(
+            !expire_unreachable(
+                read_basic,
+                &read_rt,
+                Some((Duration::from_millis(10), Duration::from_millis(35))),
+            ),
+            "read-path expiry must preserve contact-required Unreachable veto once stale-contact threshold passed"
+        );
+
+        for (label, w) in [("sweep", &w_sweep), ("read", &w_read)] {
+            let rt = w.runtime_state().expect("runtime");
+            assert_eq!(
+                w.stall_reason(),
+                Some(StallReason::Unreachable),
+                "{label} must preserve contact-required Unreachable veto once stale-contact threshold passed"
+            );
+            assert!(
+                !rt.try_expire_request_veto(Some(Duration::ZERO), Duration::ZERO, now_ms()),
+                "{label} must have cleared REQUEST_ONLY_BIT so veto cannot later time-expire"
+            );
+            assert!(!w.routing_state().eligible());
+            on_contact(w);
+            assert_eq!(w.stall_reason(), None);
+            assert!(
+                w.circuit_breaker_can_execute(),
+                "{label} clearing promoted stale-contact veto on contact must reset the breaker"
+            );
+        }
+
+        let w_det = make("grpc://w-overlap-exact:8000");
+        let rt_det = w_det.runtime_state().expect("runtime");
+        let t0 = now_ms().max(1);
+        rt_det.note_load_record();
+        rt_det.note_token_progress_at(t0);
+        assert_eq!(
+            rt_det.note_request_transport_failure(t0 + 14_000),
+            Some(None)
+        );
+        assert!(
+            !rt_det.try_expire_request_veto(
+                Some(Duration::from_secs(2)),
+                Duration::from_secs(15),
+                t0 + 16_000,
+            ),
+            "overlapping 0s contact / 14s failure / 15s stale / 16s expiry must preserve Unreachable"
+        );
+        assert_eq!(w_det.stall_reason(), Some(StallReason::Unreachable));
+        assert!(
+            !rt_det.try_expire_request_veto(Some(Duration::ZERO), Duration::ZERO, t0 + 20_000),
+            "promoted stale veto must stay Unreachable until contact"
+        );
+        on_contact(&w_det);
+        assert_eq!(w_det.stall_reason(), None);
     }
 }

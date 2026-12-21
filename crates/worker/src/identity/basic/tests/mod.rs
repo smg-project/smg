@@ -2796,4 +2796,141 @@ fn routing_state_slow_bounds_retries_and_falls_back_conservatively_under_worker_
     assert_eq!(attempts, 4);
     assert!(!facts.eligible());
     assert!(!facts.eligible_ignoring_overload());
+    assert!(!facts.can_execute);
+}
+
+#[test]
+fn routing_state_slow_validates_stalled_snapshots_and_clears_can_execute_on_exhaustion() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    let w = BasicWorkerBuilder::new("http://worker-stalled-recheck:8000")
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    w.set_status(WorkerStatus::Ready);
+    assert!(w.set_stall(Some(StallReason::Unreachable)));
+    let rt = w.runtime.load();
+
+    let mut attempts = 0usize;
+    let facts = w.routing_state_slow_with(&rt, || {
+        attempts += 1;
+        if attempts == 1 {
+            w.record_circuit_breaker_outcome(false);
+        }
+    });
+    assert_eq!(
+        attempts, 1,
+        "stalled snapshots must still be revalidated when healthy && can_execute"
+    );
+    assert!(
+        !facts.can_execute,
+        "breaker opening during a stalled snapshot must clear can_execute: {facts:?}"
+    );
+
+    let race = Arc::new(
+        BasicWorkerBuilder::new("http://worker-stalled-fallback-race:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..CircuitBreakerConfig::default()
+            })
+            .build(),
+    );
+    race.set_status(WorkerStatus::Ready);
+    assert!(race.set_overloaded(true));
+    let done = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(2));
+    let (r_worker, r_done, r_start) = (Arc::clone(&race), Arc::clone(&done), Arc::clone(&start));
+    let reader = thread::spawn(move || {
+        r_start.wait();
+        while !r_done.load(Ordering::Relaxed) {
+            let s = r_worker.routing_state();
+            assert!(
+                !(s.can_execute && s.stalled),
+                "stalled fallback must never see stale can_execute=true after breaker opens: {s:?}"
+            );
+        }
+    });
+    start.wait();
+    for _ in 0..20_000 {
+        race.record_circuit_breaker_outcome(false);
+        let _ = race.set_stall(Some(StallReason::Unreachable));
+        let _ = race.set_overloaded(false);
+        let _ = race.set_overloaded(true);
+        let _ = race.set_stall(None);
+        race.reset_circuit_breaker();
+    }
+    done.store(true, Ordering::Relaxed);
+    reader
+        .join()
+        .expect("reader never saw torn can_execute && stalled");
+}
+
+#[test]
+fn routing_state_slow_rejects_mutations_paused_before_publish_lock() {
+    let w = Arc::new(
+        BasicWorkerBuilder::new("http://worker-paused-publish:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..CircuitBreakerConfig::default()
+            })
+            .build(),
+    );
+    w.set_status(WorkerStatus::Ready);
+    let rt = w.runtime.load_full();
+    rt.swap_published_state(2);
+    let cb = w.circuit_breaker.load_full();
+
+    let hold = rt.publish_lock();
+    let mut attempts = 0usize;
+    let mut writers = Vec::new();
+    let facts = w.routing_state_slow_with(&rt, || {
+        attempts += 1;
+        let w1 = Arc::clone(&w);
+        writers.push(thread::spawn(move || {
+            w1.record_circuit_breaker_outcome(false);
+        }));
+        while cb.peek_state() != CircuitState::Open {
+            std::hint::spin_loop();
+        }
+        let w2 = Arc::clone(&w);
+        writers.push(thread::spawn(move || {
+            w2.reset_circuit_breaker();
+        }));
+        while cb.peek_state() != CircuitState::Closed {
+            std::hint::spin_loop();
+        }
+    });
+    drop(hold);
+    for t in writers {
+        t.join().expect("writer finished");
+    }
+    assert_eq!(
+        attempts, 4,
+        "routing mutations paused before publish_lock must force retries"
+    );
+    assert!(
+        !facts.can_execute,
+        "exhausting retries against mutations paused before publish_lock must clear can_execute: {facts:?}"
+    );
+
+    let g1 = rt.begin_routing_write();
+    let g2 = rt.begin_routing_write();
+    let mut active_attempts = 0usize;
+    let active_facts = w.routing_state_slow_with(&rt, || {
+        active_attempts += 1;
+    });
+    drop((g1, g2));
+    assert_eq!(active_attempts, 4);
+    assert!(
+        !active_facts.can_execute,
+        "concurrent in-flight routing writes must force conservative fallback: {active_facts:?}"
+    );
 }

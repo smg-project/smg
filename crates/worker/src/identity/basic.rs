@@ -1218,8 +1218,12 @@ impl BasicWorker {
         rt: &WorkerRuntime,
         breaker: Guard<Arc<CircuitBreaker>>,
     ) -> CircuitState {
+        if breaker.open_window_left().is_some() {
+            return CircuitState::Open;
+        }
+        let guard = rt.begin_routing_write();
         let (state, transitioned) = breaker.state_with_transition();
-        drop(breaker);
+        drop((breaker, guard));
         if transitioned
             || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
         {
@@ -1368,8 +1372,14 @@ impl BasicWorker {
         (v.0, v.1.is_some())
     }
 
-    /// Writers store status, breaker, or veto before publishing (bumping `publish_seq`).
-    /// Re-reading all three plus that counter rules out handoffs; bounded retries keep reads O(1).
+    fn write_breaker<R>(&self, guard: bool, f: impl FnOnce() -> R) -> R {
+        let rt = self.runtime.load();
+        let _guard = guard.then(|| rt.begin_routing_write());
+        f()
+    }
+
+    /// Routing-fact writers guard mutations with `routing_seq`. Re-reading status, breaker, and
+    /// veto plus that sequence rules out handoffs; bounded retries fall back to `can_execute = false`.
     #[cold]
     fn routing_state_slow(&self, rt: &WorkerRuntime) -> RoutingState {
         self.routing_state_slow_with(rt, || {})
@@ -1381,25 +1391,25 @@ impl BasicWorker {
         rt: &WorkerRuntime,
         mut on_check: impl FnMut(),
     ) -> RoutingState {
-        let (mut healthy, mut can_execute, mut overloaded, mut stalled) =
-            (false, false, false, false);
+        let (mut healthy, mut can_execute, mut overloaded, mut stalled) = Default::default();
         for _ in 0..4 {
-            let seq = rt.publish_seq();
+            let seq = rt.routing_seq();
             healthy = rt.status() == WorkerStatus::Ready;
             can_execute = self.breaker_allows(rt);
             (overloaded, stalled) = self.veto_state(rt);
-            if !(healthy && can_execute && !stalled) {
+            if !(healthy && can_execute) {
                 break;
             }
             on_check();
+            let (o2, s2) = rt.veto_snapshot();
             if rt.status() == WorkerStatus::Ready
                 && self.circuit_breaker.load().peek_state() != CircuitState::Open
-                && rt.veto_snapshot() == (overloaded, None)
-                && rt.publish_seq() == seq
+                && (o2, s2.is_some()) == (overloaded, stalled)
+                && rt.routing_seq_stable(seq)
             {
                 break;
             }
-            stalled = true;
+            can_execute = false;
             std::hint::spin_loop();
         }
         RoutingState {
@@ -1415,7 +1425,8 @@ impl BasicWorker {
     /// Record an outcome on `breaker` only while its circuit is closed, and return whether it was
     /// recorded.
     pub fn record_outcome_while_closed(&self, breaker: &CircuitBreaker, success: bool) -> bool {
-        let recorded = breaker.record_outcome_while_closed(success);
+        let recorded =
+            self.write_breaker(!success, || breaker.record_outcome_while_closed(success));
         if recorded && breaker.peek_state() == CircuitState::Open {
             self.publish_state();
         }
@@ -1847,13 +1858,13 @@ impl Worker for BasicWorker {
     }
 
     fn reset_circuit_breaker(&self) {
-        self.circuit_breaker.load().reset();
+        self.write_breaker(true, || self.circuit_breaker.load().reset());
         self.publish_state();
     }
 
     fn readmit_circuit_breaker(&self) -> bool {
         let breaker = self.circuit_breaker.load();
-        if breaker.try_half_open() {
+        if self.write_breaker(true, || breaker.try_half_open()) {
             self.publish_state();
             return true;
         }
@@ -1958,7 +1969,7 @@ impl Worker for BasicWorker {
         // The timeout's move from open to half-open belongs to the routing decision's read, not to
         // this record.
         let before = breaker.peek_state();
-        breaker.record_outcome(success);
+        self.write_breaker(!success, || breaker.record_outcome(success));
         let after = breaker.peek_state();
         // A record that finds the breaker open publishes too: a selection's read may have moved it
         // to half-open, and the series to available, between the peek and the record.
