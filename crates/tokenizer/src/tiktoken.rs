@@ -3614,6 +3614,58 @@ mod tests {
         dir
     }
 
+    fn tiktoken_dir_missing_z() -> tempfile::TempDir {
+        let mut model = String::new();
+        for b in 0u8..=255 {
+            if b == b'z' {
+                continue;
+            }
+            model.push_str(&format!("{} {b}\n", STANDARD.encode([b])));
+        }
+        model.push_str(&format!("{} 256\n", STANDARD.encode(b"zz")));
+        let cfg = serde_json::json!({
+            "added_tokens_decoder": {
+                "300": {"content": "<|open|>", "special": true}
+            }
+        });
+        write_tiktoken_dir(&model, &cfg.to_string(), None)
+    }
+
+    fn native_encoder_declining_7f() -> NativeEncoder {
+        use tokenizers::{
+            decoders::byte_level::ByteLevel as HfByteLevelDecoder,
+            models::bpe::{Merges, Vocab, BPE},
+            pre_tokenizers::byte_level::ByteLevel as HfByteLevelPre,
+            Tokenizer as HfTokenizer,
+        };
+        let mut vocab = Vocab::default();
+        let mut next_escape = 0x100u32;
+        for b in 0u8..=255 {
+            let ch = if (b'!'..=b'~').contains(&b)
+                || (0xA1..=0xAC).contains(&b)
+                || (0xAE..=0xFF).contains(&b)
+            {
+                char::from(b)
+            } else {
+                let c = char::from_u32(next_escape).unwrap();
+                next_escape += 1;
+                c
+            };
+            if b != 0x7F {
+                vocab.insert(ch.to_string(), u32::from(b));
+            }
+        }
+        let mut bpe = BPE::builder()
+            .vocab_and_merges(vocab, Merges::new())
+            .build()
+            .unwrap();
+        bpe.unk_token = Some("<unk>".to_owned());
+        let mut hf = HfTokenizer::new(bpe);
+        hf.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, false)));
+        hf.with_decoder(Some(HfByteLevelDecoder::new(false, true, false)));
+        NativeEncoder::from_tokenizer(&hf).unwrap()
+    }
+
     #[test]
     fn test_encode_segments_keeps_control_tokens_out_of_text_segments() {
         let tokenizer = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
@@ -3654,7 +3706,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_special_tokens_skips_native_and_builds_once_on_fallback_across_roads() {
+    fn a_native_k3_render_and_its_job_never_build_the_special_set() {
         let k3 = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
         assert!(k3.native.is_some());
         let messages = vec![serde_json::json!({"role": "user", "content": "<|open|>hi"})];
@@ -3728,7 +3780,57 @@ mod tests {
                 &seg_ids[..],
                 "native ctrl ids add_gen={add_gen}"
             );
+        }
 
+        let pfx_str = Some("<|close|>think<|sep|>Sure");
+        let pfx_params = || ChatTemplateParams {
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+        let xtml_pfx =
+            render_kimi_k3_xtml_prompt(KimiXtml::K3, &messages, &pfx_params(), pfx_str).unwrap();
+        let want_pfx_job = encode_segments(
+            &k3.tokenizer,
+            k3.native.as_deref(),
+            &xtml_pfx.segments,
+            k3.checkpoint_pieces,
+        )
+        .unwrap();
+        let (nat_pfx_r, nat_pfx_rb) = special_tokens_builds_during(|| {
+            k3.apply_chat_template_with_encoding(&messages, pfx_params(), pfx_str)
+                .unwrap()
+        });
+        assert_eq!(nat_pfx_rb, 0, "native assistant_prefix render");
+        let PromptEncoding::Deferred(nat_pfx_job) = nat_pfx_r.encoding else {
+            panic!("K3 assistant_prefix must defer");
+        };
+        let (nat_pfx_ids, nat_pfx_jb) =
+            std::thread::spawn(move || special_tokens_builds_during(|| nat_pfx_job.run().unwrap()))
+                .join()
+                .unwrap();
+        assert_eq!(nat_pfx_jb, 0, "native assistant_prefix job");
+        assert_eq!(nat_pfx_ids.token_ids(), &want_pfx_job[..]);
+    }
+
+    #[test]
+    fn a_fallback_k3_job_builds_the_special_set_once_across_before_and_after() {
+        let k3 = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
+        let messages = vec![serde_json::json!({"role": "user", "content": "<|open|>hi"})];
+
+        for add_gen in [true, false] {
+            let params = || ChatTemplateParams {
+                add_generation_prompt: add_gen,
+                ..Default::default()
+            };
+            let xtml =
+                render_kimi_k3_xtml_prompt(KimiXtml::K3, &messages, &params(), None).unwrap();
+            let seg_ids = encode_segments(
+                &k3.tokenizer,
+                k3.native.as_deref(),
+                &xtml.segments,
+                k3.checkpoint_pieces,
+            )
+            .unwrap();
             let mut k3_no_native = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
             k3_no_native.native = None;
             let (rendered_fb, fb_render_builds) = special_tokens_builds_during(|| {
@@ -3771,21 +3873,6 @@ mod tests {
             k3.checkpoint_pieces,
         )
         .unwrap();
-        let (nat_pfx_r, nat_pfx_rb) = special_tokens_builds_during(|| {
-            k3.apply_chat_template_with_encoding(&messages, pfx_params(), pfx_str)
-                .unwrap()
-        });
-        assert_eq!(nat_pfx_rb, 0, "native assistant_prefix render");
-        let PromptEncoding::Deferred(nat_pfx_job) = nat_pfx_r.encoding else {
-            panic!("K3 assistant_prefix must defer");
-        };
-        let (nat_pfx_ids, nat_pfx_jb) =
-            std::thread::spawn(move || special_tokens_builds_during(|| nat_pfx_job.run().unwrap()))
-                .join()
-                .unwrap();
-        assert_eq!(nat_pfx_jb, 0, "native assistant_prefix job");
-        assert_eq!(nat_pfx_ids.token_ids(), &want_pfx_job[..]);
-
         let mut k3_pfx_fb = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
         k3_pfx_fb.native = None;
         let (fb_pfx_r, fb_pfx_rb) = special_tokens_builds_during(|| {
@@ -3806,9 +3893,14 @@ mod tests {
             "fallback job with non-empty before+after must share one slot"
         );
         assert_eq!(fb_pfx_ids.token_ids(), &want_pfx_job[..]);
+    }
 
+    #[test]
+    fn a_multi_piece_fallback_encode_builds_the_special_set_once() {
+        let k3 = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
         let long_text = format!("<|open|>{}<|open|>", " ".repeat(CHECKPOINT_RUN_CHARS + 10));
         assert!(checkpoint_pieces(&long_text).len() > 1);
+
         let mut k3_cp = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
         k3_cp.checkpoint_pieces = true;
         let (nat_enc, nat_enc_builds) =
@@ -3836,7 +3928,11 @@ mod tests {
         });
         assert_eq!(cut_seg_builds, 1, "fallback cut control segment");
         assert_eq!(cut_seg_ids, fb_enc.token_ids());
+    }
 
+    #[test]
+    fn a_fallback_segment_encode_builds_the_special_set_once_and_skips_plain() {
+        let k3 = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
         let multi = [
             PromptSegment::control("<|open|>"),
             PromptSegment::text("<|open|>a"),
@@ -3863,21 +3959,11 @@ mod tests {
         });
         assert_eq!(plain_builds, 0, "allow_special=false fallback");
         assert!(!plain_ids.contains(&300));
+    }
 
-        let mut model = String::new();
-        for b in 0u8..=255 {
-            if b == b'z' {
-                continue;
-            }
-            model.push_str(&format!("{} {b}\n", STANDARD.encode([b])));
-        }
-        model.push_str(&format!("{} 256\n", STANDARD.encode(b"zz")));
-        let cfg = serde_json::json!({
-            "added_tokens_decoder": {
-                "300": {"content": "<|open|>", "special": true}
-            }
-        });
-        let dir_missing = write_tiktoken_dir(&model, &cfg.to_string(), None);
+    #[test]
+    fn a_load_declined_tiktoken_vocabulary_builds_the_special_set_once() {
+        let dir_missing = tiktoken_dir_missing_z();
         let tok_missing = TiktokenTokenizer::from_dir(dir_missing.path()).unwrap();
         assert!(tok_missing.native.is_none());
         let declined_segs = [
@@ -3914,78 +4000,6 @@ mod tests {
         ]
         .concat();
         assert_eq!(dec_ids, want_dec);
-
-        use tokenizers::{
-            decoders::byte_level::ByteLevel as HfByteLevelDecoder,
-            models::bpe::{Merges, Vocab, BPE},
-            pre_tokenizers::byte_level::ByteLevel as HfByteLevelPre,
-            Tokenizer as HfTokenizer,
-        };
-        let mut vocab_no_7f = Vocab::default();
-        let mut next_escape = 0x100u32;
-        for b in 0u8..=255 {
-            let ch = if (b'!'..=b'~').contains(&b)
-                || (0xA1..=0xAC).contains(&b)
-                || (0xAE..=0xFF).contains(&b)
-            {
-                char::from(b)
-            } else {
-                let c = char::from_u32(next_escape).unwrap();
-                next_escape += 1;
-                c
-            };
-            if b != 0x7F {
-                vocab_no_7f.insert(ch.to_string(), u32::from(b));
-            }
-        }
-        let mut bpe_no_7f = BPE::builder()
-            .vocab_and_merges(vocab_no_7f, Merges::new())
-            .build()
-            .unwrap();
-        bpe_no_7f.unk_token = Some("<unk>".to_owned());
-        let mut hf_no_7f = HfTokenizer::new(bpe_no_7f);
-        hf_no_7f.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, false)));
-        hf_no_7f.with_decoder(Some(HfByteLevelDecoder::new(false, true, false)));
-        let declining_native = NativeEncoder::from_tokenizer(&hf_no_7f).unwrap();
-        assert!(declining_native.encode(None, "ok", false).is_ok());
-        assert!(declining_native.encode(None, "\x7F", false).is_err());
-
-        let piece_decl_segs = [
-            PromptSegment::text("ok"),
-            PromptSegment::control("\x7F<|open|>"),
-            PromptSegment::text("\x7F<|open|>"),
-            PromptSegment::control("<|open|>\x7F"),
-        ];
-        let (pd_ids, pd_builds) = special_tokens_builds_during(|| {
-            encode_segments(
-                &k3.tokenizer,
-                Some(&declining_native),
-                &piece_decl_segs,
-                false,
-            )
-            .unwrap()
-        });
-        assert_eq!(pd_builds, 1, "PieceDeclined multi-segment fallback");
-        let want_pd = encode_segments(&k3.tokenizer, None, &piece_decl_segs, false).unwrap();
-        assert_eq!(pd_ids, want_pd);
-        assert_eq!(&pd_ids[2..4], &[0x7F, 300]);
-        assert_eq!(&pd_ids[pd_ids.len() - 2..], &[300, 0x7F]);
-
-        let mut k3_pd = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
-        k3_pd.checkpoint_pieces = true;
-        k3_pd.native = Some(Arc::new(declining_native));
-        let pd_long = format!(
-            "\x7F<|open|>{}<|open|>\x7F",
-            " ".repeat(CHECKPOINT_RUN_CHARS + 10)
-        );
-        let (pd_enc, pd_enc_builds) =
-            special_tokens_builds_during(|| k3_pd.encode(&pd_long, false).unwrap());
-        assert_eq!(pd_enc_builds, 1, "PieceDeclined multi-piece encode");
-        assert_eq!(&pd_enc.token_ids()[..2], &[0x7F, 300]);
-        assert_eq!(
-            &pd_enc.token_ids()[pd_enc.token_ids().len() - 2..],
-            &[300, 0x7F]
-        );
 
         let oai = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
         assert!(oai.native.is_none());
@@ -4034,7 +4048,55 @@ mod tests {
         .concat();
         assert_eq!(pfx_ids, want_pfx);
         assert_eq!(pfx_ids[0], 300);
+    }
 
+    #[test]
+    fn a_declined_piece_builds_the_special_set_once() {
+        let k3 = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
+        let declining_native = native_encoder_declining_7f();
+        assert!(declining_native.encode(None, "ok", false).is_ok());
+        assert!(declining_native.encode(None, "\x7F", false).is_err());
+
+        let piece_decl_segs = [
+            PromptSegment::text("ok"),
+            PromptSegment::control("\x7F<|open|>"),
+            PromptSegment::text("\x7F<|open|>"),
+            PromptSegment::control("<|open|>\x7F"),
+        ];
+        let (pd_ids, pd_builds) = special_tokens_builds_during(|| {
+            encode_segments(
+                &k3.tokenizer,
+                Some(&declining_native),
+                &piece_decl_segs,
+                false,
+            )
+            .unwrap()
+        });
+        assert_eq!(pd_builds, 1, "PieceDeclined multi-segment fallback");
+        let want_pd = encode_segments(&k3.tokenizer, None, &piece_decl_segs, false).unwrap();
+        assert_eq!(pd_ids, want_pd);
+        assert_eq!(&pd_ids[2..4], &[0x7F, 300]);
+        assert_eq!(&pd_ids[pd_ids.len() - 2..], &[300, 0x7F]);
+
+        let mut k3_pd = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
+        k3_pd.checkpoint_pieces = true;
+        k3_pd.native = Some(Arc::new(declining_native));
+        let pd_long = format!(
+            "\x7F<|open|>{}<|open|>\x7F",
+            " ".repeat(CHECKPOINT_RUN_CHARS + 10)
+        );
+        let (pd_enc, pd_enc_builds) =
+            special_tokens_builds_during(|| k3_pd.encode(&pd_long, false).unwrap());
+        assert_eq!(pd_enc_builds, 1, "PieceDeclined multi-piece encode");
+        assert_eq!(&pd_enc.token_ids()[..2], &[0x7F, 300]);
+        assert_eq!(
+            &pd_enc.token_ids()[pd_enc.token_ids().len() - 2..],
+            &[300, 0x7F]
+        );
+    }
+
+    #[test]
+    fn a_marked_deferred_job_never_builds_the_special_set() {
         let marked_tpl = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
             {% set close = '[/INST{}]'.format(suffix) %}\
             {% for message in messages %}{{ open }}{{ message['content'] }}{{ close }}{% endfor %}";
@@ -4094,7 +4156,13 @@ mod tests {
             1,
             "non-special look-alike after cut must stay plain text"
         );
+    }
 
+    #[test]
+    fn a_marked_from_text_render_builds_the_special_set_only_on_fallback() {
+        let marked_tpl = "{% set suffix = ':x' %}{% set open = '[INST{}]'.format(suffix) %}\
+            {% set close = '[/INST{}]'.format(suffix) %}\
+            {% for message in messages %}{{ open }}{{ message['content'] }}{{ close }}{% endfor %}";
         let plain_marked_cfg = serde_json::json!({
             "added_tokens_decoder": {
                 "300": {"content": "<|a|>", "special": true},
