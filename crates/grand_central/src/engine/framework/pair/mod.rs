@@ -25,7 +25,7 @@ use crate::{
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
     stages::{
-        filters::{HasCapacity, NotOverloaded},
+        filters::{HasCapacity, NotOverloaded, NotTried},
         pickers::target_of,
     },
 };
@@ -403,6 +403,46 @@ impl Engine {
         // default still reads: it judges the pool with no lift.
         let lifted_run = self.weighing_lift(prefill_index, vetoed, cx);
         let run_cx = lifted_run.as_ref().unwrap_or(cx);
+        let untried = |d: &Candidate| NotTried.keep(&decode_facts, d, decode_cx);
+        let is_nt = |f: &dyn Filter| f.soft() && f.name() == NotTried.name();
+        let rows = || places::rows(decodes, decode_cx);
+        if (!decode_facts.tried.is_empty() || !decode_cx.excluded.is_empty())
+            && !scratch.classes.is_empty()
+            && cx.target_worker.or(decode_cx.target_worker).is_none()
+            && decode_profile.filters.iter().any(|f| is_nt(&**f))
+            && rows().any(|d| d.pair_class != 0 && !untried(d))
+        {
+            let (buf, s) = (&mut scratch.decode, &mut scratch.single);
+            let whole = Set::side(decodes, None, None).ruled(vetoed);
+            let _ = filter(decode_profile, &decode_facts, decode_cx, buf, whole);
+            let (mut pass, mut hf) = (*decode_cx, decode_facts);
+            if buf.lifted == LiftedVeto::Overload {
+                (pass.overload_lifted, hf.tried) = (true, &[]);
+            }
+            buf.no_lift();
+            let (classes, marks) = (&mut scratch.classes, &mut scratch.marks);
+            let tmp = &mut scratch.firsts;
+            let fresh_p = |&i: &u32| NotTried.keep(&prefill_facts, &prefills[i as usize], run_cx);
+            let mut open = |it: &mut dyn Iterator<Item = u32>| {
+                pools.table.partnered(it, tmp, marks);
+                let set = Set::side(prefills, None, Some(tmp));
+                !tmp.is_empty()
+                    && filter(prefill_profile, &prefill_facts, run_cx, s, set).is_none()
+                    && s.kept.iter().any(fresh_p)
+            };
+            let pc = |d: &Candidate| (d.pair_class != 0).then_some(d.pair_class);
+            let cls = |d: &Candidate| untried(d).then_some(d).and_then(pc);
+            let hd = |d: &Candidate| decode_profile.hard_filters().all(|f| f.keep(&hf, d, &pass));
+            let mut soft = buf.kept.iter().filter_map(|&i| cls(&decodes[i as usize]));
+            let mut nt = rows().filter(|d| hd(d)).filter_map(cls);
+            if open(&mut soft) || open(&mut nt) {
+                std::mem::swap(classes, tmp);
+            } else {
+                let all = rows().filter(|d| hd(d)).filter_map(pc);
+                pools.table.partnered(all, tmp, marks);
+            }
+            s.no_lift();
+        }
         debug_assert!(
             pools.first.within(&pools.table).is_ok(),
             "the first partners do not stand within the pair table: {:?}",

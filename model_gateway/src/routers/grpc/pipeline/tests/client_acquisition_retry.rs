@@ -1759,3 +1759,310 @@ async fn pd_pair_dead_lazy_prefill_leaves_untouched_decode_untried() {
     assert_eq!(breaker_failures(&d1), 0);
     assert_eq!(breaker_failures(&d2), 0);
 }
+
+#[tokio::test]
+async fn pd_pair_full_healthy_decode_retries_other_pair_with_free_decode() {
+    use crate::routers::common::pd_admission::{self, Tried};
+
+    let _pd_on = pd_admission::disable_for_thread(false);
+    for (label, use_gc) in [("grand_central", true), ("classic", false)] {
+        let p1_sched = GatedScheduler::default();
+        let p2_sched = GatedScheduler::default();
+        let d2_sched = GatedScheduler::default();
+        let d3_sched = GatedScheduler::default();
+        let p1_port = spawn_stub(p1_sched.clone()).await;
+        let p2_port = spawn_stub(p2_sched.clone()).await;
+        let d2_port = spawn_stub(d2_sched.clone()).await;
+        let d3_port = spawn_stub(d3_sched.clone()).await;
+        let dead_d1 = RefusedAddress::reserve();
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let windowed = |url: String, pairing: &str, threshold: u32| -> Arc<dyn Worker> {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Decode)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(MODEL))
+                    .label("pairing_protocol", pairing)
+                    .label("max_running_requests", "1")
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: threshold,
+                        success_threshold: 1,
+                        timeout_duration: Duration::from_secs(60),
+                        window_duration: Duration::from_secs(60),
+                    })
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            );
+            registry.register(Arc::clone(&worker)).expect("register");
+            worker
+        };
+        let (p1, p2, d1, d2, d3) = if use_gc {
+            // HearScorer picks the last row: register P2 before P1 and D3/D2 before dead D1.
+            let p2 = register_paired_worker(
+                &registry,
+                format!("grpc://127.0.0.1:{p2_port}"),
+                WorkerType::Prefill,
+                RuntimeType::TokenSpeed,
+                "pair-b",
+                1,
+            );
+            let p1 = register_paired_worker(
+                &registry,
+                format!("grpc://127.0.0.1:{p1_port}"),
+                WorkerType::Prefill,
+                RuntimeType::TokenSpeed,
+                "pair-a",
+                1,
+            );
+            let d3 = windowed(format!("grpc://127.0.0.1:{d3_port}"), "pair-b", 1);
+            let d2 = windowed(format!("grpc://127.0.0.1:{d2_port}"), "pair-a", 1);
+            let d1 = windowed(format!("grpc://{}", dead_d1.addr()), "pair-a", 3);
+            (p1, p2, d1, d2, d3)
+        } else {
+            // Classic RoundRobin starts at index 0: register P1/D1 first so attempt 0 hits P1/D1.
+            let p1 = register_paired_worker(
+                &registry,
+                format!("grpc://127.0.0.1:{p1_port}"),
+                WorkerType::Prefill,
+                RuntimeType::TokenSpeed,
+                "pair-a",
+                1,
+            );
+            let p2 = register_paired_worker(
+                &registry,
+                format!("grpc://127.0.0.1:{p2_port}"),
+                WorkerType::Prefill,
+                RuntimeType::TokenSpeed,
+                "pair-b",
+                1,
+            );
+            let d1 = windowed(format!("grpc://{}", dead_d1.addr()), "pair-a", 3);
+            let d2 = windowed(format!("grpc://127.0.0.1:{d2_port}"), "pair-a", 1);
+            let d3 = windowed(format!("grpc://127.0.0.1:{d3_port}"), "pair-b", 1);
+            (p1, p2, d1, d2, d3)
+        };
+        let Tried::Claimed(_full_d2) = pd_admission::try_admit_decode(&d2, 1) else {
+            panic!("{label}: expected to fill D2's sole decode room");
+        };
+        assert!(!pd_admission::has_free_room(d2.as_ref()), "{label}");
+        assert!(pd_admission::has_free_room(d3.as_ref()), "{label}");
+
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        if use_gc {
+            let _heard =
+                hearing_deterministic_pairs_on_sides(&policies, &["prefill", "decode"], false);
+        }
+        let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+        let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+            .expect("pd pipeline");
+        let comps = components(registry).await;
+        let retry = fast_retry_config(2);
+
+        let response = complete(&pipeline, &comps, completion_request(false), Some(&retry)).await;
+        assert_eq!(
+            response.status(),
+            http::StatusCode::OK,
+            "{label}: full healthy D2 must not keep P1 and revisit dead D1 while P2/D3 is free"
+        );
+        assert_eq!(p1_sched.started.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(p2_sched.started.load(Ordering::SeqCst), 1, "{label}");
+        assert_eq!(d2_sched.started.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(d3_sched.started.load(Ordering::SeqCst), 1, "{label}");
+        assert_eq!(breaker_failures(&d1), 1, "{label}");
+        assert_eq!(
+            (
+                breaker_failures(&p1),
+                breaker_failures(&p2),
+                breaker_failures(&d2),
+                breaker_failures(&d3)
+            ),
+            (0, 0, 0, 0),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pd_pair_parallel_dispatch_internal_failure_notes_both_engines_for_retry() {
+    let p1_sched = GatedScheduler {
+        fail_internal: true,
+        ..Default::default()
+    };
+    let p2_sched = GatedScheduler::default();
+    let d1_sched = GatedScheduler {
+        fail_after: Some(Duration::from_millis(10)),
+        ..Default::default()
+    };
+    let d2_sched = GatedScheduler::default();
+    let p1_port = spawn_stub(p1_sched.clone()).await;
+    let p2_port = spawn_stub(p2_sched.clone()).await;
+    let d1_port = spawn_stub(d1_sched.clone()).await;
+    let d2_port = spawn_stub(d2_sched.clone()).await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    // HearScorer picks the last row: register P2/D2 first so attempt 0 picks P1/D1.
+    let p2 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{p2_port}"),
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        None,
+        1,
+    );
+    let p1 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{p1_port}"),
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        None,
+        3,
+    );
+    let d2 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{d2_port}"),
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+        None,
+        1,
+    );
+    let d1 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{d1_port}"),
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+        None,
+        3,
+    );
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let _heard = hearing_deterministic_pairs_on_sides(&policies, &["prefill", "decode"], false);
+    let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+    let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+        .expect("pd pipeline");
+    let comps = components(registry).await;
+    let retry = RetryConfig {
+        max_retries: 2,
+        initial_backoff_ms: 40,
+        max_backoff_ms: 40,
+        backoff_multiplier: 1.0,
+        jitter_factor: 0.0,
+    };
+
+    let response = complete(&pipeline, &comps, completion_request(false), Some(&retry)).await;
+    assert_eq!(
+        response.status(),
+        http::StatusCode::OK,
+        "parallel dispatch retry must note both P1 and D1 so attempt 1 avoids late-failing D1"
+    );
+    assert_eq!(p1_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(p2_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(d1_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(d2_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(breaker_failures(&p2), 0);
+    assert_eq!(breaker_failures(&d2), 0);
+    assert_eq!(d1.circuit_breaker_state(), CircuitState::Closed);
+    let _ = p1;
+}
+
+#[tokio::test]
+async fn pd_pair_acquisition_retries_report_explicit_attempt_number_to_engine() {
+    #[derive(Debug)]
+    struct AttemptScorer(Arc<Mutex<Vec<u8>>>);
+    impl Lifecycle for AttemptScorer {}
+    impl Scorer for AttemptScorer {
+        fn name(&self) -> &'static str {
+            "attempt-hear"
+        }
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.lock().expect("attempts lock").push(facts.attempt);
+            let denom = out.len().max(1) as f32;
+            for (pos, slot) in out.iter_mut().enumerate() {
+                *slot = (pos + 1) as f32 / denom;
+            }
+            TieBand::NORMALIZED
+        }
+    }
+
+    let p1_sched = GatedScheduler::default();
+    let d3_sched = GatedScheduler::default();
+    let p1_port = spawn_stub(p1_sched.clone()).await;
+    let d3_port = spawn_stub(d3_sched.clone()).await;
+    let dead_d1 = RefusedAddress::reserve();
+    let dead_d2 = RefusedAddress::reserve();
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let _p1 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{p1_port}"),
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        None,
+        1,
+    );
+    // AttemptScorer picks last: D1 fails attempt 0, D2 fails attempt 1, D3 succeeds attempt 2.
+    let _d3 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{d3_port}"),
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+        None,
+        1,
+    );
+    let _d2 = register_worker_with_config(
+        &registry,
+        format!("grpc://{}", dead_d2.addr()),
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+        None,
+        3,
+    );
+    let _d1 = register_worker_with_config(
+        &registry,
+        format!("grpc://{}", dead_d1.addr()),
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+        None,
+        3,
+    );
+
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&attempts);
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer("attempt-hear", move || {
+            Box::new(AttemptScorer(Arc::clone(&kept)))
+        })
+        .expect("register attempt scorer");
+    let mut doc = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets");
+    doc.generation = 1;
+    doc.profiles.get_mut("decode").unwrap().score = vec!["attempt-hear".into()];
+    doc.profiles.get_mut("decode").unwrap().pick = "best".into();
+    let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid spec");
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    engine_on(&policies, spec);
+    let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+    let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+        .expect("pd pipeline");
+    let comps = components(registry).await;
+    let retry = fast_retry_config(3);
+
+    let response = complete(&pipeline, &comps, completion_request(false), Some(&retry)).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        *attempts.lock().expect("attempts lock"),
+        vec![0, 1, 2],
+        "third PD selection after two single-engine acquisition failures must report attempt 2"
+    );
+}

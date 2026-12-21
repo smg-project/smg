@@ -8488,3 +8488,84 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
         assert_eq!(seen, prepared, "prepared={prepared}");
     }
 }
+
+#[test]
+fn classic_pair_retry_preserves_strict_prefill_target_index() {
+    let registry = WorkerRegistry::new();
+    let p1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://p1:8000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-a")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let p2 = Arc::new(
+        BasicWorkerBuilder::new("grpc://p2:8000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-b")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let d1 = Arc::new(
+        BasicWorkerBuilder::new("grpc://d1:9000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-a")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let d2 = Arc::new(
+        BasicWorkerBuilder::new("grpc://d2:9000")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .label("pairing_protocol", "pair-b")
+            .health_config(no_health_check())
+            .build(),
+    );
+    for w in [&p1, &p2, &d1, &d2] {
+        registry.register(Arc::clone(w) as Arc<dyn Worker>).unwrap();
+    }
+
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_prefill_policy(Arc::new(ConsistentHashingPolicy::new()));
+    policies.set_decode_policy(Arc::new(RoundRobinPolicy::new()));
+    let snapshot = registry.get_routing_snapshot(MODEL);
+    let pairs = snapshot.pd_pairs(PdWire::Grpc, PdPairingMode::Strict);
+    let first_url = pairs.prefill[0].base_url().to_owned();
+    let tried_decode = pairs.partners[0][0].base_url().to_owned();
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-smg-target-worker", "0".parse().unwrap());
+    let tried = [tried_decode];
+    let picked = select_pair(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs {
+            headers: Some(&headers),
+            tried: &tried,
+            ..PlacementInputs::default()
+        },
+        Stated::nothing,
+        None,
+    )
+    .expect("strict prefill target should still select index 0");
+    assert_eq!(
+        picked.prefill.worker().base_url(),
+        first_url,
+        "retry narrowing must not shift ConsistentHashing strict prefill target index 0"
+    );
+}

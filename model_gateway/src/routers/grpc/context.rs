@@ -1134,10 +1134,8 @@ impl RequestContext {
                 .map(str::to_owned);
         let (created, _) =
             super::common::stages::helpers::request_wall_clock(tenant_request_meta.as_ref());
-        let decode_stated = self
-            .state
-            .workers
-            .as_ref()
+        let workers = self.state.workers.as_ref();
+        let decode_stated = workers
             .and_then(WorkerSelection::decode)
             .map(Placed::stated);
         Ok(Box::new(DispatchContext {
@@ -1447,7 +1445,6 @@ impl WorkerSelection {
 
     /// The engines (base URLs) this selection dispatches to: the one worker, or the prefill and
     /// decode sides.
-    #[cfg(test)]
     pub fn engines(&self) -> impl Iterator<Item = &str> {
         self.workers().map(|worker| worker.base_url())
     }

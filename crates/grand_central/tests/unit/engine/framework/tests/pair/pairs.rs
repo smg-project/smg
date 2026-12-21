@@ -1172,3 +1172,177 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
     }
     assert!(decided > 0, "no pair was decided by its draws");
 }
+
+#[test]
+fn a_pairs_retry_prefers_prefills_with_an_untried_decode_that_keeps_room() {
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let row = |pos: u32, id: u64, class: u32, room: bool| Candidate {
+        id: WorkerId(id),
+        position: pos,
+        pair_class: class,
+        has_capacity: true,
+        has_room: room,
+        ..candidate(pos, 0)
+    };
+    let pick_pair = |prefills: &[Candidate],
+                     decodes: &[Candidate],
+                     table: PairTable<'_>,
+                     tried: &[WorkerId],
+                     prefill_cx: Constraints<'_>| {
+        let facts = RequestFacts {
+            model: "m",
+            tried,
+            ..RequestFacts::default()
+        };
+        let pools = PairPools {
+            prefills,
+            decodes,
+            table,
+            ..PairPools::default()
+        };
+        let decision = engine.decide_pair(
+            &facts,
+            &PoolFacts::default(),
+            pools,
+            &prefill_cx,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        let first = decision
+            .pick()
+            .expect("a pair pick")
+            .targets
+            .first()
+            .expect("a lead target");
+        (first.position, first.pair.expect("decode").decode_position)
+    };
+
+    // Case 1: P1 pairs with D1 (tried, free) and D2 (untried, full); P2 pairs with D3 (untried, free).
+    // Passthrough picks the first candidate, so without steering P1 is kept and has-room restores D1.
+    let prefills = [row(0, 10, 1, true), row(1, 11, 2, true)];
+    let decodes = [
+        row(0, 20, 1, true),
+        row(1, 21, 1, false),
+        row(2, 22, 2, true),
+    ];
+    assert_eq!(
+        pick_pair(
+            &prefills,
+            &decodes,
+            PairTable::default(),
+            &[WorkerId(20)],
+            Constraints::default(),
+        ),
+        (1, 2),
+        "full D2 must not keep P1 ahead of P2 with free untried D3"
+    );
+
+    // Case 2: Lenient pairing P1<->{D1, D2}, P2<->{D1}; D1 tried -> P1/D2.
+    let lenient_ends = [2, 3];
+    let lenient_classes = [1, 2, 1];
+    let lenient_table = PairTable::new(&lenient_ends, &lenient_classes);
+    let lenient_decodes = [row(0, 20, 1, true), row(1, 21, 2, true)];
+    assert_eq!(
+        pick_pair(
+            &[row(0, 11, 2, true), row(1, 10, 1, true)],
+            &lenient_decodes,
+            lenient_table,
+            &[WorkerId(20)],
+            Constraints::default(),
+        ),
+        (1, 1),
+        "lenient retry must pick P1/D2 over P2/D1"
+    );
+
+    // Case 3: All untried decodes full (P1<->D1 tried free, P2<->D2 untried full) -> P2/D2.
+    assert_eq!(
+        pick_pair(
+            &prefills,
+            &[row(0, 20, 1, true), row(1, 21, 2, false)],
+            PairTable::default(),
+            &[WorkerId(20)],
+            Constraints::default(),
+        ),
+        (1, 1),
+        "when all untried decodes are full, prefer P2/D2 over tried D1"
+    );
+
+    // Case 4: P2 unhealthy -> fall back to open P1/D1.
+    let mut p2_down = prefills;
+    p2_down[1].health.healthy = false;
+    assert_eq!(
+        pick_pair(
+            &p2_down,
+            &[row(0, 20, 1, true), row(1, 21, 2, true)],
+            PairTable::default(),
+            &[WorkerId(20)],
+            Constraints::default(),
+        ),
+        (0, 0),
+        "when the only untried-partner prefill is unhealthy, fall back to P1/D1"
+    );
+
+    // Case 5: Only prefill P1 was tried (no decode tried), D1 free, D2 full -> must pick untried P2/D2.
+    assert_eq!(
+        pick_pair(
+            &prefills,
+            &[row(0, 20, 1, true), row(1, 21, 2, false)],
+            PairTable::default(),
+            &[WorkerId(10)],
+            Constraints::default(),
+        ),
+        (1, 1),
+        "a prefill-only retry must not narrow back onto tried P1 because D2 lacks room"
+    );
+
+    // Case 6: Explicit target_worker on prefill stays on the targeted prefill.
+    assert_eq!(
+        pick_pair(
+            &prefills,
+            &[row(0, 20, 1, true), row(1, 21, 2, true)],
+            PairTable::default(),
+            &[WorkerId(20)],
+            Constraints {
+                target_worker: Some(0),
+                ..Constraints::default()
+            },
+        ),
+        (0, 0),
+        "explicit prefill target_worker must not be redirected"
+    );
+}

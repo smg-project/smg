@@ -138,6 +138,7 @@ pub(crate) struct PlacementInputs<'a> {
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.
     pub tried: &'a [String],
+    pub attempt: Option<std::num::NonZeroU8>,
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
@@ -2486,7 +2487,7 @@ pub(super) fn was_tried(worker: &dyn Worker, tried: &[String]) -> bool {
     tried.iter().any(|engine| engine == worker.base_url())
 }
 
-/// The list counts the engines the request tried, which a placement reads as its retry number (a
+/// The list holds the engines the request tried; placements fall back to its length (a
 /// pair's, half of it rounded up).
 pub(crate) fn note_tried(tried: &mut Vec<String>, engine: &str) {
     if !tried.iter().any(|noted| noted == engine) {
@@ -2900,31 +2901,6 @@ fn with_pair_request<'e, R>(
         inputs.tried,
         &mut decodes_tried,
     );
-    if !decodes_tried.is_empty() {
-        let ok = |w: &dyn Worker| {
-            WireConstraint::admits(wire, w) && inputs.candidate_filter.is_none_or(|f| f(w))
-        };
-        let shed = registry.overload_shed_enabled();
-        let lift = |p: &[Arc<dyn Worker>]| !shed && !p.iter().any(|w| ok(&**w) && w.is_available());
-        let (lp, ld) = (lift(&pairs.prefill), lift(&pairs.decode_pool));
-        let open = |w: &dyn Worker, l| {
-            ok(w) && (w.is_available() || (l && overload::vetoed_by_overload_alone(w)))
-        };
-        let untried = |ps: &[Arc<dyn Worker>]| {
-            ps.iter()
-                .any(|d| open(&**d, ld) && !was_tried(&**d, inputs.tried))
-        };
-        if pairs.prefill.iter().zip(&pairs.partners).any(|(p, ps)| {
-            open(&**p, lp) && prefill_capacity.is_none_or(|c| c.has_capacity(p)) && untried(ps)
-        }) {
-            for (p, ps) in pairs.prefill.iter().zip(&pairs.partners) {
-                let id = smg_grand_central::engine::worker_id(&**p);
-                if !untried(ps) && !tried.contains(&id) {
-                    tried.push(id);
-                }
-            }
-        }
-    }
     tried.append(&mut decodes_tried);
     let ring;
     let lacking = Cell::new(None);
@@ -2967,7 +2943,8 @@ fn with_pair_request<'e, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
-    request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
+    let fallback = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
+    request.attempt = inputs.attempt.map_or(fallback, std::num::NonZeroU8::get);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.
@@ -3726,15 +3703,24 @@ fn pair_pass(
             ));
         }
     }
-    if !inputs.tried.is_empty() && !strict_target(decode_policy.as_ref(), inputs.headers) {
-        let untried = |&i: &usize| {
+    if !inputs.tried.is_empty()
+        && !strict_target(decode_policy.as_ref(), inputs.headers)
+        && !strict_target(prefill_policy.as_ref(), inputs.headers)
+    {
+        let has = |&i: &usize, tried: bool, room: bool| {
             let rt = on_own_runtime.then(|| pairs.prefill[i].metadata().spec.runtime_type);
-            pairs.partners[i]
-                .iter()
-                .any(|d| partner_open(d, rt) && !was_tried(d.as_ref(), inputs.tried))
+            pairs.partners[i].iter().any(|d| {
+                partner_open(d, rt)
+                    && was_tried(d.as_ref(), inputs.tried) == tried
+                    && (!room || pd_admission::has_free_room(d.as_ref()))
+            })
         };
-        if open.iter().any(untried) {
-            open.retain(untried);
+        if open.iter().any(|i| has(i, true, false)) {
+            if open.iter().any(|i| has(i, false, true)) {
+                open.retain(|i| has(i, false, true));
+            } else if open.iter().any(|i| has(i, false, false)) {
+                open.retain(|i| has(i, false, false));
+            }
         }
     }
     let mut prefill = Narrowed::at(&pairs.prefill, open);

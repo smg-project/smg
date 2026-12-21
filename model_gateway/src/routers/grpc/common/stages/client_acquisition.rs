@@ -13,9 +13,7 @@ use tracing::error;
 
 use crate::routers::{
     common::{
-        attempt_ledger::{failed_side_type, AttemptLedger},
-        overload, placement,
-        prefill_admission::PrefillAhead,
+        attempt_ledger::AttemptLedger, overload, placement, prefill_admission::PrefillAhead,
         retry::mark_non_retryable,
     },
     error,
@@ -37,11 +35,8 @@ pub(crate) fn note_failed_engines(
     if let Some(failed) = failure.extensions().get::<FailedEngine>() {
         return placement::note_tried(tried, &failed.0);
     }
-    let side = failed_side_type(failure);
-    for worker in workers.into_iter().flat_map(WorkerSelection::workers) {
-        if side.is_none_or(|failed| *worker.worker_type() == failed) {
-            placement::note_tried(tried, worker.base_url());
-        }
+    for engine in workers.into_iter().flat_map(WorkerSelection::engines) {
+        placement::note_tried(tried, engine);
     }
 }
 
@@ -122,26 +117,23 @@ fn classify_worker_error(e: &WorkerError, engine: &str, on_breaker: impl FnOnce(
     const CODE: &str = "get_backend_client_failed";
     const ERR: &str = "Failed to get backend client";
     const DIAL: &str = "Failed to get backend client: backend connection failed";
-    let dial = matches!(e, WorkerError::NetworkError { .. })
-        || matches!(
-            e,
-            WorkerError::ConnectionFailed { reason: r, .. }
-                if r.strip_prefix(GRPC_CONNECT_FAILED)
-                    .is_some_and(|d| d != NO_ENGINE_CONNECTOR && d != NOT_A_BACK)
-                    || r.starts_with(FRONTED_CONNECT_FAILED)
-        );
+    let is_dial = |r: &str| {
+        r.strip_prefix(GRPC_CONNECT_FAILED)
+            .is_some_and(|d| d != NO_ENGINE_CONNECTOR && d != NOT_A_BACK)
+            || r.starts_with(FRONTED_CONNECT_FAILED)
+    };
     let (msg, label) = match e {
         WorkerError::ConnectionFailed { reason: r, .. }
             if r == STALE_POOL_TLS_POLICY || r == ZMQ_HANDSHAKE_PENDING =>
         {
             (format!("{ERR}: {r}"), l::REASON_ENGINE_UNAVAILABLE)
         }
-        _ if dial => {
+        WorkerError::ConnectionFailed { reason: r, .. } if !is_dial(r) => {
+            return internal_non_retryable(CODE, format!("{ERR}: {r}"));
+        }
+        WorkerError::ConnectionFailed { .. } | WorkerError::NetworkError { .. } => {
             on_breaker(503);
             (DIAL.into(), l::REASON_TRANSPORT_DISCONNECT)
-        }
-        WorkerError::ConnectionFailed { reason: r, .. } => {
-            return internal_non_retryable(CODE, format!("{ERR}: {r}"));
         }
         _ => return internal_non_retryable(CODE, ERR),
     };
@@ -160,7 +152,7 @@ async fn acquire_one(
         .await
         .map_err(|e| {
             error!(
-                function = "get_backend_client_from_worker",
+                function = "acquire_one",
                 error = %e,
                 "Failed to get backend client from worker"
             );
@@ -171,7 +163,7 @@ async fn acquire_one(
         })?
         .ok_or_else(|| {
             error!(
-                function = "get_backend_client_from_worker",
+                function = "acquire_one",
                 "Selected worker has no gRPC/ZMQ backend client"
             );
             internal_non_retryable(

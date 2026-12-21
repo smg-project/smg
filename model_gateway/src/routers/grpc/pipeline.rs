@@ -417,8 +417,10 @@ impl RequestPipeline {
         step!("RateLimitReserve", stages.rate_limit.execute(ctx).await)?;
         let max_attempts = retry_config.map_or(1, |c| c.max_retries.max(1));
         let (ledger, mut tried, mut attempt) = (AttemptLedger::default(), Vec::new(), 0u32);
+        let ws = &stages.worker_selection;
         loop {
-            let sel = stages.worker_selection.execute_attempt(ctx, &tried).await;
+            let at = std::num::NonZeroU8::new(u8::try_from(attempt).unwrap_or(u8::MAX));
+            let sel = ws.select_for(ctx, &(&tried, at)).await;
             step!("WorkerSelection", sel)?;
             let workers = stage_output(ctx.state.workers.as_ref(), "run_ingress")?;
             // Keep this post-selection guard for paths without pre-filtering (EPD, direct ZMQ) and
@@ -444,16 +446,15 @@ impl RequestPipeline {
                 Err(failure) => failure,
             };
             ctx.state.pd_prefill_guard = None;
+            let workers = ctx.state.workers.take();
             let retryable = retry_config.filter(|_| is_retryable_response(&failure));
             let Some(config) = retryable.filter(|_| attempt + 1 < max_attempts) else {
-                ctx.state.workers = None;
                 if let (Some(_), Some(ep)) = (retryable, metrics_endpoint) {
                     self.record_retries_exhausted(ep);
                 }
                 return Err(failure);
             };
-            note_failed_engines(&mut tried, ctx.state.workers.as_ref(), &failure);
-            ctx.state.workers = None;
+            note_failed_engines(&mut tried, workers.as_ref(), &failure);
             let delay = BackoffCalculator::calculate_delay(config, attempt);
             attempt += 1;
             if let Some(ep) = metrics_endpoint {
@@ -619,10 +620,8 @@ impl RequestPipeline {
                 self.record_request(endpoint, &ctx.input.model_id, ctx.is_streaming());
             }
 
-            let ingress = match self
-                .run_ingress(&mut ctx, metrics_endpoint, retry_config)
-                .await
-            {
+            let run = self.run_ingress(&mut ctx, metrics_endpoint, retry_config);
+            let ingress = match run.await {
                 Ok(output) => output,
                 Err(response) => {
                     self.record_error(metrics_endpoint, &ctx.input.model_id, &response);
@@ -644,8 +643,7 @@ impl RequestPipeline {
                     return Err(response);
                 }
             };
-            dctx.tried = ingress.tried;
-            dctx.ledger = ingress.ledger;
+            (dctx.tried, dctx.ledger) = (ingress.tried, ingress.ledger);
             Metrics::record_request_buffers_released_early(plan.wire_len());
 
             // Skip retries that cannot safely replay an encoder's replica-bound handoff (the
