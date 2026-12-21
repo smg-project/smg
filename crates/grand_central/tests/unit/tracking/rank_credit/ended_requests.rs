@@ -294,6 +294,31 @@ fn older_generation_picks_its_delay_under_the_lane_locks() {
 }
 
 #[test]
+fn an_older_publication_that_waited_for_the_locks_keeps_the_newer_count() {
+    let row = Arc::new(RankCredit::default());
+    row.count_behind(6, || 5_000, (1, 0), 5_100);
+    let hook_row = Arc::clone(&row);
+    row.count_behind(
+        8,
+        || {
+            // Pub 9 is told, and an end counted behind it, after pub 8's unlocked check.
+            on_next_lock_lanes_pause(move || {
+                assert!(
+                    hook_row.lanes[0].dispatches.try_lock().is_some(),
+                    "lane locks must not be held before lock_lanes acquires them"
+                );
+                hook_row.count_behind(9, || 30_000, (1, 0), 30_100);
+                hook_row.completed(24_000, 30_500);
+            });
+            20_000
+        },
+        (1, 0),
+        20_100,
+    );
+    assert_eq!(row.release_counting(30_000, 9, 0), 1);
+}
+
+#[test]
 fn lower_oldest_publishes_oldest_micros_before_release_from() {
     let row = Arc::new(RankCredit::default());
     let (entered_tx, entered_rx) = mpsc::channel();
