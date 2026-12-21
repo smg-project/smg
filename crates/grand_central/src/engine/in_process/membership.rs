@@ -553,10 +553,13 @@ impl InProcess {
                 self.gone(follow, &worker_id, Some(&worker));
                 self.owes(follow, &worker);
             }
-            Ok(WorkerEvent::StatusChanged { .. }) => {}
+            Ok(WorkerEvent::StatusChanged { worker, .. }) => {
+                self.status_changed(Some(worker.url()), tokio::time::Instant::now().into_std());
+            }
             Err(RecvError::Lagged(_)) => {
                 self.read_whole(follow);
                 follow.unread = false;
+                self.status_changed(None, tokio::time::Instant::now().into_std());
             }
             Err(RecvError::Closed) => return false,
         }

@@ -334,8 +334,19 @@ impl<G: Generation> Objects<G> {
         // Date the resulting status, including a rollback, in a second turn of the object lock.
         if written.is_some() {
             self.date_status(id, revision, Since::follow);
+            #[cfg(feature = "in-process")]
+            if written.is_some_and(|(t, m)| m.is_some() || t.moved().is_some()) {
+                self.restate_status(store, id);
+            }
         }
         written.unwrap_or((HealthWrite::Stale, None))
+    }
+
+    #[cfg(feature = "in-process")]
+    fn restate_status(&self, store: &MemoryStore, id: &ObjectId) {
+        if let Some(object) = self.registry.get(id) {
+            store.deciding(|world| world.applied().status_changed(object.url(), Instant::now()));
+        }
     }
 
     fn table_status(store: &MemoryStore, standing: RowRevision) -> Option<ObjectStatus> {
@@ -364,12 +375,13 @@ impl<G: Generation> Objects<G> {
             ((), next)
         };
         let revision = object.revision();
-        if self
-            .registry
-            .apply_if_revision(&id, revision, write)
-            .is_some()
-        {
+        let written = self.registry.apply_if_revision(&id, revision, write);
+        if written.is_some() {
             self.date_status(&id, revision, dating);
+            #[cfg(feature = "in-process")]
+            if written.is_some_and(|((), m)| m.is_some()) {
+                self.restate_status(store, &id);
+            }
         }
     }
 

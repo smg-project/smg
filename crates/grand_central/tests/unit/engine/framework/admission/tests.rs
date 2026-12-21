@@ -40,6 +40,7 @@ use crate::{
 };
 
 mod charged;
+mod drain;
 mod drift;
 mod follows;
 mod index;
@@ -55,6 +56,7 @@ mod shared;
 mod signals;
 mod starting;
 mod window;
+pub(super) use drain::{run_the_readiness_step, run_the_rejudge_cas_step};
 pub(super) use interleaved::run_the_crossing_step;
 
 const MODEL: &str = "model-a";
