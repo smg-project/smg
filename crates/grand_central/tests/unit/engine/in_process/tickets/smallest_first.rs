@@ -11,7 +11,7 @@ fn entry(bands: (i32, i32), queue_order: QueueOrder) -> BandTerms {
         queue_timeout_ms: 10_000,
         starvation_threshold_ms: 500,
         queue_size: 64,
-        reserved_share: 0.0,
+        limit_percent: 100,
         queue_order,
     }
 }
@@ -68,9 +68,9 @@ fn looks(spec: &Spec) -> u32 {
 
 fn none_by_size(tickets: &Tickets) -> bool {
     let file = tickets.file.lock();
-    let held = file.held.get(ADMISSION).expect("the admission's tickets");
-    let order = held.orders.get(MODEL).expect("the model's order");
-    order.by_size().is_none_or(|by_size| by_size.is_empty())
+    let held = file.held.get(ADMISSION);
+    let order = held.and_then(|held| held.orders.get(MODEL));
+    order.is_none_or(|order| order.by_size().is_none_or(|by_size| by_size.is_empty()))
 }
 
 #[test]
@@ -546,7 +546,7 @@ fn a_ticket_with_no_record_leaves_the_order_by_size_by_its_number() {
         let arrival = of_size(-100, id, tokens);
         let key = (Reverse(-100), id);
         order.join(key, &arrival);
-        order.sized(key, arrival.part);
+        order.sized(key, arrival.part, &mut None);
     }
 
     order.leave_first(None);

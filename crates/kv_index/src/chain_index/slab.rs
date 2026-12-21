@@ -5,6 +5,16 @@ pub(super) struct RunMeta {
     pub(super) dead: bool,
 }
 
+/// Lookup-hot fields of a run's window.
+#[derive(Clone, Copy)]
+pub(super) struct ReadWindow {
+    pub(super) block: u32,
+    pub(super) base: u32,
+    pub(super) len: u32,
+    pub(super) children: u32,
+    pub(super) partials: u32,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Window {
     pub(super) block: u32,
@@ -19,19 +29,24 @@ pub(super) struct Window {
     pub(super) forwards: u32,
 }
 
+/// Reader-hot run header, kept separate from writer locks and fields.
 pub(super) struct Run {
-    pub(super) start: AtomicU32,
-    /// Run id of the parent (the root's parent is itself).
-    pub(super) parent: AtomicU32,
     /// Generation in the high half, seqlock in the low half: odd while an update is in flight.
     pub(super) version: AtomicU64,
+    pub(super) start: AtomicU32,
     pub(super) block: AtomicU32,
     pub(super) base: AtomicU32,
-    pub(super) engine: AtomicU32,
     pub(super) len: AtomicU32,
     pub(super) children: AtomicU32,
     /// A worker is either in the coverage bitset (whole run) or here, never both.
     pub(super) partials: AtomicU32,
+}
+
+/// Writer-side run state, stored in a separate array of [`RunArrays`] from [`Run`].
+pub(super) struct RunWriter {
+    /// Run id of the parent (the root's parent is itself).
+    pub(super) parent: AtomicU32,
+    pub(super) engine: AtomicU32,
     pub(super) forwards: AtomicU32,
     /// A writer that replaces the child table or hands it to a suffix waits for this to drain
     /// inside its version step.
@@ -40,22 +55,38 @@ pub(super) struct Run {
 }
 
 const _: () = assert!(MAX_WORDS * 64 <= u16::MAX as usize);
+const _: () = assert!(size_of::<Run>() == 32);
+const _: () = assert!(size_of::<RunWriter>() == 16);
+
+impl RunWriter {
+    pub(super) fn blank() -> Self {
+        Self {
+            parent: AtomicU32::new(ROOT),
+            engine: AtomicU32::new(NONE),
+            forwards: AtomicU32::new(NONE),
+            inflight: AtomicU16::new(0),
+            meta: Mutex::new(RunMeta::default()),
+        }
+    }
+
+    /// Called inside a version step, so no new insert starts meanwhile.
+    pub(super) fn wait_inflight(&self) {
+        while self.inflight.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+}
 
 impl Run {
     pub(super) fn blank() -> Self {
         Self {
-            start: AtomicU32::new(0),
-            parent: AtomicU32::new(ROOT),
             version: AtomicU64::new(0),
+            start: AtomicU32::new(0),
             block: AtomicU32::new(NONE),
             base: AtomicU32::new(0),
-            engine: AtomicU32::new(NONE),
             len: AtomicU32::new(0),
             children: AtomicU32::new(NONE),
             partials: AtomicU32::new(NONE),
-            forwards: AtomicU32::new(NONE),
-            inflight: AtomicU16::new(0),
-            meta: Mutex::new(RunMeta::default()),
         }
     }
 
@@ -74,30 +105,47 @@ impl Run {
         (self.version.load(Ordering::Relaxed) >> 32) as u32
     }
 
-    /// An in-place append only grows `len`, published by release after its hashes, and needs no
-    /// version; every other window change goes through `begin_update`.
-    #[inline]
-    pub(super) fn snapshot(&self) -> (Window, u64) {
+    #[inline(always)]
+    fn read_stable<T>(&self, read: impl Fn() -> T) -> (T, u64) {
         loop {
             let before = self.version.load(Ordering::Acquire);
             if before & 1 == 1 {
                 std::hint::spin_loop();
                 continue;
             }
-            let window = Window {
-                block: self.block.load(Ordering::Relaxed),
-                base: self.base.load(Ordering::Relaxed),
-                engine: self.engine.load(Ordering::Relaxed),
-                len: self.len.load(Ordering::Acquire),
-                children: self.children.load(Ordering::Relaxed),
-                partials: self.partials.load(Ordering::Relaxed),
-                forwards: self.forwards.load(Ordering::Relaxed),
-            };
+            let value = read();
             fence(Ordering::Acquire);
             if self.version.load(Ordering::Relaxed) == before {
-                return (window, before);
+                return (value, before);
             }
         }
+    }
+
+    /// An in-place append only grows `len`, published by release after its hashes, and needs no
+    /// version; every other window change goes through `begin_update`.
+    #[inline]
+    pub(super) fn snapshot(&self) -> (ReadWindow, u64) {
+        self.read_stable(|| ReadWindow {
+            block: self.block.load(Ordering::Relaxed),
+            base: self.base.load(Ordering::Relaxed),
+            len: self.len.load(Ordering::Acquire),
+            children: self.children.load(Ordering::Relaxed),
+            partials: self.partials.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Full window including writer-side `engine` and `forwards`, under this run's seqlock.
+    #[inline]
+    pub(super) fn snapshot_full(&self, writer: &RunWriter) -> (Window, u64) {
+        self.read_stable(|| Window {
+            block: self.block.load(Ordering::Relaxed),
+            base: self.base.load(Ordering::Relaxed),
+            engine: writer.engine.load(Ordering::Relaxed),
+            len: self.len.load(Ordering::Acquire),
+            children: self.children.load(Ordering::Relaxed),
+            partials: self.partials.load(Ordering::Relaxed),
+            forwards: writer.forwards.load(Ordering::Relaxed),
+        })
     }
 
     #[inline]
@@ -115,35 +163,44 @@ impl Run {
         fence(Ordering::Release);
     }
 
-    /// Called inside a version step, so no new insert starts meanwhile.
-    pub(super) fn wait_inflight(&self) {
-        while self.inflight.load(Ordering::SeqCst) != 0 {
-            std::hint::spin_loop();
-        }
-    }
-
     pub(super) fn end_update(&self) {
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn reincarnate(&self, start: usize, parent: u32, window: Window) {
+    pub(super) fn reincarnate(
+        &self,
+        writer: &RunWriter,
+        start: usize,
+        parent: u32,
+        window: Window,
+    ) {
         self.version.fetch_add((1 << 32) | 1, Ordering::Acquire);
         fence(Ordering::Release);
         self.start.store(start as u32, Ordering::Relaxed);
-        self.parent.store(parent, Ordering::Relaxed);
+        writer.parent.store(parent, Ordering::Relaxed);
         self.block.store(window.block, Ordering::Relaxed);
         self.base.store(window.base, Ordering::Relaxed);
-        self.engine.store(window.engine, Ordering::Relaxed);
+        writer.engine.store(window.engine, Ordering::Relaxed);
         self.len.store(window.len, Ordering::Relaxed);
         self.children.store(window.children, Ordering::Relaxed);
         self.partials.store(window.partials, Ordering::Relaxed);
-        self.forwards.store(window.forwards, Ordering::Relaxed);
+        writer.forwards.store(window.forwards, Ordering::Relaxed);
         self.end_update();
     }
 }
 
+/// Co-allocated reader and writer arrays behind one 64-byte-aligned allocation in [`RunChunk`].
+#[repr(C, align(64))]
+pub(super) struct RunArrays {
+    pub(super) runs: [Run; RUN_CHUNK],
+    pub(super) writers: [RunWriter; RUN_CHUNK],
+}
+
+const _: () = assert!(align_of::<RunArrays>() >= 64);
+const _: () = assert!(size_of::<RunArrays>() == RUN_CHUNK * 48);
+
 pub(super) struct RunChunk {
-    pub(super) runs: Box<[Run; RUN_CHUNK]>,
+    pub(super) arrays: Box<RunArrays>,
     base: Box<[AtomicU64]>,
     side: Box<OnceLock<Box<[AtomicU64]>>>,
 }
@@ -245,6 +302,15 @@ impl RunSlab {
 
     #[inline]
     pub(super) fn chunk(&self, index: usize) -> &RunChunk {
+        if let Some(chunk) = self.first.get(index).and_then(OnceLock::get) {
+            return chunk;
+        }
+        self.chunk_slow(index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn chunk_slow(&self, index: usize) -> &RunChunk {
         let slot = match self.first.get(index) {
             Some(slot) => slot,
             None => {
@@ -260,7 +326,10 @@ impl RunSlab {
                 self.words
             };
             RunChunk {
-                runs: Box::new(std::array::from_fn(|_| Run::blank())),
+                arrays: Box::new(RunArrays {
+                    runs: std::array::from_fn(|_| Run::blank()),
+                    writers: std::array::from_fn(|_| RunWriter::blank()),
+                }),
                 base: zeroed_words(RUN_CHUNK * base),
                 side: Box::new(OnceLock::new()),
             }
@@ -270,7 +339,21 @@ impl RunSlab {
     #[inline]
     pub(super) fn run(&self, id: u32) -> &Run {
         let id = id as usize;
-        &self.chunk(id >> RUN_CHUNK_BITS).runs[id & (RUN_CHUNK - 1)]
+        &self.chunk(id >> RUN_CHUNK_BITS).arrays.runs[id & (RUN_CHUNK - 1)]
+    }
+
+    #[inline]
+    pub(super) fn writer(&self, id: u32) -> &RunWriter {
+        let id = id as usize;
+        &self.chunk(id >> RUN_CHUNK_BITS).arrays.writers[id & (RUN_CHUNK - 1)]
+    }
+
+    #[inline]
+    pub(super) fn run_and_writer(&self, id: u32) -> (&Run, &RunWriter) {
+        let id = id as usize;
+        let arrays = &*self.chunk(id >> RUN_CHUNK_BITS).arrays;
+        let slot = id & (RUN_CHUNK - 1);
+        (&arrays.runs[slot], &arrays.writers[slot])
     }
 
     #[inline]
@@ -293,16 +376,30 @@ impl RunSlab {
             slot,
             words: self.words,
         };
-        (&chunk.runs[slot], coverage)
+        (&chunk.arrays.runs[slot], coverage)
+    }
+
+    #[inline]
+    pub(super) fn run_writer_and_coverage(&self, id: u32) -> (&Run, &RunWriter, Coverage<'_>) {
+        let id = id as usize;
+        let chunk = self.chunk(id >> RUN_CHUNK_BITS);
+        let slot = id & (RUN_CHUNK - 1);
+        let arrays = &*chunk.arrays;
+        let coverage = Coverage {
+            chunk,
+            slot,
+            words: self.words,
+        };
+        (&arrays.runs[slot], &arrays.writers[slot], coverage)
     }
 
     pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
         if let Some(id) = self.free.pop() {
-            let run = self.run(id);
-            let mut meta = run.meta.lock();
+            let (run, writer) = self.run_and_writer(id);
+            let mut meta = writer.meta.lock();
             debug_assert!(meta.dead && coverage_is_empty(self.coverage(id), self.words));
             meta.dead = false;
-            run.reincarnate(start, parent, window);
+            run.reincarnate(writer, start, parent, window);
             return Some(id);
         }
         let id = self
@@ -311,16 +408,16 @@ impl RunSlab {
                 ((id as usize) < RUN_DIR * RUN_CHUNK).then_some(id + 1)
             })
             .ok()?;
-        let run = self.run(id);
+        let (run, writer) = self.run_and_writer(id);
         run.start.store(start as u32, Ordering::Relaxed);
-        run.parent.store(parent, Ordering::Relaxed);
+        writer.parent.store(parent, Ordering::Relaxed);
         run.block.store(window.block, Ordering::Relaxed);
         run.base.store(window.base, Ordering::Relaxed);
-        run.engine.store(window.engine, Ordering::Relaxed);
+        writer.engine.store(window.engine, Ordering::Relaxed);
         run.len.store(window.len, Ordering::Relaxed);
         run.children.store(window.children, Ordering::Relaxed);
         run.partials.store(window.partials, Ordering::Relaxed);
-        run.forwards.store(window.forwards, Ordering::Relaxed);
+        writer.forwards.store(window.forwards, Ordering::Relaxed);
         Some(id)
     }
 
@@ -340,7 +437,7 @@ impl RunSlab {
             .filter_map(OnceLock::get)
             .map(|chunk| {
                 let words = chunk.base.len() + chunk.side.get().map_or(0, |words| words.len());
-                RUN_CHUNK * size_of::<Run>()
+                size_of::<RunArrays>()
                     + words * size_of::<AtomicU64>()
                     + size_of::<OnceLock<Box<[AtomicU64]>>>()
             })

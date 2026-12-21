@@ -360,6 +360,8 @@ struct TransitionTestHooks {
     #[cfg(test)]
     before_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
+    after_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
 
@@ -2539,11 +2541,15 @@ impl<G: Generation> WorkerRegistry<G> {
         self.clear_skew_if_empty(&mut update);
         let was_skewed = std::mem::replace(&mut update.index_skewed, true);
         self.worker_origins.insert(worker_id.clone(), origin);
+        // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
+        // builds then, and a still-retired address hands out no-op ones.
+        Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         update.changed = true;
+        #[cfg(test)]
+        self.pause_at_hook(|h| &mut h.after_worker_insert);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
-        Metrics::worker_registered(worker.url());
         worker.publish_series();
         worker.republish_state();
         self.pool_sizes.entered(worker.as_ref());

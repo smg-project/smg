@@ -30,7 +30,10 @@ use crate::{
         ConfigError, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
         DEFAULT_CB_FAILURE_THRESHOLD, DEFAULT_CB_SUCCESS_THRESHOLD,
         DEFAULT_CB_TIMEOUT_DURATION_SECS, DEFAULT_CB_WINDOW_DURATION_SECS,
-        DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
+        DEFAULT_HEALTH_CHECK_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+        DEFAULT_HEALTH_FAILURE_THRESHOLD, DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -780,13 +783,22 @@ struct RoutingArgs {
 
     /// Dial that controller under TLS: the PEM file of the root that proves
     /// the controller's certificate. The gateway trusts that root alone for
-    /// the dial, holds the certificate to the address's host, and presents
-    /// no certificate of its own. With no file the dial is plain. A file
-    /// that cannot be read, that holds a block that does not decode, or
-    /// that holds no certificate, refuses the start.
+    /// the dial and holds the certificate to the address's host. With no file
+    /// the dial is plain. A file that cannot be read, that holds a block that
+    /// does not decode, or that holds no certificate, refuses the start.
     /// Needs --grand-central-address
     #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
     grand_central_ca_cert_path: Option<String>,
+
+    /// Client certificate (PEM) for controller mTLS; requires key and CA paths.
+    /// Its subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN)
+    /// becomes the gateway name, so use one certificate subject per gateway
+    #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
+    grand_central_client_cert_path: Option<String>,
+
+    /// Client private key (PEM) for controller mTLS; requires cert and CA paths
+    #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
+    grand_central_client_key_path: Option<String>,
 
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
@@ -796,8 +808,8 @@ struct RoutingArgs {
     /// document states its own load limits. The gateway's own prefill admission
     /// (--prefill-max-inflight-requests-per-worker, --prefill-queue-size and
     /// --prefill-queue-timeout-secs) is refused beside it too: the document
-    /// writes that wait as a queue, and that cap as a load limit, which is no
-    /// strict cap on requests in flight.
+    /// writes that wait as a queue, and that cap as a load limit of its
+    /// `prefill` role on `sent.in_flight`.
     /// A file named `.json` is read as JSON, any other name as YAML
     #[arg(
         long,
@@ -818,10 +830,10 @@ struct RoutingArgs {
     /// --priority-scheduler-config. The document caps each tenant's priority
     /// as that file and --priority-scheduler-default-max-class say, for the
     /// tenants that --trust-tenant-header lets a request have. A start
-    /// checks the rest of the command line. A setting the document cannot
-    /// say yet, a scheduler setting that cannot be read, and a part of the
-    /// document this build's controller does not run yet, is named in one
-    /// sentence on stderr, and the exit is then a failure
+    /// checks the rest of the command line. A setting the document cannot say yet, a scheduler
+    /// setting that cannot be read, a part of the document this build's controller does not run
+    /// yet, or a served request family the document binds no plan for, is named in one sentence
+    /// on stderr, and the exit is then a failure
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
 
@@ -882,10 +894,10 @@ struct WorkerArgs {
     decode_policy: Option<String>,
 
     /// Maximum in-flight Prefill requests per worker in PD or EPD mode (non-positive to disable).
-    /// Refused beside --policy-spec, as --prefill-queue-size and --prefill-queue-timeout-secs
-    /// are: a policy spec writes the cap as a load limit of its `prefill` role, and holds the
-    /// wait in a queue of that admission's scheduler. That load limit is not a strict cap on
-    /// requests in flight: where the cap must be strict, keep this flag and state no --policy-spec
+    /// Refused beside --policy-spec, as --prefill-queue-size and --prefill-queue-timeout-secs are:
+    /// a spec writes the cap as a load limit of its `prefill` role on `sent.in_flight`, and holds
+    /// the wait in a queue of that admission's scheduler. Requests arriving at the same instant
+    /// can pass that limit together: where none may, keep this flag and state no --policy-spec
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "PD Disaggregation")]
     prefill_max_inflight_requests_per_worker: i32,
 
@@ -1639,23 +1651,23 @@ struct ServingArgs {
 
     /// Consecutive probe failures before a worker is taken out of rotation
     /// (at least 1)
-    #[arg(long, default_value_t = 3, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_HEALTH_FAILURE_THRESHOLD, help_heading = "Health Checks")]
     health_failure_threshold: u32,
 
     /// Consecutive probe successes before a taken-out or failed worker returns
     /// to rotation (at least 1), its reads a probe timeout apart (or an
     /// interval, if that is shorter) once one passes; a pending worker enters on
     /// its first passing probe
-    #[arg(long, default_value_t = 2, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_HEALTH_SUCCESS_THRESHOLD, help_heading = "Health Checks")]
     health_success_threshold: u32,
 
     /// Timeout in seconds for a single health probe (at least 1)
-    #[arg(long, default_value_t = 5, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_HEALTH_CHECK_TIMEOUT_SECS, help_heading = "Health Checks")]
     health_check_timeout_secs: u64,
 
     /// Interval in seconds between health probes of each worker (at least
     /// 1; --disable-health-check turns probing off)
-    #[arg(long, default_value_t = 60, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_HEALTH_CHECK_INTERVAL_SECS, help_heading = "Health Checks")]
     health_check_interval_secs: u64,
 
     /// HTTP path probed on each worker
@@ -1690,7 +1702,7 @@ struct ServingArgs {
     /// `--remove-unhealthy-workers`, manual API). Per-worker overrides are
     /// supported via `WorkerSpec::health.drain_settle_secs`. Set to `0` to
     /// remove immediately without draining.
-    #[arg(long, default_value_t = 5, help_heading = "Health Checks")]
+    #[arg(long, default_value_t = DEFAULT_DRAIN_SETTLE_SECS, help_heading = "Health Checks")]
     drain_settle_secs: u64,
 }
 
@@ -2488,11 +2500,13 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 10] = [
+    const BESIDE_A_DOCUMENT: [&str; 12] = [
         "grand_central",
         "grand_central_address",
         "grand_central_answer_wait_ms",
         "grand_central_ca_cert_path",
+        "grand_central_client_cert_path",
+        "grand_central_client_key_path",
         "policy_spec",
         "print_policy_spec",
         "check_policy_spec",

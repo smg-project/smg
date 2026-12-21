@@ -156,7 +156,7 @@ fn many_routers_keep_the_manual_rule_on_the_single_binding_alone() {
     assert_eq!(both.bindings.len(), 2);
     let pair = both.bindings.first().expect("the pair binding");
     assert_eq!(pair.sessions, None);
-    assert_eq!(both.view.routing_key, None);
+    assert_eq!(both.view.routing_key, single.view.routing_key);
     let rule = both.bindings.last().expect("the single binding");
     assert!(rule.sessions.is_some());
     assert_eq!(Some(rule), single.bindings.first());

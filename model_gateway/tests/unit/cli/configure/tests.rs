@@ -227,6 +227,28 @@ fn the_root_of_the_controllers_dial_reaches_the_router_configuration() {
         alone.contains("grand_central_ca_cert_path") && alone.contains("--grand-central-address"),
         "{alone}"
     );
+
+    let mtls = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+        "--grand-central-ca-cert-path",
+        "/etc/smg/controller/ca.crt",
+        "--grand-central-client-cert-path",
+        "/etc/smg/controller/client.crt",
+        "--grand-central-client-key-path",
+        "/etc/smg/controller/client.key",
+    ];
+    let config = router_config(&line(&mtls)).expect("mTLS flags parse and validate");
+    assert_eq!(
+        config.grand_central_client_cert_path.as_deref(),
+        Some("/etc/smg/controller/client.crt")
+    );
+    assert_eq!(
+        config.grand_central_client_key_path.as_deref(),
+        Some("/etc/smg/controller/client.key")
+    );
 }
 
 /// The warning compares with the configuration's defaults, so a flag whose default moved away from
@@ -655,6 +677,40 @@ const ROUTING_FLAGS: &[Row] = &[
         "it names the root that proves the controller's certificate and moves none of the document",
     ),
     kept(
+        "grand-central-client-cert-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+            "--grand-central-ca-cert-path",
+            "/etc/smg/controller/ca.crt",
+        ],
+        &[
+            "/etc/smg/controller/client.crt",
+            "--grand-central-client-key-path",
+            "/etc/smg/controller/client.key",
+        ],
+        "it names the client certificate for controller mTLS and moves none of the document",
+    ),
+    kept(
+        "grand-central-client-key-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+            "--grand-central-ca-cert-path",
+            "/etc/smg/controller/ca.crt",
+        ],
+        &[
+            "/etc/smg/controller/client.key",
+            "--grand-central-client-cert-path",
+            "/etc/smg/controller/client.crt",
+        ],
+        "it names the client key for controller mTLS and moves none of the document",
+    ),
+    kept(
         "print-policy-spec",
         &[],
         &[],
@@ -893,6 +949,87 @@ fn the_print_checks_its_document_as_the_gateway_checks_one_it_hosts() {
         tenant.refusal(),
         Some("view.headers[0]: header \"x-tenant-id\" is on the deny-list")
     );
+}
+
+#[test]
+fn the_print_refuses_a_line_that_leaves_a_family_out() {
+    let mut over = vec!["smg"];
+    over.extend_from_slice(PAIR);
+    over.extend_from_slice(&[
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "x-k0",
+        "x-k1",
+        "x-k2",
+        "x-k3",
+        "x-k4",
+        "x-k5",
+        "x-k6",
+        "x-k7",
+        "--print-policy-spec",
+    ]);
+    let nine = printed(&over);
+    assert!(nine.document().is_some(), "{nine:?}");
+    assert!(
+        nine.refusal().is_some_and(|said| {
+            said.contains("the policy spec these flags mean")
+                && said.contains("single (")
+                && said.contains("a spec names eight sources of its key at most")
+                && said.contains("a start under `--grand-central on` answers each such request 501")
+                && !said.contains(". ")
+        }),
+        "{nine:?}"
+    );
+
+    let mut clash = vec!["smg"];
+    clash.extend_from_slice(PAIR);
+    clash.extend_from_slice(&[
+        "--prefill-policy",
+        "prefix_hash",
+        "--decode-policy",
+        "least_load",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "--print-policy-spec",
+    ]);
+    let two_lists = printed(&clash);
+    assert!(two_lists.document().is_some(), "{two_lists:?}");
+    assert!(
+        two_lists.refusal().is_some_and(|said| {
+            said.contains("single (")
+                && said.contains("the two sides read two lists of key sources and a spec names one")
+        }),
+        "{two_lists:?}"
+    );
+
+    let mut fits = vec!["smg"];
+    fits.extend_from_slice(PAIR);
+    fits.extend_from_slice(&[
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "x-k0",
+        "x-k1",
+        "x-k2",
+        "x-k3",
+        "x-k4",
+        "x-k5",
+        "x-k6",
+        "--print-policy-spec",
+    ]);
+    let eight = printed(&fits);
+    assert_eq!(eight.refusal(), None, "{eight:?}");
+    assert_eq!(read_back(&eight).bindings.len(), 2);
 }
 
 #[test]
@@ -1377,4 +1514,71 @@ fn stock_cli_breaker_defaults_match_worker_crate_and_flags_override() {
     let registration = disabled.registration_settings();
     assert!(!registration.circuit_breaker_enabled);
     assert_eq!(registration.circuit_breaker.failure_threshold, u32::MAX);
+}
+
+#[test]
+fn stock_cli_health_defaults_match_worker_crate_and_flags_override() {
+    use smg_worker::worker::HealthCheckConfig as WorkerHealth;
+
+    let argv = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let stock = router_config(&argv(&[])).expect("stock gateway parses");
+    let stock_registration = stock.registration_settings();
+    assert_eq!(
+        stock_registration.health,
+        WorkerHealth::default(),
+        "stock CLI health settings must equal the worker crate default"
+    );
+    assert_eq!(
+        stock_registration.health_check_timeout_secs,
+        WorkerHealth::default().timeout_secs,
+        "stock CLI health_check_timeout_secs must equal the worker crate default"
+    );
+    assert_eq!(
+        stock_registration.health,
+        WorkerHealth {
+            timeout_secs: 5,
+            check_interval_secs: 60,
+            success_threshold: 2,
+            failure_threshold: 3,
+            disable_health_check: false,
+            drain_settle_secs: 5,
+        }
+    );
+
+    let overridden = router_config(&argv(&[
+        "--health-check-timeout-secs",
+        "12",
+        "--health-check-interval-secs",
+        "45",
+        "--health-success-threshold",
+        "4",
+        "--health-failure-threshold",
+        "7",
+        "--drain-settle-secs",
+        "9",
+    ]))
+    .expect("overridden health flags parse");
+    let overridden_registration = overridden.registration_settings();
+    assert_eq!(overridden_registration.health_check_timeout_secs, 12);
+    assert_eq!(
+        overridden_registration.health,
+        WorkerHealth {
+            timeout_secs: 12,
+            check_interval_secs: 45,
+            success_threshold: 4,
+            failure_threshold: 7,
+            disable_health_check: false,
+            drain_settle_secs: 9,
+        }
+    );
+
+    let disabled =
+        router_config(&argv(&["--disable-health-check"])).expect("disabled health flag parses");
+    assert!(disabled.registration_settings().health.disable_health_check);
 }

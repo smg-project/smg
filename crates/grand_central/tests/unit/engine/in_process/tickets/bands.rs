@@ -8,7 +8,7 @@ fn entry(bands: (i32, i32), cap: u16, wait_ms: u32) -> BandTerms {
         starvation_threshold_ms: 0,
         queue_size: cap,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     }
 }
 
@@ -157,7 +157,7 @@ fn a_ticket_that_waits_no_more_gives_its_bands_place_back() {
     let late = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
     full(&tickets, 4);
     let past = now + Duration::from_millis(251);
-    assert!(tickets.waited(late, &spec, past).is_some());
+    assert!(matches!(tickets.waited(late, &spec, past), Waited::Hint(_)));
 
     let turned = held(tickets.admit(&asked(-100, 5), spec.pool(), &spec, now));
     full(&tickets, 6);
@@ -258,44 +258,47 @@ fn an_entrys_cap_counts_its_bands_over_every_model() {
 }
 
 #[test]
-fn a_bands_level_counts_the_reserves_over_it_and_its_ceiling_leaves_them() {
-    let reserving = |bands: (i32, i32), share: f64| BandTerms {
-        reserved_share: share,
+fn a_bands_level_counts_the_lower_ceilings_at_or_over_it() {
+    let stating = |bands: (i32, i32), percent: u8| BandTerms {
+        limit_percent: percent,
         ..entry(bands, 3, 10_000)
     };
     let entries = BandEntries::of([
-        reserving((0, 0), 0.125),
-        reserving((100, 100), 0.25),
-        reserving((10, 20), 0.0),
+        stating((0, 0), 50),
+        stating((100, 100), 100),
+        stating((10, 20), 75),
+        stating((1, 9), 75),
     ]);
-    assert!(entries.reserves());
-    assert_eq!(entries.level_of(200), 0);
-    assert_eq!(entries.level_of(100), 0);
-    for band in [50, 15, 5, 0] {
+    assert!(entries.lowers());
+    for band in [200, 100, 50, 21] {
+        assert_eq!(entries.level_of(band), 0, "band {band}");
+    }
+    for band in [20, 15, 10, 9, 5, 1] {
         assert_eq!(entries.level_of(band), 1, "band {band}");
     }
+    assert_eq!(entries.level_of(0), 2);
     assert_eq!(entries.level_of(-1), 2);
     assert_eq!(entries.level_of(i32::MIN), 2);
     assert_eq!(entries.ceiling_of(0, 80.0).to_bits(), 80.0_f64.to_bits());
     assert_eq!(entries.ceiling_of(1, 80.0).to_bits(), 60.0_f64.to_bits());
-    assert_eq!(entries.ceiling_of(2, 80.0).to_bits(), 50.0_f64.to_bits());
+    assert_eq!(entries.ceiling_of(2, 80.0).to_bits(), 40.0_f64.to_bits());
 
     let plain = BandEntries::of([entry((0, 0), 3, 10_000)]);
-    assert!(!plain.reserves());
+    assert!(!plain.lowers());
     assert_eq!(plain.level_of(-5), 0);
     assert_eq!(plain.ceiling_of(0, 80.0).to_bits(), 80.0_f64.to_bits());
-    assert!(!BandEntries::NONE.reserves());
+    assert!(!BandEntries::NONE.lowers());
     assert_eq!(BandEntries::NONE.level_of(0), 0);
 }
 
 #[test]
-fn a_lower_band_waits_at_its_bands_ceiling_while_the_reserve_takes_a_higher_band() {
-    let reserving = BandTerms {
-        reserved_share: 0.5,
-        ..entry((-10, -1), 3, 10_000)
+fn a_lower_band_waits_at_its_own_ceiling_while_a_higher_band_takes_the_room_over_it() {
+    let half = BandTerms {
+        limit_percent: 50,
+        ..entry((-100, -11), 3, 10_000)
     };
     let pool = Pool {
-        entries: BandEntries::of([reserving]),
+        entries: BandEntries::of([half]),
         ..Pool::with_room(4)
     };
     let spec = Spec::default().with(ADMISSION, MODEL, pool);

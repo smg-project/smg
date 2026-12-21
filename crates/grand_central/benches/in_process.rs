@@ -1815,7 +1815,7 @@ struct Run {
     ages: bool,
     first_fit: bool,
     order: Option<String>,
-    reserve: u8,
+    own_ceiling: u8,
     queues: usize,
     pooled: bool,
     put_out: u8,
@@ -1888,7 +1888,7 @@ fn run() -> Run {
         ages: false,
         first_fit: false,
         order: None,
-        reserve: 0,
+        own_ceiling: 0,
         queues: 0,
         pooled: false,
         put_out: 0,
@@ -2034,13 +2034,13 @@ fn run() -> Run {
             "--refused" => run.refused = pair::Refused::named(&value),
             "--refused-set" => run.refused_set = number() != 0,
             "--flips" => run.flips = number() != 0,
-            "--reserve" => {
-                let reserve = number();
+            "--own-ceiling" => {
+                let stated = number();
                 assert!(
-                    reserve <= 2,
-                    "--reserve: 1 over the requests' band, 2 under"
+                    stated <= 2,
+                    "--own-ceiling: 1 from the requests' band down, 2 under it"
                 );
-                run.reserve = reserve as u8;
+                run.own_ceiling = stated as u8;
             }
             "--room" => {
                 run.room = number() as usize;

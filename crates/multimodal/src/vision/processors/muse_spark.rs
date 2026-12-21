@@ -17,7 +17,10 @@ use crate::{
         preprocessor_config::PreProcessorConfig,
         processor::{VideoClipOptions, VisionPreProcessor},
         rgb_runs::{self, RgbSplitter},
-        transforms::{resize_lanczos_torch_aa_rgb_bytes, rgb_bytes, ClipBicubic, TransformError},
+        transforms::{
+            resize_lanczos_torch_aa_rgb_bytes, rgb_bytes, ClipBicubic, ClipResizeScratch,
+            TransformError,
+        },
     },
 };
 
@@ -405,6 +408,7 @@ impl MuseSparkVisionProcessor {
         let groups = count.div_ceil(temporal);
         let mut plan: Option<ResizePlan> = None;
         let mut shared: Option<ClipBicubic> = None;
+        let mut resize_scratch = ClipResizeScratch::default();
         let mut slot_bufs: Vec<Vec<u8>> = Vec::new();
         let mut slot_count = 0usize;
         let mut original = (0u32, 0u32);
@@ -453,7 +457,8 @@ impl MuseSparkVisionProcessor {
                     buf.resize(frame_bytes, 0);
                     slot_bufs.push(buf);
                 }
-                if !kernels.resize_into(
+                if !resize_scratch.resize_into(
+                    kernels,
                     width as u32,
                     height as u32,
                     &data,
@@ -1250,15 +1255,45 @@ mod tests {
                 .into_bytes_as(EncoderDtype::Uint8)
                 .unwrap()
         };
-        let reused = |pool: &'static BufferPool, kept: usize, run: &dyn Fn() -> Vec<u8>| {
-            buffer_pool::with_pool(pool, || {
-                let first = run();
-                assert_eq!(pool.held(), kept, "the buffers went back to their classes");
-                assert!(run() == first, "the bytes differ on the reused buffers");
-            });
-        };
-        reused(&BATCH, 4 << 20, &|| bytes(image.preprocess(&[&frame])));
-        reused(&CLIP, 2 << 20, &|| {
+        let reused =
+            |label: &str, pool: &'static BufferPool, kept: usize, run: &dyn Fn() -> Vec<u8>| {
+                buffer_pool::with_pool(pool, || {
+                    let first = run();
+                    assert_eq!(
+                        pool.held(),
+                        0,
+                        "{label}: the moved patch buffer is owned by caller"
+                    );
+                    let address = first.as_ptr();
+                    let reference = first.clone();
+                    buffer_pool::recycle(first);
+                    assert_eq!(
+                        pool.held(),
+                        kept,
+                        "{label}: the buffers went back to their classes"
+                    );
+                    let second = run();
+                    assert_eq!(
+                        second.as_ptr(),
+                        address,
+                        "{label}: the second run took the first run's buffer"
+                    );
+                    assert!(
+                        second == reference,
+                        "{label}: the bytes differ on the reused buffers"
+                    );
+                    buffer_pool::recycle(second);
+                    assert_eq!(
+                        pool.held(),
+                        kept,
+                        "{label}: second buffers went back to their classes"
+                    );
+                });
+            };
+        reused("batch", &BATCH, 4 << 20, &|| {
+            bytes(image.preprocess(&[&frame]))
+        });
+        reused("clip", &CLIP, 2 << 20, &|| {
             bytes(video.preprocess_video(&frames, &clip))
         });
     }
