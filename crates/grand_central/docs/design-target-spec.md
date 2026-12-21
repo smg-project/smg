@@ -1,7 +1,7 @@
 # Grand Central: the target design of the policy spec
 
 **Main reads this target spec but for the keys and names below; [What changes against main](#what-changes-against-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits`, `has-capacity.refusal`, `queues[].limit_percent`, and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
+**Unread on main: `has-capacity.limits`, `has-capacity.refusal`, and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
 
 Section 17 of [the design](design.md), on a page of its own.
 [The full spec in one file](full-spec.md) shows every key of the target spec at once.
@@ -746,7 +746,7 @@ A request of the lower queue passes while a worker's load is under 6.
 A request of the upper queue passes while a worker's load is under 10.
 So the last 4 of every worker stay free for the upper queue.
 
-A queue's percent is never above that of the queue over it.
+A queue's percent is a whole number from 1 to 100, and never above that of the queue over it.
 The filter `has-capacity` judges a worker by the same percent for a request of that queue.
 It judges by the whole limit for a request whose priority has no queue.
 
@@ -1109,7 +1109,6 @@ The interfaces that a gateway or a plugin builds on stay.
 | Load limits and a scheduler | Load limits may stand with no scheduler. A scheduler needs load limits with a `sent.` metric for each listed non-`encode` role. | Load limits may stand with no scheduler. |
 | Where a load limit reopens by default | At `reopen_at_percent: 90`. | At `reopen_at_percent: 100`. A written 90 keeps main's rest. |
 | `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
-| Room for a higher queue | `reserved_share`, written on the queue that gains. | `limit_percent`, written on the queue that is limited. |
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
 | The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |

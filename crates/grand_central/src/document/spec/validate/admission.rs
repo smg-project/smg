@@ -68,6 +68,10 @@ const NO_PRIORITY_TWICE: &str =
 const SIZES_OVER_A_CAP: &str =
     "a cap for queues whose sizes sum over 65535: write one from 1 to 65535";
 
+const OVER_THE_QUEUE_ABOVE: &str = "a number at most the `limit_percent` of the queue above it";
+
+const RESERVED_SHARE_LEFT: &str = "left out: a queue states its own ceiling as `limit_percent`, which is not the same number: `reserved_share` was the part of each load limit that the bands under the queue left free, and `limit_percent` is the percent of it under which the queue's own requests pass";
+
 /// Refused in this order, ahead of every check of the new layout.
 const OLD_WORDS: [(&str, &str); 6] = [
     ("mode", "left out: the word is written `scheduler.mode`"),
@@ -345,6 +349,13 @@ fn check_old_words(admission: &Admission, at: &At) -> Result<(), SpecError> {
             return Err(at.bad(word, written, reason));
         }
     }
+    let queues = admission.scheduler.iter().flat_map(|held| &held.queues);
+    for (index, queue) in queues.enumerate() {
+        if let Some(Written(written)) = &queue.reserved_share {
+            let at = At::new(format!("{}.scheduler.queues[{index}]", at.0));
+            return Err(at.bad("reserved_share", written, RESERVED_SHARE_LEFT));
+        }
+    }
     Ok(())
 }
 
@@ -550,8 +561,6 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
     if listed == 0 || listed > MAX_ADMISSION_QUEUES {
         return Err(at.bad("queues", entries(listed), QUEUES_LISTED));
     }
-    let lowest = queues.iter().map(|queue| bands_of(queues, queue).0);
-    let lowest = lowest.min().unwrap_or(i32::MIN);
     for (index, queue) in queues.iter().enumerate() {
         let at = At::new(format!("{}.queues[{index}]", at.0));
         match queue.priority {
@@ -589,13 +598,10 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
             Some(ms) => return Err(at.bad("timeout_ms", ms, reason)),
             None => return Err(at.bad("timeout_ms", UNSET, reason)),
         };
-        if !(0.0..1.0).contains(&queue.reserved_share) {
-            let reason = "a number from 0 to under 1";
-            return Err(at.bad("reserved_share", queue.reserved_share, reason));
-        }
-        if queue.reserved_share > 0.0 && least == lowest {
-            let reason = "above 0 only where a held band lies under the queue";
-            return Err(at.bad("reserved_share", queue.reserved_share, reason));
+        let percent = queue.limit_percent;
+        if !(1..=AdmissionQueue::WHOLE_LIMIT).contains(&percent) {
+            let reason = "a whole number from 1 to 100";
+            return Err(at.bad(AdmissionQueue::LIMIT_PERCENT, percent, reason));
         }
         let yields = |under: &AdmissionQueue| {
             bands_of(queues, under).1 < least && under.preemptible != QueuePreemptible::Never
@@ -617,17 +623,28 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
     if scheduler.size.is_none() && scheduler.cap() > u32::from(u16::MAX) {
         return Err(at.bad("size", UNSET, SIZES_OVER_A_CAP));
     }
-    // Summed as the hold sums them, the highest queue first, so the part the lowest band keeps is
-    // above zero.
-    let shares = queues.iter();
-    let mut shares: Vec<_> = shares
-        .map(|queue| (bands_of(queues, queue).0, queue.reserved_share))
-        .collect();
-    shares.sort_unstable_by_key(|&(least, _)| core::cmp::Reverse(least));
-    let reserved: f64 = shares.iter().map(|&(_, share)| share).sum();
-    if reserved >= 1.0 {
-        let reason = "queues whose `reserved_share` sum under 1";
-        return Err(at.bad("queues", reserved, reason));
+    let mut order = [(0_usize, 0_i32); MAX_ADMISSION_QUEUES];
+    let Some(ordered) = order.get_mut(..listed) else {
+        return Ok(());
+    };
+    for (slot, (index, queue)) in ordered.iter_mut().zip(queues.iter().enumerate()) {
+        *slot = (index, queue.priority.unwrap_or(i32::MAX));
+    }
+    ordered.sort_unstable_by_key(|&(_, top)| top);
+    for pair in ordered.windows(2) {
+        let [(under, _), (over, _)] = *pair else {
+            continue;
+        };
+        let (Some(own), Some(above)) = (
+            queues.get(under).map(|q| q.limit_percent),
+            queues.get(over).map(|q| q.limit_percent),
+        ) else {
+            continue;
+        };
+        if own > above {
+            let at = At::new(format!("{}.queues[{under}]", at.0));
+            return Err(at.bad(AdmissionQueue::LIMIT_PERCENT, own, OVER_THE_QUEUE_ABOVE));
+        }
     }
     Ok(())
 }
