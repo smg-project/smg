@@ -41,6 +41,7 @@ use openai_protocol::{
 };
 use reqwest::multipart::{Form, Part};
 use smg_external_router::worker::ExternalWorker;
+use smg_grand_central::engine::RefusalBlock;
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
@@ -930,7 +931,7 @@ impl Router {
         if let Some(shed) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             attempt.model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             return self.report_refusal(site, route_id, shed);
         }
@@ -1151,7 +1152,7 @@ impl Router {
         };
         let shedding = self.worker_registry.overload_shed_enabled();
         let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
-            MissVerdict::AllOverloaded => return SelectionRefusal::AllOverloaded,
+            MissVerdict::AllOverloaded(block) => return SelectionRefusal::AllOverloaded(block),
             MissVerdict::Other(failure) => failure,
         };
         let answer = placement_response(model_id, scope, failure);
@@ -1172,9 +1173,11 @@ impl Router {
             SelectionRefusal::Ready(response) | SelectionRefusal::OfModel(response) => {
                 self.report_refusal(function, model, response)
             }
-            SelectionRefusal::AllOverloaded => {
-                self.report_refusal(function, model, overload::selection_shed(model))
-            }
+            SelectionRefusal::AllOverloaded(block) => self.report_refusal(
+                function,
+                model,
+                overload::selection_shed_with(model, block.as_ref()),
+            ),
         }
     }
 
@@ -1639,7 +1642,7 @@ impl Router {
         if let Some(resp) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             attempt.model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             let resp = self.report_refusal(
                 "Router::route_multipart_transcription",
@@ -2669,8 +2672,8 @@ const STREAMED_SITE: &str = "Router::route_streaming_request";
 
 enum SelectionRefusal {
     Ready(Response),
-    /// Building the 503 counts a shed, so it waits until the body's model is known.
-    AllOverloaded,
+    /// Building the overload response counts a shed, so it waits until the body's model is known.
+    AllOverloaded(Option<RefusalBlock>),
     OfModel(Response),
 }
 
@@ -3324,7 +3327,7 @@ impl Router {
             }
             return Err(req);
         }
-        let shedding = self.worker_registry.overload_shed_enabled();
+        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
         if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding) {
             let shed = self.report_refusal(STREAMED_SITE, served, shed);
             return Ok(self.refused_unread(route, stream_reason, shed));

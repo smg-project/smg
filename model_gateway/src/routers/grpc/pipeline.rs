@@ -433,7 +433,7 @@ impl RequestPipeline {
             let acquired = acquire_clients(
                 workers,
                 &ctx.input.model_id,
-                self.worker_registry.overload_shed_enabled(),
+                stages.worker_selection.dispatch_shed(),
                 &ledger,
                 &mut ctx.state.pd_prefill_guard,
             )
@@ -510,7 +510,7 @@ impl RequestPipeline {
                 acquire_clients(
                     workers,
                     &dctx.model_id,
-                    self.worker_registry.overload_shed_enabled(),
+                    self.stages.worker_selection.dispatch_shed(),
                     &dctx.ledger,
                     &mut dctx.pd_prefill_guard,
                 )
