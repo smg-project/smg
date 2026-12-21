@@ -14266,14 +14266,22 @@ mod tests {
         assert_eq!(scratch.slots.len(), 2);
         assert_eq!(scratch.slot(1), fresh.as_slice());
 
-        let mut grown = ClipResizeScratch::default();
-        for idx in 0..5 {
-            assert!(grown.resize_slot(&kernels, 32, 24, &good, idx).unwrap());
-        }
+        let mut grown = ClipResizeScratch {
+            slots: Vec::with_capacity(6),
+            ..ClipResizeScratch::default()
+        };
         let cap_at_5 = grown.slots.capacity();
         assert!(
             (6..10).contains(&cap_at_5),
-            "expected cap in [6, 10) at len=5, got {cap_at_5}"
+            "expected cap in [6, 10) from with_capacity(6), got {cap_at_5}"
+        );
+        for idx in 0..5 {
+            assert!(grown.resize_slot(&kernels, 32, 24, &good, idx).unwrap());
+        }
+        assert_eq!(
+            grown.slots.capacity(),
+            cap_at_5,
+            "filling five slots inside cap 6 must not grow"
         );
         assert!(grown.resize_slot(&kernels, 32, 24, &good, 5).unwrap());
         assert_eq!(grown.slots.len(), 6);
