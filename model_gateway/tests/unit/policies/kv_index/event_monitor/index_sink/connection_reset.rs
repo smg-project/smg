@@ -198,6 +198,7 @@ struct AppliedRecord {
 }
 
 pub(super) type ResyncRecord = (ResyncReason, usize, Option<KvCursor>, Option<f64>);
+pub(super) type ResyncSnapshot = (ResyncReason, usize, usize, Option<KvCursor>, Option<f64>);
 
 pub(super) struct NotifyingRow {
     inner: OpenRow,
@@ -205,7 +206,7 @@ pub(super) struct NotifyingRow {
     handle: Arc<PrometheusHandle>,
     worker_label: String,
     applied: Arc<Mutex<Vec<AppliedRecord>>>,
-    resyncs: Arc<Mutex<Vec<ResyncRecord>>>,
+    resyncs: Arc<Mutex<Vec<ResyncSnapshot>>>,
     updated: Arc<Notify>,
 }
 
@@ -241,9 +242,11 @@ impl KvEventSink for NotifyingRow {
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
         self.inner.resync(id, rank, reason);
+        let runs_live = self.index.chain_stats().map_or(0, |stats| stats.runs_live);
         self.resyncs.lock().push((
             reason,
             self.index.current_size(),
+            runs_live,
             self.inner.cursor(id, 0),
             self.blocks_gauge(),
         ));
@@ -256,6 +259,13 @@ impl KvEventSink for NotifyingRow {
 
     fn removed(&self, id: RowId) {
         self.inner.removed(id);
+        self.updated.notify_waiters();
+    }
+
+    fn removed_count(&self, id: RowId) -> usize {
+        let count = self.inner.removed_count(id);
+        self.updated.notify_waiters();
+        count
     }
 
     fn block_size(&self, model: &str) -> Option<u32> {
@@ -274,7 +284,7 @@ pub(super) struct TestHost {
     worker_label: String,
     row_id: Mutex<Option<RowId>>,
     applied: Arc<Mutex<Vec<AppliedRecord>>>,
-    resyncs: Arc<Mutex<Vec<ResyncRecord>>>,
+    resyncs: Arc<Mutex<Vec<ResyncSnapshot>>>,
     updated: Arc<Notify>,
 }
 
@@ -345,11 +355,29 @@ impl TestHost {
     }
 
     pub(super) fn resyncs(&self) -> Vec<ResyncRecord> {
+        self.resyncs
+            .lock()
+            .iter()
+            .map(|&(reason, blocks, _, cursor, gauge)| (reason, blocks, cursor, gauge))
+            .collect()
+    }
+
+    pub(super) fn resync_snapshots(&self) -> Vec<ResyncSnapshot> {
         self.resyncs.lock().clone()
     }
 
-    pub(super) async fn wait_for(&self, what: &str, mut condition: impl FnMut(&Self) -> bool) {
-        wait_for(&self.updated, VIRTUAL_WAIT_LIMIT, what, || condition(self)).await;
+    pub(super) async fn wait_for(&self, what: &str, condition: impl FnMut(&Self) -> bool) {
+        self.wait_for_within(VIRTUAL_WAIT_LIMIT, what, condition)
+            .await;
+    }
+
+    pub(super) async fn wait_for_within(
+        &self,
+        limit: Duration,
+        what: &str,
+        mut condition: impl FnMut(&Self) -> bool,
+    ) {
+        wait_for(&self.updated, limit, what, || condition(self)).await;
     }
 }
 
