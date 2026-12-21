@@ -1476,6 +1476,62 @@ pub(super) fn sized_step<'m>(
     )
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn sized_unleased(
+    (own, limits, road, now): (Loaded<'_, '_>, &Arc<LoadLimits>, u8, Instant),
+    request: &mut Request<'_>,
+    (holds, asker): (bool, Option<&Asker>),
+    run: impl FnOnce(
+        Loaded<'_, '_>,
+        &mut Request<'_>,
+        &mut dyn FnMut(&RequestFacts<'_>, &[AffinityFacts], &Constraints<'_>) -> Option<Decision>,
+    ) -> Decision,
+) -> Decision {
+    let f = &request.facts;
+    let word = if let Some(a) = asker.filter(|_| holds && own.document.settles) {
+        match admitted::charge_keeping(own, f, a.body_tokens, PAIR, None, Some(a), now) {
+            Ok(word) => Some(word),
+            Err(refused) => return refused,
+        }
+    } else if let Some(refused) = admitted::charged_first(own, f, None, asker, now) {
+        return refused;
+    } else {
+        None
+    };
+    let (enforces, holds) = (limits.hold().enforce, holds && asker.is_some());
+    let own = if enforces && holds {
+        match prepare_ticket(own, limits, f, road, None, asker, now) {
+            Ok(own) => own,
+            Err(decision) => return decision,
+        }
+    } else {
+        own
+    };
+    let (keeps, who) = (limits.hold().keeps(), holds.then_some(asker).flatten());
+    let mut taken = (enforces && !holds).then_some(Step::Go);
+    let take = |f: &RequestFacts<'_>, left| {
+        step_as(own, limits, f, road, None, who, now, keeps, Some(left))
+    };
+    let mut step_fn = |f: &RequestFacts<'_>, p: &[AffinityFacts], cx: &Constraints<'_>| {
+        once(&mut taken, || take(f, pair_estimate(own, limits, f, p, cx)))
+    };
+    let mut decision = run(own, request, &mut step_fn);
+    let step = taken.unwrap_or_else(|| {
+        let whole = limits.left(request.facts.prompt_size(), 0);
+        take(&request.facts, whole)
+    });
+    let booking = match step {
+        Step::Answer(answer) => return answer,
+        Step::Go => None,
+        Step::Booked(booked) => holds.then_some(booked),
+    };
+    if let Some(unfiled) = Unfiled::of(booking, word) {
+        unfiled.keep(own, &mut decision);
+    }
+    decision
+}
+
 pub(super) fn decode_taken(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) {
     let Some(key) = lease_events::booked(first, lease) else {
         return;

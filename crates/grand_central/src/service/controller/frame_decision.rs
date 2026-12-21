@@ -119,6 +119,7 @@ pub(crate) struct PairBooked {
     decode_session: Session,
     tokens: u32,
     prefill_row: u64,
+    held_tokens: u32,
 }
 
 /// No row's word equals it, so the pair's decode call is refused.
@@ -344,14 +345,13 @@ thread_local! {
 
 #[cold]
 #[inline(never)]
-fn decide_estimated(
+fn estimate_held(
     front: Loaded<'_, '_>,
     members: &PoolMembers,
     (frame, read, depth): (&Checked, &FrameLists<'_>, usize),
-    maker: EntryRequest<'_>,
     asker: &Asker,
     now: Instant,
-) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+) -> u32 {
     let mut facts = frame.facts(read, depth, 0);
     facts.now_micros = front.clock().micros(now);
     // A frame that states no block size reads the document's; the lookup counts by it, so it is
@@ -359,6 +359,20 @@ fn decide_estimated(
     facts.block_size = facts.block_size_or(front.deciding_spec().block_size());
     let held = front.held_tokens_of_frame(members, &facts, asker);
     HELD_TOKENS.set(held);
+    held
+}
+
+#[cold]
+#[inline(never)]
+fn decide_estimated(
+    front: Loaded<'_, '_>,
+    members: &PoolMembers,
+    asked: (&Checked, &FrameLists<'_>, usize),
+    maker: EntryRequest<'_>,
+    asker: &Asker,
+    now: Instant,
+) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+    let held = estimate_held(front, members, asked, asker, now);
     front.decide_without_lease_asked(&maker.estimated(held), asker, now)
 }
 
@@ -710,11 +724,13 @@ fn decide_sides(
             decode_session: Session::NONE,
             tokens: 0,
             prefill_row: 0,
+            held_tokens: 0,
         };
         return Ok((declined(frame, world), none));
     };
     let model = frame.model();
-    if frame.hashes() > frame.hashes_read(spec) {
+    let depth = frame.hashes_read(spec);
+    if frame.hashes() > depth {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
     let refuses = |phase| spec.engine().refuses_by_reports(model, phase);
@@ -735,6 +751,7 @@ fn decide_sides(
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let mut said = [None; 2];
+    let mut held_tokens = 0;
     let (decision, _) = match generation.as_ref() {
         Some(generation) => {
             let side = |role| {
@@ -834,6 +851,18 @@ fn decide_sides(
                         });
                         let asker = taken.asker();
                         let front = front.for_ticket(asker.ticket, asker.gateway);
+                        let maker = if spec.engine().matches_by_estimate()
+                            && frame.named_worker().is_none_or(|_| {
+                                let find = || found_by(spec, frame, &read, Phase::Prefill);
+                                sides_named(spec, frame, find).0 == [false; 2]
+                            }) {
+                            let members = front.members_of(prefill);
+                            held_tokens =
+                                estimate_held(front, members, (frame, &read, depth), &asker, now);
+                            maker.estimated(held_tokens)
+                        } else {
+                            maker
+                        };
                         match (three, frame.named_worker()) {
                             (None, None) => {
                                 let room = Some(&mut said);
@@ -903,6 +932,7 @@ fn decide_sides(
                 decode_session: decode.session(),
                 tokens: facts.prompt_tokens,
                 prefill_row,
+                held_tokens,
             }
         }
         None => PairBooked {
@@ -911,6 +941,7 @@ fn decide_sides(
             decode_session: Session::NONE,
             tokens: 0,
             prefill_row: 0,
+            held_tokens: 0,
         },
     };
     Ok((decision, booked))
@@ -1128,6 +1159,7 @@ pub(crate) fn names_decode(
     world: &StoreSnapshot,
     objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
+    held_tokens: u32,
     buffers: &mut FrameBuffers,
 ) -> bool {
     let frame = taken.request;
@@ -1138,7 +1170,14 @@ pub(crate) fn names_decode(
     let Some((_, spec)) = under else {
         return false;
     };
-    let find = || found_by(spec, frame, &buffers.read(frame).0, Phase::Prefill);
+    let find = || {
+        let (read, _) = buffers.read(frame);
+        let facts = RequestFacts {
+            held_tokens,
+            ..frame.facts(&read, 0, 0)
+        };
+        spec.engine().binding_position_of(&facts, Phase::Prefill)
+    };
     sides_named(spec, frame, find).0[1]
 }
 
@@ -1186,6 +1225,10 @@ pub(crate) fn decide_decode(
     } = placement;
     let (prefill, prefill_row) = (held_pair.prefill, held_pair.prefill_row);
     let (claimed, issued_micros) = (held_pair.claimed, held_pair.issued_micros);
+    let held_tokens = held_pair.held_tokens;
+    if held_tokens != 0 {
+        HELD_TOKENS.set(held_tokens);
+    }
     let decode_placing = if held_pair.untold {
         DecodePlacing::RULE_UNTOLD
     } else {
@@ -1202,7 +1245,8 @@ pub(crate) fn decide_decode(
         }),
         ..Target::default()
     };
-    let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
+    let over_none =
+        || FrameRequest::new(frame, &read, left, WorkerLists::None).estimated(held_tokens);
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
@@ -1247,7 +1291,8 @@ pub(crate) fn decide_decode(
                         decode_stalled: decodes.stalled,
                         decode_held: decodes.held,
                     };
-                    let maker = FrameRequest::new(frame, &read, left, WorkerLists::Pair(pair));
+                    let maker = FrameRequest::new(frame, &read, left, WorkerLists::Pair(pair))
+                        .estimated(held_tokens);
                     // The call states its pair's one place again, and the
                     // word asked is the pair's, at its prefill.
                     let ring = lent_ring(

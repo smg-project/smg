@@ -774,7 +774,7 @@ pub(super) fn pair_unleased_keeping(
 }
 
 #[inline(always)]
-fn pair_sides<'m>(
+pub(super) fn pair_sides<'m>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'m>,
     wires: WireModes,

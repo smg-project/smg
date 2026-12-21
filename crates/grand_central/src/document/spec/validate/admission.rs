@@ -218,7 +218,7 @@ pub(super) fn check_admissions(
             });
         }
         let at = At::new(format!("admissions.{name}"));
-        let sides = !host.asks_by_frames && named_by_sided_plans_alone(spec, name);
+        let sides = named_by_sided_plans_alone(spec, name);
         let sizing = match (host.sizes_by_estimate, sides) {
             (false, _) => Sizing::Nowhere,
             (true, false) => Sizing::Single,

@@ -1057,7 +1057,7 @@ fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_cat
 
 #[test]
 fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catalog() {
-    let shaped = |held: bool, rest: &str| {
+    let shaped = |held: bool, rest: &str, fallback: &str| {
         let admissions = r#""admissions": { "batch": {
             "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
@@ -1070,7 +1070,7 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
               {admissions}
               "bindings": [
                 {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {rest} }},
-                {{ "profile": "warm" }}
+                {{ {fallback} }}
               ]
             }}"#
         );
@@ -1078,38 +1078,49 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
     };
     let says = || StageRegistry::builtin().estimating_uncached_tokens();
     let alone = r#""profile": "cold""#;
-    assert!(shaped(false, alone).validate_in(&says(), &[]).is_ok());
+    let warm = r#""profile": "warm""#;
+    let pair = r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }"#;
+    let epd =
+        r#""plan": "epd", "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#;
+    assert!(shaped(false, alone, warm).validate_in(&says(), &[]).is_ok());
     let taken = [
-        (false, alone),
-        (true, r#""profile": "cold", "admission": "batch""#),
+        (false, alone, warm),
+        (true, r#""profile": "cold", "admission": "batch""#, warm),
+        (false, pair, pair),
+        (false, epd, epd),
     ];
-    let field = "bindings[0].match.uncached_tokens";
+    let named_what =
+        "a profile that a request names where its estimated uncached tokens choose its binding";
     let refused = [
         (
             r#""profile": "cold", "override": "allowed""#,
+            warm,
             "bindings[0].override",
-            "a profile that a request names where its estimated uncached tokens choose its binding",
+            named_what,
         ),
         (
-            r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }"#,
-            field,
-            "the uncached-tokens matcher",
+            r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }, "override": "allowed""#,
+            pair,
+            "bindings[0].override",
+            named_what,
         ),
         (
             r#""plan": "epd",
-               "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#,
-            field,
-            "the uncached-tokens matcher",
+               "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" },
+               "override": "allowed""#,
+            epd,
+            "bindings[0].override",
+            named_what,
         ),
     ];
     for handed in [StageRegistry::builtin(), says()] {
         let served = Controller::served_catalog(handed);
-        for (held, rest) in taken {
-            let checked = shaped(held, rest).validate_in(&served, &[]);
+        for (held, rest, fallback) in taken {
+            let checked = shaped(held, rest, fallback).validate_in(&served, &[]);
             assert!(checked.is_ok(), "{rest}: {:?}", checked.err());
         }
-        for (rest, at, lacks) in refused {
-            let told = match shaped(false, rest).validate_in(&served, &[]) {
+        for (rest, fallback, at, lacks) in refused {
+            let told = match shaped(false, rest, fallback).validate_in(&served, &[]) {
                 Err(SpecError::NotInBuild { path, what }) => (path, what),
                 other => panic!("{rest}: not refused as lacking: {:?}", other.err()),
             };
@@ -1181,6 +1192,26 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
     assert_eq!(checked([near, ""], cold, warm), unlike());
     assert_eq!(checked(["", wide], cold, warm), unlike());
     assert_eq!(checked([near, ""], cold, cold), Ok(()));
+
+    let pair = |p: &str, d: &str| {
+        format!(r#""plan": "pd-pair", "profile": {{ "prefill": "{p}", "decode": "{d}" }}"#)
+    };
+    assert_eq!(
+        checked([near, near], &pair("cold", "cold"), &pair("warm", "warm")),
+        Ok(())
+    );
+    assert_eq!(
+        checked([near, ""], &pair("cold", "warm"), &pair("warm", "warm")),
+        unlike()
+    );
+    assert_eq!(
+        checked(["", wide], &pair("cold", "cold"), &pair("cold", "warm")),
+        unlike()
+    );
+    assert_eq!(
+        checked([near, wide], &pair("cold", "cold"), &pair("warm", "warm")),
+        unlike()
+    );
 }
 
 #[test]

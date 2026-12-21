@@ -103,21 +103,27 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
             );
         }
         #[cfg(feature = "controller")]
-        for (plan, role) in [
-            ("pd-pair", "prefill"),
-            ("pd-pair", "decode"),
-            ("epd", "prefill"),
-            ("epd", "decode"),
-        ] {
+        {
             let frames = StageRegistry::builtin()
                 .reading_no_share()
                 .stating_places_by_frames();
-            let refused = refused_in(paired(plan, role), &frames);
-            assert_eq!(
-                refused,
-                unknown(role),
-                "{plan}, {role} under a host of frames"
-            );
+            for (plan, role) in [
+                ("pd-pair", "prefill"),
+                ("pd-pair", "decode"),
+                ("epd", "prefill"),
+                ("epd", "decode"),
+            ] {
+                let taken = paired(plan, role).validate_in(&frames, &[]);
+                assert!(
+                    taken.is_ok(),
+                    "{plan}, {role} under a host of frames: {:?}",
+                    taken.err()
+                );
+            }
+            for plan in ["pd-pair", "epd"] {
+                let refused = refused_in(paired(plan, "encode"), &frames);
+                assert_eq!(refused, unknown("encode"), "{plan}, encode under frames");
+            }
         }
     }
 }

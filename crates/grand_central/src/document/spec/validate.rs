@@ -717,7 +717,7 @@ fn check_matcher(
     }
     if let Some(uncached) = &m.uncached_tokens {
         check_bounds(uncached, &at.sub("uncached_tokens"))?;
-        if cx.stated.estimates_under(b.plan.unwrap_or_default()) {
+        if cx.stated.estimates {
             let least = uncached.min.unwrap_or(0);
             asked.uncached = Some((least, uncached.max.unwrap_or(u32::MAX)));
         } else {
@@ -766,7 +766,6 @@ fn labels_lack(holds: bool) -> Option<&'static str> {
 struct Stated {
     tenants: bool,
     estimates: bool,
-    by_frames: bool,
 }
 
 impl Stated {
@@ -774,12 +773,7 @@ impl Stated {
         Self {
             tenants: catalog.states_tenants(),
             estimates: catalog.estimates_uncached_tokens(),
-            by_frames: catalog.states_places_by_frames(),
         }
-    }
-
-    fn estimates_under(self, plan: PlanName) -> bool {
-        self.estimates && (!self.by_frames || plan == PlanName::Single)
     }
 }
 
@@ -828,8 +822,7 @@ fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
 }
 
 fn matches_estimate(binding: &BindingSpec, stated: Stated) -> bool {
-    let plan = binding.plan.unwrap_or_default();
-    stated.estimates_under(plan) && binding.matcher.uncached_tokens.is_some()
+    stated.estimates && binding.matcher.uncached_tokens.is_some()
 }
 
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
@@ -1173,8 +1166,17 @@ fn check_estimated_alike(
         })
     };
     let ring = |name: &str| {
-        let place = positions.get(name).copied();
-        place.and_then(|place| rings.get(usize::from(place))?.as_ref())
+        let place = positions.get(name).copied()?;
+        Some((place, rings.get(usize::from(place))?.as_ref()?))
+    };
+    let binding_ring = |binding: &BindingSpec| {
+        let profile = binding.profile.as_ref()?;
+        profile.one().and_then(ring).or_else(|| {
+            ["prefill", "decode"]
+                .into_iter()
+                .filter_map(|side| profile.of(side))
+                .find_map(ring)
+        })
     };
     let mut sources = BindingSources::of(document);
     for (first, earlier) in specs.iter().enumerate() {
@@ -1185,13 +1187,13 @@ fn check_estimated_alike(
             return Err(refused);
         }
         let own = sources.of_binding(earlier);
+        let first_ring = binding_ring(earlier);
         if most != u32::MAX && beside.leaves_to_none(first) {
-            let reads_ring = |name: &str| ring(name).is_some();
             let key = own.as_ref().map(|_| match document.view.routing_key {
                 Some(_) => "view.routing_key".to_owned(),
                 None => format!("bindings[{first}].sessions"),
             });
-            check_estimated_alone(first, earlier, key, reads_ring)?;
+            check_estimated_alone(first, key, first_ring.is_some())?;
         }
         let last = beside.reach_of_a_request(first).min(specs.len() - 1);
         let behind = specs.iter().enumerate().take(last + 1).skip(first + 1);
@@ -1210,15 +1212,12 @@ fn check_estimated_alike(
             if own != sources.of_binding(later) {
                 return differs(at.field("sessions"), KEY_BY_ESTIMATE);
             }
-            let (Some(one), Some(other)) = (own_profile(earlier), own_profile(later)) else {
-                continue;
-            };
-            let alike = match (ring(one), ring(other)) {
+            let alike = match (first_ring, binding_ring(later)) {
                 (None, None) => true,
-                (Some(one), Some(other)) => one.alike(other),
+                (Some((one, r1)), Some((other, r2))) => one == other || r1.alike(r2),
                 _ => false,
             };
-            if one != other && !alike {
+            if !alike {
                 return differs(at.field("profile"), RING_BY_ESTIMATE);
             }
         }
@@ -1228,19 +1227,18 @@ fn check_estimated_alike(
 
 fn check_estimated_alone(
     first: usize,
-    binding: &BindingSpec,
     key: Option<String>,
-    reads_ring: impl Fn(&str) -> bool,
+    reads_ring: bool,
 ) -> Result<(), SpecError> {
     let at = At::new(format!("bindings[{first}]"));
     let lost = |path, what| Err(SpecError::NotInBuild { path, what });
     if let Some(path) = key {
         return lost(path, KEY_BY_ESTIMATE);
     }
-    match own_profile(binding) {
-        Some(name) if reads_ring(name) => lost(at.field("profile"), RING_BY_ESTIMATE),
-        _ => Ok(()),
+    if reads_ring {
+        return lost(at.field("profile"), RING_BY_ESTIMATE);
     }
+    Ok(())
 }
 
 const TARGET_BY_ESTIMATE: &str = "a target source chosen by a request's estimated uncached tokens";
@@ -1301,10 +1299,6 @@ fn check_estimated_targets(
         }
     }
     Ok(())
-}
-
-fn own_profile(b: &BindingSpec) -> Option<&str> {
-    b.profile.as_ref().and_then(ProfileNames::one)
 }
 
 /// One set of thresholds stands for each worker, its registration's own over its program's default,

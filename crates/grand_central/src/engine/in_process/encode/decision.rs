@@ -214,6 +214,32 @@ pub(super) fn asked_sizing<'m>(
     asked_or_sized(own, lists, request, asked, loads, late, None, now, room)
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn sized_unleased<'m>(
+    (own, lists, loads, now): (
+        Loaded<'_, '_>,
+        &EncodeLists<'m>,
+        Option<&Arc<LoadSnapshot>>,
+        Instant,
+    ),
+    request: &Request<'_>,
+    items: &EncodeItems<'_>,
+) -> Option<SizedRoad<'m>> {
+    let pair = lists.asked(own);
+    if left_to_its_pair(&request.constraints) || declined_ahead(own, lists, pair, request, items) {
+        return None;
+    }
+    let gated = own.document.load_limits_encoders && pair.0.may_gate_encoders();
+    let item = !items.keys.is_empty();
+    let third = gated && item && own.members_of(lists.encoders).may_size(2);
+    if !(pair.0.may_size(0) || pair.1.may_size(1) || third) {
+        return None;
+    }
+    let sides = ([pair.0, pair.1], gated, item);
+    sized_over(own, lists, request, sides, None, loads, now)
+}
+
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,

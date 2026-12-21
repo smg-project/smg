@@ -13,7 +13,7 @@ use smg_worker::load::state::LoadSnapshot;
 pub(super) use self::decision::decided;
 use self::decision::{
     asked_of_its_admission, asked_sizing, asks_its_admission, decide, decided_keeping,
-    decided_unfiled, left_to_its_pair, Entry, SizedRoad,
+    decided_unfiled, left_to_its_pair, sized_unleased, Entry, SizedRoad,
 };
 use super::{
     hold::Step,
@@ -747,6 +747,47 @@ impl Loaded<'_, '_> {
             let spec = &self.document.spec;
             let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
             if asks_its_admission(self, lists, &request.facts) {
+                let sized = self
+                    .document
+                    .sizes_encode
+                    .then(|| sized_unleased((self, lists, loads, now), request, &items))
+                    .flatten();
+                if let Some((limits, road)) = sized {
+                    let room = sides
+                        .filter(|_| self.document.any_shadow)
+                        .map(|s| (s, lends));
+                    let d = super::hold::sized_unleased(
+                        (self, limits, road, now),
+                        request,
+                        (true, asker),
+                        |o, r, f| {
+                            let mut d = undecided();
+                            let (tok, s, enc, cnt) = (token_key, sends_to, encoder, counted);
+                            decide(
+                                o,
+                                lists,
+                                r,
+                                items,
+                                loads,
+                                placed,
+                                now,
+                                tok,
+                                s,
+                                enc,
+                                cnt,
+                                room,
+                                None,
+                                StepBy(f),
+                                &mut d,
+                            );
+                            d
+                        },
+                    );
+                    if d.pick().is_none() {
+                        placed.clear();
+                    }
+                    return d;
+                }
                 if let Some(asker) = asker.filter(|_| self.document.settles) {
                     let room = sides
                         .filter(|_| self.document.any_shadow)

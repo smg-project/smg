@@ -1647,7 +1647,7 @@ pub(super) fn judge_first(
     clippy::too_many_arguments,
     reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word, its controller's word and its own room"
 )]
-fn decide_with<'p, 'h>(
+pub(super) fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,

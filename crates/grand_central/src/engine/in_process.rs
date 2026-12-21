@@ -1799,6 +1799,34 @@ impl Loaded<'_, '_> {
                         own.document.pair_beside,
                         PairBeside::Judges | PairBeside::Holds
                     );
+                    let sized = (admits && own.document.sizes)
+                        .then(|| admitted::pair_sides(own, &lists, request.constraints.wire_modes))
+                        .flatten()
+                        .and_then(|s| hold::pair_inside(own, &request.facts, s, None, loads, now));
+                    if let Some(limits) = sized {
+                        let pairs = matches!(maker.workers(), WorkerLists::Pair(_));
+                        let by = (own, limits, hold::PAIR, now);
+                        let d =
+                            hold::sized_unleased(by, &mut request, (pairs, asker), |o, r, f| {
+                                let l: super::records::with_shadow::Lends<'_> =
+                                    &|s| maker.shadow_ring(&o.document.spec, s);
+                                let room = sides.filter(|_| o.document.any_shadow).map(|s| (s, l));
+                                let (mut d, no, held) =
+                                    (pair::undecided(), overlap::no_list, (None, None));
+                                let (tok, send, cnt) = (
+                                    |p| maker.token_key(p),
+                                    |t: &_| maker.sends_to(t),
+                                    || maker.session_counted_under(),
+                                );
+                                let step = pair::StepBy(f);
+                                pair::decide_with(
+                                    o, &lists, r, held, loads, now, tok, no, send, cnt, room,
+                                    false, false, step, &mut d,
+                                );
+                                d
+                            });
+                        return Ok((d, None));
+                    }
                     let unfiled = if admits {
                         let (facts, wires) = (&request.facts, request.constraints.wire_modes);
                         let pairs = matches!(maker.workers(), WorkerLists::Pair(_));
