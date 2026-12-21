@@ -53,7 +53,8 @@ script:
         is: 0
   # Fill both workers' load limit (running=1 each => use_ratio=1) while giving
   # `live` a deeper queue (waiting=8) so least-load deterministically picks
-  # `dead` (score 1) over `live` (score 8) once `live`'s running count drops to 0.
+  # `dead` (1 running, the shorter estimated wait) over `live` (8 waiting) once
+  # `live`'s running count drops to 0.
   - state_load: { worker: dead, load: { num_running_reqs: 1, num_waiting_reqs: 0 } }
   - state_load: { worker: live, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
