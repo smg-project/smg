@@ -65,7 +65,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -211,13 +211,13 @@ def _tokens(value: object) -> tuple[list[int], list[int] | None] | None:
     pairs = 0
     for cell in value:
         if isinstance(cell, int) and not isinstance(cell, bool):
-            if not 0 <= cell < 2**32:
+            if not 0 <= cell < 2**64:
                 return None
             ids.append(cell)
         elif (
             isinstance(cell, (list, tuple))
             and len(cell) == 2
-            and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 2**32 for t in cell)
+            and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 2**64 for t in cell)
         ):
             ids.append(cell[0])
             words.extend(cell)
@@ -500,11 +500,11 @@ class Normalizer:
         self._event_id = 0
         self.hash_check = _hash_check_name(hash_check)
 
-    def _drop(self, reason: str, event_id: int) -> None:
+    def _drop(self, reason: str, event_id: int, action: str = "not forwarded") -> None:
         count = self.counts.dropped.get(reason, 0) + 1
         self.counts.dropped[reason] = count
         if count <= 3:
-            logger.debug("KV event %d not forwarded: %s", event_id, reason)
+            logger.debug("KV event %d %s: %s", event_id, action, reason)
 
     def normalize_batch(
         self, batch: WireBatch, sequence_number: int, dp_rank: int | None = None
@@ -602,6 +602,25 @@ class Normalizer:
                 self._drop("self_referencing_hashes", event_id)
                 return None
             seen.add(block_hash)
+
+        bw = event.bigram_words
+        words = bw if bw is not None else event.token_ids
+        if max(words) >= 2**32:
+            if event.parent_block_hash is not None:
+                self._drop("wide_token", event_id)
+                return None
+            step = 2 if bw is not None else 1
+            keep = next(i // step for i, w in enumerate(words) if w >= 2**32) // width
+            if keep == 0:
+                self._drop("wide_token", event_id)
+                return None
+            self._drop("wide_token", event_id, "prefix-truncated")
+            event = replace(
+                event,
+                block_hashes=event.block_hashes[:keep],
+                token_ids=event.token_ids[: keep * width],
+                bigram_words=bw[: keep * 2 * width] if bw is not None else None,
+            )
 
         lora_name = event.lora_name or None
         cache_salt = (event.cache_salt or None) or _salt_from_extra_keys(
