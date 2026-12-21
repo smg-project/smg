@@ -1656,6 +1656,7 @@ impl InProcess {
             Err(payload) => {
                 release(payload);
                 self.held.decisions.fetch_add(1, Ordering::Relaxed);
+                self.word_caught(|| self.wake_owed(&self.in_force()));
                 Err(DecisionRefused::Faulted)
             }
         }
@@ -1675,6 +1676,7 @@ impl InProcess {
             Err(payload) => {
                 release(payload);
                 self.held.decisions.fetch_add(1, Ordering::Relaxed);
+                self.word_caught(|| self.wake_owed(&self.in_force()));
                 Err(DecisionRefused::Faulted)
             }
         }

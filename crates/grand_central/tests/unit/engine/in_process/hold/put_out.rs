@@ -3371,6 +3371,294 @@ async fn starved_exit_with_reserved_capacity_arrived_caller_evicts_for_promoted_
     drop((s2_placed, v0, w0, v1, w1, v2, w2));
 }
 
+#[tokio::test]
+async fn dropping_starved_turn_during_arrived_filtering_does_not_evict_before_pick() {
+    #[derive(Debug)]
+    struct DropTurnOnce(
+        Arc<Mutex<Option<(&'static InProcess, Ticket)>>>,
+        Arc<AtomicBool>,
+    );
+    impl Filter for DropTurnOnce {
+        fn name(&self) -> &'static str {
+            "drop_turn_once"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            if let Some((engine, ticket)) = self.0.lock().take() {
+                drop(engine.turn(ticket));
+                self.1
+                    .store(counted_out(engine).is_some(), Ordering::SeqCst);
+            }
+            true
+        }
+    }
+
+    let load_limits = json!({
+        "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+    for profile in document.profiles.values_mut() {
+        profile
+            .filter
+            .push(FilterSpec::Name("drop_turn_once".to_owned()));
+    }
+    let queues = json!([
+        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
+        { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
+        { "priority": -5, "size": 4, "timeout_ms": 5000, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let target = Arc::new(Mutex::new(None));
+    let pre_pick_evicted = Arc::new(AtomicBool::new(false));
+    let mut catalog = StageRegistry::builtin().holding_requests();
+    let shared = Arc::clone(&target);
+    let seen = Arc::clone(&pre_pick_evicted);
+    catalog
+        .filter("drop_turn_once", move || {
+            Box::new(DropTurnOnce(Arc::clone(&shared), Arc::clone(&seen)))
+        })
+        .expect("free filter name");
+    let applied = AppliedSpec::validate_in(&queued(document, queues), &catalog, &[]).expect("spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let members = PublishedList::new(pool(2));
+    let listed = |at: usize| {
+        let (placed, wait) = engine.preemptible(|| single_on(engine, &members, at, -100, None));
+        (placed.expect("victim"), wait.expect("listed"))
+    };
+    let (v0, w0) = listed(0);
+    let (v1, w1) = listed(0);
+    let (v2, w2) = listed(1);
+    let (v3, w3) = listed(1);
+    let decide = |priority: i32, seed: u64, stalled: &[u32], at: Instant| {
+        let mut req = stated();
+        req.facts.priority = priority;
+        req.facts.seed = seed;
+        req.constraints.stalled = stalled;
+        let ask = Asks::of(req, Some(&members));
+        engine
+            .decide_at(&ask, || at)
+            .expect("decision")
+            .whole()
+            .expect("whole decision")
+            .0
+            .decision
+    };
+    let queued_ticket = |decision: Decision| match decision {
+        Decision::Queue(queue) => Ticket {
+            id: queue.ticket,
+            max_wait_micros: queue.max_wait_micros,
+        },
+        other => panic!("expected Queue: {other:?}"),
+    };
+
+    let t0 = Instant::now();
+    let s = queued_ticket(decide(-3, 1, &[], t0));
+    let h = queued_ticket(decide(-5, 2, &[], t0));
+    assert_eq!(counted_out(engine), None);
+
+    *target.lock() = Some((engine, s));
+
+    let arrived = decide(-1, 3, &[0], t0 + Duration::from_millis(35));
+    let pick = arrived.pick().expect("top-band arrival picks w1");
+    assert_eq!(pick.targets.first().expect("target").position, 1);
+    assert!(
+        !pre_pick_evicted.load(Ordering::SeqCst),
+        "dropping engine.turn(s) during filtering must not evict before the arrival records its pick"
+    );
+    assert_eq!(counted_out(engine), Some(1));
+    assert!(
+        put_out(&w3).is_none() && put_out(&w2).is_none(),
+        "must not waste eviction on w1 after top-band arrival raised w1 to 3/4"
+    );
+    assert!(
+        put_out(&w1).is_some(),
+        "must evict newest victim on w0 (2/4 -> 1/4) after arrival records pick on w1"
+    );
+    drop((v1, w1));
+    assert_eq!(engine.turn(h).await, Turn::Now);
+    drop((v0, w0, v2, w2, v3, w3));
+}
+
+#[tokio::test]
+async fn promoted_head_expiring_during_arrived_filtering_does_not_evict() {
+    #[derive(Debug)]
+    struct DelayOnce(Arc<AtomicBool>);
+    impl Filter for DelayOnce {
+        fn name(&self) -> &'static str {
+            "delay_once"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            if self.0.swap(false, Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(55));
+            }
+            true
+        }
+    }
+
+    let load_limits = json!({
+        "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+    for profile in document.profiles.values_mut() {
+        profile
+            .filter
+            .push(FilterSpec::Name("delay_once".to_owned()));
+    }
+    let queues = json!([
+        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
+        { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
+        { "priority": -5, "size": 4, "timeout_ms": 40, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut catalog = StageRegistry::builtin().holding_requests();
+    let flag = Arc::clone(&armed);
+    catalog
+        .filter("delay_once", move || Box::new(DelayOnce(Arc::clone(&flag))))
+        .expect("free filter name");
+    let applied = AppliedSpec::validate_in(&queued(document, queues), &catalog, &[]).expect("spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let members = PublishedList::new(pool(2));
+    let listed = |at: usize| {
+        let (placed, wait) = engine.preemptible(|| single_on(engine, &members, at, -100, None));
+        (placed.expect("victim"), wait.expect("listed"))
+    };
+    let (v0, w0) = listed(0);
+    let (v1, w1) = listed(0);
+    let (v2, w2) = listed(1);
+    let (v3, w3) = listed(1);
+    let decide = |priority: i32, seed: u64, at: Instant| {
+        let mut req = stated();
+        req.facts.priority = priority;
+        req.facts.seed = seed;
+        let ask = Asks::of(req, Some(&members));
+        engine
+            .decide_at(&ask, || at)
+            .expect("decision")
+            .whole()
+            .expect("whole decision")
+            .0
+            .decision
+    };
+    let queued_ticket = |decision: Decision| match decision {
+        Decision::Queue(queue) => Ticket {
+            id: queue.ticket,
+            max_wait_micros: queue.max_wait_micros,
+        },
+        other => panic!("expected Queue: {other:?}"),
+    };
+
+    let t0 = Instant::now();
+    let s = queued_ticket(decide(-3, 1, t0));
+    let h = queued_ticket(decide(-5, 2, t0));
+    assert_eq!(counted_out(engine), None);
+
+    armed.store(true, Ordering::SeqCst);
+    let arrived = decide(-1, 3, t0 + Duration::from_millis(25));
+    assert!(arrived.pick().is_some());
+    assert_eq!(
+        counted_out(engine),
+        None,
+        "promoted head whose deadline elapsed during filtering must not evict"
+    );
+    drop((
+        engine.turn(s),
+        engine.turn(h),
+        v0,
+        w0,
+        v1,
+        w1,
+        v2,
+        w2,
+        v3,
+        w3,
+    ));
+}
+
+#[tokio::test]
+async fn filter_panic_on_arrived_caller_drains_owed_wake_for_promoted_head() {
+    let load_limits = json!({
+        "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+    for profile in document.profiles.values_mut() {
+        profile
+            .filter
+            .push(FilterSpec::Name("panic_once".to_owned()));
+    }
+    let queues = json!([
+        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
+        { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
+        { "priority": -5, "size": 4, "timeout_ms": 5000, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut catalog = StageRegistry::builtin().holding_requests();
+    let flag = Arc::clone(&armed);
+    catalog
+        .filter("panic_once", move || {
+            Box::new(PanicOnceFilter(Arc::clone(&flag)))
+        })
+        .expect("free filter name");
+    let applied = AppliedSpec::validate_in(&queued(document, queues), &catalog, &[]).expect("spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let members = PublishedList::new(pool(2));
+    let listed = |at: usize| {
+        let (placed, wait) = engine.preemptible(|| single_on(engine, &members, at, -100, None));
+        (placed.expect("victim"), wait.expect("listed"))
+    };
+    let (v0, w0) = listed(0);
+    let (v1, w1) = listed(0);
+    let (v2, w2) = listed(1);
+    let (v3, w3) = listed(1);
+    let decide = |priority: i32, seed: u64, at: Instant| {
+        let mut req = stated();
+        req.facts.priority = priority;
+        req.facts.seed = seed;
+        let ask = Asks::of(req, Some(&members));
+        engine.decide_at(&ask, || at)
+    };
+    let queued_ticket = |decision: Decision| match decision {
+        Decision::Queue(queue) => Ticket {
+            id: queue.ticket,
+            max_wait_micros: queue.max_wait_micros,
+        },
+        other => panic!("expected Queue: {other:?}"),
+    };
+
+    let t0 = Instant::now();
+    let s = queued_ticket(
+        decide(-3, 1, t0)
+            .expect("s decision")
+            .whole()
+            .expect("whole")
+            .0
+            .decision,
+    );
+    let h = queued_ticket(
+        decide(-5, 2, t0)
+            .expect("h decision")
+            .whole()
+            .expect("whole")
+            .0
+            .decision,
+    );
+    assert_eq!(counted_out(engine), None);
+
+    armed.store(true, Ordering::SeqCst);
+    let fault = decide(-1, 3, t0 + Duration::from_millis(35));
+    assert_eq!(fault.err(), Some(DecisionRefused::Faulted));
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "post-admission filter panic must drain owed wakes so the promoted head evicts immediately"
+    );
+    assert!(put_out(&w3).is_some());
+    let s_placed = single_on(engine, &members, 0, -3, Some(s)).expect("s takes turn on w0");
+    drop((v3, w3));
+    assert_eq!(engine.turn(h).await, Turn::Now);
+    drop((s_placed, v0, w0, v1, w1, v2, w2));
+}
+
 fn list_standing(engine: &InProcess) -> usize {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted().expect("an admission");

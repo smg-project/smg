@@ -1644,3 +1644,360 @@ fn wake_during_claimed_turns_out_retries_even_while_second_turn_remains() {
     assert_eq!(calls.get(), 3, "evicted head must not seek again");
     assert!(tickets.give_up(head, &rooms, now));
 }
+
+#[test]
+fn wake_crossing_starvation_threshold_while_claimed_retries_as_aged() {
+    struct AgedWakingRoom<'a> {
+        pool: &'a Pool,
+        tickets: &'a Tickets,
+        spec: &'a Spec,
+        wake_at: Instant,
+        turns_out: &'a Cell<bool>,
+        aged_calls: &'a RefCell<Vec<bool>>,
+        wake_on_first: &'a Cell<bool>,
+    }
+
+    impl Room for AgedWakingRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn has_turns_out(&self) -> bool {
+            self.turns_out.get()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _part: Part, _pools: u8, _band: i32, aged: bool) -> PutOut {
+            self.aged_calls.borrow_mut().push(aged);
+            if self.aged_calls.borrow().len() == 1 && self.wake_on_first.replace(false) {
+                let rooms = AgedWakingRooms {
+                    spec: self.spec,
+                    tickets: self.tickets,
+                    wake_at: self.wake_at,
+                    turns_out: self.turns_out,
+                    aged_calls: self.aged_calls,
+                    wake_on_first: self.wake_on_first,
+                };
+                self.tickets.reported(&rooms, self.wake_at);
+                return PutOut::TurnsOut;
+            }
+            PutOut::Evicted(-100)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct AgedWakingRooms<'a> {
+        spec: &'a Spec,
+        tickets: &'a Tickets,
+        wake_at: Instant,
+        turns_out: &'a Cell<bool>,
+        aged_calls: &'a RefCell<Vec<bool>>,
+        wake_on_first: &'a Cell<bool>,
+    }
+
+    impl Rooms for AgedWakingRooms<'_> {
+        type Room<'a>
+            = AgedWakingRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let (_, pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(AgedWakingRoom {
+                pool,
+                tickets: self.tickets,
+                spec: self.spec,
+                wake_at: self.wake_at,
+                turns_out: self.turns_out,
+                aged_calls: self.aged_calls,
+                wake_on_first: self.wake_on_first,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.1
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 500,
+            queue_size: 8,
+            queue_order: QueueOrder::FirstFit,
+            reserved_share: 0.0,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let wake_at = now + Duration::from_millis(500);
+    let turns_out = Cell::new(true);
+    let aged_calls = RefCell::new(Vec::new());
+    let wake_on_first = Cell::new(true);
+    let rooms = AgedWakingRooms {
+        spec: &spec,
+        tickets: &tickets,
+        wake_at,
+        turns_out: &turns_out,
+        aged_calls: &aged_calls,
+        wake_on_first: &wake_on_first,
+    };
+    let room = AgedWakingRoom {
+        pool: spec.pool(),
+        tickets: &tickets,
+        spec: &spec,
+        wake_at,
+        turns_out: &turns_out,
+        aged_calls: &aged_calls,
+        wake_on_first: &wake_on_first,
+    };
+
+    let head = held(tickets.admit(&asked(-5, 1), &room, &rooms, now));
+    assert_eq!(
+        *aged_calls.borrow(),
+        vec![false, true],
+        "release wake crossing starvation threshold during Claimed TurnsOut must retry with aged=true"
+    );
+    assert!(tickets.give_up(head, &rooms, wake_at));
+}
+
+#[test]
+fn retained_id_displacing_starved_queue_does_not_rescan_turns_out_head() {
+    struct CountingTurnsOutRoom<'a> {
+        pool: &'a Pool,
+        turns_out: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for CountingTurnsOutRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn has_turns_out(&self) -> bool {
+            self.turns_out.get()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+            self.calls.set(self.calls.get() + 1);
+            if self.turns_out.get() {
+                PutOut::TurnsOut
+            } else {
+                PutOut::Evicted(-50)
+            }
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct CountingTurnsOutRooms<'a> {
+        spec: &'a Spec,
+        turns_out: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Rooms for CountingTurnsOutRooms<'_> {
+        type Room<'a>
+            = CountingTurnsOutRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let (_, pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(CountingTurnsOutRoom {
+                pool,
+                turns_out: self.turns_out,
+                calls: self.calls,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.1
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 10_000,
+            queue_size: 8,
+            queue_order: QueueOrder::FirstFit,
+            reserved_share: 0.0,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 500,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            reserved_share: 0.0,
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let turns_out = Cell::new(true);
+    let calls = Cell::new(0);
+    let room = CountingTurnsOutRoom {
+        pool: spec.pool(),
+        turns_out: &turns_out,
+        calls: &calls,
+    };
+    let rooms = CountingTurnsOutRooms {
+        spec: &spec,
+        turns_out: &turns_out,
+        calls: &calls,
+    };
+    let term2 = 2_u64 << LeaseId::MINTED_UNDER;
+    let older = (1_u64 << LeaseId::MINTED_UNDER) | 1;
+    let ask = |band: i32, seed: u64, ticket: Option<u64>| Asked {
+        minted_under: term2,
+        ticket,
+        ..asked(band, seed)
+    };
+
+    // Head tries once and parks on TurnsOut while a turn remains out.
+    let head = held(tickets.admit(&ask(-5, 1, None), &room, &rooms, now));
+    assert_eq!(calls.get(), 1);
+    let low = held(tickets.admit(&ask(-50, 2, None), &room, &rooms, now));
+    assert_eq!(calls.get(), 1);
+
+    // After `low` starves, a retained older-term ID displaces `low` with no turn ending.
+    let later = now + Duration::from_millis(500);
+    let retained = held(tickets.admit(&ask(-50, 3, Some(older)), &room, &rooms, later));
+    assert_eq!(retained, older);
+    assert_eq!(
+        calls.get(),
+        1,
+        "retained-ID filing must not rescan an unchanged TurnsOut head while a turn remains out"
+    );
+
+    // Once the turn ends and wakes the order, the TurnsOut head retries and evicts.
+    turns_out.set(false);
+    tickets.reported(&rooms, later);
+    assert_eq!(calls.get(), 2);
+    for id in [head, retained, low] {
+        assert!(tickets.give_up(id, &rooms, later));
+    }
+}
