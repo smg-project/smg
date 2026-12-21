@@ -4595,3 +4595,371 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
     assert!(put_out(&wait).is_some());
     drop((fill, fill_a, listed, wait));
 }
+
+#[test]
+fn pd_booking_rollback_during_routine_wake_retries_in_flight_eviction_without_rearming_parked() {
+    use crate::engine::{
+        framework::admission::{
+            at_the_put_out_look, between,
+            booked::{Measure, DECODES},
+            put_out::PutOut,
+            BandEntries, LoadLimits, TicketEnd,
+        },
+        in_process::tickets::{Admitted, Asked, Room, Terms, Tickets},
+    };
+
+    struct RollbackRoom<'a> {
+        limits: &'a Arc<LoadLimits>,
+        calls: &'a AtomicUsize,
+        first_turns_out: &'a AtomicBool,
+        look_done_tx: &'a Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl Room for RollbackRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            Room::holds(self.limits, band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            Room::arrives(self.limits, part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            Room::book(self.limits, part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            Room::candidate(self.limits, part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            Room::measure(self.limits, band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            Room::unbook(self.limits, part, pools);
+        }
+        fn has_turns_out(&self) -> bool {
+            Room::has_turns_out(self.limits)
+        }
+        fn unstaffed(&self) -> bool {
+            Room::unstaffed(self.limits)
+        }
+        fn unlisted(&self) -> bool {
+            Room::unlisted(self.limits)
+        }
+        fn number(&self) -> u64 {
+            Room::number(self.limits)
+        }
+        fn waits(&self, any: bool) {
+            Room::waits(self.limits, any);
+        }
+        fn terms(&self) -> Terms {
+            Room::terms(self.limits)
+        }
+        fn entries(&self) -> &BandEntries {
+            Room::entries(self.limits)
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            Room::ended(self.limits, band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            Room::put_out(self.limits, part, pools, band)
+        }
+        fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = Room::put_out_checked(self.limits, part, pools, band, aged);
+            if n == 1 {
+                self.first_turns_out
+                    .store(res == PutOut::TurnsOut, Ordering::SeqCst);
+                if let Some(tx) = self.look_done_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+            }
+            res
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            Room::sought(self.limits, band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            Room::took_turn(self.limits, part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            Room::owing(self.limits)
+        }
+    }
+
+    struct RollbackRooms<'a> {
+        limits: &'a Arc<LoadLimits>,
+        calls: &'a AtomicUsize,
+        first_turns_out: &'a AtomicBool,
+        look_done_tx: &'a Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl Rooms for RollbackRooms<'_> {
+        type Room<'a>
+            = RollbackRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            (admission == "batch" && model == MODEL).then_some(RollbackRoom {
+                limits: self.limits,
+                calls: self.calls,
+                first_turns_out: self.first_turns_out,
+                look_done_tx: self.look_done_tx,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    // Two free prefills (limit 2 each), one free decode + one full decode holding a listed victim,
+    // and one pair turn out so only decode is closed.
+    let engine = engine_of_pairs(2, 1);
+    let sides = Sides::two();
+    let (victim, wait) = engine.preemptible(|| pair_on(engine, &sides, 1, -100, None));
+    let (victim, wait) = (victim.expect("victim pair"), wait.expect("listed"));
+    let doc = engine.in_force();
+    let limits = doc
+        .spec
+        .engine()
+        .admitted()
+        .expect("admitted")
+        .load_limits(0, MODEL)
+        .expect("limits");
+    assert!(LoadLimits::book(&limits, Part::default(), FIRST | DECODES));
+
+    let tickets = Arc::new(Tickets::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first_turns_out = Arc::new(AtomicBool::new(false));
+    let (start_tx, start_rx) = mpsc::channel();
+    let (bumped_tx, bumped_rx) = mpsc::channel();
+    let (look_done_tx, look_done_rx) = mpsc::channel();
+    let look_done = Arc::new(Mutex::new(Some(look_done_tx)));
+    let now = Instant::now();
+
+    let (t_bg, l_bg, c_bg, f_bg, d_bg) = (
+        Arc::clone(&tickets),
+        Arc::clone(&limits),
+        Arc::clone(&calls),
+        Arc::clone(&first_turns_out),
+        Arc::clone(&look_done),
+    );
+    let sweeper = thread::spawn(move || {
+        start_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("start sweep");
+        let step = AtomicUsize::new(0);
+        let bumped_tx = Mutex::new(Some(bumped_tx));
+        let look_done_rx = Mutex::new(Some(look_done_rx));
+        between(move || {
+            if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(tx) = bumped_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = look_done_rx.lock().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        });
+        let rooms = RollbackRooms {
+            limits: &l_bg,
+            calls: &c_bg,
+            first_turns_out: &f_bg,
+            look_done_tx: &d_bg,
+        };
+        t_bg.sweep(&rooms, now);
+    });
+
+    at_the_put_out_look(move || {
+        start_tx.send(()).expect("signal sweep");
+        bumped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("prefill turns_out bumped");
+    });
+    let room = RollbackRoom {
+        limits: &limits,
+        calls: &calls,
+        first_turns_out: &first_turns_out,
+        look_done_tx: &look_done,
+    };
+    let rooms = RollbackRooms {
+        limits: &limits,
+        calls: &calls,
+        first_turns_out: &first_turns_out,
+        look_done_tx: &look_done,
+    };
+    let ask = Asked {
+        admission: "batch",
+        model: MODEL,
+        band: -5,
+        part: Part::default(),
+        pools: FIRST | DECODES,
+        seed: 1,
+        tenant: 0,
+        ticket: None,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        held_tokens: 0,
+    };
+    let Admitted::Held { id, .. } = tickets.admit(&ask, &room, &rooms, now) else {
+        panic!("PD head must queue while pair turn closes decode");
+    };
+    sweeper.join().expect("sweeper finished");
+
+    assert!(
+        first_turns_out.load(Ordering::SeqCst),
+        "first holds recheck must observe transient prefill closure and return TurnsOut"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "in-flight Claimed head must retry immediately after routine sweep booking rollback"
+    );
+    assert!(
+        put_out(&wait).is_some(),
+        "retry after booking rollback must evict eligible decode victim"
+    );
+    assert!(tickets.give_up(id, &rooms, now));
+    LoadLimits::unbook(&limits, FIRST | DECODES);
+    drop((victim, wait));
+
+    // Converse: an already-parked TurnsOut head must NOT be rearmed by a routine sweep rollback.
+    let engine2 = engine_of_pairs(2, 2);
+    let sides2 = Sides::two();
+    sides2.published[1].workers()[0].set_status(WorkerStatus::NotReady);
+    let (victim2, wait2) = engine2.preemptible(|| pair_on(engine2, &sides2, 1, -100, None));
+    let (victim2, wait2) = (victim2.expect("victim2"), wait2.expect("listed2"));
+    let doc2 = engine2.in_force();
+    let limits2 = doc2
+        .spec
+        .engine()
+        .admitted()
+        .expect("admitted2")
+        .load_limits(0, MODEL)
+        .expect("limits2");
+    assert!(LoadLimits::book(&limits2, Part::default(), FIRST | DECODES));
+    let tickets2 = Tickets::default();
+    let calls2 = AtomicUsize::new(0);
+    let first_to2 = AtomicBool::new(false);
+    let done2 = Mutex::new(None);
+    let room2 = RollbackRoom {
+        limits: &limits2,
+        calls: &calls2,
+        first_turns_out: &first_to2,
+        look_done_tx: &done2,
+    };
+    let rooms2 = RollbackRooms {
+        limits: &limits2,
+        calls: &calls2,
+        first_turns_out: &first_to2,
+        look_done_tx: &done2,
+    };
+    let Admitted::Held { id: id2, .. } = tickets2.admit(&ask, &room2, &rooms2, now) else {
+        panic!("parked head must queue");
+    };
+    assert!(first_to2.load(Ordering::SeqCst), "head parks in TurnsOut");
+    assert_eq!(calls2.load(Ordering::SeqCst), 1);
+
+    tickets2.sweep(&rooms2, now);
+    assert_eq!(
+        calls2.load(Ordering::SeqCst),
+        1,
+        "routine sweep booking rollback must not rearm already-parked TurnsOut head"
+    );
+    assert!(put_out(&wait2).is_none());
+    assert!(tickets2.give_up(id2, &rooms2, now));
+    LoadLimits::unbook(&limits2, FIRST | DECODES);
+    drop((victim2, wait2));
+}
+
+#[test]
+fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check() {
+    use crate::engine::in_process::tickets::tests::at_the_file;
+
+    let load_limits = json!({
+        "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 8);
+    let queues = json!([
+        { "priority": -1, "size": 8, "timeout_ms": 5000 },
+        { "priority": -5, "size": 8, "timeout_ms": 5000, "can_preempt": true },
+        { "priority": -11, "size": 8, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let engine = hosted(&queued(document, queues));
+    let members = PublishedList::new(pool(2));
+    members.workers()[1].set_status(WorkerStatus::NotReady);
+    let (v0, w0) = engine.preemptible(|| single_on(engine, &members, 0, -100, None));
+    let (v0, w0) = (v0.expect("victim on w0"), w0.expect("listed"));
+    let p0 = single_on(engine, &members, 0, -100, None).expect("fill w0");
+
+    let Err(Unplaced::Held(_b)) = single_on(engine, &members, 0, -1, None) else {
+        panic!("b must queue");
+    };
+    let Err(Unplaced::Held(h)) = single_on(engine, &members, 0, -5, None) else {
+        panic!("h must queue behind b");
+    };
+
+    // Dropping p0 hands b a booked turn on w0 (1/2 open); h becomes head and parks on TurnsOut.
+    drop(p0);
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room = doc.room("batch", MODEL, FIRST).expect("room");
+
+    // Take a replacement turn using w1 without waking tickets, then close w1 again.
+    members.workers()[1].set_status(WorkerStatus::Ready);
+    let _ = engine.admitted_swept(Instant::now());
+    assert!(room.book(Part::default(), FIRST));
+    members.workers()[1].set_status(WorkerStatus::NotReady);
+    let _ = engine.admitted_swept(Instant::now());
+    let _ = admitted.takes_owed();
+
+    // Sweep expires b's booked turn; the replacement turn makes h park on TurnsOut during
+    // seek_all, and wake_owed must not replay the same release through woken.
+    let woken_calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&woken_calls);
+    let after = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
+    thread::scope(|s| {
+        s.spawn(move || {
+            at_the_file(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+            });
+            engine.sweep(after);
+        });
+    });
+    assert_eq!(
+        woken_calls.load(Ordering::SeqCst),
+        0,
+        "expiring a booked ticket in sweep must not replay the release through wake_owed"
+    );
+    assert!(
+        !admitted.takes_owed(),
+        "sweep must not leave a stale owed wake after expiring a booked ticket"
+    );
+
+    // Pre-existing owed wake before sweep is also coalesced into sweep's single pass.
+    room.owe();
+    let pre_calls = Arc::new(AtomicUsize::new(0));
+    let seen_pre = Arc::clone(&pre_calls);
+    thread::scope(|s| {
+        s.spawn(move || {
+            at_the_file(move || {
+                seen_pre.fetch_add(1, Ordering::SeqCst);
+            });
+            engine.sweep(after + Duration::from_millis(10));
+        });
+    });
+    assert_eq!(
+        pre_calls.load(Ordering::SeqCst),
+        0,
+        "pre-existing owed wake must be coalesced into sweep without a trailing wake_owed"
+    );
+    assert!(!admitted.takes_owed());
+
+    room.unbook(FIRST);
+    let _ = admitted.takes_owed();
+    let _ = engine.tickets.give_up(h.id, &*doc, after);
+    drop((v0, w0));
+}

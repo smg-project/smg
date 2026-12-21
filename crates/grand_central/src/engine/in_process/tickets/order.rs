@@ -48,6 +48,7 @@ pub(super) struct Order {
     arrivals: BTreeSet<Key>,
     pub(super) tenants: Option<Box<Rings>>,
     by_size: Option<Box<BySize>>,
+    pub(super) releases: u32,
 }
 
 const _: () = assert!(size_of::<(std::sync::Arc<str>, Order)>() == 64);
@@ -248,6 +249,7 @@ impl Order {
             arrivals,
             tenants: None,
             by_size: None,
+            releases: 0,
         }
     }
 

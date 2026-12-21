@@ -1143,7 +1143,7 @@ pub(super) fn run_the_set_step() {
     }
 }
 
-fn between(step: impl FnMut() + 'static) {
+pub(crate) fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
 

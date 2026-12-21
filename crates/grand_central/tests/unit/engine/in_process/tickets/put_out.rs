@@ -2862,12 +2862,17 @@ fn cross_order_refile_does_not_evict_new_head_expiring_during_old_order_seek() {
     }
 }
 
-#[test]
-fn seek_all_does_not_evict_second_order_head_expiring_during_first_seek() {
+#[tokio::test(start_paused = true)]
+async fn seek_all_does_not_evict_second_order_head_expiring_during_first_seek() {
+    use std::sync::mpsc;
+
+    use tokio::{runtime::Handle, sync::oneshot};
+
     struct MultiDelayRoom<'a> {
         pool: &'a Pool,
-        wait_until: Instant,
         calls: &'a Cell<usize>,
+        hit_tx: &'a RefCell<Option<oneshot::Sender<()>>>,
+        go_rx: &'a RefCell<Option<mpsc::Receiver<()>>>,
     }
 
     impl Room for MultiDelayRoom<'_> {
@@ -2915,8 +2920,11 @@ fn seek_all_does_not_evict_second_order_head_expiring_during_first_seek() {
         }
         fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
             self.calls.set(self.calls.get() + 1);
-            while Instant::now() < self.wait_until {
-                std::thread::sleep(Duration::from_millis(5));
+            if let Some(tx) = self.hit_tx.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.go_rx.borrow_mut().take() {
+                let _ = rx.recv();
             }
             PutOut::Evicted(-100)
         }
@@ -2933,8 +2941,9 @@ fn seek_all_does_not_evict_second_order_head_expiring_during_first_seek() {
 
     struct MultiDelayRooms<'a> {
         spec: &'a Spec,
-        wait_until: Instant,
         calls: &'a Cell<usize>,
+        hit_tx: &'a RefCell<Option<oneshot::Sender<()>>>,
+        go_rx: &'a RefCell<Option<mpsc::Receiver<()>>>,
     }
 
     impl Rooms for MultiDelayRooms<'_> {
@@ -2951,8 +2960,9 @@ fn seek_all_does_not_evict_second_order_head_expiring_during_first_seek() {
                 .find(|((a, m), _)| *a == admission && *m == model)?;
             Some(MultiDelayRoom {
                 pool,
-                wait_until: self.wait_until,
                 calls: self.calls,
+                hit_tx: self.hit_tx,
+                go_rx: self.go_rx,
             })
         }
 
@@ -2965,84 +2975,102 @@ fn seek_all_does_not_evict_second_order_head_expiring_during_first_seek() {
         }
     }
 
-    let entries = BandEntries::of([
-        BandTerms {
-            bands: (-10, -1),
-            queue_timeout_ms: 10_000,
-            starvation_threshold_ms: 0,
-            queue_size: 8,
-            queue_order: QueueOrder::Fifo,
-            limit_percent: 100,
-        },
-        BandTerms {
-            bands: (-100, -11),
-            queue_timeout_ms: 10_000,
-            starvation_threshold_ms: 0,
-            queue_size: 8,
-            queue_order: QueueOrder::Fifo,
-            limit_percent: 100,
-        },
-    ])
-    .putting_out([
-        (true, QueuePreemptible::Never),
-        (false, QueuePreemptible::BeforeFirstByte),
-    ]);
-    let make_pool = |number| Pool {
-        entries,
-        terms: Terms {
-            queue_size: 8,
-            ..TERMS
-        },
-        number,
-        ..Pool::with_room(0)
-    };
-    let spec =
-        Spec::default()
-            .with(ADMISSION, MODEL, make_pool(1))
-            .with(ADMISSION, "b", make_pool(2));
-    let (tickets, t0) = (Tickets::default(), Instant::now());
-    let wait_until = t0 + Duration::from_millis(85);
-    let calls = Cell::new(0);
-    let rooms = MultiDelayRooms {
-        spec: &spec,
-        wait_until,
-        calls: &calls,
-    };
+    let handle = Handle::current();
+    let t0 = tokio::time::Instant::now().into_std();
+    let (hit_tx, hit_rx) = oneshot::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = oneshot::channel();
 
-    // File heads on both orders while unbooking is closed so both stay Seek::Deferred for seek_all.
-    spec.0[&(ADMISSION, MODEL)].unbooking.set(true);
-    spec.0[&(ADMISSION, "b")].unbooking.set(true);
-    let a2 = held(tickets.admit(
-        &Asked {
-            wait_left: Some(Duration::from_millis(80)),
-            ..asked(-5, 2)
-        },
-        &spec.0[&(ADMISSION, MODEL)],
-        &spec,
-        t0,
-    ));
-    let b2 = held(tickets.admit(
-        &Asked {
-            model: "b",
-            wait_left: Some(Duration::from_millis(80)),
-            ..asked(-5, 4)
-        },
-        &spec.0[&(ADMISSION, "b")],
-        &spec,
-        t0,
-    ));
-    spec.0[&(ADMISSION, MODEL)].unbooking.set(false);
-    spec.0[&(ADMISSION, "b")].unbooking.set(false);
+    let worker = std::thread::spawn(move || {
+        let _entered = handle.enter();
+        let entries = BandEntries::of([
+            BandTerms {
+                bands: (-10, -1),
+                queue_timeout_ms: 10_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+            BandTerms {
+                bands: (-100, -11),
+                queue_timeout_ms: 10_000,
+                starvation_threshold_ms: 0,
+                queue_size: 8,
+                queue_order: QueueOrder::Fifo,
+                limit_percent: 100,
+            },
+        ])
+        .putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]);
+        let make_pool = |number| Pool {
+            entries,
+            terms: Terms {
+                queue_size: 8,
+                ..TERMS
+            },
+            number,
+            ..Pool::with_room(0)
+        };
+        let spec =
+            Spec::default()
+                .with(ADMISSION, MODEL, make_pool(1))
+                .with(ADMISSION, "b", make_pool(2));
+        let tickets = Tickets::default();
 
-    tickets.reported(&rooms, t0 + Duration::from_millis(5));
+        spec.0[&(ADMISSION, MODEL)].unbooking.set(true);
+        spec.0[&(ADMISSION, "b")].unbooking.set(true);
+        let a2 = held(tickets.admit(
+            &Asked {
+                wait_left: Some(Duration::from_millis(80)),
+                ..asked(-5, 2)
+            },
+            &spec.0[&(ADMISSION, MODEL)],
+            &spec,
+            t0,
+        ));
+        let b2 = held(tickets.admit(
+            &Asked {
+                model: "b",
+                wait_left: Some(Duration::from_millis(80)),
+                ..asked(-5, 4)
+            },
+            &spec.0[&(ADMISSION, "b")],
+            &spec,
+            t0,
+        ));
+        spec.0[&(ADMISSION, MODEL)].unbooking.set(false);
+        spec.0[&(ADMISSION, "b")].unbooking.set(false);
+
+        let calls = Cell::new(0);
+        let hit_tx = RefCell::new(Some(hit_tx));
+        let go_rx = RefCell::new(Some(go_rx));
+        let rooms = MultiDelayRooms {
+            spec: &spec,
+            calls: &calls,
+            hit_tx: &hit_tx,
+            go_rx: &go_rx,
+        };
+        tickets.reported(&rooms, t0 + Duration::from_millis(5));
+        let end = tokio::time::Instant::now().into_std();
+        for id in [a2, b2] {
+            let _ = tickets.give_up(id, &spec, end);
+        }
+        let _ = done_tx.send(calls.get());
+    });
+
+    hit_rx.await.expect("first seek entered callback");
+    tokio::time::advance(Duration::from_millis(85)).await;
+    go_tx.send(()).expect("resume first callback");
+    let calls = done_rx.await.expect("seek_all finished");
+    worker.join().expect("worker joined");
+
     assert_eq!(
-        calls.get(),
-        1,
+        calls, 1,
         "second order head expiring during first order's seek_all callback must not evict"
     );
-    for id in [a2, b2] {
-        let _ = tickets.give_up(id, &spec, wait_until);
-    }
 }
 
 #[test]
@@ -3232,4 +3260,200 @@ fn routine_sweep_and_non_turn_leave_do_not_rearm_turns_out_head_before_retained_
     for id in [head, retained_2, retained_1, low] {
         assert!(tickets.give_up(id, &rooms, later_2));
     }
+}
+
+#[test]
+fn displaced_turns_out_head_retries_once_after_intervening_release_only() {
+    struct DisplacedRoom<'a> {
+        pool: &'a Pool,
+        turns_out: &'a Cell<bool>,
+        evict: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Room for DisplacedRoom<'_> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn has_turns_out(&self) -> bool {
+            self.turns_out.get()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+            self.calls.set(self.calls.get() + 1);
+            if self.evict.get() {
+                PutOut::Evicted(-50)
+            } else {
+                PutOut::TurnsOut
+            }
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct DisplacedRooms<'a> {
+        spec: &'a Spec,
+        turns_out: &'a Cell<bool>,
+        evict: &'a Cell<bool>,
+        calls: &'a Cell<usize>,
+    }
+
+    impl Rooms for DisplacedRooms<'_> {
+        type Room<'a>
+            = DisplacedRoom<'a>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let (_, pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(DisplacedRoom {
+                pool,
+                turns_out: self.turns_out,
+                evict: self.evict,
+                calls: self.calls,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.1
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-3, -1),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-10, -4),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+        BandTerms {
+            bands: (-100, -11),
+            queue_timeout_ms: 10_000,
+            starvation_threshold_ms: 0,
+            queue_size: 8,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 100,
+        },
+    ])
+    .putting_out([
+        (false, QueuePreemptible::Never),
+        (true, QueuePreemptible::Never),
+        (false, QueuePreemptible::BeforeFirstByte),
+    ]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let (turns_out, evict, calls) = (Cell::new(true), Cell::new(false), Cell::new(0));
+    let room = DisplacedRoom {
+        pool: spec.pool(),
+        turns_out: &turns_out,
+        evict: &evict,
+        calls: &calls,
+    };
+    let rooms = DisplacedRooms {
+        spec: &spec,
+        turns_out: &turns_out,
+        evict: &evict,
+        calls: &calls,
+    };
+
+    let head = held(tickets.admit(&asked(-5, 1), &room, &rooms, now));
+    assert_eq!(calls.get(), 1, "head parks in TurnsOut");
+
+    let hp_no_rel = held(tickets.admit(&asked(-2, 2), &room, &rooms, now));
+    tickets.sweep(&rooms, now);
+    assert!(tickets.give_up(hp_no_rel, &rooms, now));
+    assert_eq!(
+        calls.get(),
+        1,
+        "restored TurnsOut head must not retry when no release occurred while displaced"
+    );
+
+    let hp_rel = held(tickets.admit(&asked(-2, 3), &room, &rooms, now));
+    tickets.woken(&rooms, now);
+    assert_eq!(calls.get(), 1, "non-preempting head does not seek");
+    assert!(tickets.give_up(hp_rel, &rooms, now));
+    assert_eq!(
+        calls.get(),
+        2,
+        "restored TurnsOut head must retry once after a release occurred while displaced"
+    );
+
+    tickets.sweep(&rooms, now);
+    let hp_again = held(tickets.admit(&asked(-2, 4), &room, &rooms, now));
+    assert!(tickets.give_up(hp_again, &rooms, now));
+    assert_eq!(
+        calls.get(),
+        2,
+        "re-parked TurnsOut head must stay parked without another release"
+    );
+
+    let hp_evict = held(tickets.admit(&asked(-2, 5), &room, &rooms, now));
+    evict.set(true);
+    tickets.woken(&rooms, now);
+    assert!(tickets.give_up(hp_evict, &rooms, now));
+    assert_eq!(calls.get(), 3, "eligible victim evicted after restore");
+    assert!(tickets.give_up(head, &rooms, now));
 }
