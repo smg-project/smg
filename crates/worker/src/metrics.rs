@@ -200,6 +200,25 @@ pub mod handles {
         len < MAX_KEPT_PER_MAP && !is_sentinel(label)
     }
 
+    /// Byte equality; an id of 8 to 32 bytes is compared by its first and last 8 or 16 bytes,
+    /// which a release build does without a call to `memcmp`.
+    #[inline(always)]
+    fn label_eq(label: &str, model_id: &str) -> bool {
+        let (a, b) = (label.as_bytes(), model_id.as_bytes());
+        a.len() == b.len()
+            && match a.len() {
+                8..=16 => {
+                    a.first_chunk::<8>() == b.first_chunk::<8>()
+                        && a.last_chunk::<8>() == b.last_chunk::<8>()
+                }
+                17..=32 => {
+                    a.first_chunk::<16>() == b.first_chunk::<16>()
+                        && a.last_chunk::<16>() == b.last_chunk::<16>()
+                }
+                _ => a == b,
+            }
+    }
+
     fn find_model_handle<'a, H, S: BuildHasher>(
         map: &'a HashMap<Arc<str>, H, S>,
         model_id: &str,
@@ -207,7 +226,7 @@ pub mod handles {
         if map.len() == 1 {
             map.iter()
                 .next()
-                .filter(|&(label, _)| **label == *model_id)
+                .filter(|&(label, _)| label_eq(label, model_id))
                 .map(|(_, handle)| handle)
         } else {
             map.get(model_id)
@@ -379,6 +398,33 @@ pub mod handles {
             assert_eq!(builds.get(), 2);
             assert_eq!(map.len(), 2);
             assert_eq!(used, [70, 70, 71, 70, 71]);
+        }
+
+        /// Ids of 0 to 40 bytes take every branch of the one-model compare, and each misses an id
+        /// one byte longer or one byte changed. Run: `cargo test -p smg-worker one_model_lookup`.
+        #[test]
+        fn one_model_lookup_misses_an_id_one_byte_off_or_one_byte_longer() {
+            for len in 0..=40 {
+                let id: Vec<u8> = (0..len).map(|i| b"abcdefghij"[i % 10]).collect();
+                let id = String::from_utf8(id).expect("ascii");
+                let map = HashMap::from([(Arc::<str>::from(id.as_str()), len)]);
+                assert_eq!(find_model_handle(&map, &id), Some(&len), "{len} bytes");
+                assert_eq!(
+                    find_model_handle(&map, &format!("{id}a")),
+                    None,
+                    "{len} + 1"
+                );
+                for at in 0..len {
+                    let mut off = id.clone().into_bytes();
+                    off[at] = b'_';
+                    let off = String::from_utf8(off).expect("ascii");
+                    assert_eq!(
+                        find_model_handle(&map, &off),
+                        None,
+                        "{len} bytes, byte {at}"
+                    );
+                }
+            }
         }
 
         #[test]
