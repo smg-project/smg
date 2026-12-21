@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    sync::{atomic::AtomicBool, Arc},
+    sync::{atomic::AtomicBool, mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -15,7 +15,9 @@ thread_local! {
     static BEFORE_CREDIT_HOOK: TestHook = const { RefCell::new(None) };
     static BEFORE_RECORD_HASH_HOOK: TestHook = const { RefCell::new(None) };
     static BEFORE_REPLAY_STEP_HOOK: TestHook = const { RefCell::new(None) };
+    static BEFORE_COLLECT_LEAVES_HOOK: TestHook = const { RefCell::new(None) };
     static AFTER_COLLECT_LEAVES_HOOK: TestHook = const { RefCell::new(None) };
+    static BEFORE_PURGE_PASS_HOOK: TestHook = const { RefCell::new(None) };
 }
 
 fn run_hook(slot: &'static thread::LocalKey<TestHook>) {
@@ -62,8 +64,16 @@ pub(super) fn before_replay_step_hook() {
     run_hook(&BEFORE_REPLAY_STEP_HOOK);
 }
 
+pub(super) fn before_collect_leaves_hook() {
+    run_hook(&BEFORE_COLLECT_LEAVES_HOOK);
+}
+
 pub(super) fn after_collect_leaves_hook() {
     run_hook(&AFTER_COLLECT_LEAVES_HOOK);
+}
+
+pub(super) fn before_purge_pass_hook() {
+    run_hook(&BEFORE_PURGE_PASS_HOOK);
 }
 
 fn with_after_snapshot_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
@@ -86,8 +96,16 @@ fn with_before_replay_step_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce(
     with_hook(&BEFORE_REPLAY_STEP_HOOK, hook, f)
 }
 
+fn with_before_collect_leaves_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
+    with_hook(&BEFORE_COLLECT_LEAVES_HOOK, hook, f)
+}
+
 fn with_after_collect_leaves_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
     with_hook(&AFTER_COLLECT_LEAVES_HOOK, hook, f)
+}
+
+fn with_before_purge_pass_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
+    with_hook(&BEFORE_PURGE_PASS_HOOK, hook, f)
 }
 
 fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
@@ -5253,6 +5271,15 @@ fn attach_and_credit_serializes_with_concurrent_purge() {
         let absent = intern_tenant("lfu-absent");
         assert!(!node.touch_existing(&absent, Some(16), 0));
         assert_eq!(node.last_tenant.read().as_ref(), Some(&lfu_b));
+
+        let lru = TokenTree::new();
+        lru.insert_tokens(&p, "lru-a");
+        lru.insert_tokens(&p, "lru-b");
+        lru.insert_tokens(&p, "lru-b");
+        assert_eq!(
+            root_child_for(&lru, &p).1.hit_count.load(Ordering::Relaxed),
+            0
+        );
     }
 
     {
@@ -5325,6 +5352,32 @@ fn insert_from_restarts_when_parent_detached_or_split_after_early_credit() {
 
     {
         let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        tree.insert_tokens(&p, "owner-a");
+        let step = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_step = Arc::clone(&step);
+        let p_hook = p.clone();
+        with_before_insert_step_hook(
+            move || {
+                if hook_step.fetch_add(1, Ordering::AcqRel) == 1 {
+                    hook_tree.evict_tenant_by_size(0);
+                    assert!(hook_tree.root.children.is_empty());
+                    hook_tree.insert_tokens(&p_hook, "owner-c");
+                }
+            },
+            || tree.insert_tokens(&pq, "owner-b"),
+        );
+        assert!(step.load(Ordering::Acquire) >= 3);
+        assert_eq!(hit_counts(&path_nodes(&tree, &pq)), vec![2, 1]);
+        assert_eq!(tree.tenant_token_size(&tenant("owner-a")), 0);
+        assert_eq!(tree.tenant_token_size(&tenant("owner-b")), 2 * PAGE_SIZE);
+        assert_eq!(tree.tenant_token_size(&tenant("owner-c")), PAGE_SIZE);
+        assert_eq!(reachable_tokens(&tree, "owner-b"), 2 * PAGE_SIZE);
+        assert_eq!(reachable_tokens(&tree, "owner-c"), PAGE_SIZE);
+    }
+
+    {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
         tree.insert_tokens(&pq, "split-a");
         let step = Arc::new(AtomicUsize::new(0));
         let hook_tree = Arc::clone(&tree);
@@ -5393,7 +5446,7 @@ fn split_descending_prefixes_bounds_retained_token_buffers() {
         while let Some(node) = stack.pop() {
             for entry in &node.children {
                 let child = Arc::clone(entry.value());
-                let slice = child.buf.as_slice();
+                let slice = child.buf_slice();
                 seen.insert(slice.as_ptr(), slice.len());
                 stack.push(child);
             }
@@ -5623,7 +5676,7 @@ fn split_descending_prefixes_bounds_retained_token_buffers() {
             shared_arc(&prefix.value().buf),
             shared_arc(&leaf.value().buf)
         ));
-        assert_eq!(prefix.value().buf.as_slice().len(), 2 * PAGE_SIZE);
+        assert_eq!(prefix.value().buf_slice().len(), 2 * PAGE_SIZE);
         assert_eq!(prefix.value().end, 2 * PAGE_SIZE);
         assert_eq!(prefix.value().tokens_slice(), &five[..2 * PAGE_SIZE]);
     }
@@ -6141,13 +6194,26 @@ fn evict_tenant_retries_stale_candidates_and_forgets_hash() {
         let cap = TokenTree::MAX_EVICTION_PASSES;
         let mut anchor = make_tokens(82_000, 1);
         tree.insert_tokens(&anchor, "ev-cap");
-        tree.insert_tokens(&make_tokens(83_000, 2 * cap + 2), "ev-cap");
+        let wave0 = make_tokens(83_000, 2 * cap + 2);
+        tree.insert_tokens(&wave0, "ev-cap");
+        let (wave0_weak, buf_weak) = {
+            let leaf = root_child_for(&tree, &wave0).1;
+            let buf = match &leaf.buf {
+                TokenBuf::Shared(arc, _) => Arc::downgrade(arc),
+                TokenBuf::Owned(..) => panic!("expected Shared TokenBuf"),
+            };
+            (Arc::downgrade(&leaf), buf)
+        };
         let calls = Arc::new(AtomicUsize::new(0));
         let hook_tree = Arc::clone(&tree);
         let hook_calls = Arc::clone(&calls);
         with_after_collect_leaves_hook(
             move || {
                 let n = hook_calls.fetch_add(1, Ordering::AcqRel);
+                if n == 1 {
+                    assert_eq!(wave0_weak.strong_count(), 0);
+                    assert_eq!(buf_weak.strong_count(), 0);
+                }
                 anchor.extend(make_tokens(86_000 + (n as u32) * 64, 1));
                 hook_tree.insert_tokens(&anchor, "ev-cap");
                 let next_pages = 2 * (cap - n);
@@ -6380,4 +6446,158 @@ fn remove_tenant_all_purges_shared_parent_with_many_other_siblings() {
         assert!(tree.entry_by_hash(h).is_none());
     }
     assert_eq!(tree.hashed_paths(), 0);
+}
+
+#[test]
+fn evict_tenant_rechecks_live_size_across_split_credits() {
+    let p = make_tokens(76_500, 1);
+    let q = make_tokens(76_600, 1);
+    let r = make_tokens(76_700, 1);
+    let mut pq = p.clone();
+    pq.extend_from_slice(&q);
+    let mut pr = p.clone();
+    pr.extend_from_slice(&r);
+
+    let tree = Arc::new(TokenTree::new());
+    tree.insert_tokens(&pq, "split-a");
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let credits = Arc::new(AtomicUsize::new(0));
+    let collect_calls = Arc::new(AtomicUsize::new(0));
+
+    thread::scope(|scope| {
+        let evictor_tree = Arc::clone(&tree);
+        let evictor_calls = Arc::clone(&collect_calls);
+        let evictor = scope.spawn(move || {
+            ready_rx.recv().expect("inserter paused between credits");
+            with_before_collect_leaves_hook(
+                move || {
+                    if evictor_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                        let _ = entered_tx.send(());
+                    }
+                },
+                || evictor_tree.evict_tenant(&tenant("split-b"), 0),
+            );
+        });
+
+        let hook_credits = Arc::clone(&credits);
+        with_before_credit_hook(
+            move || {
+                if hook_credits.fetch_add(1, Ordering::AcqRel) == 1 {
+                    ready_tx.send(()).expect("signal evictor");
+                    entered_rx.recv().expect("evictor read initial size");
+                }
+            },
+            || tree.insert_tokens(&pr, "split-b"),
+        );
+
+        evictor.join().unwrap();
+    });
+
+    assert_eq!(credits.load(Ordering::Acquire), 2);
+    assert_eq!(collect_calls.load(Ordering::Acquire), 1);
+    assert_eq!(tree.tenant_token_size(&tenant("split-b")), 0);
+    assert_eq!(reachable_tokens(&tree, "split-b"), 0);
+    assert_eq!(tree.tenant_token_size(&tenant("split-a")), 2 * PAGE_SIZE);
+    assert_eq!(reachable_tokens(&tree, "split-a"), 2 * PAGE_SIZE);
+    let m = tree.match_prefix_with_counts(&pr);
+    assert_eq!(m.matched_token_count, PAGE_SIZE);
+    assert_eq!(m.tenant.as_ref(), "split-a");
+    assert_eq!(m.matched_tenants, vec![tenant("split-a")]);
+}
+
+#[test]
+fn remove_tenant_all_drains_interleaved_splits_and_bounds_stalls() {
+    {
+        let tree = Arc::new(TokenTree::new());
+        let prompt = make_tokens(96_000, 6);
+        for pages in [2usize, 4, 6] {
+            tree.insert_tokens(&prompt[..pages * PAGE_SIZE], "purge-split-a");
+        }
+        assert_eq!(path_nodes(&tree, &prompt).len(), 3);
+        assert_eq!(
+            tree.tenant_token_size(&tenant("purge-split-a")),
+            6 * PAGE_SIZE
+        );
+
+        let pass = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_pass = Arc::clone(&pass);
+        let hook_prompt = prompt.clone();
+        with_before_purge_pass_hook(
+            move || {
+                let n = hook_pass.fetch_add(1, Ordering::AcqRel);
+                if let Some(&pages) = [5usize, 3, 1].get(n) {
+                    hook_tree.insert_tokens(&hook_prompt[..pages * PAGE_SIZE], "purge-split-b");
+                }
+            },
+            || tree.remove_tenant_all(&tenant("purge-split-a")),
+        );
+
+        assert_eq!(pass.load(Ordering::Acquire), 4);
+        assert_eq!(tree.tenant_token_size(&tenant("purge-split-a")), 0);
+        assert_eq!(reachable_tokens(&tree, "purge-split-a"), 0);
+        assert!(!tree.get_tenant_token_counts().contains_key("purge-split-a"));
+        assert_eq!(
+            tree.tenant_token_size(&tenant("purge-split-b")),
+            5 * PAGE_SIZE
+        );
+        assert_eq!(reachable_tokens(&tree, "purge-split-b"), 5 * PAGE_SIZE);
+        let m = tree.match_prefix_with_counts(&prompt);
+        assert_eq!(m.matched_token_count, 5 * PAGE_SIZE);
+        assert_eq!(m.tenant.as_ref(), "purge-split-b");
+        assert_eq!(m.matched_tenants, vec![tenant("purge-split-b")]);
+        tree.remove_tenant_all(&tenant("purge-split-b"));
+        assert_eq!(tree.total_token_size(), 0);
+        assert!(tree.root.children.is_empty());
+    }
+
+    {
+        let tree = Arc::new(TokenTree::new());
+        tree.insert_tokens(&make_tokens(97_000, 1), "purge-stall");
+        let pass = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_pass = Arc::clone(&pass);
+        with_before_purge_pass_hook(
+            move || {
+                let n = hook_pass.fetch_add(1, Ordering::AcqRel) as u32;
+                assert!(n < 64, "remove_tenant_all exceeded pass cap");
+                hook_tree.insert_tokens(&make_tokens(97_100 + n * 64, 1), "purge-stall");
+            },
+            || tree.remove_tenant_all(&tenant("purge-stall")),
+        );
+        assert_eq!(
+            pass.load(Ordering::Acquire),
+            TokenTree::MAX_NON_SHRINKING_PASSES
+        );
+        assert_eq!(tree.tenant_token_size(&tenant("purge-stall")), PAGE_SIZE);
+        assert_eq!(reachable_tokens(&tree, "purge-stall"), PAGE_SIZE);
+    }
+
+    {
+        let tree = Arc::new(TokenTree::new());
+        let cap = TokenTree::MAX_EVICTION_PASSES;
+        tree.insert_tokens(&make_tokens(98_000, cap + 2), "purge-cap");
+        let pass = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_pass = Arc::clone(&pass);
+        with_before_purge_pass_hook(
+            move || {
+                let n = hook_pass.fetch_add(1, Ordering::AcqRel);
+                assert!(n < 64, "remove_tenant_all exceeded pass cap");
+                hook_tree.insert_tokens(
+                    &make_tokens(200_000 + (n as u32) * 2_000, cap + 1 - n),
+                    "purge-cap",
+                );
+            },
+            || tree.remove_tenant_all(&tenant("purge-cap")),
+        );
+        assert_eq!(pass.load(Ordering::Acquire), cap);
+        assert_eq!(
+            tree.tenant_token_size(&tenant("purge-cap")),
+            reachable_tokens(&tree, "purge-cap")
+        );
+        assert_eq!(tree.tenant_token_size(&tenant("purge-cap")), 2 * PAGE_SIZE);
+    }
 }

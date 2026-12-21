@@ -59,6 +59,21 @@ fn a_hold_gauge_of_one_at_rest_is_one_finding() {
 }
 
 #[test]
+fn series_matches_dp_rank_suffix_on_worker_label_only() {
+    let page = [
+        sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001@2")], 0.0),
+        sample(HELD, &[("admission", "gate@2")], 0.0),
+    ];
+    let shown = [
+        series(BOOKED, "worker", "grpc://127.0.0.1:7001"),
+        series(HELD, "admission", "gate"),
+    ];
+    let findings = nothing_held(&page, &shown);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("admission `gate`"), "{findings:?}");
+}
+
+#[test]
 fn a_gauge_absent_from_the_page_is_a_finding_and_not_a_pass() {
     let findings = nothing_held(&[], &[series(BOOKED, "worker", "http://127.0.0.1:1")]);
     assert_eq!(findings.len(), 1, "{findings:?}");

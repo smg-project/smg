@@ -170,21 +170,12 @@ enum TokenBuf {
     Shared(Arc<[TokenId]>, ParkingLotMutex<()>),
 }
 
-impl TokenBuf {
-    fn from_tokens(tokens: &[TokenId], max_owned: usize) -> Self {
-        // Small slices stay boxed; splits keep retained backing `<= 2x` (`< 4x` post-eviction).
-        if tokens.len() <= max_owned {
-            Self::Owned(Box::from(tokens), ParkingLotMutex::new(()))
-        } else {
-            Self::Shared(Arc::from(tokens), ParkingLotMutex::new(()))
-        }
-    }
-
-    fn as_slice(&self) -> &[TokenId] {
-        match self {
-            Self::Owned(b, _) => b,
-            Self::Shared(a, _) => a,
-        }
+fn token_buf(tokens: &[TokenId], max_owned: usize) -> TokenBuf {
+    // Small slices stay boxed; splits keep retained backing `<= 2x` (`< 4x` post-eviction).
+    if tokens.len() <= max_owned {
+        TokenBuf::Owned(Box::from(tokens), ParkingLotMutex::new(()))
+    } else {
+        TokenBuf::Shared(Arc::from(tokens), ParkingLotMutex::new(()))
     }
 }
 
@@ -238,7 +229,7 @@ impl Drop for Node {
 impl Node {
     fn new(tokens: &[TokenId], page_size: usize) -> Self {
         Self {
-            buf: TokenBuf::from_tokens(tokens, page_size.saturating_mul(4)),
+            buf: token_buf(tokens, page_size.saturating_mul(4)),
             version: AtomicU32::new(0),
             base: AtomicUsize::new(0),
             end: tokens.len(),
@@ -311,9 +302,16 @@ impl Node {
         self.end - self.base.load(Ordering::Acquire)
     }
 
+    fn buf_slice(&self) -> &[TokenId] {
+        match &self.buf {
+            TokenBuf::Owned(b, _) => b,
+            TokenBuf::Shared(a, _) => a,
+        }
+    }
+
     /// Caller must exclude splits via `write_lock` or the parent's child-map shard lock.
     fn tokens_slice(&self) -> &[TokenId] {
-        &self.buf.as_slice()[self.base.load(Ordering::Acquire)..self.end]
+        &self.buf_slice()[self.base.load(Ordering::Acquire)..self.end]
     }
 
     fn set_parent(&self, parent: &NodeRef, key: TokenPageKey) {
@@ -357,20 +355,16 @@ impl Node {
 
     fn touch_existing(&self, tenant: &TenantKey, stamp: Option<u64>, hit: u8) -> bool {
         let m = &self.tenant_last_access_time;
-        if let Some(ts) = stamp {
-            if m.get_mut(tenant).map(|mut s| *s = (*s).max(ts)).is_none() {
-                return false;
-            }
-            if let Some(Some(mut c)) = (ts & 0xF == 0).then(|| self.last_tenant.try_write()) {
-                *c = Some(TenantKey::clone(tenant));
-            }
-        } else if !m.contains_key(tenant) {
-            return false;
+        let ok = match stamp {
+            Some(ts) => m.get_mut(tenant).map(|mut s| *s = (*s).max(ts)).is_some(),
+            None => m.contains_key(tenant),
+        };
+        let refresh = ok && stamp.is_some_and(|ts| ts & 0xF == 0);
+        if let Some(Some(mut c)) = refresh.then(|| self.last_tenant.try_write()) {
+            *c = Some(TenantKey::clone(tenant));
         }
-        if hit != 0 {
-            self.hit_count.fetch_add(u64::from(hit), Ordering::Relaxed);
-        }
-        true
+        (ok && hit != 0).then(|| self.hit_count.fetch_add(1, Ordering::Relaxed));
+        ok
     }
 
     /// Returns true when this call newly attached the tenant: the atomic winner under concurrency,
@@ -710,13 +704,15 @@ impl TokenTree {
     fn attach_and_credit(&self, node: &Node, tenant: &TenantKey, ts: u64, hit: u8) {
         if !node.touch_existing(tenant, Some(ts), hit) {
             let _wguard = node.write_lock().lock();
-            if node.touch_tenant(tenant, ts, hit != 0) {
+            if node.touch_tenant(tenant, ts, self.eviction_policy == EvictionPolicy::Lfu) {
                 self.add_tenant_tokens(TenantKey::clone(tenant), node.token_len());
             }
         }
     }
 
     /// The caller owns root bookkeeping; each node is credited before removal can strip it.
+    /// `resume.0` is the offset `resume.1` resumes at and, in every case, the LFU threshold: a
+    /// node ending at or before it that already holds `tenant_id` is not counted again.
     fn insert_from(
         &self,
         mut resume: (usize, Option<Resume<'_>>),
@@ -802,8 +798,8 @@ impl TokenTree {
                         let new_remaining = &remaining[common_len..];
                         let mut new_branch: Option<NodeRef> = None;
                         if new_remaining.len() >= page_size {
-                            let new_page_key = page_key_of(new_remaining, page_size);
                             let new_node = Arc::new(Node::new(new_remaining, page_size));
+                            let new_page_key = page_key_of(new_remaining, page_size);
                             new_node.set_parent(&intermediate_node, new_page_key);
                             new_node.touch_tenant(&tenant_id, ts, track_lfu);
                             self.add_tenant_tokens(tenant_id.clone(), new_remaining.len());
@@ -850,17 +846,18 @@ impl TokenTree {
         page_size: usize,
     ) -> NodeRef {
         let _wguard = child.write_lock().lock();
-        let (ob, cb) = (child.base.load(Ordering::Relaxed), child.buf.as_slice());
-        let (sb, lock) = (ob + common_len, ParkingLotMutex::new(()));
-        let suffix_page_key = page_key_of(&cb[sb..child.end], page_size);
+        let (old_base, child_buf) = (child.base.load(Ordering::Relaxed), child.buf_slice());
+        let (suffix_base, lock) = (old_base + common_len, ParkingLotMutex::new(()));
+        let suffix_page_key = page_key_of(&child_buf[suffix_base..child.end], page_size);
         let tenant_map = child.tenant_last_access_time.clone();
         let last_tenant = child.last_tenant.read().clone();
+        let prefix = &child_buf[old_base..suffix_base];
         // Share a `Shared` `buf` at or past half capacity; copy tight otherwise.
         let (buf, base, end) = match &child.buf {
-            TokenBuf::Shared(a, _) if sb >= a.len() / 2 => {
-                (TokenBuf::Shared(Arc::clone(a), lock), ob, sb)
+            TokenBuf::Shared(a, _) if suffix_base >= a.len() / 2 => {
+                (TokenBuf::Shared(Arc::clone(a), lock), old_base, suffix_base)
             }
-            _ => (TokenBuf::from_tokens(&cb[ob..sb], page_size), 0, common_len),
+            _ => (token_buf(prefix, page_size), 0, common_len),
         };
         let intermediate_node = Arc::new(Node {
             buf,
@@ -886,7 +883,7 @@ impl TokenTree {
             .insert(suffix_page_key, Arc::clone(child));
         child.version.fetch_add(1, Ordering::Relaxed);
         fence(Ordering::Release);
-        child.base.store(sb, Ordering::Release);
+        child.base.store(suffix_base, Ordering::Release);
         child.set_parent(&intermediate_node, suffix_page_key);
         child.version.fetch_add(1, Ordering::Release);
         intermediate_node
@@ -951,7 +948,7 @@ impl TokenTree {
                         std::hint::spin_loop();
                         break 'probe MatchStep::Retry;
                     }
-                    let child_tokens = &child.buf.as_slice()[base..child.end];
+                    let child_tokens = &child.buf_slice()[base..child.end];
 
                     let match_len = common_page_prefix(remaining, child_tokens, page_size);
 
@@ -1161,7 +1158,7 @@ impl TokenTree {
                         std::hint::spin_loop();
                         break 'probe MatchStep::Retry;
                     }
-                    let child_tokens = &child.buf.as_slice()[base..child.end];
+                    let child_tokens = &child.buf_slice()[base..child.end];
                     let match_len = common_page_prefix(remaining, child_tokens, page_size);
 
                     if match_len == 0 {
@@ -1413,9 +1410,8 @@ impl TokenTree {
             return;
         }
 
-        let mut to_evict = current_count - max_tokens;
         let mut evicted = 0;
-        let (mut ps, mut st, mut np) = (current_count, 0, 1);
+        let (mut pass_start, mut stalled, mut passes) = (current_count, 0, 1);
 
         let mut leaves: Vec<(NodeRef, u64)> = Vec::new();
         self.collect_tenant_leaves(&self.root, tenant, &mut leaves);
@@ -1431,24 +1427,23 @@ impl TokenTree {
             heap.push(Reverse((priority, idx)));
         }
 
-        while evicted < to_evict {
-            let Some(Reverse((_, idx))) = heap.pop() else {
-                let end = self.tenant_token_size(tenant);
-                st = if end < ps { 0 } else { st + 1 };
-                let (mp, ms) = (Self::MAX_EVICTION_PASSES, Self::MAX_NON_SHRINKING_PASSES);
-                if end > max_tokens && np < mp && st < ms {
-                    (np, ps, to_evict) = (np + 1, end, evicted + (end - max_tokens));
+        while self.tenant_token_size(tenant) > max_tokens {
+            if heap.is_empty() {
+                leaf_data.clear();
+                let live = self.tenant_token_size(tenant);
+                (pass_start, stalled) = (live, if live < pass_start { 0 } else { stalled + 1 });
+                if passes < Self::MAX_EVICTION_PASSES && stalled < Self::MAX_NON_SHRINKING_PASSES {
+                    passes += 1;
                     self.collect_tenant_leaves(&self.root, tenant, &mut leaves);
-                }
-                if leaves.is_empty() {
-                    break;
                 }
                 for (n, ts) in leaves.drain(..) {
                     let p = self.compute_eviction_priority(&n, ts);
                     heap.push(Reverse((p, leaf_data.len())));
                     leaf_data.push(n);
                 }
-                continue;
+            }
+            let Some(Reverse((_, idx))) = heap.pop() else {
+                break;
             };
 
             let node = &leaf_data[idx];
@@ -1481,6 +1476,8 @@ impl TokenTree {
         tenant_id: &TenantId,
         result: &mut Vec<(NodeRef, u64)>,
     ) {
+        #[cfg(test)]
+        tests::before_collect_leaves_hook();
         let start = result.len();
         let mut stack = vec![Arc::clone(node)];
         while let Some(node) = stack.pop() {
@@ -1748,7 +1745,10 @@ impl TokenTree {
             self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
         }
         let mut passes = 1;
+        let (mut pass_start, mut stalled) = (expected_tokens, 0usize);
         loop {
+            #[cfg(test)]
+            tests::before_purge_pass_hook();
             let mut removed = 0;
             for node in nodes.iter().rev() {
                 if let n @ 1.. = self.remove_tenant_tokens(node, tenant_id.as_ref()) {
@@ -1757,7 +1757,10 @@ impl TokenTree {
                 }
             }
             self.sub_tenant_tokens(tenant_id, removed);
-            if passes == Self::PURGE_PASSES || self.tenant_token_size(tenant_id) == 0 {
+            let live = self.tenant_token_size(tenant_id);
+            (pass_start, stalled) = (live, if live < pass_start { 0 } else { stalled + 1 });
+            let done = live == 0 || passes == Self::MAX_EVICTION_PASSES;
+            if done || stalled == Self::MAX_NON_SHRINKING_PASSES {
                 break;
             }
             passes += 1;
@@ -1769,8 +1772,6 @@ impl TokenTree {
         }
         self.drop_count_at_zero(tenant_id);
     }
-
-    const PURGE_PASSES: usize = 3;
 
     /// Drops a tenant's count entry where it reads zero, and only there: an
     /// insert may have counted since the entry was last read.

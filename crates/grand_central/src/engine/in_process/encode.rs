@@ -385,11 +385,21 @@ impl EncodeLists<'_> {
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
             let stands = spec.engine().rows_stand_under(facts, laid);
-            let mut asked_under = 0;
+            let view = live.decode_kv(spec.engine(), decode_workers.len());
+            let measured = view.as_ref().map(|kv| RequestFacts {
+                decode_kv: Some(kv),
+                ..*facts
+            });
+            let facts = measured.as_ref().unwrap_or(facts);
+            let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
+            let prefill_prep = prefill_records.prepare_kept((workers, &live), (prefills, pk, true));
+            let decode_prep =
+                decode_records.prepare_kept((decode_workers, &live), (decodes, dk, true));
+            let (p, d) = (prefills.stamp_rows(), decodes.stamp_rows());
+            stamp(p, d, pair.classes, pair.admission);
             // Rows skip the worker objects only without a spread (several items, a prepared-input
             // encoder): the spread reads each encoder's count, which such rows lack.
             let live = live.rested_where(stands, |word| {
-                asked_under = word;
                 (items.keys.len() < 2 || !self.prepared_input)
                     && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
@@ -398,7 +408,6 @@ impl EncodeLists<'_> {
                     && decode_records.stands(decode_workers, word)
                     && records.stands(encode_workers, word)
             });
-            let (prefills, pool) = prefill_records.write_kept(workers, &live, prefills);
             let named;
             let [decode_live, encode_live] =
                 if verdicts.is_some() || prefill_key.is_some() || decode_key.is_some() {
@@ -410,23 +419,15 @@ impl EncodeLists<'_> {
                 } else {
                     [&live; 2]
                 };
-            let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
-            let view = decode_live.decode_kv(spec.engine(), decode_workers.len());
-            let measured = view.as_ref().map(|kv| RequestFacts {
-                decode_kv: Some(kv),
-                ..*facts
-            });
-            let facts = measured.as_ref().unwrap_or(facts);
-            stamp(prefills, decodes, pair.classes, pair.admission);
-            // The host's admission was asked between the word's read and this write: where a
-            // published state moved meanwhile, the encoders are read whole.
-            let moved;
-            let encode_live = if encode_live.stands_still(asked_under) {
-                encode_live
-            } else {
-                moved = encode_live.read_whole();
-                &moved
-            };
+            let (prefills, prefill_reported) =
+                prefill_records.finish_kept((workers, &live), prefills, prefill_prep, false);
+            let pool = prefill_records.facts(&live, prefill_reported);
+            let (decodes, _) = decode_records.finish_kept(
+                (decode_workers, decode_live),
+                decodes,
+                decode_prep,
+                false,
+            );
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
             let limit = |at: usize| {
                 let stated = encode_workers
