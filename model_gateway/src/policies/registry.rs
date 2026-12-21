@@ -4077,10 +4077,17 @@ mod tests {
             engine_on(&reg, spec);
             reg
         };
-        let single_ordered = |order: &str, metric: &str| {
+        let single_ordered = |order: &str, metric: &str, enforce: bool| {
             let mut queue = json!({ "size": 8, "timeout_ms": 1000, "order": order });
             if order != "fifo" {
                 queue["starvation_threshold_ms"] = json!(500);
+            }
+            let mut scheduler = json!({
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [queue]
+            });
+            if enforce {
+                scheduler["mode"] = json!("enforce");
             }
             json!({
                 "apiVersion": "smg.policy/v1",
@@ -4091,42 +4098,40 @@ mod tests {
                         "load_limits": {
                             "single": [{ "limit": 1, "metrics": [{ "name": metric }] }]
                         },
-                        "scheduler": {
-                            "mode": "enforce",
-                            "retry_after_s": { "min": 1, "max": 2 },
-                            "queues": [queue]
-                        }
+                        "scheduler": scheduler
                     }
                 },
                 "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "gate" }]
             })
         };
         let hinted = headers_with_tokens("1,2,3");
-        for (order, metric, wants) in [
-            ("smallest-first", "sent.requests", true),
-            ("first-fit", "sent.tokens", true),
-            ("best-fit", "sent.tokens", true),
-            ("fifo", "sent.tokens", true),
-            ("fifo", "sent.uncached_tokens", true),
-            ("fifo", "sent.requests", false),
-            ("tenant-fair", "sent.requests", false),
-            ("first-fit", "sent.requests", false),
-            ("best-fit", "sent.requests", false),
+        for (order, metric, enforce, wants) in [
+            ("smallest-first", "sent.requests", true, true),
+            ("smallest-first", "sent.requests", false, false),
+            ("smallest-first", "sent.tokens", false, true),
+            ("first-fit", "sent.tokens", true, true),
+            ("best-fit", "sent.tokens", true, true),
+            ("fifo", "sent.tokens", true, true),
+            ("fifo", "sent.uncached_tokens", true, true),
+            ("fifo", "sent.requests", true, false),
+            ("tenant-fair", "sent.requests", true, false),
+            ("first-fit", "sent.requests", true, false),
+            ("best-fit", "sent.requests", true, false),
         ] {
-            let reg = install(single_ordered(order, metric));
+            let reg = install(single_ordered(order, metric, enforce));
             assert_eq!(
                 reg.any_policy_needs_request_text(None),
                 wants,
-                "single {order} / {metric}"
+                "single {order} / {metric} enforce={enforce}"
             );
             assert_eq!(
                 reg.any_policy_needs_request_body(None),
                 wants,
-                "single body {order} / {metric}"
+                "single body {order} / {metric} enforce={enforce}"
             );
             assert!(
                 !reg.any_policy_needs_request_body(Some(&hinted)),
-                "hinted tokens stay streamed for {order} / {metric}"
+                "hinted tokens stay streamed for {order} / {metric} enforce={enforce}"
             );
         }
 
@@ -4196,10 +4201,74 @@ mod tests {
                 pair_queue("prefill", "sent.requests", "fifo"),
                 false,
             ),
+            (
+                "count-only smallest-first requests",
+                json!({
+                    "load_limits": {
+                        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{
+                            "size": 8,
+                            "timeout_ms": 1000,
+                            "starvation_threshold_ms": 500,
+                            "order": "smallest-first"
+                        }]
+                    }
+                }),
+                false,
+            ),
         ] {
             let reg = install(pair_admitted(admission));
             assert_eq!(reg.pair_needs_request_text(), wants, "pair {name}");
         }
+
+        let mixed = install(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "default": { "pick": "round-robin" } },
+            "admissions": {
+                "gate": pair_queue("single", "sent.requests", "smallest-first")
+            },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" }
+                },
+                { "match": { "model": "*" }, "profile": "default", "admission": "gate" }
+            ]
+        }));
+        assert!(mixed.any_policy_needs_request_text(None));
+        assert!(!mixed.pair_needs_request_text());
+
+        let conditional_pair = install(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "view": { "headers": ["x-tier"] },
+            "profiles": { "default": { "pick": "round-robin" } },
+            "admissions": {
+                "gate": pair_queue("prefill", "sent.requests", "smallest-first")
+            },
+            "bindings": [
+                {
+                    "match": {
+                        "model": "*",
+                        "header": { "name": "x-tier", "values": ["vip"] }
+                    },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" }
+                },
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "default", "decode": "default" },
+                    "admission": "gate"
+                }
+            ]
+        }));
+        assert!(conditional_pair.pair_needs_request_text());
     }
 
     #[test]

@@ -2509,10 +2509,17 @@ async fn read_whole_for(router: &Router, model: &str, content: &str) {
     read.expect("the answer to its end");
 }
 
-fn ordered_holding_spec(order: &str) -> PolicySpec {
+fn ordered_holding_spec(order: &str, enforce: bool) -> PolicySpec {
     let mut queue = json!({ "priority": 0, "size": 10, "timeout_ms": 60_000, "order": order });
     if order != "fifo" {
         queue["starvation_threshold_ms"] = json!(50_000);
+    }
+    let mut scheduler = json!({
+        "retry_after_s": { "min": 1, "max": 2 },
+        "queues": [queue]
+    });
+    if enforce {
+        scheduler["mode"] = json!("enforce");
     }
     let written = json!({
         "apiVersion": "smg.policy/v1",
@@ -2524,11 +2531,7 @@ fn ordered_holding_spec(order: &str) -> PolicySpec {
                 "load_limits": {
                     "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                 },
-                "scheduler": {
-                    "mode": "enforce",
-                    "retry_after_s": { "min": 1, "max": 2 },
-                    "queues": [queue]
-                }
+                "scheduler": scheduler
             }
         },
         "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
@@ -2575,17 +2578,21 @@ async fn recording_holding_worker() -> (String, Arc<parking_lot::Mutex<Vec<Strin
 #[tokio::test]
 async fn a_smallest_first_queue_buffers_plain_http_requests_while_unsized_orders_stream() {
     let (url, _seen, _let_go) = recording_holding_worker().await;
-    for (order, buffers) in [
-        ("smallest-first", true),
-        ("fifo", false),
-        ("tenant-fair", false),
-        ("first-fit", false),
-        ("best-fit", false),
+    for (order, enforce, buffers) in [
+        ("smallest-first", true, true),
+        ("smallest-first", false, false),
+        ("fifo", true, false),
+        ("tenant-fair", true, false),
+        ("first-fit", true, false),
+        ("best-fit", true, false),
     ] {
         let workers = vec![plain_worker(&url)];
         let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
         router.retry_config.max_retries = 1;
-        let engine = engine_under(&router.worker_registry, &ordered_holding_spec(order));
+        let engine = engine_under(
+            &router.worker_registry,
+            &ordered_holding_spec(order, enforce),
+        );
         router.policy_registry.set_engine(engine);
         tokio::task::yield_now().await;
 
@@ -2595,13 +2602,13 @@ async fn a_smallest_first_queue_buffers_plain_http_requests_while_unsized_orders
             router.route_streaming_request(streamed(&probe), "/v1/chat/completions", false),
         )
         .await;
-        assert_eq!(result.is_err(), buffers, "order={order}");
+        assert_eq!(result.is_err(), buffers, "order={order} enforce={enforce}");
         let expected = if buffers {
             r#"smg_router_request_body_path_total{path="buffered",reason="policy_needs_text"} 1"#
         } else {
             r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#
         };
-        assert_eq!(rows, [expected], "order={order}");
+        assert_eq!(rows, [expected], "order={order} enforce={enforce}");
     }
 }
 
@@ -2613,7 +2620,7 @@ async fn a_smallest_first_queue_dispatches_a_smaller_plain_http_chat_first() {
     router.retry_config.max_retries = 1;
     let engine = engine_under(
         &router.worker_registry,
-        &ordered_holding_spec("smallest-first"),
+        &ordered_holding_spec("smallest-first", true),
     );
     router.policy_registry.set_engine(engine);
     tokio::task::yield_now().await;
@@ -2804,7 +2811,7 @@ mod under_controller {
 
     #[tokio::test]
     async fn a_smallest_first_queue_under_a_controller_buffers_and_dispatches_smaller_first() {
-        let spec = ordered_holding_spec("smallest-first");
+        let spec = ordered_holding_spec("smallest-first", true);
         let pushed = spec.digest().expect("the spec's digest");
         let text = serde_json::to_string(&spec).expect("the spec's text");
         let case = |served: Served| async move {
@@ -2813,8 +2820,11 @@ mod under_controller {
             let (app, mut router) = gateway(served.address, 1).await;
             router.retry_config.max_retries = 1;
             let engine = app.policy_registry.engine().expect("the engine runs");
-            let in_force = || engine.spec().digest() == Some(pushed);
-            until("the controller's spec in force", in_force).await;
+            let in_force = || {
+                engine.spec().digest() == Some(pushed)
+                    && app.policy_registry.any_policy_needs_request_body(None)
+            };
+            until("the controller's spec and body policy in force", in_force).await;
 
             let probe = asking_for(MODEL, "probe");
             let (streamed_out, rows) = with_rows(

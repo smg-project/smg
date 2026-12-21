@@ -2107,7 +2107,7 @@ struct Admission {
 
 impl Admission {
     fn sizes_prompts(&self) -> bool {
-        self.hold.entries.by_size()
+        (self.hold.enforce && self.hold.entries.by_size())
             || self
                 .rules
                 .iter()
@@ -3471,12 +3471,16 @@ impl Engine {
         self.needs.loads |= loads;
         self.needs.prompt_size |= sizes;
         if sizes {
-            for (at, entry) in self.bindings.iter().enumerate() {
-                if u32::try_from(at).is_ok_and(|at| admitted.sizes_prompts_at(at)) {
-                    for phase in PHASES {
-                        if entry.covers(phase) {
-                            self.phase_needs[slot(phase)].prompt_size = true;
-                        }
+            for phase in PHASES {
+                for (at, entry) in (0_u32..).zip(&self.bindings) {
+                    if !entry.covers(phase) {
+                        continue;
+                    }
+                    if admitted.sizes_prompts_at(at) {
+                        self.phase_needs[slot(phase)].prompt_size = true;
+                    }
+                    if entry.binding.model == "*" && !self.asks_at(at) {
+                        break;
                     }
                 }
             }

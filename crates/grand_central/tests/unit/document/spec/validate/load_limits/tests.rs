@@ -706,6 +706,40 @@ fn a_smallest_first_queue_asks_for_prompt_size_while_unsized_orders_do_not() {
     let applied = AppliedSpec::validate_in(&unnamed, &catalog, &[]).expect("validates");
     assert!(!applied.needs().prompt_size);
     assert!(!applied.engine().needs_for_phase(Phase::Single).prompt_size);
+
+    for (name, limits, sized) in [
+        ("count-only request limit", sends(), false),
+        (
+            "count-only token limit",
+            json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] }),
+            true,
+        ),
+    ] {
+        let mut count_only = single();
+        count_only.generation = 1;
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": limits,
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{
+                    "size": 8,
+                    "timeout_ms": 1000,
+                    "starvation_threshold_ms": 500,
+                    "order": "smallest-first",
+                }],
+            },
+        }))
+        .expect("a well-formed admission");
+        count_only.admissions.insert("batch".to_owned(), admission);
+        count_only.bindings[0].admission = Some("batch".to_owned());
+        let applied = AppliedSpec::validate_in(&count_only, &catalog, &[]).expect("validates");
+        assert_eq!(applied.needs().prompt_size, sized, "{name}");
+        assert_eq!(
+            applied.engine().needs_for_phase(Phase::Single).prompt_size,
+            sized,
+            "{name} single phase"
+        );
+    }
 }
 
 #[test]
@@ -855,4 +889,82 @@ fn sized_admissions_set_prompt_size_for_each_covered_phase_alone() {
     assert!(engine.needs_for_phase(Phase::Decode).prompt_size);
     assert!(engine.needs_for_phase(Phase::Encode).prompt_size);
     assert!(!engine.needs_for_phase(Phase::Single).prompt_size);
+
+    let pair_ahead = validate_doc(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "pick": "round-robin" } },
+        "admissions": { "gate": queue_admission("single", "sent.requests", "smallest-first") },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+            },
+            { "match": { "model": "*" }, "profile": "p", "admission": "gate" },
+        ],
+    }));
+    let engine = pair_ahead.engine();
+    assert!(pair_ahead.needs().prompt_size);
+    assert!(engine.needs_for_phase(Phase::Single).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Prefill).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Decode).prompt_size);
+
+    let conditional_pair = validate_doc(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "headers": ["x-tier"] },
+        "profiles": { "p": { "pick": "round-robin" } },
+        "admissions": { "gate": queue_admission("prefill", "sent.requests", "smallest-first") },
+        "bindings": [
+            {
+                "match": {
+                    "model": "*",
+                    "header": { "name": "x-tier", "values": ["vip"] },
+                },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+            },
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+                "admission": "gate",
+            },
+        ],
+    }));
+    let engine = conditional_pair.engine();
+    assert!(conditional_pair.needs().prompt_size);
+    assert!(engine.needs_for_phase(Phase::Prefill).prompt_size);
+    assert!(engine.needs_for_phase(Phase::Decode).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Single).prompt_size);
+
+    let conditional_then_catchall = validate_doc(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "headers": ["x-tier"] },
+        "profiles": { "p": { "pick": "round-robin" } },
+        "admissions": { "gate": queue_admission("single", "sent.requests", "smallest-first") },
+        "bindings": [
+            {
+                "match": {
+                    "model": "*",
+                    "header": { "name": "x-tier", "values": ["vip"] },
+                },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+            },
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+            },
+            { "match": { "model": "*" }, "profile": "p", "admission": "gate" },
+        ],
+    }));
+    let engine = conditional_then_catchall.engine();
+    assert!(conditional_then_catchall.needs().prompt_size);
+    assert!(engine.needs_for_phase(Phase::Single).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Prefill).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Decode).prompt_size);
 }
