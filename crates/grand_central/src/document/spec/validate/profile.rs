@@ -395,16 +395,8 @@ fn picker_of(
                 mut params: serde_json::Map<String, serde_json::Value>,
                 sent: &mut SentSlot| {
         in_key_order(&mut params);
-        let picker = StageBuild::built(
-            &params,
-            settings,
-            sent,
-            from.reports,
-            from.signals,
-            build,
-            Picker::needs,
-        )
-        .map_err(|error| error.at(&path()))?;
+        let picker = StageBuild::built(&params, settings, sent, from.signals, build, Picker::needs)
+            .map_err(|error| error.at(&path()))?;
         let answers = picker.name();
         if answers != named {
             return Err(misnamed(path(), StageKind::Picker, named, answers));
@@ -564,16 +556,8 @@ fn filtered<'a>(
                 mut params: serde_json::Map<String, serde_json::Value>,
                 sent: &mut SentSlot| {
         in_key_order(&mut params);
-        let filter = StageBuild::built(
-            &params,
-            settings,
-            sent,
-            from.reports,
-            from.signals,
-            build,
-            Filter::needs,
-        )
-        .map_err(|error| error.at(&path()))?;
+        let filter = StageBuild::built(&params, settings, sent, from.signals, build, Filter::needs)
+            .map_err(|error| error.at(&path()))?;
         let answers = filter.name();
         if answers != name {
             return Err(misnamed(path(), StageKind::Filter, name, answers));
@@ -840,16 +824,9 @@ fn scored(
                 None => 1.0,
             };
             in_key_order(&mut params);
-            let scorer = StageBuild::built(
-                &params,
-                settings,
-                sent,
-                from.reports,
-                from.signals,
-                build,
-                Scorer::needs,
-            )
-            .map_err(|error| error.at(&at.0))?;
+            let scorer =
+                StageBuild::built(&params, settings, sent, from.signals, build, Scorer::needs)
+                    .map_err(|error| error.at(&at.0))?;
             let answers = scorer.name();
             if answers != name {
                 return Err(misnamed(at.0, StageKind::Scorer, name, answers));

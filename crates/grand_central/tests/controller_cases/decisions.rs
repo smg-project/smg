@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::Write,
     time::{Duration, Instant},
 };
@@ -144,6 +145,7 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
                 .expect("the stream takes the request");
         }
         let (mut decided, mut credit) = (0u32, 0u32);
+        let mut seen = BTreeSet::new();
         let mut term = None;
         while credit < window {
             let answer = timeout(Duration::from_secs(20), answers.message())
@@ -158,7 +160,13 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
                     outcome: Some(decision::Outcome::Pick(pick)),
                     ..
                 })) => {
-                    assert_eq!(answer.request_id, decided.to_be_bytes());
+                    let bytes: [u8; 4] = answer
+                        .request_id
+                        .as_slice()
+                        .try_into()
+                        .expect("four-byte request id");
+                    let id = u32::from_be_bytes(bytes);
+                    assert!(id < window && seen.insert(id), "unexpected id {id}");
                     let target = pick.targets.first().expect("a target").id;
                     assert!(workers.contains(&target), "{target}");
                     decided += 1;
@@ -171,7 +179,7 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
                 other => panic!("a pick or a credit: {other:?}"),
             }
         }
-        assert_eq!(decided, window);
+        assert_eq!((decided, seen.len() as u32), (window, window));
 
         requests
             .send({

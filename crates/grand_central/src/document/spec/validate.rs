@@ -36,10 +36,7 @@ use crate::{
         },
         view::MAX_LOAD_REPORT_AGE_MS,
     },
-    load::{
-        load_report_reader::LoadReportReader,
-        signals::{column_named, SignalColumn},
-    },
+    load::signals::{column_named, SignalColumn},
     stages::{
         cost_terms::{signal_named, CostTerm},
         registry::{Callers, PluginHold, StageKind, StageRegistry},
@@ -609,7 +606,6 @@ fn check_plugins<'a>(
 #[derive(Clone, Copy)]
 struct StageInputs<'a> {
     catalog: &'a StageRegistry,
-    reports: LoadReportReader,
     signals: &'a [SignalColumn],
     plugins: &'a BTreeMap<&'a str, NamedHold>,
 }
@@ -1674,7 +1670,6 @@ impl PolicySpec {
         let mut accounted = Vec::new();
         let from = StageInputs {
             catalog,
-            reports: LoadReportReader::new(None),
             signals: &signal_columns,
             plugins: &plugins,
         };

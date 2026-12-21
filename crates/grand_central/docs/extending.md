@@ -617,12 +617,11 @@ The gRPC benchmark times the same floor as `policy_grpc/native/<n>`.
 ### What a factory can ask
 
 A factory of the three `_with` calls takes a build context, `StageBuild`.
-It reads its parameters there, and it can ask three things more.
+It reads its parameters there, and it can ask two things more.
 
 | Call | What it hands |
 |---|---|
 | `build.dispatch_credit()` | The profile's tally of sends, a `DispatchCredit`. |
-| `build.load_report_reader()` | A reading of a row's load report, a `LoadReportReader`. |
 | `build.signal_column(name)` | The column of a signal the spec declares. [Named signals](#named-signals) covers it. |
 
 **The tally of sends.**
@@ -666,15 +665,6 @@ It reads its parameters there, and it can ask three things more.
 - `DispatchCreditPass::sends` hands the sends that have an entry of their own and no folded send.
 
 - A row with 49,152 folded sends folds no more: where it would fold, it lets go the oldest sends outside its folds, down to 8,192 of them.
-
-**The load report reader.**
-
-- A factory of any of the three `_with` calls can call `build.load_report_reader()`.
-
-- A scorer keeps the `LoadReportReader` value, opens one pass a decision with `pass(facts)` and asks `of(row)` for a row's report.
-  A filter calls `read(facts, row)` in `keep`.
-
-- It reads a row's report at any age: the report that a stage that reads `row.load` itself gets.
 
 ### Named signals
 
