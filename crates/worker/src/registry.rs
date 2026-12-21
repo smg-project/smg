@@ -2503,6 +2503,8 @@ impl<G: Generation> WorkerRegistry<G> {
         // Record origin before the worker becomes visible: a visible worker with no origin would be
         // treated as mesh-imported.
         self.worker_origins.insert(worker_id.clone(), origin);
+        // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
+        // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         #[cfg(test)]
