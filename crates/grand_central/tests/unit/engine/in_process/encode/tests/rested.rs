@@ -54,6 +54,87 @@ fn an_encoder_that_turns_not_ready_inside_the_admission_takes_no_item() {
 }
 
 #[test]
+fn a_prefill_or_decode_that_turns_not_ready_inside_the_admission_takes_no_encode_pair() {
+    let said = (&[of(1), of(1)][..], &[1, 1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    for preset in ["round_robin", "random", "passthrough", "power_of_two"] {
+        for pre_unready in [false, true] {
+            let mut host = rested(preset, [3, 3, 2]);
+            let mut placed = EncodePlaced::new();
+            if pre_unready {
+                host.worker(1, 0).set_status(WorkerStatus::NotReady);
+            } else {
+                let (_, prefill, _) = host.decide(said, &keys, None, &mut placed);
+                assert!(prefill.is_some(), "{preset}");
+            }
+            let turned = [
+                Arc::clone(host.worker(0, 0)),
+                Arc::clone(host.worker(0, 1)),
+                Arc::clone(host.worker(1, 0)),
+                Arc::clone(host.worker(1, 1)),
+            ];
+            TURNED.set(turned.to_vec());
+            let turns = |_| {
+                TURNED.with_borrow(|turned| {
+                    for worker in turned {
+                        worker.set_status(WorkerStatus::NotReady);
+                    }
+                });
+                true
+            };
+            host.gates = Gates(turns, |_| true);
+            for seed in 0..8 {
+                host.seed = seed;
+                for worker in &turned {
+                    worker.set_status(WorkerStatus::Ready);
+                }
+                if pre_unready {
+                    host.worker(1, 0).set_status(WorkerStatus::NotReady);
+                }
+                let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
+                assert_eq!(
+                    (prefill, decode_of(&decision), encoders.len()),
+                    (Some(2), Some(2), 1),
+                    "{preset}, pre_unready={pre_unready}, seed={seed}"
+                );
+            }
+            TURNED.take();
+        }
+    }
+}
+
+#[test]
+fn an_overloaded_decode_that_stalls_during_encode_admission_is_excluded() {
+    use smg_worker::runtime::StallReason;
+
+    let mut host = rested("least_load", [2, 2, 2]);
+    host.worker(1, 0).set_overloaded(true);
+    host.worker(1, 1).set_overloaded(true);
+    host.worker(1, 1).increment_load();
+    host.worker(1, 1).increment_load();
+    TURNED.set(vec![Arc::clone(host.worker(1, 0))]);
+    let stall_decode = |_| {
+        TURNED.with_borrow(|turned| {
+            for worker in turned {
+                worker.set_stall(Some(StallReason::Unreachable));
+            }
+        });
+        true
+    };
+    host.gates = Gates(|_| true, stall_decode);
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    let mut placed = EncodePlaced::new();
+    let (decision, _, encoders) = host.decide(said, &keys, None, &mut placed);
+    TURNED.take();
+    assert_eq!(
+        (decode_of(&decision), encoders.len()),
+        (Some(1), 1),
+        "overloaded decode that stalled during has_room must be excluded when overload lifts"
+    );
+}
+
+#[test]
 fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     for preset in PRESETS {
         let mut host = rested(preset, [2, 2, 2]);

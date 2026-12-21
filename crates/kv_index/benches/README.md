@@ -3,7 +3,7 @@
 | File | What it is |
 | --- | --- |
 | `throughput_bench.rs` | Criterion micro-benchmarks of the indexers (see its module doc). |
-| `match_insert.rs` | Criterion benchmarks of single operations: a store that extends a shared chain, a store that diverges from it, a lookup over a chain many workers hold; and of each of those two stores followed by the removal of the same blocks. |
+| `match_insert.rs` | Criterion benchmarks of single operations: a store that extends a shared chain, a store that diverges from it, a lookup over a chain many workers hold, and the gateway's lookup (`find_matches`) on that chain and on a fleet of 128 workers that the churn generator fills; and of each of those two stores followed by the removal of the same blocks. |
 | `churn.rs` | The churn bench: workers with block-LRU caches over a shared chain pool, as engines behave, with decode tails and restarts; records the index's shape over time and checks exactness against the reference indexer at every sample. |
 | `mooncake_replay.rs` | Open-loop replay of an indexer corpus (an exported Mooncake-style trace schedule) against this crate's indexers: `cargo bench -p kv-index --bench mooncake_replay -- --help`. |
 | `reads.rs` | Reads a second from 1 to 64 threads, and the percent of linear at each thread count: the event index's `find_matches` and the fused hit of both trees (see its module doc). Run it on idle cores, one CPU of a core for every thread: `taskset -c <cpus> cargo bench -p kv-index --bench reads`. |

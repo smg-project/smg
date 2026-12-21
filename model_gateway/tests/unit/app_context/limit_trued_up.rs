@@ -421,7 +421,7 @@ async fn generations_at(
     askers: Askers,
 ) -> Option<Answered> {
     tell_engine(&limiting, url);
-    let (app, _http) = gateway_reading_the_limit(&limiting, url).await;
+    let (app, _http) = Box::pin(gateway_reading_the_limit(&limiting, url)).await;
     let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> =
         Arc::new(llm_tokenizer::mock::MockTokenizer::new());
     let loaded = app

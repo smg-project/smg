@@ -1487,6 +1487,10 @@ impl Admitted {
         (guard, None, reopened)
     }
 
+    pub(crate) fn judge_in_flight_for(&self, worker: (WorkerId, u16)) -> bool {
+        self.judge_in_flight(worker, None)
+    }
+
     /// Returns whether any stale-cross revalidation cleared an overload mark and owed a wake.
     fn judge_in_flight(&self, worker: (WorkerId, u16), but: Option<&Arc<Since>>) -> bool {
         let mut reopened = false;

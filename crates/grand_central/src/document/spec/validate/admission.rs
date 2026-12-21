@@ -30,7 +30,7 @@ const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
     "`sent.in_flight`, under a host that does not count worker load";
 
 const IN_FLIGHT_ELSEWHERE: &str =
-    "a name this load limit takes: a load limit of the `single` role reads it";
+    "a name this load limit takes: a load limit of the `single` or `prefill` role reads it";
 
 const BOTH_ENDS: &str = "a range with both min and max";
 
@@ -482,6 +482,26 @@ fn check_hold(
         return Err(at.bad("size", 0, "a whole number from 1 to 65535"));
     }
     check_refusal(&scheduler.refusal, &at)?;
+    if admission.load_limits.get(SIDES[1]).is_some_and(|limits| {
+        limits
+            .iter()
+            .flat_map(|limit| &limit.metrics)
+            .any(|metric| metric.name == AdmissionLoadLimit::IN_FLIGHT)
+    }) {
+        for (index, queue) in scheduler.queues.iter().enumerate() {
+            let name = match queue.order {
+                Some(QueueOrder::FirstFit) => "first-fit",
+                Some(QueueOrder::BestFit) => "best-fit",
+                _ => continue,
+            };
+            let path = at.sub(&format!("queues[{index}]"));
+            return Err(path.bad(
+                "order",
+                name,
+                "an order supported with `prefill` `sent.in_flight` (not `first-fit` or `best-fit`)",
+            ));
+        }
+    }
     check_queues(scheduler, &at)
 }
 
@@ -699,7 +719,7 @@ fn check_load_limit(
                 return Err(at.bad("name", name, UNCACHED_ELSEWHERE));
             }
         } else if name == AdmissionLoadLimit::IN_FLIGHT {
-            if role == SIDES[0] {
+            if SIDES[..2].contains(&role) {
                 None
             } else {
                 return Err(at.bad("name", name, IN_FLIGHT_ELSEWHERE));
