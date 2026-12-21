@@ -709,6 +709,103 @@ async fn chat_tool_call_arguments_and_tool_choice_preserve_validated_json_envelo
     assert_eq!(err["error"]["code"], "tool_choice_requires_tools");
 }
 
+#[test]
+fn message_content_deserialize_covers_strings_parts_and_indexed_errors() {
+    use openai_protocol::chat::{ChatMessage, MessageContent};
+
+    let borrowed: MessageContent =
+        serde_json::from_str(r#""plain text""#).expect("borrowed string deserializes");
+    assert_eq!(borrowed, MessageContent::Text("plain text".to_string()));
+
+    let escaped: MessageContent =
+        serde_json::from_str(r#""line1\n\"line2\"""#).expect("escaped string deserializes");
+    assert_eq!(
+        escaped,
+        MessageContent::Text("line1\n\"line2\"".to_string())
+    );
+
+    let owned: MessageContent =
+        serde_json::from_value(json!("owned text")).expect("owned string deserializes");
+    assert_eq!(owned, MessageContent::Text("owned text".to_string()));
+
+    let empty: MessageContent = serde_json::from_str("[]").expect("empty array deserializes");
+    match empty {
+        MessageContent::Parts(parts) => {
+            assert!(parts.is_empty());
+            assert_eq!(parts.capacity(), 0);
+        }
+        MessageContent::Text(_) => panic!("expected empty parts"),
+    }
+
+    let multi: MessageContent = serde_json::from_str(
+        r#"[
+            {"type":"text","text":"hi"},
+            {"type":"image_url","image_url":{"url":"https://example.com/a.png","detail":"auto"}},
+            {"type":"vendor_part","payload":{"k":1}}
+        ]"#,
+    )
+    .expect("multi-part array deserializes");
+    assert!(matches!(multi, MessageContent::Parts(ref parts) if parts.len() == 3));
+
+    let assistant_null: ChatMessage =
+        serde_json::from_str(r#"{"role":"assistant","content":null}"#)
+            .expect("assistant null content deserializes");
+    assert!(matches!(
+        assistant_null,
+        ChatMessage::Assistant { content: None, .. }
+    ));
+
+    for bad in ["null", "true", "42", "-7", "1.5", "{}"] {
+        let err = serde_json::from_str::<MessageContent>(bad)
+            .expect_err("non-string non-array must fail")
+            .to_string();
+        assert!(
+            err.contains("expected a string or a list of content parts"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+
+    for malformed in [
+        r#"[{"type":"text","text":1e400}]"#,
+        r#"[{"type":"text","text":"\udc00"}]"#,
+        r#"[{"type":"text","text":"ok"}, 1e400]"#,
+    ] {
+        assert!(
+            serde_json::from_str::<MessageContent>(malformed).is_err(),
+            "malformed JSON must fail: {malformed}"
+        );
+    }
+
+    let dup_err = serde_json::from_str::<MessageContent>(
+        r#"[{"type":"text","text":"a"},{"type":"text","text":"x","text":"y"}]"#,
+    )
+    .expect_err("duplicate key inside part must fail")
+    .to_string();
+    assert!(
+        dup_err.starts_with("duplicate field `text`") && dup_err.contains(", in `content[1]`"),
+        "unexpected duplicate-field error: {dup_err}"
+    );
+
+    let scalar_err =
+        serde_json::from_str::<MessageContent>(r#"[{"type":"text","text":"ok"}, 123]"#)
+            .expect_err("non-object part must fail")
+            .to_string();
+    assert!(
+        scalar_err.contains(", in `content[1]`"),
+        "unexpected scalar-part error: {scalar_err}"
+    );
+
+    let missing_err = serde_json::from_str::<MessageContent>(
+        r#"[{"type":"image_url","image_url":{"detail":"high"}}]"#,
+    )
+    .expect_err("missing url field must fail")
+    .to_string();
+    assert!(
+        missing_err.starts_with("missing field `content[0].image_url.url`"),
+        "unexpected missing-field error: {missing_err}"
+    );
+}
+
 /// Custom `Deserialize` for `ChatCompletionRequest` reads all 52 known fields,
 /// wire defaults, explicit nulls, escaped keys, and unknown keys in `other`
 /// while preserving missing-field, duplicate-field, and non-map refusals.
@@ -998,4 +1095,388 @@ fn chat_completion_request_entry_check_preserves_refusal_paths() {
     let missing_model = reject(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
     assert_eq!(missing_model["error"]["code"], "missing_required_parameter");
     assert_eq!(missing_model["error"]["param"], "model");
+}
+
+#[test]
+fn chat_response_and_stream_direct_serialize_matches_wire_layout_and_roundtrips() {
+    use openai_protocol::{
+        chat::{
+            ChatChoice, ChatCompletionMessage, ChatCompletionResponse,
+            ChatCompletionStreamResponse, ChatMessageDelta, ChatStreamChoice,
+        },
+        common::{
+            ChatLogProbs, ChatLogProbsContent, FunctionCallDelta, FunctionCallResponse, ToolCall,
+            ToolCallDelta, TopLogProb, Usage,
+        },
+    };
+
+    let usage: Usage = serde_json::from_value(json!({
+        "prompt_tokens": 18,
+        "completion_tokens": 9,
+        "total_tokens": 27,
+        "prompt_tokens_details": {"cached_tokens": 0, "audio_tokens": 0},
+        "completion_tokens_details": {
+            "reasoning_tokens": 4,
+            "audio_tokens": 0,
+            "accepted_prediction_tokens": 0,
+            "rejected_prediction_tokens": 0
+        }
+    }))
+    .unwrap();
+    let logprobs = ChatLogProbs::Detailed {
+        content: Some(vec![ChatLogProbsContent {
+            token: "Hello".into(),
+            logprob: -0.25,
+            bytes: Some(vec![72, 101]),
+            top_logprobs: vec![TopLogProb {
+                token: "Hi".into(),
+                logprob: -1.5,
+                bytes: None,
+            }],
+        }]),
+        refusal: None,
+    };
+    let tool_calls = vec![ToolCall {
+        id: "call_1".into(),
+        tool_type: "function".into(),
+        function: FunctionCallResponse {
+            name: "weather".into(),
+            arguments: Some(r#"{"city":"Boston"}"#.into()),
+        },
+    }];
+    let tool_deltas = vec![ToolCallDelta {
+        index: 0,
+        id: Some("call_1".into()),
+        tool_type: Some("function".into()),
+        function: Some(FunctionCallDelta {
+            name: Some("weather".into()),
+            arguments: Some(r#"{"city":"Boston"}"#.into()),
+        }),
+    }];
+
+    // Minimal response: exact key order, null nullable fields, empty annotations, skipped None optionals.
+    let minimal = ChatCompletionResponse {
+        id: "chatcmpl-1".into(),
+        object: "chat.completion".into(),
+        created: 1_700_000_000,
+        model: "m".into(),
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ChatCompletionMessage {
+                role: "assistant".into(),
+                content: Some("Hello!".into()),
+                refusal: None,
+                annotations: vec![],
+                tool_calls: None,
+                reasoning_content: None,
+            },
+            logprobs: None,
+            finish_reason: Some("stop".into()),
+            matched_stop: None,
+            hidden_states: None,
+        }],
+        usage: None,
+        system_fingerprint: None,
+        service_tier: "default".into(),
+        prompt_text: None,
+    };
+    let min_json = serde_json::to_string(&minimal).unwrap();
+    assert_eq!(
+        min_json,
+        r#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Hello!","refusal":null,"annotations":[],"reasoning_content":null},"logprobs":null,"finish_reason":"stop"}],"service_tier":"default"}"#
+    );
+    assert_eq!(min_json.as_bytes(), serde_json::to_vec(&minimal).unwrap());
+    assert_eq!(
+        serde_json::to_value(&minimal).unwrap(),
+        serde_json::from_str::<Value>(&min_json).unwrap()
+    );
+
+    // Populated response with null content and every other optional field set + round-trip.
+    let mut populated = ChatCompletionResponse {
+        id: "chatcmpl-2".into(),
+        object: "chat.completion".into(),
+        created: 1_700_000_001,
+        model: "m".into(),
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ChatCompletionMessage {
+                role: "assistant".into(),
+                content: None,
+                refusal: Some("no".into()),
+                annotations: vec![json!({"k": "v"})],
+                tool_calls: Some(tool_calls),
+                reasoning_content: Some("think".into()),
+            },
+            logprobs: Some(logprobs.clone()),
+            finish_reason: Some("tool_calls".into()),
+            matched_stop: Some(json!("</s>")),
+            hidden_states: Some(vec![0.5, -0.25]),
+        }],
+        usage: Some(usage.clone()),
+        system_fingerprint: Some("fp_1".into()),
+        service_tier: "default".into(),
+        prompt_text: Some("<|user|>hi".into()),
+    };
+    let pop_json = serde_json::to_string(&populated).unwrap();
+    assert_eq!(pop_json.as_bytes(), serde_json::to_vec(&populated).unwrap());
+    let pop_rt: ChatCompletionResponse = serde_json::from_str(&pop_json).unwrap();
+    assert_eq!(serde_json::to_string(&pop_rt).unwrap(), pop_json);
+    assert_eq!(
+        serde_json::to_value(&populated).unwrap(),
+        serde_json::from_str::<Value>(&pop_json).unwrap()
+    );
+
+    populated.choices[0].message.content = Some("Full text".into());
+    let pop_all_json = serde_json::to_string(&populated).unwrap();
+    assert!(pop_all_json.contains(r#""content":"Full text""#));
+    let pop_all_rt: ChatCompletionResponse = serde_json::from_str(&pop_all_json).unwrap();
+    assert_eq!(serde_json::to_string(&pop_all_rt).unwrap(), pop_all_json);
+
+    // Stream chunks: empty choices + usage, minimal delta, and fully populated delta.
+    let final_chunk = ChatCompletionStreamResponse {
+        id: "chatcmpl-s0".into(),
+        object: "chat.completion.chunk".into(),
+        created: 1_700_000_000,
+        model: "m".into(),
+        system_fingerprint: Some("fp_1".into()),
+        prompt_text: Some("p".into()),
+        choices: vec![],
+        usage: Some(usage),
+    };
+    let fc_json = serde_json::to_string(&final_chunk).unwrap();
+    let fc_rt: ChatCompletionStreamResponse = serde_json::from_str(&fc_json).unwrap();
+    assert_eq!(serde_json::to_string(&fc_rt).unwrap(), fc_json);
+
+    let minimal_chunk = ChatCompletionStreamResponse {
+        id: "chatcmpl-smin".into(),
+        object: "chat.completion.chunk".into(),
+        created: 1_700_000_000,
+        model: "m".into(),
+        system_fingerprint: None,
+        prompt_text: None,
+        choices: vec![ChatStreamChoice {
+            index: 0,
+            delta: ChatMessageDelta {
+                role: None,
+                content: None,
+                tool_calls: None,
+                reasoning_content: None,
+            },
+            logprobs: None,
+            finish_reason: None,
+            matched_stop: None,
+        }],
+        usage: None,
+    };
+    let min_chunk_json = serde_json::to_string(&minimal_chunk).unwrap();
+    assert_eq!(
+        min_chunk_json,
+        r#"{"id":"chatcmpl-smin","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":null}]}"#
+    );
+    assert_eq!(
+        min_chunk_json.as_bytes(),
+        serde_json::to_vec(&minimal_chunk).unwrap()
+    );
+    let min_chunk_rt: ChatCompletionStreamResponse = serde_json::from_str(&min_chunk_json).unwrap();
+    assert_eq!(
+        serde_json::to_string(&min_chunk_rt).unwrap(),
+        min_chunk_json
+    );
+    assert_eq!(
+        serde_json::to_value(&minimal_chunk).unwrap(),
+        serde_json::from_str::<Value>(&min_chunk_json).unwrap()
+    );
+
+    let full_chunk = ChatCompletionStreamResponse {
+        id: "chatcmpl-s1".into(),
+        object: "chat.completion.chunk".into(),
+        created: 1_700_000_000,
+        model: "m".into(),
+        system_fingerprint: None,
+        prompt_text: None,
+        choices: vec![ChatStreamChoice {
+            index: 0,
+            delta: ChatMessageDelta {
+                role: Some("assistant".into()),
+                content: Some("Hello".into()),
+                tool_calls: Some(tool_deltas),
+                reasoning_content: Some("step".into()),
+            },
+            logprobs: Some(logprobs),
+            finish_reason: Some("stop".into()),
+            matched_stop: Some(json!(2)),
+        }],
+        usage: None,
+    };
+    let chunk_json = serde_json::to_string(&full_chunk).unwrap();
+    assert_eq!(
+        chunk_json.as_bytes(),
+        serde_json::to_vec(&full_chunk).unwrap()
+    );
+    let chunk_rt: ChatCompletionStreamResponse = serde_json::from_str(&chunk_json).unwrap();
+    assert_eq!(serde_json::to_string(&chunk_rt).unwrap(), chunk_json);
+    assert_eq!(
+        serde_json::to_value(&full_chunk).unwrap(),
+        serde_json::from_str::<Value>(&chunk_json).unwrap()
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn chat_message_direct_by_kind_matches_derived_across_all_roles_and_edges() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use openai_protocol::validated::ValidatedJson;
+    use tokio::runtime::Builder;
+
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let extract = |body: String| {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            req,
+            &(),
+        ))
+    };
+
+    let accepted = [
+        ("m", r#"{"role":"user","content":"hello"}"#),
+        ("m", r#"{"role":"user","content":"hello","name":"u1"}"#),
+        (
+            "m",
+            r#"{"role":"user","content":"hello","name":null,"tools":null}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"user","content":"hello","unknown":1,"unknown":2,"nested":{"a":[1,null]}}"#,
+        ),
+        ("m", r#"{"content":"role last","name":"u2","role":"user"}"#),
+        (
+            "m",
+            r#"{"\u0072ole":"\u0075ser","\u0063ontent":"escaped","\u006eame":"n"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"user","content":[{"type":"text","text":"part"}]}"#,
+        ),
+        ("m", r#"{"role":"system","content":"be brief"}"#),
+        ("m", r#"{"role":"system"}"#),
+        (
+            "m",
+            r#"{"role":"system","name":"sys","content":"x","tools":null}"#,
+        ),
+        (
+            "kimi-k3",
+            r#"{"role":"system","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#,
+        ),
+        (
+            "m",
+            r#"{"tools":7,"role":"system","content":"x","extra":true}"#,
+        ),
+        ("m", r#"{"role":"assistant"}"#),
+        (
+            "m",
+            r#"{"role":"assistant","content":"hi","refusal":null,"name":"a"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","content":null,"audio":{"id":"a1"},"function_call":{"name":"f","arguments":"{}"},"tools":{"k":1}}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","reasoning_content":"why","reasoning":"why"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","reasoning_content":"","reasoning":"why"}"#,
+        ),
+        (
+            "m",
+            r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}"#,
+        ),
+        ("m", r#"{"role":"tool","content":"ok","tool_call_id":"c1"}"#),
+        (
+            "m",
+            r#"{"tool_call_id":"c1","content":[{"type":"text","text":"p"}],"role":"tool","zz":1}"#,
+        ),
+        ("m", r#"["tool","result","c1"]"#),
+        ("m", r#"{"role":"function","name":"fn1","content":"res"}"#),
+        ("m", r#"{"role":"function","name":"fn1","content":null}"#),
+        ("m", r#"{"role":"function","name":"fn1"}"#),
+        ("m", r#"["function","text","f"]"#),
+        ("m", r#"{"role":"developer","content":"rules","name":"d"}"#),
+        (
+            "kimi-k3",
+            r#"{"role":"developer","content":"","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#,
+        ),
+        ("minimax-m3", r#"{"role":"root","content":"top"}"#),
+        (
+            "minimax-m3",
+            r#"{"role":"root","content":"top","name":"r","current_date":"2026-12-21","current_location":"NYC"}"#,
+        ),
+        (
+            "minimax-m3",
+            r#"{"role":"root","content":"top","current_date":123,"current_location":true}"#,
+        ),
+        ("minimax-m3", r#"["root","r","n"]"#),
+    ];
+
+    for (model, msg) in accepted {
+        let body = format!(r#"{{"model":"{model}","messages":[{msg}]}}"#);
+        let mut derived: ChatCompletionRequest = serde_json::from_str(&body).unwrap();
+        derived.normalize();
+        let direct = extract(body)
+            .unwrap_or_else(|_| panic!("direct read rejected {msg}"))
+            .0;
+        assert_eq!(
+            serde_json::to_value(&direct.messages).unwrap(),
+            serde_json::to_value(&derived.messages).unwrap(),
+            "direct vs derived mismatch for {msg}"
+        );
+    }
+
+    let refused = [
+        r#"{"role":"nobody","content":"x"}"#,
+        r#"{"content":"x","role":"nobody"}"#,
+        r#"{"content":"x"}"#,
+        "{}",
+        r#"{"role":1,"content":"x"}"#,
+        r#"{"role":null,"content":"x"}"#,
+        r#"{"role":"user"}"#,
+        r#"{"role":"user","content":5}"#,
+        r#"{"role":"user","content":"a","content":"b"}"#,
+        r#"{"role":"user","name":null,"name":null,"content":"a"}"#,
+        r#"{"role":"user","tools":null,"tools":null,"content":"a"}"#,
+        r#"{"role":"user","role":"user","content":"x"}"#,
+        r#"{"content":"x","role":"user","role":"user"}"#,
+        r#"{"role":"system","content":"a","content":"b"}"#,
+        r#"{"role":"system","name":null,"name":null}"#,
+        r#"{"role":"system","tools":null,"tools":null}"#,
+        r#"{"role":"developer"}"#,
+        r#"{"role":"developer","content":"a","content":"b"}"#,
+        r#"{"role":"assistant","reasoning":"a","reasoning_content":"b"}"#,
+        r#"{"role":"assistant","content":null,"content":null}"#,
+        r#"{"role":"tool","content":"x"}"#,
+        r#"{"role":"tool","tool_call_id":"c1"}"#,
+        r#"{"role":"tool","content":"a","content":"b","tool_call_id":"c1"}"#,
+        r#"{"role":"function","content":"x"}"#,
+        r#"{"role":"root"}"#,
+        r#"["user","x"]"#,
+        r#"["system","x"]"#,
+        r#"["assistant","x"]"#,
+        r#"["developer","x"]"#,
+        r#"["tool","only_one"]"#,
+        r#"["tool","a","b","extra"]"#,
+    ];
+
+    for msg in refused {
+        let body = format!(r#"{{"model":"m","messages":[{msg}]}}"#);
+        assert!(
+            serde_json::from_str::<ChatCompletionRequest>(&body).is_err(),
+            "derived unexpectedly accepted {msg}"
+        );
+        assert!(extract(body).is_err(), "direct unexpectedly accepted {msg}");
+    }
 }

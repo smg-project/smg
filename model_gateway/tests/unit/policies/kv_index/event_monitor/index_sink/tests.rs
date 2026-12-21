@@ -11,6 +11,7 @@ use super::{super::IndexHost, *};
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
 mod connection_reset;
+mod memory_reclaim;
 
 fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
     KvEventBatch {

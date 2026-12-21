@@ -12,7 +12,11 @@ async fn a_listed_pair_frees_the_tokens_of_its_decode_call_as_soon_as_they_count
         document.plans.pd_pair.decode = DecodePick::AfterPrefill;
         if kept {
             document.view.headers = vec!["x-talk".to_owned()];
-            let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+            document.view.routing_key = Some(
+                serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#)
+                    .expect("a routing key"),
+            );
+            let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
             document.set_rule(0, Some(rule.expect("a sessions rule")));
         }
         let engine = hosted(&document);

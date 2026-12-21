@@ -2972,6 +2972,45 @@ class TestGrandCentral:
         )
         assert keywords["grand_central_ca_cert_path"] == root
 
+    def test_controller_client_cert_and_key_default_parse_and_reach_native(self):
+        cert = "/etc/smg/controller/client.crt"
+        key = "/etc/smg/controller/client.key"
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_client_cert_path is None
+            assert args.grand_central_client_key_path is None
+        defaults = _rust_router_kwargs()
+        assert defaults["grand_central_client_cert_path"] is None
+        assert defaults["grand_central_client_key_path"] is None
+        parsed = parse_router_args(
+            [
+                "--grand-central-client-cert-path",
+                cert,
+                "--grand-central-client-key-path",
+                key,
+            ]
+        )
+        assert parsed.grand_central_client_cert_path == cert
+        assert parsed.grand_central_client_key_path == key
+        prefixed = _prefixed(
+            [
+                "--router-grand-central-client-cert-path",
+                cert,
+                "--router-grand-central-client-key-path",
+                key,
+            ]
+        )
+        assert prefixed.grand_central_client_cert_path == cert
+        assert prefixed.grand_central_client_key_path == key
+        keywords = _rust_router_kwargs(
+            grand_central="on",
+            grand_central_address="controller:30100",
+            grand_central_ca_cert_path="/etc/smg/controller/ca.crt",
+            grand_central_client_cert_path=cert,
+            grand_central_client_key_path=key,
+        )
+        assert keywords["grand_central_client_cert_path"] == cert
+        assert keywords["grand_central_client_key_path"] == key
+
     def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
         assert parse_router_args([]).policy is None
         assert _prefixed([]).policy is None
