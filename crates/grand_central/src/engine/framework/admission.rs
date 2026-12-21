@@ -1965,12 +1965,14 @@ type Workers = Arc<[Arc<dyn Worker>]>;
 /// Weak pool list with original positions and keys for the included workers.
 type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
 
+type ListKey = (usize, Option<(u64, u64)>);
+
 #[derive(Debug)]
 struct Known {
     admission: usize,
     model: Box<str>,
     load_limits: Arc<LoadLimits>,
-    lists: [Vec<Listed>; POOLS],
+    lists: [FxHashMap<ListKey, Listed>; POOLS],
     said: Box<[edges::Said]>,
 }
 
@@ -2544,7 +2546,7 @@ impl Admitted {
     pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,
-        pool: usize,
+        (pool, cut_id): (usize, (u64, u64)),
         (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
@@ -2596,14 +2598,11 @@ impl Admitted {
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
-        let listed = Arc::downgrade(workers);
-        let standing = &mut known.lists[pool];
-        if !standing
-            .iter()
-            .any(|(list, kept)| list.ptr_eq(&listed) && (keys.is_empty() || **kept == *keys))
-        {
-            standing.push((listed, keys));
-        }
+        let ptr = Arc::as_ptr(workers).cast::<()>() as usize;
+        let key = (ptr, (!keys.is_empty()).then_some(cut_id));
+        known.lists[pool]
+            .entry(key)
+            .or_insert_with(|| (Arc::downgrade(workers), keys));
         self.restated(&mut kept, Update::Join(loads), Some(deferred), clock, now)
     }
 
@@ -2783,12 +2782,12 @@ impl Admitted {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
-                let mut every = known.lists.iter().flatten();
+                let mut every = known.lists.iter().flat_map(FxHashMap::values);
                 let listed = every.any(|(list, _)| list.strong_count() != 0);
                 let unasked = !listed && known.load_limits.never_listed();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
-                    lists.retain(|(list, _)| list.strong_count() != 0);
-                    let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
+                    lists.retain(|_, (list, _)| list.strong_count() != 0);
+                    let keys = lists.values().flat_map(|(_, keys)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
@@ -2799,7 +2798,9 @@ impl Admitted {
                 let mut known = known.iter();
                 known.position(|known| Arc::ptr_eq(&known.load_limits, load_limits))
             };
-            let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
+            let lists = known
+                .iter()
+                .flat_map(|known| known.lists.iter().flat_map(FxHashMap::values));
             let alive: Vec<_> = lists
                 .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
                 .collect();

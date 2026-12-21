@@ -408,3 +408,36 @@ fn a_pair_of_a_binding_that_names_no_admission_goes_by_its_own_labels() {
     assert_eq!(load_limits_of(engine), [(2.0, 4.0, 1), (2.0, 4.0, 1)]);
     drop((short, long));
 }
+
+#[test]
+fn repeated_fresh_cells_over_shared_pool_arc_deduplicate_standing_lists() {
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    for labelled in [false, true] {
+        let base = admitting(stock("round_robin"), 1, load_limits.clone());
+        let doc = if labelled { gold(base) } else { base };
+        let engine = holding(&doc);
+        let list = tiers(&[true, false, true, false]);
+        let admitted = engine
+            .standing_spec()
+            .engine()
+            .admitted()
+            .expect("admission enabled");
+
+        for _ in 0..5 {
+            let fresh_cell = PublishedList::new(Arc::clone(&list));
+            let request = request(-100, 0, WorkerLists::Single(fresh_cell.lent()));
+            let _placement = engine.place(&request).expect("a placement");
+        }
+        assert_eq!(
+            admitted.standing_lists(0),
+            1,
+            "fresh cells over a shared pool Arc must deduplicate in O(1) (labelled={labelled})"
+        );
+        let expected_workers = if labelled { 2 } else { 4 };
+        assert_eq!(
+            load_limits_of(engine),
+            [(0.0, f64::from(expected_workers) * 2.0, expected_workers)]
+        );
+    }
+}

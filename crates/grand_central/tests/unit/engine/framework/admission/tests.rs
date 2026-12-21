@@ -67,20 +67,47 @@ impl Admitted {
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        listed: (&super::Workers, &[WorkerId], Option<&[u32]>),
+        (workers, ids, cut): (&super::Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
+        use std::hash::{Hash, Hasher};
+
         let mut deferred = super::DeferredDrops::default();
+        let cut_tag = cut.map_or(0, |places| {
+            let mut hasher = rustc_hash::FxHasher::default();
+            places.hash(&mut hasher);
+            hasher.finish().max(1)
+        });
+        let mut key_hasher = rustc_hash::FxHasher::default();
+        for (place, (worker, id)) in workers.iter().zip(ids).enumerate() {
+            if cut.is_none_or(|places| places.binary_search(&(place as u32)).is_ok()) {
+                (
+                    place as u32,
+                    *id,
+                    super::stated_rank(&worker.metadata().spec),
+                )
+                    .hash(&mut key_hasher);
+            }
+        }
         self.staffed_into(
             load_limits,
-            pool,
-            listed,
+            (pool, (cut_tag, key_hasher.finish())),
+            (workers, ids, cut),
             loads,
             (clock, now),
             &mut deferred,
         )
+    }
+
+    pub(crate) fn standing_lists(&self, pool: usize) -> usize {
+        self.kept
+            .lock()
+            .known
+            .iter()
+            .map(|known| known.lists[pool].len())
+            .sum()
     }
 
     pub(crate) fn untold_counts(&self) -> usize {
@@ -3218,8 +3245,25 @@ fn repeated_staffing_of_same_list_and_keys_deduplicates_standing_lists() {
     }
     assert_eq!(
         list_len(0),
-        2,
-        "empty cut over an already listed pool Arc must not add a redundant entry"
+        3,
+        "repeated empty cuts over a pool Arc must collapse into one entry"
+    );
+
+    let other_ids = [WorkerId(9901), WorkerId(9902)];
+    for _ in 0..3 {
+        room.admitted.staffed(
+            &room.load_limits,
+            0,
+            (&room.workers, &other_ids, None),
+            None,
+            &room.clock,
+            now,
+        );
+    }
+    assert_eq!(
+        list_len(0),
+        4,
+        "distinct worker IDs over the same pool Arc stay distinct without duplicating"
     );
 
     for _ in 0..3 {

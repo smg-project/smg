@@ -2255,47 +2255,47 @@ fn multi_card_join_prevents_single_model_fleet_sharing() {
     ));
 }
 
+thread_local! {
+    static FAULTY_ROUTING_PANIC_ONCE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Debug)]
+struct FaultyRouting(RoutingSnapshot);
+
+impl Generation for FaultyRouting {
+    fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+        assert!(
+            !FAULTY_ROUTING_PANIC_ONCE.replace(false),
+            "injected generation build failure"
+        );
+        Self(RoutingSnapshot::of(members))
+    }
+
+    fn of_single_model_fleet(
+        sole: &Arc<Self>,
+        _aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Arc<Self>> {
+        Some(Arc::clone(sole))
+    }
+
+    fn again(&self) -> Self {
+        Self(self.0.again())
+    }
+
+    fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+        self.0.members()
+    }
+}
+
 #[test]
 fn interrupted_index_mutation_disables_single_model_fleet_reuse_until_reconciled() {
-    thread_local! {
-        static PANIC_ONCE: Cell<bool> = const { Cell::new(false) };
-    }
-
-    #[derive(Debug)]
-    struct FaultyRouting(RoutingSnapshot);
-
-    impl Generation for FaultyRouting {
-        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
-            assert!(
-                !PANIC_ONCE.replace(false),
-                "injected generation build failure"
-            );
-            Self(RoutingSnapshot::of(members))
-        }
-
-        fn of_single_model_fleet(
-            sole: &Arc<Self>,
-            _aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
-        ) -> Option<Arc<Self>> {
-            Some(Arc::clone(sole))
-        }
-
-        fn again(&self) -> Self {
-            Self(self.0.again())
-        }
-
-        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
-            self.0.members()
-        }
-    }
-
     let registry = WorkerRegistry::<FaultyRouting>::new();
     let w1 = ready_worker("http://unwind-1:8000", "m");
     let id1 = registry.register(Arc::clone(&w1)).expect("register w1");
 
     // Unwinding G::of during same-model replace leaves w1 in model_index while workers holds w1_new.
     let w1_new = ready_worker("http://unwind-1:8000", "m");
-    PANIC_ONCE.set(true);
+    FAULTY_ROUTING_PANIC_ONCE.set(true);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         registry.replace(&id1, Arc::clone(&w1_new))
     }));
@@ -2332,7 +2332,7 @@ fn interrupted_index_mutation_disables_single_model_fleet_reuse_until_reconciled
 
     // Unwinding G::of during refresh_models shrink leaves stale several_models in model_index.
     assert!(registry.refresh_models(&w3, vec![ModelCard::new("m"), ModelCard::new("extra")]));
-    PANIC_ONCE.set(true);
+    FAULTY_ROUTING_PANIC_ONCE.set(true);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         registry.refresh_models(&w3, vec![ModelCard::new("m")])
     }));
@@ -2341,5 +2341,150 @@ fn interrupted_index_mutation_disables_single_model_fleet_reuse_until_reconciled
     assert!(
         !registry.global_generation().0.several_models(),
         "fleet must not share stale model_index generation after unwound refresh_models"
+    );
+}
+
+#[test]
+fn interrupted_card_refresh_preserves_fleet_members_arc_on_card_only_refreshes() {
+    let registry = WorkerRegistry::<FaultyRouting>::new();
+    let w1 = ready_worker("http://card-skew-1:8000", "m");
+    let id1 = registry.register(Arc::clone(&w1)).expect("register w1");
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m"), ModelCard::new("extra")]));
+
+    FAULTY_ROUTING_PANIC_ONCE.set(true);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.refresh_models(&w1, vec![ModelCard::new("m")])
+    }));
+    assert!(res.is_err(), "injected panic must unwind refresh_models");
+
+    let before = registry.global_generation();
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m"), ModelCard::new("other")]));
+    let after = registry.global_generation();
+    assert!(
+        Arc::ptr_eq(before.members(), after.members()),
+        "card-only refresh after an interrupted card refresh must preserve fleet members Arc"
+    );
+
+    let w1_new = ready_worker("http://card-skew-1:8000", "m");
+    FAULTY_ROUTING_PANIC_ONCE.set(true);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.replace(&id1, Arc::clone(&w1_new))
+    }));
+    assert!(res.is_err(), "injected panic must unwind replace");
+
+    assert!(registry.refresh_models(&w1_new, vec![ModelCard::new("m"), ModelCard::new("third")]));
+    let repaired = registry.global_generation();
+    assert!(
+        repaired.members().iter().any(|w| Arc::ptr_eq(w, &w1_new))
+            && !repaired.members().iter().any(|w| Arc::ptr_eq(w, &w1)),
+        "first publish after unwound replace must repair fleet members from workers"
+    );
+
+    assert!(registry.refresh_models(&w1_new, vec![ModelCard::new("m")]));
+    let after_second = registry.global_generation();
+    assert!(
+        Arc::ptr_eq(repaired.members(), after_second.members()),
+        "subsequent card-only refresh after fleet repair must preserve fleet members Arc"
+    );
+    assert_eq!(registry.model_count(), 1);
+    assert!(!after_second.0.several_models());
+    assert!(
+        !Arc::ptr_eq(
+            &registry.model_generation("m").expect("model m"),
+            &after_second
+        ),
+        "index_skewed must still disable model_index reuse until reconciled"
+    );
+}
+
+#[test]
+fn batched_empty_and_refill_reconciles_skewed_registry() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let registry = WorkerRegistry::<FaultyRouting>::new();
+    let w1 = ready_worker("http://batch-skew-1:8000", "m");
+    let id1 = registry.register(Arc::clone(&w1)).expect("register w1");
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m"), ModelCard::new("extra")]));
+
+    FAULTY_ROUTING_PANIC_ONCE.set(true);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.refresh_models(&w1, vec![ModelCard::new("m")])
+    }));
+    assert!(res.is_err(), "injected panic must unwind refresh_models");
+
+    let w2 = ready_worker("http://batch-skew-2:8000", "m");
+    let id2 = registry.batch_membership(2, || {
+        registry.remove(&id1).expect("remove w1 in batch");
+        registry
+            .register(Arc::clone(&w2))
+            .expect("register w2 in batch")
+    });
+    assert!(
+        Arc::ptr_eq(
+            &registry.model_generation("m").expect("model m after batch"),
+            &registry.global_generation()
+        ),
+        "batched empty-and-refill must clear index_skewed and resume single-model fleet sharing"
+    );
+
+    assert!(registry.refresh_models(&w2, vec![ModelCard::new("m"), ModelCard::new("extra")]));
+    FAULTY_ROUTING_PANIC_ONCE.set(true);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.refresh_models(&w2, vec![ModelCard::new("m")])
+    }));
+
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    registry.transition_test_hooks.lock().after_card_write = Some((reached, paused));
+    let w3 = ready_worker("http://batch-skew-3:8000", "m");
+    let id3 = thread::scope(|scope| {
+        let refresh = scope.spawn(|| {
+            registry.refresh_models(&w2, vec![ModelCard::new("m"), ModelCard::new("in-flight")])
+        });
+        at_pause
+            .recv_timeout(Duration::from_secs(10))
+            .expect("refresh paused");
+        let id3 = registry.batch_membership(2, || {
+            registry
+                .remove(&id2)
+                .expect("remove w2 while refresh in flight");
+            registry
+                .register(Arc::clone(&w3))
+                .expect("register w3 while refresh in flight")
+        });
+        assert!(
+            !Arc::ptr_eq(
+                &registry
+                    .model_generation("m")
+                    .expect("model m during in-flight"),
+                &registry.global_generation()
+            ),
+            "skew must not clear while a card refresh is still in flight"
+        );
+        resume.send(()).expect("resume refresh");
+        assert!(refresh.join().expect("refresh join"));
+        id3
+    });
+    assert!(
+        !Arc::ptr_eq(
+            &registry
+                .model_generation("m")
+                .expect("model m still skewed"),
+            &registry.global_generation()
+        ),
+        "skew must persist until maps are observed empty with cards_in_flight == 0"
+    );
+
+    let w4 = ready_worker("http://batch-skew-4:8000", "m");
+    registry.batch_membership(2, || {
+        registry.remove(&id3).expect("remove w3");
+        registry.register(Arc::clone(&w4)).expect("register w4");
+    });
+    assert!(
+        Arc::ptr_eq(
+            &registry.model_generation("m").expect("model m reconciled"),
+            &registry.global_generation()
+        ),
+        "batched empty-and-refill with no refresh in flight must resume sharing"
     );
 }

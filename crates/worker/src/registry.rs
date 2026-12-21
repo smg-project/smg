@@ -2536,9 +2536,11 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Record origin before the worker becomes visible: a visible worker with no origin would be
         // treated as mesh-imported.
+        self.clear_skew_if_empty(&mut update);
         let was_skewed = std::mem::replace(&mut update.index_skewed, true);
         self.worker_origins.insert(worker_id.clone(), origin);
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        update.changed = true;
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
         Metrics::worker_registered(worker.url());
@@ -2793,7 +2795,7 @@ impl<G: Generation> WorkerRegistry<G> {
         (sole.members().len() == member_count).then_some(sole)
     }
 
-    fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
+    fn clear_skew_if_empty(&self, update: &mut FleetUpdate) {
         if update.index_skewed
             && update.cards_in_flight == 0
             && self.workers.is_empty()
@@ -2801,38 +2803,37 @@ impl<G: Generation> WorkerRegistry<G> {
         {
             update.index_skewed = false;
         }
+    }
+
+    fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
+        self.clear_skew_if_empty(&mut update);
         // `shown` is not recomputed here: it may keep a model no worker shows any more but never
         // misses one, since every join adds to it and a card write sets `cards_changed`.
-        let sole = if update.cards_changed {
-            None
+        let sole = (!update.cards_changed)
+            .then(|| self.sole_model_generation(&update, self.workers.len()))
+            .flatten()
+            .filter(|sole| {
+                update.changed
+                    || Arc::ptr_eq(
+                        sole.members(),
+                        self.global_routing_snapshot.load().members(),
+                    )
+            });
+        let members = if let Some(sole) = &sole {
+            Arc::clone(sole.members())
+        } else if update.changed {
+            self.workers
+                .iter()
+                .map(|entry| Arc::clone(entry.value()))
+                .collect()
         } else {
-            self.sole_model_generation(&update, self.workers.len())
-                .filter(|sole| {
-                    update.changed
-                        || Arc::ptr_eq(
-                            sole.members(),
-                            self.global_routing_snapshot.load().members(),
-                        )
-                })
+            Arc::clone(self.global_routing_snapshot.load().members())
         };
-        let (sole, members) = if let Some(sole) = sole {
-            let members = Arc::clone(sole.members());
-            (Some(sole), members)
-        } else {
-            let members: Arc<[Arc<dyn Worker>]> = if update.changed || update.index_skewed {
-                self.workers
-                    .iter()
-                    .map(|entry| Arc::clone(entry.value()))
-                    .collect()
-            } else {
-                Arc::clone(self.global_routing_snapshot.load().members())
-            };
+        let sole = sole.or_else(|| {
             update.shown = models_shown_by(&members);
-            let sole = self
-                .sole_model_generation(&update, members.len())
-                .filter(|sole| update.changed || Arc::ptr_eq(sole.members(), &members));
-            (sole, members)
-        };
+            self.sole_model_generation(&update, members.len())
+                .filter(|sole| update.changed || Arc::ptr_eq(sole.members(), &members))
+        });
         let models = update.shown.len();
         // Raised before the swap and lowered after, so a reader that loads the fleet and then
         // `model_count` is never told fewer models than the fleet shows.
@@ -3725,11 +3726,14 @@ mod overload_edge {
             Option<Arc<dyn Worker>>,
             parking_lot::MutexGuard<'_, FleetUpdate>,
         ) {
-            let update = self.global_routing_update.lock();
+            let mut update = self.global_routing_update.lock();
             let left = match &entering {
                 Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
+            if entering.is_some() || left.is_some() {
+                update.changed = true;
+            }
             (left, update)
         }
     }
