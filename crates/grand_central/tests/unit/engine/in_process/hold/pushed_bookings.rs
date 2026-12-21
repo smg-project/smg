@@ -13,14 +13,17 @@ use super::*;
 use crate::{
     engine::{
         decision::Target,
-        framework::admission::{
-            at_the_in_flight_read,
-            booked::{tests::records, Key, FIRST},
-            Part,
+        framework::{
+            admission::{
+                at_the_in_flight_read,
+                booked::{self, tests::records, BookingKey, Key, FIRST},
+                Part,
+            },
+            Stated as IssuingStated,
         },
         records::{worker_id, DecisionClock},
     },
-    tracking::Placement,
+    tracking::{PlacedPair, Placement, Stated},
 };
 
 fn single_requests(limit: u32) -> Value {
@@ -994,5 +997,205 @@ async fn a_completion_told_under_a_replaced_document_wakes_a_new_generations_tic
         })
         .expect("woken gen 2 ticket places");
     drop((second, third));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_guard_ahead_acquired_while_in_flight_is_disabled_does_not_double_count_when_restored() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let single_req_spec = |generation: u64, limit: u32| {
+        AppliedSpec::validate_in(&single_spec(generation, limit), &catalog, &[]).expect("validates")
+    };
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(in_flight_spec(1, 2))));
+    let members = PublishedList::new(pool(1));
+    let first = place_now(engine, &members).expect("1/2 under gen 1");
+
+    engine
+        .apply(single_req_spec(2, 2))
+        .expect("applies gen 2 without sent.in_flight");
+    let ahead = first.guard_ahead(None);
+
+    engine
+        .apply(in_flight_spec(3, 2))
+        .expect("restores sent.in_flight in gen 3");
+    let second = place_now(engine, &members).expect(
+        "guard_ahead acquired while sent.in_flight was disabled must count once when restored",
+    );
+    let Err(Unplaced::Held(full)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("2 of 2 fills gen 3 limit");
+    };
+    engine.give_up(full, ReleaseReason::Abandoned);
+    drop(second);
+
+    drop(ahead);
+    let second_after_restore = place_now(engine, &members)
+        .expect("dropping paired ahead guard restores unsent unit without double-counting");
+    let Err(Unplaced::Held(full2)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("2 of 2 fills gen 3 limit after ahead guard restore");
+    };
+    engine.give_up(full2, ReleaseReason::Abandoned);
+    drop((second_after_restore, first));
+    assert_eq!(record_count(engine), 0);
+
+    let first_plain = place_now(engine, &members).expect("1/2 under gen 3");
+    engine
+        .apply(AppliedSpec::validate_in(&plain_spec(4), &catalog, &[]).expect("validates"))
+        .expect("applies gen 4 without admission");
+    let ahead_plain = first_plain.guard_ahead(None);
+    engine
+        .apply(in_flight_spec(5, 2))
+        .expect("restores sent.in_flight in gen 5");
+    let second_plain = place_now(engine, &members).expect(
+        "guard_ahead acquired under plain spec must count once when sent.in_flight returns",
+    );
+    let Err(Unplaced::Held(full3)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("2 of 2 fills gen 5 limit");
+    };
+    engine.give_up(full3, ReleaseReason::Abandoned);
+    drop((ahead_plain, first_plain, second_plain));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_prefill_unsent_ahead_acquired_while_in_flight_is_disabled_does_not_double_count_when_restored()
+{
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let pair_prefill = |generation: u64, metric: &str| {
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let limits = json!({
+            "prefill": [{ "limit": 2, "metrics": [{ "name": metric }] }],
+        });
+        let doc = holding(presets, generation, limits, 8);
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates")
+    };
+    let pair_engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(pair_prefill(1, "sent.in_flight"))));
+    let sides = single_pair_sides();
+    let place_pair = || pair_engine.place(&sides.request(false));
+    let placed_a = PlacedPair::by_engine(place_pair().expect("pair 1/2"), Stated::nothing())
+        .expect("pair answers");
+    let (worker_a, unsent_a, _) = placed_a.prefill.unsent();
+    let mut unsent_a = unsent_a.expect("prefill owes send");
+
+    pair_engine
+        .apply(pair_prefill(2, "sent.requests"))
+        .expect("applies gen 2 without sent.in_flight");
+    let prefill_ahead = unsent_a.ahead(worker_a, None);
+
+    pair_engine
+        .apply(pair_prefill(3, "sent.in_flight"))
+        .expect("restores sent.in_flight in gen 3");
+    let pair_b = place_pair().expect(
+        "Unsent::ahead acquired while sent.in_flight was disabled must count once when restored",
+    );
+    let Err(Unplaced::Held(pair_full)) = place_pair().map(|_| ()) else {
+        panic!("2 of 2 fills gen 3 prefill limit");
+    };
+    pair_engine.give_up(pair_full, ReleaseReason::Abandoned);
+    drop((prefill_ahead, unsent_a, placed_a.decode, pair_b));
+    assert_eq!(record_count(pair_engine), 0);
+}
+
+#[tokio::test]
+async fn a_captured_dispatch_conversion_wakes_a_ticket_after_a_concurrent_completion() {
+    struct CompleteBeforeConvert<F> {
+        key: BookingKey,
+        on_book: Cell<Option<F>>,
+    }
+    impl<F: FnOnce()> IssuingStated for CompleteBeforeConvert<F> {
+        fn holding(&self) -> u32 {
+            0
+        }
+        fn booked(&self) -> Option<BookingKey> {
+            if let Some(run) = self.on_book.take() {
+                run();
+            }
+            Some(self.key)
+        }
+    }
+
+    let engine = hosted(&single_spec(1, 2));
+    let members = PublishedList::new(pool(1));
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let outcome = decided(engine, &asks);
+    let lease = outcome.lease.expect("a lease").lease;
+    let target = *outcome
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("a target");
+    let key = (
+        lease.generation,
+        booked::booked(&outcome.decision, &lease).expect("gen 1 booking key"),
+    );
+    let replaced = engine.in_force();
+
+    engine
+        .apply(validated(&single_spec(2, 2)))
+        .expect("applies gen 2");
+    let mut b = place_now(engine, &members).expect("B fills 2/2 under gen 2");
+    b.sent(Side::Single);
+
+    let Err(Unplaced::Held(ticket_c)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("C must wait at 2/2");
+    };
+    let mut turn_c = pin!(engine.turn(ticket_c));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(turn_c.as_mut().poll(&mut cx).is_pending());
+
+    let stated = CompleteBeforeConvert {
+        key,
+        on_book: Cell::new(Some(move || {
+            b.ended(
+                Side::Single,
+                Outcome {
+                    served: target.id,
+                    ..Outcome::reported(200, TransportClass::Ok)
+                },
+            );
+            drop(b);
+        })),
+    };
+    replaced
+        .spec
+        .engine()
+        .dispatched_held(&lease, &target, Side::Single, 0, || true, stated);
+    engine.wake_owed(&replaced);
+
+    assert_eq!(
+        turn_c.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "equal-size captured dispatch conversion must rejudge newer owner and wake C without a sweep"
+    );
+    let c = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket_c),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("woken C places at 2/2");
+    let lent = HeldDecision {
+        decision: &outcome.decision,
+        lease: &lease,
+        index: 0,
+        target: &target,
+        decode: HeldDecode {
+            session: lease.session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: false,
+        },
+    };
+    let done = Outcome {
+        served: target.id,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    engine.told_in_line(&replaced, &lent, Said::Completed(done));
+    drop(c);
     assert_eq!(record_count(engine), 0);
 }

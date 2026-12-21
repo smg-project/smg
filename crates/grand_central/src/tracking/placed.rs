@@ -1187,7 +1187,12 @@ impl Unsent {
     pub fn ahead(&mut self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
         match self.0.as_deref_mut() {
             Some(Kept::Engine(engine)) => match engine.side.get_mut() {
-                SideSlot::Unsent(s) if s.reads_in_flight() || is_unobservable(worker.as_ref()) => {
+                SideSlot::Unsent(s)
+                    if s.reads_in_flight()
+                        || s.in_flight_booking_key()
+                            .is_some_and(|(door, (g, _))| door.pairs_in_flight(g))
+                        || is_unobservable(worker.as_ref()) =>
+                {
                     engine.ahead(worker, key)
                 }
                 slot => match slot.unleased_drop() {

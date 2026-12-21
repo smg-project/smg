@@ -661,8 +661,8 @@ impl Booking {
         if release_in_flight && member.load.live_worker.is_some() {
             member.load.add_unsent(-1);
             member.rejudged();
-            member.recheck_owner();
         }
+        member.recheck_owner();
         if memberships > 1 {
             beside(member);
         }
@@ -695,8 +695,8 @@ impl Booking {
         owner.went((self.part, left), (part, owner.left_of(part, held)));
         if drop_unsent {
             member.load.add_unsent(-1);
-            owner.rejudge_slot();
         }
+        owner.rejudge_slot();
         if memberships > 1 || owner.load_limits.generation > generation {
             beside(&owner);
         }
@@ -900,7 +900,7 @@ impl Slots {
     }
 }
 
-pub(in crate::engine) type KeptBookings = Vec<(u64, Arc<Bookings>)>;
+pub(in crate::engine) type KeptBookings = Vec<(u64, Arc<Bookings>, Weak<Admitted>)>;
 
 /// Retained booking tables, read without locks, and the slots every document's members share.
 /// Keeps holding documents' tables before their first booking and orphaned tables while
@@ -928,7 +928,20 @@ impl ActiveBookings {
         tests::looked_up();
         let kept = self.documents.load();
         let mut rows = kept.as_deref()?.iter().rev();
-        rows.find_map(|(g, t)| (*g == generation).then(|| Arc::clone(t)))
+        rows.find_map(|(g, t, _)| (*g == generation).then(|| Arc::clone(t)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn of_pinned(
+        &self,
+        generation: u64,
+    ) -> Option<(Arc<Bookings>, Option<Arc<Admitted>>)> {
+        #[cfg(test)]
+        tests::looked_up();
+        let kept = self.documents.load();
+        let mut rows = kept.as_deref()?.iter().rev();
+        rows.find_map(|(g, t, a)| (*g == generation).then(|| (Arc::clone(t), a.upgrade())))
     }
 }
 
@@ -1534,23 +1547,22 @@ impl Admitted {
     }
 
     pub(crate) fn pair_primary_guard<R>(
-        &self,
+        admitted: Option<&Self>,
+        active: Option<&ActiveBookings>,
         key: Option<BookingKey>,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
     ) -> (R, Option<super::AheadState>, bool) {
-        if !self.reads_in_flight {
-            return (make_guard(), None, false);
-        }
+        let judge = |worker, but| admitted.is_some_and(|a| a.judge_in_flight(worker, but));
         let other = key
-            .filter(|(g, _)| *g != self.generation)
-            .and_then(|(g, _)| self.active.get()?.of(g));
+            .filter(|(g, _)| admitted.is_none_or(|a| *g != a.generation))
+            .and_then(|(g, _)| active?.of_pinned(g));
         let table = key.and_then(|(g, k)| {
-            let own = (g == self.generation)
-                .then(|| self.bookings.get().map(Arc::as_ref))
-                .flatten();
-            Some((own.or(other.as_deref())?, k))
+            let own = admitted
+                .filter(|a| g == a.generation)
+                .and_then(|a| a.bookings.get().map(Arc::as_ref));
+            Some((own.or_else(|| other.as_ref().map(|(t, _)| &**t))?, k))
         });
         if let Some((table, key)) = table {
             let _defer = super::defer_in_flight_observers();
@@ -1584,7 +1596,7 @@ impl Admitted {
                         });
                         drop(kept);
                         drop(_defer);
-                        let reopened = self.judge_in_flight(worker, Some(&member));
+                        let reopened = judge(worker, Some(&member));
                         return (guard, state, reopened);
                     }
                     Some(super::UnsentInFlight::Ahead(state)) => {
@@ -1613,7 +1625,7 @@ impl Admitted {
                         }
                         drop(kept);
                         drop(_defer);
-                        let reopened = self.judge_in_flight(worker, took_unit.then_some(&member));
+                        let reopened = judge(worker, took_unit.then_some(&member));
                         return (guard, result_state, reopened);
                     }
                     Some(super::UnsentInFlight::Taken) => {}
@@ -1622,7 +1634,7 @@ impl Admitted {
             }
         }
         let guard = make_guard();
-        let reopened = target.is_some_and(|worker| self.judge_in_flight(worker, None));
+        let reopened = target.is_some_and(|worker| judge(worker, None));
         (guard, None, reopened)
     }
 

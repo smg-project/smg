@@ -764,6 +764,87 @@ fn a_release_whose_load_read_drops_the_last_spec_handle_does_not_deadlock() {
     assert_eq!(kept_documents(engine), 0);
 }
 
+#[test]
+fn a_retained_guard_pairing_whose_observer_drops_the_last_spec_handle_does_not_deadlock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use parking_lot::Mutex;
+    use smg_worker::runtime::WorkerLoadObserver;
+
+    #[derive(Debug)]
+    struct DropSpecOnIncrement {
+        spec: Mutex<Option<SpecHandle>>,
+        ran: Arc<AtomicBool>,
+    }
+    impl WorkerLoadObserver for DropSpecOnIncrement {
+        fn on_load_incremented(&self) {
+            if let Some(handle) = self.spec.lock().take() {
+                drop(handle);
+                self.ran.store(true, Ordering::SeqCst);
+            }
+        }
+        fn on_load_decremented(&self) {}
+    }
+
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = |generation: u64| {
+        let ll = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let document = holding(stock("round_robin"), generation, ll, 8);
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
+    };
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec(1))));
+    let list = pool(1);
+    let worker = Arc::clone(&list[0]);
+    let members = PublishedList::new(list);
+    let place = || {
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+            .map(crate::tracking::Placement::kept)
+    };
+    let first = place().expect("room");
+    let old = engine.spec();
+    let gone = Arc::downgrade(old.engine().admitted().expect("admission"));
+    engine.apply(spec(2)).expect("applies gen 2");
+    drop(place().expect("gen 2 drops thread-local ref to gen 1"));
+    assert_eq!(
+        gone.strong_count(),
+        1,
+        "old is the last ref to gen 1 Admitted"
+    );
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let _observer = worker
+        .runtime_state()
+        .expect("worker runtime")
+        .register_load_observer(Arc::new(DropSpecOnIncrement {
+            spec: Mutex::new(Some(old)),
+            ran: Arc::clone(&ran),
+        }));
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let pairing = thread::spawn(move || {
+        let ahead = first.guard_ahead(None);
+        done_tx
+            .send((ran.load(Ordering::SeqCst), gone.strong_count()))
+            .expect("test waits for pairing");
+        drop((ahead, first));
+    });
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(2)),
+        Ok((true, 0)),
+        "pairing a retained booking must drop the last old SpecHandle without deadlocking"
+    );
+    pairing.join().expect("pairing thread");
+    assert_eq!(worker.load(), 0);
+    engine.apply(spec(3)).expect("applies gen 3");
+    assert!(
+        engine.bookings_of(1).is_none(),
+        "gen 1 table collected after drop"
+    );
+}
+
 #[tokio::test]
 async fn a_dispatch_of_an_older_documents_lease_wakes_a_ticket_filed_under_a_late_mark() {
     let catalog = StageRegistry::builtin()

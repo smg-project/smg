@@ -24,7 +24,7 @@ pub(crate) fn lookups() -> u32 {
 fn tables_of(admitted: &Admitted) -> Vec<Arc<Bookings>> {
     if let Some(active) = admitted.active.get() {
         if let Some(kept) = active.documents.load().as_deref() {
-            return kept.iter().map(|(_, table)| Arc::clone(table)).collect();
+            return kept.iter().map(|(_, table, _)| Arc::clone(table)).collect();
         }
     }
     admitted
@@ -412,7 +412,13 @@ fn claim_does_not_upgrade_replaced_worker_under_slots_lock() {
         &clock,
         std::time::Instant::now(),
     );
-    let _keep_since = Arc::clone(&admitted1.senders.load()[&(id, 0)][0]);
+    let _keep_since = Arc::clone(
+        &admitted1
+            .senders
+            .load()
+            .get(&(id, 0))
+            .expect("gen 1 sender")[0],
+    );
     drop((list_a, admitted1, limits1));
     assert_eq!(Arc::strong_count(&worker_a), 1);
 

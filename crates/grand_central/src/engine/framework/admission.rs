@@ -583,6 +583,7 @@ pub(crate) struct LoadLimits {
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
+    /// `.1`: marked or waiting members, plus one per slot lost; only `!= 0` means anything.
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
     /// One plus all listed workers per pool, including uncounted ones. Zero before first use.
@@ -1013,6 +1014,7 @@ pub(super) struct Since {
     last_unobservable_in_flight: AtomicI64,
 }
 
+/// Current slot member and its `owes` handle so takeover marks the superseded document.
 type SlotOwner = (Weak<Since>, Weak<(AtomicBool, AtomicI32)>);
 
 /// Shared tallies for `(admission, model, pool, worker, rank)`; `owner` is a leaf lock.
@@ -2211,7 +2213,6 @@ pub(crate) struct Admitted {
     untold: Vec<(usize, Arc<DispatchCredit>)>,
     sized: bool,
     reads_sends: bool,
-    takes_ends: bool,
     reads_in_flight: bool,
     reads_window: bool,
     listed: ArcSwap<FxHashSet<WorkerId>>,
@@ -2228,6 +2229,7 @@ pub(crate) struct Admitted {
     first: OnceLock<FirstPass>,
     waits: (AtomicU64, AtomicU64),
     turning: Mutex<()>,
+    /// `.1`: marked or waiting members, plus one per slot lost; only `!= 0` means anything.
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
 }
@@ -2258,7 +2260,6 @@ impl Admitted {
             untold: Vec::new(),
             sized: false,
             reads_sends: false,
-            takes_ends: false,
             reads_in_flight: false,
             reads_window: false,
             listed: ArcSwap::default(),
@@ -2494,9 +2495,6 @@ impl Admitted {
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
         self.reads_sends |= rules.iter().any(LoadLimitRule::reads_sends);
-        self.takes_ends |= rules
-            .iter()
-            .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
         self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
         self.reads_window |= rules
             .iter()

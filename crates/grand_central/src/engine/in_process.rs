@@ -91,7 +91,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        admission::{booked, AheadState, FirstPass},
+        admission::{booked, Admitted, AheadState, FirstPass},
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
     },
@@ -721,7 +721,7 @@ impl InProcess {
         tests::run_keeping_admitted();
         let live = kept.as_deref().into_iter().flatten();
         let live = live
-            .filter(|(g, table)| {
+            .filter(|(g, table, _)| {
                 // Count > 1 means Admitted still owns its clone (or a reader holds one briefly).
                 let alive = Arc::strong_count(table) > 1;
                 let survives = !alive && table.has_bookings();
@@ -731,7 +731,13 @@ impl InProcess {
                 alive || survives
             })
             .cloned();
-        let added = admitted.map(|on| (document.spec.generation(), on.shared_bookings()));
+        let added = admitted.map(|on| {
+            (
+                document.spec.generation(),
+                on.shared_bookings(),
+                Arc::downgrade(on),
+            )
+        });
         let next: Vec<_> = live.chain(added).collect();
         drop(kept);
         active.keep(next);
@@ -859,6 +865,12 @@ impl InProcess {
         self.reads_in_flight.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub(crate) fn pairs_in_flight(&self, generation: u64) -> bool {
+        self.reads_in_flight.load(Ordering::Acquire)
+            || self.in_force().spec.generation() != generation
+    }
+
     pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
         let document = self.in_force();
         if document.ends_unleased == ends {
@@ -884,20 +896,28 @@ impl InProcess {
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
     ) -> (R, Option<AheadState>) {
-        if !self.reads_in_flight.load(Ordering::Acquire) {
+        if !self.reads_in_flight.load(Ordering::Acquire) && key.is_none() {
             return (make_guard(), None);
         }
         let document = self.in_force();
-        let Some(admitted) = document
+        let admitted = document
             .spec
             .engine()
             .admitted()
-            .filter(|admitted| admitted.reads_in_flight())
-        else {
+            .filter(|admitted| admitted.reads_in_flight());
+        if admitted.is_none()
+            && key.is_none_or(|(generation, _)| generation == document.spec.generation())
+        {
             return (make_guard(), None);
-        };
-        let (guard, state, reopened) =
-            admitted.pair_primary_guard(key, target, is_ahead, make_guard);
+        }
+        let (guard, state, reopened) = Admitted::pair_primary_guard(
+            admitted.map(|a| &**a),
+            self.bookings.get().map(Arc::as_ref),
+            key,
+            target,
+            is_ahead,
+            make_guard,
+        );
         if reopened {
             self.word_caught(|| self.wake_owed(&document));
         }
