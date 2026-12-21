@@ -156,14 +156,18 @@ fn under_an_accounting_time_a_prompt_under_one_block_names_nobody() {
 #[test]
 fn a_record_keyed_anew_counts_on_from_the_one_it_replaces() {
     let affinity = Affinity::default();
-    let old = affinity.record_of(MODEL, 8, 1, false, None);
+    let old = affinity
+        .record_of(MODEL, 8, 1, false, 1, None)
+        .expect("initial record");
     for worker in 1..=3 {
         affinity.forget(WorkerId(worker));
     }
     old.left_out.store(2, Ordering::Relaxed);
     drop(old);
     let boundaries = [2 * BLOCK, 4 * BLOCK];
-    let anew = affinity.record_of(MODEL, 8, 1, false, Some(&boundaries[..]));
+    let anew = affinity
+        .record_of(MODEL, 8, 1, false, 2, Some(&boundaries[..]))
+        .expect("rekeyed record");
     let leaves = anew.left.load(Ordering::Relaxed);
     assert_eq!(
         leaves, 5,
@@ -173,7 +177,9 @@ fn a_record_keyed_anew_counts_on_from_the_one_it_replaces() {
     anew.left_out.store(1, Ordering::Relaxed);
     drop(anew);
     let moved = [BLOCK, 3 * BLOCK];
-    let again = affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+    let again = affinity
+        .record_of(MODEL, 8, 1, false, 3, Some(&moved[..]))
+        .expect("second rekeyed record");
     let leaves = again.left.load(Ordering::Relaxed);
     assert_eq!(
         leaves, 7,

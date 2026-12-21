@@ -474,7 +474,10 @@ fn rekeying_invalidates_replaced_record_before_membership_clears_flush_epochs() 
                 });
                 bed.affinity.forget_prefixes(&[bed.ids[0]]);
                 let moved = [2 * BLOCK, 4 * BLOCK];
-                let new_record = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+                let new_record = bed
+                    .affinity
+                    .record_of(MODEL, 8, 1, false, 2, Some(&moved[..]))
+                    .expect("replacement record");
                 let old_left = old.left.load(Ordering::Acquire);
                 let new_left = new_record.left.load(Ordering::Acquire);
                 assert!(
@@ -497,6 +500,10 @@ fn rekeying_invalidates_replaced_record_before_membership_clears_flush_epochs() 
                     bed.holders(&asked, NOW).is_empty(),
                     "clearing flush epochs must not revive flushed queued write on replaced record"
                 );
+                with_buffers(|buffers| {
+                    buffers.waiting.write_on(tick_of(NOW));
+                    assert!(buffers.waiting.writes.is_empty());
+                });
                 bed.decide(&request(&trigger, 7, NOW), Some(3));
             })
             .join()
@@ -598,14 +605,18 @@ fn rekeyed_cached_table_does_not_route_to_flushed_worker() {
     let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     bed.decide(&request(&asked, 7, NOW), Some(0));
     assert_eq!(bed.holders(&asked, NOW), [(0, 0, 4)]);
-    let _ = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+    let newer = bed
+        .affinity
+        .record_of(MODEL, 8, 1, false, 2, Some(&moved[..]))
+        .expect("rekeyed record");
     bed.affinity.forget_prefixes(&[bed.ids[0]]);
     assert!(
         bed.holders(&asked, NOW).is_empty(),
         "cached table referencing a retired record must not serve flushed worker"
     );
     bed.decide(&request(&asked, 7, NOW), Some(1));
-    assert_eq!(bed.holders(&asked, NOW), [(1, 0, 4)]);
+    assert!(bed.holders(&asked, NOW).is_empty());
+    assert!(!newer.retired());
 
     // Concurrent readers falling back to the standing table while rebuilding also bypass it.
     let (affinity, _, _) = hosted(false);
@@ -615,7 +626,9 @@ fn rekeyed_cached_table_does_not_route_to_flushed_worker() {
         let records = bed.affinity.records.lock();
         Arc::clone(records.get(MODEL).expect("the model's record"))
     };
-    let _ = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+    let _ = bed
+        .affinity
+        .record_of(MODEL, 8, 1, false, 2, Some(&moved[..]));
     bed.affinity.forget_prefixes(&[bed.ids[0]]);
     bed.pool.reading.store(true, Ordering::Release);
     assert!(
@@ -640,11 +653,187 @@ fn rekeyed_cached_table_does_not_route_to_flushed_worker() {
         held(&bed.column(&facts, Phase::Prefill).0),
         [(0, 4), (0, 0), (0, 0), (0, 0)]
     );
-    let _ = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+    let _ = bed
+        .affinity
+        .record_of(MODEL, 8, 1, false, 2, Some(&moved[..]));
     bed.affinity.forget_prefixes(&[bed.ids[0]]);
     assert_eq!(
         held(&bed.column(&facts, Phase::Prefill).0),
         [(0, 0); 4],
         "cached pair table referencing a retired record must not serve flushed worker"
+    );
+}
+
+#[test]
+fn delayed_old_generation_lookup_preserves_newer_generation_holder() {
+    use crate::document::spec::{IndexKind, IndexSpec};
+
+    let hashed_gen = |generation: u64, boundaries: &[u32], pair: bool| {
+        let mut doc = if pair {
+            PolicySpec::pair_presets("cache_aware", "cache_aware").expect("pair presets")
+        } else {
+            PolicySpec::preset("cache_aware").expect("preset")
+        };
+        doc.generation = generation;
+        doc.view.boundaries = boundaries.to_vec();
+        doc.index.insert(
+            "*".into(),
+            IndexSpec {
+                kind: IndexKind::Hash,
+                ..IndexSpec::default()
+            },
+        );
+        AppliedSpec::validate(&doc).expect("valid hash spec")
+    };
+
+    let asked = prompt(15_000, 4);
+    let b1 = [BLOCK, 3 * BLOCK];
+    let b2 = [2 * BLOCK, 4 * BLOCK];
+    let (affinity, _, _) = hosted(false);
+    let (workers, ids) = pool(4);
+    let run = |pool: &PoolAffinity, spec: &AppliedSpec, now: u64, target: Option<u32>| {
+        let mut named = None;
+        let decision = decide(
+            &affinity,
+            pool,
+            spec,
+            &workers,
+            &ids,
+            &mut request(&asked, 7, now),
+            None,
+            |_| None,
+            || None,
+            |_| true,
+            |facts| {
+                named = facts.named.map(Named::of);
+                match target {
+                    Some(pos) => picked(pos, ids[pos as usize]),
+                    None => shed(),
+                }
+            },
+        );
+        assert_eq!(decision.pick().is_some(), target.is_some());
+        named.expect("rows named").holders
+    };
+
+    let (spec1, spec2) = (hashed_gen(1, &b1, false), hashed_gen(2, &b2, false));
+    let (old_pool, new_pool, cold_old_pool) = (
+        PoolAffinity::default(),
+        PoolAffinity::default(),
+        PoolAffinity::default(),
+    );
+    assert!(run(&old_pool, &spec1, NOW, Some(0)).is_empty());
+    assert_eq!(run(&old_pool, &spec1, NOW, None), [(0, 0, 3)]);
+    assert!(run(&new_pool, &spec2, NOW, Some(1)).is_empty());
+    assert_eq!(run(&new_pool, &spec2, NOW, None), [(1, 0, 4)]);
+
+    assert!(
+        run(&old_pool, &spec1, NOW, None).is_empty(),
+        "superseded fresh table must bypass prediction"
+    );
+    assert_eq!(
+        run(&new_pool, &spec2, NOW, None),
+        [(1, 0, 4)],
+        "delayed old-generation lookup must not discard newer generation holder"
+    );
+    assert!(run(&old_pool, &spec1, NOW, Some(2)).is_empty());
+    assert!(run(&old_pool, &spec1, NOW + 2 * SECOND, None).is_empty());
+    assert!(run(&cold_old_pool, &spec1, NOW, None).is_empty());
+    assert_eq!(
+        run(&new_pool, &spec2, NOW, None),
+        [(1, 0, 4)],
+        "expired or cold old-generation requests must not discard newer generation holder"
+    );
+
+    let (pair_affinity, _, _) = hosted(false);
+    let (pair_old, pair_new) = (hashed_gen(1, &b1, true), hashed_gen(2, &b2, true));
+    let (pair_old_pool, pair_new_pool) = (PoolAffinity::default(), PoolAffinity::default());
+    let fill = |pool: &PoolAffinity, spec: &AppliedSpec| {
+        let mut filled = Column::default();
+        let facts = request(&asked, 7, NOW);
+        let read = column(
+            &pair_affinity,
+            pool,
+            spec,
+            &workers,
+            &ids,
+            Phase::Prefill,
+            &facts,
+            &mut filled,
+        );
+        (filled.entries, read)
+    };
+    let (col, read) = fill(&pair_old_pool, &pair_old);
+    record_by_column(
+        &pair_old_pool,
+        Phase::Prefill,
+        &request(&asked, 7, NOW),
+        read.expect("gen 1 pair record"),
+        &col,
+        ids[0],
+    );
+    let (col, read) = fill(&pair_new_pool, &pair_new);
+    record_by_column(
+        &pair_new_pool,
+        Phase::Prefill,
+        &request(&asked, 7, NOW),
+        read.expect("gen 2 pair record"),
+        &col,
+        ids[1],
+    );
+    assert_eq!(
+        held(&fill(&pair_new_pool, &pair_new).0),
+        [(0, 0), (0, 4), (0, 0), (0, 0)]
+    );
+    let (stale_col, stale_read) = fill(&pair_old_pool, &pair_old);
+    assert_eq!(held(&stale_col), [(0, 0); 4]);
+    assert!(stale_read.is_none());
+    assert_eq!(
+        held(&fill(&pair_new_pool, &pair_new).0),
+        [(0, 0), (0, 4), (0, 0), (0, 0)],
+        "delayed old-generation pair lookup must not discard newer generation holder"
+    );
+
+    let (rb_affinity, _, _) = hosted(false);
+    let (rb_g1, rb_g2, rb_g3) = (
+        hashed_gen(1, &b1, false),
+        hashed_gen(2, &b2, false),
+        hashed_gen(3, &b1, false),
+    );
+    let (rb_p1, rb_p2, rb_p3) = (
+        PoolAffinity::default(),
+        PoolAffinity::default(),
+        PoolAffinity::default(),
+    );
+    let run_rb = |pool: &PoolAffinity, spec: &AppliedSpec, target: Option<u32>| {
+        let mut named = None;
+        decide(
+            &rb_affinity,
+            pool,
+            spec,
+            &workers,
+            &ids,
+            &mut request(&asked, 7, NOW),
+            None,
+            |_| None,
+            || None,
+            |_| true,
+            |facts| {
+                named = facts.named.map(Named::of);
+                match target {
+                    Some(pos) => picked(pos, ids[pos as usize]),
+                    None => shed(),
+                }
+            },
+        );
+        named.expect("rows named").holders
+    };
+    assert!(run_rb(&rb_p1, &rb_g1, Some(0)).is_empty());
+    assert_eq!(run_rb(&rb_p3, &rb_g3, None), [(0, 0, 3)]);
+    assert!(run_rb(&rb_p2, &rb_g2, None).is_empty());
+    assert_eq!(
+        run_rb(&rb_p3, &rb_g3, None),
+        [(0, 0, 3)],
+        "delayed intermediate generation must not replace record kept by newer generation"
     );
 }

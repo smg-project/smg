@@ -590,18 +590,23 @@ impl Affinity {
         max_size: u64,
         size: u32,
         behind: bool,
+        generation: u64,
         boundaries: Option<&[u32]>,
-    ) -> Arc<PrefixRecord> {
+    ) -> Option<Arc<PrefixRecord>> {
         let bound = |size: u32| {
             let bound = (max_size / u64::from(size.max(1))).max(1);
             usize::try_from(bound).unwrap_or(usize::MAX)
         };
         let (record, gone) = {
             let mut records = self.records.lock();
-            let kept = records
-                .get(model)
-                .filter(|record| record.boundaries.as_deref() == boundaries)
-                .map(Arc::clone);
+            let kept = match records.get(model) {
+                Some(kept) if generation < kept.generation.load(Ordering::Relaxed) => return None,
+                Some(kept) if kept.boundaries.as_deref() == boundaries => {
+                    kept.generation.store(generation, Ordering::Relaxed);
+                    Some(Arc::clone(kept))
+                }
+                _ => None,
+            };
             let (record, gone) = if let Some(record) = kept {
                 (record, None)
             } else {
@@ -613,7 +618,13 @@ impl Affinity {
                 self.count_gone(gone.iter());
                 let left = self.left_past.load(Ordering::Relaxed);
                 let flushes = Arc::clone(&self.flushes);
-                let record = Arc::new(PrefixRecord::new(bound(size), left, flushes, boundaries));
+                let record = Arc::new(PrefixRecord::new(
+                    bound(size),
+                    left,
+                    generation,
+                    flushes,
+                    boundaries,
+                ));
                 records.insert(model.into(), Arc::clone(&record));
                 (record, gone)
             };
@@ -625,7 +636,7 @@ impl Affinity {
         // Outside the map's mutex: the old record's drop, and the write lock a changed bound takes.
         drop(gone);
         record.hold(size, behind, bound);
-        record
+        Some(record)
     }
 }
 
@@ -641,6 +652,7 @@ struct PrefixRecord {
     flushes: Arc<FlushEpochs>,
     left_out: AtomicU64,
     taken: AtomicU64,
+    generation: AtomicU64,
 }
 
 /// `ALONE` (`u32::MAX`) reads sent prefixes only; `EVENTS` (0) also reads cache events untimed; any
@@ -764,7 +776,13 @@ impl PrefixRecord {
     const SLICE: usize = 16;
     const SWEEP: usize = 64;
 
-    fn new(bound: usize, left: u64, flushes: Arc<FlushEpochs>, boundaries: Option<&[u32]>) -> Self {
+    fn new(
+        bound: usize,
+        left: u64,
+        generation: u64,
+        flushes: Arc<FlushEpochs>,
+        boundaries: Option<&[u32]>,
+    ) -> Self {
         let flushed_at = flushes.epoch.load(Ordering::Acquire);
         Self {
             predictor: RwLock::new(PrefixPredictor::new(bound)),
@@ -781,6 +799,7 @@ impl PrefixRecord {
             flushes,
             left_out: AtomicU64::new(0),
             taken: AtomicU64::new(0),
+            generation: AtomicU64::new(generation),
         }
     }
 
@@ -1237,14 +1256,14 @@ impl Table {
             let size = size.unwrap_or_else(|| spec.block_size()).max(1);
             let behind = named != registered;
             let boundaries: Option<Box<[u32]>> = hash.then(|| spec.boundaries().into());
-            let record = affinity.record_of(
+            table.record = affinity.record_of(
                 named,
                 settings.max_size,
                 size,
                 behind,
+                spec.generation(),
                 boundaries.as_deref(),
             );
-            table.record = Some(record);
             // An accounting time is read only under a tree index whose model index holds a block:
             // the classic policy books a dispatch only there.
             let timed = !hash && table.holds;
@@ -1254,7 +1273,7 @@ impl Table {
                 table.side_reader = Reader::of(alone, within, timed);
                 table.side_lent = !hash;
             }
-            table.names = boundaries.is_some() || table.reader.timed();
+            table.names = table.record.is_some() && (boundaries.is_some() || table.reader.timed());
             table.boundaries = boundaries;
             let whole = !LATER && cap == 0 && !hash;
             table.column_lent = whole && engine.reads_sent_for(model, phase);
