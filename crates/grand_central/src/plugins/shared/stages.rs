@@ -267,7 +267,7 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
                 None => {
                     let failure = self.failure();
                     if failure == Failure::Closed && !self.soft {
-                        note_closed_failure();
+                        note_closed_failure(self.bound.name());
                     }
                     failure == Failure::Open
                 }
@@ -297,7 +297,7 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
                 None => {
                     if self.failure() == Failure::Closed {
                         if !self.soft {
-                            note_closed_failure();
+                            note_closed_failure(self.bound.name());
                         }
                         kept.clear();
                     }

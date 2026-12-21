@@ -533,7 +533,7 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
     );
     assert_eq!(open_asks.get(), 3);
     assert_eq!(classes.opened(), [1]);
-    assert_eq!(classes.overloaded(), [0, 2]);
+    assert_eq!(classes.overloaded(), [0]);
     assert!(
         !classes.can_widen(),
         "overloaded class seen before an open encoder of the same class cannot widen"
@@ -555,7 +555,7 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
     );
     assert_eq!(open_asks.get(), 2);
     assert_eq!(classes.opened(), [0]);
-    assert_eq!(classes.overloaded(), [1]);
+    assert!(classes.overloaded().is_empty());
     assert!(!classes.can_widen());
 
     let far_encoders = [encoder(0, true), encoder(1, false)];
@@ -589,4 +589,100 @@ fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads()
         !classes.can_widen(),
         "stale far_over must not survive next read"
     );
+}
+
+#[test]
+fn sparse_overloaded_peers_sharing_open_class_avoid_duplicate_entries_and_scans() {
+    use crate::engine::view::{Candidate, Role, WorkerId};
+
+    let encoder = |at: u32, overloaded: bool| {
+        let mut row = Candidate::ready(at, WorkerId(u64::from(at) + 1), Role::Encode);
+        row.health.overloaded = overloaded;
+        row
+    };
+    let fact = |class: u32| EncoderFacts {
+        class,
+        handoff: EncodeHandoff::Push,
+        references: false,
+    };
+
+    let peers = 64u32;
+    let mut classes = EncoderClasses::default();
+    let encoders: Vec<_> = (0..=peers).map(|at| encoder(at, at > 0)).collect();
+    let facts: Vec<_> = (0..=peers).map(|_| fact(u32::MAX)).collect();
+    let any = classes.read(
+        &encoders,
+        &facts,
+        None,
+        |_, _, _| true,
+        |row| !row.health.overloaded,
+        true,
+    );
+    assert!(any);
+    assert!(!classes.can_widen());
+    assert_eq!(classes.opened(), [0]);
+    assert!(
+        classes.far_over.is_empty(),
+        "sparse overloaded peers sharing an open class must not push N entries into far_over"
+    );
+    assert_eq!(classes.far_open, [u32::MAX]);
+    assert!(
+        classes.overloaded().is_empty(),
+        "already-open sparse class is not queued for widening"
+    );
+
+    let reverse: Vec<_> = (0..=peers).map(|at| encoder(at, at < peers)).collect();
+    classes.read(
+        &reverse,
+        &facts,
+        None,
+        |_, _, _| true,
+        |row| !row.health.overloaded,
+        true,
+    );
+    assert!(!classes.can_widen());
+    assert_eq!(classes.opened(), [peers]);
+    assert!(
+        classes.far_over.is_empty(),
+        "sparse overloaded peers seen before an open peer must not populate far_over in read"
+    );
+    assert_eq!(classes.far_open, [u32::MAX]);
+
+    let disjoint_facts: Vec<_> = (0..=peers)
+        .map(|at| fact(if at == 0 { u32::MAX } else { u32::MAX - 1 }))
+        .collect();
+    classes.read(
+        &encoders,
+        &disjoint_facts,
+        None,
+        |_, _, _| true,
+        |row| !row.health.overloaded,
+        true,
+    );
+    assert!(classes.can_widen());
+    assert!(classes.far_over.is_empty());
+    assert!(classes.widen_overloaded(&encoders, |_| true));
+    assert_eq!(
+        classes.far_over,
+        [u32::MAX - 1],
+        "widen_overloaded deduplicates sparse overloaded classes"
+    );
+    assert!(classes.serves_widened(u32::MAX));
+    assert!(classes.serves_widened(u32::MAX - 1));
+    assert_eq!(classes.overloaded().len(), peers as usize);
+
+    let all_over: Vec<_> = (0..peers).map(|at| encoder(at, true)).collect();
+    let all_facts: Vec<_> = (0..peers).map(|_| fact(u32::MAX)).collect();
+    classes.read(
+        &all_over,
+        &all_facts,
+        None,
+        |_, _, _| true,
+        |row| !row.health.overloaded,
+        true,
+    );
+    assert!(!classes.any_open());
+    assert!(classes.read_lifted(&all_over, |_| true));
+    assert_eq!(classes.opened().len(), peers as usize);
+    assert_eq!(classes.far_open, [u32::MAX]);
 }

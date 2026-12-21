@@ -286,33 +286,24 @@ impl Admitted {
     }
 }
 
-#[derive(Debug, Default)]
-struct SavedBufs(Vec<u32>, Vec<u32>, Vec<u32>);
-
-impl SavedBufs {
-    fn swap(&mut self, scratch: &mut Scratch, places: &mut Vec<u32>) {
-        std::mem::swap(&mut self.0, &mut scratch.classes);
-        std::mem::swap(&mut self.1, &mut scratch.firsts);
-        std::mem::swap(&mut self.2, places);
-    }
-}
-
-fn is_terminal_shed(refused: &Shed, liveness_full: bool, closed: bool) -> bool {
-    closed
-        || refused.reason == ShedReason::PolicyDeclined
-        || refused.emptied_by == TARGET_WORKER
-        || (refused.emptied_by == HasCapacity.name() && !liveness_full)
+fn swap_saved(saved: &mut [Vec<u32>; 3], scratch: &mut Scratch, places: &mut Vec<u32>) {
+    std::mem::swap(&mut saved[0], &mut scratch.classes);
+    std::mem::swap(&mut saved[1], &mut scratch.firsts);
+    std::mem::swap(&mut saved[2], places);
 }
 
 /// First-pass trigger: whether a narrow-pass shed starts the overloaded-encoder retry.
-fn starts_retry(refused: &Shed, liveness_full: bool, closed: bool) -> bool {
-    !is_terminal_shed(refused, liveness_full, closed)
+fn starts_retry(refused: &Shed, scratch: &Scratch) -> bool {
+    scratch.closed_failure.is_none()
+        && refused.reason != ShedReason::PolicyDeclined
+        && refused.emptied_by != TARGET_WORKER
+        && (refused.emptied_by != HasCapacity.name() || scratch.liveness_full)
 }
 
 /// Widened-pass restore: whether a widened shed restores the first pass's stalled result;
 /// declines, target misses, fail-closed plugin failures and healthy capacity waits stand.
-fn restores_first(refused: &Shed, liveness_full: bool, closed: bool) -> bool {
-    !is_terminal_shed(refused, liveness_full, closed)
+fn restores_first(refused: &Shed, scratch: &Scratch) -> bool {
+    starts_retry(refused, scratch)
 }
 
 #[derive(Debug, Default)]
@@ -326,7 +317,7 @@ pub(super) struct EncodeScratch {
     bounded: Vec<u32>,
     among: Vec<u32>,
     pair_under: Option<[bool; 2]>,
-    saved: SavedBufs,
+    saved: [Vec<u32>; 3],
 }
 
 #[cfg(feature = "in-process")]
@@ -818,9 +809,7 @@ impl Engine {
                     *room = turned_away(ShedReason::Saturated, stage, bare);
                     return;
                 }
-                let opened = side
-                    .encoders
-                    .read_lifted(encode.encoders, encode.facts, open_lifted);
+                let opened = side.encoders.read_lifted(encode.encoders, open_lifted);
                 if !opened {
                     *room = gap(encode_gap(&encode, &wanted, any_member));
                     return;
@@ -892,12 +881,12 @@ impl Engine {
         let (oc, mut cx, mut decode_cx) = (cx, cx, decode_cx);
         let (prefill_held, decode_held);
         let (mut widened, mut prefill_narrowed) = (false, !every_prefill);
-        let widen = |enc: &mut EncoderClasses| {
-            enc.widen_overloaded(encode.encoders, encode.facts, open_lifted)
-        };
+        let widen = |enc: &mut EncoderClasses| enc.widen_overloaded(encode.encoders, open_lifted);
         let admit_widened = |enc: &EncoderClasses, prefill_places: &mut Vec<u32>| {
-            let classes = encode.prefill_classes;
-            let narrowed = !classes.iter().all(|&c| enc.serves_widened(c));
+            let narrowed = !encode
+                .prefill_classes
+                .iter()
+                .all(|&c| enc.serves_widened(c));
             if narrowed {
                 let serves = |at: u32| enc.serves_widened(class_of(at as usize));
                 admitted_places(prefill_places, pools.prefills.len(), oc.places, serves)?;
@@ -952,19 +941,15 @@ impl Engine {
         side.pair_under = Some([prefill_narrowed, !every_decode]);
         let may_widen = lift && !widened && side.encoders.can_widen();
         scratch.want_overload_pair = may_widen;
-        if may_widen {
-            super::CLOSED_FAILURE.set(false);
-        }
         self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
         scratch.want_overload_pair = false;
-        let closed = may_widen && super::CLOSED_FAILURE.replace(false);
         // A `has-capacity` shed waits for a slot unless it came from the liveness tier
         // (`Scratch::liveness_full`): a stalled pair is not worth the wait.
         let retries = may_widen
             && !scratch.overload_pair
             && match &*room {
                 Decision::Pick(pick) => pick.trace.lifted == LiftedVeto::Liveness,
-                Decision::Shed(r) => starts_retry(r, scratch.liveness_full, closed),
+                Decision::Shed(r) => starts_retry(r, scratch),
                 Decision::Queue(_) => false,
             };
         if retries && widen(&mut side.encoders) {
@@ -987,32 +972,21 @@ impl Engine {
                 side.pair_under,
             );
             if keep_first && !first_claimed {
-                side.saved.swap(scratch, &mut side.prefill_places);
+                swap_saved(&mut side.saved, scratch, &mut side.prefill_places);
             }
-            let widened_closed =
-                if let Some(narrowed) = admit_widened(&side.encoders, &mut side.prefill_places) {
-                    widened = true;
-                    let places = narrowed
-                        .then_some(side.prefill_places.as_slice())
-                        .or(oc.places);
-                    let retry_cx = Constraints { places, ..*oc };
-                    side.pair_under = Some([narrowed, !every_decode]);
-                    super::CLOSED_FAILURE.set(false);
-                    self.decide_pair_into(facts, pool, pools, &retry_cx, decode_cx, scratch, room);
-                    super::CLOSED_FAILURE.replace(false)
-                } else {
-                    scratch.shed_over = None;
-                    scratch.liveness_full = false;
-                    side.pair_under = None;
-                    *room = gap(PLACES);
-                    false
-                };
-            if keep_first
-                && matches!(
-                    &*room,
-                    Decision::Shed(r) if restores_first(r, scratch.liveness_full, widened_closed)
-                )
-            {
+            if let Some(narrowed) = admit_widened(&side.encoders, &mut side.prefill_places) {
+                widened = true;
+                let places = narrowed.then_some(&*side.prefill_places).or(oc.places);
+                let retry_cx = Constraints { places, ..*oc };
+                side.pair_under = Some([narrowed, !every_decode]);
+                self.decide_pair_into(facts, pool, pools, &retry_cx, decode_cx, scratch, room);
+            } else {
+                scratch.shed_over = None;
+                scratch.closed_failure = None;
+                side.pair_under = None;
+                *room = gap(PLACES);
+            }
+            if keep_first && matches!(&*room, Decision::Shed(r) if restores_first(r, scratch)) {
                 widened = false;
                 if first_claimed {
                     let holds = |at: u32| side.encoders.open().holds(class_of(at as usize));
@@ -1023,7 +997,8 @@ impl Engine {
                     self.decide_pair_into(facts, pool, pools, &held, decode_cx, scratch, room);
                 } else {
                     *room = first;
-                    side.saved.swap(scratch, &mut side.prefill_places);
+                    scratch.closed_failure = None;
+                    swap_saved(&mut side.saved, scratch, &mut side.prefill_places);
                     #[cfg(feature = "in-process")]
                     if let Some(turns) = turns {
                         scratch.set_pair_turns(turns);

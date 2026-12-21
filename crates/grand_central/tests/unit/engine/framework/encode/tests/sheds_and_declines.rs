@@ -1,4 +1,10 @@
 use super::*;
+#[cfg(any(feature = "wasm", feature = "controller"))]
+use crate::{
+    plugins::shared::{BoundPlugin, Failure, Fallback, PluginFilter},
+    stages::registry::StageRegistry,
+    tracking::lease::{EventSet, Membership, Outcome, ReleaseReason, Signal},
+};
 
 fn encode_profile(engine: &Engine) -> Option<u16> {
     let mut names = engine
@@ -1239,118 +1245,115 @@ fn restoring_first_pick_reuses_scratch_without_rerunning_pair_decision() {
 }
 
 #[cfg(any(feature = "wasm", feature = "controller"))]
+#[derive(Debug)]
+struct FailsFromScope {
+    fail_from: AtomicU32,
+    opens: AtomicU32,
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+impl FailsFromScope {
+    fn new(fail_from: u32) -> Arc<Self> {
+        Arc::new(Self {
+            fail_from: AtomicU32::new(fail_from),
+            opens: AtomicU32::new(0),
+        })
+    }
+
+    fn failed(&self) -> bool {
+        self.opens.load(Ordering::Relaxed) >= self.fail_from.load(Ordering::Relaxed)
+    }
+
+    fn registry(self: &Arc<Self>) -> StageRegistry {
+        let mut registry = StageRegistry::builtin();
+        let bound = Arc::clone(self);
+        registry
+            .filter("fails-closed", move || {
+                Box::new(PluginFilter::new(Arc::clone(&bound), None).failing(Failure::Closed))
+            })
+            .expect("register fail-closed plugin filter");
+        registry
+    }
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+impl framework::DecisionScope for FailsFromScope {
+    fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {
+        self.opens.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn close(&self) {}
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+impl BoundPlugin for FailsFromScope {
+    fn name(&self) -> &'static str {
+        "fails-closed"
+    }
+
+    fn failure(&self) -> Failure {
+        Failure::Closed
+    }
+
+    fn needs(&self) -> spec::Needs {
+        spec::Needs::default()
+    }
+
+    fn observes(&self) -> EventSet {
+        EventSet::NONE
+    }
+
+    fn take_observer(&self) -> bool {
+        false
+    }
+
+    fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
+        if self.failed() {
+            Err(Fallback)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
+        if self.failed() {
+            Err(Fallback)
+        } else {
+            Ok(true)
+        }
+    }
+
+    fn score(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &[u32],
+        _: &mut [f32],
+    ) -> Result<framework::TieBand, Fallback> {
+        Err(Fallback)
+    }
+
+    fn pick(&self, _: &RequestFacts<'_>, _: &[u32], _: &[f32]) -> Result<u32, Fallback> {
+        Err(Fallback)
+    }
+
+    fn observe_issued(&self, _: &Lease, _: &Decision) {}
+
+    fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
+
+    fn observe_completed(&self, _: &Lease, _: &Outcome) {}
+
+    fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
+
+    fn observe_membership(&self, _: &Membership<'_>) {}
+
+    fn observe_signal(&self, _: &Signal<'_>) {}
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
 #[test]
 fn widened_retry_does_not_override_fail_closed_hard_prefill_plugin() {
-    use crate::{
-        document::spec::Needs,
-        engine::{
-            decision::Target,
-            framework::{DecisionScope, TieBand},
-            view::PoolFacts,
-        },
-        plugins::shared::{BoundPlugin, Failure, Fallback, PluginFilter},
-        stages::registry::StageRegistry,
-        tracking::lease::{EventSet, Membership, Outcome, ReleaseReason, Signal},
-    };
-
-    #[derive(Debug)]
-    struct FailsFromScope {
-        fail_from: AtomicU32,
-        opens: AtomicU32,
-    }
-
-    impl FailsFromScope {
-        fn new(fail_from: u32) -> Arc<Self> {
-            Arc::new(Self {
-                fail_from: AtomicU32::new(fail_from),
-                opens: AtomicU32::new(0),
-            })
-        }
-
-        fn failed(&self) -> bool {
-            self.opens.load(Ordering::Relaxed) >= self.fail_from.load(Ordering::Relaxed)
-        }
-    }
-
-    impl DecisionScope for FailsFromScope {
-        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {
-            self.opens.fetch_add(1, Ordering::Relaxed);
-        }
-
-        fn close(&self) {}
-    }
-
-    impl BoundPlugin for FailsFromScope {
-        fn name(&self) -> &'static str {
-            "fails-closed"
-        }
-
-        fn failure(&self) -> Failure {
-            Failure::Closed
-        }
-
-        fn needs(&self) -> Needs {
-            Needs::default()
-        }
-
-        fn observes(&self) -> EventSet {
-            EventSet::NONE
-        }
-
-        fn take_observer(&self) -> bool {
-            false
-        }
-
-        fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
-            if self.failed() {
-                Err(Fallback)
-            } else {
-                Ok(())
-            }
-        }
-
-        fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
-            if self.failed() {
-                Err(Fallback)
-            } else {
-                Ok(true)
-            }
-        }
-
-        fn score(
-            &self,
-            _: &RequestFacts<'_>,
-            _: &[u32],
-            _: &mut [f32],
-        ) -> Result<TieBand, Fallback> {
-            Err(Fallback)
-        }
-
-        fn pick(&self, _: &RequestFacts<'_>, _: &[u32], _: &[f32]) -> Result<u32, Fallback> {
-            Err(Fallback)
-        }
-
-        fn observe_issued(&self, _: &Lease, _: &Decision) {}
-
-        fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
-
-        fn observe_completed(&self, _: &Lease, _: &Outcome) {}
-
-        fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
-
-        fn observe_membership(&self, _: &Membership<'_>) {}
-
-        fn observe_signal(&self, _: &Signal<'_>) {}
-    }
-
     let plugin = FailsFromScope::new(2);
-    let mut registry = StageRegistry::builtin();
-    let bound = Arc::clone(&plugin);
-    registry
-        .filter("fails-closed", move || {
-            Box::new(PluginFilter::new(Arc::clone(&bound), None).failing(Failure::Closed))
-        })
-        .expect("register fail-closed plugin filter");
+    let registry = plugin.registry();
     let mut spec = document();
     spec.profiles
         .get_mut("prefill")
@@ -1398,7 +1401,11 @@ fn widened_retry_does_not_override_fail_closed_hard_prefill_plugin() {
     plugin.opens.store(0, Ordering::Relaxed);
     plugin.fail_from.store(1, Ordering::Relaxed);
     let (decision, placed) = bed.decide_with(&steering);
-    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, "healthy"));
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "fail-closed failure during first-pass liveness check attributes refusal to the plugin"
+    );
     assert!(placed.encoders().is_empty());
     assert_eq!(
         plugin.opens.load(Ordering::Relaxed),
@@ -1432,6 +1439,128 @@ fn widened_retry_does_not_override_fail_closed_hard_prefill_plugin() {
     assert_eq!(placed.encoders()[0].position, 0);
     assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
     assert_eq!(plugin.opens.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn nested_decision_fail_closed_plugin_does_not_suppress_outer_restore() {
+    #[derive(Debug)]
+    struct RunsNested {
+        pair_engine: Engine,
+        single_engine: Engine,
+        runs: Arc<AtomicU32>,
+    }
+
+    impl framework::Filter for RunsNested {
+        fn name(&self) -> &'static str {
+            "runs-nested"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            let nested_pair = Bed::new().pair(&self.pair_engine);
+            assert_eq!(
+                shed_of(&nested_pair),
+                (ShedReason::NoEndpoints, "fails-closed")
+            );
+            let (facts, pool) = Bed::new().asked();
+            let single_rows = [row(0, Role::Single, 0, 0)];
+            let nested_single = self.single_engine.decide(
+                &facts,
+                &pool,
+                &single_rows,
+                &Constraints::default(),
+                &mut Scratch::new(),
+            );
+            assert_eq!(
+                shed_of(&nested_single),
+                (ShedReason::NoEndpoints, "fails-closed")
+            );
+            self.runs.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    let plugin = FailsFromScope::new(1);
+    let registry = plugin.registry();
+
+    let mut pair_spec =
+        PolicySpec::pair_presets("power_of_two", "power_of_two").expect("pair presets");
+    pair_spec
+        .profiles
+        .get_mut("prefill")
+        .expect("prefill")
+        .filter
+        .push("fails-closed".into());
+    let pair_engine = pair_spec.validate_in(&registry, &[]).expect("valid pair");
+
+    let mut single_spec = PolicySpec::preset("power_of_two").expect("single preset");
+    single_spec
+        .profiles
+        .get_mut("power_of_two")
+        .expect("single")
+        .filter
+        .push("fails-closed".into());
+    let single_engine = single_spec
+        .validate_in(&registry, &[])
+        .expect("valid single");
+
+    let runs = Arc::new(AtomicU32::new(0));
+    let mut outer = engine();
+    let decode = outer
+        .profiles()
+        .iter()
+        .position(|profile| profile.name == "decode")
+        .expect("decode profile");
+    own(&mut outer.profiles[decode])
+        .filters
+        .push(Box::new(RunsNested {
+            pair_engine,
+            single_engine,
+            runs: Arc::clone(&runs),
+        }));
+    refold(&mut outer);
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    let mut stalled_prefill = row(0, Role::Prefill, 1, 0);
+    stalled_prefill.health.stalled = true;
+    bed.prefills = vec![stalled_prefill, row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    let mut stalled_decode = row(1, Role::Decode, 2, 0);
+    stalled_decode.health.stalled = true;
+    bed.decodes = vec![row(0, Role::Decode, 1, 0), stalled_decode];
+
+    let (decision, placed) = bed.decide_with(&outer);
+    let pick = decision
+        .pick()
+        .expect("nested fail-closed plugin must not prevent restoring outer P0/D0");
+    assert_eq!(pair_of(&decision), (0, 0));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+    assert!(runs.load(Ordering::Relaxed) > 0);
+
+    runs.store(0, Ordering::Relaxed);
+    let mut widen_bed = Bed::new();
+    widen_bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    widen_bed.facts = vec![pushing(1), pushing(2)];
+    widen_bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 2, 0)];
+    widen_bed.prefill_classes = vec![1, 2];
+    widen_bed.decodes = vec![row(0, Role::Decode, 2, 0)];
+    let (decision, placed) = widen_bed.decide_with(&outer);
+    let pick = decision
+        .pick()
+        .expect("nested fail-closed plugin in first pass must not block widening");
+    assert_eq!(pair_of(&decision), (1, 0));
+    assert_eq!(placed.encoders()[0].position, 1);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+    assert!(runs.load(Ordering::Relaxed) > 0);
 }
 
 #[test]

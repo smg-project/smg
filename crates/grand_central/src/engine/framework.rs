@@ -45,7 +45,7 @@ use crate::{
         round_robin::RoundRobin,
     },
     stages::{
-        filters::{NotTried, RowTests},
+        filters::{HasCapacity, NotTried, RowTests},
         lifecycle::Lifecycle,
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
@@ -861,24 +861,56 @@ impl Drop for Opened<'_> {
 
 thread_local! {
     static SHADOW_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static CLOSED_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Failing hard `PluginFilter` name for the active decision pass on this thread, saved and
+    /// restored by [`ClosedFailureGuard`] so nested decisions cannot leak into outer passes.
+    static CLOSED_FAILURE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(any(feature = "wasm", feature = "controller"))]
-pub(crate) fn note_closed_failure() {
-    CLOSED_FAILURE.set(true);
+pub(crate) fn note_closed_failure(name: &'static str) {
+    CLOSED_FAILURE.set(CLOSED_FAILURE.get().or(Some(name)));
+}
+
+/// Scopes [`CLOSED_FAILURE`] to one decision pass on this thread: entering clears the slot while
+/// saving any outer pass's failure, and dropping restores the outer state (even on unwind).
+pub(super) struct ClosedFailureGuard(Option<&'static str>);
+
+impl ClosedFailureGuard {
+    pub(super) fn enter() -> Self {
+        Self(CLOSED_FAILURE.replace(None))
+    }
+
+    pub(super) fn finish(self, room: &mut Decision) -> Option<&'static str> {
+        let stage = CLOSED_FAILURE.replace(self.0)?;
+        if let Decision::Shed(r) = room {
+            let keep = r.emptied_by == TARGET_WORKER || r.emptied_by == HasCapacity.name();
+            if r.reason == ShedReason::NoEndpoints && !keep {
+                r.emptied_by = stage;
+            }
+        }
+        Some(stage)
+    }
+}
+
+impl Drop for ClosedFailureGuard {
+    fn drop(&mut self) {
+        CLOSED_FAILURE.set(self.0);
+    }
 }
 
 /// The mark stands from ahead of the opens until every scope is closed, on the one thread the
 /// decision runs on.
 pub(crate) struct ShadowRun {
     was: bool,
+    _closed: ClosedFailureGuard,
 }
 
 impl ShadowRun {
     fn enter() -> Self {
         Self {
             was: SHADOW_RUN.replace(true),
+            _closed: ClosedFailureGuard::enter(),
         }
     }
 
@@ -1019,12 +1051,12 @@ pub struct Scratch {
     /// Set by `vetoed::paired` where the pair's `has-capacity` shed came from its liveness tier,
     /// cleared by `Engine::decide_pair_into`; read by the encode pass right behind that call.
     liveness_full: bool,
-    /// Set by `Engine::encode_pair` before `decide_pair_into` when an overloaded encoder may open a
-    /// new class and cleared right after; gates `has_overload_pair` in `vetoed::paired`.
+    /// Set by `Engine::encode_pair` before `decide_pair_into` when widening is possible.
     want_overload_pair: bool,
-    /// Set by `vetoed::paired` on an early `None` when a pair still stands with overload lifted,
-    /// cleared by `Engine::decide_pair_into`; read by the encode pass right behind that call.
+    /// Set by `vetoed::paired` on an early `None` when overload-lifted pairing stands.
     overload_pair: bool,
+    /// Failing hard `PluginFilter` name recorded by `Engine::decide_pair_into` for that pass.
+    closed_failure: Option<&'static str>,
 }
 
 /// The list a decision shed its request over, by the decision's own word
@@ -9513,6 +9545,7 @@ impl Engine {
                 && (binding.sessions.is_none() || facts.session_key.is_none())
         };
         let unwritten = || !cx.stalled.is_empty();
+        let _closed = marks.scoped().then(ClosedFailureGuard::enter);
         let _opened = if marks.asks_nothing_first() {
             None
         } else if marks.opens_first() {

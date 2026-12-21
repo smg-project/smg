@@ -286,6 +286,18 @@ impl Engine {
         scratch: &mut Scratch,
         room: &mut Decision,
     ) {
+        let closed = super::ClosedFailureGuard::enter();
+        self.decide_pair_body((facts, pool, pools), (cx, decode_cx), scratch, room);
+        scratch.closed_failure = closed.finish(room);
+    }
+
+    fn decide_pair_body(
+        &self,
+        (facts, pool, pools): (&RequestFacts<'_>, &PoolFacts<'_>, PairPools<'_>),
+        (cx, decode_cx): (&Constraints<'_>, &Constraints<'_>),
+        scratch: &mut Scratch,
+        room: &mut Decision,
+    ) {
         // A shed-over word an earlier decision left is cleared here ([`Scratch::shed_over`]).
         scratch.shed_over = None;
         scratch.liveness_full = false;
@@ -1108,6 +1120,7 @@ impl Engine {
             return shed(ShedReason::NoEndpoints, PREFILL_GONE, under).of_side(PairSide::Prefill);
         };
         let shown = self.marks[usize::from(index)].scoped();
+        let _closed = shown.then(super::ClosedFailureGuard::enter);
         if shown && !decode_cx.stalled.is_empty() {
             return rows_not_written(bare, index);
         }
