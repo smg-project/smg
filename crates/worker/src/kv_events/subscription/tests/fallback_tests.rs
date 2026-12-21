@@ -714,7 +714,7 @@ async fn disabling_a_load_stream_as_unimplemented_retires_engine_wedge() {
                 &mut leaving,
                 Some(weak_loads),
                 &mut backoff,
-                || {},
+                |_| {},
             ),
         )
         .await

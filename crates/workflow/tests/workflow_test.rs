@@ -2445,3 +2445,71 @@ async fn a_step_whose_cancel_lands_after_its_read_does_not_start() {
         "the step did not run on under the cancelled workflow"
     );
 }
+
+#[tokio::test]
+async fn on_failure_runs_once_when_workflow_is_cancelled_before_retry() {
+    struct CountingRetryFailStep {
+        failed_once: Arc<Notify>,
+        on_failure_calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl StepExecutor<TestWorkflowData> for CountingRetryFailStep {
+        async fn execute(
+            &self,
+            _context: &mut WorkflowContext<TestWorkflowData>,
+        ) -> WorkflowResult<StepResult> {
+            self.failed_once.notify_one();
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("retry_step"),
+                message: "transient".into(),
+            })
+        }
+
+        async fn on_failure(
+            &self,
+            _context: &WorkflowContext<TestWorkflowData>,
+            _error: &WorkflowError,
+        ) -> WorkflowResult<()> {
+            self.on_failure_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let engine = WorkflowEngine::<TestWorkflowData>::new();
+    let failed_once = Arc::new(Notify::new());
+    let on_failure_calls = Arc::new(AtomicU32::new(0));
+    let workflow = WorkflowDefinition::new("cancel_before_retry", "Cancel Before Retry").add_step(
+        StepDefinition::new(
+            "retry_step",
+            "Step cancelled during backoff",
+            Arc::new(CountingRetryFailStep {
+                failed_once: Arc::clone(&failed_once),
+                on_failure_calls: Arc::clone(&on_failure_calls),
+            }),
+        )
+        .with_retry(RetryPolicy {
+            max_attempts: 3,
+            backoff: BackoffStrategy::Fixed(Duration::from_secs(5)),
+        }),
+    );
+    let instance_id = started(&engine, workflow).await.unwrap();
+    timeout(Duration::from_secs(5), failed_once.notified())
+        .await
+        .expect("attempt 1 ran");
+    engine.cancel_workflow(instance_id).await.unwrap();
+    let state = engine
+        .wait_for_terminal_state(instance_id, "cancel before retry", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(state.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        state.step_states[&StepId::new("retry_step")].status,
+        StepStatus::Cancelled
+    );
+    assert_eq!(
+        on_failure_calls.load(Ordering::SeqCst),
+        1,
+        "on_failure must run once when a failed attempt will not be retried due to cancellation"
+    );
+}

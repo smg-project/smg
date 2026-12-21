@@ -1035,13 +1035,23 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         };
 
         let mut backoff = Self::create_backoff(&retry_policy.backoff);
+        let mut last_failure: Option<(WorkflowContext<D>, String)> = None;
 
         loop {
             if self.state_store.is_cancelled(instance_id).await? {
+                if let Some((context, error)) = last_failure {
+                    self.give_up(step, &context, error).await;
+                }
                 return Err(WorkflowError::Cancelled(instance_id));
             }
 
-            self.begin_attempt(instance_id, step, attempt).await?;
+            if let Err(err) = self.begin_attempt(instance_id, step, attempt).await {
+                if let (WorkflowError::Cancelled(_), Some((context, error))) = (&err, last_failure)
+                {
+                    self.give_up(step, &context, error).await;
+                }
+                return Err(err);
+            }
             let Attempt {
                 outcome,
                 context,
@@ -1062,6 +1072,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                         self.give_up(step, &context, error).await;
                         return Ok(StepResult::Failure);
                     }
+                    last_failure = Some((context, error));
                     self.wait_before_retry(instance_id, step, &mut backoff, attempt)
                         .await;
                     attempt += 1;

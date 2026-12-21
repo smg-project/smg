@@ -40,7 +40,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
                 .labels
                 .get("policy")
                 .map(String::as_str);
-            UpdatePoliciesStep::register(app_context, updated_workers, hint).await;
+            UpdatePoliciesStep::register(app_context, updated_workers, hint, true).await;
             let connected = app_context.worker_registry.connect_signal_sender();
             for rank in updated_workers {
                 pd_admission::announce_decode_window(&app_context.worker_registry, rank);
@@ -103,7 +103,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(app_context, worker, needs_kv_events).await;
+            start_kv_stream(app_context, worker, needs_kv_events, true).await;
             unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
         }
 

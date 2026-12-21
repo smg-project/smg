@@ -467,7 +467,7 @@ async fn a_rebuilt_worker_replaced_again_before_the_step_keeps_the_urls_stream()
     monitor.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn canceling_update_policies_for_worker_retires_unstarted_rank_stalls() {
     use smg_worker::identity::basic::StallReason;
 
