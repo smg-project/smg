@@ -198,7 +198,7 @@ impl Booking<'_> {
         if self.flags != 0 {
             return self.end_turn(own);
         }
-        if self.load_limits.reads_in_flight() {
+        if self.load_limits.prices_sends() {
             own.wake_owed(own.document);
         }
     }
@@ -214,7 +214,7 @@ impl Booking<'_> {
     #[inline(never)]
     fn end_turn(mut self, own: Loaded<'_, '_>) {
         if self.turn.is_none() {
-            if self.pools != 0 && self.load_limits.reads_in_flight() {
+            if self.pools != 0 && self.load_limits.prices_sends() {
                 own.wake_owed(own.document);
             }
             return self.finish_paid(false);
@@ -240,7 +240,7 @@ impl Booking<'_> {
             let _ = admitted.recheck_unobservable_in_flight(load_limits);
         }
         let lifted = hold.finish();
-        if (released || lifted || load_limits.reads_in_flight()) && load_limits.has_waiters() {
+        if (released || lifted || load_limits.prices_sends()) && load_limits.has_waiters() {
             own.wake_one(own.document, load_limits, &model);
         }
         self.finish_paid(false);

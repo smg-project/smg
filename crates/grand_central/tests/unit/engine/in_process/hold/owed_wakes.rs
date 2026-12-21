@@ -1,6 +1,12 @@
-//! Owed wakes behind pair first decisions and decode calls that take their decode.
+//! Owed wakes behind pair decisions, decode calls, and unticketed bookings.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    future::Future,
+    pin::pin,
+    rc::Rc,
+    task::{Context, Poll, Waker},
+};
 
 use super::*;
 use crate::engine::{
@@ -205,4 +211,191 @@ fn a_ticket_waiting_on_decodes_has_its_turn_when_a_decode_call_unbooks_its_chose
     };
     let third = engine.place(&waited).expect("its turn came");
     drop((first, second, third));
+}
+
+#[tokio::test]
+async fn unticketed_sent_requests_booking_end_wakes_ticket_filed_under_late_mark() {
+    let load_limits = json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ]
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(1))));
+    let ask = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    let mut first = ask(None).expect("first single fits");
+    first.sent(Side::Single);
+
+    let first_slot = Rc::new(RefCell::new(Some(first)));
+    let end_first = Rc::clone(&first_slot);
+    at_the_crossing(move || {
+        let end_first = Rc::clone(&end_first);
+        at_the_crossing(move || {
+            if let Some(mut first) = end_first.borrow_mut().take() {
+                first.ended(
+                    Side::Single,
+                    Outcome {
+                        side: Side::Single,
+                        served: worker_id(first.worker.as_ref()),
+                        status: 200,
+                        class: TransportClass::Ok,
+                        ttft_micros: 0,
+                        duration_micros: 0,
+                        tokens_in: 1,
+                        tokens_out: 1,
+                        tokens_cached: 0,
+                    },
+                );
+            }
+        });
+    });
+
+    let ticket = Rc::new(Cell::new(None));
+    let filed = Rc::clone(&ticket);
+    at_the_rejudge(move || {
+        if let Err(Unplaced::Held(t)) =
+            engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+        {
+            filed.set(Some(t));
+        }
+    });
+
+    let second = ask(None).expect("unticketed second single fits");
+    let ticket = ticket
+        .take()
+        .expect("ticket must be filed while late sent.requests overload mark stands");
+    assert!(
+        first_slot.borrow().is_none(),
+        "first send ended during crossing"
+    );
+    assert_eq!(
+        pin!(engine.turn(ticket)).poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Turn::Now),
+        "unticketed Booking::end must wake the waiting ticket immediately as Turn::Now"
+    );
+    assert!(
+        engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+        "ticket must hold a turn immediately behind the unticketed booking"
+    );
+    let third = ask(Some(ticket)).expect("woken ticket places");
+    drop((second, third));
+}
+
+#[tokio::test]
+async fn paid_unticketed_sent_requests_booking_end_wakes_ticket_filed_under_late_mark() {
+    let load_limits = json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ]
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(1))));
+    let gw = GatewayId(21);
+    let term1 = 1 << LeaseId::MINTED_UNDER;
+    let term3 = 3 << LeaseId::MINTED_UNDER;
+    let now = Instant::now();
+
+    let ask_host = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+    let ask_controller = |ticket: Option<u64>, term: u64| {
+        let mut asks = Asks::of(stated(), Some(members));
+        asks.request.facts.priority = -100;
+        let asker = Asker {
+            ticket,
+            wait_left: None,
+            minted_under: term,
+            holds: true,
+            gateway: gw,
+            body_tokens: 0,
+        };
+        let in_force = engine.in_force();
+        engine
+            .under(&in_force)
+            .for_ticket(ticket, gw)
+            .decide_without_lease_beside(&asks, Some(&asker), now, None)
+            .map(|(decision, _)| decision)
+    };
+
+    let mut first = ask_host(None).expect("first single fits");
+    first.sent(Side::Single);
+    let filler = ask_host(None).expect("second slot fills limit");
+    let Decision::Queue(paid_ticket) = ask_controller(None, term1).expect("queues while full")
+    else {
+        panic!("expected queued paid ticket while worker is at limit");
+    };
+    drop(filler);
+    let in_force = engine.in_force();
+    assert!(engine.tickets.lead_taken(&*in_force, term3, now));
+    drop(in_force);
+
+    let first_slot = Rc::new(RefCell::new(Some(first)));
+    let end_first = Rc::clone(&first_slot);
+    at_the_crossing(move || {
+        let end_first = Rc::clone(&end_first);
+        at_the_crossing(move || {
+            if let Some(mut first) = end_first.borrow_mut().take() {
+                first.ended(
+                    Side::Single,
+                    Outcome {
+                        side: Side::Single,
+                        served: worker_id(first.worker.as_ref()),
+                        status: 200,
+                        class: TransportClass::Ok,
+                        ttft_micros: 0,
+                        duration_micros: 0,
+                        tokens_in: 1,
+                        tokens_out: 1,
+                        tokens_cached: 0,
+                    },
+                );
+            }
+        });
+    });
+
+    let ticket = Rc::new(Cell::new(None));
+    let filed = Rc::clone(&ticket);
+    at_the_rejudge(move || {
+        if let Err(Unplaced::Held(t)) =
+            engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+        {
+            filed.set(Some(t));
+        }
+    });
+
+    let decision = ask_controller(Some(paid_ticket.ticket), term3).expect("paid arrival places");
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    let ticket = ticket
+        .take()
+        .expect("ticket must be filed while late sent.requests overload mark stands");
+    assert!(
+        first_slot.borrow().is_none(),
+        "first send ended during crossing"
+    );
+    assert_eq!(
+        pin!(engine.turn(ticket)).poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Turn::Now),
+        "paid unticketed Booking::end_turn must wake the waiting ticket immediately as Turn::Now"
+    );
+    assert!(
+        engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+        "ticket must hold a turn immediately behind the paid unticketed booking"
+    );
+    let third = ask_host(Some(ticket)).expect("woken ticket places");
+    drop(third);
 }
