@@ -90,17 +90,12 @@ pub struct Channel {
 
 /// The response's body: h2's receive stream as an HTTP body, each data frame's bytes released back
 /// to the stream's window as it is read, the trailers last.
+#[derive(Debug)]
 pub struct RecvBody {
     stream: RecvStream,
     write: Option<BodyWrite>,
     end: Arc<End>,
     confirm: Option<Weak<Shared>>,
-}
-
-impl fmt::Debug for RecvBody {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecvBody").field("end", &self.end).finish()
-    }
 }
 
 impl Service<Request<tonic::body::Body>> for Channel {
@@ -130,6 +125,9 @@ impl Service<Request<tonic::body::Body>> for Channel {
         if let Some(authorization) = &self.shared.authorization {
             parts.headers.insert(AUTHORIZATION, authorization.clone());
         }
+        let confirm = (!parts.uri.path().ends_with("/SubscribeKvEvents")
+            && self.shared.transport_hook.is_some())
+        .then(|| Arc::downgrade(&self.shared));
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
@@ -148,7 +146,7 @@ impl Service<Request<tonic::body::Body>> for Channel {
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
-            exchange(response, stream, body, connection.end, &shared, ended).await
+            exchange(response, stream, body, connection.end, confirm, ended).await
         })
     }
 }
@@ -568,18 +566,23 @@ impl Shared {
     fn notify(&self, end: Option<&Arc<End>>, state: TransportState) {
         if let Some(hook) = &self.transport_hook {
             let _g = self.notify_lock.lock();
-            if end.is_none_or(|e| {
-                self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e))
-                    && match state {
-                        TransportState::Failed => !e.failed_reported.swap(true, Ordering::AcqRel),
-                        TransportState::Connected => {
-                            !e.closed.load(Ordering::Acquire)
-                                && !e.failed_reported.load(Ordering::Acquire)
-                        }
+            match end {
+                Some(e) if self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e)) => match state {
+                    TransportState::Failed if !e.failed_reported.swap(true, Ordering::AcqRel) => {}
+                    TransportState::Connected
+                        if !e.closed.load(Ordering::Acquire)
+                            && !e.failed_reported.load(Ordering::Acquire)
+                            && !e.confirmed.swap(true, Ordering::AcqRel) => {}
+                    _ => return,
+                },
+                Some(_) => return,
+                None => {
+                    if let (TransportState::Failed, Some(l)) = (state, self.live()) {
+                        l.end.confirmed.store(true, Ordering::Release);
                     }
-            }) {
-                hook(state);
+                }
             }
+            hook(state);
         }
     }
 
@@ -666,7 +669,7 @@ async fn exchange(
     stream: SendStream<Bytes>,
     body: tonic::body::Body,
     end: Arc<End>,
-    shared: &Arc<Shared>,
+    confirm: Option<Weak<Shared>>,
     ended: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
@@ -685,17 +688,17 @@ async fn exchange(
     .await?
     .map_err(|e| end.failure(e))?;
     let (mut parts, stream) = head.into_parts();
-    let confirm = (!end.confirmed.load(Ordering::Relaxed)
-        && shared.transport_hook.is_some()
-        && parts.status == 200
-        && !stream.is_end_stream()
-        && !parts.headers.get(&GRPC_STATUS).is_some_and(|s| {
-            matches!(
-                Code::from_bytes(s.as_bytes()),
-                Code::Unavailable | Code::Unknown | Code::Cancelled | Code::Aborted
-            )
-        }))
-    .then(|| Arc::downgrade(shared));
+    let confirm = confirm.filter(|_| {
+        !end.confirmed.load(Ordering::Acquire)
+            && parts.status == 200
+            && !stream.is_end_stream()
+            && !parts.headers.get(&GRPC_STATUS).is_some_and(|s| {
+                matches!(
+                    Code::from_bytes(s.as_bytes()),
+                    Code::Unavailable | Code::Unknown | Code::Cancelled | Code::Aborted
+                )
+            })
+    });
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
@@ -858,9 +861,7 @@ impl http_body::Body for RecvBody {
                 .map_err(|e| this.end.failure(e))?;
             if !data.is_empty() {
                 if let Some(shared) = this.confirm.take().and_then(|w| w.upgrade()) {
-                    if !this.end.confirmed.swap(true, Ordering::AcqRel) {
-                        shared.notify(Some(&this.end), TransportState::Connected);
-                    }
+                    shared.notify(Some(&this.end), TransportState::Connected);
                 }
             }
             return Poll::Ready(Some(Ok(Frame::data(data))));

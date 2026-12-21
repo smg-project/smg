@@ -675,7 +675,7 @@ pub struct WorkerRuntime {
     last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     transport_failed: AtomicBool,
-    unreachable_since_ms: AtomicU64,
+    unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
     engine_stalled: AtomicBool,
     last_load_sample: AtomicUsize,
@@ -1029,7 +1029,7 @@ impl WorkerRuntime {
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
             transport_failed: AtomicBool::new(false),
-            unreachable_since_ms: AtomicU64::new(u64::MAX),
+            unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
             engine_stalled: AtomicBool::new(false),
             last_load_sample: AtomicUsize::new(0),
@@ -1086,21 +1086,34 @@ impl WorkerRuntime {
     }
 
     pub fn note_transport_failure(&self) {
-        self.transport_failed.store(true, Ordering::Relaxed);
+        let _g = self.unreachable_since_ms.lock();
+        self.transport_failed.store(true, Ordering::Release);
     }
 
-    pub(crate) fn clear_transport_failure(&self) {
-        self.transport_failed.store(false, Ordering::Relaxed);
+    pub(crate) fn note_contact_failure(&self, stall: Duration) -> Option<Option<StallReason>> {
+        let mut since = self.unreachable_since_ms.lock();
+        self.transport_failed.store(true, Ordering::Release);
+        let prev = self.stall_reason();
+        if prev == Some(StallReason::Unreachable) {
+            *since = super::health::liveness::now_ms();
+            return None;
+        }
+        (self.contact_age() >= stall).then(|| {
+            self.set_stall_locked(&mut since, Some(StallReason::Unreachable));
+            prev
+        })
     }
 
-    pub(crate) fn note_unreachable_failure(&self) {
-        self.unreachable_since_ms
-            .store(super::health::liveness::now_ms(), Ordering::Release);
-    }
-
-    pub(crate) fn unreachable_age(&self) -> Option<Duration> {
-        let since = self.unreachable_since_ms.load(Ordering::Acquire);
-        (since != u64::MAX).then(|| Self::age_of(since))
+    pub(crate) fn try_release_unreachable_trial(&self, trial: Duration) -> bool {
+        let mut since = self.unreachable_since_ms.lock();
+        if trial.is_zero()
+            || self.stall_reason() != Some(StallReason::Unreachable)
+            || Self::age_of(*since) < trial
+        {
+            return false;
+        }
+        self.transport_failed.store(false, Ordering::Release);
+        self.set_stall_locked(&mut since, None)
     }
 
     pub fn transport_failure_pending(&self) -> bool {
@@ -1111,17 +1124,20 @@ impl WorkerRuntime {
         StallReason::from_u8(self.stall.load(Ordering::Acquire))
     }
 
-    /// Set or clear the veto; `true` when it changed.
-    pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
-        let next = reason.map_or(0, |reason| reason as u8);
+    fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
+        let next = reason.map_or(0, |r| r as u8);
         if self.stall.swap(next, Ordering::AcqRel) == next {
             return false;
         }
-        let stamp = (reason == Some(StallReason::Unreachable))
+        *since = (reason == Some(StallReason::Unreachable))
             .then(super::health::liveness::now_ms)
             .unwrap_or(u64::MAX);
-        self.unreachable_since_ms.store(stamp, Ordering::Release);
         true
+    }
+
+    /// Set or clear the veto; `true` when it changed.
+    pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        self.set_stall_locked(&mut self.unreachable_since_ms.lock(), reason)
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
@@ -1973,6 +1989,21 @@ mod tests {
 
     use super::*;
     use crate::health::liveness::now_ms;
+
+    impl WorkerRuntime {
+        pub(crate) fn unreachable_age(&self) -> Option<Duration> {
+            let since = *self.unreachable_since_ms.lock();
+            (since != u64::MAX).then(|| Self::age_of(since))
+        }
+
+        pub(crate) fn set_unreachable_since_for_test(&self, ms: u64) {
+            *self.unreachable_since_ms.lock() = ms;
+        }
+
+        pub(crate) fn lock_stall_for_test(&self) -> MutexGuard<'_, u64> {
+            self.unreachable_since_ms.lock()
+        }
+    }
 
     #[test]
     fn a_token_within_the_stamped_millisecond_records_nothing_new_and_keeps_the_semantics() {

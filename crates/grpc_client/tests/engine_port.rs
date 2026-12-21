@@ -1367,13 +1367,123 @@ async fn subscription_empty_or_first_message_error_over_channel_leaves_unreachab
     assert!(matches!(delivered.next().await, Some(Ok(_))));
     assert_eq!(
         worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "SubscribeKvEvents raw DATA over Channel leaves recovery to decoded subscription callbacks"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "SubscribeKvEvents raw DATA over Channel must not reset circuit breaker"
+    );
+
+    assert!(conn.health_answer().await.expect("health").healthy);
+    assert_eq!(
+        worker.stall_reason(),
         None,
-        "subscription delivering a batch over Channel clears Unreachable"
+        "non-subscription RPC over Channel clears Unreachable"
     );
     assert_eq!(
         worker.circuit_breaker_state(),
         CircuitState::Closed,
-        "subscription delivering a batch over Channel closes circuit breaker"
+        "non-subscription RPC over Channel closes circuit breaker"
     );
     let _ = restarted.stop().await;
+}
+
+#[tokio::test]
+async fn subscription_oversized_first_data_frame_over_channel_leaves_unreachable_and_breaker_open()
+{
+    use tonic::codegen::{http, Bytes};
+
+    let server = RunningEngine::start(None).await;
+    let worker = grpc_worker(&server.url(), None);
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    assert!(conn.health_answer().await.expect("health").healthy);
+
+    let runtime = worker.runtime_state().expect("runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+    let addr = server.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        worker.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(armed);
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let listener = tokio::net::TcpListener::bind(addr).await.expect("rebind");
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only oversized frame peer")]
+    let peer = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut held = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                next = h2.accept() => {
+                    let Some(Ok((req, mut respond))) = next else { break };
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("response");
+                    let mut send = respond.send_response(reply, false).expect("headers");
+                    if req.uri().path().ends_with("/SubscribeKvEvents") {
+                        send.send_data(Bytes::from_static(&[0, 0x04, 0x00, 0x00, 0x01, 0]), false)
+                            .expect("oversized prefix");
+                        held.push(send);
+                    } else {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]), false)
+                            .expect("health reply");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("trailers");
+                    }
+                }
+            }
+        }
+    });
+
+    let mut oversized = conn
+        .subscribe_kv_events(0)
+        .await
+        .expect("initial headers arrive before oversized DATA frame");
+    let err = oversized
+        .next()
+        .await
+        .expect("first item")
+        .expect_err("oversized batch fails decoding");
+    assert_eq!(err.code(), Code::OutOfRange);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "oversized SubscribeKvEvents DATA frame must not clear Unreachable"
+    );
+    assert!(
+        runtime.transport_failure_pending(),
+        "oversized SubscribeKvEvents DATA frame must not clear transport_failed"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "oversized SubscribeKvEvents DATA frame must not reset circuit breaker"
+    );
+
+    assert!(conn.health_answer().await.expect("health").healthy);
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "non-subscription RPC on the same connection still confirms Connected"
+    );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
 }

@@ -145,7 +145,7 @@ use std::{
 use tracing::{info, warn};
 
 use crate::{
-    identity::basic::{StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
+    identity::basic::{BasicWorker, StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
     metrics::writers::Metrics,
     runtime::WorkerRuntime,
     worker::WorkerStatus,
@@ -157,7 +157,7 @@ const DEFAULT_WEDGE: Duration = Duration::from_secs(3);
 /// stopped stream is never judged by its silence alone while the poll still answers.
 const DEFAULT_STALE: Duration = Duration::from_secs(15);
 const DEFAULT_UNREACHABLE_TRIAL: Duration = Duration::from_secs(30);
-const UNREACHABLE_TRIAL_CAUSE: &str = "unreachable trial";
+const TRIAL_CAUSE: &str = "unreachable trial";
 
 pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -613,12 +613,13 @@ fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: D
     let state = worker.runtime_state();
     let state = state.as_deref();
     if let Some(state) = state {
-        state.note_transport_failure();
+        if let Some(prev) = state.note_contact_failure(stall) {
+            let u = Some(StallReason::Unreachable);
+            finish_stall(worker, Some(state), (prev, u), what, true);
+        }
+        return;
     }
     if worker.stall_reason() == Some(StallReason::Unreachable) {
-        if let Some(state) = state {
-            state.note_unreachable_failure();
-        }
         return;
     }
     if stalled(
@@ -640,39 +641,31 @@ pub(crate) fn sweep_with(
     wedge: Duration,
     stale: Duration,
 ) {
-    sweep_with_trial(worker, stall, wedge, stale, DEFAULT_UNREACHABLE_TRIAL);
+    sweep_trial(worker, (stall, wedge, stale), DEFAULT_UNREACHABLE_TRIAL);
 }
 
-fn sweep_with_trial(
-    worker: &Arc<dyn Worker>,
-    stall: Duration,
-    wedge: Duration,
-    stale: Duration,
-    trial: Duration,
-) {
+fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), trial: Duration) {
+    let (stall, wedge, stale) = b;
     let state = worker.runtime_state();
     let state = state.as_deref();
     let load = state.map_or(0, WorkerRuntime::tracked_load);
     let previous_load = state.map_or(0, |state| state.swap_load_sample(load));
     let contact_age = state.map_or(Duration::ZERO, WorkerRuntime::contact_age);
-    let latest_contact_age = state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age);
     let silent_after_failure =
         state.is_some_and(WorkerRuntime::transport_failure_pending) && stalled(contact_age, stall);
     let records_stopped = records_stopped(
         state.is_some_and(WorkerRuntime::pushes_load_records),
-        latest_contact_age,
+        state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age),
         stale,
     );
     match worker.stall_reason() {
-        Some(StallReason::Unreachable) => {
+        Some(u @ StallReason::Unreachable) => {
             if let Some(s) = state.filter(|s| {
                 worker.metadata().health_config.disable_health_check
                     && !records_stopped
-                    && !trial.is_zero()
-                    && s.unreachable_age().is_some_and(|age| age >= trial)
+                    && s.try_release_unreachable_trial(trial)
             }) {
-                s.clear_transport_failure();
-                set(worker, state, None, UNREACHABLE_TRIAL_CAUSE);
+                finish_stall(worker, Some(s), (Some(u), None), TRIAL_CAUSE, true);
             }
             return;
         }
@@ -950,6 +943,19 @@ fn set(
     if !worker.set_stall(reason) {
         return;
     }
+    finish_stall(worker, state, (previous, reason), cause, false);
+}
+
+fn finish_stall(
+    worker: &Arc<dyn Worker>,
+    state: Option<&WorkerRuntime>,
+    (previous, reason): (Option<StallReason>, Option<StallReason>),
+    cause: &'static str,
+    notify: bool,
+) {
+    if let (true, Some(b)) = (notify, worker.as_any().downcast_ref::<BasicWorker>()) {
+        b.notify_stall_changed();
+    }
     match reason {
         Some(reason) => {
             warn!(
@@ -979,7 +985,7 @@ fn set(
             if let Some(previous) = previous {
                 // The outage's connection failures also opened the circuit breaker, which would
                 // hold the worker out for its timeout and reopen on one error from a stale channel.
-                if previous == StallReason::Unreachable && cause != UNREACHABLE_TRIAL_CAUSE {
+                if previous == StallReason::Unreachable && cause != TRIAL_CAUSE {
                     worker.reset_circuit_breaker();
                 }
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
@@ -1941,7 +1947,7 @@ mod tests {
         assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
         assert!(rt.transport_failure_pending());
 
-        sweep_with_trial(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
+        sweep_trial(&w, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
         assert_eq!(
             w.stall_reason(),
             Some(StallReason::Unreachable),
@@ -1949,7 +1955,7 @@ mod tests {
         );
 
         thread::sleep(Duration::from_millis(40));
-        sweep_with_trial(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
+        sweep_trial(&w, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
         assert_eq!(
             w.stall_reason(),
             None,
@@ -1965,7 +1971,7 @@ mod tests {
             "timed trial must not refresh primary contact_age"
         );
 
-        sweep_with_trial(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
+        sweep_trial(&w, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
         assert_eq!(
             w.stall_reason(),
             None,
@@ -1980,12 +1986,13 @@ mod tests {
         );
 
         thread::sleep(Duration::from_millis(20));
+        let refreshed_from = now_ms();
         on_contact_failed_with(&w, "load poll", stall);
-        thread::sleep(Duration::from_millis(20));
-        sweep_with_trial(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
-        assert_eq!(
-            w.stall_reason(),
-            Some(StallReason::Unreachable),
+        assert!(
+            noted_since(
+                refreshed_from,
+                rt.unreachable_age().expect("still Unreachable")
+            ),
             "active background failures refresh the trial cooldown"
         );
 
@@ -1995,12 +2002,253 @@ mod tests {
         on_contact_failed_with(&probed, "primary transport", stall);
         assert_eq!(probed.stall_reason(), Some(StallReason::Unreachable));
         thread::sleep(Duration::from_millis(40));
-        sweep_with_trial(&probed, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
+        sweep_trial(&probed, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
         assert_eq!(
             probed.stall_reason(),
             Some(StallReason::Unreachable),
             "health-checked worker relies on health probes, not sweep trial release"
         );
+    }
+
+    #[test]
+    fn incompatible_runtime_replacement_clears_pushed_loads_for_unreachable_trial() {
+        use crate::worker::{ConnectionMode, RuntimeType};
+
+        let stall = Duration::from_millis(15);
+        let stale = Duration::from_millis(20);
+        let trial = Duration::from_millis(30);
+        let old: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        old.runtime_state().unwrap().note_load_record();
+        assert!(old.runtime_state().unwrap().pushes_load_records());
+
+        let same: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(same.inherit_shared_state_from(old.as_ref()));
+        assert!(
+            same.runtime_state().unwrap().pushes_load_records(),
+            "compatible replacement keeps pushed_loads expectation"
+        );
+
+        let mlx: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Mlx)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(mlx.inherit_shared_state_from(same.as_ref()));
+        let rt = mlx.runtime_state().unwrap();
+        assert!(
+            !rt.pushes_load_records(),
+            "incompatible runtime_type replacement clears obsolete pushed_loads expectation"
+        );
+
+        thread::sleep(Duration::from_millis(25));
+        on_contact_failed_with(&mlx, "primary transport", stall);
+        assert_eq!(mlx.stall_reason(), Some(StallReason::Unreachable));
+        thread::sleep(Duration::from_millis(40));
+        sweep_trial(&mlx, (stall, DEFAULT_WEDGE, stale), trial);
+        assert_eq!(
+            mlx.stall_reason(),
+            None,
+            "stale threshold must not disable recovery trials after replacing with MLX"
+        );
+
+        rt.note_load_record();
+        let http: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-swap:8000")
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(http.inherit_shared_state_from(mlx.as_ref()));
+        assert!(!http.runtime_state().unwrap().pushes_load_records());
+    }
+
+    #[test]
+    fn unreachable_trial_sweep_is_atomic_with_concurrent_failures_and_rearm() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let trial = Duration::from_millis(30);
+        // Ensure now_ms() >= 40 ms so stamping unreachable_since_ms = 0 is past `trial`.
+        let _ = now_ms();
+        thread::sleep(Duration::from_millis(40));
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://mlx-race:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+
+        let rounds = 20_000;
+        let phase = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let (r1, p1, d1) = (Arc::clone(&rt), Arc::clone(&phase), Arc::clone(&done));
+        let clearer = thread::spawn(move || {
+            for r in 1..=rounds {
+                while p1.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                let _ = r1.set_stall(None);
+                d1.fetch_add(1, Ordering::Release);
+            }
+        });
+        let (r2, p2, d2) = (Arc::clone(&rt), Arc::clone(&phase), Arc::clone(&done));
+        let armer = thread::spawn(move || {
+            for r in 1..=rounds {
+                while p2.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..(r % 8) {
+                    std::hint::spin_loop();
+                }
+                let _ = r2.set_stall(Some(StallReason::Unreachable));
+                d2.fetch_add(1, Ordering::Release);
+            }
+        });
+        for round in 1..=rounds {
+            rt.set_stall(Some(StallReason::Unreachable));
+            done.store(0, Ordering::Release);
+            phase.store(round, Ordering::Release);
+            while done.load(Ordering::Acquire) != 2 {
+                std::hint::spin_loop();
+            }
+            assert_eq!(
+                rt.stall_reason() == Some(StallReason::Unreachable),
+                rt.unreachable_age().is_some(),
+                "round {round}: Unreachable and unreachable_since_ms diverged"
+            );
+        }
+        clearer.join().unwrap();
+        armer.join().unwrap();
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let (w1, p1, d1) = (Arc::clone(&w), Arc::clone(&phase), Arc::clone(&done));
+        let sweeper = thread::spawn(move || {
+            for r in 1..=rounds {
+                while p1.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                sweep_trial(&w1, (Duration::ZERO, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+                d1.fetch_add(1, Ordering::Release);
+            }
+        });
+        let (w2, p2, d2) = (Arc::clone(&w), Arc::clone(&phase), Arc::clone(&done));
+        let failer = thread::spawn(move || {
+            for r in 1..=rounds {
+                while p2.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..(r % 64) {
+                    std::hint::spin_loop();
+                }
+                on_contact_failed_with(&w2, "load poll", Duration::ZERO);
+                d2.fetch_add(1, Ordering::Release);
+            }
+        });
+        for round in 1..=rounds {
+            w.set_stall(Some(StallReason::Unreachable));
+            rt.note_transport_failure();
+            rt.set_unreachable_since_for_test(0);
+            let round_start = now_ms();
+            done.store(0, Ordering::Release);
+            phase.store(round, Ordering::Release);
+            while done.load(Ordering::Acquire) != 2 {
+                std::hint::spin_loop();
+            }
+            assert!(
+                rt.transport_failure_pending(),
+                "round {round}: trial sweep wiped concurrent transport failure"
+            );
+            assert_eq!(
+                w.stall_reason(),
+                Some(StallReason::Unreachable),
+                "round {round}: trial sweep wiped concurrent failure veto"
+            );
+            assert!(
+                noted_since(
+                    round_start,
+                    rt.unreachable_age().expect("still Unreachable")
+                ),
+                "round {round}: concurrent failure lost its trial deadline"
+            );
+        }
+        sweeper.join().unwrap();
+        failer.join().unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let signalled: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://mlx-lock:8000")
+                .health_config(no_health_check())
+                .connect_signal_tx(tx)
+                .build(),
+        );
+        let srt = signalled.runtime_state().unwrap();
+        on_contact_failed_with(&signalled, "primary transport", Duration::ZERO);
+        assert_eq!(signalled.stall_reason(), Some(StallReason::Unreachable));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerSignal::LivenessMoved { .. })
+        ));
+        srt.liveness_signal_taken();
+
+        srt.set_unreachable_since_for_test(0);
+        let mut guard = srt.lock_stall_for_test();
+        let sweep_done = Arc::new(AtomicBool::new(false));
+        let fail_done = Arc::new(AtomicBool::new(false));
+        let (ws, sd) = (Arc::clone(&signalled), Arc::clone(&sweep_done));
+        let t_sweep = thread::spawn(move || {
+            sweep_trial(&ws, (Duration::ZERO, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+            sd.store(true, Ordering::Release);
+        });
+        let (wf, fd) = (Arc::clone(&signalled), Arc::clone(&fail_done));
+        let t_fail = thread::spawn(move || {
+            on_contact_failed_with(&wf, "load poll", Duration::ZERO);
+            fd.store(true, Ordering::Release);
+        });
+        thread::sleep(Duration::from_millis(15));
+        assert!(
+            !sweep_done.load(Ordering::Acquire) && !fail_done.load(Ordering::Acquire),
+            "trial sweep and on_contact_failed serialize on unreachable_since_ms lock"
+        );
+        let refreshed_from = now_ms();
+        *guard = refreshed_from;
+        drop(guard);
+        t_sweep.join().unwrap();
+        t_fail.join().unwrap();
+        assert_eq!(signalled.stall_reason(), Some(StallReason::Unreachable));
+        assert!(srt.transport_failure_pending());
+        assert!(noted_since(
+            refreshed_from,
+            srt.unreachable_age().expect("still Unreachable")
+        ));
+
+        srt.set_unreachable_since_for_test(0);
+        sweep_trial(
+            &signalled,
+            (Duration::ZERO, DEFAULT_WEDGE, DEFAULT_STALE),
+            trial,
+        );
+        assert_eq!(signalled.stall_reason(), None);
+        assert!(!srt.transport_failure_pending());
+        assert!(srt.unreachable_age().is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerSignal::LivenessMoved { .. })
+        ));
     }
 
     fn tracked_pile(w: &Arc<dyn Worker>, n: usize) {

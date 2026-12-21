@@ -2728,3 +2728,82 @@ async fn transport_hook_does_not_report_connected_after_failed_for_dead_connecti
     drop(ch2);
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn transport_hook_goaway_refused_redial_invalidates_draining_connection_confirmation() {
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let (send_data_tx, send_data_rx) = oneshot::channel::<()>();
+    let (close_tx, close_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only GOAWAY draining peer")]
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        drop(listener);
+        let (mut reader, mut writer) = tokio::io::split(socket);
+        let mut preface = [0u8; 24];
+        reader.read_exact(&mut preface).await.expect("preface");
+        write_frame(&mut writer, 0x4, 0, 0, &[]).await;
+        let stream_id = loop {
+            let (kind, flags, id, payload) = read_frame(&mut reader).await.expect("frame");
+            match kind {
+                0x4 if flags & 0x1 == 0 => write_frame(&mut writer, 0x4, 0x1, 0, &[]).await,
+                0x6 if flags & 0x1 == 0 => write_frame(&mut writer, 0x6, 0x1, 0, &payload).await,
+                0x1 => break id,
+                _ => {}
+            }
+        };
+        write_frame(&mut writer, 0x1, 0x4, stream_id, &[0x88]).await;
+        let mut goaway = stream_id.to_be_bytes().to_vec();
+        goaway.extend_from_slice(&0u32.to_be_bytes());
+        write_frame(&mut writer, 0x7, 0, 0, &goaway).await;
+        let _ = send_data_rx.await;
+        write_frame(&mut writer, 0x0, 0x0, stream_id, &[0, 0, 0, 0, 0]).await;
+        let _ = close_rx.await;
+    });
+
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let mut ch = super::connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
+        .await
+        .expect("initial connect");
+    let resp1 = call(&mut ch, request("/s/m1", tonic::body::Body::empty()))
+        .await
+        .expect("draining stream headers");
+    let mut live = ch.shared.live().expect("draining live connection");
+    assert!(
+        poll_fn(|cx| live.requests.poll_ready(cx)).await.is_err(),
+        "GOAWAY stops new streams on the draining connection"
+    );
+    assert!(events.lock().expect("events").is_empty());
+
+    assert!(
+        call(&mut ch, request("/s/m2", tonic::body::Body::empty()))
+            .await
+            .is_err(),
+        "redial after GOAWAY is refused once listener dropped"
+    );
+    assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
+
+    let _ = send_data_tx.send(());
+    let mut body1 = resp1.into_body();
+    let frame = poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx))
+        .await
+        .expect("data frame")
+        .expect("ok frame");
+    assert!(frame.data_ref().is_some_and(|d| !d.is_empty()));
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "delayed first DATA on draining connection must not emit Connected after failed redial"
+    );
+
+    let _ = close_tx.send(());
+    drop(body1);
+    drop(ch);
+    let _ = server.await;
+}

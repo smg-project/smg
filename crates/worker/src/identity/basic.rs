@@ -1282,9 +1282,9 @@ impl BasicWorker {
         let slot = &self.runtime.load().liveness_guard;
         if replace {
             slot.store(g);
-        } else {
-            slot.compare_and_swap(&None::<Arc<LivenessGuard>>, g);
+            return;
         }
+        slot.compare_and_swap(&None::<Arc<LivenessGuard>>, g);
     }
 
     fn primary_transport_hook(&self) -> TransportStateHook {
@@ -1315,9 +1315,20 @@ impl BasicWorker {
         })
     }
 
+    pub(crate) fn notify_stall_changed(&self) {
+        self.publish_state();
+        self.signal_liveness();
+    }
+
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
         let shared_runtime = other.shared_runtime();
         shared_runtime.bump_revision();
+        if self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
+            || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
+            || self.metadata.base_url() != other.metadata.base_url()
+        {
+            shared_runtime.forget_load_records();
+        }
         self.runtime.store(shared_runtime);
 
         let existing_cb = self.circuit_breaker.load();
