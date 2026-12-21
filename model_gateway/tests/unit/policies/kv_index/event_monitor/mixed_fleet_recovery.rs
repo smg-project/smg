@@ -9,8 +9,8 @@ use openai_protocol::{
     worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
 };
 use smg_grpc_client::common_proto::{
-    kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheEvent, KvEventBatch,
-    KvSnapshotChunk,
+    kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared, KvCacheEvent,
+    KvEventBatch, KvSnapshotChunk,
 };
 use smg_worker::{
     identity::basic::Worker,
@@ -29,7 +29,7 @@ use crate::{
         kv_index::index_backend::KvIndex, CacheAwareConfig, CacheAwarePolicy, CacheNamespace,
         LoadBalancingPolicy, SelectWorkerInfo,
     },
-    routers::grpc::backend_client::BasicWorkerBuilder,
+    routers::{common::snapshot::RoutingPool, grpc::backend_client::BasicWorkerBuilder},
 };
 
 const BLOCK_SIZE: usize = 4;
@@ -66,17 +66,14 @@ fn dp_rank_worker(engine_url: &str, model: &str, rank: usize, size: usize) -> Ar
 }
 
 fn approx_worker(url: &str, model: &str) -> Arc<dyn Worker> {
-    Arc::new(
-        BasicWorkerBuilder::new(url)
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Http)
-            .model(ModelCard::new(model))
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build(),
-    )
+    grpc_worker_for_model(url, model)
+}
+
+fn init_grpc_pool(policy: &CacheAwarePolicy, workers: &[Arc<dyn Worker>]) {
+    for worker in workers {
+        assert!(RoutingPool::GrpcPipelineRegular.matches(worker.as_ref()));
+    }
+    policy.init_workers(workers);
 }
 
 fn policy_with_monitor(
@@ -143,6 +140,13 @@ fn removed_event(seq_hashes: &[i64]) -> KvCacheEvent {
     }
 }
 
+fn cleared_event() -> KvCacheEvent {
+    KvCacheEvent {
+        event_id: 0,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
+    }
+}
+
 fn live_batch(seq: u64, dp_rank: Option<i32>, events: Vec<KvCacheEvent>) -> KvEventBatch {
     KvEventBatch {
         sequence_number: seq,
@@ -158,8 +162,11 @@ fn snapshot_chunk(
     index: u32,
     count: u32,
     blocks: u64,
-    events: Vec<KvCacheEvent>,
+    mut events: Vec<KvCacheEvent>,
 ) -> KvEventBatch {
+    if index == 0 {
+        events.insert(0, cleared_event());
+    }
     KvEventBatch {
         sequence_number: seq,
         dp_rank,
@@ -216,14 +223,14 @@ fn mixed_pool_falls_back_to_token_tree_when_resync_or_restart_empties_event_inde
     const MODEL: &str = "mixed-fallback-m";
     let (policy, _monitor, index, sink) = policy_with_monitor(MODEL);
     let worker_a = grpc_worker_for_model("grpc://event-a:9000", MODEL);
-    let worker_b = approx_worker("http://approx-b:8000", MODEL);
-    let worker_c = approx_worker("http://approx-c:8000", MODEL);
+    let worker_b = approx_worker("grpc://approx-b:9001", MODEL);
+    let worker_c = approx_worker("grpc://approx-c:9002", MODEL);
     let workers = vec![
         Arc::clone(&worker_a),
         Arc::clone(&worker_b),
         Arc::clone(&worker_c),
     ];
-    policy.init_workers(&workers);
+    init_grpc_pool(&policy, &workers);
 
     let prefix = [10u32, 11, 12, 13, 14, 15, 16, 17];
     // Pre-populate worker B's approximate TokenTree while the event index is empty.
@@ -311,13 +318,13 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
     let (policy, _monitor, index, sink) = policy_with_monitor(MODEL);
     let rank0 = dp_rank_worker(ENGINE, MODEL, 0, 2);
     let rank1 = dp_rank_worker(ENGINE, MODEL, 1, 2);
-    let worker_b = approx_worker("http://approx-dp-b:8000", MODEL);
+    let worker_b = approx_worker("grpc://approx-dp-b:9001", MODEL);
     let workers = vec![
         Arc::clone(&rank0),
         Arc::clone(&rank1),
         Arc::clone(&worker_b),
     ];
-    policy.init_workers(&workers);
+    init_grpc_pool(&policy, &workers);
 
     // Non-event worker B stays idle so misses land on B while event hits beat B's load.
     rank0.increment_load();
@@ -340,6 +347,7 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
     let rank1_id = index.worker_id(rank1.url()).expect("rank 1 interned");
     let p0 = [101u32, 102, 103, 104, 105, 106, 107, 108];
     let p1 = [201u32, 202, 203, 204, 205, 206, 207, 208];
+    let p1_new = [251u32, 252, 253, 254, 255, 256, 257, 258];
 
     assert_eq!(
         admit_batch(
@@ -389,7 +397,7 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
     assert_eq!(select_for(&policy, &workers, &p1, None), 1);
     assert_eq!(select_for(&policy, &workers, &p0, None), 2);
 
-    // Rebuild the shared DP engine state via a 2-chunk snapshot covering both ranks.
+    // Rebuild both ranks via a 2-chunk snapshot with a distinct prefix on rank 1 to prove clear.
     let chunk0 = snapshot_chunk(
         10,
         Some(0),
@@ -404,14 +412,26 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
         1,
         2,
         4,
-        vec![stored_event(&[40, 41], &p1, None, None, None)],
+        vec![stored_event(&[40, 41], &p1_new, None, None, None)],
     );
     assert_eq!(admit_batch(&feed, row_id, &chunk0), BatchOutcome::Applied);
     assert_eq!(admit_batch(&feed, row_id, &chunk1), BatchOutcome::Applied);
     assert_eq!(index.worker_block_count(rank0_id), 2);
     assert_eq!(index.worker_block_count(rank1_id), 2);
+    assert!(index
+        .find_matches(&plain_hashes(&p1), false)
+        .scores
+        .is_empty());
+    assert_eq!(
+        index
+            .find_matches(&plain_hashes(&p1_new), false)
+            .scores
+            .get(&rank1_id),
+        Some(&2)
+    );
     assert_eq!(select_for(&policy, &workers, &p0, None), 0);
-    assert_eq!(select_for(&policy, &workers, &p1, None), 1);
+    assert_eq!(select_for(&policy, &workers, &p1, None), 2);
+    assert_eq!(select_for(&policy, &workers, &p1_new, None), 1);
     assert_eq!(
         feed.cursor(row_id, 0),
         Some(KvCursor {
@@ -435,9 +455,9 @@ fn abandoned_mid_snapshot_replaced_by_complete_snapshot_leaves_no_stale_routes_i
     const MODEL: &str = "mixed-snapshot-m";
     let (policy, _monitor, index, sink) = policy_with_monitor(MODEL);
     let worker_a = grpc_worker_for_model("grpc://snap-a:9000", MODEL);
-    let worker_b = approx_worker("http://snap-b:8000", MODEL);
+    let worker_b = approx_worker("grpc://snap-b:9001", MODEL);
     let workers = vec![Arc::clone(&worker_a), Arc::clone(&worker_b)];
-    policy.init_workers(&workers);
+    init_grpc_pool(&policy, &workers);
     worker_a.increment_load();
 
     let (feed, row_id) = sink
@@ -464,7 +484,7 @@ fn abandoned_mid_snapshot_replaced_by_complete_snapshot_leaves_no_stale_routes_i
     );
     assert_eq!(select_for(&policy, &workers, &p_old, None), 0);
 
-    // Deliver partial chunk 0/2 without an in-band Cleared event, then abandon the snapshot.
+    // Deliver chunk 0/2 and abandon before chunk 1 arrives.
     let partial = snapshot_chunk(
         10,
         None,
@@ -477,6 +497,7 @@ fn abandoned_mid_snapshot_replaced_by_complete_snapshot_leaves_no_stale_routes_i
     assert_eq!(select_for(&policy, &workers, &p_partial, None), 0);
 
     feed.resync(row_id, None, ResyncReason::SnapshotAbandoned);
+    assert_eq!(index.worker_block_count(worker_a_id), 2);
     assert_eq!(feed.cursor(row_id, 0), Some(KvCursor::default()));
 
     // Deliver a complete 2-chunk replacement snapshot holding only P_new.
@@ -529,16 +550,9 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
     const MODEL: &str = "mixed-ns-m";
     let (policy, _monitor, index, sink) = policy_with_monitor(MODEL);
     let worker_a = grpc_worker_for_model("grpc://ns-a:9000", MODEL);
-    let worker_b = approx_worker("http://ns-b:8000", MODEL);
+    let worker_b = approx_worker("grpc://ns-b:9001", MODEL);
     let workers = vec![Arc::clone(&worker_a), Arc::clone(&worker_b)];
-    policy.init_workers(&workers);
-    worker_a.increment_load();
-
-    let (feed, row_id) = sink
-        .open(Arc::clone(&index), MODEL, worker_a.url(), None, None)
-        .expect("intern worker A")
-        .into_feed();
-    let worker_a_id = index.worker_id(worker_a.url()).expect("worker A interned");
+    init_grpc_pool(&policy, &workers);
 
     let tokens = [301u32, 302, 303, 304, 305, 306, 307, 308];
     let extended = [
@@ -546,6 +560,28 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
     ];
     let ns_1 = derive_namespace(Some("lora-1"), Some("salt-1"));
     let ns_2 = derive_namespace(Some("lora-2"), Some("salt-2"));
+
+    // Seed worker B's approximate TokenTree under ns_2 while KvIndex is empty; higher load on B
+    // ensures B wins only via a namespaced TokenTree hit while ns_1 and None go to idle A.
+    assert!(index.is_empty());
+    assert_eq!(
+        select_for(&policy, &[Arc::clone(&worker_b)], &extended, Some(ns_2)),
+        0
+    );
+    worker_b.increment_load();
+    assert_eq!(select_for(&policy, &workers, &extended, Some(ns_2)), 1);
+    assert_eq!(select_for(&policy, &workers, &tokens, Some(ns_1)), 0);
+    assert_eq!(select_for(&policy, &workers, &tokens, None), 0);
+
+    // Flip loads so event-indexed hits beat idle B while misses route to B.
+    worker_a.increment_load();
+    worker_b.decrement_load();
+
+    let (feed, row_id) = sink
+        .open(Arc::clone(&index), MODEL, worker_a.url(), None, None)
+        .expect("intern worker A")
+        .into_feed();
+    let worker_a_id = index.worker_id(worker_a.url()).expect("worker A interned");
 
     let b1 = live_batch(
         1,
@@ -596,8 +632,30 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
     assert_eq!(admit_batch(&feed, row_id, &b2), BatchOutcome::Applied);
     assert_eq!(admit_batch(&feed, row_id, &b3), BatchOutcome::Applied);
 
-    // A stale duplicate carrying a removal must be skipped without evicting namespace 2.
-    let stale_dup = live_batch(2, None, vec![removed_event(&[201, 202])]);
+    let ext_hashes_1 = request_content_hashes_with_seed(&extended, BLOCK_SIZE, ns_1.event_seed());
+    let ext_hashes_2 = request_content_hashes_with_seed(&extended, BLOCK_SIZE, ns_2.event_seed());
+    assert_eq!(index.worker_block_count(worker_a_id), 5);
+    assert_eq!(
+        index
+            .find_matches(&ext_hashes_2, false)
+            .scores
+            .get(&worker_a_id),
+        Some(&3)
+    );
+    assert_eq!(
+        index
+            .find_matches(&ext_hashes_1, false)
+            .scores
+            .get(&worker_a_id),
+        Some(&2)
+    );
+    assert!(index
+        .find_matches(&plain_hashes(&extended), false)
+        .scores
+        .is_empty());
+
+    // A stale duplicate removing all live ns_2 blocks must be skipped without mutating the index.
+    let stale_dup = live_batch(2, None, vec![removed_event(&[201, 202, 203])]);
     assert_eq!(
         admit_batch(&feed, row_id, &stale_dup),
         BatchOutcome::Skipped
@@ -610,6 +668,25 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
             degraded: false,
         })
     );
+    assert_eq!(index.worker_block_count(worker_a_id), 5);
+    assert_eq!(
+        index
+            .find_matches(&ext_hashes_2, false)
+            .scores
+            .get(&worker_a_id),
+        Some(&3)
+    );
+    assert_eq!(
+        index
+            .find_matches(&ext_hashes_1, false)
+            .scores
+            .get(&worker_a_id),
+        Some(&2)
+    );
+    assert!(index
+        .find_matches(&plain_hashes(&extended), false)
+        .scores
+        .is_empty());
     assert_eq!(select_for(&policy, &workers, &tokens, Some(ns_1)), 0);
     assert_eq!(select_for(&policy, &workers, &extended, Some(ns_2)), 0);
     assert_eq!(select_for(&policy, &workers, &tokens, None), 1);
@@ -649,6 +726,28 @@ fn namespaced_blocks_stay_isolated_across_gap_replay_duplicate_skip_and_restart_
         feed.cursor(row_id, 0),
         Some(KvCursor {
             applied: 1,
+            replay_pending: false,
+            degraded: false,
+        })
+    );
+
+    // Emptying worker A on restart falls back to worker B's TokenTree strictly for ns_2.
+    worker_a.decrement_load();
+    worker_b.increment_load();
+    feed.reconnected(row_id);
+    assert_eq!(
+        admit_batch(&feed, row_id, &live_batch(0, None, vec![cleared_event()])),
+        BatchOutcome::Applied
+    );
+    assert!(index.is_empty());
+    assert_eq!(index.worker_block_count(worker_a_id), 0);
+    assert_eq!(select_for(&policy, &workers, &extended, Some(ns_2)), 1);
+    assert_eq!(select_for(&policy, &workers, &extended, Some(ns_1)), 0);
+    assert_eq!(select_for(&policy, &workers, &extended, None), 0);
+    assert_eq!(
+        feed.cursor(row_id, 0),
+        Some(KvCursor {
+            applied: 0,
             replay_pending: false,
             degraded: false,
         })
