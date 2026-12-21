@@ -1,5 +1,8 @@
 use super::*;
 
+/// Incremented when any run's 24-bit seqlock wraps to 0, widening optimistic revisions beyond 2^23.
+pub(super) static SEQLOCK_WRAPS: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 pub(super) struct RunMeta {
     pub(super) dead: bool,
@@ -107,17 +110,17 @@ impl Run {
     }
 
     #[inline(always)]
-    fn read_stable<T>(&self, read: impl Fn() -> T) -> (T, u64) {
+    fn read_stable<T>(&self, read: impl Fn() -> T) -> (T, (u64, u64)) {
         loop {
+            let wraps = SEQLOCK_WRAPS.load(Ordering::Acquire);
             let before = self.version.load(Ordering::Acquire);
             if before & 1 == 1 {
                 std::hint::spin_loop();
                 continue;
             }
             let value = read();
-            fence(Ordering::Acquire);
-            if self.version.load(Ordering::Relaxed) == before {
-                return (value, before);
+            if self.confirm((before, wraps)) {
+                return (value, (before, wraps));
             }
         }
     }
@@ -125,7 +128,7 @@ impl Run {
     /// An in-place append only grows `len`, published by release after its hashes, and needs no
     /// version; every other window change goes through `begin_update`.
     #[inline]
-    pub(super) fn snapshot(&self) -> (ReadWindow, u64) {
+    pub(super) fn snapshot(&self) -> (ReadWindow, (u64, u64)) {
         self.read_stable(|| ReadWindow {
             block: self.block.load(Ordering::Relaxed),
             base: self.base.load(Ordering::Relaxed),
@@ -137,7 +140,7 @@ impl Run {
 
     /// Full window including writer-side `engine` and `forwards`, under this run's seqlock.
     #[inline]
-    pub(super) fn snapshot_full(&self, writer: &RunWriter) -> (Window, u64) {
+    pub(super) fn snapshot_full(&self, writer: &RunWriter) -> (Window, (u64, u64)) {
         self.read_stable(|| Window {
             block: self.block.load(Ordering::Relaxed),
             base: self.base.load(Ordering::Relaxed),
@@ -150,9 +153,10 @@ impl Run {
     }
 
     #[inline]
-    pub(super) fn confirm(&self, version: u64) -> bool {
+    pub(super) fn confirm(&self, rev: (u64, u64)) -> bool {
         fence(Ordering::Acquire);
-        self.version.load(Ordering::Relaxed) == version
+        self.version.load(Ordering::Acquire) == rev.0
+            && SEQLOCK_WRAPS.load(Ordering::Relaxed) == rev.1
     }
 
     /// Opens a seqlock step; callers must hold `meta` (load+store, wraps at 2^24 without carry).
@@ -172,8 +176,10 @@ impl Run {
     /// Closes a seqlock step and updates bits 24..32; callers must hold `meta`.
     pub(super) fn end_update_flags(&self, clear: u64, set: u64) {
         let v = self.version.load(Ordering::Relaxed);
-        let next = (v & !(SEQ_MASK + clear)) + set + ((v + 1) & SEQ_MASK);
-        self.version.store(next, Ordering::Release);
+        let seq = (v + 1) & SEQ_MASK;
+        (seq == 0).then(|| SEQLOCK_WRAPS.fetch_add(1, Ordering::AcqRel));
+        self.version
+            .store((v & !(SEQ_MASK + clear)) + set + seq, Ordering::Release);
     }
 
     /// Advances the generation and resets the window; callers must hold `meta`.
@@ -456,7 +462,19 @@ impl RunSlab {
                     + size_of::<OnceLock<Box<[AtomicU64]>>>()
             })
             .sum::<usize>()
-            + self.hot_bytes()
+            + self.hot.get().map_or(0, |p| {
+                size_of::<HotPool>()
+                    + p.0.iter().filter(|s| s.get().is_some()).count() * size_of::<HotCoverage>()
+            })
+    }
+
+    pub(super) fn hot_get(&self, v: u64) -> Option<&HotCoverage> {
+        hot_slot(v).and_then(|s| self.hot_slot_ref(s))
+    }
+
+    #[cold]
+    fn hot_slot_ref(&self, s: usize) -> Option<&HotCoverage> {
+        self.hot.get().and_then(|p| p.0[s].get()).map(Box::as_ref)
     }
 }
 

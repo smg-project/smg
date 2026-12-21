@@ -36,15 +36,6 @@ pub(super) struct HotCoverage {
 }
 
 impl HotCoverage {
-    fn new() -> Box<Self> {
-        Box::new(Self {
-            stripes: [const { CachePadded::new(AtomicU64::new(0)) }; 64],
-            witness: CachePadded::new((AtomicU32::new(GONE), AtomicBool::new(false))),
-            seq: [const { CachePadded::new(AtomicU64::new(0)) }; 3],
-            combining: CachePadded::new(AtomicBool::new(false)),
-        })
-    }
-
     pub(super) fn has(&self, w: u32) -> bool {
         self.stripes[(w & 63) as usize].load(Relaxed) & (1u64 << (w >> 6)) != 0
     }
@@ -71,10 +62,8 @@ impl HotCoverage {
         let mut vals = [0u64; MAX_WORDS];
         self.read_words(&mut vals[..words], n.load(Acquire));
         for (i, &v) in vals[..words].iter().enumerate() {
-            let cell = (v != 0).then(|| to.cell_or_make(i)).or_else(|| to.cell(i));
-            if let Some(c) = cell.filter(|c| c.load(Relaxed) != v) {
-                fence(Acquire);
-                c.store(v, Release);
+            if let Some(c) = (v != 0).then(|| to.cell_or_make(i)).or_else(|| to.cell(i)) {
+                (c.load(Relaxed) != v).then(|| c.store(v, Release));
             }
         }
     }
@@ -107,43 +96,14 @@ impl HotCoverage {
             }
         }
     }
-
-    fn load_from(&self, from: Coverage<'_>, words: usize) {
-        for i in 0..words {
-            let mut val = from.cell(i).map_or(0, |c| c.swap(0, Relaxed));
-            while val != 0 {
-                self.stripes[val.trailing_zeros() as usize].fetch_or(1u64 << i, Relaxed);
-                val &= val - 1;
-            }
-        }
-        self.witness.0.store(self.any_holder(), Relaxed);
-    }
 }
 
-pub(super) struct HotPool([OnceLock<Box<HotCoverage>>; 64], AtomicU64);
-
-impl RunSlab {
-    pub(super) fn hot_get(&self, v: u64) -> Option<&HotCoverage> {
-        hot_slot(v).and_then(|s| self.hot_slot_ref(s))
-    }
-
-    #[cold]
-    fn hot_slot_ref(&self, s: usize) -> Option<&HotCoverage> {
-        self.hot.get().and_then(|p| p.0[s].get()).map(Box::as_ref)
-    }
-
-    pub(super) fn hot_bytes(&self) -> usize {
-        let Some(p) = self.hot.get() else { return 0 };
-        size_of::<HotPool>()
-            + p.0.iter().filter(|s| s.get().is_some()).count() * size_of::<HotCoverage>()
-    }
-}
+pub(super) struct HotPool(pub(super) [OnceLock<Box<HotCoverage>>; 64], AtomicU64);
 
 impl ChainIndex {
     #[inline(always)]
     pub(super) fn has_cov(&self, cov: Coverage<'_>, v: u64, w: u32) -> bool {
-        let h = self.slab.hot_get(v);
-        h.map_or_else(|| has(cov, w), |h| h.has(w))
+        Option::map_or_else(self.slab.hot_get(v), || has(cov, w), |h| h.has(w))
     }
 
     pub(super) fn is_empty_cov(&self, cov: Coverage<'_>, v: u64) -> bool {
@@ -153,17 +113,13 @@ impl ChainIndex {
     }
 
     pub(super) fn set_full(&self, id: u32, cov: Coverage<'_>, v: u64, w: u32, op: Flip) {
-        match (v & HOT_MASK != 0, op) {
-            (true, _) => self.hot_write_locked(id, w, op),
-            (false, Flip::Join) => set(cov, w),
-            (false, Flip::Leave) => clear(cov, w),
-        }
+        let hot = (v & HOT_MASK != 0).then(|| self.hot_write_locked(id, w, op));
+        hot.unwrap_or_else(|| (if op == Flip::Join { set } else { clear })(cov, w));
     }
 
     #[cold]
     pub(super) fn lock_slow<'a>(&self, id: u32, w: &'a RunWriter, exp: u32) -> MetaGuard<'a> {
-        let meta = w.meta.lock();
-        let (run, cov) = self.slab.run_and_coverage(id);
+        let (meta, (run, cov)) = (w.meta.lock(), self.slab.run_and_coverage(id));
         let v = run.version.load(Relaxed);
         if !meta.dead && !is_root(id) && v & HOT_MASK == 0 && (v >> 32) as u32 == exp {
             let tag = (u64::from(exp) << 36) + (u64::from(id) << 4);
@@ -173,34 +129,44 @@ impl ChainIndex {
             self.hot_misses[id as usize & 63].store(u64::from(cold) * (tag + hits), Relaxed);
             let mk = || Box::new(HotPool([const { OnceLock::new() }; 64], AtomicU64::new(!0)));
             let take = |m: u64| (m != 0).then(|| m & (m - 1));
-            if !cold {
-                let pool = self.slab.hot.get_or_init(mk);
-                if let Ok(prev) = pool.1.try_update(AcqRel, Relaxed, take) {
-                    let slot = prev.trailing_zeros() as usize;
-                    let hot = pool.0[slot].get_or_init(HotCoverage::new);
-                    run.begin_update();
-                    hot.load_from(cov, self.coverage_words());
-                    run.end_update_flags(0, (((slot + 1) as u64) << 25) + HOT_DIRECT);
+            let p = (!cold).then(|| self.slab.hot.get_or_init(mk));
+            if let Some((p, Ok(prev))) = p.map(|p| (p, p.1.try_update(AcqRel, Relaxed, take))) {
+                let slot = prev.trailing_zeros() as usize;
+                let hot = p.0[slot].get_or_init(|| {
+                    Box::new(HotCoverage {
+                        stripes: [const { CachePadded::new(AtomicU64::new(0)) }; 64],
+                        witness: CachePadded::new((AtomicU32::new(GONE), AtomicBool::new(false))),
+                        seq: [const { CachePadded::new(AtomicU64::new(0)) }; 3],
+                        combining: CachePadded::new(AtomicBool::new(false)),
+                    })
+                });
+                run.begin_update();
+                for i in 0..self.coverage_words() {
+                    let mut val = cov.cell(i).map_or(0, |c| c.swap(0, Relaxed));
+                    while val != 0 {
+                        hot.stripes[val.trailing_zeros() as usize].fetch_or(1u64 << i, Relaxed);
+                        val &= val - 1;
+                    }
                 }
+                hot.witness.0.store(hot.any_holder(), Relaxed);
+                run.end_update_flags(0, (((slot + 1) as u64) << 25) + HOT_DIRECT);
             }
         }
         meta
     }
 
     #[cold]
-    pub(super) fn or_hot_cov(&self, v: u64, dst: &mut [u64]) {
+    pub(super) fn or_hot(&self, v: u64, dst: &mut [u64]) {
         if let Some(h) = self.slab.hot_get(v) {
             (!h.witness.1.load(Relaxed)).then(|| h.witness.1.store(true, Relaxed));
             h.read_words(dst, self.interned_workers.load(Acquire));
         }
     }
 
-    #[cold]
     pub(super) fn switch_hot_to_combined(&self, id: u32) {
         let (run, wr, cov) = self.slab.run_writer_and_coverage(id);
-        let (meta, v) = (wr.meta.lock(), run.version.load(Relaxed));
-        let ok = !meta.dead && v & HOT_DIRECT != 0;
-        if let Some(h) = ok.then(|| self.slab.hot_get(v)).flatten() {
+        let (m, v) = (wr.meta.lock(), run.version.load(Relaxed));
+        if let Some(h) = Option::filter(self.slab.hot_get(v), |_| !m.dead && v & HOT_DIRECT != 0) {
             run.begin_update();
             self.drain_hot(id, v);
             h.copy_into(cov, &self.slab, &self.interned_workers);
@@ -233,7 +199,6 @@ impl ChainIndex {
         p.1.fetch_or(1u64 << slot, Release);
     }
 
-    #[cold]
     pub(super) fn hot_write_locked(&self, id: u32, w: u32, op: Flip) {
         let (run, cov) = self.slab.run_and_coverage(id);
         let v = run.version.load(Relaxed);
@@ -253,18 +218,18 @@ impl ChainIndex {
     }
 
     #[inline(never)]
-    pub(super) fn try_hot_flip(&self, w: u32, id: u32, ver: u64, len: u32, op: Flip) -> bool {
-        let ok = |h: &&HotCoverage| ver & HOT_DIRECT == 0 || !h.witness.1.load(Relaxed);
-        self.slab.hot_get(ver).filter(ok).is_some_and(|h| {
-            let (run, wr, cov) = self.slab.run_writer_and_coverage(id);
+    pub(super) fn try_hot_flip(&self, w: u32, id: u32, r: (u64, u64), n: usize, op: Flip) -> bool {
+        let ok = |h: &&HotCoverage| r.0 & HOT_DIRECT == 0 || !h.witness.1.load(Relaxed);
+        self.slab.hot_get(r.0).filter(ok).is_some_and(|h| {
+            let ((run, wr, cov), j) = (self.slab.run_writer_and_coverage(id), op == Flip::Join);
             self.active_runs[w as usize].store(id, SeqCst);
-            let j = op == Flip::Join;
-            let ok = run.version.load(SeqCst) == ver
-                && (run.len.load(Relaxed), run.partials.load(Relaxed)) == (len, NONE)
+            let ok = (run.version.load(SeqCst), SEQLOCK_WRAPS.load(Relaxed)) == r
+                && (run.len.load(Relaxed) as usize, run.partials.load(Relaxed)) == (n, NONE)
                 && (j || (wr.forwards.load(Relaxed) == NONE && h.has(w)))
                 && matches!(h.witness.0.load(Acquire), t if t != GONE && (j || t != w));
-            ok.then(|| h.flip(cov, &self.slab, &self.interned_workers, w, op, ver));
+            ok.then(|| h.flip(cov, &self.slab, &self.interned_workers, w, op, r.0));
             self.active_runs[w as usize].store(GONE, Release);
+            ok.then(|| (if j { Self::credit } else { Self::debit })(self, w, n));
             ok
         })
     }
@@ -272,29 +237,23 @@ impl ChainIndex {
     #[inline(never)]
     pub(super) fn try_leave_hot(&self, w: u32, id: u32, gen: Option<u32>, off: &mut [u32]) -> bool {
         let (run, writer) = self.slab.run_and_writer(id);
-        let (win, ver) = run.snapshot_full(writer);
-        let ok = (win.forwards, win.partials) == (NONE, NONE)
-            && gen.is_none_or(|g| g == (ver >> 32) as u32)
+        let (win, rev) = run.snapshot_full(writer);
+        (win.forwards, win.partials) == (NONE, NONE)
+            && gen.is_none_or(|g| g == (rev.0 >> 32) as u32)
             && covers_whole_run(off, win.len)
-            && self.try_hot_flip(w, id, ver, win.len, Flip::Leave);
-        ok.then(|| self.debit(w, win.len as usize));
-        ok
+            && self.try_hot_flip(w, id, rev, win.len as usize, Flip::Leave)
     }
 
     #[cold]
     pub(super) fn claim_locked(&self, id: u32, exp: u32, off: usize, ch: u32, hd: u64) -> Claim {
-        let (r, wr) = self.slab.run_and_writer(id);
-        let meta = wr.meta.lock();
-        let (len, dead) = (r.len(), meta.dead || r.generation() != exp);
-        let p = || r.block.load(Relaxed) + r.base.load(Relaxed) + off as u32;
-        if dead || off > len || (off < len && self.arena.words(p(), 1)[0].load(Relaxed) == hd) {
+        let ((r, wr), c) = (self.slab.run_and_writer(id), self.slab.run(ch));
+        let (m, n) = (wr.meta.lock(), r.len());
+        if m.dead || r.generation() != exp || off > n || (off < n && self.hash_at(r, off) == hd) {
             return Claim::Changed;
         }
-        let c = self.slab.run(ch);
         c.start.store((r.start() + off) as u32, Relaxed);
         let f = |x: Option<(u32, u32)>| x.map_or(Claim::Inserted, |(o, g)| Claim::Exists(o, g));
-        self.link_child(id, r, wr, off, hd, ch)
-            .map_or(Claim::Full, f)
+        Result::map_or(self.link_child(id, r, wr, off, hd, ch), Claim::Full, f)
     }
 }
 

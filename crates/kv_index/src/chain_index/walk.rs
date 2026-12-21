@@ -119,7 +119,7 @@ impl ChainIndex {
             let mut walked = 0usize;
             loop {
                 let (run, coverage) = self.slab.run_and_coverage(run_id);
-                let (window, version) = run.snapshot();
+                let (window, (version, wraps)) = run.snapshot();
                 if (version >> 32) as u32 != expected {
                     break;
                 }
@@ -132,9 +132,7 @@ impl ChainIndex {
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
                 }
-                if version & HOT_DIRECT != 0 {
-                    self.or_hot_cov(version, &mut held[..words]);
-                }
+                (version & HOT_DIRECT != 0).then(|| self.or_hot(version, &mut held[..words]));
                 // A worker moving from a prefix to the whole run gains its bit before it loses its
                 // entry, so the coverage word is read again after the partial table and a bit seen
                 // either time counts.
@@ -157,9 +155,7 @@ impl ChainIndex {
                     for (index, word) in held[..words].iter_mut().enumerate() {
                         *word |= coverage.word(index);
                     }
-                    if version & HOT_DIRECT != 0 {
-                        self.or_hot_cov(version, &mut held[..words]);
-                    }
+                    (version & HOT_DIRECT != 0).then(|| self.or_hot(version, &mut held[..words]));
                 }
                 let next = if position + matched < content_hashes.len() {
                     self.arena.table_find(
@@ -169,7 +165,7 @@ impl ChainIndex {
                 } else {
                     None
                 };
-                if !run.confirm(version) {
+                if !run.confirm((version, wraps)) {
                     continue;
                 }
                 walked += 1;

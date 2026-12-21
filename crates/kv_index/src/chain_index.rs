@@ -618,7 +618,7 @@ impl ChainIndex {
             }
             let (run, writer) = self.slab.run_and_writer(at.run);
             let (window, version) = run.snapshot_full(writer);
-            let generation = (version >> 32) as u32;
+            let generation = (version.0 >> 32) as u32;
             if expected.is_some_and(|wanted| wanted != generation)
                 || (!is_root(at.run) && window.len == 0)
             {
@@ -790,7 +790,7 @@ impl ChainIndex {
         child: u32,
         offset: usize,
         head: u64,
-        planned: u64,
+        planned: (u64, u64),
     ) -> Claim {
         let (run, writer) = self.slab.run_and_writer(run_id);
         loop {
@@ -798,10 +798,9 @@ impl ChainIndex {
             let version = run.version.load(Ordering::SeqCst);
             if version & 1 == 1 {
                 writer.inflight.fetch_sub(1, Ordering::SeqCst);
-                std::hint::spin_loop();
-                continue;
+                return Claim::Changed;
             }
-            if version != planned {
+            if (version, SEQLOCK_WRAPS.load(Ordering::Relaxed)) != planned {
                 writer.inflight.fetch_sub(1, Ordering::SeqCst);
                 return Claim::Changed;
             }
@@ -1052,13 +1051,13 @@ impl ChainIndex {
             .filter(|(_, cutoff)| *cutoff as usize > at)
             .map(|&(worker, cutoff)| (worker, cutoff - at as u32))
             .collect();
+        let words = self.coverage_words();
         // The forwarding record is how a removal past `at` reaches the suffix: its room is taken
         // before anything changes, so a split that could not be recorded is not made.
         let grown_forwards = self.forwards_room(writer).ok_or(AtCap)?;
         run.begin_update();
         writer.wait_inflight();
         self.drain_hot(run_id, v);
-        let words = self.coverage_words();
         let suffix_held = !self.is_empty_cov(coverage, v) || !beyond.is_empty();
         let start = run.start();
         let mut kept: Vec<(u64, u32, u32)> = Vec::new();
@@ -1349,7 +1348,7 @@ impl ChainIndex {
         let mut force_lock = false;
         loop {
             let (run, writer) = self.slab.run_and_writer(run_id);
-            let (window, version) = run.snapshot_full(writer);
+            let (window, rev @ (version, _)) = run.snapshot_full(writer);
             if (version >> 32) as u32 != expected || (!is_root(run_id) && window.len == 0) {
                 return Walk::Restart;
             }
@@ -1385,7 +1384,7 @@ impl ChainIndex {
             } else {
                 self.plan_child(&window, len, remaining[0].content_hash.0)
             };
-            if !run.confirm(version) {
+            if !run.confirm(rev) {
                 continue;
             }
             match plan {
@@ -1420,7 +1419,7 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     };
                     set(self.slab.coverage(new_id), worker);
-                    let mut claim = self.insert_child(run_id, new_id, at, head, version);
+                    let mut claim = self.insert_child(run_id, new_id, at, head, rev);
                     if matches!(claim, Claim::Changed) {
                         claim = self.claim_locked(run_id, expected, at, new_id, head);
                     }
@@ -1453,14 +1452,10 @@ impl ChainIndex {
                         }
                     }
                 }
+                Plan::JoinHot(m, _) if !self.try_hot_flip(worker, run_id, rev, m, Flip::Join) => {
+                    force_lock = true;
+                }
                 Plan::Skip(matched, conflicts) | Plan::JoinHot(matched, conflicts) => {
-                    if matches!(plan, Plan::JoinHot(..)) {
-                        if !self.try_hot_flip(worker, run_id, version, matched as u32, Flip::Join) {
-                            force_lock = true;
-                            continue;
-                        }
-                        self.credit(worker, matched);
-                    }
                     pending.push(Placed {
                         run: run_id,
                         offset: offset as u32,
