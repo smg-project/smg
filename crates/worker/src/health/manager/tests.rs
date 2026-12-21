@@ -5476,6 +5476,129 @@ fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
     assert_eq!(decoded.loads[0].num_waiting_reqs, 0);
 }
 
+#[test]
+fn fleet_loads_rebases_prefill_work_to_now() {
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+
+    let now = std::time::Instant::now();
+    let report_sampled_at = now - Duration::from_secs(6);
+    let row0_sampled_at = now - Duration::from_secs(1);
+    let mut report = load_report(&[(0, 1, 0, 0.2), (1, 1, 0, 0.3)]);
+    report.sampled_at = Some(report_sampled_at);
+    report.loads[0].sampled_at = Some(row0_sampled_at);
+    report.loads[0].estimated_running_prefill_tokens = Some(1_000.0);
+    report.loads[0].estimated_prefill_token_rate = Some(200.0);
+    report.loads[1].sampled_at = None;
+    report.loads[1].estimated_running_prefill_tokens = Some(400.0);
+    report.loads[1].estimated_prefill_token_rate = Some(200.0);
+
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+
+    let common_now = body
+        .sampled_at
+        .expect("fleet response stamped at rebase time");
+    let json = serde_json::to_string(&body).expect("serialize");
+    let decoded: WorkerLoadResponse = serde_json::from_str(&json).expect("deserialize");
+    let rank0 = decoded.loads[0]
+        .estimated_running_prefill_tokens
+        .expect("rank 0 prefill work");
+    let expected_rank0 =
+        (1_000.0 - 200.0 * common_now.duration_since(row0_sampled_at).as_secs_f64()).max(0.0);
+    assert!(
+        rank0 > 0.0 && (rank0 - expected_rank0).abs() < 1e-6,
+        "rank 0 prefill work must decay from row.sampled_at to now (got {rank0}, expected {expected_rank0})"
+    );
+    assert_eq!(
+        decoded.loads[1].estimated_running_prefill_tokens,
+        Some(0.0),
+        "rank 1 prefill work must decay from report.sampled_at to 0"
+    );
+
+    assert_eq!(body.loads[0].sampled_at, Some(common_now));
+    assert_eq!(body.loads[1].sampled_at, Some(common_now));
+}
+
+#[test]
+fn fleet_loads_advances_kept_token_ages_when_restamping() {
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+
+    let now = std::time::Instant::now();
+    let report_sampled_at = now - Duration::from_millis(2_500);
+    let row0_sampled_at = now - Duration::from_millis(1_250);
+    let mut report = load_report(&[(0, 1, 0, 0.2), (1, 1, 0, 0.3)]);
+    report.sampled_at = Some(report_sampled_at);
+    report.loads[0].sampled_at = Some(row0_sampled_at);
+    report.loads[0].kept_used_tokens_age_ms = Some(150);
+    report.loads[0].kept_total_tokens_age_ms = Some(u32::MAX - 50);
+    report.loads[0].values = vec![
+        crate::worker::NamedValue {
+            name: Arc::from("kv_hit_rate"),
+            unit: Arc::from("ratio"),
+            value: 0.75,
+            age_ms: Some(30),
+        },
+        crate::worker::NamedValue {
+            name: Arc::from("queue_depth"),
+            unit: Arc::from("requests"),
+            value: 2.0,
+            age_ms: None,
+        },
+    ];
+    report.loads[1].sampled_at = None;
+    report.loads[1].kept_used_tokens_age_ms = None;
+    report.loads[1].kept_total_tokens_age_ms = Some(25);
+
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+
+    let common_now = body
+        .sampled_at
+        .expect("fleet response stamped at rebase time");
+    let ceil_ms = |from| {
+        u32::try_from(
+            common_now
+                .saturating_duration_since(from)
+                .as_nanos()
+                .div_ceil(1_000_000),
+        )
+        .unwrap_or(u32::MAX)
+    };
+    let elapsed0 = ceil_ms(row0_sampled_at);
+    let elapsed1 = ceil_ms(report_sampled_at);
+
+    assert_eq!(
+        body.loads[0].kept_used_tokens_age_ms,
+        Some(150 + elapsed0),
+        "rank 0 kept used age must advance from row.sampled_at"
+    );
+    assert_eq!(
+        body.loads[0].kept_total_tokens_age_ms,
+        Some(u32::MAX),
+        "rank 0 kept total age must saturate at u32::MAX"
+    );
+    assert_eq!(
+        body.loads[0].values[0].age_ms,
+        Some(30 + elapsed0),
+        "rank 0 named value age_ms must advance from row.sampled_at"
+    );
+    assert_eq!(
+        body.loads[0].values[1].age_ms, None,
+        "absent named value age_ms must stay None"
+    );
+    assert_eq!(
+        body.loads[1].kept_used_tokens_age_ms, None,
+        "absent kept age must stay None"
+    );
+    assert_eq!(
+        body.loads[1].kept_total_tokens_age_ms,
+        Some(25 + elapsed1),
+        "rank 1 kept total age must advance from report.sampled_at"
+    );
+}
+
 #[tokio::test]
 async fn test_profile_all_over_a_mixed_fleet_counts_the_failed() {
     let url_ok = spawn_admin_stub(StatusCode::OK).await;
@@ -7424,4 +7547,44 @@ async fn lagged_registry_event_clears_stale_schedule_and_rebuilds() {
         next_check,
         DeadlineSchedule::from([(pending, now), (ready, now + Duration::from_secs(7))])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_default_health_config_not_ready_worker_recovers_after_five_seconds() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://recovering:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })))
+            .health_config(HealthCheckConfig::default())
+            .build(),
+    );
+    worker.set_status(WorkerStatus::NotReady);
+    registry.register(worker.clone()).unwrap();
+    let mut manager = WorkerManager::start(registry, test_config(), None);
+
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "first passing probe is short of success_threshold"
+    );
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "second probe has not fired before the 5 s default timeout"
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::Ready,
+        "second recovery probe promotes the worker after the 5 s default timeout"
+    );
+    manager.shutdown().await;
 }

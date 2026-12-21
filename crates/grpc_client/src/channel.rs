@@ -148,6 +148,9 @@ impl Service<Request<tonic::body::Body>> for Channel {
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
+            if let Some(p) = &probe {
+                let _ = p.end.set(Arc::clone(&connection.end));
+            }
             let kv = shared.kv.primary.clone().map(|p| {
                 shared.kv.active_streams.fetch_add(1, Ordering::AcqRel);
                 KvGuard(Arc::clone(&shared.kv.active_streams), p)
@@ -412,10 +415,15 @@ const KV_HDR: &str = "x-smg-kv-channel";
 const KV_FAILOVER: &str = "failover";
 const KV_RETIRED: &str = "retired";
 
-type DialRx = watch::Receiver<Option<Result<Connection, (ErrorKind, DialFailure)>>>;
-type DialTask = tokio::task::JoinHandle<()>;
-type DialSlot = (u64, Instant, DialRx, DialTask, tokio::runtime::Id);
-type ProbeCall = Arc<OnceLock<(u64, Arc<End>, Instant)>>;
+type DialOutcome = Result<Connection, (ErrorKind, DialFailure)>;
+
+#[derive(Default)]
+struct ProbeState {
+    end: OnceLock<Arc<End>>,
+    sent: OnceLock<(u64, Instant)>,
+}
+
+type ProbeCall = Arc<ProbeState>;
 
 #[derive(Default)]
 struct KvState {
@@ -429,6 +437,14 @@ struct KvState {
     retired_probe: AtomicBool,
     /// Sibling only: open KV streams on this sibling; gates primary probe bounding.
     active_streams: Arc<AtomicUsize>,
+}
+
+struct DialSlot {
+    id: u64,
+    deadline: Instant,
+    rx: watch::Receiver<Option<DialOutcome>>,
+    task: tokio::task::JoinHandle<()>,
+    runtime: tokio::runtime::Id,
 }
 
 fn unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -454,17 +470,19 @@ pub(crate) struct Shared {
     /// Sync slot for the single-flight dial task; never held across `.await`, so a parked
     /// runtime cannot block callers on another runtime.
     dial: Mutex<Option<Arc<DialSlot>>>,
-    /// Monotonic dial generation: incremented on dial spawn and under the `dial` lock when evicting
-    /// an expired slot; a finishing dial task publishes to `live` only while `dials == id`.
+    /// Dial slot ids, incremented on each spawn. A finishing dial task publishes to `live` only
+    /// while the `dial` slot still holds its id, so an evicted or replaced dial never overwrites
+    /// `live`.
     dials: AtomicU64,
-    /// Test hook: holding it parks the dial task before dialing.
     #[cfg(test)]
     dial_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let _ = unpoison(&self.dial).take().inspect(|s| s.3.abort());
+        if let Some(slot) = unpoison(&self.dial).take() {
+            slot.task.abort();
+        }
     }
 }
 
@@ -659,10 +677,7 @@ impl Shared {
     }
 
     fn live(&self) -> Option<Connection> {
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        unpoison(&self.live).clone()
     }
 
     /// The shared connection, ready to take a stream: the live one once it
@@ -686,25 +701,33 @@ impl Shared {
     }
 
     async fn connected(self: &Arc<Self>) -> Result<Connection, BoxError> {
-        let (mut retried, rt) = (false, tokio::runtime::Handle::current().id());
+        let mut retried = false;
+        let rt = tokio::runtime::Handle::current().id();
         loop {
             let slot = {
                 let mut st = unpoison(&self.dial);
                 if let Some(live) = self.live_ready() {
                     return Ok(live);
                 }
-                let gone = |c: &mut Arc<DialSlot>| c.3.is_finished() || Instant::now() >= c.1;
-                let _ = st.take_if(gone).inspect(|c| c.3.abort());
+                let gone =
+                    |c: &mut Arc<DialSlot>| c.task.is_finished() || Instant::now() >= c.deadline;
+                if let Some(old) = st.take_if(gone) {
+                    old.task.abort();
+                }
                 Arc::clone(st.get_or_insert_with(|| Arc::new(self.spawn_dial(rt))))
             };
-            let mut rx = slot.2.clone();
-            let _ = timeout_at(slot.1, rx.wait_for(Option::is_some)).await;
+            let mut rx = slot.rx.clone();
+            let _ = timeout_at(slot.deadline, rx.wait_for(Option::is_some)).await;
             if let Some(res) = rx.borrow().clone().or_else(|| self.live_ready().map(Ok)) {
                 return res.map_err(|(k, f)| ConnectError(io::Error::new(k, f).into()).into());
             }
             let mut st = unpoison(&self.dial);
-            let _ = st.take_if(|c| c.0 == slot.0).inspect(|o| o.3.abort());
-            if (Instant::now() >= slot.1 && slot.4 == rt) || std::mem::replace(&mut retried, true) {
+            if let Some(old) = st.take_if(|c| c.id == slot.id) {
+                old.task.abort();
+            }
+            if (Instant::now() >= slot.deadline && slot.runtime == rt)
+                || std::mem::replace(&mut retried, true)
+            {
                 let err = DialFailure::timed_out(&peer_of(&self.origin), self.connect_timeout);
                 return Err(ConnectError(err.into()).into());
             }
@@ -712,44 +735,51 @@ impl Shared {
     }
 
     #[expect(clippy::disallowed_methods, reason = "bounded dial; aborted on drop")]
-    fn spawn_dial(self: &Arc<Self>, rt: tokio::runtime::Id) -> DialSlot {
+    fn spawn_dial(self: &Arc<Self>, runtime: tokio::runtime::Id) -> DialSlot {
         let id = self.dials.fetch_add(1, Ordering::AcqRel) + 1;
         let dl = crate::RequestDeadline::after(self.connect_timeout);
-        let at = dl.at() + self.connect_timeout.min(DIAL_SLOT_GRACE);
+        let deadline = dl.at() + self.connect_timeout.min(DIAL_SLOT_GRACE);
         let (tx, rx) = watch::channel(None);
-        let (w, o) = (Arc::downgrade(self), self.origin.clone());
-        let (t, kv) = (self.tls.clone(), self.kv.primary.is_some());
+        let weak = Arc::downgrade(self);
+        let origin = self.origin.clone();
+        let tls = self.tls.clone();
+        let kv = self.kv.primary.is_some();
         #[cfg(test)]
         let gate = Arc::clone(&self.dial_gate);
         let task = tokio::spawn(async move {
             #[cfg(test)]
             drop(gate.lock().await);
-            let res = connection::connect(&o, dl, t.as_ref(), kv).await;
-            let Some(s) = w.upgrade() else { return };
-            let mut st = unpoison(&s.dial);
-            if st.take_if(|c| c.0 == id).is_some() {
-                let put = |c: &Connection| unpoison(&s.live).replace(c.clone()).is_some();
-                if res.as_ref().is_ok_and(put) {
-                    info!("re-dialled {} after its connection ended", peer_of(&o));
+            let res = connection::connect(&origin, dl, tls.as_ref(), kv).await;
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let mut st = unpoison(&shared.dial);
+            if st.take_if(|c| c.id == id).is_some() {
+                if let Ok(conn) = &res {
+                    if unpoison(&shared.live).replace(conn.clone()).is_some() {
+                        info!("re-dialled {} after its connection ended", peer_of(&origin));
+                    }
                 }
                 let _ = tx.send(Some(res.map_err(|e| {
-                    let k = e.downcast_ref().map_or(ErrorKind::Other, io::Error::kind);
-                    (k, DialFailure::replay_of(&*e))
+                    let kind = e.downcast_ref().map_or(ErrorKind::Other, io::Error::kind);
+                    (kind, DialFailure::replay_of(&*e))
                 })));
             }
         });
-        (id, at, rx, task, rt)
+        DialSlot {
+            id,
+            deadline,
+            rx,
+            task,
+            runtime,
+        }
     }
 
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(&self) -> Result<Connection, BoxError> {
         let dl = crate::RequestDeadline::after(self.connect_timeout);
         let connection = connection::connect(&self.origin, dl, self.tls.as_ref(), false).await?;
-        let previous = self
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(connection.clone());
+        let previous = unpoison(&self.live).replace(connection.clone());
         if previous.is_some() {
             info!(
                 "re-dialled {} after its connection ended",
@@ -760,8 +790,9 @@ impl Shared {
     }
 
     fn live_ready(&self) -> Option<Connection> {
-        let (mut cx, mut c) = (Context::from_waker(Waker::noop()), self.live()?);
-        (!matches!(c.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))).then_some(c)
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut conn = self.live()?;
+        (!matches!(conn.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))).then_some(conn)
     }
 
     /// Lazy KV-event sibling for direct IP endpoints; hostnames retain primary for pod affinity.
@@ -804,11 +835,15 @@ impl Shared {
         let wait = live.as_ref().map_or(w, |_| Duration::from_secs(4));
         let (mut status, timed_out) = match timeout(wait, call(req)).await {
             Ok(Err(e)) if is_conn_err(&e, true) => (e, false),
-            Ok(r) => return r,
+            Ok(Ok(r)) => {
+                let _ = used.end.get().map(|e| e.note_rx(true));
+                return Ok(r);
+            }
+            Ok(Err(e)) => return Err(e),
             Err(_) => (keep_alive_timeout_status(), true),
         };
         let mut count = true;
-        if let Some((seq, p, at)) = used.get() {
+        if let (Some(p), Some((seq, at))) = (used.end.get(), used.sent.get()) {
             let lb = live.filter(|(_, l)| Arc::ptr_eq(l, p));
             let b = lb.map_or(*seq, |x| x.0);
             let (short, mut st) = (timed_out && at.elapsed() < wait / 2, unpoison(&self.live));
@@ -827,6 +862,7 @@ impl Shared {
         status.metadata_mut().insert(KV_HDR, v);
         Err(status)
     }
+
     fn fail_recv(kv: &mut Option<KvGuard>, err: BoxError) -> BoxError {
         let p = kv.take().and_then(|g| g.1.upgrade());
         if let Some(p) = p.filter(|p| p.live_ready().is_some()) {
@@ -862,19 +898,24 @@ async fn exchange(
 ) -> Result<Response<RecvBody>, BoxError> {
     let probe = gate.is_some();
     let mut response = pin!(response);
-    let mut write = (!ended).then(|| BodyWrite::new(stream, body));
+    let mut write = (!ended).then(|| BodyWrite::new(stream, body, probe));
     let head = poll_fn(|cx| {
-        if let Some(Poll::Ready(r)) = gate.as_mut().map(|(q, _)| q.poll_ready(cx)) {
-            let rx = end.rx_seq.load(Ordering::Acquire);
-            let g = gate.take().filter(|_| r.is_ok());
-            let _ = g.map(|(_, u)| u.set((rx, end.clone(), Instant::now())));
-        }
         if let Some(pending) = &mut write {
-            let written = Pin::new(pending).poll(cx);
-            match written {
-                Poll::Ready(Ok(()) | Err(Unwritten::Stream)) => write = None,
+            match Pin::new(pending).poll(cx) {
+                Poll::Ready(Ok(())) => write = None,
+                Poll::Ready(Err(Unwritten::Stream)) => {
+                    write = None;
+                    gate = None;
+                }
                 Poll::Ready(Err(Unwritten::Body(e))) => return Poll::Ready(Err(e)),
                 Poll::Pending => {}
+            }
+        }
+        if write.is_none() {
+            if let Some(Poll::Ready(r)) = gate.as_mut().map(|(q, _)| q.poll_ready(cx)) {
+                let rx = end.rx_seq.load(Ordering::Acquire);
+                let g = gate.take().filter(|_| r.is_ok());
+                let _ = g.map(|(_, u)| u.sent.set((rx, Instant::now())));
             }
         }
         response.as_mut().poll(cx).map(Ok)
@@ -887,13 +928,16 @@ async fn exchange(
         write = None;
         kv = None;
     }
-    let b = RecvBody {
-        stream,
-        write,
-        end,
-        kv: (kv, probe),
-    };
-    Ok(Response::from_parts(parts, b))
+    let kv = (kv, probe);
+    Ok(Response::from_parts(
+        parts,
+        RecvBody {
+            stream,
+            write,
+            end,
+            kv,
+        },
+    ))
 }
 
 enum Unwritten {
@@ -921,13 +965,13 @@ struct BodyWrite {
 }
 
 impl BodyWrite {
-    fn new(stream: SendStream<Bytes>, body: tonic::body::Body) -> Self {
+    fn new(stream: SendStream<Bytes>, body: tonic::body::Body, started: bool) -> Self {
         Self {
             stream,
             body,
             next: None,
             pending: None,
-            started: false,
+            started,
         }
     }
 

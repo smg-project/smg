@@ -10,6 +10,7 @@ use super::{request::PlaceRequest, unplaced::Unplaced};
 use crate::{
     engine::{
         decision::{PairSide, ShedReason, BUDGET, MAX_TARGETS},
+        framework::ShedOver,
         prompt_hashes::PromptHashes,
         records::HeldPlaces,
         view::WorkerId,
@@ -40,6 +41,7 @@ pub(super) struct Call<'l> {
     pub(super) whole: OnceCell<Option<PromptHashes>>,
     pub(super) spent: Cell<usize>,
     pub(super) alone: Cell<bool>,
+    pub(super) shed_over: Cell<Option<ShedOver>>,
     pub(super) admitted: Option<HeldPlaces<'l>>,
     pub(super) held_by_rotation: bool,
     pub(super) unkeyed: bool,
@@ -101,6 +103,7 @@ impl Call<'_> {
         self.spent.set(spent);
         if (spent & !ASKED_AGAIN) < ASKS + usize::from(self.alone.get()) {
             self.spent.set(spent | ASKED_AGAIN);
+            self.shed_over.set(None);
             ask(self)
         } else {
             Err(Unplaced::NoWorkers)

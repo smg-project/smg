@@ -44,6 +44,19 @@ pub struct PairTable<'a> {
     classes: &'a [u32],
 }
 
+#[inline]
+fn extend_key(classes: &mut Vec<u32>, open: impl Iterator<Item = u32>) -> u32 {
+    let hash = open.fold(0x811c_9dc5_u32, |h, class| {
+        classes.push(class);
+        (h ^ class).wrapping_mul(0x0100_0193)
+    });
+    if classes.is_empty() {
+        0
+    } else {
+        hash.max(1)
+    }
+}
+
 impl<'a> PairTable<'a> {
     /// Store the exclusive end of prefill class `k`'s list in `ends[k - 1]`; decode classes number
     /// densely from 1, each in some list, and class 0 never pairs. Release decisions do not check
@@ -162,13 +175,20 @@ impl<'a> PairTable<'a> {
         open: impl Iterator<Item = u32>,
         classes: &mut Vec<u32>,
         marks: &mut ClassBits,
-    ) {
+    ) -> u32 {
         classes.clear();
         if self.is_empty() {
             classes.extend(open);
             classes.sort_unstable();
-            classes.dedup();
-            return;
+            let (mut last, mut hash) = (None, 0x811c_9dc5_u32);
+            classes.retain(|&class| {
+                let keep = last.replace(class) != Some(class);
+                if keep {
+                    hash = (hash ^ class).wrapping_mul(0x0100_0193);
+                }
+                keep
+            });
+            return last.map_or(0, |_| hash.max(1));
         }
         let width = self.width();
         marks.reset(width);
@@ -187,11 +207,13 @@ impl<'a> PairTable<'a> {
             }
         }
         if any {
-            classes.extend(
+            return extend_key(
+                classes,
                 self.prefill_classes()
                     .filter(|class| self.of(class).iter().any(|&listed| marks.has(listed))),
             );
         }
+        0
     }
 
     pub(super) fn listed(&self, classes: &mut Vec<u32>, marks: &mut ClassBits) {
@@ -253,14 +275,13 @@ impl<'a> FirstPartners<'a> {
         table: &PairTable<'_>,
         marks: &ClassBits,
         classes: &mut Vec<u32>,
-    ) -> bool {
+    ) -> u32 {
         if table.is_empty() {
-            return false;
+            return 0;
         }
         classes.clear();
         let open = |class: &u32| self.of(*class).iter().any(|&listed| marks.has(listed));
-        classes.extend(self.lists.prefill_classes().filter(open));
-        !classes.is_empty()
+        extend_key(classes, self.lists.prefill_classes().filter(open))
     }
 
     /// Checks this subset's layout and that each first partner pairs with its prefill class in

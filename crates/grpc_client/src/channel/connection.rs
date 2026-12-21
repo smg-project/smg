@@ -122,6 +122,7 @@ impl End {
         e.is_remote()
             && (e.is_reset() || (e.is_go_away() && e.reason() == Some(h2::Reason::NO_ERROR)))
     }
+
     /// The error a call reports for `error`, an h2 fault on this connection.
     /// A fault with a frame reason (a GOAWAY, a stream reset, a protocol
     /// error) is h2's own error, so tonic picks the gRPC code from the
@@ -248,7 +249,7 @@ impl fmt::Display for DialFailure {
 
 impl std::error::Error for DialFailure {}
 
-/// A connection to `origin`, dialled under `connect_timeout`: the TCP
+/// A connection to `origin`, dialled under `dial_deadline`: the TCP
 /// connect, the handshake, the connection's task started.
 pub(super) async fn connect(
     origin: &Uri,

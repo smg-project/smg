@@ -925,6 +925,7 @@ impl PDRouter {
                     // where an engine stands the selection states the body's own id in its place.
                     rid: rid_key.as_deref(),
                     cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter,
                     tried: &tried_before,
                     hold: None,
@@ -965,7 +966,7 @@ impl PDRouter {
             decode.redacted_url()
         );
 
-        let shedding = self.worker_registry.overload_shed_enabled();
+        let shedding = self.policy_registry.dispatch_shed(&self.worker_registry);
         if let Some(shed) =
             overload::shed_if_worker_overloaded(prefill.as_ref(), context.model_id, shedding)
                 .or_else(|| {
@@ -1167,6 +1168,7 @@ impl PDRouter {
                     rid_key: rid_key.as_deref(),
                     rid: own_id,
                     cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
                     hold: None,
@@ -3556,6 +3558,7 @@ impl RouterTrait for PDRouter {
                     rid_key: None,
                     rid: None,
                     cache_namespace: None,
+                    prefill_image_prefix: None,
                     candidate_filter: None,
                     tried: &[],
                     hold: Some(&hold),
@@ -3605,6 +3608,15 @@ impl RouterTrait for PDRouter {
                             model_id,
                             refusal,
                         ),
+                        Some(placement::MissVerdict::AllOverloaded(Some(block))) => {
+                            let mut resp = error::create_error(
+                                block.status(),
+                                "no_prefill_servers",
+                                "No available prefill servers to count tokens",
+                            );
+                            resp.headers_mut().extend(block.headers().iter().cloned());
+                            resp
+                        }
                         _ => error::service_unavailable(
                             "no_prefill_servers",
                             "No available prefill servers to count tokens",
@@ -3619,7 +3631,7 @@ impl RouterTrait for PDRouter {
         if let Some(response) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
             model_id,
-            self.worker_registry.overload_shed_enabled(),
+            self.policy_registry.dispatch_shed(&self.worker_registry),
         ) {
             return self.report_refusal(
                 "PDRouter::route_messages_count_tokens",

@@ -14,7 +14,7 @@ use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
 use smg_grand_central::{
-    document::{AppliedSpec, Needs, PolicySpec},
+    document::{AppliedSpec, Needs, OverloadSwitch, PolicySpec},
     engine::{Engine, InProcess, Phase},
     service::worker_follower::{self, UnderControllerCell},
 };
@@ -797,6 +797,11 @@ impl PolicyRegistry {
         self.controller.get()?.get()
     }
 
+    #[inline]
+    pub(crate) fn dispatch_shed(&self, workers: &WorkerRegistry) -> bool {
+        self.controller.get().is_none() && workers.overload_shed_enabled()
+    }
+
     pub(crate) fn controller_answer_wait(&self) -> Duration {
         self.controller_answer_wait
     }
@@ -816,6 +821,7 @@ impl PolicyRegistry {
         spec: AppliedSpec,
     ) -> Result<(), smg_grand_central::store::StaleGeneration> {
         let shed = RouterConfig::shed_word_of(&document);
+        let overload_on = spec.overload_switch() != OverloadSwitch::Off;
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
         // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
@@ -832,7 +838,16 @@ impl PolicyRegistry {
             warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
             false
         });
+        // Lower vetoes before writing the shed word and raise them after so readers never pair a
+        // new shed word with vetoes the old document suppressed.
+        let under = self.controller();
+        if let Some(under) = under.as_deref().filter(|_| !overload_on) {
+            under.state_overload_switch(false);
+        }
         workers.set_overload_shed(shed);
+        if let Some(under) = under.as_deref().filter(|_| overload_on) {
+            under.state_overload_switch(true);
+        }
         // The retirement comes last: it can wait for a store's timer and walks each tree it
         // empties, while requests read the answers stored above.
         if let Some(owner) = trees.get() {
@@ -1490,7 +1505,16 @@ impl PolicyRegistry {
     }
 
     pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
-        if !self.classic || worker_urls.is_empty() {
+        if worker_urls.is_empty() {
+            return;
+        }
+        if !self.classic {
+            if let Some(engine) = self.engine() {
+                engine.forget_prefixes(worker_urls);
+            }
+            if let Some(trees) = self.lent_trees.get() {
+                trees.forget_workers(worker_urls);
+            }
             return;
         }
         let mut policies = Vec::new();

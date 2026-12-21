@@ -1160,7 +1160,7 @@ mod kv_channel_contract {
         server.abort();
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn kv_retired_tag_wires_grpc_client_probe_to_worker_subscription() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1225,6 +1225,7 @@ mod kv_channel_contract {
             .await
             .expect("sibling opens")
             .expect("sibling signal");
+        tokio::time::pause();
         tokio::time::timeout(Duration::from_secs(30), probe_seen_rx)
             .await
             .expect("worker probes stalled primary")

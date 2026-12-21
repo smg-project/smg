@@ -8,13 +8,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use kv_index::salt::{content_hash_with_seed, namespace_seed};
 use parking_lot::Mutex;
 use smg_worker::{
-    common_proto::{
-        kv_cache_event::Data, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared,
-        KvCacheEvent, KvEventBatch, KvSnapshotChunk,
-    },
+    common_proto::{KvCacheEvent, KvEventBatch, KvSnapshotChunk},
     connection::engine::{
         AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
     },
@@ -26,16 +22,18 @@ use smg_worker::{
 use tokio::{sync::oneshot, time::timeout};
 use tonic::{Status, Streaming};
 
-use super::KvFeed;
+use super::{
+    assert_lane_state, content_hash, kv_block, live_batch, removed_event, snapshot_batch,
+    wait_applied, KvFeed,
+};
 use crate::{
     engine::view::{WireModes, WorkerId},
     store::{MemoryStore, Registrant, Signals, WorkerFacts},
-    worker_host::{kv_tables::KvSummary, KvTables, Members, Objects},
+    worker_host::{KvTables, Members, Objects},
 };
 
 const MODEL: &str = "m";
 const WORKER_URL: &str = "grpc://w1:9000";
-const BLOCK_SIZE: i32 = 4;
 const VIRTUAL_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
@@ -230,18 +228,7 @@ impl RecoveryBed {
     }
 
     async fn wait_applied(&self, target_seq: u64) {
-        // After the active stream opens, in-process tonic items drain without timer waits.
-        for _ in 0..1_024 {
-            if self.tables.cursor(self.row, 0).map(|cursor| cursor.applied) == Some(target_seq) {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            self.tables.cursor(self.row, 0).map(|cursor| cursor.applied),
-            Some(target_seq),
-            "cursor never reached sequence {target_seq}"
-        );
+        wait_applied(&self.tables, self.row, target_seq).await;
     }
 
     fn assert_root_blocks(&self, expected: &[u32], absent: &[u32]) {
@@ -252,14 +239,14 @@ impl RecoveryBed {
         );
         for &id in expected {
             assert_eq!(
-                self.tables.overlaps(MODEL, &[content_hash(id)]),
+                self.tables.overlaps(MODEL, &[content_hash(id).0]),
                 vec![(self.row, 1)],
                 "expected block {id} to be present"
             );
         }
         for &id in absent {
             assert_eq!(
-                self.tables.overlaps(MODEL, &[content_hash(id)]),
+                self.tables.overlaps(MODEL, &[content_hash(id).0]),
                 Vec::new(),
                 "expected block {id} to be absent"
             );
@@ -267,30 +254,7 @@ impl RecoveryBed {
     }
 
     fn assert_live_status(&self, applied: u64, blocks: usize, degraded: bool) {
-        assert_eq!(
-            self.tables.cursor(self.row, 0),
-            Some(KvCursor {
-                applied,
-                replay_pending: false,
-                degraded,
-            })
-        );
-        assert_eq!(
-            self.tables.lane_metrics().get(&self.row),
-            Some(&(blocks, degraded))
-        );
-        let (live, resyncing) = if degraded { (0, 1) } else { (1, 0) };
-        let expected_blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
-        assert_eq!(
-            self.tables.summary(&[]),
-            KvSummary {
-                blocks: expected_blocks,
-                lanes: 1,
-                live,
-                resyncing,
-                indexes: 1,
-            }
-        );
+        assert_lane_state(&self.tables, self.row, applied, blocks, degraded);
     }
 
     async fn stop(self) {
@@ -298,72 +262,14 @@ impl RecoveryBed {
     }
 }
 
-fn block_tokens(id: u32) -> [u32; 4] {
-    [id, id + 1_000, id + 2_000, id + 3_000]
-}
-
-fn content_hash(id: u32) -> u64 {
-    let seed = namespace_seed(None, None);
-    content_hash_with_seed(&block_tokens(id), seed).0
-}
-
-fn kv_block(id: u32) -> KvBlock {
-    KvBlock {
-        block_hash: i64::from(id),
-        token_ids: block_tokens(id).to_vec(),
-        block_size: BLOCK_SIZE,
-        ..KvBlock::default()
-    }
-}
-
 fn stored_event(parent: Option<u32>, ids: &[u32]) -> KvCacheEvent {
-    KvCacheEvent {
-        data: Some(Data::Stored(KvBlocksStored {
-            parent_block_hash: parent.map(i64::from),
-            blocks: ids.iter().copied().map(kv_block).collect(),
-            ..KvBlocksStored::default()
-        })),
-        ..KvCacheEvent::default()
-    }
-}
-
-fn removed_event(ids: &[u32]) -> KvCacheEvent {
-    KvCacheEvent {
-        data: Some(Data::Removed(KvBlocksRemoved {
-            block_hashes: ids.iter().copied().map(i64::from).collect(),
-            ..KvBlocksRemoved::default()
-        })),
-        ..KvCacheEvent::default()
-    }
-}
-
-fn live_batch(sequence_number: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
-    KvEventBatch {
-        sequence_number,
-        events,
-        ..KvEventBatch::default()
-    }
-}
-
-fn snapshot_batch(
-    sequence_number: u64,
-    chunk: KvSnapshotChunk,
-    stored_events: Vec<KvCacheEvent>,
-) -> KvEventBatch {
-    let mut events = Vec::with_capacity(stored_events.len() + usize::from(chunk.index == 0));
-    if chunk.index == 0 {
-        events.push(KvCacheEvent {
-            event_id: 0,
-            data: Some(Data::Cleared(KvCacheCleared::default())),
-        });
-    }
-    events.extend(stored_events);
-    KvEventBatch {
-        sequence_number,
-        events,
-        snapshot: Some(chunk),
-        ..KvEventBatch::default()
-    }
+    super::stored_event(
+        parent.map(i64::from),
+        ids.iter()
+            .copied()
+            .map(|id| kv_block(i64::from(id), id))
+            .collect(),
+    )
 }
 
 fn relay_restart_stream_1() -> Script {
@@ -418,20 +324,20 @@ async fn connection_reset_resumes_from_last_applied_sequence_and_replays_missed_
     assert_eq!(bed.tables.indexed_blocks(bed.row, 0), 4);
     assert_eq!(
         bed.tables
-            .overlaps(MODEL, &[content_hash(1), content_hash(5)]),
+            .overlaps(MODEL, &[content_hash(1).0, content_hash(5).0]),
         vec![(bed.row, 2)]
     );
     assert_eq!(
-        bed.tables.overlaps(MODEL, &[content_hash(3)]),
+        bed.tables.overlaps(MODEL, &[content_hash(3).0]),
         vec![(bed.row, 1)]
     );
     assert_eq!(
-        bed.tables.overlaps(MODEL, &[content_hash(6)]),
+        bed.tables.overlaps(MODEL, &[content_hash(6).0]),
         vec![(bed.row, 1)]
     );
     for evicted in [2, 4] {
         assert_eq!(
-            bed.tables.overlaps(MODEL, &[content_hash(evicted)]),
+            bed.tables.overlaps(MODEL, &[content_hash(evicted).0]),
             Vec::new(),
             "evicted block {evicted} must remain absent"
         );
@@ -457,7 +363,10 @@ async fn data_loss_clears_stale_blocks_before_snapshot_and_rebuilds_live_state()
             Ok(live_batch(2, vec![stored_event(None, &[EVICTED])])),
             Ok(live_batch(
                 3,
-                vec![stored_event(None, &[B]), removed_event(&[EVICTED])],
+                vec![
+                    stored_event(None, &[B]),
+                    removed_event(&[i64::from(EVICTED)]),
+                ],
             )),
             Err(Status::data_loss("subscriber lagged")),
         ]),
