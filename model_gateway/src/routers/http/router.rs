@@ -44,11 +44,13 @@ use smg_external_router::worker::ExternalWorker;
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
+    health::liveness,
     identity::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         endpoint::Endpoint,
     },
     metrics::writers::Metrics as WorkerMetrics,
+    runtime::StallReason,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -2015,9 +2017,13 @@ impl Router {
             }
             sent => sent,
         };
+        if sent.is_ok() {
+            clear_http_unreachable(placed.worker());
+        }
         match sent {
             Ok(res) => Ok(res),
             Err(e) => {
+                note_http_transport_failure(placed.worker(), &e);
                 error!(
                     "Failed to send multipart transcription request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2114,6 +2120,7 @@ impl Router {
         let res = match send_with_stale_conn_retry(request_builder).await {
             Ok(res) => res,
             Err(e) => {
+                note_http_transport_failure(source.worker_arc(), &e);
                 error!(
                     "Failed to send typed request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2147,6 +2154,7 @@ impl Router {
             keeps_frame,
         } = mode;
         let status = res.status();
+        clear_http_unreachable(source.worker_arc());
 
         if is_stream {
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
@@ -2236,6 +2244,7 @@ impl Router {
                     response
                 }
                 Err(mut error_response) => {
+                    note_http_body_cut(source.worker_arc(), &error_response);
                     if status.is_success() {
                         if let Some(target) = usage {
                             InterruptedUsage::mark(&mut error_response, target);
@@ -2332,6 +2341,7 @@ impl Router {
                 );
             }
             Err(e) => {
+                note_http_transport_failure(source.worker_arc(), &e);
                 error!(
                     "Failed to send streamed request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2943,6 +2953,9 @@ fn relay_transcription_stream(
                         }
                     }
                     Some(Err(e)) => {
+                        if !is_request_timeout(&e) {
+                            liveness::on_transport_failure(&worker_for_stream, "http stream");
+                        }
                         stream_failed = true;
                         let _ = tx.send(Err(format!("Stream error: {}", cause(&e)))).await;
                         break;
@@ -3005,6 +3018,7 @@ async fn buffer_transcription_response(
                 (response, error_reason_from_status(status), true)
             }
             Err(error_response) => {
+                note_http_body_cut(placed.worker(), &error_response);
                 let reason = error_reason_for_response(&error_response);
                 (error_response, reason, false)
             }
@@ -3053,6 +3067,25 @@ pub(crate) async fn send_with_stale_conn_retry(
             None => Err(e),
         },
         other => other,
+    }
+}
+
+fn note_http_transport_failure(worker: &Arc<dyn Worker>, e: &reqwest::Error) {
+    let net = e.is_connect() || e.is_request() || e.is_body();
+    if net && e.status().is_none() && !is_request_timeout(e) {
+        liveness::on_transport_failure(worker, "http request");
+    }
+}
+
+fn note_http_body_cut(worker: &Arc<dyn Worker>, response: &Response) {
+    if extract_error_code_from_response(response) == "read_response_body_failed" {
+        liveness::on_transport_failure(worker, "http body");
+    }
+}
+
+fn clear_http_unreachable(worker: &Arc<dyn Worker>) {
+    if worker.stall_reason() == Some(StallReason::Unreachable) {
+        liveness::on_response_head(worker);
     }
 }
 
@@ -10635,6 +10668,82 @@ mod tests {
         assert!(
             captured.lock().is_none(),
             "encrypted agent_message must not be forwarded upstream"
+        );
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    #[tokio::test]
+    async fn transcription_body_cuts_veto_worker_on_streamed_and_buffered_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_cut_server(response: &'static [u8]) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut req = [0u8; 4096];
+                    let _ = socket.read(&mut req).await;
+                    let _ = socket.write_all(response).await;
+                    drop(socket);
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let buf_url = spawn_cut_server(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"t",
+        )
+        .await;
+        let buf_router = breaker_router(&[&buf_url], fast_retry_config(1), 10);
+        let buf_worker = buf_router
+            .worker_registry
+            .get_by_url(&buf_url)
+            .expect("buffered worker");
+        let resp = transcribe_clip_as(&buf_router, false).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            buf_worker.stall_reason(),
+            Some(StallReason::Unreachable),
+            "buffered transcription body cut must veto worker"
+        );
+
+        let stream_url = spawn_cut_server(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: x\n\n\r\n",
+        )
+        .await;
+        let stream_router = breaker_router(&[&stream_url], fast_retry_config(1), 10);
+        let stream_worker = stream_router
+            .worker_registry
+            .get_by_url(&stream_url)
+            .expect("stream worker");
+        let resp = transcribe_clip_as(&stream_router, true).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = to_bytes(resp.into_body(), usize::MAX).await;
+        assert_eq!(
+            stream_worker.stall_reason(),
+            Some(StallReason::Unreachable),
+            "streamed transcription body cut must veto worker"
+        );
+
+        let (big_url, _) =
+            fixed_status_upstream(&["/v1/audio/transcriptions"], StatusCode::OK).await;
+        let mut big_router = breaker_router(&[&big_url], fast_retry_config(1), 10);
+        big_router.max_payload_size = 1;
+        let big_worker = big_router
+            .worker_registry
+            .get_by_url(&big_url)
+            .expect("oversize worker");
+        let resp = transcribe_clip_as(&big_router, false).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            big_worker.stall_reason(),
+            None,
+            "oversized transcription body must not veto worker"
         );
     }
 }

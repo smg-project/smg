@@ -90,6 +90,7 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
+    error::Error,
     fmt::Debug,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -1644,6 +1645,11 @@ impl<G: Generation> WorkerMonitor<G> {
             let merged =
                 self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
             for ((worker, response), merge) in engine.into_iter().zip(merged) {
+                if let Some((p, s)) = answer.polled.zip(worker.runtime_state()) {
+                    if self.load_state.is_current_incarnation(&worker) {
+                        s.set_polled_loads(p && self.is_polled(&worker));
+                    }
+                }
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
@@ -2305,10 +2311,7 @@ impl<G: Generation> WorkerMonitor<G> {
         started: u64,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
         match Self::fetch_native_loads(worker, native_loads_memo, started).await {
-            Ok((path, load)) => {
-                liveness::on_contact(worker);
-                Ok(Self::scoped_native_load(path, load, worker.dp_rank()))
-            }
+            Ok((path, load)) => Ok(Self::scoped_native_load(path, load, worker.dp_rank())),
             Err(native) => Self::fetch_http_gauges(worker, native).await,
         }
     }
@@ -2665,7 +2668,7 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             Ok(Err(e)) => {
                 debug!("backend GetLoads failed for {}: {e}", worker.redacted_url());
-                if liveness::is_connection_code(e.code()) {
+                if liveness::is_connection_code(e.code()) || e.source().is_some() {
                     for member in members {
                         liveness::on_contact_failed(member, "load poll");
                     }
@@ -2714,12 +2717,38 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    fn polled_members(&self, k: &WorkerGroupKey) -> Vec<Arc<dyn Worker>> {
+        let mut m = self.worker_registry.get_by_model(&k.model_id).to_vec();
+        m.retain(|w| {
+            (*w.worker_type(), *w.connection_mode()) == (k.worker_type, k.connection_mode)
+                && self.load_state.is_current_incarnation(w)
+                && self.sink.polls(w.as_ref())
+        });
+        m
+    }
+
+    fn is_polled(&self, w: &Arc<dyn Worker>) -> bool {
+        let ok = |m: Vec<_>| !m.is_empty() && self.loads_wanted(&m);
+        let keys = self.worker_registry.indexed_group_keys(w);
+        self.sink.polls(w.as_ref()) && keys.iter().map(|k| self.polled_members(k)).any(ok)
+    }
+
+    fn clear_polled(&self, run: u64, w: &Arc<dyn Worker>) -> bool {
+        let mut o = self.polls.lock();
+        self.delivered
+            .wait_while(&mut o, |o| o.delivering.is_some() && o.run == run);
+        if run == o.run && !self.is_polled(w) && self.load_state.is_current_incarnation(w) {
+            let _ = w.runtime_state().inspect(|rt| rt.set_polled_loads(false));
+        }
+        false
+    }
+
     async fn fetch_engine_loads(
         members: Vec<Arc<dyn Worker>>,
         connection_mode: ConnectionMode,
         native_loads_memo: &DashMap<String, NativeLoadsFile>,
         counts: &PollCounts,
-    ) -> Vec<(Arc<dyn Worker>, Option<WorkerLoadResponse>)> {
+    ) -> (EngineAnswer, Option<bool>) {
         let over_http = connection_mode == ConnectionMode::Http;
         let mut reports = Vec::with_capacity(members.len());
         // The round takes its number ahead of the connector wait: a round another worker starts
@@ -2735,11 +2764,18 @@ impl<G: Generation> WorkerMonitor<G> {
                         first.redacted_url()
                     );
                     counts.fetched::<()>(over_http, &Err(FetchFailure::Client));
-                    return members.into_iter().map(|member| (member, None)).collect();
+                    let empty = members.into_iter().map(|m| (m, None)).collect();
+                    return (empty, Some(false));
                 };
                 source
             }
             _ => None,
+        };
+        let mut polled = Some(false);
+        let opt = |e: &FetchFailure| match e {
+            FetchFailure::NoLoad => Some(true),
+            FetchFailure::Transport | FetchFailure::Deadline => None,
+            _ => Some(false),
         };
         match (source, connection_mode) {
             (Some(source), _) => {
@@ -2754,6 +2790,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 if let [worker] = members.as_slice() {
                     let answer =
                         Self::fetch_http_load(worker, Some(native_loads_memo), started).await;
+                    polled = answer.as_ref().map_or_else(opt, |_| Some(true));
                     counts.fetched(over_http, &answer);
                     reports.push(answer.ok());
                 } else {
@@ -2762,6 +2799,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     {
                         Ok((path, load)) => {
                             counts.fetched(over_http, &Ok(()));
+                            polled = Some(true);
                             for member in &members {
                                 liveness::on_contact(member);
                             }
@@ -2776,6 +2814,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         }
                         Err(native) => {
                             let ended = native.unwrap_or(FetchFailure::Unsupported);
+                            polled = opt(&ended);
                             counts.fetched::<()>(over_http, &Err(ended));
                             reports.resize(members.len(), None);
                         }
@@ -2784,6 +2823,7 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             (None, ConnectionMode::Grpc | ConnectionMode::Zmq) => {
                 let answer = Self::fetch_backend_load(&members).await;
+                polled = answer.as_ref().map_or_else(opt, |_| Some(true));
                 counts.fetched(over_http, &answer);
                 match answer {
                     Ok(load) => Self::scope_to_members(&mut reports, &members, load),
@@ -2814,7 +2854,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 counts.dropped(member.url(), dropped);
             }
         }
-        answers
+        (answers, polled)
     }
 }
 
@@ -3091,6 +3131,7 @@ struct PollAnswer {
     received: Instant,
     version: Option<(u64, u64)>,
     engine: EngineAnswer,
+    polled: Option<bool>,
     completed: u64,
 }
 
@@ -3103,6 +3144,7 @@ impl PollAnswer {
             received: tokio::time::Instant::now().into_std(),
             version,
             engine,
+            polled: None,
             completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -3280,16 +3322,25 @@ impl OpenFetches {
             self.asked.push(Arc::clone(first));
             let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
             let counts = Arc::clone(&monitor.poll_counts);
+            let (mon, run) = (Arc::downgrade(monitor), self.claims.run);
             let connection_mode = group_key.connection_mode;
             self.answers.push(Box::pin(async move {
-                let answer = WorkerMonitor::<G>::fetch_engine_loads(
+                let (answer, polled) = WorkerMonitor::<G>::fetch_engine_loads(
                     members,
                     connection_mode,
                     &native_loads_memo,
                     &counts,
                 )
                 .await;
-                PollAnswer::new(now, version, answer)
+                let hit = polled == Some(true) && connection_mode == ConnectionMode::Http;
+                if let (true, [(w, _)], Some(m)) = (hit, answer.as_slice(), mon.upgrade()) {
+                    if m.polls.lock().run == run && m.load_state.is_current_incarnation(w) {
+                        liveness::on_contact(w);
+                    }
+                }
+                let mut answer = PollAnswer::new(now, version, answer);
+                answer.polled = polled;
+                answer
             }));
         }
     }
@@ -3325,6 +3376,7 @@ async fn poll_group<G: Generation>(
 ) {
     // A retired handle still in `model_index` mid-replace shares its runtime with its successor, so
     // poll only current, Ready workers.
+    let run = open.claims.run;
     let listed = || -> Vec<Arc<dyn Worker>> {
         monitor
             .worker_registry
@@ -3337,7 +3389,8 @@ async fn poll_group<G: Generation>(
             )
             .into_iter()
             .filter(|w| {
-                monitor.load_state.is_current_incarnation(w) && monitor.sink.polls(w.as_ref())
+                monitor.load_state.is_current_incarnation(w)
+                    && (monitor.sink.polls(w.as_ref()) || monitor.clear_polled(run, w))
             })
             .collect()
     };
@@ -3349,6 +3402,9 @@ async fn poll_group<G: Generation>(
     } else if monitor.loads_wanted(&workers) {
         true
     } else {
+        for w in &workers {
+            monitor.clear_polled(run, w);
+        }
         debug!("Load monitoring disabled and nothing needs the data, skipping load fetch for group {group_key}");
         false
     };
@@ -4166,12 +4222,14 @@ mod native_loads_tests {
         let memo = DashMap::new();
         let mut answers = Vec::new();
         let rendered = render_with_recorder(|| {
-            answers = runtime.block_on(WorkerMonitor::fetch_engine_loads(
-                members,
-                ConnectionMode::Http,
-                &memo,
-                &PollCounts::default(),
-            ));
+            answers = runtime
+                .block_on(WorkerMonitor::fetch_engine_loads(
+                    members,
+                    ConnectionMode::Http,
+                    &memo,
+                    &PollCounts::default(),
+                ))
+                .0;
         });
         (answers, rendered)
     }
@@ -4326,6 +4384,7 @@ mod native_loads_tests {
             &PollCounts::default(),
         )
         .await
+        .0
         .into_iter()
         .map(|(_, report)| report)
         .collect()
@@ -5511,7 +5570,7 @@ mod native_loads_tests {
         let memo = DashMap::new();
         let counts = PollCounts::default();
 
-        let (stalled, answered) = tokio::join!(
+        let ((stalled, _), answered) = tokio::join!(
             WorkerMonitor::fetch_engine_loads(
                 vec![Arc::clone(&silent)],
                 ConnectionMode::Grpc,
@@ -9102,6 +9161,907 @@ mod native_loads_tests {
         let after = mon.load_state.snapshot().get(w2.url()).unwrap().clone();
         assert!(after.dp_rank_count_unverified);
         assert_eq!(after.verified_dp_rank_count(), None);
+    }
+
+    #[tokio::test]
+    async fn direct_metrics_gauge_poll_clears_unreachable_veto() {
+        let stub = spawn_engine(StatusCode::NOT_FOUND, "").await;
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, false);
+        let worker = gauge_worker(&stub.url);
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+        let key = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+        liveness::on_transport_failure(&worker, "http request");
+        assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+        poll_group_once(&monitor, &key, Duration::from_secs(1), Instant::now()).await;
+        assert!(
+            monitor.load_state.snapshot().get(&stub.url).is_some(),
+            "fallback /metrics scrape succeeded"
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "direct /metrics scrape must count as contact"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_polled_grpc_worker_holds_request_veto_until_contact_and_reenters_when_unmonitored(
+    ) {
+        use std::sync::atomic::AtomicU8;
+
+        use crate::{
+            common_proto::KvEventBatch,
+            connection::engine::{AdminAnswer, HealthAnswer, LoadRecordStream},
+            worker::ProfileOptions,
+        };
+
+        #[derive(Debug)]
+        struct ToggleBackend {
+            mode: Arc<AtomicU8>,
+        }
+
+        fn unscripted<T>() -> Result<T, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for ToggleBackend {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+                match self.mode.load(Ordering::SeqCst) {
+                    1 => Err(tonic::Status::unimplemented("no GetLoads")),
+                    2 => Err(tonic::Status::internal("broken GetLoads")),
+                    3 => {
+                        let mut s = tonic::Status::internal("h2 protocol error: protocol error");
+                        s.set_source(Arc::new(std::io::Error::other("protocol error")));
+                        Err(s)
+                    }
+                    4 => {
+                        let mut s = tonic::Status::resource_exhausted(
+                            "h2 protocol error: enhance your calm",
+                        );
+                        s.set_source(Arc::new(std::io::Error::other("enhance your calm")));
+                        Err(s)
+                    }
+                    _ => Ok(host_answer(1)),
+                }
+            }
+            async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn start_profile(
+                &self,
+                _options: &ProfileOptions,
+            ) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+                unscripted()
+            }
+        }
+
+        #[derive(Debug)]
+        struct ToggleConnector(Arc<ToggleBackend>);
+
+        #[async_trait::async_trait]
+        impl EngineConnector for ToggleConnector {
+            async fn connect_grpc(
+                &self,
+                _base_url: &str,
+                _runtime: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Ok(Arc::clone(&self.0) as Arc<dyn EngineConnection>)
+            }
+            async fn connect_zmq(
+                &self,
+                _link: ZmqLink,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("gRPC only".to_string())
+            }
+            async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let mode = Arc::new(AtomicU8::new(0));
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://polled-vllm.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("a"))
+                .engine_connector(Arc::new(ToggleConnector(Arc::new(ToggleBackend {
+                    mode: Arc::clone(&mode),
+                }))))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let key = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        let (poll_reg, poll_mon) = monitor_with(LoadReaders::Blind, false);
+        poll_reg.register(Arc::clone(&w)).unwrap();
+
+        poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+        liveness::on_transport_failure(&w, "grpc request");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "health-disabled gRPC worker with active GetLoads polling must not time-expire before contact"
+        );
+        assert!(w.routing_state().stalled);
+
+        poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "next successful GetLoads poll must clear the veto"
+        );
+
+        mode.store(1, Ordering::SeqCst);
+        poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+        liveness::on_transport_failure(&w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "gRPC worker whose GetLoads returns Unimplemented must re-enter after stall bound"
+        );
+
+        for (fault_mode, label) in [(3, "PROTOCOL_ERROR"), (4, "ENHANCE_YOUR_CALM")] {
+            mode.store(0, Ordering::SeqCst);
+            poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+            mode.store(fault_mode, Ordering::SeqCst);
+            poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+            liveness::on_transport_failure(&w, "grpc request");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            liveness::sweep_with(
+                &w,
+                Duration::from_millis(1),
+                Duration::from_secs(30),
+                Duration::ZERO,
+            );
+            assert_eq!(
+                w.stall_reason(),
+                Some(StallReason::Unreachable),
+                "source-bearing {label} transport fault must preserve polled_loads"
+            );
+        }
+
+        mode.store(0, Ordering::SeqCst);
+        poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+        mode.store(2, Ordering::SeqCst);
+        poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+        liveness::on_transport_failure(&w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "gRPC worker whose GetLoads returns Status::internal (Answer) must re-enter after stall bound"
+        );
+
+        mode.store(0, Ordering::SeqCst);
+        poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, true);
+        registry.register(Arc::clone(&w)).unwrap();
+        poll_group_once(&monitor, &key, Duration::from_secs(1), Instant::now()).await;
+        liveness::on_transport_failure(&w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "gRPC worker whose group polling is skipped (!loads_wanted) must re-enter after stall bound"
+        );
+
+        poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+        let sink_off_registry = Arc::new(WorkerRegistry::new());
+        let sink_off_monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&sink_off_registry),
+            Arc::new(LeavesOut(w.url().to_string())),
+            1,
+            false,
+            false,
+        ));
+        sink_off_registry.register(Arc::clone(&w)).unwrap();
+        poll_group_once(
+            &sink_off_monitor,
+            &key,
+            Duration::from_secs(1),
+            Instant::now(),
+        )
+        .await;
+        liveness::on_transport_failure(&w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "gRPC worker excluded by sink.polls must re-enter after stall bound"
+        );
+
+        poll_group_once(&poll_mon, &key, Duration::from_secs(1), Instant::now()).await;
+        monitor.stop().await;
+        liveness::on_transport_failure(&w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "stopped WorkerMonitor must clear polled_loads so bounded re-entry applies"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_without_kv_gauge_clears_unreachable_and_keeps_polled_loads() {
+        use std::sync::atomic::AtomicU8;
+
+        let metrics_mode = Arc::new(AtomicU8::new(0));
+        let flag = Arc::clone(&metrics_mode);
+        let app = axum::Router::new()
+            .route(
+                "/loads",
+                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/v1/loads",
+                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/metrics",
+                axum::routing::get(move || {
+                    let answer = match flag.load(Ordering::SeqCst) {
+                        0 => (StatusCode::OK, ENGINE_METRICS),
+                        1 => (StatusCode::OK, "unrelated_metric 1\n"),
+                        _ => (StatusCode::NOT_FOUND, ""),
+                    };
+                    async move { answer }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serve");
+        });
+
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, false);
+        let worker = gauge_worker(&url);
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+        let key = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+
+        poll_group_once(&monitor, &key, Duration::from_secs(1), Instant::now()).await;
+        liveness::on_transport_failure(&worker, "http request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &worker,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+
+        metrics_mode.store(1, Ordering::SeqCst);
+        poll_group_once(&monitor, &key, Duration::from_secs(1), Instant::now()).await;
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "200 /metrics without KV gauge must still record direct HTTP contact"
+        );
+
+        liveness::on_transport_failure(&worker, "http request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &worker,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            Some(StallReason::Unreachable),
+            "200 /metrics without KV gauge must keep polled_loads so the next veto waits for a poll"
+        );
+
+        metrics_mode.store(2, Ordering::SeqCst);
+        poll_group_once(&monitor, &key, Duration::from_secs(1), Instant::now()).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &worker,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "404 /metrics (Answer) must clear polled_loads so bounded re-entry applies"
+        );
+    }
+
+    #[tokio::test]
+    async fn skipping_one_model_group_keeps_polled_loads_while_another_group_polls_worker() {
+        let stub = spawn_engine(StatusCode::NOT_FOUND, "").await;
+        let peer_stub = spawn_engine(StatusCode::NOT_FOUND, "").await;
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, true);
+
+        let shared: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&stub.url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        shared.set_status(WorkerStatus::Ready);
+        let peer_a = gauge_worker_with_overload(
+            &peer_stub.url,
+            OverloadUpdate {
+                waiting_requests: Some(4),
+                token_usage: None,
+            },
+        );
+        peer_a.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&shared)).unwrap();
+        let peer_id = registry.register(Arc::clone(&peer_a)).unwrap();
+
+        let key_a = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+        let key_b = WorkerGroupKey {
+            model_id: "b".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+
+        poll_group_once(&monitor, &key_a, Duration::from_secs(1), Instant::now()).await;
+        poll_group_once(&monitor, &key_b, Duration::from_secs(1), Instant::now()).await;
+
+        liveness::on_transport_failure(&shared, "http request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &shared,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            shared.stall_reason(),
+            Some(StallReason::Unreachable),
+            "skipping group B must not clear polled_loads while group A still polls the worker"
+        );
+
+        assert!(registry.remove(&peer_id).is_some());
+        poll_group_once(&monitor, &key_b, Duration::from_secs(1), Instant::now()).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &shared,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            shared.stall_reason(),
+            None,
+            "once no group polls the worker, skipping must clear polled_loads for bounded re-entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_worker_late_unimplemented_poll_does_not_clear_replacement_polled_loads() {
+        use crate::{
+            common_proto::KvEventBatch,
+            connection::engine::{AdminAnswer, HealthAnswer, LoadRecordStream},
+            worker::ProfileOptions,
+        };
+
+        #[derive(Debug)]
+        struct LateBackend {
+            entered: Option<Arc<Notify>>,
+            release: Option<Arc<Notify>>,
+            unimplemented: bool,
+        }
+
+        fn unscripted<T>() -> Result<T, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for LateBackend {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+                if let Some(entered) = &self.entered {
+                    entered.notify_one();
+                }
+                if let Some(release) = &self.release {
+                    release.notified().await;
+                }
+                if self.unimplemented {
+                    Err(tonic::Status::unimplemented("retired"))
+                } else {
+                    Ok(host_answer(1))
+                }
+            }
+            async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn start_profile(
+                &self,
+                _options: &ProfileOptions,
+            ) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+                unscripted()
+            }
+            async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+                unscripted()
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+                unscripted()
+            }
+        }
+
+        #[derive(Debug)]
+        struct LateConnector(Arc<LateBackend>);
+
+        #[async_trait::async_trait]
+        impl EngineConnector for LateConnector {
+            async fn connect_grpc(
+                &self,
+                _base_url: &str,
+                _runtime: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Ok(Arc::clone(&self.0) as Arc<dyn EngineConnection>)
+            }
+            async fn connect_zmq(
+                &self,
+                _link: ZmqLink,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("gRPC only".to_string())
+            }
+            async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let url = "grpc://retired-late-poll.invalid:50051";
+        let old_w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("a"))
+                .engine_connector(Arc::new(LateConnector(Arc::new(LateBackend {
+                    entered: Some(Arc::clone(&entered)),
+                    release: Some(Arc::clone(&release)),
+                    unimplemented: true,
+                }))))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        old_w.set_status(WorkerStatus::Ready);
+
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, false);
+        let old_id = registry.register(Arc::clone(&old_w)).unwrap();
+        let key_a = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        let key_b = WorkerGroupKey {
+            model_id: "b".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+
+        let tick_old = poll_group_once(&monitor, &key_a, Duration::from_secs(1), Instant::now());
+        tokio::pin!(tick_old);
+        tokio::select! {
+            () = &mut tick_old => panic!("old tick finished before release"),
+            () = entered.notified() => {}
+        }
+
+        let new_w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("b"))
+                .api_key("v2")
+                .engine_connector(Arc::new(LateConnector(Arc::new(LateBackend {
+                    entered: None,
+                    release: None,
+                    unimplemented: false,
+                }))))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        new_w.set_status(WorkerStatus::Ready);
+        assert!(registry.replace(&old_id, Arc::clone(&new_w)));
+        assert!(Arc::ptr_eq(
+            &old_w.runtime_state().unwrap(),
+            &new_w.runtime_state().unwrap()
+        ));
+
+        poll_group_once(&monitor, &key_b, Duration::from_secs(1), Instant::now()).await;
+        assert!(
+            monitor.load_state.snapshot().get(url).is_some(),
+            "replacement poll must succeed before old RPC finishes"
+        );
+        release.notify_one();
+        tick_old.await;
+
+        liveness::on_transport_failure(&new_w, "grpc request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &new_w,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            new_w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "retired worker's late Unimplemented poll must not clear replacement's polled_loads"
+        );
+    }
+
+    #[tokio::test]
+    async fn buffered_poll_does_not_restore_polled_loads_after_groups_stop_polling() {
+        let stub = spawn_engine(StatusCode::NOT_FOUND, "").await;
+        let peer_stub = spawn_engine(StatusCode::NOT_FOUND, "").await;
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, true);
+
+        let shared: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&stub.url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        shared.set_status(WorkerStatus::Ready);
+        let peer_a = gauge_worker_with_overload(
+            &peer_stub.url,
+            OverloadUpdate {
+                waiting_requests: Some(4),
+                token_usage: None,
+            },
+        );
+        peer_a.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&shared)).unwrap();
+        let peer_id = registry.register(Arc::clone(&peer_a)).unwrap();
+
+        let key_a = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+        let key_b = WorkerGroupKey {
+            model_id: "b".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+
+        let mut open = OpenFetches::new(&monitor);
+        open.ask(
+            &monitor,
+            &key_a,
+            Duration::from_secs(1),
+            Instant::now(),
+            std::slice::from_ref(&shared),
+        );
+        let buffered = futures::StreamExt::next(&mut open.answers)
+            .await
+            .expect("buffered poll answer");
+
+        assert!(registry.remove(&peer_id).is_some());
+        poll_group_once(&monitor, &key_b, Duration::from_secs(1), Instant::now()).await;
+        assert!(open.publish(
+            &monitor,
+            &key_a.model_id,
+            std::slice::from_ref(&shared),
+            vec![buffered],
+        ));
+
+        liveness::on_transport_failure(&shared, "http request");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &shared,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            shared.stall_reason(),
+            None,
+            "buffered poll delivered after all groups stopped polling must not restore polled_loads"
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_http_worker_late_metrics_without_gauge_does_not_clear_replacement_veto() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let entered_route = Arc::clone(&entered);
+        let release_route = Arc::clone(&release);
+        let app = axum::Router::new()
+            .route(
+                "/loads",
+                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/v1/loads",
+                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/metrics",
+                axum::routing::get(move || {
+                    let entered = Arc::clone(&entered_route);
+                    let release = Arc::clone(&release_route);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        (StatusCode::OK, "unrelated_metric 1\n")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_base = format!("http://{}", listener.local_addr().unwrap());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("stub serve");
+        });
+
+        let url = "http://replaced-metrics-worker.invalid:8000";
+        let old_w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .http_request_base_url(&old_base)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("a"))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        old_w.set_status(WorkerStatus::Ready);
+
+        let (registry, monitor) = monitor_with(LoadReaders::Blind, false);
+        let old_id = registry.register(Arc::clone(&old_w)).unwrap();
+        let key_a = WorkerGroupKey {
+            model_id: "a".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+
+        let tick_old = poll_group_once(&monitor, &key_a, Duration::from_secs(1), Instant::now());
+        tokio::pin!(tick_old);
+        tokio::select! {
+            () = &mut tick_old => panic!("old scrape finished before release"),
+            () = entered.notified() => {}
+        }
+
+        let new_w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .http_request_base_url("http://127.0.0.1:1")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("b"))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        new_w.set_status(WorkerStatus::Ready);
+        assert!(registry.replace(&old_id, Arc::clone(&new_w)));
+        assert!(Arc::ptr_eq(
+            &old_w.runtime_state().unwrap(),
+            &new_w.runtime_state().unwrap()
+        ));
+
+        liveness::on_transport_failure(&new_w, "http request");
+        assert_eq!(new_w.stall_reason(), Some(StallReason::Unreachable));
+        release.notify_one();
+        tick_old.await;
+        assert_eq!(
+            new_w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "retired worker's delayed /metrics 200 must not clear replacement's Unreachable veto"
+        );
+
+        let cur_w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://current-metrics-worker.invalid:8000")
+                .http_request_base_url(&old_base)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("c"))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        cur_w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&cur_w)).unwrap();
+        let key_c = WorkerGroupKey {
+            model_id: "c".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Http,
+        };
+
+        liveness::on_transport_failure(&cur_w, "http request");
+        let mut open = OpenFetches::new(&monitor);
+        open.ask(
+            &monitor,
+            &key_c,
+            Duration::from_secs(1),
+            Instant::now(),
+            std::slice::from_ref(&cur_w),
+        );
+        let recv = futures::StreamExt::next(&mut open.answers);
+        tokio::pin!(recv);
+        tokio::select! {
+            _ = &mut recv => panic!("scrape finished before release"),
+            () = entered.notified() => {}
+        }
+        release.notify_one();
+        let buffered = recv.await.expect("buffered scrape answer");
+        assert_eq!(
+            cur_w.stall_reason(),
+            None,
+            "current worker's /metrics 200 must clear Unreachable at receipt time"
+        );
+        liveness::on_transport_failure(&cur_w, "http request");
+        assert!(open.publish(
+            &monitor,
+            &key_c.model_id,
+            std::slice::from_ref(&cur_w),
+            vec![buffered],
+        ));
+        assert_eq!(
+            cur_w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "delivering an earlier /metrics answer must not clear a fresher failure"
+        );
+        drop(open);
+
+        let tick_stop = poll_group_once(&monitor, &key_c, Duration::from_secs(1), Instant::now());
+        tokio::pin!(tick_stop);
+        tokio::select! {
+            () = &mut tick_stop => panic!("scrape finished before stop"),
+            () = entered.notified() => {}
+        }
+        monitor.stop().await;
+        liveness::on_transport_failure(&cur_w, "http request");
+        release.notify_one();
+        tick_stop.await;
+        assert_eq!(
+            cur_w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "stale monitor run's delayed /metrics 200 must not clear Unreachable"
+        );
     }
 }
 

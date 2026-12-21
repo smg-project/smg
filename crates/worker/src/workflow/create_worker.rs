@@ -710,7 +710,7 @@ fn validate_zmq_handshake_override(
     Ok(())
 }
 
-fn resolve_zmq_health_config(
+pub fn resolve_zmq_health_config(
     health_config: HealthCheckConfig,
     connection_mode: ConnectionMode,
     url: &str,

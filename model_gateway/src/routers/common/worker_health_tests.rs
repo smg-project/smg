@@ -133,3 +133,176 @@ fn the_default_port_decision_follows_the_connector_mode_the_request_path_mints()
         );
     }
 }
+
+#[tokio::test]
+async fn get_loads_http2_transport_faults_preserve_polled_loads_unlike_engine_errors() {
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicU8, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        common_proto::KvEventBatch,
+        connection::engine::{
+            AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+        },
+        health::liveness,
+        load::monitor::poll_group_once_for_test,
+        model_card::ModelCard,
+        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+        worker::{
+            HealthCheckConfig, LoadReportSource, SchedulerLoadSnapshot, WorkerGroupKey,
+            WorkerLoadResponse, WorkerStatus,
+        },
+    };
+
+    #[derive(Debug)]
+    struct ScriptBackend(Arc<AtomicU8>);
+
+    fn unscripted<T>() -> Result<T, tonic::Status> {
+        Err(tonic::Status::unimplemented("unscripted"))
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnection for ScriptBackend {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            unscripted()
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            match self.0.load(Ordering::SeqCst) {
+                0 => Ok(WorkerLoadResponse {
+                    timestamp: String::new(),
+                    version: String::new(),
+                    dp_rank_count: 1,
+                    dp_rank_count_unverified: false,
+                    sampled_at: Some(Instant::now()),
+                    loads: vec![SchedulerLoadSnapshot::default()],
+                    aggregate: None,
+                    source: LoadReportSource::Poll,
+                }),
+                1 => Err(tonic::Status::from_error(Box::new(h2::Error::from(
+                    h2::Reason::PROTOCOL_ERROR,
+                )))),
+                2 => Err(tonic::Status::from_error(Box::new(h2::Error::from(
+                    h2::Reason::ENHANCE_YOUR_CALM,
+                )))),
+                3 => Err(tonic::Status::internal("h2 protocol error: protocol error")),
+                _ => Err(tonic::Status::resource_exhausted("busy")),
+            }
+        }
+        async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+            unscripted()
+        }
+        async fn start_profile(
+            &self,
+            _options: &smg_worker::worker::ProfileOptions,
+        ) -> Result<AdminAnswer, tonic::Status> {
+            unscripted()
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            unscripted()
+        }
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            unscripted()
+        }
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            unscripted()
+        }
+        async fn subscribe_kv_events(
+            &self,
+            _start_seq: u64,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            unscripted()
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            unscripted()
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptConnector(Arc<ScriptBackend>);
+
+    #[async_trait::async_trait]
+    impl EngineConnector for ScriptConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            _runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Ok(Arc::clone(&self.0) as Arc<dyn EngineConnection>)
+        }
+        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("gRPC only".to_string())
+        }
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let cases = [
+        ("h2-protocol-error", 1u8, true),
+        ("h2-enhance-your-calm", 2u8, true),
+        ("engine-internal", 3u8, false),
+        ("engine-resource-exhausted", 4u8, false),
+    ];
+    let mut workers = Vec::new();
+    for (name, fault_mode, expect_stalled) in cases {
+        let mode = Arc::new(AtomicU8::new(0));
+        let w: Arc<dyn Worker> = Arc::new(
+            smg_worker::test_support::BasicWorkerBuilder::new(format!(
+                "grpc://{name}.invalid:50051"
+            ))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .model(ModelCard::new("m"))
+            .engine_connector(Arc::new(ScriptConnector(Arc::new(ScriptBackend(
+                Arc::clone(&mode),
+            )))))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let reg = Arc::new(WorkerRegistry::new());
+        let mon = Arc::new(WorkerMonitor::new(
+            Arc::clone(&reg),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        reg.register(Arc::clone(&w)).unwrap();
+        let key = WorkerGroupKey {
+            model_id: "m".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        poll_group_once_for_test(&mon, &key, Duration::from_secs(1), Instant::now()).await;
+        mode.store(fault_mode, Ordering::SeqCst);
+        poll_group_once_for_test(&mon, &key, Duration::from_secs(1), Instant::now()).await;
+        liveness::on_transport_failure(&w, "grpc request");
+        workers.push((name, w, expect_stalled));
+    }
+
+    tokio::time::sleep(Duration::from_millis(2150)).await;
+    for (name, w, expect_stalled) in workers {
+        assert_eq!(
+            w.routing_state().stalled,
+            expect_stalled,
+            "{name}: stalled after stall bound"
+        );
+    }
+}

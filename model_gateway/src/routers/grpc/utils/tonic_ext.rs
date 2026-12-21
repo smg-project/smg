@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::response::Response;
 use http::StatusCode;
 use llm_multimodal::MediaErrorCode;
@@ -6,6 +8,7 @@ use smg_grpc_client::{
     dial_failure_without_peer, is_constraint_failure, is_constraint_refusal, is_keep_alive_timeout,
     is_request_timeout, is_transport_failure, WorkerMediaFault,
 };
+use smg_worker::{health::liveness, identity::basic::Worker};
 use tonic::Code;
 
 use super::metrics::mark_error_reason;
@@ -263,6 +266,19 @@ impl TonicStatusExt for tonic::Status {
             self.to_http_error(UNSUPPORTED_CONSTRAINT_CODE, self.message().to_string());
         mark_non_retryable(&mut response);
         Some(response)
+    }
+}
+
+pub(crate) fn is_request_transport_failure(status: &tonic::Status) -> bool {
+    is_transport_failure(status)
+        || is_keep_alive_timeout(status)
+        || (dial_failure_without_peer(status).is_some() && policy_refusal(status).is_none())
+        || engine_zmq_adapter::is_zmq_transport_failure(status)
+}
+
+pub(crate) fn note_grpc_transport_failure(worker: &Arc<dyn Worker>, status: &tonic::Status) {
+    if is_request_transport_failure(status) {
+        liveness::on_transport_failure(worker, "grpc request");
     }
 }
 

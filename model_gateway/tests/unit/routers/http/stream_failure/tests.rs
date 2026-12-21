@@ -359,3 +359,85 @@ fn the_frame_boundary_is_read_from_the_last_bytes_sent() {
     note_sent(&mut tail, b"");
     assert_eq!(tail.as_slice(), b"\r\nab", "an empty chunk changes nothing");
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+#[tokio::test]
+async fn socket_timeout_cut_vetoes_worker_while_request_timeout_does_not() {
+    use std::io;
+
+    use bytes::Bytes;
+    use futures::stream;
+    use smg_worker::runtime::StallReason;
+
+    let app = axum::Router::new().route("/cut", axum::routing::post(|| async { "" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let body = stream::iter([
+        Ok(Bytes::from_static(b"x")),
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "peer stopped answering",
+        )),
+    ]);
+    let socket_timeout_err = http_client_builder()
+        .no_proxy()
+        .build()
+        .expect("client")
+        .post(format!("http://{addr}/cut"))
+        .body(reqwest::Body::wrap_stream(body))
+        .send()
+        .await
+        .unwrap_err();
+    assert!(socket_timeout_err.is_timeout());
+    assert_eq!(
+        UpstreamCut::of(&socket_timeout_err).status(),
+        StatusCode::GATEWAY_TIMEOUT
+    );
+    let worker_sock = worker();
+    RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker_sock))
+        .note_stream_cut(&socket_timeout_err);
+    assert_eq!(
+        worker_sock.stall_reason(),
+        Some(StallReason::Unreachable),
+        "OS socket TimedOut must veto worker even though it translates to 504"
+    );
+
+    let req_timeout_err = timed_out_call().await;
+    assert_eq!(
+        UpstreamCut::of(&req_timeout_err).status(),
+        StatusCode::GATEWAY_TIMEOUT
+    );
+    let worker_req = worker();
+    RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker_req))
+        .note_stream_cut(&req_timeout_err);
+    assert_eq!(
+        worker_req.stall_reason(),
+        None,
+        "request deadline timeout must not veto worker"
+    );
+}
+
+#[test]
+fn account_after_recovery_does_not_reveto_worker() {
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:1")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let worker_dyn: Arc<dyn Worker> = worker;
+    let source = RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker_dyn));
+    source.account(&cut(StatusCode::BAD_GATEWAY), 0);
+    assert_eq!(
+        worker_dyn.stall_reason(),
+        None,
+        "account must not re-veto a worker that recovered before downstream send finished"
+    );
+}

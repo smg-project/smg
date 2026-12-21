@@ -922,3 +922,74 @@ async fn an_event_an_asked_stream_left_open_goes_on_at_its_end() {
         "{error_event:?}"
     );
 }
+
+#[tokio::test]
+async fn stream_cut_with_buffered_tail_vetoes_before_downstream_send() {
+    use smg_worker::{runtime::StallReason, test_support::no_health_check};
+
+    use crate::routers::common::sse_rechunk::NoopObserver;
+
+    let (up_tx, up_rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(SSE_CHANNEL_BUFFER + 8);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:1")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let rechunker = SseRechunker::with_observer(
+        RechunkPolicy {
+            slice_chars: 100,
+            emit_threshold: 100,
+            min_tail_chars: 0,
+            flush: FlushTiming::Idle(Duration::from_secs(60)),
+        },
+        NoopObserver,
+    );
+    let response = relay_streaming_body(
+        ReceiverStream::new(up_rx),
+        Relay {
+            status: StatusCode::OK,
+            upstream_sse: true,
+            source: RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
+            guard: WorkerLoadGuard::with_key(Arc::clone(&worker), None),
+            end: RequestEnd::default(),
+            headers: HeaderMap::new(),
+            mode: ChunkMode::Rechunk(Box::new(rechunker)),
+            usage: None,
+        },
+    );
+
+    let full_frame = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+        "a".repeat(100)
+    );
+    for _ in 0..SSE_CHANNEL_BUFFER {
+        up_tx
+            .send(Ok(Bytes::from(full_frame.clone())))
+            .await
+            .expect("fill channel");
+    }
+    up_tx
+        .send(Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tail\"}}]}\n\n",
+        )))
+        .await
+        .expect("buffer tail");
+    up_tx
+        .send(Err(upstream_error().await))
+        .await
+        .expect("send cut");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while worker.stall_reason() != Some(StallReason::Unreachable) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "veto must publish before downstream tail send completes or body drops"
+    );
+    drop(response);
+}

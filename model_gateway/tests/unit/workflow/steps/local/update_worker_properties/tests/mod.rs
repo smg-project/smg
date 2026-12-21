@@ -2338,3 +2338,34 @@ async fn a_rebuild_carries_the_card_record_and_a_replacement_drops_it() {
         Some(8192)
     );
 }
+
+#[tokio::test]
+async fn patch_cannot_disable_health_checks_on_a_zmq_worker() {
+    let url = "ipc:///tmp/smg-patch-zmq-probe-mandatory";
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Zmq)
+            .runtime_type(RuntimeType::Vllm)
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    assert!(!worker.metadata().health_config.disable_health_check);
+
+    let app_ctx = make_app_context(std::slice::from_ref(&worker));
+    let mut ctx = make_context(Arc::clone(&app_ctx), Arc::clone(&worker), HashMap::new());
+    ctx.data.config.labels = None;
+    ctx.data.config.health = Some(HealthCheckUpdate {
+        disable_health_check: Some(true),
+        ..Default::default()
+    });
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+
+    let updated = app_ctx
+        .worker_registry
+        .get_by_url(url)
+        .expect("updated ZMQ worker");
+    assert!(
+        !updated.metadata().health_config.disable_health_check,
+        "PATCH must keep health probes mandatory on ZMQ workers"
+    );
+}

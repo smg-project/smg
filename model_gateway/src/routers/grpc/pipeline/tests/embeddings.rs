@@ -641,3 +641,155 @@ async fn the_engine_hears_an_embedding_by_its_one_sample() {
         );
     }
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test proxy and request task joined within the test"
+)]
+#[tokio::test]
+async fn embedding_batch_invalid_argument_does_not_mask_later_transport_failure() {
+    use smg_worker::runtime::StallReason;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::watch,
+    };
+
+    let (let_go, released) = watch::channel(false);
+    let stub = EmbedStub {
+        reject_ids: Some(vec![1]),
+        held: Some((vec![3], released)),
+        ..EmbedStub::default()
+    };
+    let router = Server::builder().add_service(VllmEngineServer::new(stub.clone()));
+    let (backend, _server) = serve_on_loopback(router).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_port = listener.local_addr().expect("proxy addr").port();
+    let (both_seen_tx, both_seen_rx) = watch::channel(false);
+    let accept_task = tokio::spawn(async move {
+        let Ok((inbound, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(outbound) = TcpStream::connect(backend).await else {
+            return;
+        };
+        let (mut in_r, mut in_w) = inbound.into_split();
+        let (mut out_r, mut out_w) = outbound.into_split();
+        let req_fwd = tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut in_r, &mut out_w).await;
+        });
+        let mut seen_rx = both_seen_rx.clone();
+        let mut saw_end_stream = false;
+        let mut hdr = [0u8; 9];
+        while out_r.read_exact(&mut hdr).await.is_ok() {
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let ftype = hdr[3];
+            let flags = hdr[4];
+            let mut payload = vec![0u8; len];
+            if len > 0 && out_r.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            if in_w.write_all(&hdr).await.is_err()
+                || (!payload.is_empty() && in_w.write_all(&payload).await.is_err())
+                || in_w.flush().await.is_err()
+            {
+                break;
+            }
+            if ftype == 0x01 && (flags & 0x01) != 0 {
+                saw_end_stream = true;
+                while !*seen_rx.borrow() && seen_rx.changed().await.is_ok() {}
+                let _ = in_w.shutdown().await;
+                break;
+            }
+        }
+        assert!(
+            saw_end_stream,
+            "proxy must flush InvalidArgument HEADERS(END_STREAM) before closing"
+        );
+        req_fwd.abort();
+        drop(listener);
+    });
+
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = register_worker_of_runtime(
+        &worker_registry,
+        proxy_port,
+        WorkerType::Regular,
+        RuntimeType::Vllm,
+        &[],
+    );
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+    let deps = PipelineDeps::new(
+        worker_registry.clone(),
+        policies,
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let pipeline = RequestPipeline::build(Endpoint::Embeddings, Mode::Regular, &deps)
+        .expect("embeddings pipeline");
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    let loaded = Arc::clone(&tokenizer);
+    tokenizer_registry
+        .load("tokenizer-id", MODEL, "test", || async move { Ok(loaded) })
+        .await
+        .expect("load mock tokenizer");
+    let components = shared_components(tokenizer_registry, worker_registry, false);
+    let bed = Bed {
+        pipeline,
+        components,
+        tokenizer,
+        stub: stub.clone(),
+        worker: Arc::clone(&worker),
+    };
+
+    let task = tokio::spawn(async move {
+        let out = bed
+            .embed(json!({"model": MODEL, "input": [[1], [3]]}))
+            .await;
+        (out, bed.breaker_counts())
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let seen = stub
+            .seen_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let finished = stub
+            .finished
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if seen.contains(&vec![3]) && finished.contains(&vec![1]) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for embed calls"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let _ = both_seen_tx.send(true);
+    let proxy_joined = tokio::time::timeout(CASE_CAP, accept_task).await;
+    let _ = let_go.send(true);
+    proxy_joined
+        .expect("proxy finishes")
+        .expect("proxy task joined");
+
+    let ((status, body), breaker) = tokio::time::timeout(CASE_CAP, task)
+        .await
+        .expect("embed task finishes")
+        .expect("embed task joined");
+    assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(breaker, (1, 0), "batch records one failure sample");
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "later transport reset must veto worker despite earlier InvalidArgument"
+    );
+}

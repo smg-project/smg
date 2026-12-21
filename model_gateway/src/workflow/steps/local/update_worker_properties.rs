@@ -216,6 +216,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 Some(update) => update.apply_to(existing_health),
                 None => existing_health.clone(),
             };
+            let updated_health_config = smg_worker::workflow::resolve_zmq_health_config(
+                updated_health_config,
+                *worker.connection_mode(),
+                worker.url(),
+            );
 
             let updated_api_key = request
                 .api_key

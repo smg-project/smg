@@ -200,6 +200,7 @@ where
                                 }
                             }
                             Some(Err(e)) => {
+                                source.note_stream_cut(&e);
                                 let mut tail = mode.finish();
                                 if let Some(observer) = usage.as_mut() {
                                     tail = observer.behind(tail);

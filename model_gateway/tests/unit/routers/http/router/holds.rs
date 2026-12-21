@@ -2491,6 +2491,307 @@ async fn a_line_of_the_tokens_left_counts_a_streamed_chat_less_its_held_part() {
     a_line_of_the_tokens_left_holds_a_chat_until_they_fall(true, Chats::held()).await;
 }
 
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test server and proxy; ended when the test completes"
+)]
+async fn http_dead_worker_case(max_retries: u32) {
+    use std::net::SocketAddr;
+
+    use smg_worker::{
+        health::circuit_breaker::CircuitState, runtime::StallReason, test_support::RefusedAddress,
+    };
+    use tokio::{net::TcpStream, sync::watch};
+
+    use crate::routers::common::test_support::fast_retry_config;
+
+    async fn park_http_worker(park_first: usize) -> (SocketAddr, Arc<AtomicUsize>, Arc<Notify>) {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let let_go = Arc::new(Notify::new());
+        let (seen, gate) = (Arc::clone(&taken), Arc::clone(&let_go));
+        let answer = move || {
+            let (seen, gate) = (Arc::clone(&seen), Arc::clone(&gate));
+            async move {
+                let seq = seen.fetch_add(1, Ordering::SeqCst);
+                if seq < park_first {
+                    gate.notified().await;
+                }
+                ([(CONTENT_TYPE, "application/json")], r#"{"choices":[]}"#).into_response()
+            }
+        };
+        let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, taken, let_go)
+    }
+
+    let (backend_a, a_seen, _release_a) = park_http_worker(usize::MAX).await;
+    let (backend_b, b_seen, release_b) = park_http_worker(2).await;
+
+    let address = RefusedAddress::reserve();
+    let listener = address.listen();
+    let (kill_tx, mut kill_rx) = watch::channel(false);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let active = Arc::clone(&active_conns);
+    let accept_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = kill_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut inbound, _)) = accepted else { break };
+                    let mut rx = kill_rx.clone();
+                    let active = Arc::clone(&active);
+                    active.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = TcpStream::connect(backend_a).await {
+                            tokio::select! {
+                                _ = rx.changed() => {}
+                                _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                            }
+                        }
+                        drop(inbound);
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            }
+        }
+        drop(listener);
+    });
+
+    let url_a = format!("http://127.0.0.1:{}", address.port());
+    let url_b = format!("http://{backend_b}");
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![plain_worker(&url_a), plain_worker(&url_b)],
+    );
+    router.retry_config = fast_retry_config(max_retries);
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy"],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "admissions": {
+            "gate": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 2,
+                        "metrics": [{"name": "sent.in_flight"}]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": {"min": 1, "max": 5},
+                    "queues": [{"priority": -1, "size": 4, "timeout_ms": 60_000}]
+                }
+            }
+        },
+        "bindings": [{"match": {"model": "*"}, "profile": "default", "admission": "gate"}]
+    }))
+    .expect("valid policy spec");
+    let engine = engine_under(&router.worker_registry, &spec);
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+
+    let router = Arc::new(router);
+    let worker_a = router.worker_registry.get_by_url(&url_a).expect("worker a");
+    let worker_b = router.worker_registry.get_by_url(&url_b).expect("worker b");
+
+    let mut standing = Vec::new();
+    for expected in 1..=4usize {
+        let r = Arc::clone(&router);
+        standing.push(tokio::spawn(async move {
+            sent(&r, asking("standing", false)).await
+        }));
+        until("standing http chat at worker", || {
+            worker_a.load() + worker_b.load() == expected
+                && a_seen.load(Ordering::SeqCst) + b_seen.load(Ordering::SeqCst) == expected
+        })
+        .await;
+    }
+    assert_eq!(worker_a.load(), 2);
+    assert_eq!(worker_b.load(), 2);
+
+    let waiting = {
+        let r = Arc::clone(&router);
+        tokio::spawn(async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-smg-priority", HeaderValue::from_static("bulk"));
+            let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+            r.route_chat(
+                Some(&headers),
+                &tenant,
+                Arc::new(asking("waiting", false)),
+                UNKNOWN_MODEL_ID,
+            )
+            .await
+        })
+    };
+    until("waiting http chat held", || counted(&router).1 == 1).await;
+
+    let _ = kill_tx.send(true);
+    let _ = accept_task.await;
+    until("http proxy connections closed", || {
+        active_conns.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    while TcpStream::connect(address.addr()).await.is_ok() {
+        tokio::task::yield_now().await;
+    }
+
+    let response = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("waiting http chat finishes")
+        .expect("waiting http task joined");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "held HTTP chat must succeed on survivor b (max_retries={max_retries})"
+    );
+    assert!(b_seen.load(Ordering::SeqCst) >= 3);
+    assert_eq!(worker_a.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(worker_a.circuit_breaker_state(), CircuitState::Closed);
+
+    release_b.notify_waiters();
+    for handle in standing {
+        let _ = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("standing http chat settles");
+    }
+    let expected_b = if max_retries > 1 { 5 } else { 3 };
+    assert_eq!(b_seen.load(Ordering::SeqCst), expected_b);
+
+    let basic_a = worker_a
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .expect("BasicWorker");
+    assert_eq!(
+        basic_a.circuit_breaker.load().total_failures(),
+        2,
+        "only worker a's two killed requests charged its breaker, never the released waiting request"
+    );
+    drop(address);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_http_chat_released_by_dead_worker_goes_to_survivor_without_retries() {
+    http_dead_worker_case(1).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_http_chat_released_by_dead_worker_skips_dead_worker_on_first_attempt() {
+    http_dead_worker_case(5).await;
+}
+
+#[tokio::test]
+async fn http_application_500_does_not_veto_worker_and_200_clears_unreachable() {
+    use smg_worker::{health::circuit_breaker::CircuitState, runtime::StallReason};
+
+    let (url_500, _) =
+        tests::fixed_status_upstream(&["/v1/chat/completions"], StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![plain_worker(&url_500)],
+    );
+    let worker_500 = router
+        .worker_registry
+        .get_by_url(&url_500)
+        .expect("500 worker");
+    let answer = sent(&router, asking("app-err", false)).await;
+    assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(worker_500.stall_reason(), None);
+    assert!(worker_500.is_available());
+    assert_eq!(worker_500.circuit_breaker_state(), CircuitState::Closed);
+
+    let (url_200, _) =
+        tests::fixed_status_upstream(&["/v1/chat/completions"], StatusCode::OK).await;
+    let router_200 = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![plain_worker(&url_200)],
+    );
+    let worker_200 = router_200
+        .worker_registry
+        .get_by_url(&url_200)
+        .expect("200 worker");
+    worker_200.set_stall(Some(StallReason::Unreachable));
+    assert_eq!(worker_200.stall_reason(), Some(StallReason::Unreachable));
+    let answer = sent(&router_200, asking("recover", false)).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        worker_200.stall_reason(),
+        None,
+        "a valid HTTP answer clears an unreachable veto"
+    );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+#[tokio::test]
+async fn consecutive_truncated_http_200_responses_trip_circuit_breaker() {
+    use smg_worker::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::routers::common::test_support::fast_retry_config;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut req = [0u8; 4096];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"ch")
+                .await;
+            drop(socket);
+        }
+    });
+
+    let url = format!("http://{addr}");
+    let worker = BasicWorkerBuilder::new(&url)
+        .worker_type(WorkerType::Regular)
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..CircuitBreakerConfig::default()
+        })
+        .health_config(no_health_check())
+        .build();
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    router.retry_config = fast_retry_config(1);
+    let worker = router.worker_registry.get_by_url(&url).expect("worker");
+
+    let first = sent(&router, asking("cut-1", false)).await;
+    assert_eq!(first.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let second = sent(&router, asking("cut-2", false)).await;
+    assert_eq!(second.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "response head must not erase closed breaker failure streak"
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::net::SocketAddr;

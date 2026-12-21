@@ -68,7 +68,10 @@ use crate::{
             utils::{
                 account_pd_side_failure,
                 stream_failure::UpstreamClass,
-                tonic_ext::{is_receive_bound_refusal, TonicResultExt, TonicStatusExt},
+                tonic_ext::{
+                    is_receive_bound_refusal, note_grpc_transport_failure, TonicResultExt,
+                    TonicStatusExt,
+                },
             },
             zmq_client::CacheSessionHeaders,
         },
@@ -1466,6 +1469,7 @@ pub(super) async fn execute_single(
 
     let stream = result.map_err(|e| {
         if let Some(worker) = workers.single() {
+            note_grpc_transport_failure(worker, &e);
             UpstreamClass::account_dispatch_failure(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1595,7 +1599,7 @@ async fn execute_embed(
     workers: &WorkerSelection,
     ledger: &AttemptLedger,
 ) -> Result<ExecutionResult, Response> {
-    use futures::future::join_all;
+    use futures::{future::join_all, FutureExt};
 
     let client = &*clients.single_or_mismatch("execute_embed")?;
 
@@ -1605,7 +1609,13 @@ async fn execute_embed(
         if let Some(worker) = worker {
             WorkerMetrics::record_worker_request(worker.as_ref());
         }
-        client.embed(request, counts.next().unwrap_or_default())
+        client
+            .embed(request, counts.next().unwrap_or_default())
+            .inspect(move |answer| {
+                if let (Some(worker), Err(status)) = (worker, answer) {
+                    note_grpc_transport_failure(worker, status);
+                }
+            })
     });
     let answers = if calls.len() <= MAX_IN_FLIGHT_EMBED_CALLS {
         join_all(calls).await
@@ -2312,6 +2322,9 @@ pub(crate) fn pd_start_failure_response(
     error: &tonic::Status,
     function: &'static str,
 ) -> Response {
+    if let Some(worker) = worker {
+        note_grpc_transport_failure(worker, error);
+    }
     let mut response = start_failure_response(
         error,
         function,
@@ -2393,6 +2406,7 @@ pub(crate) fn retire_pd_side(
                 }
             }
             Err(error) if retirement.charges().is_some() => {
+                note_grpc_transport_failure(&worker, &error);
                 UpstreamClass::account_dispatch_failure(side.name(), connection, &error);
                 error!(
                     function = "retire_pd_side",
