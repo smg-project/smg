@@ -609,14 +609,10 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
             let (width, height, data) = pil_rgb_bytes(image);
             let source = (width as u32, height as u32);
             let target = (plan.width as u32, plan.height as u32);
-            let next_same =
-                images
-                    .get(idx + 1)
-                    .zip(plans.get(idx + 1))
-                    .is_some_and(|(next, next_plan)| {
-                        (next.width(), next.height()) == source
-                            && (next_plan.width as u32, next_plan.height as u32) == target
-                    });
+            // `settings.plan` is pure in `(height, width)`, so equal sources give equal targets.
+            let next_same = images
+                .get(idx + 1)
+                .is_some_and(|next| (next.width(), next.height()) == source);
             if do_resize && run.shared.is_none() && next_same {
                 run.shared = ClipBicubic::torch_aa_lanczos(2, source, target);
             }
