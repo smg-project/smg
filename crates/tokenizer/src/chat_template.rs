@@ -3865,20 +3865,7 @@ fn is_plain_string(value: &Value) -> bool {
 }
 
 fn trim_with_chars<'a>(text: &'a str, chars: &str) -> &'a str {
-    if chars.is_empty() {
-        return text;
-    }
-    let mut stack = ['\0'; 16];
-    let mut count = 0usize;
-    for ch in chars.chars() {
-        if count == stack.len() {
-            let owned: Vec<char> = chars.chars().collect();
-            return text.trim_matches(&owned[..]);
-        }
-        stack[count] = ch;
-        count += 1;
-    }
-    text.trim_matches(&stack[..count])
+    trim_method_chars(text, chars, "strip")
 }
 
 /// Jinja2's `trim` filter, `str(value).strip(chars)`: the same `str` as the
@@ -3970,6 +3957,7 @@ fn python_join_filter(
     Ok(Value::from(text))
 }
 
+#[inline]
 fn trim_method_chars<'a>(text: &'a str, chars: &str, method: &str) -> &'a str {
     if chars.is_empty() {
         return text;
@@ -3992,18 +3980,16 @@ fn trim_method_chars<'a>(text: &'a str, chars: &str, method: &str) -> &'a str {
     apply(&stack[..count])
 }
 
-fn try_zero_copy_string_method(
-    value: &Value,
-    s: &str,
-    method: &str,
-    args: &[Value],
-) -> Option<Value> {
+fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option<Value> {
+    if value.kind() != ValueKind::String {
+        return None;
+    }
+    let s = value.as_str()?;
     match method {
         "split" if matches!(args.len(), 1 | 2) => {
             let sep = args[0].as_str().filter(|sep| !sep.is_empty())?;
-            let maxsplit = match args.get(1) {
+            let maxsplit = match args.get(1).filter(|v| !v.is_none() && !v.is_undefined()) {
                 None => None,
-                Some(v) if v.is_none() || v.is_undefined() => None,
                 Some(v) => Some(i64::try_from(v.clone()).ok()?),
             };
             if maxsplit == Some(0) || memchr::memmem::find(s.as_bytes(), sep.as_bytes()).is_none() {
@@ -4011,14 +3997,9 @@ fn try_zero_copy_string_method(
             }
             None
         }
-        "strip" | "lstrip" | "rstrip" if !value.is_safe() && args.len() <= 1 => {
-            let trimmed = match args.first() {
+        "strip" | "lstrip" | "rstrip" if is_plain_string(value) && args.len() <= 1 => {
+            let trimmed = match args.first().filter(|v| !v.is_none() && !v.is_undefined()) {
                 None => match method {
-                    "lstrip" => s.trim_start(),
-                    "rstrip" => s.trim_end(),
-                    _ => s.trim(),
-                },
-                Some(v) if v.is_none() || v.is_undefined() => match method {
                     "lstrip" => s.trim_start(),
                     "rstrip" => s.trim_end(),
                     _ => s.trim(),
@@ -4031,11 +4012,11 @@ fn try_zero_copy_string_method(
                 Value::from(trimmed)
             })
         }
-        "replace" if !value.is_safe() && matches!(args.len(), 2 | 3) => {
+        "replace" if is_plain_string(value) && matches!(args.len(), 2 | 3) => {
             let (old, new) = (args[0].as_str()?, args[1].as_str()?);
-            let count = match args.get(2) {
+            debug_assert!(!(PRESERVE_MARKS.with(std::cell::Cell::get) && marks::has_marks(s)));
+            let count = match args.get(2).filter(|v| !v.is_none() && !v.is_undefined()) {
                 None => -1i32,
-                Some(v) if v.is_none() || v.is_undefined() => -1i32,
                 Some(v) => i32::try_from(v.clone()).ok()?,
             };
             if count == 0
@@ -4058,6 +4039,8 @@ fn python_method_callback(
 ) -> std::result::Result<Value, MinijinjaError> {
     if let Some(s) = value.as_str() {
         if value.kind() == ValueKind::String {
+            // Must precede try_fast_string_method so marked replace hits
+            // replace_preserving_marks.
             if method == "replace"
                 && PRESERVE_MARKS.with(std::cell::Cell::get)
                 && marks::has_marks(s)
@@ -4076,7 +4059,7 @@ fn python_method_callback(
                     );
                 }
             }
-            if let Some(result) = try_zero_copy_string_method(value, s, method, args) {
+            if let Some(result) = try_fast_string_method(value, method, args) {
                 return Ok(result);
             }
         }
@@ -5399,10 +5382,19 @@ struct OwnedMessage<S = Box<[OnceLock<Value>]>> {
     values: S,
 }
 
+#[cfg(test)]
+thread_local! {
+    static OWNED_MESSAGE_INLINE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED_MESSAGE_BOXED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED_MESSAGE_HASHED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl OwnedMessage {
     fn value(message: JsonValue, wide: WideOwnedMessage) -> Value {
         match message {
             JsonValue::Object(fields) if fields.len() <= OWNED_MESSAGE_INLINE_MAX => {
+                #[cfg(test)]
+                OWNED_MESSAGE_INLINE_CALLS.with(|c| c.set(c.get() + 1));
                 Value::from_object(OwnedMessage::new(
                     fields,
                     [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
@@ -5412,9 +5404,13 @@ impl OwnedMessage {
                 if matches!(wide, WideOwnedMessage::Hashed)
                     && fields.len() > OWNED_MAP_LINEAR_MAX =>
             {
+                #[cfg(test)]
+                OWNED_MESSAGE_HASHED_CALLS.with(|c| c.set(c.get() + 1));
                 Value::from_serialize(&fields)
             }
             JsonValue::Object(fields) => {
+                #[cfg(test)]
+                OWNED_MESSAGE_BOXED_CALLS.with(|c| c.set(c.get() + 1));
                 let values: Box<[OnceLock<Value>]> = iter::repeat_with(OnceLock::new)
                     .take(fields.len())
                     .collect();
