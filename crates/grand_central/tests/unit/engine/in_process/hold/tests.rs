@@ -2,7 +2,7 @@
 //! carries the booking until the send counts or the request is released. With workers but
 //! no room, a ticket can hold the request until room opens.
 
-use std::{sync::Arc, time::Instant};
+use std::{cell::RefCell, sync::Arc, time::Instant};
 
 use serde_json::{json, Value};
 use smg_worker::{
@@ -64,6 +64,20 @@ mod signals;
 mod sized;
 mod smallest_first;
 mod unwind_wake;
+
+thread_local! {
+    static AT_THE_ROLLBACK_UNBOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_at_the_rollback_unbook() {
+    if let Some(step) = AT_THE_ROLLBACK_UNBOOK.with(RefCell::take) {
+        step();
+    }
+}
+
+fn at_the_rollback_unbook(step: impl FnOnce() + 'static) {
+    AT_THE_ROLLBACK_UNBOOK.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
 
 /// The first binding enforces `batch` for all negative priorities.
 fn holding(

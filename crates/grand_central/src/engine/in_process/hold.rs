@@ -148,9 +148,7 @@ impl Booking<'_> {
         } else {
             false
         };
-        if (released || lifted || self.load_limits.reads_in_flight())
-            && self.load_limits.has_waiters()
-        {
+        if released || lifted || self.load_limits.reads_in_flight() {
             if thread::panicking() {
                 leave_dropped_turn(Arc::clone(self.load_limits), model);
             } else {
@@ -200,8 +198,7 @@ impl Drop for UnbookHoldGuard<'_> {
         } else {
             false
         };
-        let wake = (self.released || lifted || self.load_limits.reads_in_flight())
-            && self.load_limits.has_waiters();
+        let wake = self.released || lifted || self.load_limits.reads_in_flight();
         if let Some(model) = self.model.take() {
             if wake {
                 if thread::panicking() {
@@ -230,6 +227,8 @@ impl Drop for RollbackBooking<'_> {
     fn drop(&mut self) {
         if self.armed {
             if self.pools != 0 {
+                #[cfg(test)]
+                tests::run_at_the_rollback_unbook();
                 self.admitted.rollback_unbook(self.key, self.pools);
             }
             if self.charged_stored {

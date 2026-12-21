@@ -1,13 +1,16 @@
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
-    pin::pin,
+    pin::{pin, Pin},
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     task::{Context, Poll, Wake, Waker},
+    thread,
     time::Instant,
 };
 
@@ -317,7 +320,7 @@ async fn stage_panic_during_pd_pair_ticketed_placement_wakes_next_waiter() {
 
 #[tokio::test]
 async fn stage_panic_during_in_flight_ticketed_placement_wakes_only_its_own_order() {
-    let make_two_model = |armed: Arc<AtomicBool>| {
+    let make_two_model = |armed: Arc<AtomicBool>| -> &'static InProcess {
         let spec: PolicySpec = serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
             "generation": 1,
@@ -510,12 +513,12 @@ async fn stage_panic_during_in_flight_ticketed_placement_wakes_only_its_own_orde
                 }
             });
         }
-        watch_rechecks(
-            engine,
+        let (active, counted, saw) = (
             Arc::clone(&watch_active),
             Arc::clone(&rechecks),
             Arc::clone(&saw_file_locked),
         );
+        at_the_wake_one(move || watch_rechecks(engine, active, counted, saw));
 
         armed.store(true, Ordering::SeqCst);
         assert_eq!(
@@ -523,9 +526,10 @@ async fn stage_panic_during_in_flight_ticketed_placement_wakes_only_its_own_orde
             Some(Unplaced::Refused(DecisionRefused::Faulted))
         );
         watch_active.store(false, Ordering::SeqCst);
-        assert!(
-            rechecks.load(Ordering::SeqCst) >= 1,
-            "unobservable recovery wake_one must run recheck"
+        assert_eq!(
+            rechecks.load(Ordering::SeqCst),
+            1,
+            "unobservable recovery wake_one must run its recheck once"
         );
         assert!(
             !saw_file_locked.load(Ordering::SeqCst),
@@ -1272,5 +1276,230 @@ async fn panicking_waker_during_spec_apply_does_not_leave_turned_ticket_in_order
             "remote_dropped={remote_dropped}: kept waiter must wake without stale head skipping the order"
         );
         drop(place(-100, Some(t_kept)).expect("kept ticket places cleanly"));
+    }
+}
+
+fn run_last_waker_panic_case(remote_last: bool) {
+    struct ReleaseGuardFilter(Arc<Mutex<Option<WorkerLoadGuard>>>);
+    impl std::fmt::Debug for ReleaseGuardFilter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ReleaseGuardFilter")
+        }
+    }
+    impl Filter for ReleaseGuardFilter {
+        fn name(&self) -> &'static str {
+            "release-guard"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            drop(self.0.lock().take());
+            true
+        }
+    }
+
+    type LateArrival = (
+        Ticket,
+        Pin<Box<dyn Future<Output = Turn>>>,
+        Arc<RecordingWake>,
+    );
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy", "release-guard"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid spec");
+
+    let release_guard: Arc<Mutex<Option<WorkerLoadGuard>>> = Arc::new(Mutex::new(None));
+    let release_for_filter = Arc::clone(&release_guard);
+    let mut catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    catalog
+        .filter("release-guard", move || {
+            Box::new(ReleaseGuardFilter(Arc::clone(&release_for_filter)))
+        })
+        .expect("free filter name");
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let raw = pool(2);
+    let custom0 = without_runtime_state(Arc::clone(&raw[0]));
+    let custom1 = without_runtime_state(Arc::clone(&raw[1]));
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&custom0), Arc::clone(&custom1)]);
+    let members = PublishedList::new(Arc::clone(&workers));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+    let gw = GatewayId(11);
+    let ask_remote = || {
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = -100;
+        let asker = Asker {
+            ticket: None,
+            wait_left: None,
+            minted_under: LeaseId::OWN,
+            holds: true,
+            gateway: gw,
+            body_tokens: 0,
+        };
+        let doc = engine.in_force();
+        let own = engine.under(&doc).for_ticket(None, gw);
+        let Decision::Queue(q) = own
+            .decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None)
+            .expect("remote decision")
+            .0
+        else {
+            panic!("remote last ticket must queue at 2/2");
+        };
+        q.ticket
+    };
+
+    drop(place(None).expect("staffs 2-worker unobservable pool"));
+    let g0 = Placed::from(Arc::clone(&custom0)).guard(None);
+    let g1 = Placed::from(Arc::clone(&custom1)).guard(None);
+
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("t2 must queue at 2/2");
+    };
+    let (local_t3, remote_t3_id) = if remote_last {
+        (None, Some(ask_remote()))
+    } else {
+        let Err(Unplaced::Held(t3)) = place(None) else {
+            panic!("local t3 must queue at 2/2");
+        };
+        (Some(t3), None)
+    };
+
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let bad_waker = Waker::from(Arc::new(PanickingWake));
+    let mut bad_cx = Context::from_waker(&bad_waker);
+    let mut turn2 = pin!(engine.turn(t2));
+    let mut turn3 = local_t3.map(|t| Box::pin(engine.turn(t)));
+    let turns = remote_last.then(|| engine.tickets.turned_of(gw));
+    let mut told = turns.as_ref().map(|t| Box::pin(t.told()));
+    assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+    if let Some(turn3) = turn3.as_mut() {
+        assert!(turn3.as_mut().poll(&mut bad_cx).is_pending());
+    }
+    if let Some(told) = told.as_mut() {
+        assert!(told.as_mut().poll(&mut bad_cx).is_pending());
+    }
+
+    drop(g0);
+    engine.sweep(Instant::now());
+    assert_eq!(turn2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+    let late_arrival: Rc<RefCell<Option<LateArrival>>> = Rc::new(RefCell::new(None));
+    let late_slot = Rc::clone(&late_arrival);
+    let hook_workers = Arc::clone(&workers);
+    at_the_rollback_unbook(move || {
+        assert_eq!(
+            engine
+                .tickets
+                .waiting()
+                .iter()
+                .map(|(_, n)| *n)
+                .sum::<u32>(),
+            0,
+            "remote_last={remote_last}: WAITS must be cleared before rollback arrival"
+        );
+        let t4 = thread::spawn(move || {
+            let members = PublishedList::new(hook_workers);
+            match engine.place(&request(-100, 0, None, WorkerLists::Single(members.lent()))) {
+                Err(Unplaced::Held(t)) => t,
+                other => {
+                    panic!("arrival during rollback must queue against booked slot, got {other:?}")
+                }
+            }
+        })
+        .join()
+        .expect("arrival thread succeeds");
+        let mut turn4: Pin<Box<dyn Future<Output = Turn>>> = Box::pin(engine.turn(t4));
+        let (woke4, waker4) = recording_waker();
+        let mut cx4 = Context::from_waker(&waker4);
+        assert!(
+            turn4.as_mut().poll(&mut cx4).is_pending(),
+            "t4 must be pending before RollbackBooking frees capacity"
+        );
+        assert!(!woke4.0.load(Ordering::SeqCst));
+        *late_slot.borrow_mut() = Some((t4, turn4, woke4));
+    });
+
+    *release_guard.lock() = Some(g1);
+    assert_eq!(
+        place(Some(t2)).err(),
+        Some(Unplaced::Refused(DecisionRefused::Faulted)),
+        "remote_last={remote_last}: last waker panic in end_turn must fault placement"
+    );
+    assert!(release_guard.lock().is_none());
+    assert_eq!(engine.faults(), 1);
+    assert_eq!(engine.unheard(), 0);
+
+    let (t4, mut turn4, woke4) = late_arrival
+        .borrow_mut()
+        .take()
+        .expect("rollback hook must run and queue t4");
+    assert!(
+        woke4.0.load(Ordering::SeqCst),
+        "remote_last={remote_last}: recovery wake_one after rollback must wake t4"
+    );
+    assert_eq!(
+        turn4.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "remote_last={remote_last}: t4 queued before rollback must receive Turn::Now"
+    );
+    assert_eq!(held(engine).1, 0, "p2 booking rolled back");
+    assert_eq!(stood(engine).1, 2, "t3 and t4 hold the two turns");
+    assert_eq!(
+        engine
+            .tickets
+            .waiting()
+            .iter()
+            .map(|(_, n)| *n)
+            .sum::<u32>(),
+        0
+    );
+
+    if let Some(t3_id) = remote_t3_id {
+        let turns = turns.as_ref().expect("turns");
+        assert_eq!(turns.take_unless(|| false).expect("listed"), vec![t3_id]);
+        assert!(engine
+            .tickets
+            .give_up(t3_id, &*engine.in_force(), Instant::now()));
+    } else if let Some(t3) = local_t3 {
+        assert_eq!(
+            turn3.as_mut().expect("turn3").as_mut().poll(&mut noop_cx),
+            Poll::Ready(Turn::Now)
+        );
+        drop(place(Some(t3)).expect("t3 places cleanly"));
+    }
+    drop(place(Some(t4)).expect("t4 places cleanly"));
+    assert_eq!(stood(engine).1, 0);
+    let p_a = place(None).expect("slot 1/2 free");
+    let p_b = place(None).expect("slot 2/2 free");
+    drop((p_a, p_b));
+}
+
+#[tokio::test]
+async fn last_granted_waker_panic_wakes_arrival_queued_before_rollback() {
+    for remote_last in [false, true] {
+        run_last_waker_panic_case(remote_last);
     }
 }
