@@ -5,7 +5,7 @@
 use std::{
     collections::{hash_map, BTreeMap},
     ops::Deref,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use prost::Message;
@@ -130,10 +130,10 @@ impl Deref for TokenSlice {
     type Target = [u32];
 
     fn deref(&self) -> &[u32] {
-        match &self.0 {
-            Some(c) => &c[self.1 as usize..(self.1 + self.2) as usize],
-            None => &[],
-        }
+        let s = self.1 as usize;
+        self.0
+            .as_deref()
+            .map_or(&[], |c| &c[s..s + self.2 as usize])
     }
 }
 
@@ -141,8 +141,9 @@ impl Deref for TokenSlice {
 pub(crate) struct LiveBlock {
     slot: SlotBlock,
     pub tokens: TokenSlice,
-    entry_len: OnceLock<usize>,
 }
+
+const _: () = assert!(size_of::<LiveBlock>() <= 80);
 
 impl Deref for LiveBlock {
     type Target = SlotBlock;
@@ -154,23 +155,21 @@ impl Deref for LiveBlock {
 
 impl LiveBlock {
     fn entry_len(&self) -> usize {
-        *self.entry_len.get_or_init(|| {
-            let itag = |n: i64| 1 + varint_len(n.cast_unsigned());
-            let ltag = |n: usize| 1 + varint_len(n as u64) + n;
-            let mut len = usize::from(self.hash != 0) * itag(self.hash)
-                + usize::from(self.block_size != 0) * itag(i64::from(self.block_size))
-                + self.cache_level().map_or(0, |l| itag(i64::from(l)));
-            if !self.tokens.is_empty() {
-                len += ltag(self.tokens.iter().map(|&t| varint_len(u64::from(t))).sum());
+        let itag = |n: i64| 1 + varint_len(n.cast_unsigned());
+        let ltag = |n: usize| 1 + varint_len(n as u64) + n;
+        let mut len = usize::from(self.hash != 0) * itag(self.hash)
+            + usize::from(self.block_size != 0) * itag(i64::from(self.block_size))
+            + self.cache_level().map_or(0, |l| itag(i64::from(l)));
+        if !self.tokens.is_empty() {
+            len += ltag(self.tokens.iter().map(|&t| varint_len(u64::from(t))).sum());
+        }
+        if let Some(ex) = &self.extras {
+            len += ex.lora_id.map_or(0, itag);
+            for k in &ex.extra_keys {
+                len += ltag(k.encoded_len());
             }
-            if let Some(ex) = &self.extras {
-                len += ex.lora_id.map_or(0, itag);
-                for k in &ex.extra_keys {
-                    len += ltag(k.encoded_len());
-                }
-            }
-            ltag(len)
-        })
+        }
+        ltag(len)
     }
 }
 
@@ -217,12 +216,8 @@ impl TokenSlab {
                 } else {
                     self.pools.iter().position(|p| p.live == 0)?
                 };
-                let p = &mut self.pools[i];
-                *p = StridePool::default();
-                p.stride = len;
-                p.shift = (TOKEN_CHUNK_MAX_U32S / len)
-                    .min(TOKEN_CHUNK_MAX_BLOCKS)
-                    .ilog2();
+                let cap = (TOKEN_CHUNK_MAX_U32S / len).min(TOKEN_CHUNK_MAX_BLOCKS);
+                (self.pools[i].stride, self.pools[i].shift) = (len, cap.ilog2());
                 Some(i)
             });
             if let Some(i) = idx {
@@ -259,23 +254,16 @@ impl TokenSlab {
     fn snap(&self, block: &SlotBlock, cache: Option<&mut ChunkCache>) -> SnapshotEntry {
         let (pool, slot) = (block.token_pool, block.token_slot);
         let tokens = if pool == TOKEN_POOL_OVERFLOW {
-            match self.overflow.get(slot as usize).and_then(Option::as_ref) {
-                Some(c) => TokenSlice(
-                    Some(Arc::clone(c)),
-                    0,
-                    u32::try_from(c.len()).unwrap_or(u32::MAX),
-                ),
-                None => TokenSlice::default(),
-            }
+            let c = self.overflow.get(slot as usize).and_then(Option::as_ref);
+            let len = c.map_or(0, |c| u32::try_from(c.len()).unwrap_or(u32::MAX));
+            TokenSlice(c.map(Arc::clone), 0, len)
         } else if let Some(p) = self.pools.get(pool as usize) {
             let ci = slot >> p.shift;
             let start = ((slot as usize) & ((1usize << p.shift) - 1)) * p.stride;
-            let c = match cache {
-                Some(m) => m
-                    .entry((pool, ci))
-                    .or_insert_with(|| Arc::clone(&p.chunks[ci as usize])),
-                None => &p.chunks[ci as usize],
-            };
+            let chunk = &p.chunks[ci as usize];
+            let c = cache.map_or(chunk, |m| {
+                m.entry((pool, ci)).or_insert_with(|| Arc::clone(chunk))
+            });
             TokenSlice(Some(Arc::clone(c)), start as u32, p.stride as u32)
         } else {
             TokenSlice::default()
@@ -284,7 +272,6 @@ impl TokenSlab {
             block: Arc::new(LiveBlock {
                 slot: block.clone(),
                 tokens,
-                entry_len: OnceLock::new(),
             }),
             copies: u32::from(block.copies),
         }
@@ -295,8 +282,13 @@ impl TokenSlab {
             self.overflow[slot as usize] = None;
             self.overflow_free.push(slot);
         } else if let Some(p) = self.pools.get_mut(pool as usize) {
-            p.free.push(slot);
             p.live -= 1;
+            if p.live == 0 {
+                p.chunks = Vec::new();
+                p.free = Vec::new();
+            } else {
+                p.free.push(slot);
+            }
         }
     }
 }
@@ -322,6 +314,9 @@ struct CopyLog {
     next: usize,
     len: usize,
     saved: FxHashMap<u32, Option<SnapshotEntry>>,
+    /// The first version of each `(pool, chunk)` this copy took, reused by its later captures so a
+    /// chunk is copied on write at most once per copy. Sound because only values at the cut are
+    /// captured: their tokens are in every version taken since, and their pools are not reclaimed.
     chunks: ChunkCache,
 }
 
@@ -331,10 +326,9 @@ fn keep_slot(copying: &mut [CopyLog], slots: &[Option<SlotBlock>], tokens: &Toke
     let at = slot as usize;
     for log in copying {
         if (log.next..log.len).contains(&at) && !log.saved.contains_key(&slot) {
-            let saved = slots[at]
-                .as_ref()
-                .map(|b| tokens.snap(b, Some(&mut log.chunks)));
-            log.saved.insert(slot, saved);
+            let b = slots[at].as_ref();
+            log.saved
+                .insert(slot, b.map(|b| tokens.snap(b, Some(&mut log.chunks))));
         }
     }
 }
@@ -407,14 +401,6 @@ impl RankBlocks {
             self.live -= 1;
         }
         true
-    }
-
-    fn copy_parts(&mut self) -> (&[Option<SlotBlock>], &mut Vec<CopyLog>, &TokenSlab) {
-        (&self.slots, &mut self.copying, &self.tokens)
-    }
-
-    fn snapshot_entry(&self, block: &SlotBlock) -> SnapshotEntry {
-        self.tokens.snap(block, None)
     }
 
     fn iter(&self) -> impl Iterator<Item = &SlotBlock> {
@@ -657,7 +643,7 @@ impl LiveState {
             .filter(|(_, blocks)| !blocks.is_empty())
             .map(|(rank, blocks)| {
                 let mut entries = Vec::with_capacity(blocks.len());
-                entries.extend(blocks.iter().map(|entry| blocks.snapshot_entry(entry)));
+                entries.extend(blocks.iter().map(|entry| blocks.tokens.snap(entry, None)));
                 (*rank, entries)
             })
             .collect();
@@ -723,7 +709,7 @@ impl LiveState {
                 copy.at += 1;
                 continue;
             };
-            let (slots, copying, tokens) = blocks.copy_parts();
+            let (slots, copying, tokens) = (&blocks.slots, &mut blocks.copying, &blocks.tokens);
             let Some(index) = copying.iter().position(|log| log.id == copy.id) else {
                 copy.at += 1;
                 continue;
@@ -882,15 +868,26 @@ impl SnapshotChunks {
             .map(|(_, units)| units.len())
             .max()
             .unwrap_or(0);
-        let largest_bytes = ranks
+        let mut lens = Vec::with_capacity(ranks.len());
+        for (_, units) in &ranks {
+            let (mut row, mut last) = (Vec::with_capacity(units.len()), 0u32);
+            for (i, u) in units.iter().enumerate() {
+                if i == 0 || !Arc::ptr_eq(&units[i - 1], u) {
+                    last = u32::try_from(u.entry_len()).unwrap_or(u32::MAX);
+                }
+                row.push(last);
+            }
+            lens.push(row);
+        }
+        let largest_bytes = lens
             .iter()
-            .map(|(_, units)| units.iter().map(|unit| unit.entry_len()).sum::<usize>())
+            .map(|units| units.iter().map(|&n| n as usize).sum::<usize>())
             .max()
             .unwrap_or(0);
         // Every rank came from at least one relayed batch, so one chunk per rank always fits under
         // its `through + 1`.
         let (mut chunk_blocks, mut chunk_bytes) = (CHUNK_BLOCKS, CHUNK_BYTES);
-        let mut chunks = cut_chunks(&ranks, chunk_blocks, chunk_bytes);
+        let mut chunks = cut_chunks(&lens, chunk_blocks, chunk_bytes);
         let too_many = |chunks: &[(usize, usize, usize)]| {
             chunks_per_rank(ranks.len(), chunks)
                 .iter()
@@ -902,7 +899,7 @@ impl SnapshotChunks {
         while too_many(&chunks) && (chunk_blocks < largest_units || chunk_bytes < largest_bytes) {
             chunk_blocks = chunk_blocks.saturating_mul(2);
             chunk_bytes = chunk_bytes.saturating_mul(2);
-            chunks = cut_chunks(&ranks, chunk_blocks, chunk_bytes);
+            chunks = cut_chunks(&lens, chunk_blocks, chunk_bytes);
         }
         let per_rank = chunks_per_rank(ranks.len(), &chunks);
         let mut seen = vec![0u64; ranks.len()];
@@ -1020,15 +1017,15 @@ impl Iterator for SnapshotChunks {
 }
 
 fn cut_chunks(
-    ranks: &[(Option<i32>, Vec<Arc<LiveBlock>>)],
+    ranks: &[Vec<u32>],
     chunk_blocks: usize,
     chunk_bytes: usize,
 ) -> Vec<(usize, usize, usize)> {
     let mut cuts = Vec::new();
-    for (rank_index, (_, units)) in ranks.iter().enumerate() {
+    for (rank_index, units) in ranks.iter().enumerate() {
         let (mut start, mut bytes) = (0, 0usize);
         for (at, unit) in units.iter().enumerate() {
-            let entry = unit.entry_len();
+            let entry = *unit as usize;
             if at > start && (at - start >= chunk_blocks || bytes + entry > chunk_bytes) {
                 cuts.push((rank_index, start, at));
                 start = at;
