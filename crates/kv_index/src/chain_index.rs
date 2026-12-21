@@ -56,7 +56,7 @@
 //! worker holding the chain, each rounded up to a size class (`array_class`) behind two header
 //! words, with about 12% slack: 16 bytes per distinct block when a run fills its class, about
 //! 23 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
-//! table per branching run, against the 16-byte lane-map slot each lane keeps per held block.
+//! table per branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
 //! taken: `arena_chunk_bytes` moves in chunk steps, `arena_bytes` with the blocks.
 //!
