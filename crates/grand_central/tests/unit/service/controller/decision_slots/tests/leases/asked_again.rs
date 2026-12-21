@@ -4,19 +4,18 @@ use super::*;
 async fn a_request_asked_again_ends_the_lease_its_first_ask_was_issued() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
-    let id = |count: u64| 1 << 32 | count;
-    for request in 1..=2 {
-        bed.ask(frame(request, 1)).await;
-    }
-    let answer = bed.ask(again(frame(1, 1))).await;
-    assert_eq!(lease_of(&answer).id, id(3));
-    let abandoned = (id(1), Some(ReleaseReason::Abandoned));
+    let first = lease_of(&bed.ask(frame(1, 1)).await).id;
+    let second = lease_of(&bed.ask(frame(2, 1)).await).id;
+    let repeat = lease_of(&bed.ask(again(frame(1, 1))).await).id;
+    assert_ne!(repeat, first);
+    assert_ne!(repeat, second);
+    let abandoned = (first, Some(ReleaseReason::Abandoned));
     assert_eq!(
         *told.lock(),
-        [(id(1), None), (id(2), None), abandoned, (id(3), None)]
+        [(first, None), (second, None), abandoned, (repeat, None)]
     );
     let store: &MemoryStore = bed.store.as_ref();
-    assert_eq!(store.get(GATEWAY, LeaseId(id(1))), None);
+    assert_eq!(store.get(GATEWAY, LeaseId(first)), None);
     assert_eq!(store.live(GATEWAY), 2, "another request's and the repeat's");
     assert_eq!(asked_again(&bed), [0, 1]);
 }
@@ -25,11 +24,10 @@ async fn a_request_asked_again_ends_the_lease_its_first_ask_was_issued() {
 async fn a_request_sent_twice_without_the_word_is_issued_two_leases() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
-    let id = |count: u64| 1 << 32 | count;
-    for _ in 0..2 {
-        bed.ask(frame(1, 1)).await;
-    }
-    assert_eq!(*told.lock(), [(id(1), None), (id(2), None)]);
+    let first = lease_of(&bed.ask(frame(1, 1)).await).id;
+    let second = lease_of(&bed.ask(frame(1, 1)).await).id;
+    assert_ne!(first, second);
+    assert_eq!(*told.lock(), [(first, None), (second, None)]);
     assert_eq!(bed.store.live(GATEWAY), 2);
     assert_eq!(asked_again(&bed), [0, 0]);
 }
@@ -38,15 +36,17 @@ async fn a_request_sent_twice_without_the_word_is_issued_two_leases() {
 async fn a_request_asked_again_ends_no_lease_that_was_dispatched() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
-    let id = |count: u64| 1 << 32 | count;
-    bed.ask(frame(1, 1)).await;
+    let first = lease_of(&bed.ask(frame(1, 1)).await).id;
     let store: &MemoryStore = bed.store.as_ref();
-    let first = LeaseId(id(1));
-    assert!(store.dispatched(GATEWAY, first, Dispatch::default(), bed.script.taken));
-    for request in [1, 9] {
-        bed.ask(again(frame(request, 1))).await;
-    }
-    assert_eq!(*told.lock(), [(id(1), None), (id(2), None), (id(3), None)]);
+    assert!(store.dispatched(
+        GATEWAY,
+        LeaseId(first),
+        Dispatch::default(),
+        bed.script.taken
+    ));
+    let second = lease_of(&bed.ask(again(frame(1, 1))).await).id;
+    let third = lease_of(&bed.ask(again(frame(9, 1))).await).id;
+    assert_eq!(*told.lock(), [(first, None), (second, None), (third, None)]);
     assert_eq!(bed.store.live(GATEWAY), 3);
     assert_eq!(asked_again(&bed), [2, 0]);
 }
@@ -55,12 +55,12 @@ async fn a_request_asked_again_ends_no_lease_that_was_dispatched() {
 async fn a_request_asked_again_ends_no_lease_of_another_gateway() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
-    let id = |count: u64| 1 << 32 | count;
-    bed.ask(frame(1, 1)).await;
+    let first = lease_of(&bed.ask(frame(1, 1)).await).id;
     let repeat = again(frame(1, 1));
     assert_eq!(bed.submit_at(repeat, OTHER, Duration::ZERO), None);
-    bed.answer().await;
-    assert_eq!(*told.lock(), [(id(1), None), (id(2), None)]);
+    let second = lease_of(&bed.answer().await).id;
+    assert_ne!(first, second);
+    assert_eq!(*told.lock(), [(first, None), (second, None)]);
     assert_eq!((bed.store.live(GATEWAY), bed.store.live(OTHER)), (1, 1));
     assert_eq!(asked_again(&bed), [1, 0]);
 }
