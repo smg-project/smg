@@ -298,7 +298,7 @@ impl PrefixPredictor {
         worker: WorkerId,
         tick: u16,
     ) -> usize {
-        self.write::<false>(keys, known, worker, tick, 0, &[])
+        self.write::<false, false>(keys, known, worker, tick, 0, &[])
     }
 
     /// Moves no later stamp back within a 31-bit clock range behind the newest write seen.
@@ -315,11 +315,27 @@ impl PrefixPredictor {
         stamp: u64,
         ends: &[(usize, Option<u64>)],
     ) -> usize {
-        self.write::<true>(keys, known, worker, tick, stamp, ends)
+        self.write::<true, true>(keys, known, worker, tick, stamp, ends)
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "in-process")),
+        expect(dead_code, reason = "the engine over worker lists writes by it")
+    )]
+    pub(crate) fn record_stamped_slice(
+        &mut self,
+        keys: &[u64],
+        known: usize,
+        worker: WorkerId,
+        tick: u16,
+        stamp: u64,
+        ends: &[(usize, Option<u64>)],
+    ) -> usize {
+        self.write::<true, false>(keys, known, worker, tick, stamp, ends)
     }
 
     #[inline(always)]
-    fn write<const STAMPED: bool>(
+    fn write<const STAMPED: bool, const STAMP_END: bool>(
         &mut self,
         keys: &[u64],
         known: usize,
@@ -354,14 +370,18 @@ impl PrefixPredictor {
         };
         let need = blocks - held;
         if STAMPED {
+            let stamp_before = STAMP_END || need > 0;
+            let carried = if stamp_before { held } else { held + 1 };
             for &(depth, end_stamp) in ends {
-                if let Some(s) = end_stamp.filter(|_| depth > 0 && depth < held) {
+                if let Some(s) = end_stamp.filter(|_| depth > 0 && depth < carried) {
                     if let Some(at) = self.probe(keys, depth - 1, Ask::Holds(place)) {
                         self.stamp(at, s);
                     }
                 }
             }
-            self.stamp(before, stamp_at(stamp, ends, held));
+            if stamp_before {
+                self.stamp(before, stamp_at(stamp, ends, held));
+            }
         }
         if need == 0 {
             self.end_at(before, tick);

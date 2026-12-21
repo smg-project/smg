@@ -279,3 +279,79 @@ fn a_queued_shorter_write_replays_when_a_combined_longer_write_cannot_fit() {
             .expect("the writer");
     });
 }
+
+#[test]
+fn a_shortfall_replay_folds_the_combined_writes_newer_stamp() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let four = prompt(1_000, 4);
+                let two = prompt(1_000, 2);
+                bed.decide(&request(&four, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&four, 7, NOW + 50 * MS), Some(1));
+                    bed.decide(&request(&two, 7, NOW + 100 * MS), Some(1));
+                });
+                bed.decide(&request(&four, 7, NOW + 150 * MS), Some(1));
+                assert_eq!(bed.holders(&two, NOW + 350 * MS), [(0, 0, 2), (1, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 351 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn a_covering_shortfall_replay_carries_unresolved_shorter_stamps() {
+    for (depth3_ms, depth1_end_ms, depth2_end_ms) in [(50, 300, 250), (120, 320, 320)] {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let bed = accounting_bed(Some(200));
+                    let fill = prompt(9_000, 28);
+                    let one = prompt(1_000, 1);
+                    let two = prompt(1_000, 2);
+                    let three = prompt(1_000, 3);
+                    bed.decide(&request(&fill, 7, NOW), Some(0));
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("the model's record"))
+                    };
+                    record.bound_to(4);
+                    assert_eq!(record.predictor.read().len(), 28);
+                    bed.affinity.while_held(|| {
+                        bed.decide(&request(&two, 7, NOW), Some(1));
+                        bed.decide(&request(&one, 7, NOW + 100 * MS), Some(1));
+                        assert_eq!(
+                            bed.holders(&one, NOW + 300 * MS),
+                            [(1, 0, 1)],
+                            "depth3_ms={depth3_ms}: queued depth 1"
+                        );
+                    });
+                    bed.decide(&request(&three, 7, NOW + depth3_ms * MS), Some(1));
+                    assert_eq!(
+                        bed.holders(&one, NOW + depth1_end_ms * MS),
+                        [(1, 0, 1)],
+                        "depth3_ms={depth3_ms}: flushed depth 1"
+                    );
+                    assert!(bed.holders(&one, NOW + (depth1_end_ms + 1) * MS).is_empty());
+                    assert_eq!(
+                        bed.holders(&two, NOW + depth2_end_ms * MS),
+                        [(1, 0, 2)],
+                        "depth3_ms={depth3_ms}: flushed depth 2"
+                    );
+                    assert!(bed.holders(&two, NOW + (depth2_end_ms + 1) * MS).is_empty());
+                    assert_eq!(bed.affinity.left_out(), 0);
+                })
+                .join()
+                .expect("the writer");
+        });
+    }
+}

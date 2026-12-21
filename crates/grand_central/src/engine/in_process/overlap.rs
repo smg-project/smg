@@ -912,16 +912,21 @@ impl PrefixRecord {
                 return None;
             }
             let mut placed = match stamp.stated() {
-                Some(at) => predictor.record_stamped(&keys[..end], done, target, tick, at, ends),
+                Some(at) if end == keys.len() => {
+                    predictor.record_stamped(&keys[..end], done, target, tick, at, ends)
+                }
+                Some(at) => {
+                    predictor.record_stamped_slice(&keys[..end], done, target, tick, at, ends)
+                }
                 None => predictor.record_behind(&keys[..end], done, target, tick),
             };
             if placed < end {
                 for &(d, s) in ends.iter().take_while(|&&(d, _)| d < end) {
                     if d > placed {
                         let k = done.min(d);
-                        let got = match s {
+                        let got = match s.max(stamp.stated()) {
                             Some(at) => {
-                                predictor.record_stamped(&keys[..d], k, target, tick, at, &[])
+                                predictor.record_stamped(&keys[..d], k, target, tick, at, ends)
                             }
                             None => predictor.record_behind(&keys[..d], k, target, tick),
                         };
@@ -1851,6 +1856,7 @@ impl Table {
         reader: Reader,
         keys: &mut Vec<u64>,
         deepest: &mut Vec<WorkerId>,
+        waiting: Option<&Waiting>,
     ) -> (u32, RecordRead) {
         self.fold_keys(keys, facts);
         let tick = tick_of(facts.now_micros);
@@ -1885,24 +1891,59 @@ impl Table {
         let predictor = record.predictor.read();
         let found = predictor.deepest_among(keys, &usable);
         deepest.extend(found.holders());
-        let mut committed = found.blocks();
-        let (mut blocks, mut fresh) = (committed, found.fresh(tick));
-        if Self::timed(facts.hash_kind, reader) {
+        let (mut blocks, mut fresh) = (found.blocks(), found.fresh(tick));
+        let timed = Self::timed(facts.hash_kind, reader);
+        let (at, mut live) = if timed {
             let at = stamp_of(facts.now_micros);
-            if !found.stamped_within(at, reader.0) {
-                let events = Reader::EVENTS;
-                deepest.retain(|&id| self.spoken_row(id, facts.hash_kind, events).is_some());
-                if deepest.is_empty() {
-                    blocks = 0;
-                }
-            }
             // A repeat writes nothing and moves no stamp, so under a time the end is fresh only
             // if stamped at this instant.
             fresh = fresh && found.stamped_within(at, 0);
+            (at, found.stamped_within(at, reader.0))
+        } else {
+            (0, true)
+        };
+        let (mut waits, epochs) = (false, record.epochs());
+        if let Some(waiting) = waiting.filter(|w| !w.writes.is_empty()) {
+            let cap = predictor.bound();
+            for (i, w) in waiting.standing(record, epochs.left) {
+                if self.spoken_row(w.target, facts.hash_kind, reader).is_none() {
+                    continue;
+                }
+                let got = shared(&w.keys, keys) as u32;
+                if got == 0 || got < blocks {
+                    continue;
+                }
+                if got > blocks {
+                    (blocks, live, fresh, waits) = (got, !timed, false, true);
+                    deepest.clear();
+                } else if live && !waits {
+                    continue;
+                }
+                if timed && !live {
+                    let d = got as usize;
+                    let past = w.keys.get(d).is_some_and(|&next| {
+                        predictor.holds_key(next, w.target)
+                            || waiting.held_before(i, w, d, next, cap)
+                    });
+                    if w.stamped_at(d, past, at, reader.0) {
+                        (live, fresh, waits) = (true, false, true);
+                    }
+                }
+                if !deepest.contains(&w.target) {
+                    deepest.push(w.target);
+                    (fresh, waits) = (false, true);
+                }
+            }
+        }
+        if timed && !live {
+            let events = Reader::EVENTS;
+            deepest.retain(|&id| self.spoken_row(id, facts.hash_kind, events).is_some());
+            if deepest.is_empty() {
+                blocks = 0;
+            }
         }
         if record.retired() {
             deepest.clear();
-            committed = 0;
             blocks = 0;
             fresh = false;
         }
@@ -1914,11 +1955,11 @@ impl Table {
             fresh,
             // Acquire against the leaves' Release: a raise read here was
             // made behind the holder's own, which a hand-on's compare reads.
-            epochs: record.epochs(),
-            waits: false,
+            epochs,
+            waits,
             reader,
         };
-        (committed, read)
+        (blocks, read)
     }
 
     fn read_written(
@@ -1929,53 +1970,7 @@ impl Table {
         (keys, deepest): (&mut Vec<u64>, &mut Vec<WorkerId>),
         waiting: &Waiting,
     ) -> (u32, RecordRead) {
-        let (mut deepest_blocks, mut read) = self.read_record(record, facts, reader, keys, deepest);
-        if waiting.writes.is_empty() {
-            return (read.depth, read);
-        }
-        let timed = Self::timed(facts.hash_kind, reader);
-        let predictor = timed.then(|| record.predictor.read());
-        for (index, write) in waiting.standing(record, read.epochs.left) {
-            let spoken = |r| self.spoken_row(write.target, facts.hash_kind, r).is_some();
-            if !spoken(reader) {
-                continue;
-            }
-            let blocks = shared(&write.keys, keys) as u32;
-            if blocks == 0 || blocks < deepest_blocks {
-                continue;
-            }
-            if blocks > deepest_blocks {
-                deepest_blocks = blocks;
-                deepest.clear();
-                (read.blocks, read.depth, read.whole, read.fresh, read.waits) =
-                    (0, 0, false, false, true);
-            } else if read.blocks == deepest_blocks && !read.waits {
-                continue;
-            }
-            if let Some(predictor) = predictor.as_deref() {
-                let (d, now) = (blocks as usize, stamp_of(facts.now_micros));
-                let held_past = write.keys.get(d).is_some_and(|&next| {
-                    predictor.holds_key(next, write.target)
-                        || waiting.held_before(index, write, d, next)
-                });
-                if !write.stamped_at(d, held_past, now, reader.0) && !spoken(Reader::EVENTS) {
-                    continue;
-                }
-            }
-            if read.blocks < blocks {
-                read = RecordRead {
-                    blocks,
-                    depth: self.depth_of(blocks, facts),
-                    whole: blocks as usize == keys.len(),
-                    fresh: false,
-                    waits: true,
-                    ..read
-                };
-            }
-            if !deepest.contains(&write.target) {
-                deepest.push(write.target);
-            }
-        }
+        let (_, read) = self.read_record(record, facts, reader, keys, deepest, Some(waiting));
         (read.depth, read)
     }
 
@@ -2474,14 +2469,15 @@ impl Waiting {
         })
     }
 
-    fn held_before(&self, index: usize, write: &WaitingWrite, depth: usize, key: u64) -> bool {
-        self.writes[..index].iter().any(|p| {
-            std::ptr::eq(&*p.record, &*write.record)
-                && p.epochs.left == write.epochs.left
-                && p.target == write.target
-                && p.keys.get(depth) == Some(&key)
-                && p.stands()
-        })
+    fn held_before(&self, i: usize, w: &WaitingWrite, d: usize, key: u64, cap: usize) -> bool {
+        d < cap
+            && self.writes[..i].iter().any(|p| {
+                std::ptr::eq(&*p.record, &*w.record)
+                    && p.epochs.left == w.epochs.left
+                    && p.target == w.target
+                    && p.keys.get(d) == Some(&key)
+                    && p.stands()
+            })
     }
 
     #[cold]

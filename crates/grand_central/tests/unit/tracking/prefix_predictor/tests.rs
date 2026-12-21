@@ -1227,3 +1227,23 @@ fn carried_prefix_ends_stamp_below_and_above_held_depth() {
     assert!(!predictor.deepest(&fresh).stamped_within(2_201, 200));
     predictor.check();
 }
+
+#[test]
+fn an_intermediate_slice_keeps_held_end_stamp_unless_carried() {
+    let mut predictor = PrefixPredictor::new(64);
+    let path: Vec<u64> = (1..=6).collect();
+    let folded = keys(SEED, &path);
+    predictor.record_stamped(&folded, 0, worker(1), 1, 1_000, &[]);
+    assert_eq!(
+        predictor.record_stamped_slice(&folded[..4], 0, worker(1), 2, 1_500, &[]),
+        4
+    );
+    assert!(!predictor.deepest(&folded[..4]).stamped_within(1_500, 200));
+    assert_eq!(
+        predictor.record_stamped_slice(&folded[..4], 0, worker(1), 2, 1_500, &[(4, Some(1_400))]),
+        4
+    );
+    assert!(predictor.deepest(&folded[..4]).stamped_within(1_600, 200));
+    assert!(!predictor.deepest(&folded[..4]).stamped_within(1_601, 200));
+    predictor.check();
+}
