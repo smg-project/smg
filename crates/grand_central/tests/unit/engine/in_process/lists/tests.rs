@@ -757,42 +757,85 @@ fn a_list_published_with_a_summary_stands_with_no_worker_asked() {
     let summary = PoolRoutingSummary::from_workers(&workers);
     let list = PublishedList::with_summary(Arc::clone(&workers), summary);
     let engine = engine();
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
     let members = engine.members_of(list.lent());
-    let records = members.records(engine.standing_spec(), engine.clock());
-    let (asked, _counted) = counted(&workers);
+    let records = members.records(spec, clock);
+    let (asked, counted) = counted(&workers);
+    let ask = |seed: u64| {
+        let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+        let mut facts = RequestFacts {
+            model: MODEL,
+            phase: Phase::Single,
+            seed,
+            ..RequestFacts::default()
+        };
+        let cx = Constraints::default();
+        let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+        assert!(decision.pick().is_some(), "seed {seed}: a pick");
+    };
 
     assert!(records.stands(), "every worker available");
-    assert_eq!(asked.load(Ordering::Relaxed), 0, "the first question");
+    ask(1);
+    assert_eq!(asked.load(Ordering::Relaxed), 0, "the first decision");
 
     let (another, before) = (of_another_pool(), published_word());
     assert!(another.set_overloaded(true));
     assert!(published_word() > before, "the word moved");
     assert!(records.stands(), "a worker of another pool overloaded");
-    assert!(workers[63].set_overloaded(true));
-    assert!(!records.stands(), "a worker of the list overloaded");
-    assert!(workers[63].set_overloaded(false));
-    assert!(records.stands(), "the worker recovered");
+    ask(2);
     assert_eq!(
         asked.load(Ordering::Relaxed),
         0,
-        "a question under a moved word"
+        "a decision under a moved word"
+    );
+
+    assert!(workers[63].set_overloaded(true));
+    assert!(!records.stands(), "a worker of the list overloaded");
+    ask(3);
+    let when_overloaded = asked.load(Ordering::Relaxed);
+    assert!(
+        when_overloaded > 0,
+        "a non-standing decision reads counted workers"
+    );
+
+    assert!(workers[63].set_overloaded(false));
+    assert!(records.stands(), "the worker recovered");
+    ask(4);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        when_overloaded,
+        "recovery asks no worker"
     );
 }
 
 #[test]
-fn a_list_published_with_no_summary_never_stands_and_asks_no_worker() {
+fn a_list_published_with_no_summary_never_stands_and_reads_workers() {
     let workers: Arc<[Arc<dyn Worker>]> = (0..64).map(regular).collect();
     let list = PublishedList::new(Arc::clone(&workers));
     let engine = engine();
+    let (spec, clock) = (engine.standing_spec(), engine.clock());
     let members = engine.members_of(list.lent());
-    let records = members.records(engine.standing_spec(), engine.clock());
-    let (asked, _counted) = counted(&workers);
+    let records = members.records(spec, clock);
+    let (asked, counted) = counted(&workers);
 
     assert!(
         !records.stands(),
         "a nonempty list with no summary never stands"
     );
-    assert_eq!(asked.load(Ordering::Relaxed), 0, "no worker asked");
+    let live = Live::at(spec.engine(), clock, Instant::now(), None, None);
+    let mut facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        seed: 1,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+    let decision = decide(spec.engine(), records, &counted, &live, &mut facts, &cx);
+    assert!(decision.pick().is_some(), "the unsummarized list picks");
+    assert!(
+        asked.load(Ordering::Relaxed) > 0,
+        "without a summary, a decision falls back to reading workers"
+    );
 }
 
 #[test]

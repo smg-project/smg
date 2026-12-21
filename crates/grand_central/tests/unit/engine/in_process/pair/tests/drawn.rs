@@ -628,17 +628,27 @@ fn turns_inside_the_admission(summed: bool) {
             host.lists =
                 [&host.prefills, &host.decodes].map(|list| PublishedList::new(Arc::clone(list)));
         }
+        assert!(host
+            .lists
+            .iter()
+            .all(|list| list.summary().is_some() == summed));
+        let expected = if summed { drawn } else { 16 };
         let turned = host.prefills[..7].iter().chain(&host.decodes[..7]);
         let turning = Turning(turned.cloned().collect());
         for seed in 0..32 {
             for worker in &turning.0 {
                 worker.set_status(WorkerStatus::Ready);
             }
+            RECORDS_WRITTEN.with(|written| written.set(0));
             assert!(host.decide(&OPEN, seed, None).pick().is_some());
+            assert_eq!(
+                RECORDS_WRITTEN.with(Cell::get),
+                expected,
+                "{preset}, first, summed={summed}"
+            );
             RECORDS_WRITTEN.with(|written| written.set(0));
             assert!(host.decide(&OPEN, seed, None).pick().is_some());
             let written = RECORDS_WRITTEN.with(Cell::get);
-            let expected = if summed { drawn } else { 16 };
             assert_eq!(written, expected, "{preset}, summed={summed}");
             let decision = host.decide(&turning, seed, None);
             assert_eq!(host.picked(&decision), (7, 7), "{preset}, seed {seed}");
