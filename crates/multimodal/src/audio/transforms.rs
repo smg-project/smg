@@ -304,13 +304,13 @@ pub(super) fn ensure_resampled_within_cap(
     Ok(resampled)
 }
 
-/// Match torchaudio's default `functional.resample`: band-limited sinc
-/// interpolation with a Hann window, filter width 6, and rolloff 0.99.
-pub(super) fn bandlimited_resample(
+/// Resamples `samples` into `output`, clearing prior elements and reusing its capacity.
+pub(super) fn bandlimited_resample_into(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
-) -> Result<Vec<f32>, TransformError> {
+    output: &mut Vec<f32>,
+) -> Result<(), TransformError> {
     const LOWPASS_FILTER_WIDTH: f32 = 6.0;
     const ROLLOFF: f32 = 0.99;
 
@@ -319,8 +319,15 @@ pub(super) fn bandlimited_resample(
             "audio resampling rates must be positive".to_string(),
         ));
     }
+    output.clear();
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
-        return Ok(samples.to_vec());
+        if output.capacity() < samples.len() {
+            output
+                .try_reserve_exact(samples.len())
+                .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+        }
+        output.extend_from_slice(samples);
+        return Ok(());
     }
     let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
 
@@ -361,16 +368,28 @@ pub(super) fn bandlimited_resample(
         )
     })?;
 
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(target_len)
-        .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+    if output.capacity() < target_len {
+        output
+            .try_reserve_exact(target_len)
+            .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+    }
 
     #[cfg(target_arch = "x86_64")]
-    if convolve_rows(&mut output, samples, &kernel, orig_freq, width, target_len)? {
-        return Ok(output);
+    if convolve_rows(output, samples, &kernel, orig_freq, width, target_len)? {
+        return Ok(());
     }
-    convolve_blocks(&mut output, samples, &kernel, orig_freq, width, target_len)?;
+    convolve_blocks(output, samples, &kernel, orig_freq, width, target_len)
+}
+
+/// Match torchaudio's default `functional.resample`: band-limited sinc
+/// interpolation with a Hann window, filter width 6, and rolloff 0.99.
+pub(super) fn bandlimited_resample(
+    samples: &[f32],
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+) -> Result<Vec<f32>, TransformError> {
+    let mut output = Vec::new();
+    bandlimited_resample_into(samples, src_sample_rate, dst_sample_rate, &mut output)?;
     Ok(output)
 }
 

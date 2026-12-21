@@ -75,6 +75,8 @@ impl<T> Shelf<T> {
             *held -= Self::bytes(buffer.capacity());
             buffer
         };
+        #[cfg(test)]
+        SHELF_TAKES.with(|c| c.set(c.get() + 1));
         Some(buffer)
     }
 
@@ -94,6 +96,10 @@ impl<T> Shelf<T> {
                 None
             }
         };
+        #[cfg(test)]
+        if turned_away.is_none() {
+            SHELF_RETURNS.with(|c| c.set(c.get() + 1));
+        }
         drop(turned_away);
     }
 
@@ -120,15 +126,56 @@ impl<T> Shelf<T> {
     }
 
     #[cfg(test)]
-    fn held(&self) -> usize {
+    pub(crate) fn held(&self) -> usize {
         self.kept().held
     }
 }
 
 static F32_SHELF: Shelf<f32> = Shelf::new();
 
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_F32_SHELF: std::cell::Cell<Option<&'static Shelf<f32>>> =
+        const { std::cell::Cell::new(None) };
+    static SHELF_TAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHELF_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn active_f32_shelf() -> &'static Shelf<f32> {
+    #[cfg(test)]
+    if let Some(shelf) = ACTIVE_F32_SHELF.with(std::cell::Cell::get) {
+        return shelf;
+    }
+    &F32_SHELF
+}
+
+#[cfg(test)]
+pub(crate) fn with_f32_shelf<R>(shelf: &'static Shelf<f32>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<&'static Shelf<f32>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_F32_SHELF.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = ACTIVE_F32_SHELF.with(|slot| slot.replace(Some(shelf)));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn take_f32_shelf_counts() -> (usize, usize) {
+    (
+        SHELF_TAKES.with(|c| c.replace(0)),
+        SHELF_RETURNS.with(|c| c.replace(0)),
+    )
+}
+
 pub(crate) fn trim_shelf_if_quiet() -> usize {
     F32_SHELF.trim_if_quiet()
+}
+
+pub(crate) fn give_f32_to_shelf(v: Vec<f32>) {
+    active_f32_shelf().give(v);
 }
 
 thread_local! {
@@ -180,7 +227,7 @@ macro_rules! pool_impl {
                 let mut p = p.borrow_mut();
                 let fits = Shelf::<$ty>::bytes(v.capacity()) <= THREAD_BUFFER_BOUND;
                 let Some(kept) = p.as_mut().filter(|_| fits) else {
-                    $shelf.give(v);
+                    active_f32_shelf().give(v);
                     return;
                 };
                 if kept.len() < MAX_THREAD_POOLED {
@@ -242,7 +289,7 @@ pub(crate) fn try_take_f32_cap(cap: usize) -> Result<Vec<f32>, TryReserveError> 
 /// Returned elements up to `len` may hold stale values: whole-write callers truncate/resize and
 /// append callers clear.
 pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserveError> {
-    try_take_f32_from(&F32_SHELF, cap)
+    try_take_f32_from(active_f32_shelf(), cap)
 }
 
 fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryReserveError> {
