@@ -707,7 +707,7 @@ fn check_matcher(
     }
     if let Some(uncached) = &m.uncached_tokens {
         check_bounds(uncached, &at.sub("uncached_tokens"))?;
-        if cx.stated.estimates_under(b.plan.unwrap_or_default()) {
+        if cx.stated.estimates {
             let least = uncached.min.unwrap_or(0);
             asked.uncached = Some((least, uncached.max.unwrap_or(u32::MAX)));
         } else {
@@ -756,7 +756,6 @@ fn labels_lack(holds: bool) -> Option<&'static str> {
 struct Stated {
     tenants: bool,
     estimates: bool,
-    by_frames: bool,
 }
 
 impl Stated {
@@ -764,12 +763,7 @@ impl Stated {
         Self {
             tenants: catalog.states_tenants(),
             estimates: catalog.estimates_uncached_tokens(),
-            by_frames: catalog.states_places_by_frames(),
         }
-    }
-
-    fn estimates_under(self, plan: PlanName) -> bool {
-        self.estimates && (!self.by_frames || plan == PlanName::Single)
     }
 }
 
@@ -818,8 +812,7 @@ fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
 }
 
 fn matches_estimate(binding: &BindingSpec, stated: Stated) -> bool {
-    let plan = binding.plan.unwrap_or_default();
-    stated.estimates_under(plan) && binding.matcher.uncached_tokens.is_some()
+    stated.estimates && binding.matcher.uncached_tokens.is_some()
 }
 
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
@@ -1163,8 +1156,20 @@ fn check_estimated_alike(
         })
     };
     let ring = |name: &str| {
-        let place = positions.get(name).copied();
-        place.and_then(|place| rings.get(usize::from(place))?.as_ref())
+        let place = positions.get(name).copied()?;
+        Some((place, rings.get(usize::from(place))?.as_ref()?))
+    };
+    let binding_ring = |b: &BindingSpec| {
+        let p = b.profile.as_ref()?;
+        p.one()
+            .and_then(ring)
+            .or_else(|| p.of("prefill").and_then(ring))
+            .or_else(|| p.of("decode").and_then(ring))
+    };
+    let encode_ring = |b: &BindingSpec| b.profile.as_ref()?.of("encode").and_then(ring);
+    let rings_alike = |a: Option<(u16, &RingRead)>, b: Option<(u16, &RingRead)>| {
+        matches!((a, b), (None, None))
+            || matches!((a, b), (Some((i, r1)), Some((j, r2))) if i == j || r1.alike(r2))
     };
     let mut sources = BindingSources::of(document);
     for (first, earlier) in specs.iter().enumerate() {
@@ -1175,10 +1180,10 @@ fn check_estimated_alike(
             return Err(refused);
         }
         let own = sources.of_binding(earlier);
+        let (first_ring, first_encode) = (binding_ring(earlier), encode_ring(earlier));
         if most != u32::MAX && beside.leaves_to_none(first) {
-            let reads_ring = |name: &str| ring(name).is_some();
             let key = own.as_ref().map(|_| "view.routing_key".to_owned());
-            check_estimated_alone(first, earlier, key, reads_ring)?;
+            check_estimated_alone(first, key, first_ring.is_some() || first_encode.is_some())?;
         }
         let last = beside.reach_of_a_request(first).min(specs.len() - 1);
         let behind = specs.iter().enumerate().take(last + 1).skip(first + 1);
@@ -1197,15 +1202,9 @@ fn check_estimated_alike(
             if own != sources.of_binding(later) {
                 return differs(at.field("sessions"), KEY_BY_ESTIMATE);
             }
-            let (Some(one), Some(other)) = (own_profile(earlier), own_profile(later)) else {
-                continue;
-            };
-            let alike = match (ring(one), ring(other)) {
-                (None, None) => true,
-                (Some(one), Some(other)) => one.alike(other),
-                _ => false,
-            };
-            if one != other && !alike {
+            if !rings_alike(first_ring, binding_ring(later))
+                || !rings_alike(first_encode, encode_ring(later))
+            {
                 return differs(at.field("profile"), RING_BY_ESTIMATE);
             }
         }
@@ -1215,19 +1214,18 @@ fn check_estimated_alike(
 
 fn check_estimated_alone(
     first: usize,
-    binding: &BindingSpec,
     key: Option<String>,
-    reads_ring: impl Fn(&str) -> bool,
+    reads_ring: bool,
 ) -> Result<(), SpecError> {
     let at = At::new(format!("bindings[{first}]"));
     let lost = |path, what| Err(SpecError::NotInBuild { path, what });
     if let Some(path) = key {
         return lost(path, KEY_BY_ESTIMATE);
     }
-    match own_profile(binding) {
-        Some(name) if reads_ring(name) => lost(at.field("profile"), RING_BY_ESTIMATE),
-        _ => Ok(()),
+    if reads_ring {
+        return lost(at.field("profile"), RING_BY_ESTIMATE);
     }
+    Ok(())
 }
 
 const TARGET_BY_ESTIMATE: &str = "a target source chosen by a request's estimated uncached tokens";
@@ -1288,10 +1286,6 @@ fn check_estimated_targets(
         }
     }
     Ok(())
-}
-
-fn own_profile(b: &BindingSpec) -> Option<&str> {
-    b.profile.as_ref().and_then(ProfileNames::one)
 }
 
 /// One set of thresholds stands for each worker, its registration's own over its program's default,
@@ -1670,6 +1664,9 @@ impl PolicySpec {
         let mut plain = Vec::new();
         let reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
+        // Override variants displace a binding's profile after the base document checked its
+        // sent timing.
+        let overriding = matches!(purpose, BuildFor::Override);
         for (name, profile) in &self.profiles {
             let (built, by_key, asked) = check_profile(
                 name,
@@ -1677,7 +1674,7 @@ impl PolicySpec {
                 &self.view,
                 from,
                 &mut depth,
-                load_limit_reads_sent(self, name),
+                overriding || load_limit_reads_sent(self, name),
                 |settings| build.sent_under(settings),
             )?;
             let within = accounting_of(profile);
@@ -1715,7 +1712,6 @@ impl PolicySpec {
             holds_requests: catalog.holds_requests(),
             states_tenants: stated.tenants,
             sizes_by_estimate: cfg!(feature = "in-process"),
-            asks_by_frames: catalog.states_places_by_frames(),
             answers_refusal_blocks: catalog.answers_refusal_blocks(),
             counts_worker_load: catalog.counts_worker_load(),
         };
