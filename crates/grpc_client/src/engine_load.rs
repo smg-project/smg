@@ -171,6 +171,25 @@ pub fn core_only(record: &mut common::EngineLoad) {
     record.disaggregation = None;
 }
 
+/// The mask of ranks `0..count`, the proto's rank numbers of a servicer that
+/// serves `count` zero-based ranks; `None` for no rank or more than 64.
+pub fn dp_rank_mask(count: usize) -> Option<u64> {
+    (1..=64).contains(&count).then(|| u64::MAX >> (64 - count))
+}
+
+/// Bitmask of managed global DP ranks (`0 <= r < 64`); `None` if empty or if
+/// any rank is negative or past 63.
+pub fn dp_rank_mask_of(ranks: impl IntoIterator<Item = i32>) -> Option<u64> {
+    let mut mask = 0_u64;
+    for rank in ranks {
+        if !(0..64).contains(&rank) {
+            return None;
+        }
+        mask |= 1_u64 << rank;
+    }
+    (mask != 0).then_some(mask)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -649,11 +668,13 @@ mod tests {
             memory: Some(common::EngineMemory::default()),
             queues: Some(common::EngineQueues::default()),
             disaggregation: Some(common::EngineDisaggregation::default()),
+            dp_rank_mask: Some(0b1100),
             ..Default::default()
         };
         assert_eq!(full.telemetry(), LoadTelemetry::all());
         core_only(&mut full);
         assert_eq!(full.telemetry(), LoadTelemetry::empty());
+        assert_eq!(full.managed_rank_mask(), Some(0b1100));
 
         let record = common::EngineLoad {
             running_requests: 3,
@@ -662,6 +683,7 @@ mod tests {
             engine_reports_steps: Some(true),
             prefill_pending_tokens: Some(9),
             dp_rank_count: Some(4),
+            dp_rank_mask: Some(0b1111),
             ..Default::default()
         };
         assert_eq!(record.age(), Duration::from_millis(40));
@@ -669,6 +691,7 @@ mod tests {
         assert!(record.reports_every_step());
         assert_eq!(record.prefill_pending(), Some(9));
         assert_eq!(LoadRecord::dp_rank_count(&record), Some(4));
+        assert_eq!(record.managed_rank_mask(), Some(0b1111));
         assert_eq!(record.snapshot().num_running_reqs, 3);
         let quiet = common::EngineLoad::default();
         assert_eq!(
@@ -677,9 +700,27 @@ mod tests {
                 quiet.engine_silence(),
                 quiet.prefill_pending(),
                 LoadRecord::dp_rank_count(&quiet),
+                quiet.managed_rank_mask(),
             ),
-            (Duration::ZERO, None, None, None)
+            (Duration::ZERO, None, None, None, None)
         );
         assert!(!quiet.reports_every_step());
+    }
+
+    #[test]
+    fn dp_rank_mask_helpers_cover_bounds_and_non_contiguous_ranks() {
+        assert_eq!(dp_rank_mask(0), None);
+        assert_eq!(dp_rank_mask(1), Some(0b1));
+        assert_eq!(dp_rank_mask(2), Some(0b11));
+        assert_eq!(dp_rank_mask(63), Some((1_u64 << 63) - 1));
+        assert_eq!(dp_rank_mask(64), Some(u64::MAX));
+        assert_eq!(dp_rank_mask(65), None);
+
+        assert_eq!(dp_rank_mask_of([]), None);
+        assert_eq!(dp_rank_mask_of([0, 1]), Some(0b11));
+        assert_eq!(dp_rank_mask_of([4, 5]), Some((1 << 4) | (1 << 5)));
+        assert_eq!(dp_rank_mask_of(0..64), Some(u64::MAX));
+        assert_eq!(dp_rank_mask_of([0, 64]), None);
+        assert_eq!(dp_rank_mask_of([-1, 0]), None);
     }
 }

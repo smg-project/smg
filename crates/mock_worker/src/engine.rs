@@ -409,7 +409,7 @@ impl Default for EngineParams {
 }
 
 impl EngineParams {
-    fn capacity_blocks(&self) -> u64 {
+    pub(crate) fn capacity_blocks(&self) -> u64 {
         (self.kv_capacity_tokens / u64::from(self.block_size.max(1))).max(1)
     }
 }
@@ -742,6 +742,16 @@ fn publish_to_global_l3(p: &EngineParams, inserted: &[(u64, u8)], restored_token
     let keys: Vec<u64> = inserted.iter().map(|(key, _)| *key).collect();
     let mut l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
     l3.write_pass(&keys, restored_tokens, p.global_l3_blocks);
+}
+
+fn apply_mirror(mirror: &mut KeyMap<u8>, cleared: bool, evicted: &[u64], inserted: &[(u64, u8)]) {
+    if cleared {
+        mirror.clear();
+    }
+    for k in evicted {
+        mirror.remove(k);
+    }
+    mirror.extend(inserted.iter().copied());
 }
 
 fn restorable_blocks(
@@ -1379,24 +1389,74 @@ impl Engine {
     }
 }
 
+const MAX_SCHEDULE_LAG: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassWait {
+    SleepUntil(tokio::time::Instant),
+    Yield,
+}
+
+#[derive(Debug, Default)]
+struct PassSchedule {
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl PassSchedule {
+    fn reset(&mut self) {
+        self.deadline = None;
+    }
+
+    fn arm(&mut self, now: tokio::time::Instant) {
+        match self.deadline {
+            Some(prev) if now.saturating_duration_since(prev) <= MAX_SCHEDULE_LAG => {}
+            _ => self.deadline = Some(now),
+        }
+    }
+
+    fn next(&mut self, now: tokio::time::Instant, duration: Duration) -> PassWait {
+        let base = self.deadline.unwrap_or(now);
+        let target = base + duration;
+        if now < target {
+            self.deadline = Some(target);
+            return PassWait::SleepUntil(target);
+        }
+        let lag = now.saturating_duration_since(target);
+        let limit = duration.min(MAX_SCHEDULE_LAG);
+        self.deadline = Some(if lag > limit { now } else { target });
+        PassWait::Yield
+    }
+}
+
 async fn run(
     params: EngineParams,
     mut rx: mpsc::UnboundedReceiver<EngineMsg>,
     shared: Arc<EngineShared>,
 ) {
     let mut state = SchedulerState::new();
+    let mut schedule = PassSchedule::default();
     loop {
         if state.is_idle() {
             shared.publish(&state, state.snapshot(&params));
-            match rx.recv().await {
-                Some(msg) => handle_msg(&mut state, &shared, &params, msg),
-                None => return, // all handles dropped
-            }
+            let msg = match rx.try_recv() {
+                Ok(msg) => msg,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    schedule.reset();
+                    match rx.recv().await {
+                        Some(msg) => msg,
+                        None => return, // all handles dropped
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => return,
+            };
+            schedule.arm(tokio::time::Instant::now());
+            handle_msg(&mut state, &shared, &params, msg);
         }
         while let Ok(msg) = rx.try_recv() {
             handle_msg(&mut state, &shared, &params, msg);
         }
         while shared.faults.paused.load(Ordering::Relaxed) {
+            schedule.reset();
             tokio::select! {
                 () = shared.resume.notified() => {}
                 msg = rx.recv() => match msg {
@@ -1408,12 +1468,23 @@ async fn run(
 
         let cold_shape_ms = shared.faults.cold_shape_ms.load(Ordering::Relaxed);
         if let Some(hold) = state.cold_shape_hold(cold_shape_ms) {
+            schedule.reset();
             tokio::time::sleep(hold).await;
         }
 
-        let step = state.step(&params);
+        schedule.arm(tokio::time::Instant::now());
+        let mut step = state.step_pass(&params);
         if step.duration > Duration::ZERO {
-            tokio::time::sleep(step.duration).await;
+            match schedule.next(tokio::time::Instant::now(), step.duration) {
+                PassWait::SleepUntil(at) => tokio::time::sleep_until(at).await,
+                // Always yield when behind so a saturated loop never starves the runtime.
+                PassWait::Yield => tokio::task::yield_now().await,
+            }
+        } else {
+            if state.is_idle() {
+                schedule.reset();
+            }
+            tokio::task::yield_now().await;
         }
         // The pass's blocks reach the shared tier before its tokens reach the
         // streams, so nothing a finished stream sets off can miss them.
@@ -1433,13 +1504,7 @@ async fn run(
                 .cache_mirror
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
-            if step.cleared {
-                mirror.clear();
-            }
-            for k in &step.evicted {
-                mirror.remove(k);
-            }
-            mirror.extend(step.inserted.iter().copied());
+            apply_mirror(&mut mirror, step.cleared, &step.evicted, &step.inserted);
         }
         let admitted_at = SystemTime::now();
         for admitted in step.admitted {
@@ -1487,6 +1552,10 @@ async fn run(
                 place: Place::InTurn,
             };
             release(&shared, item, release_at);
+        }
+        if let Some(sample) = step.prefill_sample {
+            let rate = state.record_prefill_sample(Instant::now(), sample);
+            step.snapshot.prefill_throughput = Some(rate);
         }
         shared.note_output();
         shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
@@ -1652,8 +1721,8 @@ struct RunningReq {
     choice: u32,
 }
 
-fn samples_first_token(max_new: u32) -> bool {
-    max_new > 0
+fn samples_first_token(generated: u32, max_new: u32) -> bool {
+    generated < max_new
 }
 
 impl RunningReq {
@@ -1759,21 +1828,21 @@ impl BlockPool {
         if !self.fits(n, capacity) {
             return false;
         }
-        while capacity.saturating_sub(self.allocated) < n {
-            match self.evict_lru() {
-                Some(h) => evicted.push(h),
-                None => return false,
-            }
-        }
-        self.allocated += n;
+        self.force_reserve(n, capacity, evicted);
         true
     }
 
     fn fits(&self, n: u64, capacity: u64) -> bool {
-        capacity.saturating_sub(self.allocated) + self.free_lru.len() as u64 >= n
+        capacity.saturating_sub(self.referenced()) >= n
     }
 
-    fn force_reserve(&mut self, n: u64) {
+    fn force_reserve(&mut self, n: u64, capacity: u64, evicted: &mut Vec<u64>) {
+        while capacity.saturating_sub(self.allocated) < n {
+            match self.evict_lru() {
+                Some(h) => evicted.push(h),
+                None => break,
+            }
+        }
         self.allocated += n;
     }
 
@@ -1863,6 +1932,7 @@ struct Step {
     cleared: bool,
     admitted: Vec<Admitted>,
     restored_tokens: u32,
+    prefill_sample: Option<f64>,
 }
 
 struct Completed {
@@ -2094,7 +2164,30 @@ impl SchedulerState {
         }
     }
 
+    /// `end` is the pass's real end: a pass longer than the ttl would otherwise expire as it
+    /// ended, and the previous sample is judged at that same end.
+    fn record_prefill_sample(&mut self, end: Instant, sample: f64) -> f64 {
+        let rate = match self.prefill_tp {
+            Some((at, prev)) if end.saturating_duration_since(at) <= PREFILL_RATE_TTL => {
+                ewma(prev, sample, 0.3)
+            }
+            _ => sample,
+        };
+        self.prefill_tp = Some((end, rate));
+        rate
+    }
+
+    #[cfg(test)]
     fn step(&mut self, p: &EngineParams) -> Step {
+        let mut step = self.step_pass(p);
+        if let Some(sample) = step.prefill_sample {
+            let rate = self.record_prefill_sample(Instant::now() + step.duration, sample);
+            step.snapshot.prefill_throughput = Some(rate);
+        }
+        step
+    }
+
+    fn step_pass(&mut self, p: &EngineParams) -> Step {
         let mut kv: Vec<common::KvCacheEvent> = Vec::new();
         let mut spans: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut inserted: Vec<u64> = Vec::new();
@@ -2122,6 +2215,7 @@ impl SchedulerState {
 
         let mut budget = p.max_batched_tokens;
         let mut prefill_tokens = 0u32;
+        let mut prefill_pass = false;
         let mut largest_chunk = 0u32;
         let mut num_decode = 0usize;
         let mut decode_tokens = 0u32;
@@ -2142,20 +2236,19 @@ impl SchedulerState {
                 let remaining = self.running[i].seq_prompt.len() as u32 - self.running[i].computed;
                 let chunk = remaining.min(budget);
                 let completes = chunk == remaining;
-                let add =
-                    chunk + u32::from(completes && samples_first_token(self.running[i].max_new));
-                let mut freed = Vec::new();
-                if self.ensure(i, add, p, &mut freed).is_err() {
+                let sample = completes
+                    && samples_first_token(self.running[i].generated, self.running[i].max_new);
+                let add = chunk + u32::from(sample);
+                if self.ensure(i, add, p, &mut kv, &mut evicted).is_err() {
                     continue;
                 }
-                evicted.extend(freed.iter().copied());
-                self.push_removed(&mut kv, freed, p);
                 let stored = self.apply_prefill(i, chunk, p);
+                prefill_pass = true;
                 prefill_tokens += chunk;
                 largest_chunk = largest_chunk.max(chunk);
                 budget -= chunk;
                 let mut completed = stored;
-                if completes && samples_first_token(self.running[i].max_new) {
+                if sample {
                     // The pass that finishes a prefill samples its first token;
                     // that token adds no decode time to the pass.
                     completed.extend(self.emit_token(i, &mut sends, p));
@@ -2163,12 +2256,9 @@ impl SchedulerState {
                 inserted.extend(completed.iter().map(|c| c.key));
                 self.push_stored(&mut kv, &mut spans, i, completed, p);
             } else if !p.prefill_first {
-                let mut freed = Vec::new();
-                if self.ensure(i, 1, p, &mut freed).is_err() {
+                if self.ensure(i, 1, p, &mut kv, &mut evicted).is_err() {
                     continue;
                 }
-                evicted.extend(freed.iter().copied());
-                self.push_removed(&mut kv, freed, p);
                 decode_ctx += u64::from(self.running[i].seq_len());
                 let completed = self.emit_token(i, &mut sends, p);
                 num_decode += 1;
@@ -2221,30 +2311,39 @@ impl SchedulerState {
             let computed_part = (remaining - restored).min(budget);
             let chunk = restored + computed_part;
             let completes = chunk == remaining;
-            let first = u32::from(samples_first_token(front.req.max_new));
-            let add = chunk + u32::from(completes) * first;
+            let resumed_generated = front.resume.as_ref().map_or(0, |r| r.generated);
+            let first = samples_first_token(resumed_generated, front.req.max_new);
+            let add = chunk + u32::from(completes && first);
             let need = blocks_for(cached + add, bs) - cached_blocks as u64;
-            let need_full = blocks_for(cached + remaining + first, bs) - cached_blocks as u64;
+            let need_full =
+                blocks_for(cached + remaining + u32::from(first), bs) - cached_blocks as u64;
             // Reference the cached prefix before making room, so the eviction
             // cannot take the very blocks this request is about to reuse.
             for k in &front.keys[..cached_blocks] {
                 self.pool.hit(*k);
             }
             let mut freed = Vec::new();
-            let room = (!p.reserve_full_isl || self.pool.fits(need_full, p.capacity_blocks()))
-                && self.pool.reserve(need, p.capacity_blocks(), &mut freed);
+            let capacity = p.capacity_blocks();
+            let reserved = (!p.reserve_full_isl || self.pool.fits(need_full, capacity))
+                && self.pool.reserve(need, capacity, &mut freed);
+            let room = if reserved {
+                true
+            } else if self.running.is_empty() {
+                self.pool.force_reserve(need, capacity, &mut freed);
+                true
+            } else {
+                false
+            };
+            evicted.extend(freed.iter().copied());
+            self.push_removed(&mut kv, freed, p);
             if !room {
-                if self.running.is_empty() {
-                    self.pool.force_reserve(need);
-                } else {
-                    let Some(front) = self.waiting.front() else {
-                        break;
-                    };
-                    for k in &front.keys[..cached_blocks] {
-                        self.pool.unref(*k);
-                    }
+                let Some(front) = self.waiting.front() else {
                     break;
+                };
+                for k in &front.keys[..cached_blocks] {
+                    self.pool.unref(*k);
                 }
+                break;
             }
             let running_at_admit = self.running.len() as u32;
             let waiting_at_admit = self.waiting.len() as u32;
@@ -2318,21 +2417,20 @@ impl SchedulerState {
             });
             let idx = self.running.len() - 1;
             self.running[idx].held = self.running[idx].seq_keys[..cached_blocks].to_vec();
-            evicted.extend(freed.iter().copied());
-            self.push_removed(&mut kv, freed, p);
             let mut completed = self.apply_prefill(idx, chunk, p);
+            prefill_pass = true;
             prefill_tokens += computed_part;
             largest_chunk = largest_chunk.max(computed_part);
             restored_tokens += restored;
             budget -= computed_part;
-            if completes && samples_first_token(self.running[idx].max_new) {
+            if completes && first {
                 completed.extend(self.emit_token(idx, &mut sends, p));
             }
             inserted.extend(completed.iter().map(|c| c.key));
             self.push_stored(&mut kv, &mut spans, idx, completed, p);
         }
 
-        if p.prefill_first && prefill_tokens == 0 {
+        if p.prefill_first && !prefill_pass {
             let mut i = 0;
             while i < self.running.len() {
                 if self.running[i].events.is_closed()
@@ -2343,12 +2441,9 @@ impl SchedulerState {
                     i += 1;
                     continue;
                 }
-                let mut freed = Vec::new();
-                if self.ensure(i, 1, p, &mut freed).is_err() {
+                if self.ensure(i, 1, p, &mut kv, &mut evicted).is_err() {
                     continue;
                 }
-                evicted.extend(freed.iter().copied());
-                self.push_removed(&mut kv, freed, p);
                 decode_ctx += u64::from(self.running[i].seq_len());
                 let completed = self.emit_token(i, &mut sends, p);
                 num_decode += 1;
@@ -2407,19 +2502,8 @@ impl SchedulerState {
             0.0
         };
         self.gen_tp_ewma = ewma(self.gen_tp_ewma, throughput_sample, 0.3);
-        // The sample is stamped at the pass's end, since a pass longer than the ttl would otherwise
-        // expire as it ended; the previous sample is judged at that same end.
-        if prefill_tokens > 0 && prefill_ms > 0.0 {
-            let sample = f64::from(prefill_tokens) / (prefill_ms / 1000.0);
-            let end = Instant::now() + duration;
-            let rate = match self.prefill_tp {
-                Some((at, prev)) if end.saturating_duration_since(at) <= PREFILL_RATE_TTL => {
-                    ewma(prev, sample, 0.3)
-                }
-                _ => sample,
-            };
-            self.prefill_tp = Some((end, rate));
-        }
+        let prefill_sample = (prefill_tokens > 0 && prefill_ms > 0.0)
+            .then(|| f64::from(prefill_tokens) / (prefill_ms / 1000.0));
 
         let batch = if kv.is_empty() {
             None
@@ -2436,10 +2520,14 @@ impl SchedulerState {
         };
 
         let unrecorded = unrecorded_mask(&p.kv_cache_groups);
+        // Reconcile against the post-pass pool so a key inserted and evicted in
+        // one pass never appears in both mirror deltas.
         let inserted = inserted
             .into_iter()
+            .filter(|key| self.pool.refs.contains_key(key))
             .map(|key| (key, self.pool.groups_of(key, unrecorded)))
             .collect();
+        evicted.retain(|key| !self.pool.refs.contains_key(key));
         Step {
             duration,
             sends,
@@ -2451,6 +2539,7 @@ impl SchedulerState {
             cleared,
             admitted,
             restored_tokens,
+            prefill_sample,
         }
     }
 
@@ -2470,7 +2559,8 @@ impl SchedulerState {
         idx: usize,
         add: u32,
         p: &EngineParams,
-        freed: &mut Vec<u64>,
+        kv: &mut Vec<common::KvCacheEvent>,
+        evicted: &mut Vec<u64>,
     ) -> Result<(), SelfPreempted> {
         let bs = p.block_size.max(1);
         let before = self.running[idx].seq_len();
@@ -2478,26 +2568,32 @@ impl SchedulerState {
         if need == 0 {
             return Ok(());
         }
-        loop {
-            if self.pool.reserve(need, p.capacity_blocks(), freed) {
-                return Ok(());
+        let mut freed = Vec::new();
+        let outcome = loop {
+            if self.pool.reserve(need, p.capacity_blocks(), &mut freed) {
+                break Ok(());
             }
             if self.running.len() == 1 {
-                self.pool.force_reserve(need);
-                return Ok(());
+                self.pool
+                    .force_reserve(need, p.capacity_blocks(), &mut freed);
+                break Ok(());
             }
             let victim = self.running.len() - 1;
             self.preempt_last(p);
             if victim == idx {
-                return Err(SelfPreempted);
+                break Err(SelfPreempted);
             }
-        }
+        };
+        evicted.extend(freed.iter().copied());
+        self.push_removed(kv, freed, p);
+        outcome
     }
 
     fn preempt_last(&mut self, p: &EngineParams) {
         let Some(r) = self.running.pop() else {
             return;
         };
+        debug_assert!(!r.finished(), "a finished request is never preempted");
         self.release(&r, p);
         self.preemptions += 1;
         let output = &r.output_ids[r.resumed_output as usize..];
@@ -5236,6 +5332,344 @@ mod tests {
         drop(rxs);
     }
 
+    fn apply_step_cache(
+        step: &Step,
+        event_keys: &mut BTreeSet<u64>,
+        mirror_keys: &mut BTreeSet<u64>,
+    ) {
+        if let Some(batch) = &step.batch {
+            for ev in &batch.events {
+                match &ev.data {
+                    Some(common::kv_cache_event::Data::Stored(stored)) => {
+                        for b in &stored.blocks {
+                            event_keys.insert(b.block_hash as u64);
+                        }
+                    }
+                    Some(common::kv_cache_event::Data::Removed(removed)) => {
+                        for &h in &removed.block_hashes {
+                            event_keys.remove(&(h as u64));
+                        }
+                    }
+                    Some(common::kv_cache_event::Data::Cleared(_)) => {
+                        event_keys.clear();
+                    }
+                    None => {}
+                }
+            }
+        }
+        if step.cleared {
+            mirror_keys.clear();
+        }
+        for &k in &step.evicted {
+            mirror_keys.remove(&k);
+        }
+        for &(k, _) in &step.inserted {
+            mirror_keys.insert(k);
+        }
+    }
+
+    fn assert_cache_views_match(
+        st: &SchedulerState,
+        event_keys: &BTreeSet<u64>,
+        mirror_keys: &BTreeSet<u64>,
+        label: &str,
+    ) {
+        let pool_keys: BTreeSet<u64> = st.pool.refs.keys().copied().collect();
+        let group_keys: BTreeSet<u64> = st.pool.groups.keys().copied().collect();
+        assert_eq!(event_keys, &pool_keys, "{label}: event stream vs pool.refs");
+        assert_eq!(mirror_keys, &pool_keys, "{label}: mirror vs pool.refs");
+        assert_eq!(&group_keys, &pool_keys, "{label}: pool.groups vs pool.refs");
+    }
+
+    #[test]
+    fn fits_and_reserve_above_capacity_never_evict_for_a_refused_allocation() {
+        let mut pool = BlockPool {
+            allocated: 2,
+            ..Default::default()
+        };
+        for h in 1..=2u64 {
+            assert!(pool.register(h));
+        }
+        pool.unref_request(&[1, 2]);
+        let mut forced_evicted = Vec::new();
+        pool.force_reserve(4, 2, &mut forced_evicted);
+        assert_eq!(forced_evicted, vec![2, 1]);
+        assert_eq!(
+            (pool.allocated, pool.referenced(), pool.free_lru.len()),
+            (4, 4, 0)
+        );
+
+        let mut over = BlockPool {
+            allocated: 6,
+            ..Default::default()
+        };
+        for h in 1..=2u64 {
+            assert!(over.register(h));
+        }
+        over.unref_request(&[1, 2]);
+        assert_eq!(
+            (over.allocated, over.referenced(), over.free_lru.len()),
+            (6, 4, 2)
+        );
+        assert!(over.fits(0, 2));
+        assert!(!over.fits(1, 2));
+        assert!(!over.fits(2, 2));
+        let mut evicted = Vec::new();
+        assert!(!over.reserve(2, 2, &mut evicted));
+        assert!(
+            evicted.is_empty(),
+            "refused reserve must not evict: {evicted:?}"
+        );
+        assert_eq!(over.refs.len(), 2);
+        assert_eq!(over.allocated, 6);
+
+        let mut idle = BlockPool {
+            allocated: 5,
+            ..Default::default()
+        };
+        for h in 1..=5u64 {
+            assert!(idle.register(h));
+        }
+        idle.unref_request(&[1, 2, 3, 4, 5]);
+        assert!(!idle.fits(3, 2));
+        let mut evicted = Vec::new();
+        assert!(!idle.reserve(3, 2, &mut evicted));
+        assert!(
+            evicted.is_empty(),
+            "oversized reserve at idle must not evict"
+        );
+        assert_eq!(idle.refs.len(), 5);
+        assert!(idle.fits(2, 2));
+        assert!(idle.reserve(2, 2, &mut evicted));
+        assert_eq!(evicted, vec![5, 4, 3, 2, 1]);
+        assert_eq!(idle.allocated, 2);
+
+        let mut partial = BlockPool {
+            allocated: 6,
+            ..Default::default()
+        };
+        for h in 1..=4u64 {
+            assert!(partial.register(h));
+        }
+        partial.unref_request(&[1, 2, 3, 4]);
+        assert_eq!((partial.allocated, partial.referenced()), (6, 2));
+        assert!(!partial.fits(3, 4));
+        let mut evicted = Vec::new();
+        assert!(!partial.reserve(3, 4, &mut evicted));
+        assert!(evicted.is_empty());
+        assert_eq!(partial.refs.len(), 4);
+        assert!(partial.fits(2, 4));
+        assert!(partial.reserve(2, 4, &mut evicted));
+        assert_eq!(evicted, vec![4, 3, 2, 1]);
+        assert_eq!(partial.allocated, 4);
+    }
+
+    #[test]
+    fn oversized_request_keeps_events_mirror_and_pool_in_sync() {
+        for reserve_full_isl in [true, false] {
+            let p = EngineParams {
+                block_size: 4,
+                kv_capacity_tokens: 8,
+                max_batched_tokens: 64,
+                max_running: 2,
+                prefix_cache: true,
+                reserve_full_isl,
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let mut event_keys = BTreeSet::new();
+            let mut mirror_keys = BTreeSet::new();
+
+            let (r0, _rx0) = req("r0", (1..=8).collect(), 0);
+            st.enqueue(r0, &p);
+            let step0 = st.step(&p);
+            apply_step_cache(&step0, &mut event_keys, &mut mirror_keys);
+            assert_cache_views_match(
+                &st,
+                &event_keys,
+                &mirror_keys,
+                &format!("reserve_full_isl={reserve_full_isl} pass 0"),
+            );
+            assert_eq!(st.pool.refs.len(), 2);
+
+            let (r1, _rx1) = req("r1", (100..112).collect(), 2);
+            let (r2, _rx2) = req("r2", (200..204).collect(), 1);
+            st.enqueue(r1, &p);
+            st.enqueue(r2, &p);
+            let step1 = st.step(&p);
+            apply_step_cache(&step1, &mut event_keys, &mut mirror_keys);
+            assert_cache_views_match(
+                &st,
+                &event_keys,
+                &mirror_keys,
+                &format!("reserve_full_isl={reserve_full_isl} pass 1"),
+            );
+            assert_eq!(
+                step1.evicted.len(),
+                2,
+                "reserve_full_isl={reserve_full_isl}: forced admission reclaims and publishes r0's idle blocks"
+            );
+            assert_eq!(st.pool.refs.len(), 3);
+            assert_eq!(st.waiting.len(), 1, "r2 waits while oversized r1 runs");
+
+            for pass in 2..20 {
+                if st.is_idle() {
+                    break;
+                }
+                let step = st.step(&p);
+                apply_step_cache(&step, &mut event_keys, &mut mirror_keys);
+                assert_cache_views_match(
+                    &st,
+                    &event_keys,
+                    &mirror_keys,
+                    &format!("reserve_full_isl={reserve_full_isl} pass {pass}"),
+                );
+            }
+            assert!(st.is_idle(), "all three requests finish");
+            assert!(
+                st.pool.allocated <= p.capacity_blocks(),
+                "pool returns within capacity once r2 runs: {}",
+                st.pool.allocated
+            );
+        }
+    }
+
+    #[test]
+    fn consecutive_oversized_requests_reclaim_idle_blocks_without_unbounded_growth() {
+        for reserve_full_isl in [true, false] {
+            let p = EngineParams {
+                block_size: 4,
+                kv_capacity_tokens: 8,
+                max_batched_tokens: 64,
+                max_running: 2,
+                prefix_cache: true,
+                reserve_full_isl,
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let mut event_keys = BTreeSet::new();
+            let mut mirror_keys = BTreeSet::new();
+            for i in 0..5u32 {
+                let base = (i + 1) * 100;
+                let (r, _rx) = req(&format!("big-{i}"), (base..base + 12).collect(), 0);
+                st.enqueue(r, &p);
+                let step = st.step(&p);
+                apply_step_cache(&step, &mut event_keys, &mut mirror_keys);
+                assert_cache_views_match(
+                    &st,
+                    &event_keys,
+                    &mirror_keys,
+                    &format!("reserve_full_isl={reserve_full_isl} req {i}"),
+                );
+                assert_eq!(
+                    step.evicted.len(),
+                    if i == 0 { 0 } else { 3 },
+                    "reserve_full_isl={reserve_full_isl} req {i}: previous idle blocks reclaimed"
+                );
+                assert_eq!(st.pool.refs.len(), 3);
+                assert_eq!(st.pool.allocated, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_forced_reserve_reclaims_and_publishes_idle_blocks() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 8,
+            max_batched_tokens: 8,
+            max_running: 2,
+            prefix_cache: true,
+            reserve_full_isl: false,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let mut event_keys = BTreeSet::new();
+        let mut mirror_keys = BTreeSet::new();
+        let (r0, _rx0) = req("idle", (1..=4).collect(), 0);
+        let (r1, _rx1) = req("growing", (100..116).collect(), 0);
+        st.enqueue(r0, &p);
+        st.enqueue(r1, &p);
+
+        let step0 = st.step(&p);
+        apply_step_cache(&step0, &mut event_keys, &mut mirror_keys);
+        assert_cache_views_match(&st, &event_keys, &mirror_keys, "pass 0");
+        let idle_key = Engine::block_keys(&(1..=4).collect::<Vec<_>>(), 4)[0];
+        assert_eq!(st.running.len(), 1);
+        assert_eq!(st.pool.free_lru.len(), 1);
+
+        let step1 = st.step(&p);
+        apply_step_cache(&step1, &mut event_keys, &mut mirror_keys);
+        assert_cache_views_match(&st, &event_keys, &mirror_keys, "pass 1");
+        assert_eq!(
+            step1.evicted,
+            vec![idle_key],
+            "ensure's forced reserve must reclaim and publish the idle block"
+        );
+        assert_eq!(st.pool.allocated, 3);
+        assert!(st.pool.free_lru.is_empty());
+    }
+
+    #[test]
+    fn ensure_and_preemption_keep_events_mirror_and_pool_in_sync() {
+        for (prefill_first, reserve_full_isl) in
+            [(false, true), (false, false), (true, true), (true, false)]
+        {
+            let p = EngineParams {
+                block_size: 4,
+                kv_capacity_tokens: 16,
+                max_batched_tokens: 16,
+                max_running: 4,
+                prefix_cache: true,
+                prefill_first,
+                reserve_full_isl,
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let mut event_keys = BTreeSet::new();
+            let mut mirror_keys = BTreeSet::new();
+            let mut rxs = Vec::new();
+            let (r0, rx0) = req("idle-seed", (1..=8).collect(), 0);
+            st.enqueue(r0, &p);
+            rxs.push(rx0);
+            let step = st.step(&p);
+            apply_step_cache(&step, &mut event_keys, &mut mirror_keys);
+            assert_cache_views_match(&st, &event_keys, &mirror_keys, "seed");
+
+            // r1 (seq_len 7 after prefill) stays in 2 blocks on the next pass while r2
+            // (seq_len 8) needs a 3rd block in a 4-block pool and self-preempts in ensure.
+            let (r1, rx1) = req("r1", (100..106).collect(), 12);
+            let (r2, rx2) = req("r2", (200..207).collect(), 12);
+            let (r3, rx3) = req("r3-oversized", (300..320).collect(), 2);
+            let (r4, rx4) = req("r4-tail", (400..404).collect(), 2);
+            for (r, rx) in [(r1, rx1), (r2, rx2), (r3, rx3), (r4, rx4)] {
+                st.enqueue(r, &p);
+                rxs.push(rx);
+            }
+            for pass in 0..200 {
+                if st.is_idle() {
+                    break;
+                }
+                let step = st.step(&p);
+                apply_step_cache(&step, &mut event_keys, &mut mirror_keys);
+                assert_cache_views_match(
+                    &st,
+                    &event_keys,
+                    &mirror_keys,
+                    &format!(
+                        "prefill_first={prefill_first} reserve_full_isl={reserve_full_isl} pass={pass}"
+                    ),
+                );
+            }
+            assert!(st.is_idle());
+            assert!(
+                st.preemptions > 0,
+                "prefill_first={prefill_first} reserve_full_isl={reserve_full_isl}: expected preemption"
+            );
+            drop(rxs);
+        }
+    }
+
     #[test]
     fn full_isl_reservation_admits_only_prompts_that_fit_and_blocks_head_of_line() {
         let p = EngineParams {
@@ -5907,6 +6341,405 @@ mod tests {
         assert_eq!(engine.fault_status().cold_shape_ms, 0);
     }
 
+    #[test]
+    fn pass_schedule_advances_deadlines_bounds_lag_and_restarts() {
+        let t0 = tokio::time::Instant::from_std(Instant::now());
+        let (ms, us, ns) = (
+            Duration::from_millis,
+            Duration::from_micros,
+            Duration::from_nanos,
+        );
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(10)), PassWait::SleepUntil(t0 + ms(10)));
+        assert_eq!(
+            s.next(t0 + ms(10), ms(6)),
+            PassWait::SleepUntil(t0 + ms(16))
+        );
+        assert_eq!(
+            s.next(t0 + ms(16), ms(6)),
+            PassWait::SleepUntil(t0 + ms(22))
+        );
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(
+            s.next(t0 + ms(2), ms(10)),
+            PassWait::SleepUntil(t0 + ms(10))
+        );
+        s.arm(t0 + ms(12));
+        assert_eq!(
+            s.next(t0 + ms(12), ms(6)),
+            PassWait::SleepUntil(t0 + ms(16))
+        );
+        s.arm(t0 + ms(21) + us(999));
+        assert_eq!(
+            s.next(t0 + ms(21) + us(999), ms(6)),
+            PassWait::SleepUntil(t0 + ms(22))
+        );
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0 + ms(6), ms(6)), PassWait::Yield);
+        assert_eq!(s.next(t0 + ms(7), ms(6)), PassWait::SleepUntil(t0 + ms(12)));
+        s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0 + ms(12), ms(6)), PassWait::Yield);
+        assert_eq!(
+            s.next(t0 + ms(12), ms(10)),
+            PassWait::SleepUntil(t0 + ms(16))
+        );
+        s = PassSchedule::default();
+        s.arm(t0);
+        let over = t0 + ms(12) + ns(1);
+        assert_eq!(s.next(over, ms(6)), PassWait::Yield);
+        assert_eq!(s.next(over, ms(6)), PassWait::SleepUntil(over + ms(6)));
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(10)), PassWait::SleepUntil(t0 + ms(10)));
+        let at_arm_cap = t0 + ms(10) + MAX_SCHEDULE_LAG;
+        s.arm(at_arm_cap);
+        assert_eq!(
+            s.next(at_arm_cap, ms(600)),
+            PassWait::SleepUntil(t0 + ms(610))
+        );
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(10)), PassWait::SleepUntil(t0 + ms(10)));
+        let past_arm_cap = at_arm_cap + ns(1);
+        s.arm(past_arm_cap);
+        assert_eq!(
+            s.next(past_arm_cap, ms(600)),
+            PassWait::SleepUntil(past_arm_cap + ms(600))
+        );
+
+        let at_cap = t0 + ms(200) + MAX_SCHEDULE_LAG;
+        let over_cap = at_cap + ns(1);
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(at_cap, ms(200)), PassWait::Yield);
+        assert_eq!(s.next(at_cap, ms(200)), PassWait::SleepUntil(t0 + ms(400)));
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(over_cap, ms(200)), PassWait::Yield);
+        assert_eq!(
+            s.next(over_cap, ms(6)),
+            PassWait::SleepUntil(over_cap + ms(6))
+        );
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(200)), PassWait::SleepUntil(t0 + ms(200)));
+        s.arm(over_cap);
+        assert_eq!(
+            s.next(over_cap, ms(2_000)),
+            PassWait::SleepUntil(over_cap + ms(2_000))
+        );
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(10)), PassWait::SleepUntil(t0 + ms(10)));
+        s.reset();
+        let after = t0 + Duration::from_secs(5);
+        assert_eq!(s.next(after, ms(6)), PassWait::SleepUntil(after + ms(6)));
+        s.reset();
+        s.arm(after);
+        assert_eq!(
+            s.next(after + ms(1), ms(6)),
+            PassWait::SleepUntil(after + ms(6))
+        );
+
+        let zero_decode = EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 0.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        };
+        let mut state = SchedulerState::new();
+        let (request, _rx) = req("floor", vec![1; 16], 3);
+        state.enqueue(request, &zero_decode);
+        let _ = state.step(&zero_decode);
+        let floored = state.step(&zero_decode).duration;
+        assert_eq!(floored, ms(1), "zero-cost decode pass keeps its 1 ms floor");
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, floored), PassWait::SleepUntil(t0 + ms(1)));
+        // Delivery longer than the 1 ms pass still yields rather than re-sleeping a full 1 ms.
+        s.arm(t0 + us(2200));
+        assert_eq!(s.next(t0 + us(2500), floored), PassWait::Yield);
+        let reset_at = t0 + us(4100);
+        s.arm(t0 + us(3800));
+        assert_eq!(s.next(reset_at, floored), PassWait::Yield);
+        s.arm(reset_at);
+        assert_eq!(
+            s.next(reset_at, floored),
+            PassWait::SleepUntil(reset_at + ms(1))
+        );
+
+        let mut tp = SchedulerState::new();
+        let end1 = Instant::now();
+        assert_eq!(tp.record_prefill_sample(end1, 1_000.0), 1_000.0);
+        assert_eq!(tp.prefill_at(), Some(end1));
+        let end2 = end1 + PREFILL_RATE_TTL;
+        let averaged = tp.record_prefill_sample(end2, 2_000.0);
+        assert!((averaged - ewma(1_000.0, 2_000.0, 0.3)).abs() < 1e-6);
+        assert_eq!(tp.prefill_at(), Some(end2));
+        let end3 = end2 + PREFILL_RATE_TTL + ns(1);
+        assert_eq!(tp.record_prefill_sample(end3, 3_000.0), 3_000.0);
+        assert_eq!(tp.prefill_at(), Some(end3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_paces_by_deadline_under_late_wakes_and_caps_stall_catchup() {
+        async fn tok(rx: &mut mpsc::UnboundedReceiver<GenEvent>) {
+            assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        }
+        async fn done(rx: &mut mpsc::UnboundedReceiver<GenEvent>) {
+            assert!(matches!(rx.recv().await, Some(GenEvent::Done { .. })));
+        }
+        let ms = Duration::from_millis;
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        });
+
+        let t0 = tokio::time::Instant::now();
+        let (request, mut rx) = req("pace", vec![1; 16], 5);
+        engine.submit(request);
+        tokio::task::yield_now().await;
+        for (step_ms, want_ms) in [(13, 13), (12, 25), (11, 36)] {
+            tokio::time::advance(ms(step_ms)).await;
+            tok(&mut rx).await;
+            assert_eq!(t0.elapsed(), ms(want_ms));
+        }
+        tok(&mut rx).await;
+        assert_eq!(
+            t0.elapsed(),
+            ms(40),
+            "pass 4 lands on its modelled deadline instead of drifting to 46 ms"
+        );
+        tok(&mut rx).await;
+        done(&mut rx).await;
+        assert_eq!(t0.elapsed(), ms(50));
+
+        tokio::task::yield_now().await;
+        let t1 = tokio::time::Instant::now();
+        let (first, mut rx_a) = req("single-a", vec![2; 16], 1);
+        let (second, mut rx_b) = req("single-b", vec![3; 16], 1);
+        engine.submit(first);
+        tokio::task::yield_now().await;
+        engine.submit(second);
+        tokio::time::advance(ms(13)).await;
+        tok(&mut rx_a).await;
+        done(&mut rx_a).await;
+        tok(&mut rx_b).await;
+        done(&mut rx_b).await;
+        assert_eq!(
+            t1.elapsed(),
+            ms(20),
+            "a request already queued in rx stays in the same busy period"
+        );
+
+        tokio::task::yield_now().await;
+        let t2 = tokio::time::Instant::now();
+        let (stalled, mut rx_s) = req("stall", vec![4; 16], 6);
+        engine.submit(stalled);
+        tok(&mut rx_s).await;
+        assert_eq!(t2.elapsed(), ms(10));
+        tokio::time::advance(ms(20)).await;
+        tok(&mut rx_s).await;
+        assert!(
+            rx_s.try_recv().is_err(),
+            "late pass 3 yielded to the runtime before delivering token 3"
+        );
+        tok(&mut rx_s).await;
+        assert_eq!(t2.elapsed(), ms(30));
+        tok(&mut rx_s).await;
+        assert_eq!(t2.elapsed(), ms(40));
+        tokio::time::advance(ms(500)).await;
+        tok(&mut rx_s).await;
+        assert_eq!(t2.elapsed(), ms(540));
+        tok(&mut rx_s).await;
+        done(&mut rx_s).await;
+        assert_eq!(
+            t2.elapsed(),
+            ms(550),
+            "after a 500 ms stall, pass 6 waits a full 10 ms with no burst"
+        );
+
+        tokio::task::yield_now().await;
+        let t3 = tokio::time::Instant::now();
+        let (short, mut rx_short) = req("short-done", vec![5; 16], 1);
+        let (long, mut rx_long) = req("long-queued", vec![6; 960], 1);
+        engine.submit(short);
+        tokio::task::yield_now().await;
+        engine.submit(long);
+        tokio::time::advance(ms(510)).await;
+        tok(&mut rx_short).await;
+        done(&mut rx_short).await;
+        tok(&mut rx_long).await;
+        done(&mut rx_long).await;
+        assert_eq!(
+            t3.elapsed(),
+            ms(1_110),
+            "600 ms prefill waits its full duration instead of inheriting 500 ms of wake lateness"
+        );
+
+        tokio::task::yield_now().await;
+        let t4 = tokio::time::Instant::now();
+        let (dec, mut rx_dec) = req("mid-dec", vec![7; 16], 3);
+        let (big, mut rx_big) = req("mid-big", vec![8; 3_200], 1);
+        engine.submit(dec);
+        tok(&mut rx_dec).await;
+        assert_eq!(t4.elapsed(), ms(10));
+        engine.submit(big);
+        tokio::time::advance(ms(2_010)).await;
+        tok(&mut rx_dec).await;
+        assert_eq!(t4.elapsed(), ms(2_020));
+        tok(&mut rx_dec).await;
+        done(&mut rx_dec).await;
+        tok(&mut rx_big).await;
+        done(&mut rx_big).await;
+        assert_eq!(
+            t4.elapsed(),
+            ms(4_030),
+            "2000 ms prefill + 10 ms decode starts fresh after the 2 s stall"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_restarts_schedule_after_idle_pause_and_cold_shape_hold() {
+        async fn tok(rx: &mut mpsc::UnboundedReceiver<GenEvent>) {
+            assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        }
+        async fn done(rx: &mut mpsc::UnboundedReceiver<GenEvent>) {
+            assert!(matches!(rx.recv().await, Some(GenEvent::Done { .. })));
+        }
+        let ms = Duration::from_millis;
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        });
+
+        let before_submit = Instant::now();
+        let (warmup, mut rx) = req("idle-a", vec![1; 16], 2);
+        engine.submit(warmup);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            engine.load().prefill_throughput,
+            None,
+            "prefill sample is not published before pass completion"
+        );
+        tok(&mut rx).await;
+        assert_eq!(
+            engine.load().prefill_throughput,
+            Some(1600.0),
+            "prefill sample is published on the prefill pass's own snapshot"
+        );
+        let prefill_at = engine
+            .shared
+            .snapshot
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .prefill_at
+            .expect("prefill sample stamped on completion");
+        assert!(
+            prefill_at >= before_submit && prefill_at <= Instant::now(),
+            "prefill_at is stamped at real pass completion, never in the future"
+        );
+        tok(&mut rx).await;
+        done(&mut rx).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(ms(5)).await;
+        let t_idle = tokio::time::Instant::now();
+        let (after_idle, mut rx) = req("idle-b", vec![2; 16], 2);
+        engine.submit(after_idle);
+        tok(&mut rx).await;
+        assert_eq!(
+            t_idle.elapsed(),
+            ms(10),
+            "even a 5 ms idle gap inside MAX_SCHEDULE_LAG is never caught up"
+        );
+        tok(&mut rx).await;
+        done(&mut rx).await;
+        assert_eq!(t_idle.elapsed(), ms(20));
+
+        tokio::task::yield_now().await;
+        let (empty, mut rx_empty) = req("empty-zero", Vec::new(), 0);
+        engine.submit(empty);
+        tokio::task::yield_now().await;
+        assert!(
+            rx_empty.try_recv().is_err(),
+            "a zero-duration pass still yields to the runtime before delivering"
+        );
+        done(&mut rx_empty).await;
+
+        tokio::task::yield_now().await;
+        let t_pause = tokio::time::Instant::now();
+        let (paused_req, mut rx) = req("pause", vec![3; 16], 5);
+        engine.submit(paused_req);
+        tok(&mut rx).await;
+        assert_eq!(t_pause.elapsed(), ms(10));
+        engine.pause();
+        tok(&mut rx).await;
+        assert_eq!(t_pause.elapsed(), ms(20));
+        tokio::task::yield_now().await;
+        tokio::time::advance(ms(5)).await;
+        assert!(rx.try_recv().is_err(), "no token delivered while paused");
+        engine.resume();
+        tok(&mut rx).await;
+        assert_eq!(
+            t_pause.elapsed(),
+            ms(35),
+            "a 5 ms pause inside MAX_SCHEDULE_LAG is never caught up"
+        );
+        engine.pause();
+        tok(&mut rx).await;
+        assert_eq!(t_pause.elapsed(), ms(45));
+        tokio::task::yield_now().await;
+        tokio::time::advance(ms(500)).await;
+        assert!(rx.try_recv().is_err(), "no token delivered while paused");
+        engine.resume();
+        tok(&mut rx).await;
+        done(&mut rx).await;
+        assert_eq!(t_pause.elapsed(), ms(555));
+
+        tokio::task::yield_now().await;
+        let t_cold = tokio::time::Instant::now();
+        let (base, mut rx_a) = req("cold-a", vec![4; 16], 4);
+        engine.submit(base);
+        tok(&mut rx_a).await;
+        assert_eq!(t_cold.elapsed(), ms(10));
+        engine.fault_cold_shape_ms(5);
+        let (longer, mut rx_b) = req("cold-b", vec![5; 32], 2);
+        engine.submit(longer);
+        tok(&mut rx_a).await;
+        assert_eq!(t_cold.elapsed(), ms(20));
+        tok(&mut rx_a).await;
+        tok(&mut rx_b).await;
+        assert_eq!(
+            t_cold.elapsed(),
+            ms(55),
+            "20 ms prior + 5 ms hold (inside MAX_SCHEDULE_LAG) + 20 ms prefill + 10 ms decode"
+        );
+        tok(&mut rx_a).await;
+        done(&mut rx_a).await;
+        tok(&mut rx_b).await;
+        done(&mut rx_b).await;
+        assert_eq!(t_cold.elapsed(), ms(65));
+    }
+
     #[tokio::test]
     async fn output_silence_is_none_while_idle_and_counts_from_the_dispatch() {
         let engine = live();
@@ -6333,6 +7166,1164 @@ mod tests {
                 cfg_preemptions += st.preemptions;
             }
             assert!(cfg_preemptions > 0, "cfg={cfg_idx}: no seed preempted");
+        }
+    }
+
+    fn drain_events(
+        rx: &mut mpsc::UnboundedReceiver<GenEvent>,
+    ) -> (u32, Option<(&'static str, u32, u32)>) {
+        let mut tokens = 0;
+        let mut done = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                GenEvent::Token { .. } => tokens += 1,
+                GenEvent::Done {
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    assert!(done.is_none(), "expected a single Done event");
+                    done = Some((finish_reason, prompt_tokens, completion_tokens));
+                }
+            }
+        }
+        (tokens, done)
+    }
+
+    #[test]
+    fn empty_prompt_prefill_first_does_not_preempt_finished_request() {
+        for prefix_cache in [false, true] {
+            let p = EngineParams {
+                block_size: 4,
+                kv_capacity_tokens: 8,
+                max_batched_tokens: 16,
+                max_running: 2,
+                prefill_first: true,
+                prefix_cache,
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let (r0, mut rx0) = req("r0", vec![1, 2, 3], 3);
+            st.enqueue(r0, &p);
+            for (tx, ev) in st.step(&p).sends {
+                let _ = tx.send(ev);
+            }
+            let (r1, mut rx1) = req("r1", vec![], 1);
+            st.enqueue(r1, &p);
+            for _ in 0..32 {
+                for (tx, ev) in st.step(&p).sends {
+                    let _ = tx.send(ev);
+                }
+                if st.is_idle() {
+                    break;
+                }
+            }
+            assert!(st.is_idle(), "prefix_cache={prefix_cache}: drained");
+            assert_eq!(
+                drain_events(&mut rx1),
+                (1, Some(("length", 0, 1))),
+                "prefix_cache={prefix_cache}: r1 must emit exactly max_new=1 token"
+            );
+            assert_eq!(
+                st.preemptions, 0,
+                "prefix_cache={prefix_cache}: finished request was preempted"
+            );
+            assert_eq!(
+                drain_events(&mut rx0),
+                (3, Some(("length", 3, 3))),
+                "prefix_cache={prefix_cache}: r0 must emit its 3 tokens"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_prompt_prefill_first_keeps_cache_mirror_synced() {
+        let p = EngineParams {
+            block_size: 1,
+            kv_capacity_tokens: 3,
+            max_batched_tokens: 16,
+            max_running: 2,
+            prefill_first: true,
+            prefix_cache: true,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let mut mirror: KeyMap<u8> = KeyMap::default();
+        let check = |pass: usize, st: &SchedulerState, step: &Step, mirror: &mut KeyMap<u8>| {
+            apply_mirror(mirror, step.cleared, &step.evicted, &step.inserted);
+            assert_eq!(
+                mirror.len(),
+                st.pool.refs.len(),
+                "pass {pass}: mirror size diverged from pool.refs"
+            );
+            for k in st.pool.refs.keys() {
+                assert!(
+                    mirror.contains_key(k),
+                    "pass {pass}: mirror missing pool key {k}"
+                );
+            }
+            for (key, _) in &step.inserted {
+                assert!(
+                    !step.evicted.contains(key),
+                    "pass {pass}: key {key} reported in both inserted and evicted"
+                );
+            }
+        };
+
+        let (r0, mut rx0) = req("r0", vec![1], 3);
+        st.enqueue(r0, &p);
+        let step = st.step(&p);
+        check(0, &st, &step, &mut mirror);
+        for (tx, ev) in step.sends {
+            let _ = tx.send(ev);
+        }
+
+        let (r1, mut rx1) = req("r1", vec![], 2);
+        st.enqueue(r1, &p);
+        for pass in 1..32 {
+            let step = st.step(&p);
+            check(pass, &st, &step, &mut mirror);
+            for (tx, ev) in step.sends {
+                let _ = tx.send(ev);
+            }
+            if st.is_idle() {
+                break;
+            }
+        }
+        assert!(st.is_idle());
+        assert_eq!(drain_events(&mut rx0), (3, Some(("length", 1, 3))));
+        assert_eq!(drain_events(&mut rx1), (2, Some(("length", 0, 2))));
+    }
+
+    #[test]
+    fn empty_prompt_zero_limit_prefill_first_is_not_preempted() {
+        let p = EngineParams {
+            block_size: 4,
+            kv_capacity_tokens: 4,
+            max_batched_tokens: 16,
+            max_running: 2,
+            prefill_first: true,
+            prefix_cache: false,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r0, mut rx0) = req("r0", vec![1, 2, 3], 3);
+        st.enqueue(r0, &p);
+        for (tx, ev) in st.step(&p).sends {
+            let _ = tx.send(ev);
+        }
+
+        let (r1, mut rx1) = req("r1", vec![], 0);
+        st.enqueue(r1, &p);
+        for (tx, ev) in st.step(&p).sends {
+            let _ = tx.send(ev);
+        }
+        assert_eq!(
+            st.preemptions, 0,
+            "zero-limit empty prompt finished in pass 1 and must not be preempted"
+        );
+        assert_eq!(
+            drain_events(&mut rx1),
+            (0, Some(("length", 0, 0))),
+            "r1 must finish in its admission pass with zero tokens"
+        );
+
+        for _ in 0..16 {
+            for (tx, ev) in st.step(&p).sends {
+                let _ = tx.send(ev);
+            }
+            if st.is_idle() {
+                break;
+            }
+        }
+        assert!(st.is_idle());
+        assert_eq!(drain_events(&mut rx0), (3, Some(("length", 3, 3))));
+    }
+
+    #[test]
+    fn empty_prompt_prefill_first_emits_at_most_one_token_per_pass() {
+        let p = EngineParams {
+            kv_capacity_tokens: 64,
+            prefill_first: true,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let (r1, mut rx1) = req("r1", vec![], 3);
+        st.enqueue(r1, &p);
+        let mut passes = 0;
+        let mut total_tokens = 0;
+        let mut done = None;
+        for _ in 0..16 {
+            let step = st.step(&p);
+            passes += 1;
+            for (tx, ev) in step.sends {
+                let _ = tx.send(ev);
+            }
+            let (toks, d) = drain_events(&mut rx1);
+            assert!(
+                toks <= 1,
+                "pass {passes} emitted {toks} tokens for one request"
+            );
+            total_tokens += toks;
+            if d.is_some() {
+                done = d;
+            }
+            if st.is_idle() {
+                break;
+            }
+        }
+        assert!(st.is_idle());
+        assert_eq!(passes, 3);
+        assert_eq!(total_tokens, 3);
+        assert_eq!(done, Some(("length", 0, 3)));
+    }
+
+    #[test]
+    fn same_pass_evict_and_reinsert_reports_disjoint_mirror_delta() {
+        let p = EngineParams {
+            block_size: 2,
+            kv_capacity_tokens: 6,
+            max_batched_tokens: 16,
+            max_running: 2,
+            prefix_cache: true,
+            prefill_first: false,
+            ..Default::default()
+        };
+        let mut st = SchedulerState::new();
+        let mut mirror_evict_first: KeyMap<u8> = KeyMap::default();
+        let mut mirror_insert_first: KeyMap<u8> = KeyMap::default();
+
+        let (r0, _rx0) = req("r0", vec![1, 2], 0);
+        st.enqueue(r0, &p);
+        let step0 = st.step(&p);
+        let k12 = step0.inserted[0].0;
+        apply_mirror(
+            &mut mirror_evict_first,
+            step0.cleared,
+            &step0.evicted,
+            &step0.inserted,
+        );
+        apply_mirror(
+            &mut mirror_insert_first,
+            step0.cleared,
+            &step0.evicted,
+            &step0.inserted,
+        );
+
+        let (r_pad, _rx_pad) = req("pad", vec![9, 10], 0);
+        st.enqueue(r_pad, &p);
+        let step1 = st.step(&p);
+        apply_mirror(
+            &mut mirror_evict_first,
+            step1.cleared,
+            &step1.evicted,
+            &step1.inserted,
+        );
+        apply_mirror(
+            &mut mirror_insert_first,
+            step1.cleared,
+            &step1.evicted,
+            &step1.inserted,
+        );
+
+        let (r1, _rx1) = req("r1", vec![3, 4, 5, 6], 0);
+        let (r2, _rx2) = req("r2", vec![1, 2], 0);
+        st.enqueue(r1, &p);
+        st.enqueue(r2, &p);
+        let step2 = st.step(&p);
+
+        assert!(st.pool.refs.contains_key(&k12), "r2 re-inserted k12");
+        assert!(
+            step2.inserted.iter().any(|(k, _)| *k == k12),
+            "re-inserted key stays in step.inserted"
+        );
+        assert!(
+            !step2.evicted.contains(&k12),
+            "re-inserted key must not also be reported in step.evicted"
+        );
+        apply_mirror(
+            &mut mirror_evict_first,
+            step2.cleared,
+            &step2.evicted,
+            &step2.inserted,
+        );
+        mirror_insert_first.extend(step2.inserted.iter().copied());
+        for k in &step2.evicted {
+            mirror_insert_first.remove(k);
+        }
+        assert_eq!(mirror_evict_first.len(), st.pool.refs.len());
+        assert_eq!(mirror_insert_first.len(), st.pool.refs.len());
+        for k in st.pool.refs.keys() {
+            assert!(mirror_evict_first.contains_key(k));
+            assert!(mirror_insert_first.contains_key(k));
+        }
+    }
+
+    #[test]
+    fn resumed_request_at_output_limit_does_not_sample_extra_token() {
+        for budget in [16, 2] {
+            let p = EngineParams {
+                block_size: 4,
+                kv_capacity_tokens: 16,
+                max_batched_tokens: budget,
+                prefix_cache: false,
+                ..Default::default()
+            };
+            let mut st = SchedulerState::new();
+            let (r, mut rx) = req("resumed", vec![1, 2, 3, 4], 1);
+            st.enqueue(r, &p);
+            st.waiting.front_mut().expect("queued").resume = Some(Resume {
+                generated: 1,
+                output_ids: vec![100],
+                cached_tokens: 0,
+                token_seed: 0,
+            });
+            for _ in 0..16 {
+                for (tx, ev) in st.step(&p).sends {
+                    let _ = tx.send(ev);
+                }
+                if st.is_idle() {
+                    break;
+                }
+            }
+            assert!(st.is_idle(), "budget={budget}: drained");
+            assert_eq!(
+                drain_events(&mut rx),
+                (0, Some(("length", 4, 1))),
+                "budget={budget}: already-reached max_new must emit no extra token"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_prompt_prefill_first_drains_after_self_preemption() {
+        for prefix_cache in [false, true] {
+            for r1_max_new in [1u32, 2] {
+                let p = EngineParams {
+                    block_size: 4,
+                    kv_capacity_tokens: 8,
+                    max_batched_tokens: 3,
+                    max_running: 2,
+                    prefill_first: true,
+                    reserve_full_isl: false,
+                    prefix_cache,
+                    ..Default::default()
+                };
+                let mut st = SchedulerState::new();
+                let (r0, rx0) = req("r0", vec![1], 2);
+                let (r1, rx1) = req("r1", vec![], r1_max_new);
+                let (r2, rx2) = req("r2", vec![1, 2, 3, 4], 1);
+                let ctx = format!("prefix_cache={prefix_cache} r1_max_new={r1_max_new}");
+                run_and_verify(
+                    &mut st,
+                    &p,
+                    vec![(0, r0), (1, r1), (1, r2)],
+                    vec![(1, 2, rx0), (0, r1_max_new, rx1), (4, 1, rx2)],
+                    32,
+                    &ctx,
+                );
+                if r1_max_new == 1 {
+                    assert!(
+                        st.preemptions >= 1,
+                        "{ctx}: expected r2 to self-preempt before draining"
+                    );
+                }
+            }
+        }
+    }
+
+    fn rng_next(state: &mut u64, n: usize) -> usize {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) as usize) % n
+    }
+
+    #[derive(Default)]
+    struct PropReq {
+        id: String,
+        arrive: usize,
+        prompt: Vec<u32>,
+        max_new: u32,
+        abort_at: Option<usize>,
+        drop_at: Option<usize>,
+        rx: Option<mpsc::UnboundedReceiver<GenEvent>>,
+        tokens: Vec<u32>,
+        cached: Option<u32>,
+        done: Option<&'static str>,
+        aborted: bool,
+        dropped: bool,
+    }
+
+    const COV_REMOVED: u16 = 1 << 0;
+    const COV_CLEARED: u16 = 1 << 1;
+    const COV_CACHED: u16 = 1 << 2;
+    const COV_OVER_CAP: u16 = 1 << 3;
+    const COV_ABORT: u16 = 1 << 4;
+    const COV_DROP: u16 = 1 << 5;
+    const COV_ZERO_NEW: u16 = 1 << 6;
+    const COV_PREEMPT: u16 = 1 << 7;
+    const COV_EMPTY_PROMPT: u16 = 1 << 8;
+
+    #[derive(Debug, PartialEq)]
+    enum Delivered {
+        Token(u32),
+        Done(&'static str),
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct ReqOutcome {
+        id: String,
+        tokens: Vec<u32>,
+        done: Option<&'static str>,
+        cached: Option<u32>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PropTrace {
+        batches: Vec<(usize, u64, Vec<common::KvCacheEvent>)>,
+        deliveries: Vec<(usize, String, Delivered)>,
+        outcomes: Vec<ReqOutcome>,
+        preemptions: u64,
+        passes: usize,
+    }
+
+    impl PropReq {
+        fn drain(
+            &mut self,
+            pass: usize,
+            p: &EngineParams,
+            cov: &mut u16,
+            deliveries: &mut Vec<(usize, String, Delivered)>,
+            ctx: &str,
+        ) -> u32 {
+            let bs = p.block_size.max(1);
+            let mut step_toks = 0u32;
+            let Some(rx) = self.rx.as_mut() else {
+                return 0;
+            };
+            while let Ok(ev) = rx.try_recv() {
+                assert!(
+                    self.done.is_none(),
+                    "{ctx}: event after Done for {}",
+                    self.id
+                );
+                let (pt, ct) = match ev {
+                    GenEvent::Token {
+                        token_id,
+                        prompt_tokens,
+                        cached_tokens,
+                    } => {
+                        step_toks += 1;
+                        self.tokens.push(token_id);
+                        deliveries.push((pass, self.id.clone(), Delivered::Token(token_id)));
+                        assert!(
+                            self.tokens.len() <= self.max_new as usize,
+                            "{ctx}: {} emitted {} tokens past max_new {}",
+                            self.id,
+                            self.tokens.len(),
+                            self.max_new
+                        );
+                        (prompt_tokens, cached_tokens)
+                    }
+                    GenEvent::Done {
+                        finish_reason,
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                    } => {
+                        assert_eq!(
+                            completion_tokens,
+                            self.tokens.len() as u32,
+                            "{ctx}: completion_tokens mismatch for {}",
+                            self.id
+                        );
+                        match finish_reason {
+                            "length" => {
+                                assert!(!self.aborted, "{ctx}: aborted {} got length", self.id);
+                                assert_eq!(
+                                    completion_tokens, self.max_new,
+                                    "{ctx}: {} finished early",
+                                    self.id
+                                );
+                                *cov |= u16::from(self.max_new == 0) * COV_ZERO_NEW;
+                                *cov |= u16::from(self.prompt.is_empty()) * COV_EMPTY_PROMPT;
+                            }
+                            "abort" => assert!(self.aborted, "{ctx}: unexpected abort {}", self.id),
+                            other => panic!("{ctx}: unexpected finish_reason {other}"),
+                        }
+                        self.done = Some(finish_reason);
+                        deliveries.push((pass, self.id.clone(), Delivered::Done(finish_reason)));
+                        (prompt_tokens, cached_tokens)
+                    }
+                };
+                let lim = if p.prefix_cache && pt > 0 {
+                    ((pt - 1) / bs) * bs
+                } else {
+                    0
+                };
+                assert_eq!(
+                    pt,
+                    self.prompt.len() as u32,
+                    "{ctx}: prompt_tokens mismatch for {}",
+                    self.id
+                );
+                assert!(
+                    ct % bs == 0 && ct <= lim,
+                    "{ctx}: cached_tokens {ct} out of range (bs={bs}, max={lim}) for {}",
+                    self.id
+                );
+                assert!(
+                    self.cached.replace(ct).is_none_or(|x| x == ct),
+                    "{ctx}: cached_tokens changed for {}",
+                    self.id
+                );
+                *cov |= u16::from(ct > 0) * COV_CACHED;
+            }
+            assert!(
+                step_toks <= 1,
+                "{ctx}: {} emitted {step_toks} tokens in one pass",
+                self.id
+            );
+            step_toks
+        }
+    }
+
+    fn gen_workload(
+        mut s: u64,
+        bs: usize,
+        max_p: usize,
+        max_n: u32,
+    ) -> (Vec<PropReq>, Option<usize>) {
+        let reqs = (0..3 + rng_next(&mut s, 9))
+            .map(|idx| {
+                let arrive = rng_next(&mut s, 7);
+                let len = match rng_next(&mut s, 10) {
+                    0 => 0,
+                    1..=3 => {
+                        let m = 1 + rng_next(&mut s, (max_p / bs.max(1)).max(1));
+                        (m * bs + rng_next(&mut s, 3))
+                            .saturating_sub(1)
+                            .clamp(1, max_p)
+                    }
+                    _ => 1 + rng_next(&mut s, max_p),
+                };
+                let prompt: Vec<u32> = if rng_next(&mut s, 3) < 2 {
+                    let (shared, stem) = (
+                        rng_next(&mut s, len + 1),
+                        1_000 * (1 + rng_next(&mut s, 3) as u32),
+                    );
+                    (0..shared as u32)
+                        .map(|i| stem + i)
+                        .chain((shared..len).map(|_| 50_000 + rng_next(&mut s, 200) as u32))
+                        .collect()
+                } else {
+                    (0..len as u32)
+                        .map(|i| 100_000 + (idx as u32) * 1_000 + i)
+                        .collect()
+                };
+                let max_new = match rng_next(&mut s, 8) {
+                    0 => 0,
+                    1 => 1,
+                    _ => 2 + rng_next(&mut s, max_n.saturating_sub(1).max(1) as usize) as u32,
+                };
+                let (abort_at, drop_at) = match rng_next(&mut s, 10) {
+                    0 => (Some(arrive + rng_next(&mut s, 6)), None),
+                    1 => (None, Some(arrive + rng_next(&mut s, 6))),
+                    _ => (None, None),
+                };
+                PropReq {
+                    id: format!("req-{idx}"),
+                    arrive,
+                    prompt,
+                    max_new,
+                    abort_at,
+                    drop_at,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        (
+            reqs,
+            (rng_next(&mut s, 5) == 0).then(|| 1 + rng_next(&mut s, 8)),
+        )
+    }
+
+    fn verify_pool(st: &SchedulerState, p: &EngineParams, ctx: &str) -> bool {
+        let (pool, bs) = (&st.pool, p.block_size.max(1));
+        assert_eq!(pool.free_lru.len(), pool.tick_of.len(), "{ctx}: lru len");
+        let lru = pool
+            .free_lru
+            .iter()
+            .all(|&(t, h)| pool.tick_of.get(&h) == Some(&t) && pool.refs.get(&h) == Some(&0));
+        assert!(lru, "{ctx}: free_lru/tick_of/refs mismatch");
+        let part = st.running.iter().filter(|r| r.partial).count() as u64;
+        if p.prefix_cache {
+            let mut want: KeyMap<u32> = KeyMap::default();
+            for h in st.running.iter().flat_map(|r| r.held.iter().copied()) {
+                *want.entry(h).or_default() += 1;
+            }
+            for (&h, &r) in &pool.refs {
+                assert_eq!(r, want.get(&h).copied().unwrap_or(0), "{ctx}: ref {h}");
+                assert_eq!(r == 0, pool.tick_of.contains_key(&h), "{ctx}: lru {h}");
+            }
+            assert!(
+                want.iter().all(|(h, w)| pool.refs.get(h) == Some(w)),
+                "{ctx}: running held block missing from pool.refs"
+            );
+            assert_eq!(
+                pool.allocated,
+                pool.refs.len() as u64 + part,
+                "{ctx}: allocated != cached + partial blocks"
+            );
+        } else {
+            assert!(
+                pool.refs.is_empty() && pool.free_lru.is_empty(),
+                "{ctx}: cache structures non-empty with prefix_cache=false"
+            );
+            let held: u64 = st.running.iter().map(|r| r.held.len() as u64).sum::<u64>() + part;
+            assert_eq!(pool.allocated, held, "{ctx}: anonymous allocated mismatch");
+        }
+        let (cap, used) = (p.capacity_blocks(), pool.referenced());
+        // A lone request that cannot fit is over-allocated rather than deadlocked.
+        let lim = if st.running.len() == 1 {
+            cap.max(blocks_for(st.running[0].seq_len(), bs))
+        } else {
+            cap
+        };
+        assert!(
+            used <= lim,
+            "{ctx}: referenced blocks {used} exceeded limit {lim} (running={})",
+            st.running.len()
+        );
+        assert!(
+            st.running.len() <= p.max_running,
+            "{ctx}: running {} exceeded max_running {}",
+            st.running.len(),
+            p.max_running
+        );
+        assert_eq!(
+            st.held_ids.values().sum::<usize>(),
+            st.in_flight(),
+            "{ctx}: held_ids count != in_flight"
+        );
+        used > cap
+    }
+
+    fn run_prop(
+        label: &str,
+        seed: u64,
+        p: &EngineParams,
+        shape: (usize, u32, usize),
+    ) -> (PropTrace, u16) {
+        let (bs, (max_p, max_n, max_passes)) = (p.block_size.max(1), shape);
+        let (mut reqs, reset_pass) = gen_workload(seed, bs as usize, max_p, max_n);
+        let main_idx = p
+            .kv_cache_groups
+            .iter()
+            .position(|g| KvCacheGroup::MAIN_KINDS.contains(&g.kind.as_str()));
+        let unrec = unrecorded_mask(&p.kv_cache_groups);
+        let last_ev = reqs
+            .iter()
+            .map(|r| {
+                r.arrive
+                    .max(r.abort_at.unwrap_or(0))
+                    .max(r.drop_at.unwrap_or(0))
+            })
+            .chain(reset_pass)
+            .max()
+            .unwrap_or(0);
+        let mut st = SchedulerState::new();
+        let mut sets = vec![BTreeSet::<u64>::new(); p.kv_cache_groups.len().clamp(1, 8)];
+        let mut mirror: KeyMap<u8> = KeyMap::default();
+        let (mut seq, mut eid, mut passes, mut cov) = (0u64, 0u64, 0, 0u16);
+        let (mut batches, mut deliveries) = (Vec::new(), Vec::new());
+
+        for pass in 0..max_passes {
+            passes = pass + 1;
+            let ctx = format!("{label} seed={seed} pass={pass}");
+            for t in &mut reqs {
+                if t.arrive == pass {
+                    let (r, rx) = req(&t.id, t.prompt.clone(), t.max_new);
+                    st.enqueue(r, p);
+                    t.rx = Some(rx);
+                }
+                if t.drop_at == Some(pass) && t.done.is_none() {
+                    cov |= COV_DROP;
+                    (t.rx, t.dropped) = (None, true);
+                }
+                if t.abort_at == Some(pass) {
+                    let active = pass >= t.arrive && !t.dropped && !t.aborted && t.done.is_none();
+                    let out = st.abort(&t.id, p);
+                    if active {
+                        assert_eq!(out.len(), 1, "{ctx}: abort count for {}", t.id);
+                        (t.aborted, cov) = (true, cov | COV_ABORT);
+                    } else if t.done.is_some() {
+                        assert!(out.is_empty(), "{ctx}: abort after Done for {}", t.id);
+                    }
+                    for (tx, ev) in out {
+                        tx.send(ev)
+                            .unwrap_or_else(|_| panic!("{ctx}: abort send to closed {}", t.id));
+                    }
+                    t.drain(pass, p, &mut cov, &mut deliveries, &ctx);
+                    if active {
+                        assert_eq!(t.done, Some("abort"), "{ctx}: missing abort Done");
+                        assert!(st.abort(&t.id, p).is_empty(), "{ctx}: repeat abort");
+                    }
+                    cov |= u16::from(verify_pool(&st, p, &ctx)) * COV_OVER_CAP;
+                }
+            }
+            if reset_pass == Some(pass) {
+                st.reset();
+            }
+            let running_before: Vec<String> =
+                st.running.iter().map(|r| r.request_id.clone()).collect();
+            let decoders_before: BTreeSet<String> = st
+                .running
+                .iter()
+                .filter(|r| !r.events.is_closed() && !r.prefilling())
+                .map(|r| r.request_id.clone())
+                .collect();
+            let prefilling_before: Vec<(String, u32)> = st
+                .running
+                .iter()
+                .filter(|r| !r.events.is_closed() && r.prefilling())
+                .map(|r| (r.request_id.clone(), r.computed))
+                .collect();
+            let waiting_before: Vec<String> = st
+                .waiting
+                .iter()
+                .filter(|w| !w.req.events.is_closed())
+                .map(|w| w.req.request_id.clone())
+                .collect();
+            let preempts_before = st.preemptions;
+            let step = st.step(p);
+            let pressure_preempted = !step.cleared && st.preemptions > preempts_before;
+            if pressure_preempted {
+                cov |= COV_PREEMPT;
+            }
+            let admitted_any = waiting_before
+                .iter()
+                .any(|id| !st.waiting.iter().any(|w| &w.req.request_id == id));
+            let continued_prefill = prefilling_before.iter().any(|(id, comp)| {
+                !st.waiting.iter().any(|w| &w.req.request_id == id)
+                    && st
+                        .running
+                        .iter()
+                        .find(|r| &r.request_id == id)
+                        .is_none_or(|r| r.computed > *comp)
+            });
+            let hold_decoders =
+                p.prefill_first && !step.cleared && (admitted_any || continued_prefill);
+            for (tx, ev) in step.sends {
+                tx.send(ev)
+                    .unwrap_or_else(|_| panic!("{ctx}: step sent to closed receiver"));
+            }
+            for t in &mut reqs {
+                let emitted = t.drain(pass, p, &mut cov, &mut deliveries, &ctx);
+                if hold_decoders && decoders_before.contains(&t.id) {
+                    assert_eq!(
+                        emitted, 0,
+                        "{ctx}: prefill_first decoded existing {} in a pass that prefilled",
+                        t.id
+                    );
+                }
+                if t.dropped {
+                    assert!(
+                        !st.running.iter().any(|r| r.request_id == t.id),
+                        "{ctx}: dropped {} remained in running",
+                        t.id
+                    );
+                    // A running request preempted in the prefill_first decode loop leaves waiting on the next pass.
+                    let requeued_victim = p.prefill_first
+                        && pressure_preempted
+                        && t.drop_at == Some(pass)
+                        && running_before.iter().any(|id| id == &t.id);
+                    if !requeued_victim {
+                        assert!(
+                            !st.waiting.iter().any(|w| w.req.request_id == t.id),
+                            "{ctx}: dropped {} remained in waiting",
+                            t.id
+                        );
+                    }
+                }
+            }
+            if let Some(b) = &step.batch {
+                assert!(
+                    p.prefix_cache,
+                    "{ctx}: KV batch emitted with prefix_cache=false"
+                );
+                assert_eq!(b.sequence_number, seq + 1, "{ctx}: sequence_number jump");
+                seq = b.sequence_number;
+                for ev in &b.events {
+                    assert!(
+                        ev.event_id > eid,
+                        "{ctx}: event_id {} did not rise above {eid}",
+                        ev.event_id
+                    );
+                    eid = ev.event_id;
+                    match &ev.data {
+                        Some(common::kv_cache_event::Data::Cleared(_)) => {
+                            cov |= COV_CLEARED;
+                            sets.iter_mut().for_each(BTreeSet::clear);
+                        }
+                        Some(common::kv_cache_event::Data::Removed(r)) => {
+                            cov |= COV_REMOVED;
+                            let g = r.group_idx.expect("group_idx") as usize;
+                            for &h in &r.block_hashes {
+                                assert!(
+                                    sets[g].remove(&(h as u64)),
+                                    "{ctx}: Removed absent hash {h:#x} in g={g}"
+                                );
+                            }
+                        }
+                        Some(common::kv_cache_event::Data::Stored(s)) => {
+                            let g = s.group_idx.expect("group_idx") as usize;
+                            for blk in &s.blocks {
+                                assert!(
+                                    sets[g].insert(blk.block_hash as u64),
+                                    "{ctx}: Stored duplicate hash {:#x} in g={g}",
+                                    blk.block_hash
+                                );
+                            }
+                        }
+                        None => panic!("{ctx}: empty KvCacheEvent"),
+                    }
+                }
+                batches.push((pass, b.sequence_number, b.events.clone()));
+            }
+            for &(k, _) in &step.inserted {
+                assert!(
+                    !step.evicted.contains(&k),
+                    "{ctx}: key {k:#x} reported in both inserted and evicted"
+                );
+            }
+            apply_mirror(&mut mirror, step.cleared, &step.evicted, &step.inserted);
+            if p.prefix_cache {
+                let refs = &st.pool.refs;
+                for (g, set) in sets.iter().enumerate() {
+                    let want = refs
+                        .keys()
+                        .copied()
+                        .filter(|&k| st.pool.groups_of(k, unrec) & (1 << g) != 0)
+                        .collect();
+                    assert_eq!(set, &want, "{ctx}: events != pool g={g}");
+                }
+                if let Some(m) = main_idx {
+                    assert_eq!(
+                        sets[m],
+                        refs.keys().copied().collect(),
+                        "{ctx}: main != refs"
+                    );
+                }
+                let ok = mirror.len() == refs.len()
+                    && refs
+                        .keys()
+                        .all(|&k| mirror.get(&k) == Some(&st.pool.groups_of(k, unrec)));
+                assert!(ok, "{ctx}: cache_mirror != pool");
+            } else {
+                assert!(mirror.is_empty(), "{ctx}: mirror non-empty with cache off");
+            }
+            cov |= u16::from(verify_pool(&st, p, &ctx)) * COV_OVER_CAP;
+            let s = &step.snapshot;
+            assert_eq!(
+                s.num_running_reqs,
+                st.running.len() as i32,
+                "{ctx}: snap running"
+            );
+            assert_eq!(
+                s.num_waiting_reqs,
+                st.waiting.len() as i32,
+                "{ctx}: snap waiting"
+            );
+            assert_eq!(
+                s.num_used_tokens,
+                (st.pool.referenced() * u64::from(bs)) as i32,
+                "{ctx}: snap used_tokens"
+            );
+            assert_eq!(
+                s.num_cached_blocks,
+                st.pool.cached() as i32,
+                "{ctx}: snap cached"
+            );
+            assert_eq!(s.num_kv_batches, seq as i64, "{ctx}: snap kv_batches");
+            if pass >= last_ev && st.is_idle() {
+                break;
+            }
+        }
+        let end = format!("{label} seed={seed} end");
+        assert!(st.is_idle(), "{end}: did not drain in {max_passes} passes");
+        assert_eq!(
+            st.pool.referenced(),
+            0,
+            "{end}: blocks still referenced at idle"
+        );
+        assert!(st.held_ids.is_empty(), "{end}: held_ids non-empty at idle");
+        assert_eq!(
+            st.snapshot(p).num_resident_tokens,
+            Some(0),
+            "{end}: resident tokens non-zero at idle"
+        );
+        let outcomes = reqs
+            .into_iter()
+            .map(|t| {
+                if !t.dropped {
+                    let want = if t.aborted { "abort" } else { "length" };
+                    assert_eq!(t.done, Some(want), "{end}: {} terminal outcome", t.id);
+                    if !t.aborted {
+                        assert_eq!(
+                            t.tokens.len(),
+                            t.max_new as usize,
+                            "{end}: {} token count",
+                            t.id
+                        );
+                    }
+                }
+                ReqOutcome {
+                    id: t.id,
+                    tokens: t.tokens,
+                    done: t.done,
+                    cached: t.cached,
+                }
+            })
+            .collect();
+        let trace = PropTrace {
+            batches,
+            deliveries,
+            outcomes,
+            preemptions: st.preemptions,
+            passes,
+        };
+        (trace, cov)
+    }
+
+    fn base_params(block_size: u32, cap: u64, budget: u32, max_running: usize) -> EngineParams {
+        EngineParams {
+            block_size,
+            kv_capacity_tokens: cap,
+            max_batched_tokens: budget,
+            max_running,
+            ..EngineParams::default()
+        }
+    }
+
+    #[test]
+    fn scheduler_invariants_hold_across_roomy_and_pressured_workloads() {
+        let tiny = base_params(4, 20, 5, 4);
+        let t = (10, 10, 600);
+        let configs = [
+            ("roomy", base_params(4, 512, 64, 8), (24, 10, 600)),
+            ("tiny_default", tiny.clone(), t),
+            (
+                "tiny_no_reserve",
+                EngineParams {
+                    reserve_full_isl: false,
+                    ..tiny.clone()
+                },
+                t,
+            ),
+            (
+                "tiny_prefill_first",
+                EngineParams {
+                    prefill_first: true,
+                    ..tiny.clone()
+                },
+                t,
+            ),
+            (
+                "tiny_prefill_first_no_reserve",
+                EngineParams {
+                    prefill_first: true,
+                    reserve_full_isl: false,
+                    // Under one block: a first chunk caches nothing, so a self-preempted prefill
+                    // re-admitted in the same pass would redo it forever and starve the decoders.
+                    max_batched_tokens: 3,
+                    ..tiny.clone()
+                },
+                t,
+            ),
+            (
+                "tiny_big_budget",
+                EngineParams {
+                    max_batched_tokens: 128,
+                    ..tiny.clone()
+                },
+                t,
+            ),
+            (
+                "tiny_prompt_seed",
+                EngineParams {
+                    output_seed: OutputSeed::Prompt,
+                    ..tiny
+                },
+                t,
+            ),
+            ("tiny_bs1", base_params(1, 12, 4, 4), (6, 6, 600)),
+            (
+                "tiny_bs1_prefill_first",
+                EngineParams {
+                    prefill_first: true,
+                    ..base_params(1, 6, 4, 4)
+                },
+                (6, 6, 600),
+            ),
+            ("tiny_bs16", base_params(16, 64, 20, 4), (36, 12, 600)),
+        ];
+        let mut all = 0u16;
+        for (name, p, shape) in &configs {
+            let mut cov = 0u16;
+            for seed in 0..300u64 {
+                cov |= run_prop(name, seed, p, *shape).1;
+            }
+            let per_cfg = COV_CACHED
+                | COV_EMPTY_PROMPT
+                | if *name == "roomy" {
+                    0
+                } else {
+                    COV_PREEMPT | COV_REMOVED
+                };
+            assert_eq!(
+                cov & per_cfg,
+                per_cfg,
+                "{name}: coverage {cov:#b} missing {per_cfg:#b}"
+            );
+            all |= cov;
+        }
+        let want = COV_REMOVED
+            | COV_CLEARED
+            | COV_CACHED
+            | COV_ABORT
+            | COV_DROP
+            | COV_ZERO_NEW
+            | COV_PREEMPT
+            | COV_EMPTY_PROMPT;
+        assert_eq!(all & want, want, "coverage {all:#b} missing {want:#b}");
+    }
+
+    #[test]
+    fn scheduler_invariants_hold_for_lone_oversized_requests_and_single_slot() {
+        let tiny = base_params(4, 8, 5, 4);
+        let configs = [
+            ("oversized_cache", tiny.clone()),
+            (
+                "oversized_cache_no_isl",
+                EngineParams {
+                    reserve_full_isl: false,
+                    ..tiny.clone()
+                },
+            ),
+            (
+                "single_slot",
+                EngineParams {
+                    max_running: 1,
+                    prefill_first: true,
+                    reserve_full_isl: false,
+                    ..tiny.clone()
+                },
+            ),
+            (
+                "oversized_no_cache",
+                EngineParams {
+                    prefix_cache: false,
+                    ..tiny.clone()
+                },
+            ),
+            (
+                "oversized_no_isl",
+                EngineParams {
+                    prefix_cache: false,
+                    reserve_full_isl: false,
+                    ..tiny
+                },
+            ),
+        ];
+        for (name, p) in &configs {
+            let mut cov = 0u16;
+            for seed in 0..300u64 {
+                cov |= run_prop(name, seed, p, (24, 10, 800)).1;
+            }
+            let want = COV_OVER_CAP
+                | (u16::from(p.max_running > 1) * COV_PREEMPT)
+                | (u16::from(p.prefix_cache) * COV_CACHED);
+            assert_eq!(
+                cov & want,
+                want,
+                "{name}: coverage {cov:#b} missing {want:#b}"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_invariants_hold_across_multiple_kv_cache_groups() {
+        let sw = |w| KvCacheGroup {
+            kind: "sliding_window".into(),
+            sliding_window: w,
+        };
+        let mamba = KvCacheGroup {
+            kind: "mamba".into(),
+            sliding_window: 0,
+        };
+        let hybrid = |bs, cap, budget, win| EngineParams {
+            kv_cache_groups: vec![sw(win), KvCacheGroup::full_attention(), mamba.clone()],
+            ..base_params(bs, cap, budget, 4)
+        };
+        let win_only = EngineParams {
+            kv_cache_groups: vec![sw(8)],
+            ..base_params(4, 20, 5, 4)
+        };
+        let configs = [
+            ("hybrid_bs4", hybrid(4, 20, 5, 8), (12, 8, 600)),
+            ("hybrid_bs1", hybrid(1, 12, 4, 4), (6, 6, 600)),
+            ("hybrid_bs16", hybrid(16, 64, 20, 8), (36, 12, 600)),
+            ("window_only", win_only, (12, 8, 600)),
+        ];
+        let want = COV_REMOVED | COV_CACHED;
+        for (name, p, shape) in &configs {
+            let mut cov = 0u16;
+            for seed in 0..200u64 {
+                cov |= run_prop(name, seed, p, *shape).1;
+            }
+            assert_eq!(
+                cov & want,
+                want,
+                "{name}: multi-group coverage {cov:#b} missing {want:#b}"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_step_is_deterministic_for_the_same_seed_and_params() {
+        let tiny = base_params(4, 20, 5, 4);
+        let sw = KvCacheGroup {
+            kind: "sliding_window".into(),
+            sliding_window: 8,
+        };
+        let configs = [
+            ("det_roomy", base_params(4, 512, 64, 8)),
+            ("det_tiny", tiny.clone()),
+            (
+                "det_prefill_first",
+                EngineParams {
+                    prefill_first: true,
+                    ..tiny.clone()
+                },
+            ),
+            (
+                "det_hybrid",
+                EngineParams {
+                    kv_cache_groups: vec![sw, KvCacheGroup::full_attention()],
+                    ..tiny
+                },
+            ),
+        ];
+        for (name, p) in &configs {
+            for seed in 0..150u64 {
+                let (a, _) = run_prop(name, seed, p, (10, 10, 600));
+                let (b, _) = run_prop(name, seed, p, (10, 10, 600));
+                assert_eq!(a, b, "{name} seed={seed}: non-deterministic trace");
+            }
         }
     }
 }

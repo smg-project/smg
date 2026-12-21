@@ -79,6 +79,7 @@ struct Linked<D> {
     link: Link,
     /// Zero where the answer stated none.
     would_refuse: i32,
+    session: u64,
     host: Option<D>,
     out: bool,
 }
@@ -348,7 +349,20 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         };
         let first = answer.decision.pick().and_then(|pick| pick.targets.first());
         if let Some((leased, target)) = answer.lease.zip(first) {
-            self.decided.decision = answer.decision;
+            let mut decision = answer.decision;
+            // Only target 0 credited cached tokens at prefill dispatch; preserve that overlap for
+            // prefill send-end accounting across the decode pick replacement.
+            let target_index = self
+                .decided
+                .lease
+                .as_ref()
+                .map(|held| held.lease.target_index);
+            if let (Some(0), Some(prev), Decision::Pick(pick)) =
+                (target_index, self.decided.decision.pick(), &mut decision)
+            {
+                pick.targets.keep_overlap(prev.overlap());
+            }
+            self.decided.decision = decision;
             self.decided.decode_session = answer.decode_session;
             self.stated = Stated::of(&leased.lease);
             (self.index, self.target) = (0, *target);
@@ -595,10 +609,31 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         matches!(self.owed, Owed::Dispatch { .. })
     }
 
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "follower"),
+        expect(
+            clippy::unused_self,
+            reason = "only a remote controller's lease carries a dispatch deadline"
+        )
+    )]
+    pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
+        #[cfg(feature = "follower")]
+        if matches!(self.arm, Arm::Link(_)) && self.owed.waits() {
+            return self.decided.lease.as_ref().map(|leased| leased.due);
+        }
+        None
+    }
+
     /// A dispatch said after the deadline ended the lease books it again only while the
     /// controller's file remembers that end (`REMEMBERED_FOR`, among its last `REMEMBERED` ends).
     pub fn dispatched(&mut self, now: Instant) {
-        self.owed = self.dispatch(self.owed, self.target.id, now);
+        if matches!(self.owed, Owed::Dispatch { .. }) {
+            self.owed = self.dispatch(self.owed, self.target.id, now);
+            if let Some(leased) = &mut self.decided.lease {
+                leased.lease.target_index = self.index;
+            }
+        }
     }
 
     /// The host sent the decode to the target it took, at `now`.
@@ -959,7 +994,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[inline(always)]
     fn told(
         link: &Link,
-        (told, encode): (proto::Decision, Option<proto::EncodePlaced>),
+        (told, encode, session): (proto::Decision, Option<proto::EncodePlaced>, u64),
         now: Instant,
         asks: wire::Asks,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
@@ -972,6 +1007,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
                     would_refuse: told.would_refuse,
+                    session,
                     host: None,
                     out: false,
                 })),
@@ -985,6 +1021,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     unread.to_string(),
                 )))
             }
+        }
+    }
+
+    pub(crate) fn session(&self) -> Option<u64> {
+        match &self.arm {
+            Arm::Link(linked) => Some(linked.session),
+            Arm::Engine { .. } => None,
         }
     }
 
@@ -1140,7 +1183,7 @@ impl DecodeAnswer {
         queued: &mut bool,
     ) -> Self {
         let told = match link.ask_cut(asked, left_out, wait, queued).await {
-            Ok((told, _)) => told,
+            Ok((told, _, _)) => told,
             Err(DecisionUnavailable::Busy(_)) => return Self::Kept(None),
             Err(
                 DecisionUnavailable::InFlight

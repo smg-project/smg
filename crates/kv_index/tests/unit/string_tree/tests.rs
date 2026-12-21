@@ -1235,6 +1235,50 @@ fn test_snapshot_bincode_round_trip() {
 }
 
 #[test]
+fn tree_snapshot_total_edge_bytes_sums_utf8_edge_lengths_across_round_trip() {
+    let tree = Tree::new();
+    tree.insert_text("hello world", "w1");
+    tree.insert_text("hello café", "w2");
+    tree.insert_text("日本語", "w1");
+    tree.insert_text("🚀✨", "w2");
+
+    // Shared prefix "hello " splits once, leaving six nodes with 20 chars and 32 UTF-8 bytes.
+    let expected_bytes =
+        "hello ".len() + "world".len() + "café".len() + "日本語".len() + "🚀✨".len();
+    assert_eq!(expected_bytes, 32);
+
+    let snapshot = tree.snapshot();
+    assert_eq!(snapshot.node_count(), 6);
+    assert_eq!(snapshot.total_edge_bytes(), expected_bytes);
+
+    let encoded = snapshot.to_bytes().expect("serialize snapshot");
+    let decoded = TreeSnapshot::from_bytes(&encoded).expect("deserialize snapshot");
+    assert_eq!(decoded, snapshot);
+    assert_eq!(decoded.total_edge_bytes(), expected_bytes);
+
+    let rebuilt = Tree::from_snapshot(&decoded);
+    let round_tripped = rebuilt.snapshot();
+    assert_eq!(round_tripped.node_count(), 6);
+    assert_eq!(round_tripped.total_edge_bytes(), expected_bytes);
+    assert_eq!(
+        rebuilt
+            .match_prefix_with_counts("hello café")
+            .matched_char_count,
+        10
+    );
+    assert_eq!(
+        rebuilt
+            .match_prefix_with_counts("日本語")
+            .matched_char_count,
+        3
+    );
+    assert_eq!(
+        rebuilt.match_prefix_with_counts("🚀✨").matched_char_count,
+        2
+    );
+}
+
+#[test]
 fn test_merge_disjoint_trees() {
     let tree1 = Tree::new();
     tree1.insert_text("Hello", "worker-1");
@@ -1584,6 +1628,7 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
         text: RwLock::new(NodeText::new("p".to_string())),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&hel))),
+        parent_ptr: AtomicUsize::new(Arc::as_ptr(&hel) as usize),
         last_tenant: RwLock::new(Some(intern_tenant("w2"))),
         path_hash: AtomicU64::new(0),
     });
@@ -3147,6 +3192,7 @@ fn path_from_root_status_distinguishes_live_detached_replaced_and_retry_exhauste
         text: RwLock::new(NodeText::new("apex".to_string())),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+        parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
         last_tenant: RwLock::new(None),
         path_hash: AtomicU64::new(0),
     });
@@ -3197,10 +3243,13 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
         text: RwLock::new(NodeText::new("al".to_string())),
         tenant_last_access_time: new_tenant_map(),
         parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+        parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
         last_tenant: RwLock::new(None),
         path_hash: AtomicU64::new(0),
     });
     *leaf.parent.write() = Some(Arc::downgrade(&split_node));
+    leaf.parent_ptr
+        .store(Arc::as_ptr(&split_node) as usize, Ordering::Release);
     *leaf.text.write() = NodeText::new("pha".to_string());
 
     tree.active_merges.fetch_add(1, Ordering::AcqRel);
@@ -3226,7 +3275,7 @@ fn attach_counted_drops_zero_row_only_when_off_root() {
         let tree = Tree::new();
         tree.insert_text("hello", "http://attach-counted-other:8000");
         let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
-        ensure_tenant_row(&tree.tenant_char_count, &tenant_key);
+        tree.tenant_char_count.insert(tenant_key.clone().into(), 0);
         let entered = AtomicBool::new(false);
 
         thread::scope(|scope| {
@@ -3286,4 +3335,127 @@ fn attach_counted_drops_zero_row_only_when_off_root() {
         }
     }
     assert!(kept, "zero row must stay when tenant is still on root");
+}
+
+#[test]
+fn root_bitset_handles_overflow_removal_eviction_and_clear() {
+    let tree = Tree::new();
+    let names: Vec<String> = (0..70)
+        .map(|i| format!("http://str-root-bitset-{i}:8000"))
+        .collect();
+    let mut overflow_idx = None;
+    for (i, name) in names.iter().enumerate() {
+        tree.insert_text(&format!("prompt-{i}"), name);
+        let key = intern_tenant(name);
+        assert!(tree.root_tenants.contains(key.slot()));
+        if key.slot() >= 64 {
+            overflow_idx = Some(i);
+        }
+    }
+    let idx = overflow_idx.expect("at least one tenant with slot >= 64");
+    let target_name = &names[idx];
+    let target_key = intern_tenant(target_name);
+    let target_id: TenantId = target_key.clone().into();
+
+    tree.remove_tenant_all(&target_id);
+    assert!(!tree.root_tenants.contains(target_key.slot()));
+    assert!(!tree.root.tenant_last_access_time.contains_key(&target_key));
+    assert!(!tree.tenant_char_count.contains_key(&target_key));
+
+    tree.match_and_insert(&format!("prompt-{idx}"), target_name);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    assert!(tree.root.tenant_last_access_time.contains_key(&target_key));
+    assert!(tree.tenant_char_count.contains_key(&target_key));
+
+    tree.evict_tenant_by_size(0);
+    assert!(tree.root.tenant_last_access_time.contains_key(&target_key));
+    assert!(tree.root_tenants.contains(target_key.slot()));
+
+    assert_eq!(tree.remove_tenant_from_node(&tree.root, &target_id), 0);
+    assert!(!tree.root_tenants.contains(target_key.slot()));
+    assert!(!tree.root.tenant_last_access_time.contains_key(&target_key));
+
+    tree.match_and_insert(&format!("prompt-{idx}"), target_name);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    assert!(tree.root.tenant_last_access_time.contains_key(&target_key));
+
+    tree.drop_count_at_zero(&target_id);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    assert!(tree.tenant_char_count.contains_key(&target_key));
+
+    tree.evict_by_tenant(&target_id, 0);
+    tree.drop_count_at_zero(&target_id);
+    assert!(!tree.root_tenants.contains(target_key.slot()));
+    assert!(!tree.tenant_char_count.contains_key(&target_key));
+
+    tree.insert_text(&format!("prompt-{idx}"), target_name);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    tree.clear();
+    assert!(!tree.root_tenants.contains(target_key.slot()));
+    tree.insert_text(&format!("prompt-{idx}"), target_name);
+    assert!(tree.root_tenants.contains(target_key.slot()));
+    assert!(tree.root.tenant_last_access_time.contains_key(&target_key));
+    assert!(tree.tenant_char_count.contains_key(&target_key));
+}
+
+#[test]
+fn node_parent_is_and_stale_parent_ptr_retries_probe() {
+    let tree = Tree::new();
+    tree.insert_text("abcdef", "stale-w");
+    let child = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    assert!(node_parent_is(&child, &tree.root));
+    assert!(!node_parent_is(&child, &child));
+
+    let fresh_key = intern_tenant("fresh-w");
+    let split_node = Arc::new(Node {
+        children: new_children_map(),
+        text: RwLock::new(NodeText::new("abc".to_string())),
+        tenant_last_access_time: new_tenant_map(),
+        parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
+        parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
+        last_tenant: RwLock::new(Some(fresh_key.clone())),
+        path_hash: AtomicU64::new(0),
+    });
+    split_node.tenant_last_access_time.insert(fresh_key, 1);
+
+    let result = thread::scope(|scope| {
+        let mut text_guard = child.text.write();
+        let reader = scope.spawn(|| tree.match_and_insert_with("abcdef", |_| Some("stale-w")));
+        while Arc::strong_count(&child) < 3 {
+            thread::yield_now();
+        }
+        split_node.children.insert('d', Arc::clone(&child));
+        *child.parent.write() = Some(Arc::downgrade(&split_node));
+        child
+            .parent_ptr
+            .store(Arc::as_ptr(&split_node) as usize, Ordering::Release);
+        *text_guard = NodeText::new("def".to_string());
+        tree.root.children.insert('a', Arc::clone(&split_node));
+        drop(text_guard);
+        reader.join().unwrap()
+    });
+    assert_eq!(result.matched_char_count, 6);
+    assert_eq!(result.tenant.as_ref(), "stale-w");
+    assert!(node_parent_is(&split_node, &tree.root));
+    assert!(node_parent_is(&child, &split_node));
+    assert!(!node_parent_is(&child, &tree.root));
+
+    let restored = Tree::from_snapshot(&tree.snapshot());
+    assert_eq!(
+        restored
+            .match_prefix_with_counts("abcdef")
+            .matched_char_count,
+        6
+    );
+    let merged = Tree::new();
+    merged.insert_text("abxy", "w1");
+    merged.merge_tree(&restored);
+    assert_eq!(
+        merged.match_prefix_with_counts("abcdef").matched_char_count,
+        6
+    );
+    assert_eq!(
+        merged.match_prefix_with_counts("abxy").matched_char_count,
+        4
+    );
 }

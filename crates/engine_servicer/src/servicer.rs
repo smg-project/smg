@@ -183,6 +183,20 @@ impl Shared {
             .unwrap_or(0)
     }
 
+    /// 0 before the engine is up or when `dp_rank` has no connected engine declaring a capacity.
+    pub(crate) fn kv_capacity_tokens_for_rank(&self, dp_rank: i32) -> i32 {
+        let Ok(rank) = u32::try_from(dp_rank) else {
+            return 0;
+        };
+        self.engine
+            .client
+            .get()
+            .and_then(|client| client.ready_response_for_rank(rank))
+            .and_then(|ready| ready.kv_cache_size_tokens)
+            .map(|tokens| i32::try_from(tokens).unwrap_or(i32::MAX))
+            .unwrap_or(0)
+    }
+
     pub(crate) fn running_window(&self, launcher: i32) -> i32 {
         if launcher > 0 {
             return launcher;

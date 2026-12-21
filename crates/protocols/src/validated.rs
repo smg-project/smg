@@ -28,15 +28,12 @@ use axum::{
 #[cfg(feature = "axum")]
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 #[cfg(feature = "axum")]
-use serde_json::{json, Value};
+use serde_json::{json, map::Entry, Map, Value};
 #[cfg(feature = "axum")]
 use validator::{Validate, ValidationError, ValidationErrors, ValidationErrorsKind};
 
 #[cfg(feature = "axum")]
-use crate::{
-    common::FIELD_PARAM,
-    strict_value::{entries_with, StrictValue},
-};
+use crate::{common::FIELD_PARAM, strict_value::StrictValue};
 
 /// A JSON extractor that automatically validates and normalizes the request body
 ///
@@ -63,6 +60,7 @@ pub struct ValueBody(pub Value);
 
 #[cfg(feature = "axum")]
 impl<'de> serde::Deserialize<'de> for ValueBody {
+    #[inline]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(BodyVisitor).map(ValueBody)
     }
@@ -72,50 +70,122 @@ impl<'de> serde::Deserialize<'de> for ValueBody {
 struct BodyVisitor;
 
 #[cfg(feature = "axum")]
+struct BodyKeySeed;
+
+#[cfg(feature = "axum")]
+impl<'de> serde::de::DeserializeSeed<'de> for BodyKeySeed {
+    type Value = String;
+
+    #[inline(never)]
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer)
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn duplicate_body_field<E: serde::de::Error>(key: &str) -> E {
+    E::custom(format_args!("duplicate field `{key}`"))
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn read_metadata_value<'de, A: MapAccess<'de>>(entries: &mut A) -> Result<Value, A::Error> {
+    entries.next_value()
+}
+
+#[cfg(feature = "axum")]
+#[inline]
+fn read_body_entry<'de, A: MapAccess<'de>>(key: &str, entries: &mut A) -> Result<Value, A::Error> {
+    if key == "metadata" {
+        read_metadata_value(entries)
+    } else {
+        entries.next_value_seed(StrictValue)
+    }
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn read_nonempty_body_map<'de, A: MapAccess<'de>>(
+    first_key: String,
+    entries: &mut A,
+) -> Result<Map<String, Value>, A::Error> {
+    let first_value = read_body_entry(&first_key, entries)?;
+    let mut fields = Map::new();
+    fields.insert(first_key, first_value);
+    while let Some(key) = entries.next_key::<String>()? {
+        let slot = match fields.entry(key) {
+            Entry::Occupied(slot) => return Err(duplicate_body_field(slot.key())),
+            Entry::Vacant(slot) => slot,
+        };
+        let value = read_body_entry(slot.key().as_str(), entries)?;
+        slot.insert(value);
+    }
+    Ok(fields)
+}
+
+#[cfg(feature = "axum")]
 impl<'de> Visitor<'de> for BodyVisitor {
     type Value = Value;
 
+    #[cold]
+    #[inline(never)]
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         StrictValue.expecting(formatter)
     }
 
+    #[inline]
     fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Value, E> {
         StrictValue.visit_bool(value)
     }
 
+    #[inline]
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
         StrictValue.visit_i64(value)
     }
 
+    #[inline]
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
         StrictValue.visit_u64(value)
     }
 
+    #[inline]
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
         StrictValue.visit_f64(value)
     }
 
+    #[inline]
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
         StrictValue.visit_str(value)
     }
 
+    #[inline]
+    fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Value, E> {
+        StrictValue.visit_str(value)
+    }
+
+    #[inline]
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Value, E> {
+        StrictValue.visit_string(value)
+    }
+
+    #[inline]
     fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
         StrictValue.visit_unit()
     }
 
+    #[inline]
     fn visit_seq<A: SeqAccess<'de>>(self, elements: A) -> Result<Value, A::Error> {
         StrictValue.visit_seq(elements)
     }
 
+    #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
-        entries_with(&mut entries, |key, entries| {
-            if key == "metadata" {
-                entries.next_value()
-            } else {
-                entries.next_value_seed(StrictValue)
-            }
-        })
-        .map(Value::Object)
+        let Some(first_key) = entries.next_key_seed(BodyKeySeed)? else {
+            return Ok(Value::Object(Map::new()));
+        };
+        read_nonempty_body_map(first_key, &mut entries).map(Value::Object)
     }
 }
 
@@ -511,14 +581,93 @@ fn length_code(error: &ValidationError) -> String {
     }
 }
 
+#[cfg(feature = "axum")]
+#[derive(Clone, Copy)]
+struct JsonHeaderCheck {
+    has_content_encoding: bool,
+    plain_json: bool,
+}
+
+#[cfg(feature = "axum")]
+const SMALL_HEADER_SCAN_LIMIT: usize = 5;
+
 /// A strict subset of what axum's extractor accepts; anything else is left to that extractor.
 #[cfg(feature = "axum")]
+#[inline]
+fn is_plain_json_content_type(value: &HeaderValue) -> bool {
+    if value.as_bytes() == b"application/json" {
+        return true;
+    }
+    has_plain_json_content_type_slow(value)
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn inspect_large_json_headers(headers: &axum::http::HeaderMap) -> JsonHeaderCheck {
+    JsonHeaderCheck {
+        has_content_encoding: headers.contains_key(CONTENT_ENCODING),
+        plain_json: headers
+            .get(CONTENT_TYPE)
+            .is_some_and(is_plain_json_content_type),
+    }
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn inspect_small_multi_json_headers(headers: &axum::http::HeaderMap) -> JsonHeaderCheck {
+    let mut content_type: Option<&HeaderValue> = None;
+    let mut has_content_encoding = false;
+    for (name, value) in headers {
+        if name == CONTENT_TYPE {
+            if content_type.is_none() {
+                content_type = Some(value);
+            }
+        } else if name == CONTENT_ENCODING {
+            has_content_encoding = true;
+        }
+    }
+    JsonHeaderCheck {
+        has_content_encoding,
+        plain_json: content_type.is_some_and(is_plain_json_content_type),
+    }
+}
+
+#[cfg(feature = "axum")]
+#[inline]
+fn json_header_check(headers: &axum::http::HeaderMap) -> JsonHeaderCheck {
+    match headers.len() {
+        1 => match headers.iter().next() {
+            Some((name, value)) if name == CONTENT_TYPE => JsonHeaderCheck {
+                has_content_encoding: false,
+                plain_json: is_plain_json_content_type(value),
+            },
+            Some((name, _)) => JsonHeaderCheck {
+                has_content_encoding: name == CONTENT_ENCODING,
+                plain_json: false,
+            },
+            None => JsonHeaderCheck {
+                has_content_encoding: false,
+                plain_json: false,
+            },
+        },
+        0 => JsonHeaderCheck {
+            has_content_encoding: false,
+            plain_json: false,
+        },
+        len if len <= SMALL_HEADER_SCAN_LIMIT => inspect_small_multi_json_headers(headers),
+        _ => inspect_large_json_headers(headers),
+    }
+}
+
+#[cfg(all(feature = "axum", test))]
 fn has_plain_json_content_type(req: &Request) -> bool {
-    let Some(value) = req
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
+    json_header_check(req.headers()).plain_json
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn has_plain_json_content_type_slow(value: &HeaderValue) -> bool {
+    let Ok(value) = value.to_str() else {
         return false;
     };
     let mut parts = value.split(';');
@@ -550,16 +699,24 @@ fn is_mime_parameter(part: &str) -> bool {
 /// body under `gzip` alone through [`gunzipped`].
 #[cfg(feature = "axum")]
 pub fn undecodable_content_encoding(req: &Request) -> Option<String> {
-    req.headers()
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .flat_map(|value| {
-            String::from_utf8_lossy(value.as_bytes())
-                .split(',')
-                .map(|coding| coding.trim().to_string())
-                .collect::<Vec<_>>()
-        })
-        .find(|encoding| !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity"))
+    if !req.headers().contains_key(CONTENT_ENCODING) {
+        return None;
+    }
+    undecodable_content_encoding_present(req)
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn undecodable_content_encoding_present(req: &Request) -> Option<String> {
+    for value in req.headers().get_all(CONTENT_ENCODING) {
+        for coding in String::from_utf8_lossy(value.as_bytes()).split(',') {
+            let coding = coding.trim();
+            if !coding.is_empty() && !coding.eq_ignore_ascii_case("identity") {
+                return Some(coding.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(feature = "axum")]
@@ -590,31 +747,24 @@ pub fn with_accept_encoding_identity(mut response: Response) -> Response {
 }
 
 #[cfg(feature = "axum")]
-fn content_codings(req: &Request) -> impl Iterator<Item = String> + '_ {
-    req.headers()
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .flat_map(|value| {
-            String::from_utf8_lossy(value.as_bytes())
-                .split(',')
-                .map(|coding| coding.trim().to_string())
-                .collect::<Vec<_>>()
-        })
-        .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
-}
-
-#[cfg(feature = "axum")]
 const MORE_THAN_ONE_CODING: &str =
     "A body under more than one Content-Encoding is not decoded: send the JSON body unencoded";
 
 #[cfg(feature = "axum")]
 fn gzip_codings(req: &Request) -> Result<usize, String> {
     let mut gzips = 0_usize;
-    for coding in content_codings(req) {
-        if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
-            return Err(content_encoding_message(&coding));
+    for value in req.headers().get_all(CONTENT_ENCODING) {
+        let decoded = String::from_utf8_lossy(value.as_bytes());
+        for coding in decoded.split(',') {
+            let coding = coding.trim();
+            if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
+                return Err(content_encoding_message(coding));
+            }
+            gzips += 1;
         }
-        gzips += 1;
     }
     Ok(gzips)
 }
@@ -841,6 +991,448 @@ fn json_rejection(err: JsonRejection) -> Response {
 }
 
 #[cfg(feature = "axum")]
+type ColdExtractFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<ValidatedJson<T>, Response>> + Send>>;
+
+#[cfg(feature = "axum")]
+type ContentTypeProbeFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), JsonRejection>> + Send>>;
+
+#[cfg(feature = "axum")]
+enum ColdState {
+    MultiFrame {
+        reader: ReadBodyBytes,
+        stock: bool,
+    },
+    Probe {
+        reader: ReadBodyBytes,
+        probe: ContentTypeProbeFuture,
+    },
+}
+
+#[cfg(feature = "axum")]
+enum ExtraState<T> {
+    PendingOne(Bytes),
+    Stock,
+    Rejection(JsonRejection),
+    UnsupportedEncoding(String),
+    Offload(ColdExtractFuture<T>),
+    Cold(Box<ColdState>),
+}
+
+#[cfg(feature = "axum")]
+struct PendingOrCold<T>(ExtraState<T>);
+
+#[cfg(feature = "axum")]
+impl<T> Drop for PendingOrCold<T> {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {}
+}
+
+#[cfg(feature = "axum")]
+struct ValidatedJsonFuture<T> {
+    body: Option<Body>,
+    extra: Option<PendingOrCold<T>>,
+}
+
+// `json_type_taken` probes an empty body and finishes in one poll in axum 0.8; any `Pending`
+// falls back to `ColdState::Probe` driven on the task's own waker.
+#[cfg(feature = "axum")]
+fn json_type_taken_sync(
+    content_type: Option<HeaderValue>,
+) -> std::task::Poll<Result<(), JsonRejection>> {
+    let mut fut = std::pin::pin!(json_type_taken(content_type));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    std::future::Future::poll(fut.as_mut(), &mut cx)
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_encoded_request<T>(req: Request, plain_json: bool) -> ValidatedJsonFuture<T>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    match gunzipped(req) {
+        Ok(decoded) if plain_json => ValidatedJsonFuture {
+            body: Some(axum::RequestExt::into_limited_body(decoded)),
+            extra: None,
+        },
+        Ok(decoded) => cold_non_plain_json::<T>(decoded),
+        Err(message) => ValidatedJsonFuture {
+            body: None,
+            extra: Some(PendingOrCold(ExtraState::UnsupportedEncoding(message))),
+        },
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_non_plain_json<T>(req: Request) -> ValidatedJsonFuture<T>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    let content_type = req.headers().get(CONTENT_TYPE).cloned();
+    match json_type_taken_sync(content_type.clone()) {
+        std::task::Poll::Ready(Ok(())) => ValidatedJsonFuture {
+            body: Some(axum::RequestExt::into_limited_body(req)),
+            extra: Some(PendingOrCold(ExtraState::Stock)),
+        },
+        std::task::Poll::Ready(Err(err)) => ValidatedJsonFuture {
+            body: None,
+            extra: Some(PendingOrCold(ExtraState::Rejection(err))),
+        },
+        std::task::Poll::Pending => ValidatedJsonFuture {
+            body: None,
+            extra: Some(PendingOrCold(ExtraState::Cold(Box::new(
+                ColdState::Probe {
+                    reader: read_body_bytes(axum::RequestExt::into_limited_body(req)),
+                    probe: Box::pin(json_type_taken(content_type)),
+                },
+            )))),
+        },
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn poll_offload<T>(
+    this: &mut ValidatedJsonFuture<T>,
+    bytes: Bytes,
+    read: fn(Bytes) -> Result<ValidatedJson<T>, Response>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>>
+where
+    T: Send + 'static,
+{
+    let mut fut: ColdExtractFuture<T> = Box::pin(read_on_pool(bytes, read));
+    match std::future::Future::poll(fut.as_mut(), cx) {
+        std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+        std::task::Poll::Pending => {
+            this.extra = Some(PendingOrCold(ExtraState::Offload(fut)));
+            std::task::Poll::Pending
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn finish_bytes<T>(
+    this: &mut ValidatedJsonFuture<T>,
+    bytes: Bytes,
+    stock_mode: bool,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+        let read: fn(Bytes) -> Result<ValidatedJson<T>, Response> =
+            if stock_mode { stock::<T> } else { typed::<T> };
+        return poll_offload(this, bytes, read, cx);
+    }
+    if stock_mode {
+        std::task::Poll::Ready(stock(bytes))
+    } else if std::any::TypeId::of::<T>()
+        == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
+        || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+    {
+        typed_poll_direct(bytes)
+    } else {
+        typed_poll(bytes)
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn park_multi<T>(
+    this: &mut ValidatedJsonFuture<T>,
+    reader: ReadBodyBytes,
+    stock: bool,
+) -> std::task::Poll<Result<Bytes, Response>> {
+    this.extra = Some(PendingOrCold(ExtraState::Cold(Box::new(
+        ColdState::MultiFrame { reader, stock },
+    ))));
+    std::task::Poll::Pending
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn poll_multi_frame_bytes<T>(
+    this: &mut ValidatedJsonFuture<T>,
+    frame: http_body::Frame<Bytes>,
+    stock_mode: bool,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, Response>> {
+    let Some(mut body) = this.body.take() else {
+        return std::task::Poll::Ready(Ok(Bytes::new()));
+    };
+    let mut first = frame.into_data().ok().filter(|data| !data.is_empty());
+    let (mut second, mut third, mut fourth, mut rest) = (None, None, None, Vec::new());
+    let mut total = first.as_ref().map_or(0, Bytes::len);
+
+    loop {
+        match http_body::Body::poll_frame(std::pin::Pin::new(&mut body), cx) {
+            std::task::Poll::Pending => {
+                if !stock_mode && second.is_none() && rest.is_empty() {
+                    if let Some(first) = first {
+                        this.body = Some(body);
+                        this.extra = Some(PendingOrCold(ExtraState::PendingOne(first)));
+                        return std::task::Poll::Pending;
+                    }
+                }
+                if third.is_some() {
+                    flatten_pending(&mut second, &mut third, &mut fourth, &mut rest);
+                }
+                let state = match (first, second) {
+                    (Some(a), Some(b)) if rest.is_empty() => ReadState::Two(a, b),
+                    (first, _) => ReadState::More { first, rest, total },
+                };
+                return park_multi(
+                    this,
+                    ReadBodyBytes {
+                        body: Some(body),
+                        state,
+                    },
+                    stock_mode,
+                );
+            }
+            std::task::Poll::Ready(Some(Ok(next))) => {
+                let done = http_body::Body::is_end_stream(&body);
+                if let Some(data) = next.into_data().ok().filter(|d| !d.is_empty()) {
+                    total = total.saturating_add(data.len());
+                    if first.is_none() {
+                        first = Some(data);
+                    } else if second.is_none() {
+                        second = Some(data);
+                    } else if third.is_none() {
+                        third = Some(data);
+                    } else if fourth.is_none() {
+                        fourth = Some(data);
+                    } else {
+                        if rest.is_empty() {
+                            rest = Vec::with_capacity(4);
+                        }
+                        rest.push(data);
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                drop(body);
+                return poll_body_err(this, err, stock_mode, cx);
+            }
+            std::task::Poll::Ready(None) => {
+                if second.is_none() && rest.is_empty() {
+                    drop(body);
+                    return std::task::Poll::Ready(Ok(first.unwrap_or_default()));
+                }
+                break;
+            }
+        }
+    }
+
+    drop(body);
+    std::task::Poll::Ready(Ok(coalesce_chunks(
+        first, second, third, fourth, rest, total,
+    )))
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn poll_body_err<T>(
+    this: &mut ValidatedJsonFuture<T>,
+    err: axum::Error,
+    stock_mode: bool,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, Response>> {
+    this.body = None;
+    let mut reader = ReadBodyBytes::empty();
+    match poll_rejection(&mut reader, err, cx) {
+        std::task::Poll::Pending => park_multi(this, reader, stock_mode),
+        std::task::Poll::Ready(Ok(bytes)) => std::task::Poll::Ready(Ok(bytes)),
+        std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(json_rejection(err))),
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn poll_extra<T>(
+    this: &mut ValidatedJsonFuture<T>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    let Some(mut extra) = this.extra.take() else {
+        return std::task::Poll::Ready(stock(Bytes::new()));
+    };
+    let state = std::mem::replace(&mut extra.0, ExtraState::Stock);
+    std::mem::forget(extra);
+    match state {
+        ExtraState::PendingOne(first) => {
+            match poll_multi_frame_bytes(this, http_body::Frame::data(first), false, cx) {
+                std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(bytes)) => finish_bytes(this, bytes, false, cx),
+                std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            }
+        }
+        ExtraState::Stock => {
+            let Some(body) = this.body.as_mut() else {
+                return finish_bytes(this, Bytes::new(), true, cx);
+            };
+            let poll = match http_body::Body::poll_frame(std::pin::Pin::new(body), cx) {
+                std::task::Poll::Pending => {
+                    this.extra = Some(PendingOrCold(ExtraState::Stock));
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(Some(Ok(frame))) if http_body::Body::is_end_stream(body) => {
+                    this.body = None;
+                    std::task::Poll::Ready(Ok(frame.into_data().unwrap_or_default()))
+                }
+                std::task::Poll::Ready(Some(Ok(frame))) => {
+                    poll_multi_frame_bytes(this, frame, true, cx)
+                }
+                std::task::Poll::Ready(Some(Err(err))) => poll_body_err(this, err, true, cx),
+                std::task::Poll::Ready(None) => {
+                    this.body = None;
+                    std::task::Poll::Ready(Ok(Bytes::new()))
+                }
+            };
+            match poll {
+                std::task::Poll::Pending => std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(bytes)) => finish_bytes(this, bytes, true, cx),
+                std::task::Poll::Ready(Err(err)) => std::task::Poll::Ready(Err(err)),
+            }
+        }
+        ExtraState::UnsupportedEncoding(message) => {
+            std::task::Poll::Ready(Err(with_accept_encoding_identity(rejection(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "json_parse_error",
+                None,
+                message,
+            ))))
+        }
+        ExtraState::Rejection(err) => std::task::Poll::Ready(Err(json_rejection(err))),
+        ExtraState::Offload(mut fut) => match std::future::Future::poll(fut.as_mut(), cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+            std::task::Poll::Pending => {
+                this.extra = Some(PendingOrCold(ExtraState::Offload(fut)));
+                std::task::Poll::Pending
+            }
+        },
+        ExtraState::Cold(mut boxed) => match &mut *boxed {
+            ColdState::MultiFrame { reader, stock } => {
+                match std::future::Future::poll(std::pin::Pin::new(reader), cx) {
+                    std::task::Poll::Pending => {
+                        this.extra = Some(PendingOrCold(ExtraState::Cold(boxed)));
+                        std::task::Poll::Pending
+                    }
+                    std::task::Poll::Ready(Ok(bytes)) => {
+                        let stock_mode = *stock;
+                        drop(boxed);
+                        finish_bytes(this, bytes, stock_mode, cx)
+                    }
+                    std::task::Poll::Ready(Err(err)) => {
+                        std::task::Poll::Ready(Err(json_rejection(err)))
+                    }
+                }
+            }
+            ColdState::Probe { probe, .. } => match std::future::Future::poll(probe.as_mut(), cx) {
+                std::task::Poll::Pending => {
+                    this.extra = Some(PendingOrCold(ExtraState::Cold(boxed)));
+                    std::task::Poll::Pending
+                }
+                std::task::Poll::Ready(Err(err)) => {
+                    std::task::Poll::Ready(Err(json_rejection(err)))
+                }
+                std::task::Poll::Ready(Ok(())) => {
+                    let ColdState::Probe { mut reader, .. } = *boxed else {
+                        return std::task::Poll::Ready(stock(Bytes::new()));
+                    };
+                    match std::future::Future::poll(std::pin::Pin::new(&mut reader), cx) {
+                        std::task::Poll::Pending => {
+                            let _ = park_multi(this, reader, true);
+                            std::task::Poll::Pending
+                        }
+                        std::task::Poll::Ready(Ok(bytes)) => finish_bytes(this, bytes, true, cx),
+                        std::task::Poll::Ready(Err(err)) => {
+                            std::task::Poll::Ready(Err(json_rejection(err)))
+                        }
+                    }
+                }
+            },
+        },
+    }
+}
+
+#[cfg(feature = "axum")]
+impl<T> std::future::Future for ValidatedJsonFuture<T>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    type Output = Result<ValidatedJson<T>, Response>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.extra.is_some() {
+            return poll_extra(this, cx);
+        }
+        let Some(body) = this.body.as_mut() else {
+            return std::task::Poll::Ready(stock(Bytes::new()));
+        };
+        let bytes = match http_body::Body::poll_frame(std::pin::Pin::new(body), cx) {
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if http_body::Body::is_end_stream(body) {
+                    this.body = None;
+                    frame.into_data().unwrap_or_default()
+                } else {
+                    match poll_multi_frame_bytes(this, frame, false, cx) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(Ok(bytes)) => bytes,
+                        std::task::Poll::Ready(Err(err)) => {
+                            return std::task::Poll::Ready(Err(err));
+                        }
+                    }
+                }
+            }
+            std::task::Poll::Ready(Some(Err(err))) => match poll_body_err(this, err, false, cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Ok(bytes)) => bytes,
+                std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
+            },
+            std::task::Poll::Ready(None) => {
+                this.body = None;
+                Bytes::new()
+            }
+        };
+        if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+            return poll_offload(this, bytes, typed::<T>, cx);
+        }
+        if std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
+            || std::any::TypeId::of::<T>()
+                == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        {
+            return typed_poll_direct(bytes);
+        }
+        typed_poll(bytes)
+    }
+}
+
+#[cfg(feature = "axum")]
 impl<S, T> FromRequest<S> for ValidatedJson<T>
 where
     T: DeserializeOwned + Validate + Normalizable + Send + 'static,
@@ -848,48 +1440,23 @@ where
 {
     type Rejection = Response;
 
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "an async fn keeps a by-value argument twice in its state machine (the captured argument and the rebound local); the async move block holds each once"
-    )]
+    // Header checks and `into_limited_body` run before the future is built so `req`
+    // and cold paths stay out of `ValidatedJsonFuture`.
+    #[inline(always)]
     fn from_request(
-        mut req: Request,
+        req: Request,
         _state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        async move {
-            if undecodable_content_encoding(&req).is_some() {
-                req = gunzipped(req).map_err(|message| {
-                    with_accept_encoding_identity(rejection(
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "json_parse_error",
-                        None,
-                        message,
-                    ))
-                })?;
+        let check = json_header_check(req.headers());
+        if check.has_content_encoding && undecodable_content_encoding_present(&req).is_some() {
+            cold_encoded_request::<T>(req, check.plain_json)
+        } else if check.plain_json {
+            ValidatedJsonFuture {
+                body: Some(axum::RequestExt::into_limited_body(req)),
+                extra: None,
             }
-            // Parsed once directly; axum's extractor parses again only on failure, so the rejection
-            // names the failing field's path.
-            let data = if has_plain_json_content_type(&req) {
-                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
-                    .await
-                    .map_err(json_rejection)?;
-                if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
-                    return read_on_pool(bytes, typed::<T>).await;
-                }
-                typed(&bytes)?
-            } else {
-                Box::pin(json_type_taken(req.headers().get(CONTENT_TYPE).cloned()))
-                    .await
-                    .map_err(json_rejection)?;
-                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
-                    .await
-                    .map_err(json_rejection)?;
-                if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
-                    return read_on_pool(bytes, stock::<T>).await;
-                }
-                stock(&bytes)?
-            };
-            checked(data)
+        } else {
+            cold_non_plain_json::<T>(req)
         }
     }
 }
@@ -922,57 +1489,369 @@ async fn body_error_rejection(err: axum::Error) -> Result<Bytes, JsonRejection> 
         .map_err(JsonRejection::from)
 }
 
-/// Callers convert with `axum::RequestExt::into_limited_body` before awaiting, so the extractor
-/// future holds no second `Request`.
 #[cfg(feature = "axum")]
-async fn read_body_bytes(mut body: Body) -> Result<Bytes, JsonRejection> {
-    let mut first: Option<Bytes> = None;
-    let mut rest: Vec<Bytes> = Vec::new();
-    let mut total: usize = 0;
+type BodyErrorRejectionFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Bytes, JsonRejection>> + Send>>;
 
-    let read = std::future::poll_fn(|cx| loop {
-        match std::task::ready!(http_body::Body::poll_frame(
-            std::pin::Pin::new(&mut body),
-            cx
-        )) {
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    total = total.saturating_add(data.len());
-                    if first.is_none() {
-                        first = Some(data);
-                    } else {
-                        rest.push(data);
-                    }
-                }
-            }
-            Some(Err(err)) => return std::task::Poll::Ready(Err(err)),
-            None => return std::task::Poll::Ready(Ok(())),
+#[cfg(feature = "axum")]
+#[cold]
+fn poll_rejection(
+    this: &mut ReadBodyBytes,
+    err: axum::Error,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, JsonRejection>> {
+    this.body = None;
+    let mut fut: BodyErrorRejectionFuture = Box::pin(body_error_rejection(err));
+    match std::future::Future::poll(fut.as_mut(), cx) {
+        std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+        std::task::Poll::Pending => {
+            this.state = ReadState::Rejecting(fut);
+            std::task::Poll::Pending
         }
-    })
-    .await;
-    // Dropped where axum's `collect` dropped it: the gateway counts upload
-    // wait until the body is dropped, and the copy below is its own work.
-    drop(body);
-
-    if let Err(err) = read {
-        return Box::pin(body_error_rejection(err)).await;
     }
+}
 
-    if rest.is_empty() {
-        return Ok(first.unwrap_or_default());
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn coalesce_chunks(
+    first: Option<Bytes>,
+    second: Option<Bytes>,
+    third: Option<Bytes>,
+    fourth: Option<Bytes>,
+    rest: Vec<Bytes>,
+    total: usize,
+) -> Bytes {
+    let Some(first) = first else {
+        return Bytes::new();
+    };
+    if second.is_none() && rest.is_empty() {
+        return first;
     }
-
     let mut buf = bytes::BytesMut::with_capacity(total);
-    if let Some(chunk) = first {
+    buf.extend_from_slice(&first);
+    if let Some(chunk) = second {
+        buf.extend_from_slice(&chunk);
+    }
+    if let Some(chunk) = third {
+        buf.extend_from_slice(&chunk);
+    }
+    if let Some(chunk) = fourth {
         buf.extend_from_slice(&chunk);
     }
     for chunk in rest {
         buf.extend_from_slice(&chunk);
     }
-    Ok(buf.freeze())
+    buf.freeze()
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn flatten_pending(
+    second: &mut Option<Bytes>,
+    third: &mut Option<Bytes>,
+    fourth: &mut Option<Bytes>,
+    rest: &mut Vec<Bytes>,
+) {
+    if !rest.is_empty() {
+        if let (Some(s), Some(t)) = (second.take(), third.take()) {
+            if let Some(u) = fourth.take() {
+                rest.splice(0..0, [s, t, u]);
+            } else {
+                rest.splice(0..0, [s, t]);
+            }
+        }
+    } else if let Some(t) = third.take() {
+        *rest = Vec::with_capacity(4);
+        if let Some(s) = second.take() {
+            rest.push(s);
+        }
+        rest.push(t);
+        if let Some(u) = fourth.take() {
+            rest.push(u);
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn continue_after_first(
+    this: &mut ReadBodyBytes,
+    frame: http_body::Frame<Bytes>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, JsonRejection>> {
+    let Some(body) = this.body.as_mut() else {
+        return std::task::Poll::Ready(Ok(Bytes::new()));
+    };
+    let mut first = frame.into_data().ok().filter(|data| !data.is_empty());
+    let (mut second, mut third, mut fourth, mut rest) = (None, None, None, Vec::new());
+    let mut total = first.as_ref().map_or(0, Bytes::len);
+
+    loop {
+        match http_body::Body::poll_frame(std::pin::Pin::new(&mut *body), cx) {
+            std::task::Poll::Pending => {
+                if third.is_some() {
+                    flatten_pending(&mut second, &mut third, &mut fourth, &mut rest);
+                }
+                this.state = match (first, second) {
+                    (Some(a), Some(b)) if rest.is_empty() => ReadState::Two(a, b),
+                    (first, _) => ReadState::More { first, rest, total },
+                };
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Some(Ok(next))) => {
+                let done = http_body::Body::is_end_stream(&*body);
+                if let Ok(data) = next.into_data() {
+                    if !data.is_empty() {
+                        total = total.saturating_add(data.len());
+                        if first.is_none() {
+                            first = Some(data);
+                        } else if second.is_none() {
+                            second = Some(data);
+                        } else if third.is_none() {
+                            third = Some(data);
+                        } else if fourth.is_none() {
+                            fourth = Some(data);
+                        } else {
+                            if rest.is_empty() {
+                                rest = Vec::with_capacity(4);
+                            }
+                            rest.push(data);
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            std::task::Poll::Ready(Some(Err(err))) => return poll_rejection(this, err, cx),
+            std::task::Poll::Ready(None) => break,
+        }
+    }
+
+    // Dropped where axum's `collect` dropped it: the gateway counts upload
+    // wait until the body is dropped, and the copy below is its own work.
+    this.body = None;
+    std::task::Poll::Ready(Ok(coalesce_chunks(
+        first, second, third, fourth, rest, total,
+    )))
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn poll_resumed(
+    this: &mut ReadBodyBytes,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, JsonRejection>> {
+    let (first, second, third, rest, total) = match &mut this.state {
+        ReadState::Two(_, _) => {
+            let Some(body) = this.body.as_mut() else {
+                return std::task::Poll::Ready(Ok(Bytes::new()));
+            };
+            let (mut third, mut rest, mut extra) = (None, Vec::new(), 0usize);
+            loop {
+                match http_body::Body::poll_frame(std::pin::Pin::new(&mut *body), cx) {
+                    std::task::Poll::Pending => {
+                        if let Some(t) = third {
+                            if let ReadState::Two(first, second) =
+                                std::mem::replace(&mut this.state, ReadState::First)
+                            {
+                                let total = first
+                                    .len()
+                                    .saturating_add(second.len())
+                                    .saturating_add(extra);
+                                if rest.is_empty() {
+                                    rest = Vec::with_capacity(4);
+                                    rest.extend([second, t]);
+                                } else {
+                                    rest.splice(0..0, [second, t]);
+                                }
+                                this.state = ReadState::More {
+                                    first: Some(first),
+                                    rest,
+                                    total,
+                                };
+                            }
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                    std::task::Poll::Ready(Some(Ok(frame))) => {
+                        let done = http_body::Body::is_end_stream(&*body);
+                        if let Ok(data) = frame.into_data() {
+                            if !data.is_empty() {
+                                extra = extra.saturating_add(data.len());
+                                if third.is_none() {
+                                    third = Some(data);
+                                } else {
+                                    if rest.is_empty() {
+                                        rest = Vec::with_capacity(4);
+                                    }
+                                    rest.push(data);
+                                }
+                            }
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                    std::task::Poll::Ready(Some(Err(err))) => {
+                        this.state = ReadState::First;
+                        return poll_rejection(this, err, cx);
+                    }
+                    std::task::Poll::Ready(None) => break,
+                }
+            }
+            let ReadState::Two(first, second) =
+                std::mem::replace(&mut this.state, ReadState::First)
+            else {
+                return std::task::Poll::Ready(Ok(Bytes::new()));
+            };
+            let total = first
+                .len()
+                .saturating_add(second.len())
+                .saturating_add(extra);
+            (Some(first), Some(second), third, rest, total)
+        }
+        ReadState::More { first, rest, total } => {
+            let Some(body) = this.body.as_mut() else {
+                return std::task::Poll::Ready(Ok(Bytes::new()));
+            };
+            let (mut second, mut third) = (None, None);
+            loop {
+                match http_body::Body::poll_frame(std::pin::Pin::new(&mut *body), cx) {
+                    std::task::Poll::Pending => {
+                        if third.is_some() {
+                            flatten_pending(&mut second, &mut third, &mut None, rest);
+                        }
+                        if let Some(b) = second.filter(|_| rest.is_empty()) {
+                            if let Some(a) = first.take() {
+                                this.state = ReadState::Two(a, b);
+                            }
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                    std::task::Poll::Ready(Some(Ok(frame))) => {
+                        let done = http_body::Body::is_end_stream(&*body);
+                        if let Ok(data) = frame.into_data() {
+                            if !data.is_empty() {
+                                *total = total.saturating_add(data.len());
+                                if first.is_none() {
+                                    *first = Some(data);
+                                } else if !rest.is_empty() {
+                                    rest.push(data);
+                                } else if second.is_none() {
+                                    second = Some(data);
+                                } else if third.is_none() {
+                                    third = Some(data);
+                                } else {
+                                    *rest = Vec::with_capacity(4);
+                                    rest.push(data);
+                                }
+                            }
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                    std::task::Poll::Ready(Some(Err(err))) => {
+                        this.state = ReadState::First;
+                        return poll_rejection(this, err, cx);
+                    }
+                    std::task::Poll::Ready(None) => break,
+                }
+            }
+            let ReadState::More { first, rest, total } =
+                std::mem::replace(&mut this.state, ReadState::First)
+            else {
+                return std::task::Poll::Ready(Ok(Bytes::new()));
+            };
+            (first, second, third, rest, total)
+        }
+        ReadState::Rejecting(fut) => match std::future::Future::poll(fut.as_mut(), cx) {
+            std::task::Poll::Ready(res) => {
+                this.state = ReadState::First;
+                return std::task::Poll::Ready(res);
+            }
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        },
+        ReadState::First => return std::task::Poll::Ready(Ok(Bytes::new())),
+    };
+    this.body = None;
+    std::task::Poll::Ready(Ok(coalesce_chunks(first, second, third, None, rest, total)))
+}
+
+#[cfg(feature = "axum")]
+enum ReadState {
+    First,
+    Two(Bytes, Bytes),
+    More {
+        first: Option<Bytes>,
+        rest: Vec<Bytes>,
+        total: usize,
+    },
+    Rejecting(BodyErrorRejectionFuture),
+}
+
+/// Hand-written future behind [`read_body_bytes`].
+#[cfg(feature = "axum")]
+struct ReadBodyBytes {
+    body: Option<Body>,
+    state: ReadState,
+}
+
+#[cfg(feature = "axum")]
+impl ReadBodyBytes {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            body: None,
+            state: ReadState::First,
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+impl std::future::Future for ReadBodyBytes {
+    type Output = Result<Bytes, JsonRejection>;
+
+    #[inline(always)]
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        if !matches!(this.state, ReadState::First) {
+            return poll_resumed(this, cx);
+        }
+        let Some(body) = this.body.as_mut() else {
+            return std::task::Poll::Ready(Ok(Bytes::new()));
+        };
+        match http_body::Body::poll_frame(std::pin::Pin::new(body), cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if http_body::Body::is_end_stream(body) {
+                    this.body = None;
+                    return std::task::Poll::Ready(Ok(frame.into_data().unwrap_or_default()));
+                }
+                continue_after_first(this, frame, cx)
+            }
+            std::task::Poll::Ready(Some(Err(err))) => poll_rejection(this, err, cx),
+            std::task::Poll::Ready(None) => {
+                this.body = None;
+                std::task::Poll::Ready(Ok(Bytes::new()))
+            }
+        }
+    }
+}
+
+/// Callers convert with `axum::RequestExt::into_limited_body` before awaiting, so the extractor
+/// future holds no second `Request`.
+#[cfg(feature = "axum")]
+#[inline]
+fn read_body_bytes(body: Body) -> ReadBodyBytes {
+    ReadBodyBytes {
+        body: Some(body),
+        state: ReadState::First,
+    }
 }
 
 #[cfg(feature = "axum")]
@@ -990,16 +1869,159 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
 }
 
 #[cfg(feature = "axum")]
-fn typed<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, Response> {
-    let direct = std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|text| crate::kind_read::direct::<T, _>(|| serde_json::from_str::<T>(text)).ok());
-    match direct {
-        Some(data) => Ok(data),
-        None => Json::<T>::from_bytes(bytes)
-            .map(|Json(data)| data)
-            .map_err(json_rejection),
+#[inline(always)]
+fn try_fill_poll_in_place<T, W, D>(
+    bytes: Bytes,
+    slot: &mut std::task::Poll<Result<ValidatedJson<T>, Response>>,
+    wire_default: W,
+    deserialize_into: D,
+) -> Result<(), Bytes>
+where
+    T: DeserializeOwned + Validate + Normalizable + 'static,
+    W: FnOnce() -> T,
+    D: FnOnce(
+        &mut T,
+        &mut serde_json::Deserializer<serde_json::de::StrRead<'_>>,
+    ) -> Result<(), serde_json::Error>,
+{
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        *slot = std::task::Poll::Ready(Ok(ValidatedJson(wire_default())));
+        if let std::task::Poll::Ready(Ok(ValidatedJson(data))) = slot {
+            let mut de = serde_json::Deserializer::from_str(text);
+            let guard = crate::kind_read::enter_direct::<T>();
+            let parsed = deserialize_into(data, &mut de);
+            drop(guard);
+            if parsed.is_ok() && de.end().is_ok() {
+                drop(de);
+                drop(bytes);
+                if let Err(err) = check(data) {
+                    *slot = std::task::Poll::Ready(Err(err));
+                }
+                return Ok(());
+            }
+        }
+        *slot = std::task::Poll::Pending;
     }
+    Err(bytes)
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn poll_stock_ready<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    std::task::Poll::Ready(stock(bytes))
+}
+
+/// In-place `Poll::Ready` fill path for request types exposing `wire_default` and
+/// `deserialize_into`, eliminating intermediate `Result<T, serde_json::Error>` struct copies.
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    let mut out: std::task::Poll<Result<ValidatedJson<T>, Response>> = std::task::Poll::Pending;
+    if let Some(chat_out) = (&mut out as &mut dyn std::any::Any).downcast_mut::<std::task::Poll<
+        Result<ValidatedJson<crate::chat::ChatCompletionRequest>, Response>,
+    >>() {
+        return match try_fill_poll_in_place(
+            bytes,
+            chat_out,
+            crate::chat::ChatCompletionRequest::wire_default,
+            |req, de| req.deserialize_into(de),
+        ) {
+            Ok(()) => out,
+            Err(bytes) => poll_stock_ready(bytes),
+        };
+    }
+    if let Some(gen_out) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<std::task::Poll<Result<ValidatedJson<crate::generate::GenerateRequest>, Response>>>(
+        )
+    {
+        return match try_fill_poll_in_place(
+            bytes,
+            gen_out,
+            crate::generate::GenerateRequest::wire_default,
+            |req, de| req.deserialize_into(de),
+        ) {
+            Ok(()) => out,
+            Err(bytes) => poll_stock_ready(bytes),
+        };
+    }
+    poll_stock_ready(bytes)
+}
+
+/// Plain-JSON body parsed, normalized, and validated in place (`#[inline(always)]`,
+/// `&mut parsed`, and `check(&mut T)` copy `T` straight from `parsed` into `Poll::Ready`).
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn typed_poll<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let guard = crate::kind_read::enter_direct::<T>();
+        let mut parsed = T::deserialize(&mut de);
+        drop(guard);
+        if let Ok(data) = &mut parsed {
+            if de.end().is_ok() {
+                // Drop de's scratch and this reader's Bytes handle before check.
+                drop(de);
+                drop(bytes);
+                if let Err(err) = check(data) {
+                    return std::task::Poll::Ready(Err(err));
+                }
+                return match parsed {
+                    Ok(data) => std::task::Poll::Ready(Ok(ValidatedJson(data))),
+                    Err(err) => std::task::Poll::Ready(Err(json_parse_rejection(&err))),
+                };
+            }
+        }
+    }
+    // Parsed once directly; axum's extractor parses again only on failure, so the rejection
+    // names the failing field's path.
+    std::task::Poll::Ready(stock(bytes))
+}
+
+#[cfg(feature = "axum")]
+fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> Result<ValidatedJson<T>, Response> {
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let guard = crate::kind_read::enter_direct::<T>();
+        let mut parsed = T::deserialize(&mut de);
+        drop(guard);
+        if let Ok(data) = &mut parsed {
+            if de.end().is_ok() {
+                // Drop de's scratch and this reader's Bytes handle before check.
+                drop(de);
+                drop(bytes);
+                check(data)?;
+                return match parsed {
+                    Ok(data) => Ok(ValidatedJson(data)),
+                    Err(err) => Err(json_parse_rejection(&err)),
+                };
+            }
+        }
+    }
+    // Parsed once directly; axum's extractor parses again only on failure, so the rejection
+    // names the failing field's path.
+    stock(bytes)
+}
+
+/// Serves only the unreachable `Err` arm after `if let Ok(data) = &mut parsed` in
+/// `typed`/`typed_poll` (`check` only borrows the payload).
+#[cfg(feature = "axum")]
+#[cold]
+fn json_parse_rejection(err: &serde_json::Error) -> Response {
+    rejection(
+        StatusCode::BAD_REQUEST,
+        "invalid_json",
+        None,
+        format!("JSON syntax error: {err}"),
+    )
 }
 
 /// Axum's extractor decides by this header alone before it reads a body, so the probe needs no
@@ -1017,27 +2039,42 @@ async fn json_type_taken(content_type: Option<HeaderValue>) -> Result<(), JsonRe
 }
 
 #[cfg(feature = "axum")]
-fn stock<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Response> {
-    Json::<T>::from_bytes(bytes)
+fn stock<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> Result<ValidatedJson<T>, Response> {
+    let mut data = Json::<T>::from_bytes(&bytes)
         .map(|Json(data)| data)
-        .map_err(json_rejection)
+        .map_err(json_rejection)?;
+    drop(bytes);
+    check(&mut data)?;
+    Ok(ValidatedJson(data))
 }
 
 #[cfg(feature = "axum")]
-fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, Response> {
-    data.normalize();
+#[cold]
+fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
+    let (param, code) = first_violation(validation_errors);
+    rejection(
+        StatusCode::BAD_REQUEST,
+        &code,
+        param,
+        message_of(validation_errors),
+    )
+}
 
-    data.validate().map_err(|validation_errors| {
-        let (param, code) = first_violation(&validation_errors);
-        rejection(
-            StatusCode::BAD_REQUEST,
-            &code,
-            param,
-            message_of(&validation_errors),
-        )
-    })?;
+#[cfg(feature = "axum")]
+#[inline]
+fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
+    let validated = if let Some(chat) =
+        (data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
+    {
+        chat.normalize_and_validate()
+    } else {
+        data.normalize();
+        data.validate()
+    };
 
-    Ok(ValidatedJson(data))
+    validated.map_err(|validation_errors| validation_rejection(&validation_errors))
 }
 
 /// The permit rides in the job, so a dropped request still counts its running parse; a job the pool
@@ -1045,10 +2082,10 @@ fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, 
 #[cfg(feature = "axum")]
 async fn read_on_pool<T>(
     bytes: Bytes,
-    parse: fn(&[u8]) -> Result<T, Response>,
+    read: fn(Bytes) -> Result<ValidatedJson<T>, Response>,
 ) -> Result<ValidatedJson<T>, Response>
 where
-    T: Validate + Normalizable + Send + 'static,
+    T: Send + 'static,
 {
     // The semaphore is never closed, so a permit is always handed.
     let permit = parse_permits().acquire().await.ok();
@@ -1057,13 +2094,13 @@ where
     let job = tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
         let _permit = permit;
-        parse(&shared).and_then(checked)
+        read(shared)
     });
     match job.await {
-        Ok(read) => read,
+        Ok(answer) => answer,
         Err(failed) => match failed.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => parse(&bytes).and_then(checked),
+            Err(_) => read(bytes),
         },
     }
 }
@@ -1198,10 +2235,24 @@ mod tests {
             request(),
             &(),
         ));
+        let value_fut = size_of_val(&ValidatedJson::<ValueBody>::from_request(request(), &()));
         let axums = size_of_val(&Json::<ChatCompletionRequest>::from_request(request(), &()));
+        assert_eq!(
+            ours, value_fut,
+            "manual future should not grow with T (chat={ours}, value={value_fut})"
+        );
         assert!(
             ours < axums,
             "the extractor future holds {ours} bytes, the axum Json future {axums}"
+        );
+        assert!(
+            ours < size_of::<ChatCompletionRequest>(),
+            "manual future holds {ours} bytes, ChatCompletionRequest holds {}",
+            size_of::<ChatCompletionRequest>()
+        );
+        assert!(
+            ours <= 184,
+            "ValidatedJson::from_request future grew past 184 bytes: {ours}"
         );
     }
 
@@ -1389,6 +2440,352 @@ mod tests {
         }
     }
 
+    /// Refuses trailing bytes (400 `invalid_json`, `param: null`), accepts
+    /// trailing whitespace, and validates non-UTF-8 fallback bodies.
+    #[tokio::test]
+    async fn typed_refuses_trailing_bytes_and_validates_utf8_fallback() {
+        for trailing in [
+            r#"{"value":0.5,"name":"x"} {}"#,
+            r#"{"value":0.5,"name":"x"} x"#,
+        ] {
+            let (status, body) = extract("application/json", trailing)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{trailing}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_json", "{trailing}: {body}");
+            assert_eq!(
+                body["error"].get("param"),
+                Some(&Value::Null),
+                "{trailing}: {body}"
+            );
+            assert!(
+                body["error"]["message"].as_str().is_some_and(|msg| {
+                    msg.starts_with("JSON syntax error: ") && msg.contains("trailing characters")
+                }),
+                "{trailing}: {body}"
+            );
+        }
+        assert!(
+            extract("application/json", "{\"value\":0.5,\"name\":\"x\"} \n\t")
+                .await
+                .is_ok()
+        );
+
+        let chat_trailing = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]} {}"#;
+        let (status, body) = rejected::<ChatCompletionRequest>(chat_trailing).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_json", "{body}");
+        assert_eq!(body["error"].get("param"), Some(&Value::Null), "{body}");
+        assert!(
+            body["error"]["message"].as_str().is_some_and(|msg| {
+                msg.starts_with("JSON syntax error: ") && msg.contains("trailing characters")
+            }),
+            "{body}"
+        );
+
+        let chat_whitespace =
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]} \n\t";
+        let (status, body) = rejected::<ChatCompletionRequest>(chat_whitespace).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let utf8_invalid = b"{\"value\":1.5,\"name\":\"x\",\"extra\":\"\xff\"}";
+        for content_type in ["application/json", "application/vnd.api+json"] {
+            let (status, body) = extract(content_type, utf8_invalid)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{content_type}: {body}");
+            assert_eq!(
+                body["error"]["code"], "decimal_above_max_value",
+                "{content_type}: {body}"
+            );
+        }
+    }
+
+    /// Plain JSON content-type detection handles the exact lowercase fast path,
+    /// mixed case, well-formed parameters, malformed or non-UTF-8 headers, and
+    /// duplicate headers (first value wins, matching axum's extractor).
+    #[tokio::test]
+    async fn has_plain_json_content_type_matches_fast_and_fallback_header_cases() {
+        for (headers, expect_plain) in [
+            (&[][..], false),
+            (&[b"application/json".as_slice()][..], true),
+            (&[b"Application/JSON".as_slice()][..], true),
+            (&[b"APPLICATION/JSON".as_slice()][..], true),
+            (&[b"application/json; charset=utf-8".as_slice()][..], true),
+            (&[b"application/json;charset=utf-8".as_slice()][..], true),
+            (
+                &[b"Application/JSON; charset=\"utf-8\"".as_slice()][..],
+                true,
+            ),
+            (&[b"application/json ".as_slice()][..], false),
+            (&[b"application/json; charset".as_slice()][..], false),
+            (&[b"application/vnd.api+json".as_slice()][..], false),
+            (&[b"text/plain".as_slice()][..], false),
+            (&[b"application/json\xff".as_slice()][..], false),
+            (
+                &[b"application/json".as_slice(), b"text/plain".as_slice()][..],
+                true,
+            ),
+            (
+                &[b"text/plain".as_slice(), b"application/json".as_slice()][..],
+                false,
+            ),
+        ] {
+            let mut request = Request::builder().method("POST").uri("/");
+            for raw in headers {
+                let Ok(value) = HeaderValue::from_bytes(raw) else {
+                    panic!("test header bytes must build a HeaderValue: {raw:?}");
+                };
+                request = request.header(CONTENT_TYPE, value);
+            }
+            let request = request.body(Body::empty()).unwrap_or_default();
+            assert_eq!(
+                has_plain_json_content_type(&request),
+                expect_plain,
+                "{headers:?}"
+            );
+        }
+
+        let good = r#"{"value":0.5,"name":"x"}"#;
+        let dup_json_first = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, "text/plain")
+            .body(Body::from(good))
+            .unwrap_or_default();
+        assert!(extracted(dup_json_first).await.is_ok());
+
+        let dup_plain_first = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "text/plain")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(good))
+            .unwrap_or_default();
+        let (status, body) = extracted(dup_plain_first).await.err().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("Missing Content-Type"), "{body}");
+
+        let Ok(non_utf8) = HeaderValue::from_bytes(b"application/json\xff") else {
+            panic!("obs-text byte is valid in HeaderValue");
+        };
+        let bad_utf8 = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, non_utf8)
+            .body(Body::from(good))
+            .unwrap_or_default();
+        let (status, body) = extracted(bad_utf8).await.err().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("Missing Content-Type"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn small_and_large_header_map_paths_match_content_type_and_encoding_parity() {
+        use std::io::Write;
+
+        use flate2::{write::GzEncoder, Compression};
+
+        let good = r#"{"value":0.5,"name":"x"}"#;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(good.as_bytes()).expect("gzip write");
+        let gz = enc.finish().expect("gzip finish");
+
+        let with_extras = |n: usize| {
+            (0..n).fold(Request::builder().method("POST").uri("/"), |b, i| {
+                b.header(format!("x-extra-{i}"), "v")
+            })
+        };
+
+        for extra_headers in [0, 3, 4, 5, 11, 63] {
+            let no_ct = with_extras(extra_headers)
+                .body(Body::from(good))
+                .expect("no_ct request");
+            let (status, body) = extracted(no_ct).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "no_ct extra={extra_headers}"
+            );
+            assert!(
+                body.to_string().contains("Missing Content-Type"),
+                "no_ct extra={extra_headers}: {body}"
+            );
+
+            let gz_no_ct = with_extras(extra_headers)
+                .header(CONTENT_ENCODING, "gzip")
+                .body(Body::from(gz.clone()))
+                .expect("gz_no_ct request");
+            assert!(
+                !has_plain_json_content_type(&gz_no_ct),
+                "gz_no_ct plain extra={extra_headers}"
+            );
+            let (status, body) = extracted(gz_no_ct).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "gz_no_ct extra={extra_headers}"
+            );
+            assert!(
+                body.to_string().contains("Missing Content-Type"),
+                "gz_no_ct extra={extra_headers}: {body}"
+            );
+
+            let ok_req = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(good))
+                .expect("ok request");
+            assert!(
+                has_plain_json_content_type(&ok_req),
+                "plain extra={extra_headers}"
+            );
+            assert!(extracted(ok_req).await.is_ok(), "extra={extra_headers}");
+
+            let dup_ok = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Body::from(good))
+                .expect("dup_ok request");
+            assert!(
+                has_plain_json_content_type(&dup_ok),
+                "dup_ok plain extra={extra_headers}"
+            );
+            assert!(
+                extracted(dup_ok).await.is_ok(),
+                "dup_ok extra={extra_headers}"
+            );
+
+            let dup_bad = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "text/plain")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(good))
+                .expect("dup_bad request");
+            assert!(
+                !has_plain_json_content_type(&dup_bad),
+                "dup_bad plain extra={extra_headers}"
+            );
+            let (status, _) = extracted(dup_bad).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "dup_bad extra={extra_headers}"
+            );
+
+            let gz_req = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "Application/JSON; charset=\"utf-8\"")
+                .header(CONTENT_ENCODING, "gzip")
+                .body(Body::from(gz.clone()))
+                .expect("gz request");
+            assert!(
+                has_plain_json_content_type(&gz_req),
+                "gzip plain extra={extra_headers}"
+            );
+            assert!(
+                extracted(gz_req).await.is_ok(),
+                "gzip extra={extra_headers}"
+            );
+
+            let br_req = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "text/plain")
+                .header(CONTENT_ENCODING, "identity")
+                .header(CONTENT_ENCODING, "br")
+                .body(Body::from(good))
+                .expect("br request");
+            let (status, _) = extracted(br_req).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "br extra={extra_headers}"
+            );
+        }
+
+        let mut many_vals = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json");
+        for _ in 0..10 {
+            many_vals = many_vals.header("x-dup", "v");
+        }
+        let many_vals = many_vals.body(Body::from(good)).expect("many_vals request");
+        assert!(has_plain_json_content_type(&many_vals));
+        assert!(extracted(many_vals).await.is_ok());
+    }
+
+    /// `undecodable_content_encoding` returns `None` when absent, empty, or
+    /// `identity`-only, and returns the first non-identity coding across
+    /// comma-separated lists, repeated headers, and non-UTF-8 obs-text bytes.
+    #[tokio::test]
+    async fn undecodable_content_encoding_reads_absent_identity_multi_header_and_obs_text() {
+        for (headers, expected) in [
+            (&[][..], None),
+            (&[b"".as_slice()][..], None),
+            (&[b" , \t , ".as_slice()][..], None),
+            (&[b"identity".as_slice()][..], None),
+            (&[b"Identity , identity".as_slice()][..], None),
+            (&[b"identity".as_slice(), b"IDENTITY".as_slice()][..], None),
+            (&[b"gzip".as_slice()][..], Some("gzip")),
+            (&[b"identity".as_slice(), b"br".as_slice()][..], Some("br")),
+            (&[b"identity, br".as_slice()][..], Some("br")),
+            (
+                &[b"x-gzip".as_slice(), b"deflate, br".as_slice()][..],
+                Some("x-gzip"),
+            ),
+            (
+                &[b" , identity , deflate , br".as_slice()][..],
+                Some("deflate"),
+            ),
+            (&[b"\xff".as_slice()][..], Some("\u{FFFD}")),
+            (&[b"identity, \x80br".as_slice()][..], Some("\u{FFFD}br")),
+        ] {
+            let mut request = Request::builder().method("POST").uri("/");
+            for raw in headers {
+                let Ok(value) = HeaderValue::from_bytes(raw) else {
+                    panic!("test encoding bytes must build a HeaderValue: {raw:?}");
+                };
+                request = request.header(CONTENT_ENCODING, value);
+            }
+            let request = request.body(Body::empty()).unwrap_or_default();
+            assert_eq!(
+                undecodable_content_encoding(&request).as_deref(),
+                expected,
+                "{headers:?}"
+            );
+        }
+
+        let Ok(obs_text) = HeaderValue::from_bytes(b"identity, \x80br") else {
+            panic!("obs-text byte is valid in HeaderValue");
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, obs_text)
+            .body(Body::from(r#"{"value":0.5,"name":"x"}"#))
+            .unwrap_or_default();
+        let Err(response) = ValidatedJson::<BodyRequest>::from_request(req, &()).await else {
+            panic!("obs-text content-encoding must be refused with 415");
+        };
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            response
+                .headers()
+                .get(ACCEPT_ENCODING)
+                .map(HeaderValue::as_bytes),
+            Some(&b"identity"[..])
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(
+            body["error"]["message"].as_str(),
+            Some("Content-Encoding `\u{FFFD}br` is not decoded: send the JSON body unencoded")
+        );
+    }
+
     #[tokio::test]
     async fn a_content_encoding_the_gateway_does_not_decode_is_a_415_before_the_body_is_read() {
         let names = |coding: &str| {
@@ -1556,6 +2953,25 @@ mod tests {
             Some(StatusCode::BAD_REQUEST)
         );
         assert_eq!(decoded, extract("application/json", invalid).await.err());
+    }
+
+    #[tokio::test]
+    async fn a_gzip_body_under_another_type_answers_as_the_unencoded_body() {
+        let good = br#"{"value":0.5,"name":"x"}"#;
+        for content_type in ["application/vnd.api+json", "text/plain"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", content_type)
+                .header("content-encoding", "gzip")
+                .body(Body::from(gzip(good)))
+                .unwrap_or_default();
+            assert_eq!(
+                extracted(request).await.map(|body| body.name),
+                extract(content_type, good).await.map(|body| body.name),
+                "{content_type}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2395,6 +3811,119 @@ mod tests {
             assert!(
                 matches!(&accepted, Ok(ValidatedJson(ValueBody(value))) if *value == read),
                 "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn value_body_reads_empty_populated_metadata_scalars_and_refusals() {
+        for (body, expected) in [
+            ("{}", json!({})),
+            ("  { \n\t } ", json!({})),
+            (r#"{"z":1,"a":2,"m":3}"#, json!({"z": 1, "a": 2, "m": 3})),
+            (
+                r#"{"x":1,"metadata":{"a":"1","a":"2","b":{"c":1,"c":2}}}"#,
+                json!({"x": 1, "metadata": {"a": "2", "b": {"c": 2}}}),
+            ),
+            (
+                r#"{"metadata":{"a":"1","a":"2"},"items":[{"k":"v"}]}"#,
+                json!({"metadata": {"a": "2"}, "items": [{"k": "v"}]}),
+            ),
+            (
+                r#"[1,"two",true,false,null,-5,3.5,{"k":"v"}]"#,
+                json!([1, "two", true, false, null, -5, 3.5, {"k": "v"}]),
+            ),
+            (r#""borrowed""#, json!("borrowed")),
+            (r#""escaped\n\t\"""#, json!("escaped\n\t\"")),
+            ("-42", json!(-42)),
+            ("18446744073709551615", json!(18_446_744_073_709_551_615u64)),
+            ("3.5", json!(3.5)),
+            ("true", json!(true)),
+            ("false", json!(false)),
+            ("null", Value::Null),
+        ] {
+            for content_type in ["application/json", "application/vnd.api+json"] {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap_or_default();
+                let accepted = ValidatedJson::<ValueBody>::from_request(request, &()).await;
+                let Ok(ValidatedJson(ValueBody(actual))) = accepted else {
+                    panic!("expected acceptance for {content_type} {body}");
+                };
+                assert_eq!(actual, expected, "{content_type} {body}");
+                assert_eq!(
+                    actual.to_string(),
+                    expected.to_string(),
+                    "key order mismatch for {content_type} {body}"
+                );
+            }
+        }
+
+        for val in [
+            json!({}),
+            json!({"a": 1, "metadata": {"k": "v"}}),
+            Value::String("owned".to_string()),
+            json!([1, true, null, -2, 1.5]),
+            Value::Bool(true),
+            Value::Null,
+        ] {
+            let parsed = serde_json::from_value::<ValueBody>(val.clone());
+            assert!(
+                matches!(&parsed, Ok(ValueBody(v)) if *v == val),
+                "from_value failed for {val}"
+            );
+        }
+
+        for (body, expected_code, expected_param, needle) in [
+            (
+                r#"{"a":1,"a":1e400}"#,
+                "json_parse_error",
+                Value::Null,
+                "duplicate field `a`",
+            ),
+            (
+                r#"{"outer":{"metadata":{"a":"1","a":"2"}}}"#,
+                "json_parse_error",
+                json!("outer.metadata"),
+                "outer.metadata: duplicate field `a`",
+            ),
+            (
+                r#"[{"a":1,"a":2}]"#,
+                "json_parse_error",
+                json!("[0]"),
+                "[0]: duplicate field `a`",
+            ),
+            (
+                r#"{"a":1e400}"#,
+                "invalid_json",
+                Value::Null,
+                "number out of range",
+            ),
+            (
+                r#"{"\udc00":1}"#,
+                "invalid_json",
+                Value::Null,
+                "lone leading surrogate",
+            ),
+            (
+                r#""\udc00""#,
+                "invalid_json",
+                Value::Null,
+                "lone leading surrogate",
+            ),
+        ] {
+            let (status, json) = rejected::<ValueBody>(body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {json}");
+            assert_eq!(json["error"]["code"], expected_code, "{body}: {json}");
+            assert_eq!(json["error"]["param"], expected_param, "{body}: {json}");
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(needle)),
+                "{body}: {json}"
             );
         }
     }
@@ -3485,6 +5014,475 @@ mod tests {
         assert_eq!(actual.0, StatusCode::BAD_REQUEST);
         assert_eq!(actual, expected);
     }
+
+    /// A body reporting `is_end_stream() == true` after yielding its final
+    /// frame stops without a trailing EOF `poll_frame` call on both single- and
+    /// multi-frame streams, drops the body immediately, and handles empty or
+    /// trailer frames at end of stream cleanly.
+    #[tokio::test]
+    async fn read_body_bytes_stops_on_is_end_stream_without_trailing_poll() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct EndStreamBody {
+            frames: std::collections::VecDeque<ScriptedStep>,
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for EndStreamBody {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl http_body::Body for EndStreamBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                match self.frames.pop_front() {
+                    Some(ScriptedStep::Pending) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Some(ScriptedStep::Data(data)) => {
+                        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(data))))
+                    }
+                    Some(ScriptedStep::Trailers(headers)) => {
+                        std::task::Poll::Ready(Some(Ok(http_body::Frame::trailers(headers))))
+                    }
+                    Some(ScriptedStep::Error(err)) => std::task::Poll::Ready(Some(Err(err))),
+                    None => std::task::Poll::Ready(None),
+                }
+            }
+
+            fn is_end_stream(&self) -> bool {
+                self.frames.is_empty()
+            }
+        }
+
+        // Single-frame body reporting `is_end_stream() == true` after frame 1:
+        // polled once (no trailing EOF poll), dropped immediately, zero-copy.
+        let payload = Bytes::from_static(br#"{"value":0.5,"name":"end-stream"}"#);
+        let expected_ptr = payload.as_ptr();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body = Body::new(EndStreamBody {
+            frames: [ScriptedStep::Data(payload.clone())].into(),
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+        });
+        let Ok(read) = read_body_bytes(body).await else {
+            panic!("single-frame end-stream body reads");
+        };
+        assert_eq!(read, payload);
+        assert_eq!(read.as_ptr(), expected_ptr);
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // Multi-frame body reporting `is_end_stream() == true` on its last frame:
+        // polled exactly twice, coalesced in order, dropped before return.
+        let polls2 = Arc::new(AtomicUsize::new(0));
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        let body2 = Body::new(EndStreamBody {
+            frames: [
+                ScriptedStep::Data(Bytes::from_static(br#"{"value":0.5,"#)),
+                ScriptedStep::Data(Bytes::from_static(br#""name":"two"}"#)),
+            ]
+            .into(),
+            polls: Arc::clone(&polls2),
+            dropped: Arc::clone(&dropped2),
+        });
+        let Ok(read2) = read_body_bytes(body2).await else {
+            panic!("two-frame end-stream body reads");
+        };
+        assert_eq!(read2.as_ref(), br#"{"value":0.5,"name":"two"}"#);
+        assert_eq!(polls2.load(Ordering::SeqCst), 2);
+        assert!(dropped2.load(Ordering::SeqCst));
+
+        // Empty data frame and trailer frame at end of stream each complete in 1 poll.
+        for step in [
+            ScriptedStep::Data(Bytes::new()),
+            ScriptedStep::Trailers(axum::http::HeaderMap::new()),
+        ] {
+            let polls3 = Arc::new(AtomicUsize::new(0));
+            let dropped3 = Arc::new(AtomicBool::new(false));
+            let body3 = Body::new(EndStreamBody {
+                frames: [step].into(),
+                polls: Arc::clone(&polls3),
+                dropped: Arc::clone(&dropped3),
+            });
+            let Ok(read3) = read_body_bytes(body3).await else {
+                panic!("empty/trailer end-stream body reads");
+            };
+            assert!(read3.is_empty());
+            assert_eq!(polls3.load(Ordering::SeqCst), 1);
+            assert!(dropped3.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_bytes_coalesces_four_plus_frames_and_pending_resumes() {
+        type Case = (&'static [Option<&'static [u8]>], &'static [u8]);
+        let cases: &[Case] = &[
+            (&[Some(b"a"), Some(b"b"), Some(b"c"), Some(b"d")], b"abcd"),
+            (
+                &[
+                    Some(b"a"),
+                    Some(b"b"),
+                    Some(b"c"),
+                    Some(b"d"),
+                    Some(b"e"),
+                    Some(b"f"),
+                ],
+                b"abcdef",
+            ),
+            (&[Some(b"a"), None, Some(b"b"), None, Some(b"c")], b"abc"),
+            (
+                &[Some(b"a"), Some(b"b"), None, Some(b"c"), Some(b"d")],
+                b"abcd",
+            ),
+            (
+                &[
+                    Some(b"a"),
+                    Some(b"b"),
+                    None,
+                    Some(b"c"),
+                    Some(b"d"),
+                    None,
+                    Some(b"e"),
+                ],
+                b"abcde",
+            ),
+            (
+                &[Some(b"a"), Some(b"b"), Some(b"c"), None, Some(b"d")],
+                b"abcd",
+            ),
+            (
+                &[
+                    Some(b"a"),
+                    Some(b"b"),
+                    Some(b"c"),
+                    Some(b"d"),
+                    None,
+                    Some(b"e"),
+                ],
+                b"abcde",
+            ),
+            (
+                &[
+                    Some(b"a"),
+                    Some(b"b"),
+                    Some(b"c"),
+                    Some(b"d"),
+                    Some(b"e"),
+                    None,
+                    Some(b"f"),
+                ],
+                b"abcdef",
+            ),
+            (
+                &[
+                    Some(b"a"),
+                    None,
+                    Some(b"b"),
+                    Some(b"c"),
+                    Some(b"d"),
+                    None,
+                    Some(b"e"),
+                ],
+                b"abcde",
+            ),
+        ];
+
+        for (steps, expected) in cases {
+            let frames = steps
+                .iter()
+                .map(|step| match step {
+                    Some(bytes) => ScriptedStep::Data(Bytes::from_static(bytes)),
+                    None => ScriptedStep::Pending,
+                })
+                .collect();
+            let Ok(read) = read_body_bytes(Body::new(ScriptedBody(frames))).await else {
+                panic!("scripted streaming body reads");
+            };
+            assert_eq!(read.as_ref(), *expected);
+        }
+    }
+
+    #[test]
+    fn validated_json_future_state_stays_within_64_bytes() {
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap_or_default();
+        let fut = ValidatedJson::<ChatCompletionRequest>::from_request(req, &());
+        let bytes = size_of_val(&fut);
+        assert!(
+            bytes <= 64,
+            "ValidatedJsonFuture grew to {bytes} bytes (budget <= 64)"
+        );
+    }
+
+    #[test]
+    fn json_header_check_matches_full_lookup_across_single_multi_duplicate_and_large_maps() {
+        let cases: &[&[(&str, &str)]] = &[
+            &[],
+            &[("content-type", "application/json")],
+            &[("content-type", "application/json; charset=utf-8")],
+            &[("content-type", "text/plain")],
+            &[("content-type", "application/problem+json")],
+            &[("content-encoding", "gzip")],
+            &[("x-other", "1")],
+            &[
+                ("content-type", "application/json"),
+                ("content-type", "text/plain"),
+            ],
+            &[
+                ("content-type", "text/plain"),
+                ("content-type", "application/json"),
+            ],
+            &[
+                ("host", "api.example.com"),
+                ("authorization", "Bearer tok"),
+                ("user-agent", "client/1.0"),
+                ("content-type", "application/json"),
+            ],
+            &[
+                ("content-encoding", "identity"),
+                ("content-type", "application/json"),
+            ],
+            &[
+                ("host", "api.example.com"),
+                ("authorization", "Bearer tok"),
+                ("user-agent", "client/1.0"),
+                ("accept", "application/json"),
+                ("x-req-id", "r1"),
+                ("x-trace-id", "t1"),
+                ("x-tenant", "acme"),
+                ("content-type", "application/json"),
+            ],
+            &[
+                ("host", "api.example.com"),
+                ("authorization", "Bearer tok"),
+                ("user-agent", "client/1.0"),
+                ("accept", "application/json"),
+                ("x-req-id", "r1"),
+                ("x-trace-id", "t1"),
+                ("content-encoding", "gzip"),
+                ("content-type", "application/json"),
+                ("content-type", "text/plain"),
+            ],
+        ];
+        for pairs in cases {
+            let mut headers = axum::http::HeaderMap::new();
+            for &(name, value) in *pairs {
+                let Ok(header_name) = axum::http::HeaderName::from_bytes(name.as_bytes()) else {
+                    panic!("valid header name {name}");
+                };
+                let Ok(header_val) = HeaderValue::from_str(value) else {
+                    panic!("valid header value {value}");
+                };
+                headers.append(header_name, header_val);
+            }
+            let got = json_header_check(&headers);
+            let want_ce = headers.contains_key(CONTENT_ENCODING);
+            let want_plain = headers
+                .get(CONTENT_TYPE)
+                .is_some_and(is_plain_json_content_type);
+            assert_eq!(got.has_content_encoding, want_ce, "cases={pairs:?}");
+            assert_eq!(got.plain_json, want_plain, "cases={pairs:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn validated_json_future_preserves_order_across_five_frames_and_pending() {
+        let frames = [
+            ScriptedStep::Data(Bytes::from_static(br#"{"model":"gpt-4","#)),
+            ScriptedStep::Data(Bytes::from_static(br#""messages":[{"#)),
+            ScriptedStep::Data(Bytes::from_static(br#""role":"user","#)),
+            ScriptedStep::Data(Bytes::from_static(br#""content":"alpha-"#)),
+            ScriptedStep::Data(Bytes::from_static(b"beta-")),
+            ScriptedStep::Pending,
+            ScriptedStep::Data(Bytes::from_static(br#"gamma"}]}"#)),
+        ]
+        .into();
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(ScriptedBody(frames)))
+            .unwrap_or_default();
+        let Ok(ValidatedJson(parsed)) =
+            ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+        else {
+            panic!("five-frame pending ChatCompletionRequest must succeed");
+        };
+        assert_eq!(parsed.model, "gpt-4");
+        assert!(matches!(
+            parsed.messages.as_slice(),
+            [ChatMessage::User {
+                content: crate::chat::MessageContent::Text(text),
+                ..
+            }] if text == "alpha-beta-gamma"
+        ));
+    }
+
+    #[tokio::test]
+    async fn validated_json_future_resumes_across_pending_frames_and_cold_paths() {
+        let plain_frames = [
+            ScriptedStep::Pending,
+            ScriptedStep::Data(Bytes::from_static(br#"{"value":0.5,"#)),
+            ScriptedStep::Pending,
+            ScriptedStep::Data(Bytes::from_static(br#""name":"stream"}"#)),
+        ]
+        .into();
+        let plain_req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(ScriptedBody(plain_frames)))
+            .unwrap_or_default();
+        let mut plain_fut =
+            std::pin::pin!(ValidatedJson::<TestRequest>::from_request(plain_req, &()));
+        let Ok(ValidatedJson(parsed)) = plain_fut.as_mut().await else {
+            panic!("multi-frame pending JSON body extracts");
+        };
+        assert_eq!(parsed.name, "stream");
+        let Err(repoll) =
+            std::future::poll_fn(|cx| std::future::Future::poll(plain_fut.as_mut(), cx)).await
+        else {
+            panic!("polling after completion returns an error");
+        };
+        assert_eq!(repoll.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            repoll.extensions().get::<RejectionCode>(),
+            Some(&RejectionCode("invalid_json".to_string()))
+        );
+
+        let invalid_frames = [
+            ScriptedStep::Data(Bytes::from_static(br#"{"value":2.0,"#)),
+            ScriptedStep::Pending,
+            ScriptedStep::Data(Bytes::from_static(br#""name":"bad"}"#)),
+        ]
+        .into();
+        let invalid_req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(ScriptedBody(invalid_frames)))
+            .unwrap_or_default();
+        let Err(invalid_resp) = ValidatedJson::<TestRequest>::from_request(invalid_req, &()).await
+        else {
+            panic!("out-of-range multi-frame body is rejected");
+        };
+        assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            invalid_resp.extensions().get::<RejectionCode>(),
+            Some(&RejectionCode("decimal_above_max_value".to_string()))
+        );
+
+        let compressed = gzip(br#"{"value":0.25,"name":"gz"}"#);
+        let mid = compressed.len() / 2;
+        let gz_frames = [
+            ScriptedStep::Pending,
+            ScriptedStep::Data(Bytes::copy_from_slice(&compressed[..mid])),
+            ScriptedStep::Pending,
+            ScriptedStep::Data(Bytes::copy_from_slice(&compressed[mid..])),
+        ]
+        .into();
+        let gz_req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, "gzip")
+            .body(Body::new(ScriptedBody(gz_frames)))
+            .unwrap_or_default();
+        let Ok(ValidatedJson(gz_parsed)) =
+            ValidatedJson::<TestRequest>::from_request(gz_req, &()).await
+        else {
+            panic!("multi-frame gzipped JSON body extracts");
+        };
+        assert_eq!(gz_parsed.name, "gz");
+
+        let br_req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, "br")
+            .body(Body::from(r#"{"value":0.5,"name":"br"}"#))
+            .unwrap_or_default();
+        let mut br_fut = std::pin::pin!(ValidatedJson::<TestRequest>::from_request(br_req, &()));
+        let Err(br_resp) = br_fut.as_mut().await else {
+            panic!("unsupported Content-Encoding is rejected");
+        };
+        assert_eq!(br_resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            br_resp.headers().get(ACCEPT_ENCODING),
+            Some(&HeaderValue::from_static("identity"))
+        );
+        let Err(br_repoll) =
+            std::future::poll_fn(|cx| std::future::Future::poll(br_fut.as_mut(), cx)).await
+        else {
+            panic!("cold future repoll after completion returns an error");
+        };
+        assert_eq!(br_repoll.status(), StatusCode::BAD_REQUEST);
+
+        let problem_frames = [
+            ScriptedStep::Pending,
+            ScriptedStep::Data(Bytes::from_static(br#"{"value":0.5,"#)),
+            ScriptedStep::Pending,
+            ScriptedStep::Data(Bytes::from_static(br#""name":"alt"}"#)),
+        ]
+        .into();
+        let problem_req = Request::builder()
+            .header(CONTENT_TYPE, "application/problem+json")
+            .body(Body::new(ScriptedBody(problem_frames)))
+            .unwrap_or_default();
+        let Ok(ValidatedJson(alt)) =
+            ValidatedJson::<TestRequest>::from_request(problem_req, &()).await
+        else {
+            panic!("non-plain +json Content-Type extracts through cold path");
+        };
+        assert_eq!(alt.name, "alt");
+
+        let identity_req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, "identity")
+            .body(Body::from(r#"{"value":0.5,"name":"id"}"#))
+            .unwrap_or_default();
+        let Ok(ValidatedJson(ident)) =
+            ValidatedJson::<TestRequest>::from_request(identity_req, &()).await
+        else {
+            panic!("identity Content-Encoding extracts cleanly");
+        };
+        assert_eq!(ident.name, "id");
+
+        let text_req = Request::builder()
+            .header(CONTENT_TYPE, "text/plain")
+            .body(Body::from(r#"{"value":0.5,"name":"txt"}"#))
+            .unwrap_or_default();
+        let Err(text_resp) = ValidatedJson::<TestRequest>::from_request(text_req, &()).await else {
+            panic!("text/plain Content-Type is rejected");
+        };
+        assert_eq!(text_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            text_resp.extensions().get::<RejectionCode>(),
+            Some(&RejectionCode("json_parse_error".to_string()))
+        );
+
+        let mut big_req = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"value":0.5,"name":"too-long-for-limit"}"#))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(8).apply(&mut big_req);
+        let Err(big_resp) = ValidatedJson::<TestRequest>::from_request(big_req, &()).await else {
+            panic!("body over DefaultBodyLimit is rejected");
+        };
+        assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            big_resp.extensions().get::<RejectionCode>(),
+            Some(&RejectionCode("request_body_too_large".to_string()))
+        );
+    }
 }
 
 #[cfg(all(test, feature = "axum"))]
@@ -3972,5 +5970,100 @@ mod pool_tests {
             (read.tag.as_str(), read.pad.len()),
             ("ok", PARSE_OFFLOAD_MIN_BYTES - valid.len() - 11)
         );
+    }
+
+    #[tokio::test]
+    async fn in_place_typed_poll_matches_stock_parity_for_chat_and_generate() {
+        use crate::{chat::ChatCompletionRequest, generate::GenerateRequest};
+
+        let run_chat = |body: Vec<u8>| async move {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+        };
+        let run_gen = |body: Vec<u8>| async move {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            ValidatedJson::<GenerateRequest>::from_request(req, &()).await
+        };
+
+        let ok_chat = run_chat(
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"extra_k":1}"#.to_vec(),
+        )
+        .await;
+        let Ok(ValidatedJson(chat)) = ok_chat else {
+            panic!("valid chat request must succeed");
+        };
+        assert_eq!(chat.model, "m");
+        assert_eq!(chat.messages.len(), 1);
+        assert!(chat.skip_special_tokens);
+        assert!(chat.separate_reasoning);
+        assert!(chat.stream_reasoning);
+        assert_eq!(chat.other.get("extra_k"), Some(&serde_json::json!(1)));
+
+        let ok_gen = run_gen(
+            br#"{"text":"hi","sampling_params":{"max_new_tokens":8,"temperature":0}}"#.to_vec(),
+        )
+        .await;
+        let Ok(ValidatedJson(gen)) = ok_gen else {
+            panic!("valid generate request must succeed");
+        };
+        assert_eq!(gen.text.as_deref(), Some("hi"));
+        assert_eq!(gen.model, "unknown");
+
+        for bad in [
+            vec![0xff, 0xfe],
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]} trailing"#.to_vec(),
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"model":"m2"}"#.to_vec(),
+            br#"{"model":"m","messages":[]}"#.to_vec(),
+            br#"{"model":"m"}"#.to_vec(),
+        ] {
+            let direct_err = match run_chat(bad.clone()).await {
+                Err(resp) => resp,
+                Ok(_) => panic!("malformed/invalid chat body must fail"),
+            };
+            let stock_err = match stock::<ChatCompletionRequest>(Bytes::from(bad)) {
+                Err(resp) => resp,
+                Ok(_) => panic!("stock chat read must fail"),
+            };
+            assert_eq!(direct_err.status(), stock_err.status());
+            let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            assert_eq!(db, sb);
+        }
+
+        for bad in [
+            vec![0xff, 0xfe],
+            br#"{"text":"hi"} trailing"#.to_vec(),
+            br#"{"text":"hi","text":"dup"}"#.to_vec(),
+            b"{}".to_vec(),
+        ] {
+            let direct_err = match run_gen(bad.clone()).await {
+                Err(resp) => resp,
+                Ok(_) => panic!("malformed/invalid generate body must fail"),
+            };
+            let stock_err = match stock::<GenerateRequest>(Bytes::from(bad)) {
+                Err(resp) => resp,
+                Ok(_) => panic!("stock generate read must fail"),
+            };
+            assert_eq!(direct_err.status(), stock_err.status());
+            let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            assert_eq!(db, sb);
+        }
     }
 }

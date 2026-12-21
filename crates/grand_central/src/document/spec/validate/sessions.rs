@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{check_header_name, check_unique, named_as_a_signal, At, SIGNAL_NAME_FORM};
+use super::{named_as_a_signal, At, SIGNAL_NAME_FORM};
 use crate::{
     document::spec::{
         routing_key::ISSUED_BYTES, KeySourceSpec, RoutingKeySpec, SessionsSpec, SpecError,
@@ -14,8 +14,6 @@ use crate::{
 
 pub(super) fn check_session_rules(
     sessions: &BTreeMap<String, SessionsSpec>,
-    view: &ViewSpec,
-    denied: &[&str],
 ) -> Result<(), SpecError> {
     for (name, rule) in sessions {
         if !named_as_a_signal(name) {
@@ -26,11 +24,6 @@ pub(super) fn check_session_rules(
             });
         }
         let at = At::new(format!("sessions.{name}"));
-        if view.routing_key.is_some() && !rule.sticky_header.is_empty() {
-            let reason = "left out while the spec names view.routing_key";
-            return Err(at.bad("sticky_header", &rule.sticky_header, reason));
-        }
-        check_session_headers(rule, view, denied, &at)?;
         at.nonzero("ttl_s", Some(rule.ttl_s))?;
         at.nonzero("sweep_s", Some(rule.sweep_s))?;
         at.nonzero("inflight_cap", Some(rule.inflight_cap))?;
@@ -46,64 +39,18 @@ pub(super) fn check_session_rules(
     Ok(())
 }
 
-pub(super) fn check_sessions(
-    sessions: &SessionsSpec,
+pub(super) fn check_sessions<'a>(
     name: &str,
-    view: &ViewSpec,
-    index: usize,
-) -> Result<(), SpecError> {
-    if view.routing_key.is_none() && sessions.sticky_header.is_empty() {
-        return Err(SpecError::BadSessions {
-            index,
-            rule: name.to_owned(),
-            name: "sticky_header",
-            reason: "named while the spec names no view.routing_key",
-        });
-    }
-    Ok(())
-}
-
-fn check_session_headers(
-    sessions: &SessionsSpec,
-    view: &ViewSpec,
-    denied: &[&str],
+    view: &'a ViewSpec,
     at: &At,
-) -> Result<(), SpecError> {
-    let sticky = Some(&sessions.sticky_header).filter(|name| !name.is_empty());
-    if let Some(sticky) = sticky {
-        check_header_name(sticky, at.field("sticky_header"), denied)?;
-    }
-    for (i, header) in sessions.headers.iter().enumerate() {
-        check_header_name(header, format!("{}.headers[{i}]", at.0), denied)?;
-    }
-    check_unique(&sessions.headers, &at.field("headers"))?;
-    let Some(sticky) = sticky else {
-        // No binding can follow a rule that lists `headers` and names no sticky header.
-        if !sessions.headers.is_empty() {
-            let listed = format!("{:?}", sessions.headers);
-            let reason = "left out while the rule names no sticky_header";
-            return Err(at.bad("headers", listed, reason));
-        }
-        return Ok(());
-    };
-    if !sessions.headers.is_empty() && !sessions.headers.contains(sticky) {
-        return Err(at.bad("sticky_header", sticky, "one of the rule's `headers`"));
-    }
-    if !view.headers.contains(sticky) {
-        return Err(SpecError::HeaderNotAllowed {
-            path: at.field("sticky_header"),
-            name: sticky.clone(),
-        });
-    }
-    for header in &sessions.headers {
-        if !view.headers.contains(header) {
-            return Err(SpecError::HeaderNotAllowed {
-                path: at.field("headers"),
-                name: header.clone(),
-            });
-        }
-    }
-    Ok(())
+) -> Result<&'a RoutingKeySpec, SpecError> {
+    view.routing_key.as_ref().ok_or_else(|| {
+        at.bad(
+            "sessions",
+            format!("{name:?}"),
+            "left out while the spec names no view.routing_key",
+        )
+    })
 }
 
 /// The target's header is no id source where it is also a session's source: a request names a
@@ -113,7 +60,7 @@ pub(super) fn check_issued_id(
     name: &str,
     index: usize,
     issues_session_ids: bool,
-    routing_key: Option<&RoutingKeySpec>,
+    block: &RoutingKeySpec,
 ) -> Result<Option<(String, &'static str)>, SpecError> {
     if !issues_session_ids {
         let at = At::new(format!("sessions.{name}"));
@@ -129,9 +76,6 @@ pub(super) fn check_issued_id(
         let reason = "left out while ttl_s is 4294967295: an issued id's pin would never leave";
         return Err(refused(reason));
     }
-    let Some(block) = routing_key else {
-        return Ok(None);
-    };
     let target = block.sources.iter().find(|source| source.target);
     let target = target.and_then(|source| source.header.as_ref());
     let takes = |source: &KeySourceSpec| {

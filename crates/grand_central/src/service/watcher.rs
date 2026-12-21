@@ -165,12 +165,17 @@ impl<G: Generation> Watcher<G> {
     /// only at a place its journal accepts ([`WatchPositionLost::Apart`] otherwise).
     #[must_use]
     pub fn new(store: Arc<MemoryStore>, objects: Arc<Objects<G>>) -> Self {
+        objects.follow_overload();
         Self {
             store,
             objects,
             stands: Stands::Nowhere,
             snapshots: 0,
         }
+    }
+
+    pub(crate) fn pause_overload(&self) {
+        self.objects.pause_followed_overload();
     }
 
     /// The store the watcher writes.
@@ -223,6 +228,9 @@ impl<G: Generation> Watcher<G> {
         open: impl FnOnce(proto::WatchWorkersRequest) -> F,
     ) -> Result<WatchStream<'_, G>, client::Error> {
         let watch = open(self.request()).await?;
+        if watch.caught_up() && self.at().is_some() {
+            self.objects.resume_followed_overload(&self.store);
+        }
         Ok(WatchStream {
             watcher: self,
             watch,
@@ -308,6 +316,7 @@ impl<G: Generation> Watcher<G> {
                     return Err(WatchPositionLost::Order);
                 }
                 let wrote = if matches!(event, Event::Needs(_)) {
+                    self.objects.resume_followed_overload(&self.store);
                     Wrote::Nothing
                 } else {
                     let (epoch, change, row) =

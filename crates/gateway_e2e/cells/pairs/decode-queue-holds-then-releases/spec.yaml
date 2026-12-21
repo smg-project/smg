@@ -1,7 +1,5 @@
 # The decode side allows one running request; the scheduler holds a second pair in one queue until it finishes.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   prefill_rr:
     pick: round-robin

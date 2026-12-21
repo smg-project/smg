@@ -34,9 +34,8 @@ pub struct MeshServerConfig {
     pub self_name: String,
     pub bind_addr: SocketAddr,
     pub advertise_addr: SocketAddr,
-    /// In its first rounds, dial each join peer once, unless a live member is held at its address.
-    /// With no live peer, try the join peers (`--mesh-peer-urls`) in turn,
-    /// each under its own backoff, alternating with probes of possible restarts.
+    /// Join peers (`--mesh-peer-urls`) dialed under independent backoff until each answers live
+    /// or a live member is held at its address; with no live peer, all entries rotate in turn.
     pub init_peers: Vec<SocketAddr>,
     pub mtls_config: Option<MTLSConfig>,
 }

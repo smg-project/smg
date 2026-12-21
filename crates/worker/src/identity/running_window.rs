@@ -88,13 +88,16 @@ impl Default for ReportedWindow {
 }
 
 /// The sum of the ranks' windows, when `load` lists every rank and each rank
-/// states one: a zero is a rank whose window is unknown, so no sum is whole.
+/// is current and states one: a zero or excluded rank means no sum is whole.
 fn stated_window(load: &WorkerLoadResponse) -> Option<u16> {
     if !load.lists_every_rank() {
         return None;
     }
     let mut window = 0;
     for rank in &load.loads {
+        if rank.verdict_excluded {
+            return None;
+        }
         window += u64::try_from(rank.max_running_requests)
             .ok()
             .filter(|&n| n > 0)?;
@@ -151,6 +154,9 @@ mod tests {
                 "{windows:?} of {ranks} ranks"
             );
         }
+        let mut excluded = record(&[4, 4], 2);
+        excluded.loads[1].verdict_excluded = true;
+        assert_eq!(stated_window(&excluded), None);
     }
 
     #[test]

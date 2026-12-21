@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -13,7 +13,7 @@ use tokio::{select, task::JoinSet, time::sleep};
 
 use crate::{
     bed::Bed,
-    cell::{placeholders, Cell, Kill, Step, REQUEST_NUMBER},
+    cell::{placeholders, Cell, Expectation, Kill, Step, REQUEST_NUMBER},
     http,
     metrics::{self, Sample},
     receipts::{Receipts, REQUEST_ID_HEADER},
@@ -34,6 +34,36 @@ pub(crate) const CHAT: &str = "/v1/chat/completions";
 const POLL: Duration = Duration::from_millis(50);
 
 pub(super) type OpenEnded = Arc<Mutex<BTreeMap<String, Vec<Option<Duration>>>>>;
+pub(super) type OpenEchoed = Arc<Mutex<Vec<(String, u32, String)>>>;
+pub(super) type OpenListed = Arc<Mutex<Vec<(String, u32)>>>;
+
+pub(super) fn rebind_open_echoed(open_echoed: &OpenEchoed, receipts: &mut Receipts) {
+    let entries = std::mem::take(
+        &mut *open_echoed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for (send, number, echoed) in entries {
+        receipts.rebind(&send, number, &echoed);
+    }
+}
+
+fn check_open_listed(open_listed: &OpenListed, receipts: &Receipts) -> Result<()> {
+    let entries = std::mem::take(
+        &mut *open_listed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for (send, number) in entries {
+        receipts.correlation_of(&send, number).map_err(|why| {
+            anyhow!(
+                "`{send}`: cannot match ended open request {} to worker receipts: {why}",
+                number + 1
+            )
+        })?;
+    }
+    Ok(())
+}
 
 fn ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -141,12 +171,16 @@ pub struct Seen {
         serialize_with = "marks_ms"
     )]
     pub marks: BTreeMap<String, Duration>,
+    #[serde(skip)]
+    pub mark_metrics: BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
     #[serde(
         rename = "open_ended_ms",
         skip_serializing_if = "BTreeMap::is_empty",
         serialize_with = "open_ended_ms"
     )]
     pub open_ended: BTreeMap<String, Vec<Option<Duration>>>,
+    #[serde(skip)]
+    pub open_admitted: BTreeMap<String, u64>,
     #[serde(skip)]
     pub duration: Duration,
     #[serde(skip)]
@@ -161,6 +195,16 @@ impl Seen {
             self.metrics_of.get(name).map(Vec::as_slice)
         }
     }
+
+    /// Returns the page of `name` (or the first gateway) at `mark`, or at script end.
+    pub fn page_at(&self, mark: Option<&str>, name: Option<&str>) -> Option<&[Sample]> {
+        let Some(m) = mark else {
+            return name.map_or(Some(&self.metrics), |n| self.page(n));
+        };
+        let gw = self.gateways.first().map_or("gateway", String::as_str);
+        let pages = self.mark_metrics.get(m)?;
+        pages.get(name.unwrap_or(gw)).map(Vec::as_slice)
+    }
 }
 
 pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
@@ -172,6 +216,8 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
     let started = Instant::now();
     let mut open = JoinSet::new();
     let open_ended: OpenEnded = Arc::new(Mutex::new(BTreeMap::new()));
+    let open_echoed: OpenEchoed = Arc::new(Mutex::new(Vec::new()));
+    let open_listed: OpenListed = Arc::new(Mutex::new(Vec::new()));
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
     let mut seen = Seen::default();
     // One wire per run: load refuses workers of two wires (`unsupported_over_grpc`).
@@ -184,6 +230,8 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
         started,
         &mut open,
         &open_ended,
+        &open_echoed,
+        &open_listed,
         &mut own,
         &mut seen,
     )
@@ -197,9 +245,11 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
+            rebind_open_echoed(&open_echoed, &mut seen.receipts);
             let (records, collected) = bed.collect_receipts(client).await;
             seen.receipts.ingest(records);
-            match (finished.and(drained), collected) {
+            let correlated = check_open_listed(&open_listed, &seen.receipts);
+            match (finished.and(drained).and(correlated), collected) {
                 (Ok(()), collected) => collected,
                 (Err(error), Ok(())) => Err(error),
                 (Err(error), Err(why)) => Err(anyhow!(
@@ -214,6 +264,7 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
+            rebind_open_echoed(&open_echoed, &mut seen.receipts);
             let (records, collected) = bed.collect_receipts(client).await;
             seen.receipts.ingest(records);
             let error = match collected {
@@ -278,11 +329,14 @@ async fn run_steps<'a>(
     started: Instant,
     open: &mut JoinSet<Result<()>>,
     open_ended: &OpenEnded,
+    open_echoed: &OpenEchoed,
+    open_listed: &OpenListed,
     own: &mut BTreeMap<&'a str, u64>,
     seen: &mut Seen,
 ) -> Result<()> {
     let mut held: Option<(f64, u64)> = None;
     let id_headers = cell.request_id_headers();
+    let targets_by_mark = mark_targets(cell, bed);
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
         match step {
@@ -291,6 +345,8 @@ async fn run_steps<'a>(
                     started,
                     open,
                     open_ended,
+                    open_echoed,
+                    open_listed,
                     own,
                     held: &mut held,
                     seen,
@@ -302,7 +358,16 @@ async fn run_steps<'a>(
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::Mark(name) => {
-                seen.marks.insert(name.clone(), started.elapsed());
+                let at_mark = started.elapsed();
+                if let Some(targets) = targets_by_mark.get(name.as_str()) {
+                    let mut pages = BTreeMap::new();
+                    for p in targets {
+                        let res = page_beside(open, client, bed, Some(p)).await;
+                        pages.insert(p.clone(), res.with_context(at)?);
+                    }
+                    seen.mark_metrics.insert(name.clone(), pages);
+                }
+                seen.marks.insert(name.clone(), at_mark);
             }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
             Step::Health(health) => health::run(health, bed, client).await.with_context(at)?,
@@ -430,14 +495,35 @@ async fn beside_open<T>(
     }
 }
 
+fn mark_targets<'a>(cell: &'a Cell, bed: &Bed) -> BTreeMap<&'a str, BTreeSet<String>> {
+    let gws = bed.gateway_names();
+    let mut out: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for entry in &cell.expect {
+        let Expectation::Metric(m) = &entry.expectation else {
+            continue;
+        };
+        let of = m.of.as_ref().and_then(Option::as_deref);
+        for mk in m.marks().into_iter().flatten() {
+            let set = out.entry(mk).or_default();
+            match of {
+                None => set.extend(gws.first().cloned()),
+                Some(n) if n == metrics::EACH_GATEWAY => set.extend(gws.iter().cloned()),
+                Some(n) => set.extend([n.to_string()]),
+            }
+        }
+    }
+    out
+}
+
 async fn page_beside(
     open: &mut JoinSet<Result<()>>,
     client: &Client,
     bed: &Bed,
     of: Option<&str>,
 ) -> Result<Vec<Sample>> {
-    let page = beside_open(open, http::get_text(client, bed.metrics_page(of)?)).await??;
-    Ok(metrics::parse(&page))
+    let url = bed.metrics_page(of)?;
+    let page = beside_open(open, http::get_text(client, url)).await??;
+    metrics::parse_strict(&page).with_context(|| format!("GET {url}"))
 }
 
 #[cfg(test)]

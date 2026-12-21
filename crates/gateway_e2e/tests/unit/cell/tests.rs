@@ -389,7 +389,11 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "- received: { idle: ~ }",
             "a count, or a map of `min` and `max`",
         ),
-        (", is: 20 }", " }", "has none of `is`, `min` and `max`"),
+        (
+            ", is: 20 }",
+            " }",
+            "has none of `is`, `min`, `max` and `rose`",
+        ),
         (
             "prompt_tokens: 16000, open: true",
             "prompt_tokens: 16000, open: true, held: true",
@@ -418,7 +422,7 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
         (
             "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
             "metric: { name: smg_held }",
-            "step 2 of the script: the metric `smg_held` has none of `is`, `min` and `max`",
+            "step 2 of the script: the metric `smg_held` has none of `is`, `min`, `max` and `rose`",
         ),
         (
             "report_read: { worker: busy, running: 1, waiting: { min: 5 } }",
@@ -863,6 +867,347 @@ fn every_cell_of_the_crate_reads_and_checks() {
     }
 }
 
+fn realistic_worker_output_tokens(worker: &Worker, route: &str) -> Option<u64> {
+    if !matches!(worker.role(), Role::Single | Role::Decode) {
+        return None;
+    }
+    let mut realistic = false;
+    let mut trtllm = false;
+    let mut output_tokens = 8_u64;
+    let mut args = worker.args.iter();
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--engine" => {
+                if let Some(kind) = args.next() {
+                    realistic = kind == "realistic";
+                }
+            }
+            "--grpc-wire" => {
+                if let Some(wire) = args.next() {
+                    trtllm = wire == "trtllm";
+                }
+            }
+            "--output-tokens" => {
+                if let Some(count) = args.next().and_then(|value| value.parse::<u64>().ok()) {
+                    output_tokens = count;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !realistic {
+        return None;
+    }
+    if worker.speaks_grpc() && trtllm {
+        return Some(if route == "/v1/completions" { 16 } else { 2048 });
+    }
+    Some(output_tokens)
+}
+
+fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
+    let speaks_grpc = cell.workers.iter().any(Worker::speaks_grpc);
+    let sends: BTreeMap<&str, &SendStep> = cell
+        .script
+        .iter()
+        .filter_map(|step| match step {
+            Step::Send(send) => Some((send.name.as_str(), send)),
+            _ => None,
+        })
+        .collect();
+    let mut violations = Vec::new();
+    for entry in &cell.expect {
+        let Expectation::Answers(answers) = &entry.expectation else {
+            continue;
+        };
+        let expects_ok = match (&answers.only, &answers.status) {
+            (Some(status), Statuses::Every(_)) => (200..300).contains(status),
+            (Some(status), Statuses::Counted(counts)) => {
+                (200..300).contains(status)
+                    && counts.get(status).is_none_or(|bound| bound.max != Some(0))
+            }
+            (None, Statuses::Every(status)) => (200..300).contains(status),
+            (None, Statuses::Counted(counts)) => counts
+                .iter()
+                .any(|(status, bound)| (200..300).contains(status) && bound.max != Some(0)),
+        };
+        if answers.ended_after.is_none() || !expects_ok {
+            continue;
+        }
+        let Some(send) = sends.get(answers.of.as_str()) else {
+            continue;
+        };
+        let route = send
+            .path
+            .as_deref()
+            .unwrap_or("/v1/chat/completions")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("/v1/chat/completions");
+        let fallback_tokens = match send.to.as_deref() {
+            Some(target) => cell
+                .workers
+                .iter()
+                .find(|worker| worker.name == target)
+                .and_then(|worker| realistic_worker_output_tokens(worker, route)),
+            None => cell
+                .workers
+                .iter()
+                .filter_map(|worker| realistic_worker_output_tokens(worker, route))
+                .min(),
+        };
+        let Some(fallback_tokens) = fallback_tokens else {
+            continue;
+        };
+        let Some(body) = send.body.as_ref() else {
+            continue;
+        };
+        let top_level = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| body.get(*key).and_then(Value::as_u64))
+        };
+        let body_tokens = match (speaks_grpc, route) {
+            (true, "/generate") => body
+                .get("sampling_params")
+                .and_then(|params| params.get("max_new_tokens"))
+                .and_then(Value::as_u64),
+            (true, "/v1/chat/completions") => top_level(&["max_completion_tokens", "max_tokens"]),
+            (true, "/v1/responses") => top_level(&["max_output_tokens"]),
+            (true, _) => top_level(&["max_tokens"]),
+            (false, _) => top_level(&["max_completion_tokens", "max_tokens", "max_new_tokens"]),
+        };
+        let effective_tokens = body_tokens.unwrap_or(fallback_tokens);
+        if effective_tokens <= 1 {
+            violations.push(format!(
+                "{name}: `{}` checks `ended_after` with only {effective_tokens} output token(s)",
+                send.name
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn ended_after_on_realistic_workers_runs_a_decode_pass() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("cells");
+    let mut violations = Vec::new();
+    for dir in find(&root).unwrap() {
+        let loaded = load(&root, &dir).unwrap_or_else(|error| panic!("{error:#}"));
+        violations.extend(ended_after_token_violations(&loaded.name, &loaded.cell));
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+
+    let inherited_one = parse(
+        "shows: Worker fallback output-tokens of 1 is caught.
+workers:
+  - name: a
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("fallback", &inherited_one),
+        vec!["fallback: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let zero_ok = parse(
+        "shows: Zero-count 200 bound is excluded.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: { 200: 0, 429: 1 }, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("zero-ok", &zero_ok).is_empty());
+
+    let joined_flag = parse(
+        "shows: Invalid joined engine flag is not treated as realistic.
+workers:
+  - name: a
+    args: [--engine=realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("joined-flag", &joined_flag).is_empty());
+
+    let prefill_one_decode_default = parse(
+        "shows: Prefill worker output-tokens is ignored when decode generates eight tokens.
+workers:
+  - name: p1
+    role: prefill
+    args: [--engine, realistic, --output-tokens, \"1\"]
+  - name: d1
+    role: decode
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send: { as: behind, body: { model: mock-model, messages: [{ role: user, content: hello }] } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("pair-fallback", &prefill_one_decode_default).is_empty());
+
+    let grpc_generate_override = parse(
+        "shows: gRPC generate honors sampling_params.max_new_tokens over worker fallback.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("grpc-generate-ok", &grpc_generate_override).is_empty());
+
+    let grpc_generate_one = parse(
+        "shows: gRPC generate with sampling_params.max_new_tokens of 1 is caught.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 1 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("grpc-generate-one", &grpc_generate_one),
+        vec!["grpc-generate-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let grpc_generate_query = parse(
+        "shows: gRPC generate with a query string still honors sampling_params.max_new_tokens.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate?x=1
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("grpc-generate-query", &grpc_generate_query).is_empty());
+
+    let trtllm_generate = parse(
+        "shows: TRT-LLM supplies its own default limit instead of the worker output-tokens fallback.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, max_tokens: 2 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("trtllm-generate", &trtllm_generate).is_empty());
+
+    let grpc_chat_max_new = parse(
+        "shows: gRPC chat ignores top-level max_new_tokens and falls back to worker output-tokens.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      body: { model: mock-model, max_new_tokens: 2, messages: [{ role: user, content: hello }] }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("grpc-chat-max-new", &grpc_chat_max_new),
+        vec!["grpc-chat-max-new: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let trtllm_completions_ignored_cap = parse(
+        "shows: gRPC completions ignores max_completion_tokens so TRT-LLM uses its default of 16.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_completion_tokens: 1 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(
+        ended_after_token_violations("trtllm-completions", &trtllm_completions_ignored_cap)
+            .is_empty()
+    );
+
+    let trtllm_responses_one = parse(
+        "shows: gRPC responses reads max_output_tokens before applying the TRT-LLM default.
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-wire, trtllm, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /v1/responses
+      body: { model: mock-model, input: hello, max_output_tokens: 1 }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("trtllm-responses-one", &trtllm_responses_one),
+        vec!["trtllm-responses-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+}
+
 #[test]
 fn an_answers_header_that_no_answer_can_carry_is_refused() {
     for rule in ["{ present: false }", "\"1\""] {
@@ -1225,7 +1570,7 @@ expect:
 
 #[test]
 fn behind_a_held_send_expect_reads_no_gauge_that_moves_with_time() {
-    // A gauge can fall with no request: a budget refills, a report ages.
+    // A gauge can move with no request: a budget refills, a report comes.
     for name in [
         "smg_policy_admission_rate_limit_counters",
         "smg_policy_admission_load_limit_workers",
@@ -1419,7 +1764,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             condition,
         )
     };
-    let metric = |words: &str| edited("is: 20 }", &format!("is: 20, {words} }}"));
     let answers = |words: &str| {
         edited(
             "      one_worker: true\n",
@@ -1557,20 +1901,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `state_load.rank`",
         ),
         (
-            edited(
-                "      count: 20\n",
-                "      count: 20\n      cancel: { after_events: 40 }\n",
-            ),
-            "step 4 of the script: `send.cancel`",
-        ),
-        (
-            edited(
-                "open: true }",
-                "open: true, ends: [{ status: 503, code: policy_preempted }] }",
-            ),
-            "step 1 of the script: `send.ends`",
-        ),
-        (
             edited("at_once: true", "at_once: 512"),
             "step 4 of the script: `send.at_once` as a number",
         ),
@@ -1587,18 +1917,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             until("ended: { of: backlog, count: 2 }"),
             "step 2 of the script: `ended`",
-        ),
-        (
-            metric("since: start"),
-            "entry 3 of the expected answers: `metric.since`",
-        ),
-        (
-            metric("until: end"),
-            "entry 3 of the expected answers: `metric.until`",
-        ),
-        (
-            metric("rose: { min: 1 }"),
-            "entry 3 of the expected answers: `metric.rose`",
         ),
         (
             edited("worker: \"${idle}\" }", "policy: { not: controller } }"),
@@ -1648,26 +1966,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
-        ),
-        (
-            edited("      count: 20\n", "      count: 20\n      cancel: ~\n"),
-            "step 4 of the script: `send.cancel`",
-        ),
-        (
-            edited("open: true }", "open: true, ends: ~ }"),
-            "step 1 of the script: `send.ends`",
-        ),
-        (
-            metric("since: ~"),
-            "entry 3 of the expected answers: `metric.since`",
-        ),
-        (
-            metric("until: ~"),
-            "entry 3 of the expected answers: `metric.until`",
-        ),
-        (
-            metric("rose: ~"),
-            "entry 3 of the expected answers: `metric.rose`",
         ),
         (
             answers("stream: ~"),
@@ -2220,6 +2518,8 @@ expect:
         refusal(&pair.replace("in_turn: true", "in_turn: true, attempts: 2")),
         format!("{shared}, so `attempts` cannot tell their requests apart")
     );
+    // Prefill worker counts are checked in the run alone; only the run knows single-worker routes.
+    parse(&pair.replace("in_turn: true", "worker: { p1: 1 }")).unwrap();
     // Without `in_turn: true`, or with single workers, no receipt is read.
     parse(&pair.replace(", in_turn: true", "")).unwrap();
     parse(
@@ -3106,6 +3406,372 @@ expect:
 }
 
 #[test]
+fn send_cancel_parses_and_refuses_where_it_does_not_apply() {
+    let cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             expect:\n  - metric: {{ name: smg_http_responses_total, min: 1 }}\n"
+        )
+    };
+    let held_cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             \x20 - until: {{ metric: {{ name: smg_policy_admission_held, is: 0 }} }}\n\
+             expect:\n  - metric: {{ name: smg_policy_admission_requests_total, labels: {{ result: held }}, is: 1 }}\n"
+        )
+    };
+    let after_ms = parse(&cell("{ as: s, open: true, cancel: { after_ms: 250 } }")).unwrap();
+    let Step::Send(send) = &after_ms.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: Some(250),
+            after_events: None,
+        }))
+    );
+
+    let held = parse(&held_cell(
+        "{ as: s, open: true, held: true, cancel: { after_ms: 500 } }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &held.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: Some(500),
+            after_events: None,
+        }))
+    );
+
+    let after_events = parse(&cell(
+        "{ as: s, open: true, body: { model: mock-model, stream: true }, cancel: { after_events: 2 } }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &after_events.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.cancel,
+        Some(Some(Cancel {
+            after_ms: None,
+            after_events: Some(2),
+        }))
+    );
+
+    for (text, want) in [
+        (
+            cell("{ as: s, open: true, cancel: ~ }"),
+            "step 1 of the script: `send.cancel` is null",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: {} }"),
+            "step 1 of the script: `send.cancel` states neither `after_ms` nor `after_events`",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: true }, cancel: { after_ms: 10, after_events: 1 } }"),
+            "step 1 of the script: `send.cancel` states both `after_ms` and `after_events`",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: { after_ms: 0 } }"),
+            "step 1 of the script: `send.cancel.after_ms` is 0",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: true }, cancel: { after_events: 0 } }"),
+            "step 1 of the script: `send.cancel.after_events` is 0",
+        ),
+        (
+            cell("{ as: s, cancel: { after_ms: 100 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, to: a, open: true, cancel: { after_ms: 100 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, to: a, open: true, body: { stream: true }, cancel: { after_events: 2 } }"),
+            "step 1 of the script: a send with `cancel` is open and goes to the gateway",
+        ),
+        (
+            cell("{ as: s, open: true, cancel: { after_events: 2 } }"),
+            "step 1 of the script: `send.cancel.after_events` asks for a stream",
+        ),
+        (
+            cell("{ as: s, open: true, body: { stream: false }, cancel: { after_events: 2 } }"),
+            "step 1 of the script: `send.cancel.after_events` asks for a stream",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn metric_since_until_and_rose_are_validated_at_load() {
+    let valid = "
+shows: Metric marks and deltas.
+workers: [{ name: a }]
+script:
+  - mark: m1
+  - send: { as: one }
+  - mark: m2
+  - send: { as: two }
+expect:
+  - answers: { of: one, status: 200 }
+  - answers: { of: two, status: 200 }
+  - metric: { name: smg_count, since: m1, rose: 2 }
+  - metric: { name: smg_count, since: m1, until: m2, rose: { min: 1, max: 2 }, is: 1 }
+  - metric: { name: smg_count, until: m2, min: 1, max: 2 }
+";
+    parse(valid).unwrap();
+
+    let held_before = "
+shows: Metric read at a mark before a held send.
+workers: [{ name: a }]
+script:
+  - send: { as: prime }
+  - mark: before-hold
+  - send: { as: q, open: true, held: true }
+  - until: { metric: { name: smg_policy_admission_held, is: 1 } }
+  - mark: after-hold
+expect:
+  - answers: { of: prime, status: 200 }
+  - metric: { name: smg_router_request_body_path_total, until: before-hold, is: 1 }
+";
+    parse(held_before).unwrap();
+
+    let ctl = "
+shows: Controller marks.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - pause: lead
+  - mark: paused
+  - resume: lead
+  - mark: running
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_count, since: paused, rose: 1 }
+  - metric: { name: smg_count, of: lead, since: running, rose: 1 }
+";
+    parse(ctl).unwrap();
+
+    let with_until_step = |words: &str| {
+        valid.replace(
+            "  - mark: m2",
+            &format!("  - until: {{ metric: {{ name: smg_count, {words} }} }}\n  - mark: m2"),
+        )
+    };
+    for (text, want) in [
+        (
+            valid.replace("since: m1, rose: 2", "since: ~, rose: 2"),
+            "`metric.since` is null",
+        ),
+        (
+            valid.replace("until: m2, min: 1", "until: ~, min: 1"),
+            "`metric.until` is null",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, rose: ~"),
+            "`metric.rose` is null",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, rose: {}"),
+            "has `rose` with neither `min` nor `max`",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, rose: .nan"),
+            "expects a value that is no number",
+        ),
+        (
+            valid.replace("rose: { min: 1, max: 2 }", "rose: { min: .nan, max: 2 }"),
+            "expects a value that is no number",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: m1, is: 2"),
+            "names `since` without `rose`",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "rose: 2"),
+            "names `rose` without `since`",
+        ),
+        (
+            valid.replace("until: m2, min: 1, max: 2", "until: m2"),
+            "has none of `is`, `min`, `max` and `rose`",
+        ),
+        (
+            valid.replace("since: m1, rose: 2", "since: gone, rose: 2"),
+            "no mark is named `gone`",
+        ),
+        (
+            valid.replace("until: m2, min: 1", "until: gone, min: 1"),
+            "no mark is named `gone`",
+        ),
+        (
+            valid.replace("since: m1, until: m2", "since: m2, until: m1"),
+            "the mark `m1` stands before `m2`",
+        ),
+        (
+            valid.replace("since: m1, until: m2", "since: m1, until: m1"),
+            "`since` and `until` both name the mark `m1`",
+        ),
+        (
+            with_until_step("since: m1, rose: 1"),
+            "`metric.since` in `until` is not supported yet",
+        ),
+        (
+            with_until_step("until: m1, is: 1"),
+            "`metric.until` in `until` is not supported yet",
+        ),
+        (
+            with_until_step("rose: 1"),
+            "`metric.rose` in `until` is not supported yet",
+        ),
+        (
+            held_before.replace("until: before-hold", "until: after-hold"),
+            "at the mark `after-hold`, after step 3: name an earlier mark in `until`, or read it in an `until` step",
+        ),
+        (
+            ctl.replace("of: lead, since: running", "of: lead, since: paused"),
+            "the controller replica is not running at mark `paused`",
+        ),
+        (
+            ctl.replace(
+                "of: lead, since: running, rose: 1",
+                "of: lead, until: paused, is: 1",
+            ),
+            "the controller replica is not running at mark `paused`",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn send_ends_parses_and_refuses_where_it_does_not_apply() {
+    let cell = |send: &str| {
+        format!(
+            "shows: A cell.\nworkers: [{{ name: a }}]\nscript:\n  - send: {send}\n\
+             expect:\n  - metric: {{ name: smg_http_responses_total, min: 1 }}\n"
+        )
+    };
+    let parsed = parse(&cell(
+        "{ as: s, open: true, ends: [{ status: 503, code: policy_preempted }, { status: 429 }] }",
+    ))
+    .unwrap();
+    let Step::Send(send) = &parsed.script[0] else {
+        panic!("expected send step");
+    };
+    assert_eq!(
+        send.ends,
+        Some(Some(vec![
+            Ending {
+                status: 503,
+                code: Some("policy_preempted".to_string()),
+            },
+            Ending {
+                status: 429,
+                code: None,
+            },
+        ]))
+    );
+
+    let direct = parse(&cell(
+        "{ as: s, to: a, open: true, ends: [{ status: 503 }] }",
+    ))
+    .unwrap();
+    assert!(matches!(direct.script[0], Step::Send(_)));
+
+    for (text, want) in [
+        (
+            cell("{ as: s, open: true, ends: ~ }"),
+            "step 1 of the script: `send.ends` is null",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [] }"),
+            "step 1 of the script: `send.ends` names no outcome",
+        ),
+        (
+            cell("{ as: s, ends: [{ status: 503 }] }"),
+            "step 1 of the script: a send with `ends` is open",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 99 }] }"),
+            "step 1 of the script: `send.ends` names status 99",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 600 }] }"),
+            "step 1 of the script: `send.ends` names status 600",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 200 }] }"),
+            "step 1 of the script: `send.ends` names success status 200",
+        ),
+        (
+            cell("{ as: s, open: true, ends: [{ status: 503, code: \"\" }] }"),
+            "step 1 of the script: `send.ends` names an empty `code`",
+        ),
+    ] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
+fn malformed_metric_names_and_empty_difference_operands_are_refused() {
+    for bad in ["jobs - errors", "jobs{} - ", "", "{} - jobs"] {
+        let text = format!(
+            "shows: Bad metric name.\nworkers: [{{ name: a }}]\nscript: [{{ mark: m1 }}]\n\
+             expect:\n  - metric: {{ name: '{bad}', since: m1, rose: 0 }}\n"
+        );
+        let got = refusal(&text);
+        assert!(
+            got.contains("is not a valid series name"),
+            "`{bad}`: got `{got}`"
+        );
+    }
+}
+
+#[test]
+fn controller_metric_rose_across_controller_restart_is_refused() {
+    let base = "
+shows: Controller restart across marks.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - mark: m1
+  - restart: lead
+  - mark: m2
+  - send: { as: one }
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_ctl, of: lead, until: m1, is: 1 }
+  - metric: { name: smg_ctl, of: lead, since: m2, rose: 1 }
+";
+    parse(base).unwrap();
+
+    for (entry, want) in [
+        (
+            "of: lead, since: m1, rose: 1",
+            "restarted after mark `m1`: `rose` cannot span a restart",
+        ),
+        (
+            "of: lead, since: m1, until: m2, rose: 1",
+            "restarted after mark `m1`: `rose` cannot span a restart",
+        ),
+    ] {
+        let text = base.replace("of: lead, since: m2, rose: 1", entry);
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
 fn an_open_send_of_a_chat_body_over_grpc_is_accepted() {
     let grpc = |send: &str| {
         format!(
@@ -3381,4 +4047,39 @@ fn an_open_send_on_generate_over_grpc_is_refused() {
         let got = refusal(&text);
         assert!(got.contains(want), "expected `{want}`, got `{got}`");
     }
+}
+
+#[test]
+fn send_ends_refuses_shared_request_ids_and_empty_grpc_rid() {
+    let shared = "\
+shows: A cell.
+workers: [{ name: a }]
+script:
+  - send: { as: s, open: true, count: 2, headers: { x-request-id: same }, ends: [{ status: 413 }] }
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let got = refusal(shared);
+    assert!(
+        got.contains("step 1 of the script:")
+            && got.contains("one literal `x-request-id`")
+            && got.contains("`send.ends`"),
+        "unexpected refusal: {got}"
+    );
+
+    let empty_grpc_rid = "\
+shows: A cell.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: s, open: true, count: 1, body: { model: mock-model, rid: \"\", messages: [{ role: user, content: hi }] }, ends: [{ status: 400 }] }
+expect:
+  - metric: { name: smg_http_responses_total, min: 1 }
+";
+    let got = refusal(empty_grpc_rid);
+    assert!(
+        got.contains("step 1 of the script:")
+            && got.contains("empty `body.rid`")
+            && got.contains("`send.ends`"),
+        "unexpected refusal: {got}"
+    );
 }

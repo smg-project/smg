@@ -34,16 +34,13 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     } else {
         ("single", r#""profile":"p""#)
     };
-    let (view, used) = if by_report {
-        (
-            r#""view":{"max_report_age_ms":15000},"#,
-            r#"{"name":"load.queued"},{"name":"sent.requests"}"#,
-        )
+    let used = if by_report {
+        r#"{"name":"load.queued"},{"name":"sent.requests"}"#
     } else {
-        ("", r#"{"name":"sent.requests"}"#)
+        r#"{"name":"sent.requests"}"#
     };
     let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "tenants":{{"*":{{"max_priority":100}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
@@ -51,6 +48,22 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":0,"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},{plan},"admission":"batch"}}]}}"#
+    );
+    serde_json::from_str(&text).expect("a policy spec")
+}
+
+/// Pair spec capping prefill `sent.in_flight` at `limit`, with `size` tickets up to 60 s.
+pub(crate) fn in_flight_spec(limit: u32, size: u16) -> PolicySpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"p":{{"filter":["healthy","not-overloaded"],"pick":"round-robin"}}}},
+            "admissions":{{"batch":{{
+                "load_limits":{{"prefill":[{{"limit":{limit},
+                    "metrics":[{{"name":"sent.in_flight"}}]}}]}},
+                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":0,"size":{size},"timeout_ms":60000}}]}}}}}},
+            "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
+                "profile":{{"prefill":"p","decode":"p"}},"admission":"batch"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -467,9 +480,12 @@ async fn a_bands_own_cap_refuses_its_next_request_while_another_band_still_takes
     assert!(other.waits(), "a band of another queue takes a ticket");
 }
 
-fn reserving() -> (Arc<WorkerRegistry>, PolicyRegistry) {
-    let words = serde_json::json!({ "reserved_share": 0.5 });
-    let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
+fn lowered() -> (Arc<WorkerRegistry>, PolicyRegistry) {
+    let mut text =
+        serde_json::to_value(banded_spec(serde_json::json!({}))).expect("the spec's text");
+    let lowest = &mut text["admissions"]["batch"]["scheduler"]["queues"][0];
+    assert_eq!(lowest["priority"], -101, "the queue under the band");
+    lowest["limit_percent"] = 50.into();
     let two =
         serde_json::json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     text["admissions"]["batch"]["load_limits"] = two;
@@ -491,8 +507,8 @@ fn ask_under_the_queue(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_bands_reserve_holds_the_bands_under_it_while_its_own_band_is_placed() {
-    let (registry, policies) = reserving();
+async fn a_queues_own_ceiling_holds_its_bands_while_a_band_over_it_is_placed() {
+    let (registry, policies) = lowered();
     let ask_low = |hold: Option<&RequestHold>| ask_under_the_queue(&registry, &policies, hold);
     let first = ask_low(None).expect("under its band's part");
     let hold = RequestHold::default();
@@ -867,7 +883,7 @@ async fn a_refusal_block_follows_the_same_ticket_across_turns() {
     let hold = wait.await.expect("the turn comes");
     let engine = policies.engine().expect("an engine");
     let ticket = hold.stated().expect("the ticket is stated");
-    RequestHold::keep(Some(&hold), engine, ticket, None);
+    RequestHold::keep(Some(&hold), engine, ticket, None, (None, false));
     let bounded = one_wait_place();
     let _taken = bounded.wait_place().expect("one place").expect("bounded");
     let again = turn(hold, &bounded).expect("the request waits again");
@@ -893,7 +909,7 @@ async fn a_new_ticket_replaces_the_refusal_block_of_the_last() {
     let hold = wait.await.expect("the turn comes");
     let ticket = hold.stated().expect("the ticket is stated");
     assert_ne!(ticket.id, other.id, "each request has its own ticket");
-    RequestHold::keep(Some(&hold), engine, other, None);
+    RequestHold::keep(Some(&hold), engine, other, None, (None, false));
     let bounded = one_wait_place();
     let _taken = bounded.wait_place().expect("one place").expect("bounded");
     let again = turn(hold, &bounded).expect("the request waits again");
@@ -955,7 +971,7 @@ async fn a_request_held_again_waits_on_the_place_it_took() {
     drop(futures::poll!(&mut between));
     let ticket = hold.stated().expect("the ticket is stated");
     let engine = policies.engine().expect("an engine");
-    RequestHold::keep(Some(&hold), engine, ticket, None);
+    RequestHold::keep(Some(&hold), engine, ticket, None, (None, false));
     assert!(hold.waits(), "the request is held again");
     let mut again = turn(hold, &policies).expect("the request waits again");
     if let std::task::Poll::Ready(Err(refusal)) = futures::poll!(&mut again) {
@@ -1126,9 +1142,9 @@ async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
 
 fn keeping_spec() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk","inflight_cap":65535,
+        "sessions":{"sticky":{"inflight_cap":65535,
                               "rule_placed":"untold"}},
         "admissions":{"batch":{
             "load_limits":{"single":[{"limit":2,"metrics":[{"name":"sent.requests"}]}]},
@@ -1204,6 +1220,13 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_
     let turned = tokio::time::timeout(Duration::from_secs(5), wait).await;
     let hold = turned.expect("the kept request's end opens room");
     let hold = hold.expect("the turn comes");
+    // The turn came at request end; advance virtual time until upkeep updates the scrape gauge.
+    for _ in 0..20 {
+        if lines() == [(1.0, 2.0)] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(
         lines(),
         [(1.0, 2.0)],

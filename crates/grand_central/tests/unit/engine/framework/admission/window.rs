@@ -304,48 +304,9 @@ fn a_role_that_counts_a_worker_with_no_window_holds_nobody() {
     assert_eq!(judged(&room), Some(Judged::WouldHold), "9 over 4");
 }
 
+/// A report's window stands over the label's at any age; one stating none leaves it.
 #[test]
-fn a_stale_worker_leaves_once_and_the_last_to_leave_crosses_the_limit() {
-    let room = windowed(
-        load_limit(&[(RUNNING, 1.0)], 1.0, None),
-        100,
-        &[Some(4), None],
-    );
-    let start = Instant::now();
-    room.staffed(&stating(&room, &[(0, 1, 0), (1, 1, 0)], start), start);
-    assert_eq!(
-        room.first(),
-        (1.0, 4.0, 2),
-        "the second states none, and is in neither sum"
-    );
-    let later = start + MAX_AGE;
-    let loads = room.loads_each(&[(0, 0, later), (1, 0, start)]);
-    room.admitted.reported(&loads, &room.clock, later);
-    assert_eq!(room.first().2, 2, "both fresh at the age bound");
-    let stale = later + Duration::from_millis(1);
-    room.admitted.swept(&room.clock, stale);
-    assert_eq!(
-        room.first(),
-        (1.0, 4.0, 1),
-        "the second's report grew stale"
-    );
-    room.workers[1].set_status(WorkerStatus::NotReady);
-    room.admitted.swept(&room.clock, stale);
-    assert_eq!(room.first(), (1.0, 4.0, 1), "it leaves no second time");
-    let gone = later + MAX_AGE + Duration::from_millis(2);
-    room.admitted.swept(&room.clock, gone);
-    assert_eq!(room.first(), (0.0, 0.0, 0), "the last report grew stale");
-    assert!(room.overloaded(0));
-    assert_eq!(judged(&room), Some(Judged::Passed));
-    room.admitted
-        .reported(&stating(&room, &[(0, 1, 0)], gone), &room.clock, gone);
-    assert_eq!(room.first(), (1.0, 4.0, 1));
-    assert_eq!(judged(&room), Some(Judged::Passed), "1 of 4");
-}
-
-/// A fresh report's window stands over the label's; one stating none or grown stale leaves it.
-#[test]
-fn a_registration_states_the_window_where_no_fresh_report_states_one() {
+fn a_registration_states_the_window_where_no_report_states_one() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let room = windowed(
         load_limit(&[(SENT, 1.0)], 1.0, Some(&tally)),
@@ -370,32 +331,32 @@ fn a_registration_states_the_window_where_no_fresh_report_states_one() {
         room.send(&tally, 0, 10, start);
     }
     assert_eq!(judged(&room), Some(Judged::WouldHold), "4 sends of 4");
-    assert_eq!(told(8, 1), 8.0, "a fresh report's window");
+    assert_eq!(told(8, 1), 8.0, "a report's window");
     assert_eq!(told(0, 2), 4.0, "a report that states none");
     assert_eq!(told(8, 3), 8.0);
-    let stale = start + Duration::from_secs(4) + MAX_AGE;
-    room.admitted.swept(&room.clock, stale);
-    assert_eq!(room.first().1, 4.0, "a report that grew stale");
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(7_200));
+    assert_eq!(room.first().1, 8.0, "two hours on, the report's window");
     assert_eq!(room.first().2, 1, "counted all the while");
 }
 
 #[test]
-fn a_stale_report_leaves_a_worker_with_no_label_unbound() {
+fn a_worker_with_no_report_and_no_label_is_unbound() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let room = windowed(load_limit(&[(SENT, 1.0)], 1.0, Some(&tally)), 100, &[None]);
     let start = Instant::now();
     let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
     report.loads[0].max_running_requests = 8;
     room.workers[0].record_running_window(&report);
-    room.staffed(&stating(&room, &[(0, 0, 8)], start), start);
-    assert_eq!(room.first(), (0.0, 8.0, 1));
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(1) + MAX_AGE);
+    room.staffed(&LoadSnapshot::default(), start);
     assert_eq!((room.first(), without_window(&room)), ((0.0, 0.0, 1), 1));
+    let loads = stating(&room, &[(0, 0, 8)], start);
+    room.admitted.reported(&loads, &room.clock, start);
+    assert_eq!((room.first(), without_window(&room)), ((0.0, 8.0, 1), 0));
 }
 
 #[test]
-fn a_metric_of_the_report_leaves_a_worker_with_no_fresh_report_out() {
+fn a_metric_of_the_report_leaves_a_worker_with_no_report_out() {
     let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(4)]);
     let start = Instant::now();
     room.staffed(&LoadSnapshot::default(), start);
@@ -406,9 +367,6 @@ fn a_metric_of_the_report_leaves_a_worker_with_no_fresh_report_out() {
     room.admitted
         .reported(&stating(&room, &[(0, 1, 0)], at), &room.clock, at);
     assert_eq!(room.first(), (1.0, 4.0, 1), "the label, beside its report");
-    room.admitted
-        .swept(&room.clock, at + Duration::from_secs(1) + MAX_AGE);
-    assert_eq!(room.first(), (0.0, 0.0, 0), "the report grew stale");
 }
 
 #[test]

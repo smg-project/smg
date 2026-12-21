@@ -68,10 +68,7 @@ fn leased(bed: &Bed, id: u8) -> Lease {
     filed.expect("a pick")
 }
 
-fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
-    let (store, objects) = bed;
-    let mut frame = frame_of(id, None);
-    frame.named_worker = Some(number);
+fn leased_frame((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
     let taken = taken_at(&request, GATEWAY, (now, now), None);
@@ -85,21 +82,16 @@ fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
     filed.expect("the store files the lease").expect("a pick")
 }
 
+fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
+    let mut frame = frame_of(id, None);
+    frame.named_worker = Some(number);
+    leased_frame(bed, frame)
+}
+
 fn leased_in(bed: &Bed, id: u8, band: i32) -> Lease {
-    let (store, objects) = bed;
     let mut frame = frame_of(id, None);
     frame.facts.as_mut().expect("the frame's facts").priority = band;
-    let request = Checked::new(frame).expect("a frame the record holds");
-    let now = Instant::now();
-    let taken = taken_at(&request, GATEWAY, (now, now), None);
-    let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let loads = Arc::new(LoadSnapshot::default());
-    let filed = store.deciding(|world| {
-        let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
-        let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, objects, &taken, 1, &decision, booked)
-    });
-    filed.expect("the store files the lease").expect("a pick")
+    leased_frame(bed, frame)
 }
 
 fn send(bed: &Bed, hand: &Hand, lease: &Lease) {
@@ -210,10 +202,10 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let ended = a_completed(sent[1].id.0, sent[1].booked);
     completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
-    assert!(turns.take().is_empty(), "the end owes no turn");
-    pass(store);
     assert_eq!(counted_out(store), None, "its first byte went");
     assert_eq!(turns.take(), [ticket], "one worker has room again");
+    pass(store);
+    assert!(turns.take().is_empty());
 }
 
 #[test]
@@ -357,7 +349,372 @@ fn under_a_document_that_states_no_right_nobody_is_named() {
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 0]);
     assert_eq!(counted_out(store), None);
-    assert!(turns.take().is_empty(), "no turn at an unnamed lease's end");
-    pass(store);
     assert_eq!(turns.take(), [ticket], "one worker has room again");
+    pass(store);
+    assert!(turns.take().is_empty());
+}
+
+#[test]
+fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        task::{Context, Wake, Waker},
+        thread,
+        time::Duration,
+    };
+
+    // 1. Naming runs under Tickets::file so lead_taken/leave_all cannot clear the gateway list
+    //    between the lookup and Turned::name().
+    let bed = bed_of(crossed_at_two(true));
+    let hand = open(&bed.0, GATEWAY);
+    let session = session_of(&bed.0, GATEWAY);
+    let sent = two_sent(&bed, &hand);
+
+    let named_guard = session.lock_named();
+    let bed_seek = (Arc::clone(&bed.0), Arc::clone(&bed.1));
+    let seeker = thread::spawn(move || {
+        let _ = answered(&bed_seek, arrival(3, None), OTHER, false);
+    });
+
+    let evict_until = Instant::now() + Duration::from_secs(2);
+    let mut evicted = false;
+    while Instant::now() < evict_until {
+        if bed.0.with_snapshot(|world| {
+            let admitted = world.spec().engine().admitted().expect("admission is on");
+            sent.iter()
+                .any(|lease| admitted.out_was_put_out(lease.id.0))
+        }) {
+            evicted = true;
+            break;
+        }
+        thread::yield_now();
+    }
+    assert!(
+        evicted,
+        "seeker must evict a listed request before name_out"
+    );
+
+    let lock_until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < lock_until {
+        let locked = bed
+            .0
+            .with_snapshot(|world| world.front().tickets_file_is_locked());
+        if locked {
+            break;
+        }
+        thread::yield_now();
+    }
+
+    let (lead_tx, lead_rx) = mpsc::channel();
+    let store_lead = Arc::clone(&bed.0);
+    let leader = thread::spawn(move || {
+        store_lead.with_snapshot(|world| world.front().lead_taken(3 << LeaseId::MINTED_UNDER));
+        let _ = lead_tx.send(());
+    });
+    let lead_finished_under_named = lead_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+    drop(named_guard);
+    seeker.join().expect("seeker exits cleanly");
+    leader.join().expect("leader exits cleanly");
+
+    assert!(
+        session.take_named().is_empty(),
+        "lead_taken must not leave a stale named lease in the detached Turned"
+    );
+    assert!(
+        !lead_finished_under_named,
+        "lead_taken must wait for name_out to finish under Tickets::file"
+    );
+
+    // 2. A Turned::told() waker notified by name_out observes both Tickets::file and Turned::named
+    //    unlocked.
+    struct CheckUnlockedOnNamed {
+        store: Arc<MemoryStore>,
+        session: Arc<Turned>,
+        woke: AtomicBool,
+        file_unlocked: AtomicBool,
+        taken: Mutex<Vec<u64>>,
+    }
+
+    impl Wake for CheckUnlockedOnNamed {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            let unlocked = !self
+                .store
+                .with_snapshot(|world| world.front().tickets_file_is_locked());
+            self.file_unlocked.store(unlocked, Ordering::SeqCst);
+            *self.taken.lock() = self.session.take_named();
+        }
+    }
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        let bed = bed_of(crossed_at_two(true));
+        let hand = open(&bed.0, GATEWAY);
+        let session = session_of(&bed.0, GATEWAY);
+        let sent = two_sent(&bed, &hand);
+        let check = Arc::new(CheckUnlockedOnNamed {
+            store: Arc::clone(&bed.0),
+            session: Arc::clone(&session),
+            woke: AtomicBool::new(false),
+            file_unlocked: AtomicBool::new(false),
+            taken: Mutex::new(Vec::new()),
+        });
+        let waker = Waker::from(Arc::clone(&check));
+        let mut cx = Context::from_waker(&waker);
+        let mut told = pin!(session.told());
+        assert!(told.as_mut().poll(&mut cx).is_pending());
+
+        let _ = answered(&bed, arrival(3, None), OTHER, false);
+        assert!(check.woke.load(Ordering::SeqCst), "told waker ran");
+        assert!(
+            check.file_unlocked.load(Ordering::SeqCst),
+            "Tickets::file must be unlocked when name_out notifies Turned::told()"
+        );
+        assert_eq!(
+            *check.taken.lock(),
+            [sent[1].id.0],
+            "Turned::named must be unlocked when name_out notifies Turned::told()"
+        );
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("name_out notification must not deadlock on Tickets::file or Turned::named");
+    runner.join().expect("runner thread exits cleanly");
+}
+
+fn ranked_single_facts(name: &str, dp_size: u16, dp_rank: u16) -> WorkerFacts {
+    let engine = format!("http://{name}:8000");
+    let key = if dp_rank == 0 {
+        engine.clone()
+    } else {
+        format!("{engine}@{dp_rank}")
+    };
+    WorkerFacts {
+        key,
+        engine,
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: vec![BOOKED.to_owned()],
+        dp_size,
+        dp_rank,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    }
+}
+
+fn ranked_bed(document: AppliedSpec) -> Bed {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(document).expect("above the unbound start");
+    written_ready(&store, &objects, ranked_single_facts("h0", 2, 1));
+    written_ready(&store, &objects, ranked_single_facts("h1", 3, 2));
+    MemoryStore::set_term(&store, 1);
+    (store, objects)
+}
+
+fn leased_with_tokens(bed: &Bed, id: u8, band: i32, tokens: u32) -> Lease {
+    let mut frame = frame_of(id, None);
+    let facts = frame.facts.as_mut().expect("the frame's facts");
+    (facts.priority, facts.prompt_tokens) = (band, tokens);
+    leased_frame(bed, frame)
+}
+
+fn send_at(bed: &Bed, hand: &Hand, lease: &Lease, target_index: u32) {
+    let frame = proto::Dispatched {
+        target_index,
+        ..a_dispatched(lease.id.0)
+    };
+    lifecycle::dispatched(&bed.0, hand, &frame, Instant::now()).expect("the frame reads");
+}
+
+#[test]
+fn a_single_fallback_dispatch_lists_against_its_dispatched_worker() {
+    for (block_original, release_end) in [(true, false), (false, false), (false, true)] {
+        let bed = ranked_bed(crossed_at_two(true));
+        let (store, objects) = &bed;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let moved = leased(&bed, 1);
+        let sides = store.sides(GATEWAY, moved.id).expect("lease on file");
+        let (w0, r0) = sides.record.target_at(0).expect("first target");
+        let (w1, r1) = sides.record.target_at(1).expect("fallback target");
+        assert_ne!(w0, w1, "two distinct workers");
+        assert_ne!(r1, 0, "fallback target carries a nonzero DP rank");
+        assert_ne!(r0, r1, "distinct DP ranks");
+
+        send_at(&bed, &hand, &moved, 1);
+        pass(store);
+
+        let label = format!("block_original={block_original}, release_end={release_end}");
+        if block_original {
+            stand(objects, store, w1, WorkerStatus::NotReady);
+            pass(store);
+            let blocker = leased_in(&bed, 2, -5);
+            assert_eq!(blocker.booked, w0, "{label}: blocker fills original worker");
+            send(&bed, &hand, &blocker);
+            pass(store);
+
+            let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+            assert!(
+                session.take_named().is_empty(),
+                "{label}: arrival blocked on original w0 must not evict lease dispatched to w1"
+            );
+        } else {
+            stand(objects, store, w0, WorkerStatus::NotReady);
+            pass(store);
+
+            let ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+            assert_eq!(
+                session.take_named(),
+                [moved.id.0],
+                "{label}: arrival blocked on fallback w1 must evict the dispatched lease"
+            );
+            if release_end {
+                let abandoned = proto::Released {
+                    reason: Reason::Abandoned.into(),
+                    ..a_released(moved.id.0)
+                };
+                lifecycle::released(store, &hand, &abandoned).expect("the frame reads");
+            } else {
+                let ended = proto::Completed {
+                    served: w1.0,
+                    ..ended_with_no_byte(&moved)
+                };
+                completed(store, &hand, &ended).expect("the frame reads");
+            }
+            assert_eq!(counted_out(store), Some(1), "{label}: counted once");
+            assert_eq!(tries(store), [0, 1, 0], "{label}: put out once");
+            assert_eq!(
+                turned(store, OTHER),
+                [ticket],
+                "{label}: ending the fallback lease frees (w1, dp_rank={r1}) for the waiting ticket"
+            );
+            let placed = answered(&bed, arrival(3, Some(ticket)), OTHER, false);
+            let first = placed
+                .pick()
+                .and_then(|pick| pick.targets.first())
+                .expect("woken ticket places");
+            assert_eq!((first.id, first.dp_rank), (w1, r1), "{label}: placed on w1");
+        }
+    }
+}
+
+#[test]
+fn a_single_fallback_dispatch_uses_fallback_token_credit_for_preemption() {
+    for (moved_tokens, filler_tokens, expect_evict) in [(60, 40, true), (40, 60, false)] {
+        let document = PolicySpec::preset("round_robin").expect("a preset of this build");
+        let load_limit = serde_json::json!({
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 50,
+        });
+        let bed = ranked_bed(granting(
+            document,
+            serde_json::json!({ "single": [load_limit] }),
+            true,
+        ));
+        let (store, objects) = &bed;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let moved = leased_with_tokens(&bed, 1, -100, moved_tokens);
+        let sides = store.sides(GATEWAY, moved.id).expect("lease on file");
+        let (w0, _) = sides.record.target_at(0).expect("first target");
+        let (w1, _) = sides.record.target_at(1).expect("fallback target");
+        assert_ne!(w0, w1);
+
+        send_at(&bed, &hand, &moved, 1);
+        stand(objects, store, w0, WorkerStatus::NotReady);
+        pass(store);
+
+        let filler = leased_with_tokens(&bed, 2, -5, filler_tokens);
+        assert_eq!(filler.booked, w1, "filler joins fallback worker w1");
+        send(&bed, &hand, &filler);
+        pass(store);
+
+        let mut arriving = arrival(3, None);
+        arriving.facts.as_mut().expect("facts").prompt_tokens = 10;
+        let ticket = ticket_of(&answered(&bed, arriving, OTHER, false));
+        let named = session.take_named();
+        if expect_evict {
+            assert_eq!(
+                named,
+                [moved.id.0],
+                "{moved_tokens}-token fallback lease on w1 reopens w1 to 40 <= 50"
+            );
+            let ended = proto::Completed {
+                served: w1.0,
+                ..ended_with_no_byte(&moved)
+            };
+            completed(store, &hand, &ended).expect("the frame reads");
+            assert_eq!(counted_out(store), Some(1));
+            assert_eq!(
+                turned(store, OTHER),
+                [ticket],
+                "ending the evicted fallback lease frees its token credit and wakes the ticket"
+            );
+        } else {
+            assert!(
+                named.is_empty(),
+                "{moved_tokens}-token fallback lease on w1 leaves 60 > 50 and must not evict"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_out_of_range_single_dispatch_ends_cleanly_without_perturbing_credit() {
+    for release_end in [false, true] {
+        let bed = ranked_bed(crossed_at_two(true));
+        let (store, objects) = &bed;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let untaken = leased(&bed, 1);
+        let sides = store.sides(GATEWAY, untaken.id).expect("lease on file");
+        let (w0, _) = sides.record.target_at(0).expect("first target");
+        let (w1, _) = sides.record.target_at(1).expect("second target");
+        send_at(&bed, &hand, &untaken, 5);
+        pass(store);
+
+        stand(objects, store, w1, WorkerStatus::NotReady);
+        pass(store);
+        let blocker = leased_in(&bed, 2, -5);
+        assert_eq!(blocker.booked, w0, "untaken dispatch left w0 free");
+        send(&bed, &hand, &blocker);
+        pass(store);
+
+        let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
+        assert!(
+            session.take_named().is_empty(),
+            "release_end={release_end}: out-of-range dispatch holds no credit and is not evicted"
+        );
+        if release_end {
+            let abandoned = proto::Released {
+                reason: Reason::Abandoned.into(),
+                ..a_released(untaken.id.0)
+            };
+            lifecycle::released(store, &hand, &abandoned).expect("the frame reads");
+        } else {
+            completed(store, &hand, &ended_with_no_byte(&untaken)).expect("the frame reads");
+        }
+        assert_eq!(counted_out(store), None);
+        assert_eq!(tries(store), [0, 0, 0]);
+        assert!(
+            turned(store, OTHER).is_empty(),
+            "release_end={release_end}: ending an out-of-range dispatch must not free w0's real credit"
+        );
+    }
 }

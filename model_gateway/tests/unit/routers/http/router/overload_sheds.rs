@@ -275,7 +275,7 @@ async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
         let mut request = streamed(&chat);
         let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         request.extensions_mut().insert(caller);
-        HandedBackRefusal::carry(&mut request, "m", SelectionRefusal::AllOverloaded);
+        HandedBack::carry_refusal(&mut request, "m", SelectionRefusal::AllOverloaded(None));
         let send = cache_trace::scope(true, async {
             let answer = buffered_chat(&router, request).await;
             (answer, cache_trace::captured_selections())
@@ -368,7 +368,6 @@ async fn saturation_is_judged_by_the_binding_even_when_the_pool_has_unflagged_wo
             spec["bindings"][0]["labels"] = json!(["tier=gold"]);
         }
         if by_queue {
-            spec["view"]["max_report_age_ms"] = json!(60_000);
             spec["admissions"] = json!({"batch": {"load_limits": {
                 "single": [{"limit": 1, "metrics": [{"name": "load.queued"}]}]
             }}});
@@ -527,7 +526,7 @@ async fn a_hidden_filter_keeps_its_shed_reason_and_a_named_refusal_keeps_its_ans
         assert!(rows.is_empty(), "the body may still name another model");
         let counted = (expected == SHED).then_some(SELECTION_SHED);
         assert_eq!(
-            matches!(refusal, SelectionRefusal::AllOverloaded),
+            matches!(refusal, SelectionRefusal::AllOverloaded(_)),
             counted.is_some()
         );
         let send = async { router.selection_answer(STREAMED_SITE, "m", refusal) };
@@ -755,7 +754,7 @@ async fn assert_pool_refusal(router: &Arc<Router>, pool: &str, code: &str) {
             .extensions_mut()
             .insert(caller.with_extension(Arc::clone(&scope)));
         if entry == Entry::CarriedFromAnotherModel {
-            HandedBackRefusal::carry(&mut request, "other", SelectionRefusal::AllOverloaded);
+            HandedBack::carry_refusal(&mut request, "other", SelectionRefusal::AllOverloaded(None));
         }
         let send = cache_trace::scope(true, async {
             let answer = if entry == Entry::Streamed {

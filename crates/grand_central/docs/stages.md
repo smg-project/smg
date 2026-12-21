@@ -32,7 +32,7 @@ No filter takes a parameter under its bare name.
   Even when every prefill is overloaded, the decode profile keeps its overload check if any eligible partner of the chosen prefill passes.
 - Under a steering policy with `has-capacity`, admission waits if every compatible prefill is overloaded and out of slots.
   The prefill picker takes no turn while the request waits.
-- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 `worker_overload_protection_shed`, with `Retry-After`.
+- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 (or `refusal.status`) `worker_overload_protection_shed`, with `Retry-After` and any `refusal.headers` of the refusing profile.
 - The binding's older `overload.shed_when_all_vetoed: true` refuses the same way.
   A profile that writes `false` conflicts with that setting.
 - The binding's own profiles, its canary and every profile a request can name share one rule.
@@ -110,8 +110,6 @@ profiles:
   The request's own values alone are refused there: every worker would read the same sum.
 
 - A worker that lacks a named value has no room: one with no report under a `load.` name, or one whose report does not count its resident tokens.
-
-- Under `view.max_report_age_ms` an older report reads as none.
 
 - The filter stays soft.
   Where no worker has room, every worker stands, and the filter sheds nothing.
@@ -249,7 +247,7 @@ Under a `decay` above zero a holder's backlog takes from its match:
 
 - The workers a tree's match names stand at 1 each before the decay.
 
-- A backlog is read in 32 bits, from a report no older than the profile reads.
+- A backlog is read in 32 bits, from the row's report.
   The classic policy holds it in 64 and reads its monitor's last snapshot.
 
 - A decay weighs every holder, as the classic policy decays each one.
@@ -546,8 +544,6 @@ These rules hold for the reports:
 
 - Such a controller gives none yet to a document that holds a stage that keeps reports.
   There no report ends a send: the other events of the list above do.
-
-- A report older than `view.max_report_age_ms` still ends sends as a fresh one does.
 
 - A `least-cost` that names a `sent.` term asks the host for load reports even where no term reads one, because a report ends sends.
 

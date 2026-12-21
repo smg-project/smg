@@ -167,6 +167,29 @@ fn tripping_breaker_while_overloaded_moves_published_word() {
 }
 
 #[test]
+fn circuit_breaker_state_clears_open_bit_when_overloaded_and_updates_summary() {
+    let worker = test_worker("http://worker:8000");
+    let rt = worker.runtime_state().expect("basic worker runtime");
+    worker.set_status(WorkerStatus::Ready);
+    let summary = summary_of(&[Arc::clone(&worker)]);
+    assert!(worker.set_overloaded(true));
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(rt.published_routing(), PublishedRouting::Unavailable);
+    assert!(!summary.try_snapshot().expect("quiescent").all_overloaded());
+
+    let before = published_word();
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+    assert_eq!(rt.published_routing(), PublishedRouting::Overloaded);
+    assert!(published_word() > before);
+    assert_matches_scan(&summary, &[Arc::clone(&worker)]);
+    assert!(summary.try_snapshot().expect("quiescent").all_overloaded());
+    assert_eq!(
+        assert_no_publish_on(&worker, |w| w.circuit_breaker_state()),
+        CircuitState::HalfOpen
+    );
+}
+
+#[test]
 fn published_routing_tracks_overload_unavailability_and_breaker_moves() {
     let worker = test_worker("http://worker:8000");
     let rt = worker.runtime_state().expect("basic worker runtime");

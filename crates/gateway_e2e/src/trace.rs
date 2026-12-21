@@ -7,9 +7,9 @@ use serde_json::Value;
 
 use crate::{
     bed::Bed,
-    cell::{Entry, Expectation, Loaded},
+    cell::{Cell, Entry, Expectation, Loaded, Step},
     http,
-    metrics::{Metric, Sample, EACH_GATEWAY},
+    metrics::{Metric, Rise, Sample, EACH_GATEWAY},
     receipts::{Receipts, Sent},
 };
 
@@ -131,20 +131,86 @@ fn read_on<'a>(
     })
 }
 
-pub fn expects_local_placement_for(expected: &[Entry], gateway: &str, is_first: bool) -> bool {
-    read_on(expected, gateway, is_first).any(|metric| {
-        metric.name == PLACED_WITHOUT_CONTROLLER
-            && (metric.is.is_some_and(|value| value > 0.0)
-                || metric.min.is_some_and(|value| value > 0.0))
-    })
+fn step_pos(script: &[Step], pred: impl Fn(&Step) -> bool) -> Option<usize> {
+    Some(script.iter().position(pred)? + 1)
 }
 
-fn states(expected: &[Entry], gateway: &str, is_first: bool, sample: &Sample) -> bool {
-    read_on(expected, gateway, is_first).any(|metric| {
-        let mut labels = metric.labels.iter();
-        metric.name == sample.name
-            && labels.all(|(name, value)| sample.labels.get(name) == Some(value))
-    })
+fn metric_span(script: &[Step], m: &Metric, positive: bool) -> Option<(usize, usize)> {
+    let [since, until] = m.marks();
+    let mark = |mk| step_pos(script, |st| matches!(st, Step::Mark(n) if n == mk));
+    let abs = if positive {
+        m.is > Some(0.0) || m.min > Some(0.0)
+    } else {
+        m.is.is_some() || m.min.is_some() || m.max.is_some()
+    };
+    let pos_rose = matches!(
+        m.rose,
+        Some(Some(Rise::Exactly(v) | Rise::Between { min: Some(v), .. })) if v > 0.0
+    );
+    let lo = if abs || (!positive && since.is_none()) {
+        0
+    } else if !positive || pos_rose {
+        mark(since?)?
+    } else {
+        return None;
+    };
+    let hi = until.map_or(Some(script.len() + 1), mark)?;
+    (lo < hi).then_some((lo, hi))
+}
+
+fn unstated_sample(
+    cell: &Cell,
+    marks: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
+    gw: &str,
+    is_first: bool,
+    sample: &Sample,
+) -> Option<Sample> {
+    let end = cell.script.len() + 1;
+    let mut spans = Vec::new();
+    for m in read_on(&cell.expect, gw, is_first) {
+        let mut labels = m.labels.iter();
+        if m.name != sample.name || !labels.all(|(k, v)| sample.labels.get(k) == Some(v)) {
+            continue;
+        }
+        if let Some(span) = metric_span(&cell.script, m, false) {
+            if span == (0, end) {
+                return None;
+            }
+            spans.push(span);
+        }
+    }
+    if spans.is_empty() || !sample.value.is_finite() {
+        return Some(sample.clone());
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in spans {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    let val_at = |p: usize| -> Option<f64> {
+        if p == 0 || p == end {
+            return Some(if p == 0 { 0.0 } else { sample.value });
+        }
+        let Step::Mark(mk) = cell.script.get(p - 1)? else {
+            return None;
+        };
+        let page = marks.get(mk)?.get(gw)?;
+        page.iter()
+            .filter(|s| s.name == sample.name && s.labels == sample.labels)
+            .try_fold(0.0, |acc, s| s.value.is_finite().then_some(acc + s.value))
+    };
+    let mut rem = sample.value;
+    for (a, b) in merged {
+        if let (Some(x), Some(y)) = (val_at(a), val_at(b)) {
+            rem -= (y - x).max(0.0);
+        }
+    }
+    let mut out = sample.clone();
+    out.value = rem;
+    (rem > 1e-9).then_some(out)
 }
 
 pub fn check_controller(trace: &Trace) -> Vec<String> {
@@ -187,25 +253,16 @@ pub async fn explain_requests(
     client: &Client,
     receipts: &Receipts,
 ) -> Result<Explained> {
-    explain_sent(gateway, client, receipts.gateway_sent()).await
-}
-
-pub async fn explain_requests_via(
-    gateway: &str,
-    via: &str,
-    is_first: bool,
-    client: &Client,
-    receipts: &Receipts,
-) -> Result<Explained> {
-    explain_sent(gateway, client, receipts.gateway_sent_via(via, is_first)).await
+    let sent = receipts.gateway_sent();
+    Ok(explain_sent(gateway, client, sent).await?.0)
 }
 
 async fn explain_sent<'a>(
     gateway: &str,
     client: &Client,
     sent: impl Iterator<Item = &'a Sent>,
-) -> Result<Explained> {
-    let mut keys: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
+) -> Result<(Explained, Vec<(String, String)>)> {
+    let mut keys: Vec<(&str, Vec<(usize, &'a Sent)>)> = Vec::new();
     let mut index_of: HashMap<&str, usize> = HashMap::new();
     for (idx, sent) in sent.enumerate() {
         let effective = sent.effective_id();
@@ -218,14 +275,15 @@ async fn explain_sent<'a>(
             .flatten()
         {
             if let Some(&slot) = index_of.get(key) {
-                keys[slot].1.push((idx, sent.id.as_str()));
+                keys[slot].1.push((idx, sent));
             } else {
                 index_of.insert(key, keys.len());
-                keys.push((key, vec![(idx, sent.id.as_str())]));
+                keys.push((key, vec![(idx, sent)]));
             }
         }
     }
     let mut explained = Explained::default();
+    let mut local_hits = Vec::new();
     let mut explained_indices = BTreeSet::new();
     for (key, owners) in keys {
         if let [(idx, _)] = owners.as_slice() {
@@ -234,15 +292,16 @@ async fn explain_sent<'a>(
             }
         }
         if explain_one(gateway, client, key).await? {
-            if let [(idx, id)] = owners.as_slice() {
+            if let [(idx, sent)] = owners.as_slice() {
                 explained_indices.insert(*idx);
-                explained.locally.insert((*id).to_string());
+                explained.locally.insert(sent.id.clone());
+                local_hits.push((sent.id.clone(), sent.send.clone()));
             } else {
                 explained.ambiguous.insert(key.to_string());
             }
         }
     }
-    Ok(explained)
+    Ok((explained, local_hits))
 }
 
 async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<bool> {
@@ -280,6 +339,7 @@ pub async fn check(
     bed: &Bed,
     client: &Client,
     at_rest: &[(&str, &[Sample])],
+    mark_metrics: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
 ) -> (Option<Trace>, Vec<String>) {
     let under_controller = cell.cell.states_controller();
     let sample = cell.final_spec().and_then(spec_explain_sample);
@@ -300,6 +360,7 @@ pub async fn check(
     for (index, &(name, page)) in at_rest.iter().enumerate() {
         let is_first = index == 0;
         let mut gw_trace = Trace::from_metrics(page);
+        let mut local_hits = Vec::new();
         if sample.is_some() {
             let target = if bed_names.is_empty() {
                 bed.gateway(None)
@@ -308,10 +369,12 @@ pub async fn check(
             };
             match target {
                 Ok(url) => {
-                    match explain_requests_via(url, name, is_first, client, receipts).await {
-                        Ok(explained) => {
+                    let sent = receipts.gateway_sent_via(name, is_first);
+                    match explain_sent(url, client, sent).await {
+                        Ok((explained, hits)) => {
                             gw_trace.explained_locally = explained.locally;
                             gw_trace.explained_ambiguous = explained.ambiguous;
+                            local_hits = hits;
                         }
                         Err(error) => {
                             findings.push(label(
@@ -335,13 +398,23 @@ pub async fn check(
         }
         if under_controller {
             let expected = &cell.cell.expect;
-            let unstated = (page.iter()).filter(|sample| !states(expected, name, is_first, sample));
-            let mut rest = Trace::from_metrics(unstated);
-            if !expects_local_placement_for(expected, name, is_first) {
-                rest.explained_locally
-                    .clone_from(&gw_trace.explained_locally);
-                rest.explained_ambiguous
-                    .clone_from(&gw_trace.explained_ambiguous);
+            let unstated: Vec<Sample> = page
+                .iter()
+                .filter_map(|s| unstated_sample(&cell.cell, mark_metrics, name, is_first, s))
+                .collect();
+            let mut rest = Trace::from_metrics(&unstated);
+            rest.explained_ambiguous
+                .clone_from(&gw_trace.explained_ambiguous);
+            let script = &cell.cell.script;
+            let spans: Vec<_> = read_on(expected, name, is_first)
+                .filter(|m| m.name == PLACED_WITHOUT_CONTROLLER)
+                .filter_map(|m| metric_span(script, m, true))
+                .collect();
+            for (id, send) in &local_hits {
+                let pos = step_pos(script, |st| matches!(st, Step::Send(x) if x.name == *send));
+                if !pos.is_some_and(|p| spans.iter().any(|&(lo, hi)| lo < p && p < hi)) {
+                    rest.explained_locally.insert(id.clone());
+                }
             }
             for finding in check_controller(&rest) {
                 findings.push(label(name, finding));

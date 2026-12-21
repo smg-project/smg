@@ -916,7 +916,9 @@ fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     assert_eq!((id, hit.blocks), (holder, hit.of));
 
     let mut document = bound("indexed", &held);
-    let rule = r#"{"sticky_header":"x-talk"}"#;
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = "{}";
     document.set_rule(1, serde_json::from_str(rule).ok());
     assert!(document.bindings[1].sessions.is_some());
     let engine = taken(&document);

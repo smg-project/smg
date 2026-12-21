@@ -58,8 +58,8 @@ A gateway's `/policy/explain/{id}` shows only the decisions the gateway made by 
 For a request the controller decided, ask the controller that leads, through its `Explain` call.
 `Explain` is the gRPC call `smg.policy.v1.GrandCentral/Explain` on the control listener (`--control-listen`), and it takes a `gateway_id` and a `request_id`.
 
-The `gateway_id` is the gateway's name: `<HOSTNAME>-<port>`, with its own listen port.
-With no `HOSTNAME`, under port 0, or where the controller would not take that name, the gateway takes a random `smg-<uuid>` at each start.
+The `gateway_id` is the gateway's name: under mutual TLS, its client certificate subject; otherwise `<HOSTNAME>-<port>`, with its own listen port.
+Without mutual TLS, with no `HOSTNAME`, under port 0, or where the controller would not take that name, the gateway takes a random `smg-<uuid>` at each start.
 The gateway logs its name once at its start, in the line `Grand Central: gateway <name> follows the workers of the controller at <address>`.
 The gateway's 404 for such an id ends with that name.
 
@@ -158,11 +158,9 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 
 ### When load reports stop
 
-- With no `view.max_report_age_ms` in the spec, a report counts at any age: scorers keep reading each worker's last report.
-- With it, an older report no longer counts: `least-load`, for one, then scores by counts of requests in flight.
-- A load limit that reads a `load.` name counts only the workers with a fresh report, so with none left no worker has capacity.
+- A report counts at any age: scorers and load limits keep reading the last report a worker holds.
+- A load limit that reads a `load.` name counts only the workers that hold a report.
 - A load limit that reads `sent.` terms alone counts every worker, with or without a report.
-- [The age of a load report](policy-spec.md#the-age-of-a-load-report) lists the stages that follow the limit.
 
 ## Log entries
 

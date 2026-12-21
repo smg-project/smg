@@ -1,7 +1,5 @@
 # One send fills the limit at 1. Only a running request brings the use ratio to 2.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     pick: round-robin

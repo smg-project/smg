@@ -14,6 +14,7 @@ use smg_worker::load::state::LoadReceiver;
 use tokio::sync::watch;
 use tonic::{
     codegen::http,
+    metadata::AsciiMetadataValue,
     server::NamedService,
     service::{interceptor::InterceptedService, Routes},
     Code, Request, Response, Status, Streaming,
@@ -66,7 +67,7 @@ use crate::{
             self,
             grand_central_server::{GrandCentral, GrandCentralServer},
         },
-        protocol::{settings_digest, spec_once_applied, SpecState},
+        protocol::{settings_digest, spec_once_applied, SpecState, WATCH_CAUGHT_UP},
         replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
@@ -284,6 +285,27 @@ impl Shared {
         Metrics::observing(self.mismatches.clone(), self.restores.clone())
     }
 
+    fn spec_only_checker(
+        &self,
+        received: &[u8],
+        replica_flags: Vec<u8>,
+    ) -> impl Fn() -> bool + Send + 'static {
+        let received = received.to_vec();
+        let generations = Arc::clone(&self.generations);
+        let breaker = self.objects.breaker_settings();
+        move || {
+            let matches = |state| settings_digest(state, &breaker, &replica_flags) == received;
+            if matches(SpecState::Unapplied) || matches(SpecState::Running(None)) {
+                return true;
+            }
+            generations
+                .known_digests()
+                .into_iter()
+                .rev()
+                .any(|digest| matches(SpecState::Running(Some(digest))))
+        }
+    }
+
     pub(super) fn compare_gateway(&self, hello: &proto::Hello) -> (u64, Option<Mismatch>) {
         let (generation, spec) = self.generations.standing();
         let breaker = self.objects.breaker_settings();
@@ -300,6 +322,7 @@ impl Shared {
             &hello.gateway_id,
             &hello.settings_digest,
             &digest,
+            || self.spec_only_checker(&hello.settings_digest, Vec::new()),
         );
         (generation, mismatch)
     }
@@ -318,6 +341,7 @@ impl Shared {
             &hello.replica_id,
             &hello.settings_digest,
             &self.replica_digest(hello.last_applied_seq),
+            || self.spec_only_checker(&hello.settings_digest, self.replica_flags.clone()),
         )
     }
 
@@ -869,6 +893,15 @@ impl Service {
                     rest: InterceptedService::new(rest, told),
                 })
             }
+            Layer::Mtls => {
+                let verified = |request: Request<()>| -> Result<Request<()>, Status> {
+                    Ok(principal::mtls(request))
+                };
+                Routes::new(ByCall {
+                    decide: InterceptedService::new(decide, verified),
+                    rest: InterceptedService::new(rest, verified),
+                })
+            }
         }
     }
 
@@ -1083,7 +1116,14 @@ impl GrandCentral for Service {
         let asked = request.get_ref();
         let start = watch_workers::start(asked)?;
         let watching = self.shared.watch(term, by, start, &asked.models)?;
-        Ok(Response::new(watching))
+        let caught_up = watching.caught_up();
+        let mut response = Response::new(watching);
+        if caught_up {
+            response
+                .metadata_mut()
+                .insert(WATCH_CAUGHT_UP, AsciiMetadataValue::from_static("1"));
+        }
+        Ok(response)
     }
 
     async fn register_worker(

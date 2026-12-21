@@ -1,5 +1,4 @@
 apiVersion: smg.policy/v1
-view: { max_report_age_ms: 30000 }
 admissions:
   worker_load:
     load_limits:

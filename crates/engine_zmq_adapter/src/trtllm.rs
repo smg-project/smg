@@ -58,6 +58,11 @@ impl TrtllmGenerateStream {
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
     }
+
+    /// The ZMQ identity of the engine serving this choice.
+    pub fn engine_id(&self) -> &engine_zmq_client::EngineId {
+        self.inner.engine_id()
+    }
 }
 
 impl finish::Parts for TrtllmGenerateStream {

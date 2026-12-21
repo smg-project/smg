@@ -102,7 +102,12 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
             tokens: 4096,
             uncached: 0,
         };
-        let moved = admitted.sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (sent, Some(held)));
+        let moved = admitted.sent_booked(
+            (0, Key::Seed(1)),
+            (FIRST, false),
+            (room.ids[0], 0),
+            (sent, Some(held)),
+        );
         assert!(moved, "the part stood on the worker it went to");
         load_limits.sent_listed(&listed, Side::Single, Some((sent.tokens, held)));
         let other = Part {

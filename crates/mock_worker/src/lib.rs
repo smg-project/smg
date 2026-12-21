@@ -8,6 +8,7 @@ pub mod calibrate;
 pub mod config;
 pub mod drain;
 pub mod engine;
+pub mod fidelity;
 pub mod grpc;
 pub mod http;
 pub mod kv_zmq;

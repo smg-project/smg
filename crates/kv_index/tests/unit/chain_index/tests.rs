@@ -58,7 +58,7 @@ fn array_classes_round_up_and_back() {
 #[test]
 fn the_arena_holds_whole_chunks_and_keeps_them() {
     const CHUNK_BYTES: usize = WORD_CHUNK * size_of::<AtomicU64>();
-    // Two header words and a 16-word class array: the 18 words a short chain's hashes take.
+    // Two header words and a 16-word class array: the 18 words of one small hash array.
     const ARRAY_WORDS: usize = 16 + 2;
     let contents = [7u64; 16];
     let arena = WordArena::new();
@@ -311,11 +311,11 @@ fn a_short_chain_grown_block_by_block_sits_in_a_twelve_word_class() {
     }
     assert_eq!(scores(&index, &held), vec![(w, 12)]);
     let at = mw.get(blocks[11].seq_hash).expect("held");
-    let run = index.slab.run(at.run);
+    let (run, writer) = index.slab.run_and_writer(at.run);
     assert_eq!(run.len(), 12, "one run");
     let (block, engine) = (
         run.block.load(Ordering::Relaxed),
-        run.engine.load(Ordering::Relaxed),
+        writer.engine.load(Ordering::Relaxed),
     );
     assert_eq!(
         index.arena.array_capacity(block),
@@ -323,9 +323,9 @@ fn a_short_chain_grown_block_by_block_sits_in_a_twelve_word_class() {
         "the content array's class"
     );
     assert_eq!(
-        index.arena.array_capacity(engine),
-        12,
-        "the engine twin's class"
+        engine,
+        block + 12,
+        "the engine twin behind the content array's twelve words"
     );
 }
 
@@ -1111,7 +1111,7 @@ fn a_placement_recorded_before_a_split_is_not_a_move() {
             .run,
         suffix.run
     );
-    index.write_placements(a, &blocks, pending, &mut ma);
+    index.write_placements(a, &blocks, &pending, &mut ma);
     assert_eq!(index.stats().moved_hashes, 0);
     assert_eq!(index.worker_block_count(a), 8);
     assert_eq!(ma.len(), 8);
@@ -1307,20 +1307,90 @@ fn emptiness_follows_the_blocks() {
     assert!(index.is_empty());
 }
 
-/// A content array recycled from a larger class gets an engine-hash twin of at least that
-/// capacity, so an in-place append (which claims room from the content header and writes
-/// both arrays) never runs past the twin into the words behind it.
+/// A content array recycled from a larger class gets an engine-hash twin of that capacity,
+/// the pair being recycled whole, so an in-place append (which claims room from the content
+/// header and writes both arrays) never runs past the twin into the words behind it.
 #[test]
 fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
     let mut mw = ChainBlockMap::default();
-    // One freed array two classes above what 140 blocks ask for: the content array takes
-    // it, the twin must not come out smaller.
+    // One freed pair two classes above what 140 blocks ask for, left by a chain of 199 blocks
+    // that came and went: the content array takes it, the twin must not come out smaller.
+    let gone: Vec<ContentHash> = (0..199).map(|p| content(8, p)).collect();
+    let gone = blocks_of(&gone);
+    index
+        .apply_stored(w, &gone, None, &mut mw)
+        .expect("a chain of the larger class");
+    let big = index
+        .slab
+        .run(mw.get(gone[0].seq_hash).expect("mapped").run)
+        .block
+        .load(Ordering::Relaxed);
+    assert_eq!(index.arena.array_capacity(big), 224);
+    let hashes: Vec<SequenceHash> = gone.iter().map(|block| block.seq_hash).collect();
+    index.apply_removed(w, &hashes, &mut mw);
+    let chain: Vec<ContentHash> = (0..200).map(|p| content(9, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(w, &blocks[..140], None, &mut mw)
+        .expect("first store");
+    let run_id = mw.get(blocks[0].seq_hash).expect("mapped").run;
+    let (run, writer) = index.slab.run_and_writer(run_id);
+    let (block, engine) = (
+        run.block.load(Ordering::Relaxed),
+        writer.engine.load(Ordering::Relaxed),
+    );
+    assert_eq!(block, big, "the recycled array was taken");
+    assert_eq!(
+        index.arena.array_capacity(block),
+        224,
+        "at the class it was freed at"
+    );
+    assert_eq!(
+        engine,
+        block + 224,
+        "the twin has the content array's words, to the end of the pair"
+    );
+    // Guard words bumped after the store: appending to 200 leaves them untouched.
+    let guard = index
+        .arena
+        .alloc_array([7; 8].into_iter(), 8)
+        .expect("room");
+    index
+        .apply_stored(w, &blocks[140..], Some(blocks[139].seq_hash), &mut mw)
+        .expect("append");
+    assert_eq!(run.len(), 200, "appended in place");
+    assert_eq!(
+        run.block.load(Ordering::Relaxed),
+        block,
+        "same content array"
+    );
+    for (slot, word) in index.arena.words(guard, 8).iter().enumerate() {
+        assert_eq!(
+            word.load(Ordering::Relaxed),
+            7,
+            "guard word {slot} overwritten"
+        );
+    }
+    for block in &blocks {
+        assert!(index.is_held(&mw, block.seq_hash), "{:?}", block.seq_hash);
+    }
+}
+
+/// Two-array fallback: a recycled content array's twin is at least as large.
+#[test]
+fn a_two_array_pairs_engine_twin_is_as_large_as_a_recycled_content_array() {
+    let mut index = ChainIndex::with_max_workers(8);
+    // 256-word cap forces two-array fallback (160-word pair = 322 > 256, 224-word array = 226).
+    index.lower_arena_cap(256);
+    let w = index.intern_worker("w").expect("id");
+    let mut mw = ChainBlockMap::default();
     let big = index
         .arena
         .alloc_array([0; 200].into_iter(), 200)
         .expect("room");
+    assert_eq!(index.arena.array_capacity(big), 224);
     index.arena.array_release(big);
     let chain: Vec<ContentHash> = (0..200).map(|p| content(9, p)).collect();
     let blocks = blocks_of(&chain);
@@ -1328,19 +1398,29 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
         .apply_stored(w, &blocks[..140], None, &mut mw)
         .expect("first store");
     let run_id = mw.get(blocks[0].seq_hash).expect("mapped").run;
-    let run = index.slab.run(run_id);
+    let (run, writer) = index.slab.run_and_writer(run_id);
     let (block, engine) = (
         run.block.load(Ordering::Relaxed),
-        run.engine.load(Ordering::Relaxed),
+        writer.engine.load(Ordering::Relaxed),
     );
-    assert_eq!(block, big, "the recycled array was taken");
+    assert_eq!(block, big, "the recycled content array was taken");
+    assert_eq!(
+        index.arena.array_capacity(block),
+        224,
+        "at the class it was freed at"
+    );
+    assert_eq!(
+        engine,
+        block + 224 + 2,
+        "laid as two arrays, a header of its own ahead of the twin"
+    );
     assert!(
         index.arena.array_capacity(engine) >= index.arena.array_capacity(block),
         "twin {} words, content {}",
         index.arena.array_capacity(engine),
         index.arena.array_capacity(block)
     );
-    // Words bumped right behind the twin: an overflowing append would land here.
+    // Guard words bumped behind the twin: an overflowing append lands here.
     let guard = index
         .arena
         .alloc_array([7; 8].into_iter(), 8)
@@ -1495,6 +1575,278 @@ fn other_content_under_known_engine_hashes_is_counted_and_placed_by_content() {
     assert!(mb.is_empty());
 }
 
+/// Runs whose pair fits one chunk share one two-word header (18 words for two 8-word arrays).
+#[test]
+fn a_run_lays_its_two_hash_arrays_behind_one_header() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let first: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    index
+        .apply_stored(w, &blocks_of(&first), None, &mut map)
+        .expect("store");
+    let mut fewest = u64::MAX;
+    for stream in 10..16 {
+        let child = child_of_the_first_run(stream);
+        let before = index.arena.used();
+        index
+            .apply_stored(w, &child, None, &mut map)
+            .expect("store");
+        fewest = fewest.min(index.arena.used() - before);
+        let (run, writer) = index
+            .slab
+            .run_and_writer(map.get(child[3].seq_hash).expect("mapped").run);
+        let (block, engine) = (
+            run.block.load(Ordering::Relaxed),
+            writer.engine.load(Ordering::Relaxed),
+        );
+        assert_eq!(
+            index.arena.array_capacity(block),
+            8,
+            "two blocks and their slack take the 8-word floor"
+        );
+        assert_eq!(engine, block + 8, "no header between the two arrays");
+    }
+    assert_eq!(fewest, 2 * 8 + 2, "one header for the two arrays");
+}
+
+/// Pairs exceeding `cap_words` fall back to two single-header arrays sharing `block`'s refs.
+#[test]
+fn a_pair_past_one_allocation_is_laid_as_two_arrays() {
+    let mut index = ChainIndex::with_max_workers(8);
+    index.lower_arena_cap(64);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let held: Vec<ContentHash> = (0..40).map(|p| content(4, p)).collect();
+    let blocks = blocks_of(&held);
+    index
+        .apply_stored(w, &blocks, None, &mut map)
+        .expect("store");
+    let (run, writer) = index
+        .slab
+        .run_and_writer(map.get(blocks[0].seq_hash).expect("mapped").run);
+    let (block, engine) = (
+        run.block.load(Ordering::Relaxed),
+        writer.engine.load(Ordering::Relaxed),
+    );
+    assert_eq!(index.arena.array_capacity(block), 48);
+    assert_eq!(index.arena.array_capacity(engine), 48);
+    assert_eq!(engine, block + 48 + 2, "a header of its own ahead of it");
+    index.apply_removed(w, &[blocks[20].seq_hash], &mut map);
+    assert_eq!(scores(&index, &held), vec![(w, 20)]);
+    assert_eq!(index.stats().splits_by_hole, 1);
+    assert_eq!(
+        index.arena.word(block - 1).load(Ordering::Relaxed),
+        2,
+        "two runs share the content array"
+    );
+    assert_eq!(
+        index.arena.word(engine - 1).load(Ordering::Relaxed),
+        1,
+        "and the engine array with it, under the one count"
+    );
+    index.apply_cleared(w, &mut map);
+    let stats = index.stats();
+    assert_eq!(stats.runs_live, 0);
+    assert_eq!(
+        stats.arena_free_bytes,
+        stats.arena_bytes - 8,
+        "every array and table is back in a free list"
+    );
+}
+
+/// Two-array release distinguishes layouts even when `block + capacity == 2^32`.
+#[test]
+fn a_two_array_pair_whose_content_array_ends_the_arena_is_released() {
+    let mut index = ChainIndex::with_max_workers(8);
+    index.lower_arena_cap(64);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let held: Vec<ContentHash> = (0..50).map(|p| content(4, p)).collect();
+    let blocks = blocks_of(&held);
+    index
+        .apply_stored(w, &blocks[..40], None, &mut map)
+        .expect("store");
+    // FIFO free list hands out `last` (ending the arena) for the content array first.
+    let low = index
+        .arena
+        .alloc_array([0; 56].into_iter(), 56)
+        .expect("room");
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 58) as u64, Ordering::Relaxed);
+    let last = index
+        .arena
+        .alloc_array([0; 56].into_iter(), 56)
+        .expect("the arena's last 58 words");
+    assert_eq!(
+        last as usize + 56,
+        WORD_DIR * WORD_CHUNK,
+        "it ends the arena"
+    );
+    index.arena.array_release(last);
+    index.arena.array_release(low);
+    index
+        .apply_stored(w, &blocks[40..], Some(blocks[39].seq_hash), &mut map)
+        .expect("ten more blocks move the run to the two freed arrays");
+    let (run, writer) = index
+        .slab
+        .run_and_writer(map.get(blocks[0].seq_hash).expect("mapped").run);
+    assert_eq!(
+        (
+            run.block.load(Ordering::Relaxed),
+            writer.engine.load(Ordering::Relaxed),
+        ),
+        (last, low),
+        "two arrays, the content array the arena's last words"
+    );
+    index.apply_cleared(w, &mut map);
+    assert_eq!(index.stats().runs_live, 0);
+    assert_eq!(
+        index.arena.free_arrays[array_class(56)].len(),
+        2,
+        "both are back on the list of single arrays"
+    );
+}
+
+#[test]
+fn alloc_pair_respects_the_exact_cap_words_boundary() {
+    let mut arena = WordArena::new();
+    arena.cap_words = 2 * 16 + 2;
+    let sentinel = arena
+        .alloc_array([0xDEAD_BEEF_u64; 8].into_iter(), 8)
+        .expect("sentinel");
+    let (block, engine) = arena
+        .alloc_pair(
+            (0..16usize).map(|i| i as u64 + 1),
+            (0..16usize).map(|i| i as u64 + 101),
+            16,
+        )
+        .expect("exact-fit pair");
+    assert_eq!(arena.array_capacity(block), 16);
+    assert_eq!(engine, block + 16, "exact fit uses one header");
+    assert_eq!(arena.word(block - 1).load(Ordering::Relaxed), 1);
+    assert_eq!(
+        arena.word(sentinel + 7).load(Ordering::Relaxed),
+        0xDEAD_BEEF_u64,
+        "preceding allocation untouched"
+    );
+    arena.pair_release(block, engine);
+    assert_eq!(arena.free_words(), 2 * 16 + 2);
+
+    let mut tight = WordArena::new();
+    tight.cap_words = 2 * 16 + 1;
+    let (fb_block, fb_engine) = tight
+        .alloc_pair(
+            (0..16usize).map(|i| i as u64 + 1),
+            (0..16usize).map(|i| i as u64 + 101),
+            16,
+        )
+        .expect("one-word-short fallback");
+    assert_eq!(tight.array_capacity(fb_block), 16);
+    assert_eq!(tight.array_capacity(fb_engine), 16);
+    assert_eq!(
+        fb_engine,
+        fb_block + 16 + 2,
+        "one word past cap falls back to two arrays"
+    );
+}
+
+#[test]
+fn alloc_pair_recycles_within_array_fit_span_and_not_beyond() {
+    let arena = WordArena::new();
+    let span_cap = class_capacity(ARRAY_FIT_SPAN);
+    let (freed_block, freed_engine) = arena
+        .alloc_pair(
+            (0..span_cap).map(|i| i as u64 + 1),
+            (0..span_cap).map(|i| i as u64 + 101),
+            span_cap,
+        )
+        .expect("span pair");
+    arena.pair_release(freed_block, freed_engine);
+    assert_eq!(arena.free_words(), 2 * span_cap + 2);
+    let (recycled_block, recycled_engine) = arena
+        .alloc_pair(
+            (0..4usize).map(|i| i as u64 + 201),
+            (0..4usize).map(|i| i as u64 + 301),
+            8,
+        )
+        .expect("recycled from wanted + ARRAY_FIT_SPAN");
+    assert_eq!(
+        (recycled_block, recycled_engine),
+        (freed_block, freed_engine)
+    );
+    assert_eq!(arena.array_capacity(recycled_block), span_cap);
+    assert_eq!(arena.free_words(), 0);
+
+    let too_big_cap = class_capacity(2 + ARRAY_FIT_SPAN + 1);
+    let (big_block, big_engine) = arena
+        .alloc_pair(
+            (0..too_big_cap).map(|i| i as u64 + 1),
+            (0..too_big_cap).map(|i| i as u64 + 101),
+            too_big_cap,
+        )
+        .expect("oversized pair");
+    arena.pair_release(big_block, big_engine);
+    let wanted_cap = class_capacity(2);
+    let (fresh_block, fresh_engine) = arena
+        .alloc_pair(
+            (0..wanted_cap).map(|i| i as u64 + 1),
+            (0..wanted_cap).map(|i| i as u64 + 101),
+            wanted_cap,
+        )
+        .expect("fresh pair");
+    assert_ne!(
+        fresh_block, big_block,
+        "pair past ARRAY_FIT_SPAN not reused"
+    );
+    assert_eq!(arena.array_capacity(fresh_block), wanted_cap);
+    assert_eq!(fresh_engine, fresh_block + wanted_cap as u32);
+    assert_eq!(arena.free_words(), 2 * too_big_cap + 2);
+}
+
+#[test]
+fn pair_release_returns_two_array_fallback_blocks_at_their_headers() {
+    let mut arena = WordArena::new();
+    arena.cap_words = 64;
+    let sentinel = arena
+        .alloc_array([0xA5A5_u64; 8].into_iter(), 8)
+        .expect("sentinel");
+    let (block, engine) = arena
+        .alloc_pair(
+            (0..40usize).map(|i| i as u64 + 1),
+            (0..40usize).map(|i| i as u64 + 101),
+            48,
+        )
+        .expect("fallback pair");
+    assert!(
+        block > 4,
+        "block index distinguishes block - 2 from block / 2"
+    );
+    assert_eq!(engine, block + 48 + 2);
+    arena.pair_release(block, engine);
+    assert_eq!(arena.free_arrays[array_class(48)].len(), 2);
+    let (reused_block, reused_engine) = arena
+        .alloc_pair(
+            (0..40usize).map(|i| i as u64 + 501),
+            (0..40usize).map(|i| i as u64 + 601),
+            48,
+        )
+        .expect("reused fallback pair");
+    assert_eq!(
+        reused_block, block,
+        "content array popped at its own header"
+    );
+    assert_eq!(
+        reused_engine, engine,
+        "engine array popped at its own header"
+    );
+    assert_eq!(arena.array_capacity(reused_block), 48);
+    assert_eq!(arena.array_capacity(reused_engine), 48);
+    assert_eq!(arena.word(sentinel + 7).load(Ordering::Relaxed), 0xA5A5_u64);
+}
+
 /// The race the release harness caught: a split of the parent between a store walk's plan
 /// and its lock-free claim must make the insert give up, not link the child after the new
 /// end. Replayed deterministically: plan (take the version), split, then try the insert.
@@ -1541,9 +1893,7 @@ fn a_child_insert_planned_before_a_split_gives_up() {
         index.insert_child(parent, child, 10, contents[0], planned),
         Claim::Changed
     ));
-    let mut freed = Vec::new();
-    index.discard_run(child, w, &mut freed);
-    index.recycle(&mut freed);
+    index.discard_run(child, w);
     let mut longer = held.clone();
     longer.extend([content(3, 0), content(3, 1)]);
     let longer_blocks = blocks_of(&longer);
@@ -1933,13 +2283,15 @@ fn the_deepest_read_keeps_only_the_workers_its_caller_names() {
 }
 
 fn slab_chunk_bytes(words: usize) -> usize {
-    RUN_CHUNK * (size_of::<Run>() + words * size_of::<AtomicU64>())
+    RUN_CHUNK * (size_of::<Run>() + size_of::<RunWriter>() + words * size_of::<AtomicU64>())
         + size_of::<OnceLock<Box<[AtomicU64]>>>()
 }
 
 #[test]
 fn a_run_header_is_48_bytes() {
-    assert_eq!(size_of::<Run>(), 48);
+    assert_eq!(size_of::<Run>(), 32);
+    assert_eq!(size_of::<RunWriter>(), 16);
+    assert_eq!(size_of::<Run>() + size_of::<RunWriter>(), 48);
     let index = ChainIndex::new();
     let worker = index.intern_worker("w0").expect("id");
     let mut map = ChainBlockMap::default();
@@ -1947,6 +2299,114 @@ fn a_run_header_is_48_bytes() {
         .apply_stored(worker, &blocks_of(&[content(43, 0)]), None, &mut map)
         .expect("stored");
     assert_eq!(index.stats().slab_bytes, 1024 * 56 + 24);
+}
+
+#[test]
+fn split_run_and_writer_arrays_index_across_chunks_and_dir_blocks() {
+    assert!(align_of::<RunArrays>() >= 64);
+    assert_eq!(size_of::<RunArrays>(), RUN_CHUNK * 48);
+    assert_eq!(size_of::<RunChunk>(), 4 * size_of::<usize>());
+
+    let slab = RunSlab::new(4);
+    let dir_block = slab.first.len();
+    let ids = [
+        0u32,
+        1,
+        (RUN_CHUNK - 1) as u32,
+        (RUN_CHUNK + 5) as u32,
+        ((dir_block + 2) * RUN_CHUNK + 7) as u32,
+        ((2 * dir_block + 3) * RUN_CHUNK + 11) as u32,
+    ];
+    for (idx, &id) in ids.iter().enumerate() {
+        let (run, writer) = slab.run_and_writer(id);
+        let (run_cov, writer_cov, cov) = slab.run_writer_and_coverage(id);
+        let (run_only_cov, _) = slab.run_and_coverage(id);
+        assert!(std::ptr::eq(run, slab.run(id)));
+        assert!(std::ptr::eq(writer, slab.writer(id)));
+        assert!(std::ptr::eq(run, run_cov));
+        assert!(std::ptr::eq(writer, writer_cov));
+        assert!(std::ptr::eq(run, run_only_cov));
+        let arrays_addr =
+            std::ptr::from_ref(&*slab.chunk((id as usize) >> RUN_CHUNK_BITS).arrays) as usize;
+        assert_eq!(arrays_addr % 64, 0);
+        let run_addr = std::ptr::from_ref(run) as usize;
+        let writer_addr = std::ptr::from_ref(writer) as usize;
+        assert_eq!(run_addr % size_of::<Run>(), 0);
+        assert!(run_addr % 64 + size_of::<Run>() <= 64);
+        assert!(run_addr.abs_diff(writer_addr) >= RUN_CHUNK * size_of::<RunWriter>());
+
+        let marker = (idx as u32) + 10;
+        let window = Window {
+            block: marker,
+            base: marker + 1,
+            engine: marker + 2,
+            len: marker + 3,
+            children: marker + 4,
+            partials: marker + 5,
+            forwards: marker + 6,
+        };
+        run.reincarnate(writer, idx + 1, marker + 7, window);
+        set(cov, (idx as u32) * 3);
+    }
+
+    assert_eq!(slab.chunk_bytes(), 4 * slab_chunk_bytes(1));
+    for (idx, &id) in ids.iter().enumerate() {
+        let marker = (idx as u32) + 10;
+        let (run, writer, cov) = slab.run_writer_and_coverage(id);
+        assert_eq!(run.generation(), 1);
+        assert_eq!(run.start(), idx + 1);
+        assert_eq!(writer.parent.load(Ordering::Relaxed), marker + 7);
+        let (read_w, v1) = run.snapshot();
+        let (full_w, v2) = run.snapshot_full(writer);
+        assert_eq!(v1, v2);
+        assert_eq!(
+            (
+                read_w.block,
+                read_w.base,
+                read_w.len,
+                read_w.children,
+                read_w.partials
+            ),
+            (marker, marker + 1, marker + 3, marker + 4, marker + 5)
+        );
+        assert_eq!(
+            (full_w.block, full_w.engine, full_w.forwards),
+            (marker, marker + 2, marker + 6)
+        );
+        assert!(has(cov, (idx as u32) * 3));
+    }
+
+    slab.live_words.store(2, Ordering::Release);
+    let _ = slab.chunk(dir_block + 5);
+    assert_eq!(
+        slab.chunk_bytes(),
+        4 * slab_chunk_bytes(1) + slab_chunk_bytes(4)
+    );
+}
+
+#[test]
+fn run_writer_wait_inflight_blocks_until_drained() {
+    use std::sync::atomic::AtomicBool;
+    let writer = RunWriter::blank();
+    writer.inflight.store(1, Ordering::SeqCst);
+    let entered = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            entered.store(true, Ordering::Release);
+            writer.wait_inflight();
+            done.store(true, Ordering::Release);
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        for _ in 0..64 {
+            assert!(!done.load(Ordering::Acquire));
+            std::thread::yield_now();
+        }
+        writer.inflight.store(0, Ordering::SeqCst);
+    });
+    assert!(done.load(Ordering::Acquire));
 }
 
 #[test]
@@ -1963,9 +2423,11 @@ fn a_fleet_within_one_word_holds_one_coverage_word_a_run() {
     }
     let stats = index.stats();
     assert_eq!(stats.slab_bytes, slab_chunk_bytes(1));
+    assert_eq!(stats.arena_chunk_bytes, index.arena.chunk_bytes());
+    assert!(stats.arena_chunk_bytes > 0);
     assert_eq!(
         stats.header_bytes,
-        stats.runs_allocated * (size_of::<Run>() + size_of::<AtomicU64>())
+        stats.runs_allocated * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>())
     );
     let mut holders = scores(&index, &held);
     holders.sort_unstable();
@@ -2370,7 +2832,7 @@ fn a_store_whose_moves_forget_the_worker_is_declined_with_nothing_placed() {
 }
 
 /// Puts the arena at its end with no table on a free list: a table can come from no word, while
-/// the arrays the free lists keep still give a new run its two arrays.
+/// the pairs the free lists keep still give a new run its two arrays.
 fn end_the_arena_keeping_free_arrays(index: &ChainIndex) {
     index
         .arena
@@ -2403,8 +2865,8 @@ fn a_first_child_at_the_end_of_the_arena_is_declined_without_a_table() {
     index
         .apply_stored(a, &blocks_of(&first), None, &mut map_a)
         .expect("store");
-    // A run of two blocks comes and goes: the free lists keep the two arrays a child of two
-    // blocks takes.
+    // A run of two blocks comes and goes: the free lists keep the pair of arrays a child of
+    // two blocks takes.
     let spare: Vec<ContentHash> = (0..2).map(|p| content(9, p)).collect();
     let spare = blocks_of(&spare);
     index
@@ -2623,4 +3085,390 @@ fn a_removal_over_two_runs_forgets_the_worker_whichever_run_it_reads_first() {
             assert!(map.is_empty(), "{case}");
         }
     }
+}
+
+#[test]
+fn inline_two_handles_empty_inline_spill_and_repeated_drains() {
+    let mut list: InlineTwo<u32> = InlineTwo::Empty;
+    assert_eq!(list.as_slice(), &[] as &[u32]);
+    let mut out = Vec::new();
+    list.drain_into(|x| out.push(x));
+    assert!(out.is_empty());
+
+    list.push(10);
+    assert_eq!(list.as_slice(), &[10]);
+    list.drain_into(|x| out.push(x));
+    assert_eq!(out, vec![10]);
+    assert_eq!(list.as_slice(), &[] as &[u32]);
+    out.clear();
+    list.drain_into(|x| out.push(x));
+    assert!(out.is_empty());
+
+    list.push(20);
+    list.push(30);
+    assert_eq!(list.as_slice(), &[20, 30]);
+    list.drain_into(|x| out.push(x));
+    assert_eq!(out, vec![20, 30]);
+    assert_eq!(list.as_slice(), &[] as &[u32]);
+    out.clear();
+    list.drain_into(|x| out.push(x));
+    assert!(out.is_empty());
+
+    for x in [1, 2, 3, 4, 5] {
+        list.push(x);
+    }
+    assert_eq!(list.as_slice(), &[1, 2, 3, 4, 5]);
+    list.drain_into(|x| out.push(x));
+    assert_eq!(out, vec![1, 2, 3, 4, 5]);
+    assert_eq!(list.as_slice(), &[] as &[u32]);
+    out.clear();
+    list.drain_into(|x| out.push(x));
+    assert!(out.is_empty());
+
+    list.push(99);
+    assert_eq!(list.as_slice(), &[99]);
+    list.drain_into(|x| out.push(x));
+    assert_eq!(out, vec![99]);
+}
+
+#[test]
+fn discard_run_kills_releases_arena_and_recycles_id() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("id");
+    let words_before = words_in_use(&index);
+    let stats_before = index.stats();
+    let block = index
+        .arena
+        .alloc_array([1u64, 2].into_iter(), 2)
+        .expect("b");
+    let engine = index
+        .arena
+        .alloc_array([3u64, 4].into_iter(), index.arena.array_capacity(block))
+        .expect("e");
+    let run_id = index
+        .slab
+        .alloc(
+            0,
+            ROOT,
+            Window {
+                block,
+                base: 0,
+                engine,
+                len: 2,
+                children: NONE,
+                partials: NONE,
+                forwards: NONE,
+            },
+        )
+        .expect("run");
+    set(index.slab.coverage(run_id), w);
+    index.discard_run(run_id, w);
+    assert!(index.slab.writer(run_id).meta.lock().dead);
+    assert!(!has(index.slab.coverage(run_id), w));
+    assert_eq!(words_in_use(&index), words_before);
+    let stats_after = index.stats();
+    assert_eq!(stats_after.runs_died, stats_before.runs_died + 1);
+    assert_eq!(stats_after.runs_free, stats_before.runs_free + 1);
+}
+
+fn build_segmented_chain(
+    index: &ChainIndex,
+    helper: u32,
+    helper_map: &mut ChainBlockMap,
+    stream: u64,
+    lengths: &[usize],
+) -> (Vec<ContentHash>, Vec<StoredBlock>) {
+    let total: usize = lengths.iter().sum();
+    let contents: Vec<ContentHash> = (0..total).map(|p| content(stream, p)).collect();
+    let blocks = blocks_of(&contents);
+    let anchor = index
+        .intern_worker(&format!("anchor-{stream}"))
+        .expect("id");
+    let mut anchor_map = ChainBlockMap::default();
+    let mut offset = 0;
+    for (segment, &len) in lengths.iter().enumerate() {
+        let parent = (offset > 0).then(|| blocks[offset - 1].seq_hash);
+        let slice = &blocks[offset..offset + len];
+        index
+            .apply_stored(helper, slice, parent, helper_map)
+            .expect("helper store");
+        if segment + 1 < lengths.len() {
+            index
+                .apply_stored(anchor, slice, parent, &mut anchor_map)
+                .expect("anchor store");
+        }
+        offset += len;
+    }
+    index.remove_worker(anchor, anchor_map);
+    (contents, blocks)
+}
+
+#[test]
+fn store_and_remove_cover_inline_and_spill_run_counts() {
+    for run_count in 1..=5usize {
+        let lengths: Vec<usize> = (0..run_count).map(|i| i + 2).collect();
+        let index = ChainIndex::with_max_workers(16);
+        let helper = index.intern_worker("helper").expect("helper");
+        let w = index.intern_worker("w").expect("w");
+        let mut helper_map = ChainBlockMap::default();
+        let mut map = ChainBlockMap::default();
+        let (contents, blocks) =
+            build_segmented_chain(&index, helper, &mut helper_map, run_count as u64, &lengths);
+        let mut reference = ReferenceIndexer::new();
+        reference
+            .apply_stored(helper, &blocks, None)
+            .expect("ref helper");
+
+        index
+            .apply_stored(w, &blocks, None, &mut map)
+            .expect("store across runs");
+        reference.apply_stored(w, &blocks, None).expect("ref w");
+        assert_eq!(index.debug_blocks(), reference.blocks());
+        assert_eq!(
+            scores(&index, &contents),
+            vec![(helper, contents.len() as u32), (w, contents.len() as u32)]
+        );
+
+        let mut interleaved: Vec<SequenceHash> = Vec::with_capacity(blocks.len());
+        let max_len = *lengths.iter().max().expect("non-empty");
+        for pos in 0..max_len {
+            let mut base = 0;
+            for &len in &lengths {
+                if pos < len {
+                    interleaved.push(blocks[base + len - 1 - pos].seq_hash);
+                }
+                base += len;
+            }
+        }
+        index.apply_removed(w, &interleaved, &mut map);
+        reference.apply_removed(w, &interleaved);
+        assert!(map.is_empty());
+        assert_eq!(index.debug_blocks(), reference.blocks());
+    }
+
+    let index = ChainIndex::with_max_workers(16);
+    let helper = index.intern_worker("helper").expect("helper");
+    let w = index.intern_worker("w").expect("w");
+    let mut helper_map = ChainBlockMap::default();
+    let mut map = ChainBlockMap::default();
+    let (mut contents, _) = build_segmented_chain(&index, helper, &mut helper_map, 99, &[3, 4, 5]);
+    contents.extend([content(100, 0), content(100, 1)]);
+    let extended = blocks_of(&contents);
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let err = index
+        .apply_stored(w, &extended, None, &mut map)
+        .expect_err("slab cap on 4th run");
+    assert!(matches!(err, ApplyError::ArenaCapReached { placed: 12 }));
+    assert_eq!(index.worker_block_count(w), 12);
+}
+
+#[test]
+fn cascade_unlink_covers_freed_runs_inline_and_spill() {
+    for depth in 1..=4usize {
+        let lengths = vec![3usize; depth];
+        let index = ChainIndex::with_max_workers(16);
+        let w = index.intern_worker("w").expect("w");
+        let words_before = words_in_use(&index);
+        let mut map = ChainBlockMap::default();
+        let (_, blocks) = build_segmented_chain(&index, w, &mut map, depth as u64, &lengths);
+        let stats_before = index.stats();
+        assert_eq!(stats_before.runs_live, depth);
+
+        let prefix_len = 3 * (depth - 1);
+        let prefix_hashes: Vec<SequenceHash> =
+            blocks[..prefix_len].iter().map(|b| b.seq_hash).collect();
+        let leaf_hashes: Vec<SequenceHash> =
+            blocks[prefix_len..].iter().map(|b| b.seq_hash).collect();
+        index.apply_removed(w, &prefix_hashes, &mut map);
+        assert_eq!(index.stats().runs_live, depth);
+        index.apply_removed(w, &leaf_hashes, &mut map);
+
+        let stats_after = index.stats();
+        assert_eq!(stats_after.runs_live, 0);
+        assert_eq!(stats_after.runs_died, stats_before.runs_died + depth);
+        assert_eq!(stats_after.runs_free, stats_before.runs_free + depth);
+        assert_eq!(words_in_use(&index), words_before);
+        assert!(index.debug_blocks().is_empty());
+
+        let (_, blocks2) =
+            build_segmented_chain(&index, w, &mut map, (depth + 10) as u64, &lengths);
+        let prefix2: Vec<SequenceHash> = blocks2[..prefix_len].iter().map(|b| b.seq_hash).collect();
+        index.apply_removed(w, &prefix2, &mut map);
+        let free_before_clear = index.stats().runs_free;
+        index.apply_cleared(w, &mut map);
+        let stats_cleared = index.stats();
+        assert_eq!(stats_cleared.runs_live, 0);
+        assert_eq!(stats_cleared.runs_free, free_before_clear + depth);
+        assert_eq!(words_in_use(&index), words_before);
+    }
+}
+
+#[test]
+fn apply_removals_edge_cases_absent_gone_and_forwarded_forgot() {
+    let index = ChainIndex::with_max_workers(16);
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..12).map(|p| content(50, p)).collect();
+    let blocks = blocks_of(&chain);
+    index.apply_stored(a, &blocks, None, &mut map_a).expect("a");
+    index.apply_stored(b, &blocks, None, &mut map_b).expect("b");
+
+    index.apply_removed(a, &[SequenceHash(0xdead_beef)], &mut map_a);
+    assert_eq!(index.worker_block_count(a), 12);
+    assert!(!index.apply_removals(
+        a,
+        vec![BlockRef {
+            run: GONE,
+            offset: 0
+        }]
+    ));
+    assert_eq!(index.worker_block_count(a), 12);
+
+    index.apply_removed(b, &[blocks[3].seq_hash], &mut map_b);
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.apply_removed(a, &[blocks[7].seq_hash], &mut map_a);
+    assert_eq!(index.worker_block_count(a), 0);
+    assert!(map_a.is_empty());
+    assert_eq!(scores(&index, &chain), vec![(b, 3)]);
+}
+
+#[test]
+fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
+    let index = ChainIndex::with_max_workers(8);
+    let holder = index.intern_worker("holder").expect("holder");
+    let bystander = index.intern_worker("bystander").expect("bystander");
+    let mut map = ChainBlockMap::default();
+    let chain: Vec<ContentHash> = (0..6).map(|p| content(60, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(holder, &blocks, None, &mut map)
+        .expect("store");
+    let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
+    let live_gen = index.slab.run(run_id).generation();
+
+    let mut work = Vec::new();
+    let mut freed = FreedRuns::Empty;
+    let mut wrong_gen_offsets = vec![0];
+    assert!(!index.remove_from_run(
+        holder,
+        run_id,
+        Some(live_gen.wrapping_add(1)),
+        &mut wrong_gen_offsets,
+        &mut work,
+        &mut freed,
+    ));
+    assert_eq!(index.worker_block_count(holder), 6);
+
+    let mut bystander_offsets = vec![3, 1];
+    assert!(!index.remove_from_run(
+        bystander,
+        run_id,
+        None,
+        &mut bystander_offsets,
+        &mut work,
+        &mut freed,
+    ));
+    assert_eq!(bystander_offsets, vec![3, 1]);
+    assert_eq!(index.worker_block_count(holder), 6);
+
+    let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(holder, &all, &mut map);
+    assert!(index.slab.writer(run_id).meta.lock().dead);
+    let mut dead_offsets = vec![3, 1];
+    assert!(!index.remove_from_run(
+        holder,
+        run_id,
+        None,
+        &mut dead_offsets,
+        &mut work,
+        &mut freed,
+    ));
+    assert_eq!(dead_offsets, vec![3, 1]);
+}
+
+#[test]
+fn removing_deep_segmented_chain_in_one_batch_avoids_deep_recursion() {
+    let depth = 2_000usize;
+    let lengths = vec![1usize; depth];
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let words_before = words_in_use(&index);
+    let mut map = ChainBlockMap::default();
+    let (_, blocks) = build_segmented_chain(&index, w, &mut map, 70, &lengths);
+    let stats_before = index.stats();
+    assert_eq!(stats_before.runs_live, depth);
+    let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
+
+    let (index, map) = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            index.apply_removed(w, &all, &mut map);
+            (index, map)
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+
+    assert!(map.is_empty());
+    let stats_after = index.stats();
+    assert_eq!(stats_after.runs_live, 0);
+    assert_eq!(stats_after.runs_died, stats_before.runs_died + depth);
+    assert_eq!(stats_after.runs_free, stats_before.runs_free + depth);
+    assert_eq!(words_in_use(&index), words_before);
+    assert!(index.debug_blocks().is_empty());
+}
+
+#[test]
+fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let chain_a: Vec<ContentHash> = (0..4).map(|p| content(71, p)).collect();
+    let chain_b: Vec<ContentHash> = (0..4).map(|p| content(72, p)).collect();
+    let blocks_a = blocks_of(&chain_a);
+    let blocks_b = blocks_of(&chain_b);
+    let mut reference = ReferenceIndexer::new();
+
+    index
+        .apply_stored(w, &blocks_a, None, &mut map)
+        .expect("store a");
+    reference
+        .apply_stored(w, &blocks_a, None)
+        .expect("ref store a");
+    index
+        .apply_stored(w, &blocks_b, None, &mut map)
+        .expect("store b");
+    reference
+        .apply_stored(w, &blocks_b, None)
+        .expect("ref store b");
+
+    index.apply_removed(w, &[blocks_b[1].seq_hash], &mut map);
+    reference.apply_removed(w, &[blocks_b[1].seq_hash]);
+    assert_eq!(index.stats().runs_free, 0);
+
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    let batch = [
+        blocks_a[1].seq_hash,
+        blocks_b[2].seq_hash,
+        blocks_b[3].seq_hash,
+    ];
+    index.apply_removed(w, &batch, &mut map);
+    reference.apply_removed(w, &batch);
+
+    assert_eq!(index.worker_block_count(w), 4);
+    assert_eq!(map.len(), 4);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
+    assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
 }

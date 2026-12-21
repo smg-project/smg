@@ -250,6 +250,9 @@ lint() {
             # The Grand Central crate's `operator` feature is what a host calls in its own process. It
             # builds with no controller behind it, and nothing of it is left unused there.
             (set -x; cargo clippy -p smg-grand-central --no-default-features --features operator --all-targets -- -D warnings)
+            # The Grand Central crate's `follower` feature is what the gateway builds the crate with:
+            # no controller, and every target lints clean under it.
+            (set -x; cargo clippy -p smg-grand-central --no-default-features --features follower --all-targets -- -D warnings)
             (set -x; cargo check --manifest-path bindings/python/Cargo.toml) ;;
         *) echo "ci_rust_tests.sh: unknown lint leg '$1' (all-features, self-hosted, anthropic-only, default-build)" >&2; exit 2 ;;
     esac

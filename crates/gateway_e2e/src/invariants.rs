@@ -30,7 +30,7 @@ const SAMPLED_ZERO_AT_REST: [&str; 2] = ["smg_scheduler_inflight", "smg_schedule
 /// Equals `Class::ALL` in `model_gateway/src/middleware/scheduler/class.rs`.
 const SCHEDULER_CLASSES: [&str; 4] = ["bulk", "default", "interactive", "system"];
 const LOAD_LIMIT_USE: &str = "smg_policy_admission_load_limit_use_ratio";
-/// Workers counted by a load limit: zero means stale reports, where use ratio reads 1.
+/// Workers counted by a load limit: where it counts none, the use ratio reads 1.
 const LOAD_LIMIT_WORKERS: &str = "smg_policy_admission_load_limit_workers";
 const ANSWERED: &str = "smg_http_responses_total";
 const CHAT: &str = "/v1/chat/completions";
@@ -259,7 +259,10 @@ async fn gateway_pages(bed: &Bed, client: &Client) -> Result<Vec<(String, Vec<Sa
         let page = http::get_text(client, url)
             .await
             .with_context(|| format!("gateway `{name}`'s metrics page"))?;
-        gateways.push((name, metrics::parse(&page)));
+        gateways.push((
+            name,
+            metrics::parse_strict(&page).with_context(|| format!("GET {url}"))?,
+        ));
     }
     Ok(gateways)
 }
@@ -337,7 +340,8 @@ async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
             let page = http::get_text(client, url)
                 .await
                 .with_context(|| format!("controller `{name}`'s metrics page"))?;
-            Some((name.to_string(), metrics::parse(&page)))
+            let parsed = metrics::parse_strict(&page).with_context(|| format!("GET {url}"))?;
+            Some((name.to_string(), parsed))
         }
         None => None,
     };
@@ -358,10 +362,11 @@ pub struct Series {
 impl Series {
     fn is(&self, sample: &Sample) -> bool {
         sample.name == self.gauge
-            && sample
-                .labels
-                .get(self.label)
-                .is_some_and(|value| value.trim_end_matches('/') == self.value)
+            && sample.labels.get(self.label).is_some_and(|value| {
+                let value = value.trim_end_matches('/');
+                value == self.value
+                    || (self.label == "worker" && crate::bed::strip_dp_rank(value) == self.value)
+            })
     }
 }
 
@@ -469,7 +474,7 @@ pub fn credits_at_rest(credits: &[CreditLimit], page: &[Sample]) -> Vec<String> 
                 "nothing held at rest: the page shows no `{LOAD_LIMIT_WORKERS}` for {:?}",
                 row.labels
             )),
-            // With zero counted workers (stale reports), Grand Central writes use_ratio = 1.
+            // With zero counted workers, Grand Central writes use_ratio = 1.
             Some(workers) if workers.value == 0.0 => {}
             Some(_) if row.value != 0.0 => findings.push(format!(
                 "nothing held at rest: `{LOAD_LIMIT_USE}` {:?} reads {} once every request ended",
