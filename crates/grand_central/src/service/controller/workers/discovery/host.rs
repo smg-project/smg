@@ -88,48 +88,40 @@ impl Owed {
     }
 
     fn retain_in_scope(&self, objects: &Objects<Members>, only: Option<&str>) {
-        let (wanted, engines) = match only {
+        let (wanted, scope) = match only {
             None => (self.0.lock().owed.keys().cloned().collect(), None),
             Some(url) => {
-                let Ok((ep, rank)) = Endpoint::parse_with_rank(url) else {
+                let Ok((ep, _)) = Endpoint::parse_with_rank(url) else {
                     return;
                 };
                 let key = ep.key();
                 if !self.0.lock().owed.contains_key(&key) {
                     return;
                 }
-                let s = url.trim();
-                let raw = rank.and_then(|_| s.rsplit_once('@')).map_or(s, |(b, _)| b);
-                let mut addrs: Vec<String> = if ep.is_ipc() {
-                    vec![ep.lookup_form(), raw.to_owned(), s.to_owned()]
-                } else {
-                    ["http://", "https://", "grpc://", "grpcs://", "tcp://", ""]
-                        .into_iter()
-                        .map(|p| format!("{p}{}", key.as_str()))
-                        .chain([raw.to_owned()])
-                        .collect()
-                };
-                addrs.sort_unstable();
-                addrs.dedup();
-                (HashSet::from([key]), Some(addrs))
+                (HashSet::from([key.clone()]), Some(key))
             }
         };
         if wanted.is_empty() {
             return;
         }
-        let visit = |live: &mut HashMap<EndpointKey, Vec<Option<String>>>, w: &dyn Worker| {
-            if let Ok((ep, _)) = Endpoint::parse_with_rank(w.url()) {
-                let key = ep.key();
-                if wanted.contains(&key) {
-                    let id = w.metadata().spec.labels.get(DISCOVERY_ID_LABEL).cloned();
-                    live.entry(key).or_default().push(id);
-                }
+        let visit = |live: &mut HashMap<EndpointKey, Vec<Option<String>>>,
+                     key: &EndpointKey,
+                     w: &dyn Worker| {
+            if wanted.contains(key) {
+                let id = w.metadata().spec.labels.get(DISCOVERY_ID_LABEL).cloned();
+                live.entry(key.clone()).or_default().push(id);
             }
         };
-        objects.with_discovery_workers(engines.as_deref(), HashMap::new(), visit, |live| {
-            self.0.lock().owed.retain(|k, (_, o)| {
-                !wanted.contains(k) || live.get(k).is_some_and(|i| o.is_none() || i.contains(o))
-            });
+        objects.with_discovery_workers(scope.as_ref(), HashMap::new(), visit, |live| {
+            let mut marks = self.0.lock();
+            for key in &wanted {
+                let stale = marks.owed.get(key).is_some_and(|(_, o)| {
+                    !live.get(key).is_some_and(|i| o.is_none() || i.contains(o))
+                });
+                if stale {
+                    marks.owed.remove(key);
+                }
+            }
         });
     }
 

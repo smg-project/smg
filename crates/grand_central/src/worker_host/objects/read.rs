@@ -2,6 +2,8 @@
 use std::time::Instant;
 
 use parking_lot::MutexGuard;
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::EndpointKey;
 use smg_worker::registry::Generation;
 #[cfg(any(test, feature = "controller"))]
 use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
@@ -113,30 +115,36 @@ impl<G: Generation> Objects<G> {
     }
 
     /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows
-    /// (`None`: all; `Some`: those under `engines` and their ranks) after dropping `held`.
+    /// (`None`: all; `Some`: those under canonical `endpoint` and its ranks) after dropping `held`.
+    /// Neither `visit` nor `after` may call the holder: both run inside its turn.
     #[cfg(feature = "discovery")]
     pub(crate) fn with_discovery_workers<T>(
         &self,
-        engines: Option<&[String]>,
+        endpoint: Option<&EndpointKey>,
         mut acc: T,
-        mut visit: impl FnMut(&mut T, &dyn Worker),
+        mut visit: impl FnMut(&mut T, &EndpointKey, &dyn Worker),
         after: impl FnOnce(T),
     ) {
         let _turn = self.turn.lock();
         let held = self.held.read();
-        let mut emit = |l: &Laid| {
-            use crate::store::Registrant::Provider;
-            if matches!(&l.remainder.maker, Provider(b) if b.provider() == super::DISCOVERY) {
-                visit(&mut acc, l.object.as_ref());
+        let mut emit = |key: &EndpointKey, rows: &[WorkerId]| {
+            for r in rows {
+                if let Some((_, l)) = held.objects.get(r) {
+                    visit(&mut acc, key, l.object.as_ref());
+                }
             }
         };
-        match engines {
-            None => held.rows.values().for_each(emit),
-            Some(addrs) => addrs
-                .iter()
-                .flat_map(|a| held.ranks.get(a).into_iter().flatten())
-                .filter_map(|&(_, r)| held.objects.get(&r))
-                .for_each(|(_, l)| emit(l)),
+        match endpoint {
+            None => {
+                for (k, rs) in &held.by_endpoint {
+                    emit(k, rs);
+                }
+            }
+            Some(key) => {
+                if let Some(rs) = held.by_endpoint.get(key) {
+                    emit(key, rs);
+                }
+            }
         }
         drop(held);
         after(acc);

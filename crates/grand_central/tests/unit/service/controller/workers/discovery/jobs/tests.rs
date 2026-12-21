@@ -142,6 +142,17 @@ fn found(url: &str) -> WorkerJob {
     }
 }
 
+fn found_with_health_timeout(url: &str, timeout_secs: u64) -> WorkerJob {
+    let mut spec = WorkerSpec::new(url);
+    spec.health.timeout_secs = Some(timeout_secs);
+    WorkerJob::Add {
+        spec: Box::new(spec),
+        mode: WorkerRegistrationMode::Upsert,
+        asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
+    }
+}
+
 fn found_with_id(url: &str, discovery_id: &str) -> WorkerJob {
     let mut spec = WorkerSpec::new(url);
     spec.labels.insert(
@@ -1081,7 +1092,10 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
         let bare = bare.clone();
         async move {
             queue
-                .submit_and_wait(found(&bare), Duration::from_secs(180))
+                .submit_and_wait(
+                    found_with_health_timeout(&bare, 30),
+                    Duration::from_secs(180),
+                )
                 .await
         }
     });
@@ -2065,97 +2079,105 @@ async fn removal_completion_retires_only_the_removed_endpoint_and_keeps_unrelate
 
     use crate::worker_host::DISCOVERY;
 
-    let (store, jobs, queue) = queue(true);
-    let url = "http://worker-a:8000";
     let bare = "worker-a:8000";
     let other = "http://other-worker:8000";
-    let maker = Registrant::provider(DISCOVERY, url).expect("discovery registrant");
-    let rank = |rank: u16| WorkerFacts {
-        key: rank_url(url, rank as usize),
-        engine: url.to_owned(),
-        models: vec!["served".to_owned()],
-        dp_rank: rank,
-        dp_size: 2,
-        drain_settle_secs: Some(0),
-        labels: BTreeMap::from([(DISCOVERY_ID_LABEL.to_owned(), "pod-a".to_owned())]),
-        ..WorkerFacts::default()
-    };
-    let row0 = jobs
-        .objects
-        .upsert(&store, rank(0), maker.clone())
-        .expect("rank 0");
-    let row1 = jobs.objects.upsert(&store, rank(1), maker).expect("rank 1");
-
-    assert!(jobs.owed.owe(url, Some("pod-a")));
-    assert!(jobs.owed.owe(other, Some("pod-other")));
-
-    let key_a = Endpoint::parse_with_rank(url).expect("url").0.key();
     let key_other = Endpoint::parse_with_rank(other).expect("other").0.key();
 
-    let id0 = jobs.objects.object(row0.id()).expect("rank 0 object");
-    let rev0 = jobs.registry.get(&id0).expect("rank 0 worker").revision();
-    queue
-        .submit_and_wait(
-            WorkerJob::Remove {
-                url: bare.to_owned(),
-                expected_revisions: Some(HashMap::from([(id0.as_str().to_owned(), Some(rev0))])),
-                asker: WorkerJobAsker::Discovery,
-            },
-            WAIT,
-        )
-        .await
-        .expect("remove rank 0");
+    for url in ["http://worker-a:8000", "http://worker-a:8000/"] {
+        let (store, jobs, queue) = queue(true);
+        let maker = Registrant::provider(DISCOVERY, url).expect("discovery registrant");
+        let rank = |rank: u16| WorkerFacts {
+            key: rank_url(url, rank as usize),
+            engine: url.to_owned(),
+            models: vec!["served".to_owned()],
+            dp_rank: rank,
+            dp_size: 2,
+            drain_settle_secs: Some(0),
+            labels: BTreeMap::from([(DISCOVERY_ID_LABEL.to_owned(), "pod-a".to_owned())]),
+            ..WorkerFacts::default()
+        };
+        let row0 = jobs
+            .objects
+            .upsert(&store, rank(0), maker.clone())
+            .expect("rank 0");
+        let row1 = jobs.objects.upsert(&store, rank(1), maker).expect("rank 1");
 
-    assert!(jobs.objects.object(row0.id()).is_none());
-    assert!(jobs.objects.object(row1.id()).is_some());
-    assert!(
-        jobs.owed.take_free(|_| true).is_empty(),
-        "held probe must not drop marks"
-    );
-    let remaining_after_rank0 = jobs.owed.take_free(|_| false);
-    assert!(
-        remaining_after_rank0.contains(&key_a),
-        "partial rank removal must preserve owed mark while rank 1 still stands"
-    );
-    assert!(
-        remaining_after_rank0.contains(&key_other),
-        "completion-time cleanup must not sweep unrelated endpoints during partial removal"
-    );
+        assert!(jobs.owed.owe(url, Some("pod-a")));
+        assert!(jobs.owed.owe(other, Some("pod-other")));
 
-    assert!(jobs.owed.owe(url, Some("pod-a")));
-    assert!(jobs.owed.owe(other, Some("pod-other")));
+        let key_a = Endpoint::parse_with_rank(url).expect("url").0.key();
 
-    let id1 = jobs.objects.object(row1.id()).expect("rank 1 object");
-    let rev1 = jobs.registry.get(&id1).expect("rank 1 worker").revision();
-    queue
-        .submit_and_wait(
-            WorkerJob::Remove {
-                url: bare.to_owned(),
-                expected_revisions: Some(HashMap::from([(id1.as_str().to_owned(), Some(rev1))])),
-                asker: WorkerJobAsker::Discovery,
-            },
-            WAIT,
-        )
-        .await
-        .expect("remove rank 1");
+        let id0 = jobs.objects.object(row0.id()).expect("rank 0 object");
+        let rev0 = jobs.registry.get(&id0).expect("rank 0 worker").revision();
+        queue
+            .submit_and_wait(
+                WorkerJob::Remove {
+                    url: bare.to_owned(),
+                    expected_revisions: Some(HashMap::from([(
+                        id0.as_str().to_owned(),
+                        Some(rev0),
+                    )])),
+                    asker: WorkerJobAsker::Discovery,
+                },
+                WAIT,
+            )
+            .await
+            .expect("remove rank 0");
 
-    assert!(jobs.objects.object(row1.id()).is_none());
-    let remaining_after_rank1 = jobs.owed.take_free(|_| false);
-    assert!(
-        !remaining_after_rank1.contains(&key_a),
-        "removing the last rank must retire the removed endpoint's mark on completion"
-    );
-    assert!(
-        remaining_after_rank1.contains(&key_other),
-        "completion-time cleanup must not sweep unrelated endpoints; full sweeps belong to passes"
-    );
+        assert!(jobs.objects.object(row0.id()).is_none());
+        assert!(jobs.objects.object(row1.id()).is_some());
+        assert!(
+            jobs.owed.take_free(|_| true).is_empty(),
+            "{url}: held probe must not drop marks"
+        );
+        let remaining_after_rank0 = jobs.owed.take_free(|_| false);
+        assert!(
+            remaining_after_rank0.contains(&key_a),
+            "{url}: partial rank removal must preserve owed mark while rank 1 still stands"
+        );
+        assert!(
+            remaining_after_rank0.contains(&key_other),
+            "{url}: completion-time cleanup must not sweep unrelated endpoints during partial removal"
+        );
 
-    assert!(jobs.owed.owe(other, Some("pod-other")));
-    jobs.owed.retain_standing(&jobs.objects);
-    assert!(
-        jobs.owed.take_free(|_| false).is_empty(),
-        "discovery pass full sweep must retire the unrelated stale mark"
-    );
+        assert!(jobs.owed.owe(url, Some("pod-a")));
+        assert!(jobs.owed.owe(other, Some("pod-other")));
+
+        let id1 = jobs.objects.object(row1.id()).expect("rank 1 object");
+        let rev1 = jobs.registry.get(&id1).expect("rank 1 worker").revision();
+        queue
+            .submit_and_wait(
+                WorkerJob::Remove {
+                    url: bare.to_owned(),
+                    expected_revisions: Some(HashMap::from([(
+                        id1.as_str().to_owned(),
+                        Some(rev1),
+                    )])),
+                    asker: WorkerJobAsker::Discovery,
+                },
+                WAIT,
+            )
+            .await
+            .expect("remove rank 1");
+
+        assert!(jobs.objects.object(row1.id()).is_none());
+        let remaining_after_rank1 = jobs.owed.take_free(|_| false);
+        assert!(
+            !remaining_after_rank1.contains(&key_a),
+            "{url}: removing the last rank must retire the removed endpoint's mark on completion"
+        );
+        assert!(
+            remaining_after_rank1.contains(&key_other),
+            "{url}: completion-time cleanup must not sweep unrelated endpoints; full sweeps belong to passes"
+        );
+
+        assert!(jobs.owed.owe(other, Some("pod-other")));
+        jobs.owed.retain_standing(&jobs.objects);
+        assert!(
+            jobs.owed.take_free(|_| false).is_empty(),
+            "{url}: discovery pass full sweep must retire the unrelated stale mark"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2410,7 +2432,7 @@ async fn a_slow_dual_protocol_health_and_read_do_not_share_confirm_engine_reads_
 
     let (store, jobs, queue) = queue(true);
     queue
-        .submit_and_wait(found(&bare), WAIT)
+        .submit_and_wait(found_with_health_timeout(&bare, 30), WAIT)
         .await
         .expect("initial registration");
     assert!(jobs.owed.owe(&url, None));
@@ -2418,9 +2440,11 @@ async fn a_slow_dual_protocol_health_and_read_do_not_share_confirm_engine_reads_
 
     slow.store(true, Ordering::Release);
     queue
-        .submit_and_wait(found(&bare), WAIT)
+        .submit_and_wait(found_with_health_timeout(&bare, 30), WAIT)
         .await
-        .expect("10s HTTP/1.1 health check and 1s strict read must succeed within 30s default");
+        .expect(
+            "10s HTTP/1.1 health check and 1s strict read must succeed within 30s health timeout",
+        );
     let row = jobs
         .objects
         .told_row_under(&store, &url)
