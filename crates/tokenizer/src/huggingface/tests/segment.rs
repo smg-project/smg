@@ -315,24 +315,55 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
         rendered.text
     );
     assert!(rendered.generation_prompt);
-    let marked_asst = [
-        json!({"role": "user", "content": "q"}),
-        json!({"role": "\u{FDD0}assistant\u{FDD1}", "reasoning_content": "r", "content": "a"}),
-    ];
     let plain_asst = [
         json!({"role": "user", "content": "q"}),
         json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
     ];
     let v32 = v32_like(&ADDED);
-    let rendered_marked = v32
-        .apply_chat_template_with_encoding(&marked_asst, params(), None)
-        .expect("v32 renders marked-role assistant");
     let rendered_plain = v32
         .apply_chat_template_with_encoding(&plain_asst, params(), None)
         .expect("v32 renders plain-role assistant");
-    assert_eq!(rendered_marked.text, rendered_plain.text);
-    assert!(!rendered_marked.generation_prompt);
     assert!(!rendered_plain.generation_prompt);
+    for role in [
+        "\u{FDD0}assistant\u{FDD1}",
+        "\u{FDD0}assistant",
+        "assistant\u{FDD1}",
+        "assi\u{FDD0}stant",
+    ] {
+        let marked_asst = [
+            json!({"role": "user", "content": "q"}),
+            json!({"role": role, "reasoning_content": "r", "content": "a"}),
+        ];
+        let rendered_marked = v32
+            .apply_chat_template_with_encoding(&marked_asst, params(), None)
+            .unwrap_or_else(|e| panic!("role={role:?}: {e}"));
+        assert_eq!(rendered_marked.text, rendered_plain.text, "role={role:?}");
+        assert!(!rendered_marked.generation_prompt, "role={role:?}");
+    }
+    for (marked_role, plain_role) in [
+        ("\u{FDD0}xassistant", "xassistant"),
+        ("assistant\u{FDD1}x", "assistantx"),
+    ] {
+        let marked_msgs = [
+            json!({"role": "user", "content": "q"}),
+            json!({"role": marked_role, "content": "a"}),
+        ];
+        let plain_msgs = [
+            json!({"role": "user", "content": "q"}),
+            json!({"role": plain_role, "content": "a"}),
+        ];
+        let err_marked = v32
+            .apply_chat_template_with_encoding(&marked_msgs, params(), None)
+            .expect_err(&format!("role={marked_role:?} must be rejected"));
+        let err_plain = v32
+            .apply_chat_template_with_encoding(&plain_msgs, params(), None)
+            .expect_err(&format!("role={plain_role:?} must be rejected"));
+        assert_eq!(
+            err_marked.to_string(),
+            err_plain.to_string(),
+            "role={marked_role:?}"
+        );
+    }
     let system_alone = [json!({"role": "system", "content": "Be brief."})];
     let rendered = v4_like(&ADDED)
         .apply_chat_template_with_encoding(&system_alone, params(), None)
