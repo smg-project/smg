@@ -5,13 +5,13 @@ use super::{
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
     run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Buffers, Count, Engine,
-    Filter, Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    Filter, Half, PairPools, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
     fold_survivors, pair_classes::PartnerClasses, run_side_drawn_written, score_survivors,
-    single_emptied, DrawnPair, DrawnSide, Marks, PairDrawn, PairFallback, Planned, RefusedPlaces,
-    RowTests, WRITTEN_PAIR_FROM,
+    single_emptied, DrawnPair, DrawnSide, Marks, PairDrawn, PairFallback, RefusedPlaces, RowTests,
+    WRITTEN_PAIR_FROM,
 };
 #[cfg(feature = "in-process")]
 use crate::{engine::view::Phase, Draw};
@@ -252,21 +252,79 @@ pub(crate) enum FollowsBy {
     Request,
 }
 
+#[cfg(test)]
+thread_local! {
+    static DECODE_PARTNER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_decode_partner_rows() -> usize {
+    DECODE_PARTNER_ROWS.with(|count| count.replace(0))
+}
+
+#[derive(Clone, Copy)]
+enum SoftMode<'a> {
+    None,
+    One(&'a dyn Filter),
+    Staged { row_wise: bool },
+}
+
+fn soft_mode(profile: &super::Profile) -> SoftMode<'_> {
+    let mut other = profile
+        .filters
+        .iter()
+        .filter(|f| f.soft() && f.name() != NotTried.name());
+    let Some(first) = other.next() else {
+        return SoftMode::None;
+    };
+    let mut staged = !first.row_wise();
+    let mut row_wise = first.row_wise();
+    for next in other {
+        staged = true;
+        row_wise &= next.row_wise();
+    }
+    if staged {
+        SoftMode::Staged { row_wise }
+    } else {
+        SoftMode::One(&**first)
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn is_tried(
-    d: &Candidate,
-    facts: &RequestFacts<'_>,
-    dcx: &Constraints<'_>,
-    buf: &mut Buffers,
+fn can_steer_decodes(
+    pools: &PairPools<'_>,
+    decode_profile: &super::Profile,
+    decode_facts: &RequestFacts<'_>,
+    decode_cx: &Constraints<'_>,
 ) -> bool {
-    if needs_index(facts.tried, dcx.excluded) {
-        buf.exclusions
-            .prepare(facts.tried, dcx.excluded)
-            .contains(d.id)
-    } else {
-        !NotTried.keep(facts, d, dcx)
+    if !decode_profile
+        .filters
+        .iter()
+        .any(|f| f.soft() && f.name() == NotTried.name())
+    {
+        return false;
     }
+    let tabled = !pools.table.is_empty();
+    let width = if tabled { pools.table.width() } else { 0 };
+    pools.decode_places.is_none_or(|p| {
+        let in_places = |i: u32| {
+            decode_cx
+                .places
+                .is_none_or(|pl| pl.binary_search(&i).is_ok())
+        };
+        let paired = |&i: &u32, id: &WorkerId| {
+            in_places(i)
+                && pools.decodes.get(i as usize).is_some_and(|d| {
+                    d.id == *id && d.pair_class != 0 && (!tabled || (d.pair_class as usize) < width)
+                })
+        };
+        decode_facts
+            .tried
+            .iter()
+            .chain(decode_cx.excluded)
+            .any(|id| p.get(id).is_some_and(|i| paired(i, id)))
+    })
 }
 
 #[cold]
@@ -310,32 +368,285 @@ fn fill_retry_tiers(
 
     run_soft_tiers(profile, facts, decodes, pass_cx, buf);
     let [soft, hard] = &mut retry.classes;
-    map_rows(&buf.kept, soft, &mut retry.marks, false);
-    map_rows(&buf.counted, hard, &mut retry.marks, false);
+    map_rows(&buf.kept, soft, &mut retry.soft, false);
+    map_rows(&buf.counted, hard, &mut retry.soft, false);
 
     if firsts {
-        pools.first.listed(&pools.table, &mut retry.marks);
+        pools.first.listed(&pools.table, &mut retry.soft);
         buf.kept.clear();
         buf.kept.extend(
             buf.counted
                 .iter()
                 .copied()
-                .filter(|&i| retry.marks.has(decodes[i as usize].pair_class)),
+                .filter(|&i| retry.soft.has(decodes[i as usize].pair_class)),
         );
         let [first_soft, first_hard] = &mut retry.firsts;
         if buf.kept.is_empty() {
             first_soft.clear();
             first_hard.clear();
         } else {
-            map_rows(&buf.kept, first_hard, &mut retry.marks, true);
+            map_rows(&buf.kept, first_hard, &mut retry.soft, true);
             run_soft_tiers(profile, facts, decodes, pass_cx, buf);
-            map_rows(&buf.kept, first_soft, &mut retry.marks, true);
+            map_rows(&buf.kept, first_soft, &mut retry.soft, true);
         }
     } else {
         retry.firsts[0].clear();
         retry.firsts[1].clear();
     }
     retry.active = true;
+}
+
+fn passes_soft(
+    mode: SoftMode<'_>,
+    profile: &super::Profile,
+    facts: &RequestFacts<'_>,
+    d: &Candidate,
+    cx: &Constraints<'_>,
+) -> bool {
+    match mode {
+        SoftMode::None => true,
+        SoftMode::One(s) => s.keep(facts, d, cx),
+        SoftMode::Staged { row_wise: true } => profile
+            .filters
+            .iter()
+            .filter(|f| f.soft() && f.name() != NotTried.name())
+            .all(|s| s.keep(facts, d, cx)),
+        SoftMode::Staged { row_wise: false } => false,
+    }
+}
+
+fn trim_tiers(open: usize, [soft, hard]: &mut [Vec<u32>; 2]) -> bool {
+    if soft.len() == open {
+        soft.clear();
+        hard.clear();
+    } else if hard.len() == open {
+        hard.clear();
+    }
+    !soft.is_empty() || !hard.is_empty()
+}
+
+#[cold]
+#[inline(never)]
+fn scan_steered_decodes(
+    pools: &PairPools<'_>,
+    (profile, hard_facts, hard_cx): (Planned<'_>, &RequestFacts<'_>, &Constraints<'_>),
+    (tried_facts, tried_cx): (&RequestFacts<'_>, &Constraints<'_>),
+    asked_whole: bool,
+    mode: SoftMode<'_>,
+    scratch: &mut Scratch,
+) -> (u32, u32) {
+    let decodes = pools.decodes;
+    let table = pools.table;
+    let tabled = !table.is_empty();
+    let width = if tabled { table.width() } else { 0 };
+    scratch.classes.clear();
+    scratch.retry.active = false;
+    let staged = matches!(mode, SoftMode::Staged { .. });
+    if staged {
+        scratch.decode.kept.clear();
+    }
+    if tabled {
+        scratch.marks.reset(width);
+        scratch.retry.hard.reset(width);
+        scratch.retry.soft.reset(width);
+    } else {
+        scratch.retry.classes[0].clear();
+        scratch.retry.classes[1].clear();
+        scratch.retry.firsts[0].clear();
+        scratch.retry.firsts[1].clear();
+    }
+    let mut soft_closed = width.saturating_sub(1);
+    if tabled && !asked_whole && soft_closed == 0 {
+        scratch.firsts.clear();
+        return (0, 0);
+    }
+    let tried_set = needs_index(tried_facts.tried, tried_cx.excluded).then(|| {
+        scratch
+            .decode
+            .exclusions
+            .prepare(tried_facts.tried, tried_cx.excluded)
+    });
+    let is_tried = |d: &Candidate| match tried_set {
+        Some(ids) => ids.contains(d.id),
+        None => !NotTried.keep(tried_facts, d, tried_cx),
+    };
+    let mut saw_tried = pools.decode_places.is_some();
+    let mut any_hard = false;
+    let mut any_untried = false;
+    // Detect tried membership before hard filters so an open breaker keeps steering active, while
+    // tracking untried hard/soft decode classes in bitsets so the loop exits once every class in
+    // `table` has an untried soft-passing decoder.
+    for d in places::rows(decodes, tried_cx) {
+        #[cfg(test)]
+        DECODE_PARTNER_ROWS.with(|n| n.set(n.get() + 1));
+        let class = d.pair_class;
+        if class == 0 {
+            continue;
+        }
+        let in_table = !tabled || (class as usize) < width;
+        if tabled && !asked_whole {
+            if !in_table {
+                continue;
+            }
+            if scratch.retry.soft.has(class) {
+                if !saw_tried && is_tried(d) {
+                    saw_tried = true;
+                }
+                continue;
+            }
+        }
+        let tried = is_tried(d);
+        if tried && in_table {
+            saw_tried = true;
+            if tabled && !asked_whole && scratch.marks.has(class) {
+                continue;
+            }
+        }
+        if !profile
+            .hard_filters()
+            .all(|h| h.keep(hard_facts, d, hard_cx))
+            || !in_table
+        {
+            continue;
+        }
+        any_hard = true;
+        if tabled {
+            scratch.marks.insert(class);
+        } else {
+            scratch.classes.push(class);
+        }
+        if tried {
+            continue;
+        }
+        any_untried = true;
+        if staged {
+            scratch.decode.kept.push(d.position);
+        }
+        let soft_ok = passes_soft(mode, &profile, tried_facts, d, hard_cx);
+        if tabled {
+            scratch.retry.hard.insert(class);
+            if soft_ok && !scratch.retry.soft.has(class) {
+                scratch.retry.soft.insert(class);
+                soft_closed -= 1;
+                if soft_closed == 0 && !asked_whole {
+                    break;
+                }
+            }
+        } else if !staged {
+            if soft_ok {
+                scratch.retry.classes[0].push(class);
+            }
+            if !matches!(mode, SoftMode::None) {
+                scratch.retry.classes[1].push(class);
+            }
+        }
+    }
+    if !any_hard {
+        scratch.firsts.clear();
+        return (0, 0);
+    }
+    let (key, firsts_key) = if tabled {
+        (
+            table.open(&scratch.marks, &mut scratch.classes),
+            pools
+                .first
+                .open(&table, &scratch.marks, &mut scratch.firsts),
+        )
+    } else {
+        scratch.firsts.clear();
+        (super::pair_pools::dedup_key(&mut scratch.classes), 0)
+    };
+    let firsts = firsts_key != 0;
+    if saw_tried && any_untried && (!tabled || soft_closed != 0) {
+        if staged {
+            fill_retry_tiers(
+                pools,
+                firsts,
+                (&profile, tried_facts, hard_cx),
+                &mut scratch.decode,
+                &mut scratch.retry,
+            );
+        } else {
+            let need_hard = !matches!(mode, SoftMode::None);
+            let [soft, hard] = &mut scratch.retry.classes;
+            if tabled {
+                table.open(&scratch.retry.soft, soft);
+                if need_hard {
+                    table.open(&scratch.retry.hard, hard);
+                } else {
+                    hard.clear();
+                }
+            } else {
+                soft.sort_unstable();
+                soft.dedup();
+                hard.sort_unstable();
+                hard.dedup();
+            }
+            let mut active = trim_tiers(scratch.classes.len(), &mut scratch.retry.classes);
+            let [first_soft, first_hard] = &mut scratch.retry.firsts;
+            if firsts {
+                pools.first.open(&table, &scratch.retry.soft, first_soft);
+                if need_hard {
+                    pools.first.open(&table, &scratch.retry.hard, first_hard);
+                } else {
+                    first_hard.clear();
+                }
+                active |= trim_tiers(scratch.firsts.len(), &mut scratch.retry.firsts);
+            } else {
+                first_soft.clear();
+                first_hard.clear();
+            }
+            scratch.retry.active = active;
+        }
+    }
+    (key, firsts_key)
+}
+
+#[cold]
+#[inline(never)]
+fn steer_open_decodes(
+    pools: &PairPools<'_>,
+    (decode_profile, decode_facts, decode_cx): (Planned<'_>, &RequestFacts<'_>, &Constraints<'_>),
+    asked_whole: bool,
+    vetoed: AllVetoed,
+    scratch: &mut Scratch,
+) -> (u32, u32) {
+    let mode = soft_mode(&decode_profile);
+    let (mut key, mut firsts_key) = scan_steered_decodes(
+        pools,
+        (decode_profile, decode_facts, decode_cx),
+        (decode_facts, decode_cx),
+        asked_whole,
+        mode,
+        scratch,
+    );
+    if scratch.classes.is_empty() {
+        let whole = Set::side(pools.decodes, None, None).ruled(vetoed);
+        let buf = &mut scratch.decode;
+        buf.no_lift();
+        let emptied = filter(decode_profile, decode_facts, decode_cx, buf, whole);
+        let lifted = !buf.is_empty() && buf.lifted == LiftedVeto::Overload;
+        buf.no_lift();
+        if emptied.is_some() && lifted {
+            let all = RequestFacts {
+                tried: &[],
+                ..*decode_facts
+            };
+            let pass = Constraints {
+                overload_lifted: true,
+                ..*decode_cx
+            };
+            (key, firsts_key) = scan_steered_decodes(
+                pools,
+                (decode_profile, &all, &pass),
+                (decode_facts, decode_cx),
+                asked_whole,
+                mode,
+                scratch,
+            );
+        }
+    }
+    (key, firsts_key)
 }
 
 impl Engine {
@@ -441,123 +752,79 @@ impl Engine {
                 .validate()
                 .map_or_else(|clause| clause.to_string(), |()| String::new())
         );
-        let steer = (!decode_facts.tried.is_empty() || !decode_cx.excluded.is_empty())
-            && cx.target_worker.or(decode_cx.target_worker).is_none()
-            && decode_profile
-                .filters
-                .iter()
-                .any(|f| f.soft() && f.name() == NotTried.name())
-            && pools.decode_places.is_none_or(|p| {
-                let paired = |&i: &u32| decodes.get(i as usize).is_some_and(|d| d.pair_class != 0);
-                decode_facts
-                    .tried
-                    .iter()
-                    .chain(decode_cx.excluded)
-                    .any(|id| p.get(id).is_some_and(paired))
-            });
-        let mut saw_tried = false;
-        let mut retry_lifted = false;
-        if steer {
-            scratch.decode.kept.clear();
-        }
-        // Detect tried membership before hard filters so an open breaker keeps steering active,
-        // while collecting only hard-passing untried decoders into the preference tiers.
-        let keep_decode = |d: &Candidate,
-                           f: &RequestFacts<'_>,
-                           c: &Constraints<'_>,
-                           buf: &mut Buffers,
-                           seen: &mut bool| {
-            if d.pair_class == 0 {
-                return false;
-            }
-            let tried = steer && is_tried(d, &decode_facts, decode_cx, buf);
-            if tried {
-                *seen = true;
-            }
-            if !decode_profile.hard_filters().all(|h| h.keep(f, d, c)) {
-                return false;
-            }
-            if steer && !tried {
-                buf.kept.push(d.position);
-            }
-            true
-        };
-        // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
-        // the prefill picker truncates to its targets, so a pair that exists is found.
-        let (buf, seen) = (&mut scratch.decode, &mut saw_tried);
-        let mut open = places::rows(decodes, decode_cx)
-            .filter(|d| keep_decode(d, &decode_facts, decode_cx, buf, seen))
-            .map(|d| d.pair_class);
+        debug_assert!(
+            pools.first.within(&pools.table).is_ok(),
+            "the first partners do not stand within the pair table: {:?}",
+            pools.first.within(&pools.table)
+        );
         let table = pools.table;
-        let mut key = table.partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
         // A filter the engine does not hold itself is asked about every decode all the same, in the
         // pass's order: what it keeps of its asks stands.
         let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
-        if asked_whole || steer {
-            open.for_each(drop);
-        }
-        if scratch.classes.is_empty() {
-            let whole = Set::side(decodes, None, None).ruled(vetoed);
-            let buf = &mut scratch.decode;
-            buf.no_lift();
-            let emptied = filter(decode_profile, &decode_facts, decode_cx, buf, whole);
-            let lifted = !buf.is_empty() && buf.lifted == LiftedVeto::Overload;
-            buf.no_lift();
-            if emptied.is_some() && lifted {
-                retry_lifted = true;
-                let all = RequestFacts {
-                    tried: &[],
-                    ..decode_facts
-                };
-                let pass = Constraints {
-                    overload_lifted: true,
-                    ..*decode_cx
-                };
-                let (buf, seen) = (&mut scratch.decode, &mut saw_tried);
-                if steer {
-                    *seen = false;
-                    buf.kept.clear();
-                }
-                let mut kept = places::rows(decodes, decode_cx)
-                    .filter(|d| keep_decode(d, &all, &pass, buf, seen))
-                    .map(|d| d.pair_class);
-                key = table.partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
-                if asked_whole || steer {
-                    kept.for_each(drop);
+        let steer = (!decode_facts.tried.is_empty() || !decode_cx.excluded.is_empty())
+            && cx.target_worker.or(decode_cx.target_worker).is_none()
+            && can_steer_decodes(&pools, &decode_profile, &decode_facts, decode_cx);
+        // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
+        // the prefill picker truncates to its targets, so a pair that exists is found.
+        let (mut key, firsts_key) = if steer {
+            steer_open_decodes(
+                &pools,
+                (decode_profile, &decode_facts, decode_cx),
+                asked_whole,
+                vetoed,
+                scratch,
+            )
+        } else {
+            let mut open = places::rows(decodes, decode_cx)
+                .filter(|d| {
+                    d.pair_class != 0
+                        && decode_profile
+                            .hard_filters()
+                            .all(|f| f.keep(&decode_facts, d, decode_cx))
+                })
+                .map(|d| d.pair_class);
+            let mut key = table.partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
+            if asked_whole {
+                open.for_each(drop);
+            }
+            if scratch.classes.is_empty() {
+                let whole = Set::side(decodes, None, None).ruled(vetoed);
+                let buf = &mut scratch.decode;
+                buf.no_lift();
+                let emptied = filter(decode_profile, &decode_facts, decode_cx, buf, whole);
+                let lifted = !buf.is_empty() && buf.lifted == LiftedVeto::Overload;
+                buf.no_lift();
+                if emptied.is_some() && lifted {
+                    let all = RequestFacts {
+                        tried: &[],
+                        ..decode_facts
+                    };
+                    let pass = Constraints {
+                        overload_lifted: true,
+                        ..*decode_cx
+                    };
+                    let hard = || decode_profile.hard_filters();
+                    let mut kept = places::rows(decodes, decode_cx)
+                        .filter(|d| d.pair_class != 0 && hard().all(|f| f.keep(&all, d, &pass)))
+                        .map(|d| d.pair_class);
+                    key = table.partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
+                    if asked_whole {
+                        kept.for_each(drop);
+                    }
                 }
             }
-        }
+            let firsts_key = pools
+                .first
+                .open(&pools.table, &scratch.marks, &mut scratch.firsts);
+            (key, firsts_key)
+        };
         scratch.single.no_lift();
         scratch.decode.no_lift();
         // The lifted constraints are a second value beside the stated ones, which the pair's
         // default still reads: it judges the pool with no lift.
         let lifted_run = self.weighing_lift(prefill_index, vetoed, cx);
         let run_cx = lifted_run.as_ref().unwrap_or(cx);
-        debug_assert!(
-            pools.first.within(&pools.table).is_ok(),
-            "the first partners do not stand within the pair table: {:?}",
-            pools.first.within(&pools.table)
-        );
-        let firsts_key = pools
-            .first
-            .open(&pools.table, &scratch.marks, &mut scratch.firsts);
         let mut firsts = firsts_key != 0;
-        let steered =
-            steer && saw_tried && !scratch.classes.is_empty() && !scratch.decode.kept.is_empty();
-        if steered {
-            let lifted_dcx = retry_lifted.then_some(Constraints {
-                overload_lifted: true,
-                ..*decode_cx
-            });
-            let pass_cx = lifted_dcx.as_ref().unwrap_or(decode_cx);
-            fill_retry_tiers(
-                &pools,
-                firsts,
-                (&decode_profile, &decode_facts, pass_cx),
-                &mut scratch.decode,
-                &mut scratch.retry,
-            );
-        }
         let prefill_fold = || self.row_tests[usize::from(prefill_index)];
         let placed = self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
         let mut prefill_full = false;

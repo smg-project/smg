@@ -120,7 +120,7 @@ impl Engine {
                     Decision::Shed(shed) => shed.reason != ShedReason::PolicyDeclined,
                     Decision::Pick(_) | Decision::Queue(_) => false,
                 };
-                let own = |classes: &[u32], tiers: [&[u32]; 2], buf: &mut Buffers| {
+                let own = |classes: &[u32], tiers: Option<&[Vec<u32>; 2]>, buf: &mut Buffers| {
                     let set = Set::side(prefills, None, Some(classes)).preferring(tiers);
                     run_side_lent(
                         profile,

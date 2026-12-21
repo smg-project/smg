@@ -45,6 +45,20 @@ pub struct PairTable<'a> {
 }
 
 #[inline]
+pub(super) fn dedup_key(classes: &mut Vec<u32>) -> u32 {
+    classes.sort_unstable();
+    let (mut last, mut hash) = (None, 0x811c_9dc5_u32);
+    classes.retain(|&class| {
+        let keep = last.replace(class) != Some(class);
+        if keep {
+            hash = (hash ^ class).wrapping_mul(0x0100_0193);
+        }
+        keep
+    });
+    last.map_or(0, |_| hash.max(1))
+}
+
+#[inline]
 fn extend_key(classes: &mut Vec<u32>, open: impl Iterator<Item = u32>) -> u32 {
     let hash = open.fold(0x811c_9dc5_u32, |h, class| {
         classes.push(class);
@@ -170,6 +184,18 @@ impl<'a> PairTable<'a> {
         Ok(())
     }
 
+    pub(super) fn open(&self, marks: &ClassBits, classes: &mut Vec<u32>) -> u32 {
+        classes.clear();
+        if self.is_empty() {
+            return 0;
+        }
+        extend_key(
+            classes,
+            self.prefill_classes()
+                .filter(|class| self.of(class).iter().any(|&listed| marks.has(listed))),
+        )
+    }
+
     pub(super) fn partnered(
         &self,
         open: impl Iterator<Item = u32>,
@@ -179,16 +205,7 @@ impl<'a> PairTable<'a> {
         classes.clear();
         if self.is_empty() {
             classes.extend(open);
-            classes.sort_unstable();
-            let (mut last, mut hash) = (None, 0x811c_9dc5_u32);
-            classes.retain(|&class| {
-                let keep = last.replace(class) != Some(class);
-                if keep {
-                    hash = (hash ^ class).wrapping_mul(0x0100_0193);
-                }
-                keep
-            });
-            return last.map_or(0, |_| hash.max(1));
+            return dedup_key(classes);
         }
         let width = self.width();
         marks.reset(width);
@@ -207,11 +224,7 @@ impl<'a> PairTable<'a> {
             }
         }
         if any {
-            return extend_key(
-                classes,
-                self.prefill_classes()
-                    .filter(|class| self.of(class).iter().any(|&listed| marks.has(listed))),
-            );
+            return self.open(marks, classes);
         }
         0
     }
