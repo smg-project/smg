@@ -12,7 +12,7 @@ use std::{
 use rustc_hash::FxHashMap;
 use tonic::Status;
 
-use super::{decide, lifecycle};
+use super::lifecycle;
 use crate::{
     engine::{
         decision::{Pair, Target, Targets},
@@ -37,10 +37,7 @@ use crate::{
 };
 
 /// No store bounds leases, so the session does.
-pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;
-
-// A link lists its leases up to the bound the two sides hold alike.
-const _: () = assert!(LEASES_MAX == HELLO_LEASES);
+pub(crate) const LEASES_MAX: u32 = HELLO_LEASES;
 
 const STEP: usize = 512;
 

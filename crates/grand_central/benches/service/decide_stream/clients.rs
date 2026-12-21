@@ -45,7 +45,7 @@ const TOKENS_IN: u32 = 64;
 const TOKENS_OUT: u32 = 16;
 /// The load limit's admission (`served::sending`) must cover this priority.
 const HELD_BAND: i32 = -100;
-const WINDOW: u64 = 128;
+const WINDOW: u64 = 1_024;
 const LATE: Duration = Duration::from_micros(100);
 
 pub(super) const REPORTS: usize = 16;
@@ -394,7 +394,7 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
     let gateway = gateway();
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let mut client = connect(addr).await;
-    let (requests, sent) = mpsc::channel(256);
+    let (requests, sent) = mpsc::channel(1_024);
     let mut answers = client
         .decide(stated(ReceiverStream::new(sent)))
         .await
@@ -495,7 +495,7 @@ pub(super) async fn offer(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Ta
     let gateway = gateway();
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let mut client = connect(addr).await;
-    let (requests, sent) = mpsc::channel(256);
+    let (requests, sent) = mpsc::channel(1_024);
     let mut answers = client
         .decide(stated(ReceiverStream::new(sent)))
         .await

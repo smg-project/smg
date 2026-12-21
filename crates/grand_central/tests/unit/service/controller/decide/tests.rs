@@ -32,7 +32,7 @@ use tonic::{
 };
 use tonic_prost::ProstCodec;
 
-use super::{serve, Answers, Streams, CLOSING, MAX_STREAMS, NO_SESSION, WINDOW};
+use super::{serve, Answers, Streams, CLOSING, MAX_STREAMS, NO_SESSION, REFILL, WINDOW};
 use crate::{
     document::PolicySpec,
     engine::view::{Role, WireModes, WorkerId},
@@ -81,7 +81,6 @@ const ADDRESS: &str = "10.0.0.7:30100";
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 const NAME: &str = "gateway-a";
 const OTHER: &str = "gateway-b";
-const HALF: u32 = WINDOW / 2;
 const MS: Duration = Duration::from_millis(1);
 
 impl Streams {
@@ -305,6 +304,16 @@ impl Bed {
         }
     }
 
+    async fn decides_keyed(&self, stream: &mut Opened, id: u32, term: u64) {
+        stream.send(keyed(id, u64::from(id))).await;
+        let answer = stream.answer().await;
+        assert_eq!(
+            (answer.request_id.as_slice(), answer.term),
+            (id.to_be_bytes().as_slice(), term)
+        );
+        assert!(self.workers.contains(&picked(&answer)), "{answer:?}");
+    }
+
     async fn decides(&self, stream: &mut Opened, id: u8, term: u64) {
         stream.send(frame(id, u64::from(id))).await;
         let answer = stream.answer().await;
@@ -381,8 +390,27 @@ fn sized(id: u8, size: usize) -> proto::DecideRequest {
     frame
 }
 
-fn nth(count: u32) -> u8 {
-    u8::try_from(count).expect("an id of one byte")
+fn keyed(count: u32, seed: u64) -> proto::DecideRequest {
+    let mut built = frame(0, seed);
+    built.request_id = count.to_be_bytes().to_vec();
+    built
+}
+
+fn sized_keyed(count: u32, size: usize) -> proto::DecideRequest {
+    use prost::Message as _;
+
+    let key = |len: usize| proto::Identity {
+        form: Some(Form::Plain("t".repeat(len))),
+    };
+    let mut frame = keyed(count, u64::from(count));
+    let facts = frame.facts.as_mut().expect("the case's frame has facts");
+    facts.block_hashes = vec![7; (size - 1024) / 8];
+    facts.tenant = Some(key(200));
+    let short = size - frame.encoded_len();
+    let facts = frame.facts.as_mut().expect("the case's frame has facts");
+    facts.tenant = Some(key(200 + short));
+    assert_eq!(frame.encoded_len(), size);
+    frame
 }
 
 fn hold() -> (Step, std_mpsc::Receiver<()>, std_mpsc::SyncSender<()>) {
@@ -525,16 +553,17 @@ async fn a_stream_opened_right_after_a_take_finds_its_gateway_present() {
 }
 
 #[tokio::test]
-async fn a_credit_frame_gives_back_half_a_window_each_time_that_many_answers_left() {
+async fn a_credit_frame_gives_back_a_refill_slice_each_time_that_many_answers_left() {
     let bed = bed().await;
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
-    for half in 0..3 {
-        for count in 1..=HALF {
-            bed.decides(&mut stream, nth(half * HALF + count), 1).await;
+    for slice in 0..3 {
+        for count in 1..=REFILL {
+            bed.decides_keyed(&mut stream, slice * REFILL + count, 1)
+                .await;
         }
         let credit = stream.answer().await;
-        assert_eq!((granted(&credit), credit.term), (HALF, 1));
+        assert_eq!((granted(&credit), credit.term), (REFILL, 1));
     }
     bed.decides(&mut stream, 255, 1).await;
 }
@@ -546,7 +575,7 @@ async fn a_stream_flooded_past_its_credit_is_told_at_once_and_has_its_whole_wind
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
     for count in 0..2 * WINDOW {
-        stream.send(frame(nth(count), 1)).await;
+        stream.send(keyed(count, 1)).await;
     }
     held(at_read).await;
     // The over-credit answers must leave in send order while the decider is held.
@@ -554,31 +583,31 @@ async fn a_stream_flooded_past_its_credit_is_told_at_once_and_has_its_whole_wind
         let answer = stream.answer().await;
         assert_eq!(
             (busy(&answer), answer.request_id.as_slice(), answer.term),
-            (Reason::NoCredit, &[nth(count)][..], 1)
+            (Reason::NoCredit, count.to_be_bytes().as_slice(), 1)
         );
     }
     assert_eq!(bed.busied(Reason::NoCredit), u64::from(WINDOW));
     release.send(()).expect("the decider waits for the case");
     for count in 0..WINDOW {
         let answer = stream.answer().await;
-        assert_eq!(answer.request_id, [nth(count)]);
+        assert_eq!(answer.request_id, count.to_be_bytes());
         assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
-        if (count + 1) % HALF == 0 {
+        if (count + 1) % REFILL == 0 {
             let credit = stream.answer().await;
-            assert_eq!((granted(&credit), credit.term), (HALF, 1));
+            assert_eq!((granted(&credit), credit.term), (REFILL, 1));
         }
     }
     for count in 0..WINDOW {
-        stream.send(frame(nth(count), 2)).await;
+        stream.send(keyed(count, 2)).await;
     }
     let mut decided = 0;
     while decided < WINDOW {
         let answer = stream.answer().await;
         if answer.request_id.is_empty() {
-            assert_eq!(granted(&answer), HALF);
+            assert_eq!(granted(&answer), REFILL);
             continue;
         }
-        assert_eq!(answer.request_id, [nth(decided)]);
+        assert_eq!(answer.request_id, decided.to_be_bytes());
         assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
         decided += 1;
     }
@@ -680,17 +709,17 @@ async fn a_stream_under_no_lead_is_told_past_its_window_and_keeps_its_credit() {
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
     assert!(bed.elector.release().expect("the release"));
-    for half in 0..3 {
-        for count in 1..=HALF {
-            let id = nth(half * HALF + count);
-            stream.send(frame(id, 1)).await;
+    for slice in 0..=WINDOW / REFILL {
+        for count in 1..=REFILL {
+            let id = slice * REFILL + count;
+            stream.send(keyed(id, 1)).await;
             let answer = stream.answer().await;
             assert_eq!(
                 (busy(&answer), answer.request_id.as_slice()),
-                (Reason::NotLeader, &[id][..])
+                (Reason::NotLeader, id.to_be_bytes().as_slice())
             );
         }
-        assert_eq!(granted(&stream.answer().await), HALF);
+        assert_eq!(granted(&stream.answer().await), REFILL);
     }
 }
 
@@ -717,10 +746,10 @@ async fn a_request_its_deciders_full_queue_refuses_is_answered_busy_at_once_and_
         assert_eq!(answer.request_id, [id]);
         assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
     }
-    for count in 4..=HALF {
-        bed.decides(&mut stream, nth(count), 1).await;
+    for count in 4..=REFILL {
+        bed.decides_keyed(&mut stream, count, 1).await;
     }
-    assert_eq!(granted(&stream.answer().await), HALF);
+    assert_eq!(granted(&stream.answer().await), REFILL);
 }
 
 #[tokio::test]
@@ -906,17 +935,17 @@ async fn a_request_whose_deciders_thread_ended_is_answered_busy_with_no_reason_a
     let bed = bed_over(gone, 1, None, []).await;
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
-    for id in 1..=HALF {
-        stream.send(frame(nth(id), 1)).await;
+    for id in 1..=REFILL {
+        stream.send(keyed(id, 1)).await;
         let answer = stream.answer().await;
         assert_eq!(
             (busy(&answer), answer.request_id.as_slice(), answer.term),
-            (Reason::Unspecified, &[nth(id)][..], 1)
+            (Reason::Unspecified, id.to_be_bytes().as_slice(), 1)
         );
     }
-    assert_eq!(granted(&stream.answer().await), HALF);
-    assert_eq!(bed.count(DecideCounter::DeciderGone), u64::from(HALF));
-    assert_eq!(bed.busied(Reason::Unspecified), u64::from(HALF));
+    assert_eq!(granted(&stream.answer().await), REFILL);
+    assert_eq!(bed.count(DecideCounter::DeciderGone), u64::from(REFILL));
+    assert_eq!(bed.busied(Reason::Unspecified), u64::from(REFILL));
 }
 
 #[tokio::test]
@@ -987,8 +1016,9 @@ async fn a_request_told_its_budget_is_gone_gets_its_credit_back() {
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
     let mut back = 0;
-    for count in 1..=3 * HALF {
-        let mut frame = frame(nth(count), 1);
+    let total = WINDOW + REFILL;
+    for count in 1..=total {
+        let mut frame = keyed(count, 1);
         frame
             .facts
             .as_mut()
@@ -1008,9 +1038,9 @@ async fn a_request_told_its_budget_is_gone_gets_its_credit_back() {
             "request {count}"
         );
     }
-    // The last half's grant follows the last answer and goes unread, so two halves come back.
+    // The final slice's grant follows the last answer and goes unread, so a full window comes back.
     assert_eq!(back, WINDOW);
-    assert_eq!(bed.busied(Reason::BudgetGoneOnArrival), u64::from(3 * HALF));
+    assert_eq!(bed.busied(Reason::BudgetGoneOnArrival), u64::from(total));
 }
 
 #[tokio::test]
@@ -1164,7 +1194,7 @@ async fn a_request_id_out_of_its_range_ends_the_stream_and_no_answer_carries_it(
     let _seat = bed.welcomed(NAME, 1);
     let mut stream = bed.opened(NAME).await;
     for count in 0..WINDOW {
-        stream.send(frame(nth(count), 1)).await;
+        stream.send(keyed(count, 1)).await;
     }
     held(at_read).await;
     stream.send(past).await;
@@ -1286,10 +1316,10 @@ async fn rss_with_a_window_of_the_largest_frames_behind_a_held_decider() {
     let mut stream = bed.opened(NAME).await;
     let before = vm_rss_kib();
     for count in 0..WINDOW {
-        stream.send(sized(nth(count), MAX_FRAME)).await;
+        stream.send(sized_keyed(count, MAX_FRAME)).await;
     }
     held(at_read).await;
-    stream.send(frame(nth(WINDOW), 1)).await;
+    stream.send(keyed(WINDOW, 1)).await;
     assert_eq!(busy(&stream.answer().await), Reason::NoCredit);
     let with_window = vm_rss_kib();
     let mut out = std::io::stdout();
