@@ -1071,6 +1071,10 @@ impl Metrics {
         .increment(1);
     }
 
+    pub(crate) fn kv_events_unavailable_gauge(worker_url: &str) -> metrics::Gauge {
+        gauge!("smg_kv_events_unavailable", "worker" => intern_string(worker_url))
+    }
+
     /// Set whether a worker's backend serves no KV events (`UNIMPLEMENTED` or a latched
     /// `FAILED_PRECONDITION` relay failure).
     pub fn set_kv_events_unavailable(worker_url: &str, unavailable: bool) {
