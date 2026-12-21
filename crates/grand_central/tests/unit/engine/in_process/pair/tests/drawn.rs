@@ -2495,3 +2495,82 @@ fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan()
         "unsummarized power_of_two draw fallback must write each worker once"
     );
 }
+
+#[test]
+fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at_rest() {
+    use std::cell::Cell;
+
+    use crate::engine::records::{AVAILABILITY_PROBED, RECORDS_WRITTEN};
+
+    let places = [0u32, 1, 2, 3, 4, 5, 6, 7];
+    let mut host = Host::under((presets("random", "random"), Arc::default()), 8, 8);
+    with_optional_summary(&mut host, true);
+    assert!(host
+        .decide_among(
+            &OPEN,
+            0,
+            None,
+            Constraints::default(),
+            [Some(&places), None]
+        )
+        .pick()
+        .is_some());
+
+    for (seed, prefill_places) in [(1, Some(&places[..])), (2, None)] {
+        host.decodes[7].set_status(WorkerStatus::NotReady);
+        let restore = Arc::clone(&host.decodes[7]);
+        let gates = RevalidationGates::new(8, 8, true, || {
+            restore.set_status(WorkerStatus::Ready);
+        });
+        AVAILABILITY_PROBED.with(|probed| probed.set(0));
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let decision = host.decide_among(
+            &gates,
+            seed,
+            None,
+            Constraints::default(),
+            [prefill_places, None],
+        );
+        assert!(decision.pick().is_some(), "seed={seed}");
+        assert_eq!(
+            AVAILABILITY_PROBED.with(Cell::get),
+            0,
+            "seed={seed}: summary-backed recovery must not scan worker availability"
+        );
+        assert_eq!(
+            RECORDS_WRITTEN.with(Cell::get),
+            0,
+            "seed={seed}: summary-backed recovery after failed draw probe must stay at rest"
+        );
+    }
+
+    let mut unsummarized = Host::under((presets("random", "random"), Arc::default()), 8, 8);
+    with_optional_summary(&mut unsummarized, false);
+    unsummarized.decodes[7].set_status(WorkerStatus::NotReady);
+    let restore = Arc::clone(&unsummarized.decodes[7]);
+    let gates = RevalidationGates::new(8, 8, true, || {
+        restore.set_status(WorkerStatus::Ready);
+    });
+    AVAILABILITY_PROBED.with(|probed| probed.set(0));
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    assert!(unsummarized
+        .decide_among(
+            &gates,
+            0,
+            None,
+            Constraints::default(),
+            [Some(&places), None]
+        )
+        .pick()
+        .is_some());
+    assert_eq!(
+        AVAILABILITY_PROBED.with(Cell::get),
+        16,
+        "unsummarized failed draw probe must not repeat availability scans after admission"
+    );
+    assert_eq!(
+        RECORDS_WRITTEN.with(Cell::get),
+        16,
+        "unsummarized failed draw probe must write each worker once"
+    );
+}

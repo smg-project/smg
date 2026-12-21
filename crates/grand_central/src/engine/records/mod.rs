@@ -1226,6 +1226,9 @@ impl PoolRecords {
     }
 
     /// Writes live health, counts, and age over [`Self::prepare_kept`] rows, keeping stamped fields.
+    /// With `probed` (the decision may have asked availability already) the list is asked
+    /// nothing: unless an answer left under the current word or the summary says it stands
+    /// ([`Self::stood`]), its workers' objects are read.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn finish_kept<'a>(

@@ -421,6 +421,25 @@ fn a_contended_conversion_defers_report_lookups_until_finish_kept() {
         written.iter().map(text).collect::<Vec<_>>(),
         stamped(fresh_rows, 7)
     );
+
+    let prep = basic_pool.prepare_kept((&basic, &live), (&mut basic_kept, false, true));
+    let _ = stamped(basic_kept.stamp_rows(), 8);
+    basic[2].set_status(WorkerStatus::NotReady);
+    AVAILABILITY_PROBED.with(|probed| probed.set(0));
+    let (written, reported) = basic_pool.finish_kept((&basic, &live), &mut basic_kept, prep, true);
+    assert_eq!(
+        AVAILABILITY_PROBED.with(Cell::get),
+        0,
+        "probed contended finish_kept must not rescan availability"
+    );
+    assert!(written[0].health.healthy && written[1].health.healthy && !written[2].health.healthy);
+    let mut fresh_rows = Vec::new();
+    let (fresh_rows, fresh_facts) = basic_pool.write(&basic, &live, &mut fresh_rows);
+    assert_eq!(reported, fresh_facts.reported);
+    assert_eq!(
+        written.iter().map(text).collect::<Vec<_>>(),
+        stamped(fresh_rows, 8)
+    );
 }
 
 #[test]

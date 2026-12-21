@@ -640,7 +640,7 @@ impl<'a> PairLists<'a> {
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
             let mut live = live;
-            let mut stands = spec.engine().pair_rows_stand(facts)
+            let stands = spec.engine().pair_rows_stand(facts)
                 && self.prefill_stalled.is_empty()
                 && self.decode_stalled.is_empty();
             let mut probed = false;
@@ -662,7 +662,6 @@ impl<'a> PairLists<'a> {
                             prefill_records.stands(workers, w)
                                 && decode_records.stands(decode_workers, w)
                         });
-                        stands = live.rests();
                     }
                     true
                 }
@@ -766,10 +765,11 @@ impl<'a> PairLists<'a> {
                 Some(read) => read.stamp(p, d, self.classes, self.admission),
                 None => stamp(p, d, self.classes, self.admission),
             }
+            let stood = probed && !live.rests();
             live = live.rested_where(stands, |w| {
-                let (pr, dr) = (prefill_records, decode_records);
-                let ok = held.map_or_else(|| pr.stands(workers, w), |_| pr.stood(w));
-                ok && dr.stands(decode_workers, w)
+                let ok = |r: &PoolRecords, ws, p| if p { r.stood(w) } else { r.stands(ws, w) };
+                ok(prefill_records, workers, stood || held.is_some())
+                    && ok(decode_records, decode_workers, stood)
             });
             let named;
             let d_live = if verdicts.is_some() || pk || dk {
