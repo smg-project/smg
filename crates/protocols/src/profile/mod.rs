@@ -485,19 +485,17 @@ impl ProviderProfile {
     }
 
     /// Shape the request for dispatch under this profile: the provider's own
-    /// normalization first (MiniMax merges the root messages into one
-    /// leading root), then every message drops the extension struct that
-    /// belongs to another provider, so a foreign field never reaches a
-    /// backend or a chat template. Runs from `Normalizable::normalize` and
-    /// `ValidatedJson`, so it covers every buffered request; the HTTP
-    /// router's streamed pass-through forwards the raw body and skips it.
-    /// `normalize` calls it after migrating the deprecated `functions` and
-    /// `function_call`, so a rule reads the tools and the tool choice from
-    /// `tools` and `tool_choice` alone; a direct caller migrates first.
-    /// Only message-level extension structs
-    /// are covered; see the module docs. Dropped extensions are logged once
-    /// per request. The profile also applies its contract defaults to fields
-    /// the client omitted.
+    /// normalization first (MiniMax merges the root messages into one leading
+    /// root), then every message drops any foreign extension struct so it never
+    /// reaches a backend or chat template. Runs from `Normalizable::normalize`;
+    /// `ValidatedJson` calls the mirroring `normalize_generic_chat_and_check_root`
+    /// and `normalize_non_generic_chat` helpers, so every buffered request is
+    /// covered while streamed pass-through forwards the raw body and skips it.
+    /// `normalize` migrates deprecated `functions` and `function_call` first,
+    /// so rules read `tools` and `tool_choice` alone; direct callers migrate
+    /// first. Only message-level extension structs are covered (see module
+    /// docs), dropped extensions are logged once per request, and the profile
+    /// applies its contract defaults to fields the client omitted.
     pub fn normalize_chat(self, req: &mut ChatCompletionRequest) {
         match self {
             ProviderProfile::Generic | ProviderProfile::OpenAi => {
@@ -649,7 +647,7 @@ impl ProviderProfile {
     }
 }
 
-/// Single-pass `Generic` normalization and `root`-role check: strips any foreign
+/// Single-pass on the extension-free `Generic` path: strips any foreign
 /// message extensions and reports whether any message uses the MiniMax-only `root` role.
 #[cfg(feature = "axum")]
 #[inline]

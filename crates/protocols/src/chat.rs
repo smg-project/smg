@@ -2761,7 +2761,7 @@ impl ChatCompletionRequest {
     }
 
     /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:
-    /// `normalize_with_profile` never mutates `self.model`.
+    /// no normalization step below mutates `self.model`.
     #[cfg(feature = "axum")]
     #[inline]
     pub(crate) fn normalize_and_validate(&mut self) -> Result<(), ValidationErrors> {
