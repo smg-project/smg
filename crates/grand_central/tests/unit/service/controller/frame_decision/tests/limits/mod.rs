@@ -40,7 +40,6 @@ fn admitting(pair: bool, generation: u64, admission: &Value) -> PolicySpec {
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "generation": generation,
-        "view": { "max_report_age_ms": 15000 },
         "profiles": profiles,
         "admissions": { "batch": admission },
         "bindings": bindings
