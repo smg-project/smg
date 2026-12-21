@@ -244,9 +244,40 @@ fn an_encode_requests_prefill_token_key_overrides_the_prefill_tree_alone() {
     };
 
     let first = pair_of(&red, 1, true);
+    let red_hit = trees[0].match_prefix_with_counts(&red);
+    assert_eq!(red_hit.matched_token_count, red.len());
+    assert_eq!(
+        red_hit
+            .matched_tenants
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![url(0, first.0)]
+    );
+    assert_eq!(
+        trees[0].match_prefix_with_counts(&raw).matched_token_count,
+        0
+    );
+    let raw_decode = trees[1].match_prefix_with_counts(&raw);
+    assert_eq!(raw_decode.matched_token_count, raw.len());
+    assert_eq!(
+        raw_decode
+            .matched_tenants
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![url(1, first.1)]
+    );
     for _ in 0..3 {
         host.lists[0].workers()[first.0].increment_load();
         host.lists[1].workers()[first.1].increment_load();
+    }
+    for seed in 2..18 {
+        assert_eq!(
+            pair_of(&red, seed, false),
+            first,
+            "same encode prefill key must hit loaded prefill tree holder (seed={seed})"
+        );
     }
     let (blue_p, blue_d) = pair_of(&blue, 1, false);
     assert_ne!(
@@ -254,4 +285,14 @@ fn an_encode_requests_prefill_token_key_overrides_the_prefill_tree_alone() {
         "distinct encode prefill key must miss loaded prefill tree holder"
     );
     assert_eq!(blue_d, first.1, "encode decode tree keeps raw token key");
+    let blue_hit = trees[0].match_prefix_with_counts(&blue);
+    assert_eq!(blue_hit.matched_token_count, blue.len());
+    assert_eq!(
+        blue_hit
+            .matched_tenants
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![url(0, blue_p)]
+    );
 }
