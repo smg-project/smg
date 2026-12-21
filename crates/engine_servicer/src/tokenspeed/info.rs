@@ -10,7 +10,7 @@ use tonic::Status;
 use super::{generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures},
+    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     proto_json::{insert_capacity, struct_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
@@ -185,7 +185,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let mut snapshot = client.get_loads_by_rank();
     let now = std::time::Instant::now();
     for load in &mut snapshot.loads {
@@ -196,9 +196,14 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
         snapshot,
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        ranks,
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, max_running_requests, client),
+        |load, figures| {
+            let waiting = client
+                .engine_load_by_rank(load.dp_rank as u32)
+                .and_then(|load| load.num_waiting_uncached_tokens);
+            reported_entry(state, load, figures, max_running_requests, waiting)
+        },
         |dp_rank, max_total_num_tokens| {
             unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
         },
@@ -221,12 +226,12 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
     })
 }
 
-/// `None` names rank 0; a rank past the connected ones has no entry, and an encode worker has none
-/// at all.
+/// `None` names the lowest managed rank; an unmanaged rank has no entry, and an encode worker has
+/// none at all.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(ts::SchedulerLoad, bool)> {
+) -> Option<(ts::SchedulerLoad, Sample)> {
     let client = state.shared.engine().ok()?;
     if state.encode_role.is_some() {
         return None;
@@ -234,12 +239,16 @@ pub(super) fn rank_load_with_status(
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
-        |rank| client.rank_load_by_rank(rank),
+        |rank| crate::load_report::client_sample(client, rank),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        state.shared.rank_count(state.model.data_parallel_size),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, max_running_requests, client),
+        |sample, figures| {
+            let (load, waiting) = (&sample.snapshot, sample.waiting_uncached_tokens);
+            reported_entry(state, load, figures, max_running_requests, waiting)
+        },
         |rank, max_total_num_tokens| {
             unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
         },
@@ -248,12 +257,12 @@ pub(super) fn rank_load_with_status(
 
 /// Engine-reported queued work takes precedence over the servicer's
 /// estimate, including a reported zero.
-fn reported_entry(
+pub(super) fn reported_entry(
     state: &State,
     load: &SchedulerLoadSnapshot,
     figures: &RankFigures,
     max_running_requests: i32,
-    client: &ZmqEngineClient,
+    waiting_uncached_tokens: Option<u64>,
 ) -> ts::SchedulerLoad {
     let estimate = state
         .shared
@@ -276,10 +285,7 @@ fn reported_entry(
         num_resident_tokens: load.num_resident_tokens,
         estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
         estimated_prefill_token_rate: load.estimated_prefill_token_rate,
-        // The shared snapshot maps absence to zero; read the wire's presence here.
-        num_waiting_uncached_tokens: client
-            .engine_load_by_rank(load.dp_rank as u32)
-            .and_then(|load| load.num_waiting_uncached_tokens)
+        num_waiting_uncached_tokens: waiting_uncached_tokens
             .map_or(estimate.queued_token_work, |tokens| {
                 i32::try_from(tokens).unwrap_or(i32::MAX)
             }),

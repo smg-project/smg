@@ -53,7 +53,7 @@ pub(super) struct Served {
 
 const TURNS: &str = PUSHED[1];
 
-const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {sticky_header: x-talk, issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
+const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n  routing_key:\n    sources:\n      - header: x-talk\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
 
 pub(super) async fn under_a_controller<Cases: Future<Output = ()>>(
     spec: &str,

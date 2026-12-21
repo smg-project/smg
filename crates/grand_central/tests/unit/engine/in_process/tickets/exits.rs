@@ -2,8 +2,12 @@ use super::*;
 
 fn waits(tickets: &Tickets) -> (Vec<(i32, u64)>, u32) {
     let file = tickets.file.lock();
-    let held = file.held.get(ADMISSION).expect("the admission's tickets");
-    let order = held.orders.get(MODEL).expect("the model's order");
+    let Some(held) = file.held.get(ADMISSION) else {
+        return (Vec::new(), 0);
+    };
+    let Some(order) = held.orders.get(MODEL) else {
+        return (Vec::new(), held.waiting);
+    };
     let keys = order.range(..).map(|&(Reverse(band), id)| (band, id));
     (keys.collect(), held.waiting)
 }

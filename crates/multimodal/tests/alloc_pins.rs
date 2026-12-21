@@ -2889,6 +2889,346 @@ fn a_refused_glm53_flash_band_scratch_is_reserve_refused() {
     }
 }
 
+/// Malformed borrowed GLM-5.3-Flash video frames are refused before any shared resize kernel
+/// is built, allocating zero large buffers on oversized empty or overflowing frame shapes.
+#[test]
+fn a_glm53_flash_malformed_video_frame_builds_no_resize_kernels() {
+    use llm_multimodal::{types::RgbFrameRef, vision::processor::VideoClipOptions};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    let budget =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":1568}"#)
+            .unwrap();
+    let processor = spec
+        .vision_processor(&config, &budget, Modality::Video)
+        .expect("the glm53_flash video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let short = vec![17_u8; 64 * 64 * 3 - 3];
+    let long = vec![17_u8; 64 * 64 * 3 + 3];
+
+    // 20,000 x 20,000 x 3 = 1.2e9 fits in 32-bit usize so both 32- and 64-bit hit
+    // InvalidShape while a premature kernel build would still exceed LARGE (256 KiB).
+    let oversized = [RgbFrameRef {
+        width: 20_000,
+        height: 20_000,
+        data: &[],
+    }; 2];
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (result, count) = counted(|| processor.preprocess_video_rgb(&oversized, &clip).map(drop));
+    assert!(
+        matches!(result, Err(TransformError::InvalidShape { .. })),
+        "oversized empty frame must return InvalidShape: {result:?}"
+    );
+    assert_eq!(
+        count.large, 0,
+        "no kernel may be built before rgb(): {count:?}"
+    );
+
+    let overflow = [RgbFrameRef {
+        width: u32::MAX,
+        height: u32::MAX,
+        data: &[],
+    }; 2];
+    let (ov_res, ov_count) = counted(|| processor.preprocess_video_rgb(&overflow, &clip).map(drop));
+    assert!(
+        matches!(ov_res, Err(TransformError::ShapeError(ref msg)) if msg.contains("overflow")),
+        "overflowing frame dimensions must return ShapeError: {ov_res:?}"
+    );
+    assert_eq!(ov_count.large, 0, "{ov_count:?}");
+
+    for (label, frames, expect_invalid_shape) in [
+        (
+            "short",
+            [RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &short,
+            }; 2],
+            true,
+        ),
+        (
+            "long",
+            [RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &long,
+            }; 2],
+            true,
+        ),
+        (
+            "zero_w",
+            [RgbFrameRef {
+                width: 0,
+                height: 64,
+                data: &[],
+            }; 2],
+            false,
+        ),
+        (
+            "zero_h",
+            [RgbFrameRef {
+                width: 64,
+                height: 0,
+                data: &[],
+            }; 2],
+            false,
+        ),
+    ] {
+        let (res, cnt) = counted(|| processor.preprocess_video_rgb(&frames, &clip).map(drop));
+        assert_eq!(
+            matches!(res, Err(TransformError::InvalidShape { .. })),
+            expect_invalid_shape,
+            "{label}: {res:?}"
+        );
+        assert!(res.is_err(), "{label}");
+        assert_eq!(cnt.large, 0, "{label}: {cnt:?}");
+    }
+
+    // On the one-off road the first call builds frame 0's kernel set without keeping it
+    // (`Found::Not`) and the second builds it again (`Found::Again`); a `ClipResize` built before
+    // frame 1 is refused would keep the set on the first call, so the second would allocate less.
+    let budget_video = PreProcessorConfig::from_json(
+        r#"{"do_resize":true,"video_processor_type":"glm","max_image_tokens":200}"#,
+    )
+    .unwrap();
+    let vproc = spec
+        .vision_processor(&config, &budget_video, Modality::Video)
+        .expect("resized glm53_flash video processor");
+    let valid_frame = vec![19_u8; 647 * 473 * 3];
+    let good0_bad1 = [
+        RgbFrameRef {
+            width: 647,
+            height: 473,
+            data: &valid_frame,
+        },
+        RgbFrameRef {
+            width: 647,
+            height: 473,
+            data: &[],
+        },
+    ];
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (r1, c1) = counted(|| vproc.preprocess_video_rgb(&good0_bad1, &clip).map(drop));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let (r2, c2) = counted(|| vproc.preprocess_video_rgb(&good0_bad1, &clip).map(drop));
+    assert!(matches!(r1, Err(TransformError::InvalidShape { .. })));
+    assert!(matches!(r2, Err(TransformError::InvalidShape { .. })));
+    assert!(
+        c2.bytes >= c1.bytes,
+        "good0_bad1 first refusal must not admit into KEPT_KERNELS: first={c1:?} second={c2:?}"
+    );
+}
+
+/// Refused uniform-size GLM-5.3-Flash clips (all-bad and overflowing dimensions) allocate
+/// exactly what the one-off road allocates before returning their error.
+#[test]
+fn a_glm53_flash_refused_clip_allocates_no_more_than_the_one_off_road() {
+    use llm_multimodal::{types::RgbFrameRef, vision::processor::VideoClipOptions};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    let budget =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":1568}"#)
+            .unwrap();
+    let processor = spec
+        .vision_processor(&config, &budget, Modality::Video)
+        .expect("the glm53_flash video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let short = vec![17_u8; 64 * 64 * 3 - 3];
+
+    for (label, frame) in [
+        (
+            "all_bad",
+            RgbFrameRef {
+                width: 64,
+                height: 64,
+                data: &short,
+            },
+        ),
+        (
+            "overflow",
+            RgbFrameRef {
+                width: u32::MAX,
+                height: u32::MAX,
+                data: &[],
+            },
+        ),
+    ] {
+        let one = [frame];
+        let two = [frame, frame];
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (r1, c1) = counted(|| processor.preprocess_video_rgb(&one, &clip).map(drop));
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (r2, c2) = counted(|| processor.preprocess_video_rgb(&two, &clip).map(drop));
+        assert!(r1.is_err(), "{label} one-frame must fail: {r1:?}");
+        assert!(r2.is_err(), "{label} two-frame must fail: {r2:?}");
+        assert_eq!(
+            c2, c1,
+            "{label} pre-refusal check must not allocate beyond one-off road: two={c2:?} one={c1:?}"
+        );
+    }
+}
+
+/// Valid resized GLM-5.3-Flash clips build one shared bicubic kernel set instead of rebuilding
+/// per frame, while unresized clips build none.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
+    use common::counting_alloc::{record, recorded};
+    use llm_multimodal::{
+        types::RgbFrameRef,
+        vision::processor::{ModelSpecificValue, VideoClipOptions},
+    };
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = serde_json::json!({ "model_type": "glm53_flash" });
+    let metadata = ModelMetadata {
+        model_id: "glm-5.3-flash",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the glm53_flash spec");
+    // Budgets of 6,272 px per temporal group give all three clips one target. Widths near 300,000
+    // put every kernel buffer over 1 MiB and each set over KEPT_BYTES (none is kept) on all three
+    // width arms, while per-frame scratch stays under 1 MiB (AVX2 241,081 B, AVX-512 514,880 B).
+    const KERNEL_MIN_BYTES: usize = 1 << 20;
+    let budget_1g =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":6272}"#)
+            .unwrap();
+    let budget_2g =
+        PreProcessorConfig::from_json(r#"{"do_resize":true,"min_pixels":1,"max_pixels":12544}"#)
+            .unwrap();
+    let proc_1g = spec
+        .vision_processor(&config, &budget_1g, Modality::Video)
+        .expect("the glm53_flash 1-group video processor");
+    let proc_2g = spec
+        .vision_processor(&config, &budget_2g, Modality::Video)
+        .expect("the glm53_flash 2-group video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+
+    let grid_of = |inputs: &PreprocessedEncoderInputs| -> [i64; 3] {
+        match inputs.model_specific.get("video_grid_thw") {
+            Some(ModelSpecificValue::IntTensor { data, .. }) if data.len() == 3 => {
+                [data[0], data[1], data[2]]
+            }
+            other => panic!("unexpected video_grid_thw: {other:?}"),
+        }
+    };
+    let measure = |processor: &dyn VisionPreProcessor, frames: &[RgbFrameRef<'_>]| {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let rec = record();
+        let (res, count) = counted(|| processor.preprocess_video_rgb(frames, &clip));
+        drop(rec);
+        let (sizes, seen) = recorded();
+        assert!(
+            seen <= sizes.len(),
+            "recording overflowed: {seen} > {}",
+            sizes.len()
+        );
+        let kernel_buffers = sizes
+            .iter()
+            .filter(|&&size| size >= KERNEL_MIN_BYTES)
+            .count();
+        let inputs = res.expect("valid resized clip must succeed");
+        (grid_of(&inputs), count, kernel_buffers)
+    };
+
+    let f1_raw = vec![11_u8; 299_993 * 3];
+    let f2_raw = vec![23_u8; 299_983 * 3];
+    let f3_raw = vec![37_u8; 299_977 * 3];
+    let one = [RgbFrameRef {
+        width: 299_993,
+        height: 1,
+        data: &f1_raw,
+    }];
+    let two = [RgbFrameRef {
+        width: 299_983,
+        height: 1,
+        data: &f2_raw,
+    }; 2];
+    let three = [RgbFrameRef {
+        width: 299_977,
+        height: 1,
+        data: &f3_raw,
+    }; 3];
+
+    let (g1, c1, k1) = measure(proc_1g.as_ref(), &one);
+    assert!(
+        k1 >= 2,
+        "1-frame baseline must record >= 2 kernel buffers of >= 1 MiB: k1={k1} count={c1:?}"
+    );
+
+    let (g2, c2, k2) = measure(proc_1g.as_ref(), &two);
+    assert_eq!(
+        (g2[1], g2[2]),
+        (g1[1], g1[2]),
+        "2-frame target must match 1-frame baseline: g2={g2:?} g1={g1:?}"
+    );
+    assert_eq!(
+        k2, k1,
+        "2-frame clip must build exactly 1 shared kernel set: k2={k2} k1={k1} two={c2:?} one={c1:?}"
+    );
+
+    let (g3, c3, k3) = measure(proc_2g.as_ref(), &three);
+    assert_eq!(
+        (g3[0], g3[1], g3[2]),
+        (2, g1[1], g1[2]),
+        "3-frame target must match 1-frame baseline across 2 groups: g3={g3:?} g1={g1:?}"
+    );
+    assert_eq!(
+        k3, k1,
+        "3-frame clip must build exactly 1 shared kernel set: k3={k3} k1={k1} three={c3:?} one={c1:?}"
+    );
+
+    let unresized_raw = vec![5_u8; 28 * 28 * 3];
+    let unresized = [RgbFrameRef {
+        width: 28,
+        height: 28,
+        data: &unresized_raw,
+    }; 2];
+    let (_, cu, ku) = measure(proc_1g.as_ref(), &unresized);
+    let unresized_out_bytes = 2 * 28 * 28 * 3;
+    assert_eq!(
+        ku, 0,
+        "unresized clip recorded kernel buffers of >= 1 MiB: ku={ku} count={cu:?}"
+    );
+    assert!(
+        cu.large == 0 && cu.bytes <= unresized_out_bytes + 8_192,
+        "unresized clip allocated beyond output buffer: unresized={cu:?} out={unresized_out_bytes}"
+    );
+}
+
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
 /// the same large buffers in each float dtype, counted with nothing idle in the pool
 /// ahead of each call, each call on a thread of its own so that no scratch an earlier
@@ -3451,7 +3791,10 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
 
     for (dtype, expected_large) in [
         (EncoderDtype::BFloat16, if gathered { 1 } else { 2 }),
-        (EncoderDtype::Float16, 2),
+        (
+            EncoderDtype::Float16,
+            if runtime_f16c_dispatch_active() { 1 } else { 2 },
+        ),
         (EncoderDtype::Float32, if gathered { 1 } else { 2 }),
     ] {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -3476,6 +3819,23 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
     }
 }
 
+fn runtime_f16c_dispatch_active() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )))]
+    {
+        false
+    }
+}
+
 #[test]
 fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
     use llm_multimodal::vision::processors::PixtralProcessor;
@@ -3489,13 +3849,18 @@ fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
     let processor = PixtralProcessor::new();
     let image = DynamicImage::ImageRgb8(RgbImage::new(1024, 768));
 
-    assert!(
-        processor
-            .preprocess_wire(&[&image], EncoderDtype::Float16)
-            .is_none(),
-        "1024x768 (float16): declined to two-pass road"
-    );
-    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+    let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
+    if runtime_f16c_dispatch_active() {
+        dtypes.push(EncoderDtype::Float16);
+    } else {
+        assert!(
+            processor
+                .preprocess_wire(&[&image], EncoderDtype::Float16)
+                .is_none(),
+            "1024x768 (float16): declined when runtime F16Formula is unavailable"
+        );
+    }
+    for dtype in dtypes {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let (inputs, count) = std::thread::scope(|scope| {
             scope
@@ -3503,7 +3868,7 @@ fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
                     counted(|| {
                         processor
                             .preprocess_wire(&[&image], dtype)
-                            .expect("float dtype returns Some")
+                            .expect("served float dtype returns Some")
                             .expect("1024x768 passthrough succeeds")
                     })
                 })
@@ -3538,22 +3903,21 @@ fn small_pixtral_wires_allocate_no_heap_table() {
     };
     let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
 
-    for (proc, side, dtypes) in [
-        (
-            &unit_proc,
-            8u32,
-            &[EncoderDtype::BFloat16, EncoderDtype::Float32][..],
-        ),
-        (
-            &unit_proc,
-            17u32,
-            &[EncoderDtype::BFloat16, EncoderDtype::Float32][..],
-        ),
-        (
-            &default_proc,
-            32u32,
-            &[EncoderDtype::BFloat16, EncoderDtype::Float32][..],
-        ),
+    let f16_served = runtime_f16c_dispatch_active();
+    let dtypes: &[EncoderDtype] = if f16_served {
+        &[
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float32,
+            EncoderDtype::Float16,
+        ]
+    } else {
+        &[EncoderDtype::BFloat16, EncoderDtype::Float32]
+    };
+
+    for (proc, side) in [
+        (&unit_proc, 8u32),
+        (&unit_proc, 17u32),
+        (&default_proc, 32u32),
     ] {
         let image = DynamicImage::ImageRgb8(RgbImage::new(side, side));
         for &dtype in dtypes {
@@ -3579,6 +3943,101 @@ fn small_pixtral_wires_allocate_no_heap_table() {
             );
         }
     }
+}
+
+#[test]
+fn small_write_u8_float16_wires_allocate_no_heap_table() {
+    use llm_multimodal::vision::processors::{
+        Glm53FlashProcessor, MiniMaxM3VisionProcessor, MuseSparkVisionProcessor, PixtralProcessor,
+        Qwen2VLProcessor, Qwen3OmniVisionProcessor, Qwen3VLProcessor,
+    };
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let image = DynamicImage::ImageRgb8(RgbImage::new(32, 32));
+    let procs: [(&str, Box<dyn VisionPreProcessor>); 7] = [
+        ("pixtral", Box::new(PixtralProcessor::new())),
+        ("minimax_m3", Box::new(MiniMaxM3VisionProcessor::default())),
+        ("muse_spark", Box::new(MuseSparkVisionProcessor::new())),
+        ("glm53_flash", Box::new(Glm53FlashProcessor::default())),
+        ("qwen2_vl", Box::new(Qwen2VLProcessor::new())),
+        ("qwen3_vl", Box::new(Qwen3VLProcessor::new())),
+        ("qwen3_omni", Box::new(Qwen3OmniVisionProcessor::default())),
+    ];
+    for (name, proc) in procs {
+        let inputs = proc.preprocess(&[&image]).expect("small image");
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (wire, count) = std::thread::scope(|s| {
+            s.spawn(|| {
+                counted(|| {
+                    inputs
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::Float16)
+                        .unwrap()
+                })
+            })
+            .join()
+            .expect("wire thread")
+        });
+        let wire_cap = wire.capacity();
+        buffer_pool::recycle(wire);
+        assert!(
+            count.bytes < wire_cap + 1_536,
+            "{name} write_u8 f16 allocated {} B for {wire_cap} B wire cap",
+            count.bytes
+        );
+    }
+}
+
+#[test]
+fn u8_into_bytes_as_uint8_moves_below_pool_floor_without_copy_or_retention() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let raw: Vec<u8> = (0..256 * 256 * 3)
+        .map(|i| ((i * 23 + 7) % 251) as u8)
+        .collect();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_raw(256, 256, raw).expect("rgb"));
+    let proc = PixtralProcessor::new();
+
+    let warm = proc.preprocess(&[&image]).expect("warm pixtral");
+    let expected = warm.encoder_input.write_as(EncoderDtype::Uint8);
+    buffer_pool::recycle(
+        warm.encoder_input
+            .into_bytes_as(EncoderDtype::Uint8)
+            .unwrap(),
+    );
+
+    let inputs = proc.preprocess(&[&image]).expect("pixtral 256");
+    let (wire, count) = std::thread::scope(|s| {
+        s.spawn(|| {
+            counted(|| {
+                inputs
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Uint8)
+                    .unwrap()
+            })
+        })
+        .join()
+        .expect("u8 wire thread")
+    });
+    assert_eq!(
+        count.calls, 0,
+        "u8->Uint8 must move without allocating: {count:?}"
+    );
+    assert_eq!(
+        count.bytes, 0,
+        "u8->Uint8 must move without allocating: {count:?}"
+    );
+    assert_eq!(wire.len(), 256 * 256 * 3);
+    assert_eq!(wire.capacity(), 256 * 256 * 3);
+    assert_eq!(wire, expected);
+    buffer_pool::recycle(wire);
+    assert_eq!(
+        buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+        0,
+        "pool retained bytes below floor"
+    );
 }
 
 #[test]
@@ -3613,12 +4072,21 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
         ("pooled-scale trailing 0x0", &big_proc, vec![&big, &empty]),
     ] {
         let expected = proc.preprocess(&batch).expect_err("preprocess refuses");
-        assert!(
-            proc.preprocess_wire(&batch, EncoderDtype::Float16)
-                .is_none(),
-            "{label} (float16): declined"
-        );
-        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
+        if runtime_f16c_dispatch_active() {
+            dtypes.push(EncoderDtype::Float16);
+        } else {
+            assert!(
+                proc.preprocess_wire(&batch, EncoderDtype::Float16)
+                    .is_none(),
+                "{label} (float16): declined when runtime F16Formula is unavailable"
+            );
+        }
+        // Smallest image plane across these cases is 16x16x3 = 768 B (1,536 B wire);
+        // clean refusal bookkeeping allocates only the error string (< 512 B).
+        const REFUSAL_MAX_BYTES: usize = 512;
+        const _: () = assert!(REFUSAL_MAX_BYTES < 16 * 16 * 3);
+        for dtype in dtypes {
             let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
             let (err, baseline, after, count) = std::thread::scope(|scope| {
                 scope
@@ -3637,6 +4105,10 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
             });
             assert_eq!(err.to_string(), expected.to_string(), "{label} ({dtype})");
             assert_eq!(count.large, 0, "{label} ({dtype}): {count:?}");
+            assert!(
+                count.bytes <= REFUSAL_MAX_BYTES,
+                "{label} ({dtype}): expected <= {REFUSAL_MAX_BYTES} B on refusal, got {count:?}"
+            );
             assert_eq!(
                 after,
                 baseline,
@@ -3644,6 +4116,43 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
                 after.saturating_sub(baseline)
             );
         }
+    }
+
+    // Overflowing layout refusal (2x 1x1 with patch_size = 1<<30 -> 12 EiB f16/bf16 wire)
+    // must return ReserveRefused before resizing or reserving any buffer.
+    if runtime_f16c_dispatch_active() {
+        let huge_cfg = PreProcessorConfig {
+            patch_size: Some(PatchSize {
+                height: Some(1 << 30),
+                width: Some(1 << 30),
+            }),
+            ..Default::default()
+        };
+        let huge_proc = PixtralProcessor::from_preprocessor_config(&huge_cfg);
+        let one = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        let (err, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    counted(|| {
+                        huge_proc
+                            .preprocess_wire(&[&one, &one], EncoderDtype::Float16)
+                            .expect("overflowing f16 returns Some")
+                            .expect_err("overflowing f16 refuses")
+                    })
+                })
+                .join()
+                .expect("overflow thread")
+        });
+        assert!(
+            matches!(err, TransformError::ReserveRefused(_)),
+            "expected ReserveRefused, got {err:?}"
+        );
+        assert_eq!(count.large, 0, "overflow refusal: {count:?}");
+        assert!(
+            count.bytes <= 512,
+            "overflow refusal allocated {} B (> 512 B)",
+            count.bytes
+        );
     }
 }
 
@@ -3661,7 +4170,11 @@ fn pixtral_one_pass_wire_resizes_first_image_before_taking_wire() {
     let processor = PixtralProcessor::new();
     let gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 1536));
     let rgb_bytes = 2048 * 1536 * 3;
-    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+    let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
+    if runtime_f16c_dispatch_active() {
+        dtypes.push(EncoderDtype::Float16);
+    }
+    for dtype in dtypes {
         let wire_bytes = 1024 * 768 * 3 * dtype.element_size();
         let wire_cap = wire_bytes.next_power_of_two();
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -3700,11 +4213,17 @@ fn pixtral_append_wire_keeps_thread_scratch_within_24_kib() {
     );
     let processor = PixtralProcessor::new();
     const SCRATCH_CAP_BYTES: usize = 3 * 8_192;
-    for (w, h, dtype) in [
+    let mut cases = vec![
         (160u32, 128u32, EncoderDtype::BFloat16),
         (160, 128, EncoderDtype::Float32),
         (256, 160, EncoderDtype::BFloat16),
-    ] {
+    ];
+    if runtime_f16c_dispatch_active() {
+        cases.push((128, 64, EncoderDtype::Float16));
+        cases.push((160, 128, EncoderDtype::Float16));
+        cases.push((256, 160, EncoderDtype::Float16));
+    }
+    for (w, h, dtype) in cases {
         let img = DynamicImage::ImageRgb8(RgbImage::new(w, h));
         let wire_bytes = 3 * w as usize * h as usize * dtype.element_size();
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -3769,7 +4288,11 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
         ("rgb then gray 2048x2048", [&rgb, &gray]),
         ("2x 3840x2160 rgb", [&rgb4k, &rgb4k]),
     ] {
-        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
+        if runtime_f16c_dispatch_active() {
+            dtypes.push(EncoderDtype::Float16);
+        }
+        for dtype in dtypes {
             let two_pass_peak = measure_peak(&|| {
                 processor
                     .preprocess(&batch)
@@ -3866,6 +4389,630 @@ fn muse_spark_ragged_video_refuses_without_building_kernels() {
         count_wrap.large, 0,
         "wrapped size allocated large buffer: {count_wrap:?}"
     );
+}
+
+fn trim_pool() -> usize {
+    buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet()
+}
+
+#[test]
+fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
+    use llm_multimodal::vision::processors::{
+        Gemma4Processor, MiniMaxM3VisionProcessor, MuseSparkVisionProcessor, Qwen3VLProcessor,
+    };
+
+    const POOL2_CHILD: &str = "SMG_CLIP_SCRATCH_POOL2_CHILD";
+    if let Some(completed) = std::env::var_os(POOL2_CHILD) {
+        let qwen =
+            Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
+        assert_eq!(
+            configure_parallelism(Parallelism::Pool(std::num::NonZeroUsize::new(2).unwrap())),
+            Ok(()),
+        );
+        let _ = trim_pool();
+        let big_raw: Vec<u8> = (0..650_usize * 500 * 3).map(|i| (i % 251) as u8).collect();
+        let big_f = RgbFrameRef {
+            width: 650,
+            height: 500,
+            data: &big_raw,
+        };
+        let out = qwen
+            .preprocess_video_rgb(&[big_f, big_f], &VideoClipOptions::sampled_at(2.0))
+            .expect("pool2");
+        let leaked = trim_pool();
+        assert_eq!(
+            leaked, 0,
+            "split ClipResizeScratch left {leaked} B in buffer_pool"
+        );
+        drop(out);
+        let _ = trim_pool();
+        std::fs::write(&completed, b"ok").expect("record child completion");
+        return;
+    }
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = trim_pool();
+
+    // (330, 250) resizes both width and height on every video family so BandedPasses::rows runs.
+    let (w, h) = (330_u32, 250_u32);
+    let raw_frames: Vec<Vec<u8>> = (0..8_usize)
+        .map(|k| {
+            (0..w as usize * h as usize * 3)
+                .map(|i| ((i * 31 + k * 73 + 7) % 251) as u8)
+                .collect()
+        })
+        .collect();
+    let frames: Vec<RgbFrameRef<'_>> = raw_frames
+        .iter()
+        .map(|data| RgbFrameRef {
+            width: w,
+            height: h,
+            data,
+        })
+        .collect();
+    let dyn_frames: Vec<DynamicImage> = raw_frames
+        .iter()
+        .map(|data| DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, data.clone()).expect("rgb")))
+        .collect();
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let two = &frames[..2];
+    let eight = &frames[..8];
+    let warm_pair = |run: &dyn Fn(&[RgbFrameRef<'_>])| {
+        run(two);
+        run(eight);
+        let _ = buffer_pool::trim_if_quiet();
+        run(two);
+        run(eight);
+        let _ = trim_pool();
+    };
+
+    let qwen = Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
+    let run_qwen = |fs: &[RgbFrameRef<'_>]| {
+        qwen.preprocess_video_rgb(fs, &clip)
+            .expect("qwen")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("qwen bf16")
+    };
+    warm_pair(&|fs| {
+        let _ = run_qwen(fs);
+    });
+    let (_, c2) = counted(|| run_qwen(two));
+    let _ = trim_pool();
+    let (q8, c8) = counted(|| run_qwen(eight));
+    let q8_ref = qwen
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("qwen dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("qwen dyn 8f bf16");
+    assert_eq!(q8, q8_ref, "qwen3_vl 8-distinct-frame byte parity");
+
+    let registry = ModelRegistry::new();
+    let q3o_cfg = serde_json::json!({ "model_type": "qwen3_omni_moe" });
+    let q3o_meta = ModelMetadata {
+        model_id: "qwen3-omni",
+        tokenizer: &NoTokenizer,
+        config: &q3o_cfg,
+    };
+    let q3o = registry
+        .lookup(&q3o_meta)
+        .expect("qwen3_omni spec")
+        .vision_processor(&q3o_cfg, &PreProcessorConfig::default(), Modality::Video)
+        .expect("qwen3_omni video");
+    let q3o_rgb = q3o
+        .preprocess_video_rgb(eight, &clip)
+        .expect("q3o rgb 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("q3o rgb bf16");
+    let q3o_ref = q3o
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("q3o dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("q3o dyn bf16");
+    assert_eq!(q3o_rgb, q3o_ref, "qwen3_omni 8-distinct-frame byte parity");
+
+    let mm3 = MiniMaxM3VisionProcessor::from_preprocessor_config(&PreProcessorConfig::default())
+        .expect("minimax_m3");
+    let mm3_rgb = mm3
+        .preprocess_video_rgb(eight, &clip)
+        .expect("mm3 rgb 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("mm3 rgb bf16");
+    let mm3_ref = mm3
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("mm3 dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("mm3 dyn bf16");
+    assert_eq!(mm3_rgb, mm3_ref, "minimax_m3 8-distinct-frame byte parity");
+
+    let gemma = Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+        .expect("gemma4 video");
+    let run_gemma = |fs: &[RgbFrameRef<'_>]| {
+        gemma
+            .preprocess_video_rgb(fs, &clip)
+            .expect("gemma")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float32)
+            .expect("gemma f32")
+    };
+    warm_pair(&|fs| {
+        let _ = run_gemma(fs);
+    });
+    let (_, g2) = counted(|| run_gemma(two));
+    let _ = trim_pool();
+    let (gb8, g8) = counted(|| run_gemma(eight));
+    let g8_ref = gemma
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("gemma dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::Float32)
+        .expect("gemma dyn 8f f32");
+    assert_eq!(gb8, g8_ref, "gemma4 8-distinct-frame byte parity");
+
+    let muse = MuseSparkVisionProcessor::new();
+    let run_muse = |fs: &[RgbFrameRef<'_>]| {
+        muse.preprocess_video_rgb(fs, &clip)
+            .expect("muse")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("muse bf16")
+    };
+    warm_pair(&|fs| {
+        let _ = run_muse(fs);
+    });
+    let (_, m2) = counted(|| run_muse(two));
+    let _ = trim_pool();
+    let (mb8, m8) = counted(|| run_muse(eight));
+    let m8_ref = muse
+        .preprocess_video(&dyn_frames, &clip)
+        .expect("muse dyn 8f")
+        .encoder_input
+        .into_bytes_as(EncoderDtype::BFloat16)
+        .expect("muse dyn 8f bf16");
+    assert_eq!(mb8, m8_ref, "muse_spark 8-distinct-frame byte parity");
+
+    // Non-x86 builds return None from ClipBicubic::torch_aa* and resize per frame.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use common::counting_alloc::HELD_BYTES;
+
+        // WidthPass::Portable allocates no per-frame width scratch, so 6 extra frames cost 6 fewer calls.
+        let (q_delta, g_delta, m_delta) = match row_path() {
+            "avx512" | "avx2" => (15, 12, 15),
+            "portable" => (9, 6, 9),
+            other => panic!("unexpected x86_64 row_path: {other}"),
+        };
+        assert_eq!(
+            c8.large, c2.large,
+            "qwen3_vl 8f large allocs grew: 2f={c2:?} 8f={c8:?}"
+        );
+        assert_eq!(
+            c8.calls,
+            c2.calls + q_delta,
+            "qwen3_vl 8f alloc calls mismatch ({}): 2f={c2:?} 8f={c8:?}",
+            row_path()
+        );
+        assert_eq!(
+            g8.large, g2.large,
+            "gemma4 8f large allocs grew: 2f={g2:?} 8f={g8:?}"
+        );
+        assert_eq!(
+            g8.calls,
+            g2.calls + g_delta,
+            "gemma4 8f alloc calls mismatch ({}): 2f={g2:?} 8f={g8:?}",
+            row_path()
+        );
+        assert_eq!(
+            m8.large, m2.large,
+            "muse_spark 8f large allocs grew: 2f={m2:?} 8f={m8:?}"
+        );
+        assert_eq!(
+            m8.calls,
+            m2.calls + m_delta,
+            "muse_spark 8f alloc calls mismatch ({}): 2f={m2:?} 8f={m8:?}",
+            row_path()
+        );
+
+        // Pin ReserveRefused propagation on the exact resized-frame slot size across all three families.
+        let big_raw: Vec<u8> = (0..650_usize * 500 * 3).map(|i| (i % 251) as u8).collect();
+        let big_f = RgbFrameRef {
+            width: 650,
+            height: 500,
+            data: &big_raw,
+        };
+        let big_two = [big_f, big_f];
+        let slot_size = |work: &dyn Fn()| -> usize {
+            let rec = common::counting_alloc::record();
+            work();
+            drop(rec);
+            let (sizes, total) = common::counting_alloc::recorded();
+            sizes[..total]
+                .iter()
+                .copied()
+                .find(|&sz| sz > 0 && sz % 3 == 0)
+                .unwrap_or_else(|| panic!("no 3-byte-aligned large slot in {:?}", &sizes[..total]))
+        };
+        let q_slot = slot_size(&|| {
+            let _ = qwen
+                .preprocess_video_rgb(&big_two, &clip)
+                .expect("qwen slot");
+        });
+        let g_slot = slot_size(&|| {
+            let _ = gemma
+                .preprocess_video_rgb(&big_two, &clip)
+                .expect("gemma slot");
+        });
+        let m_slot = slot_size(&|| {
+            let _ = muse
+                .preprocess_video_rgb(&big_two, &clip)
+                .expect("muse slot");
+        });
+        // Expected resized RGB frame bytes (target_w * target_h * 3) at 650x500 for each family.
+        let expected_q_slot = 640 * 512 * 3;
+        let expected_g_slot = 432 * 336 * 3;
+        let expected_m_slot = 364 * 280 * 3;
+        assert_eq!(
+            q_slot, expected_q_slot,
+            "qwen slot must match resized frame bytes"
+        );
+        assert_eq!(
+            g_slot, expected_g_slot,
+            "gemma slot must match resized frame bytes"
+        );
+        assert_eq!(
+            m_slot, expected_m_slot,
+            "muse slot must match resized frame bytes"
+        );
+        for (name, slot, want_text, res) in [
+            (
+                "qwen",
+                q_slot,
+                "cannot reserve qwen3-vl resized video frame (640x512)",
+                {
+                    let _r = common::counting_alloc::refuse(q_slot);
+                    qwen.preprocess_video_rgb(&big_two, &clip)
+                },
+            ),
+            ("gemma", g_slot, "Gemma 4 resized frame (432x336)", {
+                let _r = common::counting_alloc::refuse(g_slot);
+                gemma.preprocess_video_rgb(&big_two, &clip)
+            }),
+            ("muse", m_slot, "cannot reserve Muse Spark resized frame", {
+                let _r = common::counting_alloc::refuse(m_slot);
+                muse.preprocess_video_rgb(&big_two, &clip)
+            }),
+        ] {
+            match res {
+                Err(TransformError::ReserveRefused(msg)) => assert!(
+                    msg.contains(want_text),
+                    "{name} slot={slot}: expected '{want_text}' in ReserveRefused, got {msg:?}"
+                ),
+                other => {
+                    panic!("{name} slot={slot}: OOM must return ReserveRefused, got {other:?}")
+                }
+            }
+        }
+
+        // Verify ClipResizeScratch retains 0 B in buffer_pool (while outputs are live) or on heap.
+        let _ = trim_pool();
+        let [held_before, _] = HELD_BYTES.get();
+        let procs: [(&str, &dyn VisionPreProcessor); 3] =
+            [("qwen", &qwen), ("gemma", &gemma), ("muse", &muse)];
+        for (name, proc) in procs {
+            let out = proc
+                .preprocess_video_rgb(&big_two, &clip)
+                .unwrap_or_else(|e| panic!("{name} retain: {e}"));
+            let leaked = trim_pool();
+            assert_eq!(leaked, 0, "{name} scratch left {leaked} B in buffer_pool");
+            drop(out);
+            let _ = trim_pool();
+        }
+        let [held_after, _] = HELD_BYTES.get();
+        assert_eq!(
+            held_after,
+            held_before,
+            "clips retained {} B after drop and trim",
+            held_after.saturating_sub(held_before)
+        );
+        let dir = tempfile::tempdir().expect("completion directory");
+        let completed = dir.path().join("completed");
+        let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families",
+                "--nocapture",
+            ])
+            .env(POOL2_CHILD, &completed)
+            .output()
+            .expect("run pool2 retention child");
+        assert!(
+            output.status.success(),
+            "pool2 retention child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            completed.is_file(),
+            "pool2 retention child did not run the pinned test"
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (c2, c8, g2, g8, m2, m8);
+}
+
+#[test]
+fn qwen_mixed_resolution_video_drops_unused_scratch_slots_before_fallback() {
+    use common::counting_alloc::HELD_BYTES;
+    use llm_multimodal::vision::processors::Qwen3VLProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = trim_pool();
+
+    // Two distinct source sizes (1025x1024 and 1026x1024) that both target 1024x1024 (3 MiB/slot).
+    let (wa, wb, h) = (1025_u32, 1026_u32, 1024_u32);
+    let raw_a: Vec<u8> = (0..wa as usize * h as usize * 3)
+        .map(|i| ((i * 29 + 11) % 251) as u8)
+        .collect();
+    let raw_b: Vec<u8> = (0..wb as usize * h as usize * 3)
+        .map(|i| ((i * 43 + 17) % 251) as u8)
+        .collect();
+    let fa = RgbFrameRef {
+        width: wa,
+        height: h,
+        data: &raw_a,
+    };
+    let fb = RgbFrameRef {
+        width: wb,
+        height: h,
+        data: &raw_b,
+    };
+    let dyn_a = DynamicImage::ImageRgb8(RgbImage::from_raw(wa, h, raw_a.clone()).expect("a"));
+    let dyn_b = DynamicImage::ImageRgb8(RgbImage::from_raw(wb, h, raw_b.clone()).expect("b"));
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let qwen = Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
+    let slot_bytes = 1024_usize * 1024 * 3;
+
+    for (name, rgb_frames, dyn_frames, out_class) in [
+        (
+            "aba",
+            vec![fa, fb, fa],
+            vec![dyn_a.clone(), dyn_b.clone(), dyn_a.clone()],
+            16 * 1024 * 1024,
+        ),
+        (
+            "aabb",
+            vec![fa, fa, fb, fb],
+            vec![dyn_a.clone(), dyn_a.clone(), dyn_b.clone(), dyn_b.clone()],
+            16 * 1024 * 1024,
+        ),
+        (
+            "aaab",
+            vec![fa, fa, fa, fb],
+            vec![dyn_a.clone(), dyn_a.clone(), dyn_a, dyn_b],
+            16 * 1024 * 1024,
+        ),
+    ] {
+        // Warm KEPT_KERNELS and drain buffer_pool so peak_delta measures output + resized frame storage.
+        drop(qwen.preprocess_video_rgb(&rgb_frames, &clip).expect("warm"));
+        let _ = trim_pool();
+        let [base, _] = HELD_BYTES.get();
+        HELD_BYTES.set([base, base]);
+        let got = qwen.preprocess_video_rgb(&rgb_frames, &clip).expect(name);
+        let [_, peak] = HELD_BYTES.get();
+        let peak_delta = peak.saturating_sub(base);
+        let got_bytes = got
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("bf16");
+        let ref_bytes = qwen
+            .preprocess_video(&dyn_frames, &clip)
+            .expect("ref")
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("ref bf16");
+        assert_eq!(got_bytes, ref_bytes, "{name} mixed-size byte parity");
+        // Without dropping unused slots before fallback, [A,A,B,B] holds 4 slots (12 MiB); with drop, <= 2 slots (6 MiB).
+        let cap_bytes = out_class + 2 * slot_bytes + 1024 * 1024;
+        assert!(
+            peak_delta <= cap_bytes,
+            "{name} peak_delta={peak_delta} B exceeded 2-slot bound {cap_bytes} B (slot={slot_bytes})"
+        );
+        let _ = trim_pool();
+    }
+
+    // One group [A, B] resizing both axes, so the clip's `mid` is live when B falls back.
+    let h2 = 1025_u32;
+    let raw_a2: Vec<u8> = (0..wa as usize * h2 as usize * 3)
+        .map(|i| ((i * 19 + 5) % 251) as u8)
+        .collect();
+    let raw_b2: Vec<u8> = (0..wb as usize * h2 as usize * 3)
+        .map(|i| ((i * 37 + 13) % 251) as u8)
+        .collect();
+    let ab2 = [
+        RgbFrameRef {
+            width: wa,
+            height: h2,
+            data: &raw_a2,
+        },
+        RgbFrameRef {
+            width: wb,
+            height: h2,
+            data: &raw_b2,
+        },
+    ];
+    drop(qwen.preprocess_video_rgb(&ab2, &clip).expect("warm ab2"));
+    let _ = trim_pool();
+    let [base2, _] = HELD_BYTES.get();
+    HELD_BYTES.set([base2, base2]);
+    let got2 = qwen.preprocess_video_rgb(&ab2, &clip).expect("ab2");
+    let [_, peak2] = HELD_BYTES.get();
+    let peak_ab2 = peak2.saturating_sub(base2);
+    drop(got2);
+    let _ = trim_pool();
+    // The cap allows one resize band besides the two frames; a `mid` kept through B's fallback
+    // would add a second. Off x86-64 there is no clip kernel, and each frame's resize allocates
+    // a full `out_w * in_h * 3` intermediate instead.
+    let mid_slack = if cfg!(target_arch = "x86_64") {
+        1_600_000
+    } else {
+        1024 * 1025 * 3 + 512 * 1024
+    };
+    let cap_ab2 = 8 * 1024 * 1024 + 2 * slot_bytes + mid_slack;
+    assert!(
+        peak_ab2 <= cap_ab2,
+        "ab_both_axes peak_delta={peak_ab2} B exceeded single-mid bound {cap_ab2} B"
+    );
+}
+
+#[test]
+fn clip_resize_wrapping_and_ragged_video_refuse_before_scratch_allocation() {
+    use llm_multimodal::vision::processors::{Gemma4Processor, Qwen3VLProcessor};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+    let registry = ModelRegistry::new();
+    let muse_model_cfg = serde_json::json!({
+        "architectures": ["MuseSparkForConditionalGeneration"],
+    });
+    let muse_meta = ModelMetadata {
+        model_id: "muse-spark",
+        tokenizer: &NoTokenizer,
+        config: &muse_model_cfg,
+    };
+    let muse_spec = registry.lookup(&muse_meta).expect("muse_spark spec");
+
+    let clip = VideoClipOptions::sampled_at(2.0);
+    let wrapping: [(u32, u32, Vec<u8>); 3] = [
+        (3_070_130_189, 2_002_818_875, vec![1_u8; 509]),
+        (65_536, 65_536, Vec::new()),
+        (37_838, 37_838, vec![2_u8; 175_436]),
+    ];
+    for do_resize in [true, false] {
+        let cfg = PreProcessorConfig {
+            do_resize: Some(do_resize),
+            ..PreProcessorConfig::default()
+        };
+        let qwen = Qwen3VLProcessor::from_config_for(&cfg, Modality::Video);
+        let gemma = Gemma4Processor::from_config_for(&cfg, Modality::Video).expect("gemma4");
+        let muse = muse_spec
+            .vision_processor(&muse_model_cfg, &cfg, Modality::Video)
+            .expect("muse_spark video");
+        // Warm Gemma 4's two-frame output buffer once because Gemma 4 reserves batch output before
+        // preflight_layouts.
+        let ok_g = vec![7_u8; 48 * 48 * 3];
+        let ok_f = RgbFrameRef {
+            width: 48,
+            height: 48,
+            data: &ok_g,
+        };
+        if let Ok(w_out) = gemma.preprocess_video_rgb(&[ok_f, ok_f], &clip) {
+            drop(w_out.encoder_input.into_bytes_as(EncoderDtype::Float32));
+        }
+        let dummy = RgbFrameRef {
+            width: 3_070_130_189,
+            height: 2_002_818_875,
+            data: &wrapping[0].2,
+        };
+        let _ = qwen.preprocess_video_rgb(&[dummy, dummy], &clip);
+        let _ = gemma.preprocess_video_rgb(&[dummy, dummy], &clip);
+        let _ = muse.preprocess_video_rgb(&[dummy, dummy], &clip);
+
+        for (w, h, buf) in &wrapping {
+            let bad = RgbFrameRef {
+                width: *w,
+                height: *h,
+                data: buf,
+            };
+            for (name, res, count) in [
+                ("qwen", {
+                    let (r, c) = counted(|| qwen.preprocess_video_rgb(&[bad, bad], &clip));
+                    (r.err(), c)
+                }),
+                ("gemma", {
+                    let (r, c) = counted(|| gemma.preprocess_video_rgb(&[bad, bad], &clip));
+                    (r.err(), c)
+                }),
+                ("muse", {
+                    let (r, c) = counted(|| muse.preprocess_video_rgb(&[bad, bad], &clip));
+                    (r.err(), c)
+                }),
+            ]
+            .map(|(n, (r, c))| (n, r, c))
+            {
+                assert!(
+                    matches!(
+                        res,
+                        Some(TransformError::ShapeError(_) | TransformError::InvalidShape { .. })
+                    ),
+                    "{name} do_resize={do_resize} {w}x{h}: unexpected {res:?}"
+                );
+                assert_eq!(
+                    count.large, 0,
+                    "{name} do_resize={do_resize} {w}x{h}: allocated large buffer"
+                );
+                assert!(
+                    count.bytes < 512,
+                    "{name} do_resize={do_resize} {w}x{h}: allocated {} B (>= 512 B)",
+                    count.bytes
+                );
+            }
+        }
+        let short_buf = vec![3_u8; 48 * 48 * 3 - 3];
+        let short_f = RgbFrameRef {
+            width: 48,
+            height: 48,
+            data: &short_buf,
+        };
+        let (q_res, q_cnt) = counted(|| qwen.preprocess_video_rgb(&[ok_f, short_f], &clip));
+        assert!(
+            matches!(q_res, Err(TransformError::InvalidShape { .. })),
+            "qwen do_resize={do_resize} short frame: unexpected {q_res:?}"
+        );
+        assert_eq!(
+            q_cnt.large, 0,
+            "qwen do_resize={do_resize} short frame: allocated large buffer"
+        );
+        let (g_res, g_cnt) = counted(|| gemma.preprocess_video_rgb(&[ok_f, short_f], &clip));
+        assert!(
+            matches!(g_res, Err(TransformError::ShapeError(_))),
+            "gemma do_resize={do_resize} short frame: unexpected {g_res:?}"
+        );
+        assert_eq!(
+            g_cnt.large, 0,
+            "gemma do_resize={do_resize} short frame: allocated large buffer"
+        );
+        let (m_res, m_cnt) = counted(|| muse.preprocess_video_rgb(&[ok_f, short_f], &clip));
+        assert!(
+            matches!(m_res, Err(TransformError::ShapeError(_))),
+            "muse do_resize={do_resize} short frame: unexpected {m_res:?}"
+        );
+        assert_eq!(
+            m_cnt.large, 0,
+            "muse do_resize={do_resize} short frame: allocated large buffer"
+        );
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -4101,4 +5248,138 @@ fn muse_spark_invalid_clips_refuse_without_large_allocations() {
     }
 
     std::fs::write(&completed, b"ok").expect("record child completion");
+}
+
+/// Uncompressed baseline RGB8 TIFF decodes straight into the warm byte pool with zero large
+/// allocations inside `TiffDecoder`.
+#[test]
+fn plain_tiff_decode_reuses_pooled_buffer_without_zeroed_decoder_copy() {
+    use image::{codecs::tiff::TiffEncoder, ImageEncoder as _};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+    // 320x320 RGB8 = 307,200 B (the pool's 512 KiB class).
+    let (w, h) = (320_u32, 320_u32);
+    let raw: Vec<u8> = (0..(w as usize) * (h as usize) * 3)
+        .map(|i| ((i * 23 + 5) % 251) as u8)
+        .collect();
+    let mut cur = Cursor::new(Vec::new());
+    TiffEncoder::new(&mut cur)
+        .write_image(&raw, w, h, image::ExtendedColorType::Rgb8)
+        .expect("encode RGB8 TIFF");
+    let encoded = Bytes::from(cur.into_inner());
+    let make_frame = || {
+        Arc::new(ImageFrame::encoded(
+            encoded.clone(),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            String::new(),
+            ImageSize::new(w, h),
+            None,
+        ))
+    };
+
+    // Warm the pool once so the 512 KiB class holds a recycled buffer.
+    let warm = make_frame();
+    ImageFrame::decode_all(std::slice::from_ref(&warm)).expect("warm decode");
+    let warm_ptr = warm.image().expect("warm pixels").as_bytes().as_ptr() as usize;
+    drop(warm);
+
+    let second = make_frame();
+    let (res, count) = counted(|| ImageFrame::decode_all(std::slice::from_ref(&second)));
+    res.expect("second decode");
+    let second_img = second.image().expect("second pixels");
+    assert_eq!(second_img.as_bytes(), raw.as_slice(), "pixel parity");
+    assert_eq!(
+        second_img.as_bytes().as_ptr() as usize,
+        warm_ptr,
+        "second decode must reuse the warm pooled buffer"
+    );
+    assert_eq!(
+        count.large, 0,
+        "plain TIFF must not allocate a large buffer inside TiffDecoder: {count:?}"
+    );
+    assert!(
+        count.bytes < raw.len(),
+        "warm plain TIFF allocated {} B (>= {} B pixel buffer): {count:?}",
+        count.bytes,
+        raw.len()
+    );
+}
+
+/// Hostile huge (`65535x65535`) and wrapping (`u32::MAX x 2`) TIFF headers are refused by the
+/// allocation limit before taking any pool buffer.
+#[test]
+fn huge_and_wrapping_tiff_headers_refuse_before_pool_allocation() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+    let make_bomb = |w: u32, h: u32| -> Bytes {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42_u16.to_le_bytes());
+        out.extend_from_slice(&8_u32.to_le_bytes());
+        let data_start = 8 + 2 + 10 * 12 + 4;
+        let entries: [(u16, u16, u32, u32); 10] = [
+            (256, 4, 1, w),
+            (257, 4, 1, h),
+            (258, 3, 3, data_start as u32),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, (data_start + 6) as u32),
+            (277, 3, 1, 3),
+            (278, 4, 1, h),
+            (279, 4, 1, 12),
+            (284, 3, 1, 1),
+        ];
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, cnt, val) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&cnt.to_le_bytes());
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        for _ in 0..3 {
+            out.extend_from_slice(&8_u16.to_le_bytes());
+        }
+        out.extend_from_slice(&[0_u8; 12]);
+        Bytes::from(out)
+    };
+
+    for (label, w, h) in [
+        ("bomb_65535", 65_535_u32, 65_535_u32),
+        ("wrap_u32max", u32::MAX, 2),
+    ] {
+        let frame = Arc::new(ImageFrame::encoded(
+            make_bomb(w, h),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            String::new(),
+            ImageSize::new(w, h),
+            None,
+        ));
+        let (res, count) = counted(|| ImageFrame::decode_all(std::slice::from_ref(&frame)));
+        assert!(res.is_err(), "{label}: expected refusal");
+        assert_eq!(
+            count.large, 0,
+            "{label}: refused TIFF took a large buffer: {count:?}"
+        );
+        assert!(
+            count.bytes < 4_096,
+            "{label}: refused TIFF allocated {} B before limit check: {count:?}",
+            count.bytes
+        );
+    }
 }

@@ -38,7 +38,6 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `block_size` | integer | 1 or above | Unset: the host's own | The token block size used to hash prefixes until a worker publishes its own. |
 | `boundaries` | list of integers | Each 1 or above, ascending | `[]` | The token positions the hash index and the prefix-hash ring key on. |
 | `max_block_hashes` | integer | 1 to 8190 | `4096` | How many prefix block hashes a request carries into the view. |
-| `max_report_age_ms` | integer | 1 to 3599999 | Unset: no limit | The age past which a load report counts as missing for the stages that read it. |
 | `labels` | list of strings | At most 64, unique; each `key` or `key=value` | `[]` | The worker labels a stage may read. |
 | `zones` | list of strings | At most 256, unique; each not empty | `[]` | The zones a stage may tell apart. |
 | `runtimes` | list of strings | At most 64, unique; each not empty | `[]` | The runtime families a stage may tell apart. The key's first name, `engines`, is still read for one release. |
@@ -47,7 +46,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 ### `view.routing_key`
 
 Every binding uses this block where the view names it.
-Without it, a binding reads its sessions rule's headers, or gives its requests no key where it has no rule.
+Without it, a spec gives its requests no key, and no binding may name a sessions rule.
 The validator checks the block once and reports an entry's errors under `view.routing_key.sources[M]`.
 
 | Field | Type | Bounds | Default | Meaning |
@@ -189,13 +188,11 @@ The `least-cost` weight is at most 1e15.
 
 ## `sessions.<name>`
 
-With `view.routing_key`, write no `sticky_header`: the validator says it must be `left out while the spec names view.routing_key`.
-Without the block, write `sticky_header`: the validator says it must be `named while the spec names no view.routing_key`.
+A sessions rule reads its key from `view.routing_key`.
+A binding that names a sessions rule while the spec omits `view.routing_key` is refused.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `sticky_header` | string | Lower case; listed in `view.headers` | Required without `view.routing_key` | The header whose value is the session key. |
-| `headers` | list of strings | Unique; each listed in `view.headers` | `[]`: only the sticky header | The headers looked up in order for the key. |
 | `ttl_s` | integer | 1 or above; `4294967295` for ever | `14400` | How long an idle key stays pinned, in seconds. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps of idle keys. |
 | `assignment` | string | `delegate`, `random`, `min_load` or `min_group` | `delegate` | How a key seen for the first time finds its worker. |
@@ -210,7 +207,7 @@ Without the block, write `sticky_header`: the validator says it must be `named w
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `load_limits` | map from role to list of load limits | At least one per listed role, at most six in all | Unset | Each role (`single`, `prefill`, `decode` or `encode`) must belong to every plan that uses the admission. |
-| `scheduler` | map | Required exactly when a load limit counts sends | Unset | Queues for limits with a `sent.` metric. |
+| `scheduler` | map | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric | Unset | Queues for limits with a `sent.` metric. |
 | `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of each worker's ceiling and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
@@ -240,11 +237,15 @@ Two names in `metrics` are a load limit's own.
 A load limit of the `prefill` or `decode` role takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
 Every other load limit refuses it.
 
-`sent.in_flight` works for the `single` role under a host that says `counting_worker_load`.
+`sent.in_flight` works for the `single` and `prefill` roles under a host that says `counting_worker_load`.
 Every other load limit refuses it.
+On `prefill`, `sent.in_flight` is refused beside `order: first-fit` or `order: best-fit`.
 It counts every load guard this host holds on the worker, across routes, models, bindings and classic placements, rather than only this admission's requests.
-A load report does not clear it, and normal completions free room at the next restate.
+
+A request counts from its pick until its load guard drops: for a pair, the guard of its prefill.
+No load report clears it, and the guard's drop frees its place at once.
 A batch of N sub-requests is admitted as one request and can push the count up to N-1 past the limit.
+Requests that arrive at the same instant are each checked before any of them is placed, so together they can pass the limit.
 
 ### `admissions.<name>.scheduler`
 
@@ -263,7 +264,7 @@ A batch of N sub-requests is admitted as one request and can push the count up t
 | `priority` | integer | A signed 32-bit integer that no other queue of the scheduler states | Unset: the top queue, holding every priority above the others (one queue at most) | The queue holds its priority and every lower number above the next queue's priority. The lowest queue holds every number below its own. |
 | `size` | integer | 1 to 65535; at most the scheduler's `size` where one is written | Required | The most tickets of the queue's bands at one time, beside the scheduler's cap over every queue. |
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
-| `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of each worker's ceiling that the bands under the queue leave free, but for a starved ticket. |
+| `limit_percent` | integer | 1 to 100; at most the `limit_percent` of the queue above | `100` | The percent of each worker's ceiling under which a request of the queue's bands passes, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, by each worker's whole ceiling. |
 | `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Selects the first request, the earliest fit on one worker, the tightest fit on one worker, the smallest request, or the next tenant's earliest request. |
 | `can_preempt` | boolean | `true` only where a queue under the queue writes `preemptible: before_first_byte` or `always` | `false` | Whether a request of the queue's bands that would wait evicts one placed request of a lower queue, as far as that queue's `preemptible` reaches. |
@@ -276,7 +277,7 @@ An SMG gateway does not put a request back yet: it answers 503, and it reads `al
 
 A queue that states no `priority` is the top queue: it takes every band above the other queues.
 One queue at most leaves it out.
-A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
+A queue that states its `size` and `timeout_ms` alone reads every load limit whole, does not age, and its order is `fifo`.
 
 ### `admissions.<name>.rate_limits[]`
 
@@ -310,7 +311,6 @@ It states one amount at least, and only amounts that the limit itself states.
 | `input_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in input tokens a minute. |
 
 The tenant's bucket holds the limit's `burst_s` seconds of each of its amounts.
-The standalone controller refuses a limit that names tenants, in an admission that a binding names.
 
 ### `refusal`
 
@@ -344,6 +344,9 @@ A seventh old word stands outside an admission: the `capacity` of a `has-room` r
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: -1`.
 The refusal of `queue_size` says so, and `queue_timeout_ms` moves into that same queue.
 
+A queue's `reserved_share` is refused at its path like the six words above, and is listed beside them in the table below.
+Its refusal names `limit_percent`: 100 less the percent that the queues above it reserved.
+
 The reader refuses `enabled` on an admission as an unknown field.
 
 | Old word | Type | Bounds | Written now |
@@ -354,6 +357,7 @@ The reader refuses `enabled` on an admission as an unknown field.
 | `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`, in the queue that takes the `size`. |
 | `admissions.<name>.retry_after_s` | null | A value is refused | `scheduler.retry_after_s` |
 | `admissions.<name>.bands` | null | A value is refused | `scheduler.queues`: an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`. |
+| `admissions.<name>.scheduler.queues[].reserved_share` | null | A value is refused | A queue's own `limit_percent`: 100 less the percent that the queues above it reserved. |
 
 ### A load limit of the list form
 

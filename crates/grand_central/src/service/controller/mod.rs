@@ -6,6 +6,7 @@ pub(crate) mod config;
 mod decide;
 mod decision_slots;
 mod floor;
+mod frame_block_sizes;
 mod frame_decision;
 mod frame_loads;
 mod frame_request;
@@ -325,6 +326,11 @@ impl Controller {
                 tls = mode,
                 "listener bound"
             );
+            let layer = if tls.as_ref().is_some_and(tls::Material::mutual) {
+                Layer::Mtls
+            } else {
+                Layer::Off
+            };
             listeners.push(Bound {
                 name,
                 scopes: listener.scopes.clone(),
@@ -332,7 +338,7 @@ impl Controller {
                 listener: TcpIncoming::from(socket).with_nodelay(Some(true)),
                 server,
                 tls,
-                layer: Layer::Off,
+                layer,
             });
         }
         let admin = TcpListener::bind(config.admin)

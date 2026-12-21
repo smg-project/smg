@@ -22,13 +22,13 @@ use smg_worker::{
         without_runtime_state, WorkerMonitor, WorkerRegistry, PANIC_METADATA, PANIC_ROUTING_STATE,
         PANIC_STATUS, PANIC_URL,
     },
-    worker::{WorkerStatus, WorkerType},
+    worker::{NamedValue, WorkerStatus, WorkerType},
 };
 
 use super::{
-    load_limit, look, queued_and_sent, worker_id, Admitted, DecisionClock, IncrementalSink,
-    LoadLimitRule, LoadLimits, OwnLimit, QueuedSample, Role, Target, WorkerId, WorkerVerdict,
-    COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
+    expiring_queued_rule, load_limit, look, queued_and_sent, worker_id, Admitted, DecisionClock,
+    IncrementalSink, LoadLimitRule, LoadLimits, OwnLimit, QueuedSample, Role, Target, WorkerId,
+    WorkerVerdict, COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
 };
 use crate::{
     engine::{
@@ -63,9 +63,23 @@ fn queued_snapshot(entries: &[(usize, i32)], at: Instant) -> Arc<LoadSnapshot> {
     let reports = entries.iter().map(|&(place, queued)| {
         let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
         report.sampled_at = Some(at);
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
         (url_of(place), report)
     });
     LoadSnapshot::from_loads_for_test(reports.collect())
+}
+
+fn expiring_queued_and_sent(admitted: &mut Admitted, bound: f64) -> LoadLimitRule {
+    let expiring = expiring_queued_rule(admitted, bound);
+    LoadLimitRule {
+        signals: expiring.signals,
+        ..queued_and_sent(bound)
+    }
 }
 
 fn running_snapshot(entries: &[(usize, i32, i32)], at: Instant) -> Arc<LoadSnapshot> {
@@ -125,8 +139,7 @@ async fn url_panic_in_read_still_restates_other_worker_and_publishes_latch() {
         monitor.flush_pushed_for_test();
         let initial = monitor.load_snapshot();
 
-        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-        let mut admitted = Admitted::new(2, max_age);
+        let mut admitted = Admitted::new(2);
         admitted.admit(
             "batch",
             (i32::MIN, -1),
@@ -270,15 +283,9 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             monitor.flush_pushed_for_test();
             let initial = monitor.load_snapshot();
 
-            let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-            let mut admitted = Admitted::new(1, max_age);
-            admitted.admit(
-                "batch",
-                (i32::MIN, -1),
-                vec![queued_and_sent(5.0)],
-                COUNT_ONLY,
-                [0],
-            );
+            let mut admitted = Admitted::new(1);
+            let rule = expiring_queued_and_sent(&mut admitted, 5.0);
+            admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
             let load_limits = admitted.load_limits(0, MODEL).expect("batch");
             let list: Arc<[Arc<dyn Worker>]> = workers[..2].to_vec().into();
             let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
@@ -294,7 +301,7 @@ async fn routing_state_and_status_panics_still_restate_other_worker_across_passe
             assert!(!load_limits.open());
 
             // Separate report-only admission (`!reads_sends && !reads_window`) exercises `Held::readiness_changed`.
-            let mut report_only = Admitted::new(1, max_age);
+            let mut report_only = Admitted::new(1);
             report_only.admit(
                 "report_only",
                 (i32::MIN, -1),
@@ -405,8 +412,7 @@ fn metadata_panic_in_running_window_still_restates_other_worker_and_publishes_la
             panicking_worker(1, Some(4), Arc::clone(&masks[1])),
         ]);
         let ids: Vec<_> = workers.iter().map(|w| worker_id(&**w)).collect();
-        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-        let mut admitted = Admitted::new(2, max_age);
+        let mut admitted = Admitted::new(2);
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let window_rule = LoadLimitRule {
             capacity: Some(OwnLimit::RunningWindow),
@@ -506,8 +512,7 @@ fn url_panic_in_missing_window_warning_still_restates_other_worker_and_publishes
         }
         let workers: Arc<[Arc<dyn Worker>]> = workers_vec.into();
         let ids: Vec<_> = workers.iter().map(|w| worker_id(&**w)).collect();
-        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-        let mut admitted = Admitted::new(1, max_age);
+        let mut admitted = Admitted::new(1);
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let rule = LoadLimitRule {
             capacity: Some(OwnLimit::RunningWindow),
@@ -568,8 +573,7 @@ fn restate_panic_in_restated_of_still_restates_decode_and_publishes_latch() {
         let prefill_ids = [worker_id(&*prefill)];
         let decode_ids = [worker_id(&*decode)];
 
-        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-        let mut admitted = Admitted::new(1, max_age);
+        let mut admitted = Admitted::new(1);
         let tally_p = Arc::new(DispatchCredit::new(SentSettings::default()));
         let tally_d = Arc::new(DispatchCredit::new(SentSettings::default()));
         let rule_p = LoadLimitRule {
@@ -655,8 +659,7 @@ fn restate_panic_in_restated_of_still_restates_decode_and_publishes_latch() {
 
 #[test]
 fn panic_payload_drops_after_kept_unlocks_and_allows_reentrant_sweep() {
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
+    let mut admitted = Admitted::new(2);
     admitted.admit(
         "batch",
         (i32::MIN, -1),
@@ -796,7 +799,7 @@ fn panic_payload_drops_after_kept_unlocks_and_allows_reentrant_sweep() {
     // 6. Unwind mid-pass: panic payload from an earlier worker still drops unlocked.
     let mut unwound_reentries = 0;
     for panicker in [0_usize, 1] {
-        let mut a = Admitted::new(1, max_age);
+        let mut a = Admitted::new(1);
         a.admit(
             "batch",
             (i32::MIN, -1),
@@ -883,8 +886,7 @@ async fn transient_url_panic_retries_missed_report_on_unrelated_publication_and_
     monitor.flush_pushed_for_test();
     let initial = monitor.load_snapshot();
 
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
+    let mut admitted = Admitted::new(1);
     admitted.admit(
         "batch",
         (i32::MIN, -1),
@@ -970,15 +972,9 @@ fn report_only_worker_reapplies_stored_report_after_readiness_panic_recovers() {
         panicking_reads(ready_worker(&url_of(1), MODEL), Arc::clone(&masks[1])),
     ]);
     let ids: Vec<_> = workers.iter().map(|w| worker_id(&**w)).collect();
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
-    admitted.admit(
-        "report_only",
-        (i32::MIN, -1),
-        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
-        COUNT_ONLY,
-        [0],
-    );
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("report_only", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
     let limits = admitted.load_limits(0, MODEL).expect("report_only");
     let clock = DecisionClock::new();
     let t0 = Instant::now();
@@ -1027,15 +1023,9 @@ fn persistently_panicking_expired_worker_does_not_force_per_request_refresh() {
         panicking_reads(ready_worker(&url_of(1), MODEL), Arc::clone(&masks[1])),
     ]);
     let ids: Vec<_> = workers.iter().map(|w| worker_id(&**w)).collect();
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
-    admitted.admit(
-        "batch",
-        (i32::MIN, -1),
-        vec![queued_and_sent(5.0)],
-        COUNT_ONLY,
-        [0],
-    );
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_and_sent(&mut admitted, 5.0);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
     let limits = admitted.load_limits(0, MODEL).expect("batch");
     let clock = DecisionClock::new();
     let t0 = Instant::now();

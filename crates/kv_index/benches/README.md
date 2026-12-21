@@ -3,11 +3,12 @@
 | File | What it is |
 | --- | --- |
 | `throughput_bench.rs` | Criterion micro-benchmarks of the indexers (see its module doc). |
-| `match_insert.rs` | Criterion benchmarks of single operations: a store that extends a shared chain, a store that diverges from it, a lookup over a chain many workers hold; and of each of those two stores followed by the removal of the same blocks. |
+| `match_insert.rs` | Criterion benchmarks of single operations: a store that extends a shared chain, a store that diverges from it, a lookup over a chain many workers hold, and the gateway's lookup (`find_matches`) on that chain and on a fleet of 128 workers that the churn generator fills; and of each of those two stores followed by the removal of the same blocks. |
 | `churn.rs` | The churn bench: workers with block-LRU caches over a shared chain pool, as engines behave, with decode tails and restarts; records the index's shape over time and checks exactness against the reference indexer at every sample. |
 | `mooncake_replay.rs` | Open-loop replay of an indexer corpus (an exported Mooncake-style trace schedule) against this crate's indexers: `cargo bench -p kv-index --bench mooncake_replay -- --help`. |
 | `reads.rs` | Reads a second from 1 to 64 threads, and the percent of linear at each thread count: the event index's `find_matches` and the fused hit of both trees (see its module doc). Run it on idle cores, one CPU of a core for every thread: `taskset -c <cpus> cargo bench -p kv-index --bench reads`. |
 | `read_tail.rs` | Per-lookup latency percentiles (p50, p99, p99.9, max) of `find_matches` on eight pinned readers alone and beside 1 and 8 pinned writers on one shard (`ShardedChainIndex::new(1, 1024)`, 88-block chain). Same-socket placement: index, writers and readers are pinned to distinct physical cores of one socket (refused under `--bench` when allowed CPUs cannot provide that). Reports empty two-clock `Instant::now()` calibration and keeps it inside every latency reading without subtracting it: `taskset -c <cpus> cargo bench -p kv-index --bench read_tail`. |
+| `applies.rs` | Applies a second from 1 to 64 threads on `ShardedChainIndex` (88-block store+remove cycles): shared chain on one shard, disjoint chains on one shard, one locally constructed and warmed shard per pinned core, and writers beside eight `find_matches` readers. Single-shard rows are built while pinned to the first physical core of the lowest-numbered allowed socket (socket 0 when socket 0 is in the affinity mask); `--bench` pins one thread per distinct physical core and refuses if fewer are available: `taskset -c <cpus> cargo bench -p kv-index --bench applies`. |
 
 Build the replay once and run the binary directly, one process per trial:
 

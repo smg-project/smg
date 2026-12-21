@@ -586,6 +586,22 @@ impl Generations {
             .or_else(|| self.file.lock().map(|(digest, _)| digest))
     }
 
+    pub(crate) fn known_digests(&self) -> Vec<Digest> {
+        let mut digests = self.door.seen_digests();
+        let push = |digests: &mut Vec<Digest>, digest: Digest| {
+            if !digests.contains(&digest) {
+                digests.push(digest);
+            }
+        };
+        if let Some((digest, _)) = *self.file.lock() {
+            push(&mut digests, digest);
+        }
+        if let Some(digest) = self.standing().1 {
+            push(&mut digests, digest);
+        }
+        digests
+    }
+
     pub(crate) fn file_differs(&self, synced: bool) -> bool {
         if !synced || self.file.lock().is_none() {
             return false;

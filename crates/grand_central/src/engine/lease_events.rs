@@ -2,7 +2,9 @@
 
 use std::time::Instant;
 
-pub(crate) use super::framework::admission::booked::{booked, key, DECODE_POOL, FIRST_POOL};
+pub(crate) use super::framework::admission::booked::{
+    booked, key, BookingKey, DECODE_POOL, FIRST_POOL,
+};
 use super::{
     decision::{Decision, Target},
     decision_engine::HeldDecision,
@@ -59,6 +61,7 @@ pub(crate) const SINGLE_SEND: Side = Side::Single;
 struct SingleSend<'a, 'h> {
     held: &'a HeldDecision<'h>,
     lease: &'a Lease,
+    booked_by_lease: bool,
 }
 
 impl Stated for SingleSend<'_, '_> {
@@ -68,14 +71,20 @@ impl Stated for SingleSend<'_, '_> {
     }
 
     #[inline(always)]
-    fn booked(&self) -> Option<Key> {
-        booked(self.held.decision, self.held.lease)
+    fn booked(&self) -> Option<BookingKey> {
+        let key = if self.booked_by_lease {
+            Key::Lease(self.held.lease.id.0)
+        } else {
+            booked(self.held.decision, self.held.lease)?
+        };
+        Some((self.held.lease.generation, key))
     }
 }
 
 struct PairSend<'a> {
     decision: &'a Decision,
     lease: &'a Lease,
+    booked_by_lease: bool,
 }
 
 impl Stated for PairSend<'_> {
@@ -88,9 +97,10 @@ impl Stated for PairSend<'_> {
     }
 
     #[inline(always)]
-    fn booked(&self) -> Option<Key> {
-        let pick = self.decision.pick()?;
-        pick.targets.booked().then_some(Key::Lease(self.lease.id.0))
+    fn booked(&self) -> Option<BookingKey> {
+        let booked =
+            self.booked_by_lease || self.decision.pick().is_some_and(|p| p.targets.booked());
+        booked.then_some((self.lease.generation, Key::Lease(self.lease.id.0)))
     }
 }
 
@@ -101,6 +111,7 @@ pub(crate) struct Hearers<'a, I, L, D> {
     pub listed: L,
     pub dispatched: D,
     pub single_issued: bool,
+    pub booked_by_lease: bool,
 }
 
 pub(crate) fn of_host<I: Issuing>(
@@ -113,6 +124,7 @@ pub(crate) fn of_host<I: Issuing>(
         listed: |_, _| true,
         dispatched: |_| true,
         single_issued: false,
+        booked_by_lease: false,
     }
 }
 
@@ -165,6 +177,7 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                     let stated = SingleSend {
                         held,
                         lease: &lease,
+                        booked_by_lease: hearers.booked_by_lease,
                     };
                     hearers
                         .sends
@@ -182,6 +195,7 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side
                     let stated = SingleSend {
                         held,
                         lease: &lease,
+                        booked_by_lease: hearers.booked_by_lease,
                     };
                     hearers
                         .sends
@@ -319,6 +333,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     let stated = PairSend {
                         decision: held.decision,
                         lease: &lease,
+                        booked_by_lease: hearers.booked_by_lease,
                     };
                     hearers
                         .sends
@@ -345,6 +360,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                     let stated = PairSend {
                         decision,
                         lease: told,
+                        booked_by_lease: hearers.booked_by_lease,
                     };
                     hearers.sends.dispatched_held(
                         told,

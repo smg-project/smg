@@ -2185,18 +2185,37 @@ async fn a_connections_named_values_reach_the_load_sink_and_fleet_response() {
     poll_group_once(&monitor, &group, Duration::from_secs(5), Instant::now()).await;
     assert_eq!(*sink.polled_values.lock(), expected);
 
-    let fleet = WorkerManager::fleet_loads(&registry, &monitor.load_snapshot(), None, "test");
-    assert_eq!(fleet.loads[0].values, expected);
+    let snapshot = monitor.load_snapshot();
+    let report = snapshot
+        .get("grpc://worker:9132")
+        .expect("polled worker load report");
+    let sampled_at = report.loads[0]
+        .sampled_at
+        .or(report.sampled_at)
+        .expect("polled sample timestamp");
+    let fleet = WorkerManager::fleet_loads(&registry, &snapshot, None, "test");
+    let fleet_now = fleet.sampled_at.expect("fleet response timestamp");
+    let elapsed_ms = u32::try_from(
+        fleet_now
+            .saturating_duration_since(sampled_at)
+            .as_nanos()
+            .div_ceil(1_000_000),
+    )
+    .unwrap_or(u32::MAX);
+    let expected_age = 29u32.saturating_add(elapsed_ms);
+    let mut republished = expected.clone();
+    republished[0].age_ms = Some(expected_age);
+    assert_eq!(fleet.loads[0].values, republished);
     let json = serde_json::to_value(fleet).unwrap();
     assert_eq!(
         json["loads"][0]["values"],
         serde_json::json!([
-            {"name": "blocked_cycles", "unit": "cycles", "value": 17.0, "age_ms": 29},
+            {"name": "blocked_cycles", "unit": "cycles", "value": 17.0, "age_ms": expected_age},
             {"name": "wait_time", "unit": "ms", "value": 2.75},
         ])
     );
     let decoded: WorkerLoadResponse = serde_json::from_value(json).unwrap();
-    assert_eq!(decoded.loads[0].values, expected);
+    assert_eq!(decoded.loads[0].values, republished);
 }
 
 #[tokio::test]
@@ -5462,7 +5481,21 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         .recv_timeout(Duration::from_secs(5))
         .expect("removal paused right after leaving workers");
 
-    registry.release_reservation(url);
+    let base_refs = registry.mutation_lock_strong_count(&regular_id);
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+    let reg_release = Arc::clone(&registry);
+    let release_handle = std::thread::spawn(move || {
+        reg_release.release_reservation(url);
+        let _ = step_tx.send(false);
+    });
+    assert!(
+        step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_reservation either contended on the lock or finished"),
+        "release_reservation must contend on global_routing_update while remove_inner tears down"
+    );
+
     let prefill_polls = Arc::new(AtomicUsize::new(0));
     let prefill = make(
         url,
@@ -5476,23 +5509,28 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
     let prefill_handle = std::thread::spawn(move || reg_prefill.register(prefill_thread).unwrap());
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    let claimed_id = loop {
-        if let Some(id) = registry.get_id_by_url_or_reservation(url) {
-            break id;
-        }
+    while registry.mutation_lock_strong_count(&regular_id) <= base_refs {
         assert!(
             Instant::now() < deadline,
-            "concurrent registration did not claim released URL"
+            "concurrent registration did not queue behind departing worker lock"
         );
         std::thread::yield_now();
-    };
+    }
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(regular_id.clone()),
+        "release_reservation must not unbind the URL while remove_inner is still tearing down"
+    );
 
     resume_tx.send(()).expect("resume removal");
     handle.join().expect("removal completes");
+    release_handle
+        .join()
+        .expect("release_reservation completes");
     let prefill_id = prefill_handle.join().expect("registration completes");
-    assert_eq!(
-        prefill_id, claimed_id,
-        "resumed removal must preserve the URL binding claimed by the concurrent registration"
+    assert_ne!(
+        prefill_id, regular_id,
+        "concurrent registration must receive a fresh id after removal finishes"
     );
 
     let (tx, rx) = broadcast::channel(8);

@@ -1460,3 +1460,156 @@ fn a_lent_ring_walked_to_its_most_hands_out_the_first_rows_of_one_walk() {
     assert_eq!(walked_to(&facts, 3, 1, &[]), (vec![2], 1, vec![2]));
     assert_eq!(walked_to(&facts, 3, 1, &[2]), (vec![0], 1, vec![2, 0]));
 }
+
+#[test]
+fn the_bucket_directory_matches_binary_search_across_sizes_and_mutations() {
+    let assert_exact = |ring: &Ring, label: &str| {
+        if ring.entries.is_empty() {
+            assert!(
+                ring.buckets.is_empty(),
+                "{label}: empty ring keeps no buckets"
+            );
+            assert_eq!(ring.start_of(0), 0);
+            assert_eq!(ring.start_of(u64::MAX), 0);
+            return;
+        }
+        assert_eq!(
+            ring.buckets.last().copied(),
+            Some(ring.entries.len() as u32),
+            "{label}: sentinel equals entries.len()"
+        );
+        for &(p, _) in &[
+            ring.entries[0],
+            ring.entries[ring.entries.len() / 2],
+            *ring.entries.last().expect("non-empty"),
+        ] {
+            for at in [p.saturating_sub(1), p, p.saturating_add(1)] {
+                let expected = ring.entries.partition_point(|&(e, _)| e < at);
+                assert_eq!(ring.start_of(at), expected, "{label}: at={at}");
+            }
+        }
+        for at in [0u64, 1, u64::MAX - 1, u64::MAX] {
+            let expected = ring.entries.partition_point(|&(e, _)| e < at);
+            assert_eq!(ring.start_of(at), expected, "{label}: edge at={at}");
+        }
+        for key in 1..=256u64 {
+            let at = key_position(key);
+            let expected = ring.entries.partition_point(|&(e, _)| e < at);
+            assert_eq!(ring.start_of(at), expected, "{label}: key={key}");
+        }
+    };
+
+    assert_exact(&Ring::new(), "empty");
+    let now = Instant::now();
+    for &n in &[1u64, 8, 64, 512] {
+        let mut ring = Ring::new();
+        ring.add_many(ids(n).into_iter().map(|id| (id, key_of(id))));
+        assert_exact(&ring, &format!("learn({n})"));
+        assert!(ring.remove(WorkerId(1_000), now));
+        assert_exact(&ring, &format!("remove({n})"));
+        if n >= 8 {
+            let keep: Vec<WorkerId> = ids(n).into_iter().step_by(2).collect();
+            ring.retain_only(&keep, now);
+            assert_exact(&ring, &format!("retain_only({n})"));
+        }
+    }
+
+    let mut ring = ring_of(1);
+    ring.entries = (0..16u64).map(|i| (i, 0)).collect();
+    ring.rebuild_buckets();
+    for at in 0..=17u64 {
+        let expected = ring.entries.partition_point(|&(e, _)| e < at);
+        assert_eq!(ring.start_of(at), expected, "oversized bucket at={at}");
+    }
+    ring.entries = vec![(10, 0), (u64::MAX, 0)];
+    for at in [0u64, 10, 11, u64::MAX] {
+        let expected = ring.entries.partition_point(|&(e, _)| e < at);
+        assert_eq!(
+            ring.start_of(at),
+            expected,
+            "direct entries override at={at}"
+        );
+    }
+    for entries in [
+        vec![(0, 0)],
+        vec![(u64::MAX, 0)],
+        vec![(10, 0), (10, 1), (u64::MAX, 0), (u64::MAX, 1)],
+    ] {
+        ring.entries = entries;
+        ring.rebuild_buckets();
+        assert_exact(&ring, "edge-and-duplicate");
+    }
+    let mut tied = Ring::new();
+    tied.add_many(ids(MAX_SCAN as u64 + 1).into_iter().map(|id| (id, 7)));
+    let b = (key_position(7) >> tied.bucket_shift) as usize;
+    assert!(
+        (tied.buckets[b + 1] - tied.buckets[b]) as usize > MAX_SCAN,
+        "tied entries past MAX_SCAN must hit the binary-search branch"
+    );
+    assert_eq!(owner(&tied, 7), WorkerId(1_000));
+    assert_exact(&tied, "tied-oversized-bucket");
+}
+
+#[test]
+fn ordered_pool_beside_shared_pools_walks_past_draw_bound_foreign_misses() {
+    let make = |range: std::ops::RangeInclusive<u32>| -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
+        let rows: Vec<Candidate> = range
+            .enumerate()
+            .map(|(position, id)| Candidate {
+                position: position as u32,
+                id: WorkerId(u64::from(id)),
+                key: id,
+                health: Health {
+                    healthy: true,
+                    ..Health::default()
+                },
+                ..Candidate::default()
+            })
+            .collect();
+        let n = rows.len() as u32;
+        (rows, (0..n).collect(), (1..=n).collect())
+    };
+    let scorer = ConsistentHash::new(None);
+    let (shared, rs, es) = make(1..=1024);
+    for number in [1u32, 2] {
+        let pool = PoolFacts {
+            pool_size: shared.len() as u32,
+            membership_epoch: 1,
+            engines: view::Engines::new(number, &rs, &es),
+            ..PoolFacts::default()
+        };
+        assert!(scorer.own(&keyed(1), &pool, &shared, &mut |_| true, &mut Vec::new()));
+    }
+    let (third, r3, e3) = make(1025..=2048);
+    let pool3 = PoolFacts {
+        pool_size: third.len() as u32,
+        membership_epoch: 1,
+        engines: view::Engines::new(3, &r3, &e3),
+        ..PoolFacts::default()
+    };
+    let mut kept = Vec::new();
+    assert!(
+        scorer.own(&keyed(3292), &pool3, &third, &mut |_| true, &mut kept),
+        "key 3292: healthy ordered pool must walk past DRAW_BOUND foreign MANY_POOLS misses"
+    );
+    {
+        let ring = scorer.ring();
+        let (marks, _) = ring.marks();
+        assert!(
+            ring.around(3292)
+                .take(DRAW_BOUND as usize)
+                .all(|member| marks[member as usize] == MANY_POOLS),
+            "key 3292 must meet DRAW_BOUND foreign members before pool 3's first"
+        );
+    }
+    let plain = ConsistentHash::new(None);
+    let mut expected: Vec<(f32, u32)> = scored(&plain, &keyed(3292), &third)
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, s)| s > 0.0)
+        .map(|(i, s)| (s, i as u32))
+        .collect();
+    expected.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let expected: Vec<u32> = expected.into_iter().map(|(_, i)| i).collect();
+    assert_eq!(kept, expected);
+}

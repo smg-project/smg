@@ -27,8 +27,7 @@ script:
       metric: { name: smg_worker_requests_active, labels: { worker: "${b}" }, is: 0 }
   # slow states no queue, a a short one and b a long one. The engine
   # restates the load limit as it takes a report. Its workers less its use,
-  # 3 - 3/192, holds only once the three reports are read: an aged-out
-  # report drops its worker.
+  # 3 - 3/192, holds only once the three reports are read.
   - state_load: { worker: slow, load: { num_running_reqs: 1 } }
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }

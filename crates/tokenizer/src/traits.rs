@@ -62,6 +62,15 @@ pub enum ToolTurn<'a> {
     Other,
 }
 
+/// Byte range of a trusted control token inside a message's string `content`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlSpan {
+    /// Index into the `messages` slice passed to the render call.
+    pub message: usize,
+    /// Byte range in raw `messages[message]["content"]` before marks are stripped.
+    pub range: Range<usize>,
+}
+
 /// Renderer behaviours the gateway mirrors when it prepares a request, so the rendered prompt and
 /// the request handling never disagree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -863,6 +872,22 @@ pub trait Tokenizer: Encoder + Decoder {
         self.apply_chat_template_with_encoding(&messages, params, assistant_prefix)
     }
 
+    /// [`Self::apply_chat_template_with_encoding_owned`] with trusted control spans.
+    /// Applied and validated (bounds, UTF-8 boundaries, non-overlapping, solely
+    /// control tokens) only on marked Jinja templates; unmarked templates, native
+    /// renderers, and this default ignore `control_spans` without checking them.
+    /// Offsets index raw string `content` before control marks are stripped.
+    fn apply_chat_template_with_encoding_and_controls(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+    ) -> Result<ChatTemplateOutput> {
+        let _ = control_spans;
+        self.apply_chat_template_with_encoding_owned(messages, params, assistant_prefix)
+    }
+
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {
         ChatTemplateContentFormat::default()
     }
@@ -1040,6 +1065,24 @@ pub struct SpecialTokens {
     pub cls_token: Option<String>,
     pub mask_token: Option<String>,
     pub additional_special_tokens: Vec<String>,
+}
+
+impl SpecialTokens {
+    pub(crate) fn contains(&self, text: &str) -> bool {
+        [
+            &self.bos_token,
+            &self.eos_token,
+            &self.unk_token,
+            &self.sep_token,
+            &self.pad_token,
+            &self.cls_token,
+            &self.mask_token,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(&self.additional_special_tokens)
+        .any(|token| token == text)
+    }
 }
 
 #[cfg(test)]

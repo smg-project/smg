@@ -1,5 +1,5 @@
 use super::*;
-use crate::{engine::view::LoadReportCutoff, load::load_report::tests::ranked_load};
+use crate::load::load_report::tests::ranked_load;
 
 #[test]
 fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it() {
@@ -433,15 +433,53 @@ fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
     let mut rows = Vec::new();
     let (written, _) = pool.write(&workers, &live, &mut rows);
     assert_eq!(written[0].load_sampled_at_micros, clock.micros(silent));
+    assert_eq!(
+        clock.micros(pushed) - written[0].load_sampled_at_micros,
+        20_000_000
+    );
     let load = written[0].load.expect("a report");
     assert_eq!(load.queued, 2);
     assert_eq!(load.report_age_ms, 20_000);
-    for (limit, fresh) in [(15_000, false), (19_999, false), (20_000, true)] {
-        let cutoff = LoadReportCutoff::new(clock.micros(pushed), limit);
-        assert_eq!(
-            cutoff.load(&written[0]).is_some(),
-            fresh,
-            "age limit {limit} ms"
-        );
-    }
+}
+
+#[test]
+fn pool_records_propagates_load_publication_across_direct_and_cached_writes() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(2);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let (loads, _) = reports(&[100, 200], Duration::from_millis(5));
+    let expected = [0, 1].map(|i| {
+        loads
+            .scored_for(workers[i].as_ref())
+            .expect("scored sample")
+            .0
+            .publication
+    });
+    assert!(expected[0] > 0 && expected[0] == expected[1]);
+
+    let mut rows = Vec::new();
+    let claim = pool.converting.try_lock().expect("free");
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let (direct, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [direct[0].load_publication, direct[1].load_publication],
+        expected
+    );
+    drop(claim);
+
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let (cached, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [cached[0].load_publication, cached[1].load_publication],
+        expected
+    );
+    assert_eq!(pool.conversions(), 1);
+
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let (empty, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [empty[0].load_publication, empty[1].load_publication],
+        [0, 0]
+    );
 }

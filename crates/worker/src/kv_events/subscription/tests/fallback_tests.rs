@@ -41,6 +41,7 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
         ))])),
     };
     let (worker, engine) = connected(script);
+    worker.runtime_state().unwrap().init_kv_event_stats(true);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let load_sink = Arc::new(HeardLoads(tx));
     let weak_loads = Arc::downgrade(&load_sink);
@@ -66,7 +67,8 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
             &mut leaving,
             Some(weak_loads),
             &mut backoff,
-            || {},
+            |_| {},
+            &parking_lot::Mutex::new(()),
         )
         .await;
     });
@@ -177,7 +179,8 @@ async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster()
             &mut leaving,
             Some(weak_loads),
             &mut backoff,
-            || {},
+            |_| {},
+            &parking_lot::Mutex::new(()),
         )
         .await;
     });
@@ -241,7 +244,8 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
                 &mut leaving,
                 Some(weak_loads),
                 &mut backoff,
-                || {},
+                |_| {},
+                &parking_lot::Mutex::new(()),
             )
             .await;
         });
@@ -263,20 +267,24 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
     }
 }
 
-async fn drive_to_unavailable<F>(worker: &Arc<dyn Worker>, loop_fut: &mut std::pin::Pin<&mut F>)
-where
+async fn drive_to_unavailable<F>(
+    worker: &Arc<dyn Worker>,
+    sink: &Said,
+    loop_fut: &mut std::pin::Pin<&mut F>,
+) where
     F: std::future::Future<Output = bool>,
 {
     // Avoid timers while waiting on the process-wide `SINK_REMOVAL_PERMITS` so
-    // the paused clock stays at zero until `set_unavailable` enters backoff.
+    // the paused clock stays at zero until sink removal finishes and backoff begins.
     tokio::select! {
         biased;
         reopen = &mut *loop_fut => panic!("loop ended before backoff started: {reopen}"),
         () = async {
-            while !worker
+            while !(worker
                 .runtime_state()
                 .and_then(|state| state.kv_event_totals())
                 .is_some_and(|totals| totals.unavailable)
+                && sink.calls().iter().any(|call| call == "removed 7"))
             {
                 std::thread::yield_now();
                 tokio::task::yield_now().await;
@@ -290,6 +298,7 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
     let (worker, _engine) = connected(Script::Refuse(Status::failed_precondition(
         "SubscribeKvEvents: relay down",
     )));
+    worker.runtime_state().unwrap().init_kv_event_stats(true);
     let sink = Arc::new(Said::default());
     let (_leave, mut leaving) = oneshot::channel();
     let mut backoff = Backoff::new();
@@ -297,21 +306,23 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
     backoff.grow();
     backoff.grow();
 
+    let avail = parking_lot::Mutex::new(());
     let reopen = {
         let loop_fut = Rounds::subscription_loop(
             Arc::clone(&worker),
             worker.url().to_string(),
             EngineRoster::single_cell(&worker),
-            Some((sink, 7)),
+            Some((Arc::clone(&sink), 7)),
             "m".to_string(),
             &mut leaving,
             None,
             &mut backoff,
-            || {},
+            |_| {},
+            &avail,
         );
         tokio::pin!(loop_fut);
 
-        drive_to_unavailable(&worker, &mut loop_fut).await;
+        drive_to_unavailable(&worker, &sink, &mut loop_fut).await;
 
         // Advance past RECONNECT_FLOOR (100 ms) while pulsing contact wakes, staying below 400 ms.
         let early = tokio::select! {
@@ -343,12 +354,14 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
         Script::Refuse(Status::failed_precondition("SubscribeKvEvents: relay down")),
         Script::Hang,
     ]));
+    worker.runtime_state().unwrap().init_kv_event_stats(true);
     let sink = Arc::new(Said::default());
     let (_leave, mut leaving) = oneshot::channel();
     let mut backoff = Backoff::new();
     backoff.grow();
     backoff.grow();
 
+    let avail = parking_lot::Mutex::new(());
     let reopen = {
         let loop_fut = Rounds::subscription_loop(
             Arc::clone(&worker),
@@ -359,11 +372,12 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
             &mut leaving,
             None,
             &mut backoff,
-            || {},
+            |_| {},
+            &avail,
         );
         tokio::pin!(loop_fut);
 
-        drive_to_unavailable(&worker, &mut loop_fut).await;
+        drive_to_unavailable(&worker, &sink, &mut loop_fut).await;
 
         tokio::select! {
             reopen = &mut loop_fut => reopen,
@@ -389,6 +403,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
         model_id: "m",
         load_sink: None,
         wake: wake.as_ref(),
+        avail: &parking_lot::Mutex::new(()),
     };
     let started = tokio::time::Instant::now();
     let round = Rounds::subscription_round(&sub, &mut backoff, &mut leaving).await;
@@ -411,6 +426,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
         Script::Refuse(Status::failed_precondition("relay endpoint A unreachable")),
         Script::Refuse(Status::failed_precondition("relay endpoint B unreachable")),
     ]));
+    worker.runtime_state().unwrap().init_kv_event_stats(true);
     let (_leave, mut leaving) = oneshot::channel();
     let mut backoff = Backoff::new();
 
@@ -424,7 +440,8 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             &mut leaving,
             None,
             &mut backoff,
-            || {},
+            |_| {},
+            &parking_lot::Mutex::new(()),
         )
         .await
     );
@@ -438,7 +455,8 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             &mut leaving,
             None,
             &mut backoff,
-            || {},
+            |_| {},
+            &parking_lot::Mutex::new(()),
         )
         .await
     );
@@ -517,7 +535,8 @@ async fn loads_only_unimplemented_logs_servicer_reason_and_stops() {
                 &mut leaving,
                 None,
                 &mut backoff,
-                || {},
+                |_| {},
+                &parking_lot::Mutex::new(()),
             ),
         )
         .await
@@ -611,7 +630,8 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
             &mut leaving,
             Some(weak_loads),
             &mut backoff,
-            || {},
+            |_| {},
+            &parking_lot::Mutex::new(()),
         ),
     )
     .await
@@ -663,4 +683,116 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
         }
         Ok(())
     });
+}
+
+#[tokio::test]
+async fn disabling_a_load_stream_as_unimplemented_retires_engine_wedge() {
+    use crate::identity::basic::StallReason;
+
+    for (with_events, tracked_in_flight) in [(false, false), (true, false), (false, true)] {
+        let script = if with_events {
+            Script::Split {
+                events: Box::new(Script::Refuse(Status::unimplemented("no events"))),
+                loads: Box::new(Script::Refuse(Status::unimplemented("no loads"))),
+            }
+        } else {
+            Script::Refuse(Status::unimplemented("no loads"))
+        };
+        let engine = Arc::new(ScriptedEngine::new(script));
+        let worker = engine.worker("grpc://unimpl-retire.invalid:9000");
+        let rt = worker.runtime_state().expect("runtime");
+        if tracked_in_flight {
+            worker.increment_load();
+            rt.note_tracked_started();
+        }
+        liveness::on_load_report(
+            &worker,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let load_sink = Arc::new(HeardLoads(tx));
+        let weak_loads: Weak<dyn PushedLoadSink> =
+            Arc::downgrade(&load_sink) as Weak<dyn PushedLoadSink>;
+        let (_leave, mut leaving) = oneshot::channel();
+        let mut backoff = Backoff::new();
+        let feed = with_events.then(|| (Arc::new(Said::default()), 9));
+        let reopen = tokio::time::timeout(
+            Duration::from_secs(5),
+            Rounds::subscription_loop(
+                Arc::clone(&worker),
+                worker.url().to_string(),
+                EngineRoster::single_cell(&worker),
+                feed,
+                "model".to_string(),
+                &mut leaving,
+                Some(weak_loads),
+                &mut backoff,
+                |_| {},
+                &parking_lot::Mutex::new(()),
+            ),
+        )
+        .await
+        .expect("UNIMPLEMENTED stops the loop");
+        assert!(!reopen);
+        assert!(
+            !rt.engine_stalled(),
+            "with_events={with_events}, tracked={tracked_in_flight}: engine_stalled must clear"
+        );
+        let expected = tracked_in_flight.then_some(StallReason::Wedged);
+        assert_eq!(
+            worker.stall_reason(),
+            expected,
+            "with_events={with_events}, tracked={tracked_in_flight}"
+        );
+    }
+}
+
+#[test]
+fn single_cell_roster_writes_unavailable_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    let url = "grpc://single-cell-roster-gauge:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .build(),
+    );
+    worker.runtime_state().unwrap().init_kv_event_stats(true);
+    let avail = parking_lot::Mutex::new(());
+
+    let value = metrics::with_local_recorder(&recorder, || {
+        let roster = EngineRoster::single_cell(&worker);
+        Rounds::set_unavailable(url, &roster, &avail, true);
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        let prefix = format!("smg_kv_events_unavailable{{worker=\"{url}\"}}");
+        rendered
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .and_then(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+    });
+    series.retire(url, Arc::downgrade(&worker));
+    drop(worker);
+    series.run_upkeep();
+
+    assert_eq!(
+        value,
+        Some(1.0),
+        "single_cell roster must pair its worker with an availability gauge"
+    );
 }

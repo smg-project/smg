@@ -20,10 +20,10 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target},
         decision_engine::{DecideOutcome, DecisionRefused},
-        framework::{ShedOver, PAIR_CANARIES},
+        framework::{KeptTurn, LeftTurn, Lent, ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
-            pair::{shed_over, Turnless},
+            pair::pair_turns,
             request::{RuleCell, Taken},
             InProcess, Loaded,
         },
@@ -157,11 +157,10 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
         named_decode: call.named_decode,
         budget_micros: call.left(request)?,
         side_trees: side_trees(engine, lists),
+        turnless: turnless_for::<TURNLESS>(engine, request),
         ..Made::asked(engine, request, call)
     };
     let mut whole = None;
-    // Takes the word back where a panic leaves the decision ([`Turnless`]).
-    let _word = TURNLESS.then(|| turnless_for(engine, request));
     let decided = decide(engine, &made, None, &mut whole);
     if let Some(panic) = made.panicked.take() {
         raise(engine.object, panic, whole, decided);
@@ -184,7 +183,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     }
     let now = dated.unwrap_or_else(Instant::now);
     let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
-    let unsent = Some(&mut call.unsent);
+    let unsent = Some((&mut call.unsent, RULE.then(pair_turns).flatten()));
     // A pair's pick is leased wherever a count of sends takes a dispatch:
     // its placement owes no send of its own.
     let no_send = |_| Encoders::default();
@@ -358,9 +357,20 @@ impl EveryPlace {
     }
 }
 
-pub(super) fn turnless_for(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>) -> Turnless {
-    let spec = engine.document.spec.engine();
-    Turnless::said(spec.pair_sides_turn_a_set(request.model))
+#[inline(always)]
+pub(super) fn turnless_for<const TURNLESS: bool>(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+) -> [bool; 2] {
+    if TURNLESS {
+        engine
+            .document
+            .spec
+            .engine()
+            .pair_sides_turn_a_set(request.model)
+    } else {
+        [false; 2]
+    }
 }
 
 pub(super) fn unnamed<'a>(
@@ -652,6 +662,22 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     again(engine, request, lists, lent, call, shed, &next)
 }
 
+fn kept_of(lost: Option<LeftTurn>, lists: &PairLists<'_>) -> Option<KeptTurn> {
+    let (prefill, place, profile, key) = match lost? {
+        LeftTurn::Prefill(place, o) => (true, place, o.profile, o.set_key),
+        LeftTurn::Decode((pf, place), o) => {
+            let class = *lists.classes.prefills().get(pf as usize)?;
+            let key = lists.classes.partner_id(class, o.among_first);
+            (false, place, o.profile, key)
+        }
+    };
+    (key != 0).then_some(KeptTurn {
+        prefill,
+        place,
+        profile,
+        key,
+    })
+}
 #[inline(always)]
 pub(super) fn goes_to_the_rule(
     request: &PlaceRequest<'_>,
@@ -724,6 +750,7 @@ pub(super) fn again<'a>(
             ..pair
         }
     }
+    let lost = Lent::left().filter(|_| shed.is_none());
     match call.named {
         super::Named::Both => return Err(shed.unwrap_or(Unplaced::NoWorkers)),
         super::Named::ByRule => {
@@ -739,7 +766,8 @@ pub(super) fn again<'a>(
         let whole = request.demands == demands
             && lists.prefill_places.is_none()
             && lists.decode_places.is_none();
-        let first = FirstShed::read(shed, whole, call.named == super::Named::Prefill)?;
+        let over = call.shed_over.get();
+        let first = FirstShed::read(shed, whole, call.named == super::Named::Prefill, over)?;
         let mut meets = [Vec::new(), Vec::new()];
         let among = if request.admits.is_some() {
             meeting(engine, demands, lists, &mut meets)?
@@ -769,16 +797,17 @@ pub(super) fn again<'a>(
         }
         _ => *lent,
     };
+    let kept = kept_of(lost, lists).filter(|_| unjudged.is_none());
+    let _lent = Lent::turn(kept, &call.missed);
     // The next ask's answer is returned as it is made: a placement is not moved once more.
     let Some(told) = unjudged else {
         return call.again(|call| next(&lent, call));
     };
     let error = call.again(|call| next(&lent, call)).err();
-    Err(answer_of_decision_more(error, told))
+    Err(answer_of_decision_more(error, told, call.shed_over.get()))
 }
 
-/// A rule may place a request on this thread, and that decision writes its own word of the list a
-/// shed was over ([`shed_over`]), so the first shed is read ahead of the rule.
+/// Captures the first ask's `shed_over` ahead of the rule and retry asks on this call.
 #[derive(Clone, Copy)]
 struct FirstShed {
     over: Option<(Unplaced, ShedOver)>,
@@ -789,10 +818,15 @@ struct FirstShed {
 
 impl FirstShed {
     #[inline(always)]
-    fn read(shed: Option<Unplaced>, whole: bool, names_prefill: bool) -> Result<Self, Unplaced> {
+    fn read(
+        shed: Option<Unplaced>,
+        whole: bool,
+        names_prefill: bool,
+        shed_over: Option<ShedOver>,
+    ) -> Result<Self, Unplaced> {
         let saturated = |shed: &Unplaced| reason_of(shed) == Some(ShedReason::Saturated);
         let over = shed.filter(saturated);
-        let over = over.and_then(|shed| Some((shed, shed_over()?)));
+        let over = over.and_then(|shed| Some((shed, shed_over?)));
         if let Some((shed, ShedOver::Encoders)) = over {
             return Err(shed);
         }
@@ -842,12 +876,16 @@ impl FirstShed {
     }
 }
 
-fn answer_of_decision_more(judged: Option<Unplaced>, told: Unplaced) -> Unplaced {
+fn answer_of_decision_more(
+    judged: Option<Unplaced>,
+    told: Unplaced,
+    shed_over: Option<ShedOver>,
+) -> Unplaced {
     match judged {
         Some(refused @ Unplaced::Refused(_)) => refused,
         Some(judged)
             if reason_of(&judged) == Some(ShedReason::Saturated)
-                && shed_over() != Some(ShedOver::Encoders) =>
+                && shed_over != Some(ShedOver::Encoders) =>
         {
             judged
         }

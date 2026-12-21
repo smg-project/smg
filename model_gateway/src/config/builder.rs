@@ -110,6 +110,16 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn maybe_grand_central_client_cert_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_client_cert_path = path.map(Into::into);
+        self
+    }
+
+    pub fn maybe_grand_central_client_key_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_client_key_path = path.map(Into::into);
+        self
+    }
+
     #[cfg(feature = "gateway-api")]
     pub fn gateway_api(mut self, gateway_api: crate::gateway_api::GatewayApiConfig) -> Self {
         self.config.gateway_api = gateway_api;

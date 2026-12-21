@@ -752,7 +752,16 @@ impl Router {
         model_id: &'a str,
         is_stream: bool,
     ) -> RouteOutcome<'a> {
-        let model_label = self.worker_registry.metric_model_label(model_id);
+        Self::begin_route_for(&self.worker_registry, route, model_id, is_stream)
+    }
+
+    fn begin_route_for<'a>(
+        registry: &WorkerRegistry,
+        route: &'static str,
+        model_id: &'a str,
+        is_stream: bool,
+    ) -> RouteOutcome<'a> {
+        let model_label = registry.metric_model_label(model_id);
         let endpoint = route_to_endpoint(route);
 
         Metrics::record_router_request(
@@ -865,26 +874,36 @@ impl Router {
         let route_id = attempt.model_id;
         let mut served = route_id;
         let named_by;
-        let selected = if own.0.is_none() {
-            self.select_worker_for_attempt(attempt, own, served, None)
-        } else {
+        let mut carried_placed = None;
+        let mut reselect = false;
+        if own.0.is_some() {
             if route_id == UNKNOWN_MODEL_ID {
                 named_by = self.worker_of_the_served_model();
                 let named = named_by.as_deref();
                 served = named.map_or(route_id, |worker| worker.model_id());
             }
-            if let Some(answer) = self.carried_answer(attempt, served) {
-                return answer;
+            match self.carried_handback(attempt, served) {
+                Some(Carried::Answer(answer)) => return answer,
+                Some(Carried::Placed(placed)) => carried_placed = Some(placed),
+                Some(Carried::Reselect) => reselect = true,
+                None => {}
             }
+        }
+        let selected = if let Some(placed) = carried_placed {
+            Ok(placed)
+        } else if own.0.is_none() {
+            self.select_worker_for_attempt(attempt, own, served, None, false)
+        } else {
             let decider = own.decider(&self.policy_registry);
             let mut hold = placement::RequestHold::default();
             loop {
                 let selected = match &decider {
                     placement::Decider::Here(own) => {
-                        self.select_worker_for_attempt(attempt, *own, served, Some(&hold))
+                        self.select_worker_for_attempt(attempt, *own, served, Some(&hold), reselect)
                     }
                     placement::Decider::Controller(asking) => {
-                        let asked = self.ask_worker_for_attempt(attempt, asking, served, &hold);
+                        let asked =
+                            self.ask_worker_for_attempt(attempt, asking, served, &hold, reselect);
                         asked.await
                     }
                 };
@@ -947,8 +966,9 @@ impl Router {
         own: placement::OwnPlacer,
         asked_under: &str,
         hold: Option<&placement::RequestHold>,
+        asked_again: bool,
     ) -> Result<placement::Placed, placement::SingleMiss> {
-        Self::with_attempt_inputs(attempt, |inputs, request| {
+        Self::with_attempt_inputs(attempt, asked_again, |inputs, request| {
             let policies = &self.policy_registry;
             let stated = move || attempt.stated_of(policies.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
@@ -964,15 +984,16 @@ impl Router {
         asking: &placement::Asking,
         model_id: &str,
         hold: &placement::RequestHold,
+        asked_again: bool,
     ) -> Result<placement::Placed, placement::SingleMiss> {
         let hold = Some(hold);
-        let ask = Self::with_attempt_inputs(attempt, |inputs, request| {
+        let ask = Self::with_attempt_inputs(attempt, asked_again, |inputs, request| {
             let stated = attempt.stated_of(self.policy_registry.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
             self.ask_worker(asking, model_id, &inputs, attempt.scope, stated)
         });
         let asked = ask.await;
-        Self::with_attempt_inputs(attempt, |inputs, request| {
+        Self::with_attempt_inputs(attempt, asked_again, |inputs, request| {
             let policies = &self.policy_registry;
             let stated = move || attempt.stated_of(policies.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
@@ -999,14 +1020,78 @@ impl Router {
         refusal
     }
 
-    fn carried_answer<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Response> {
-        let carried = attempt.caller?.extension::<HandedBackRefusal>()?;
-        let refusal = carried.refusal.lock().take()?;
+    fn igw_external(&self, worker: &dyn Worker) -> bool {
+        self.enable_igw && worker.metadata().spec.runtime_type == RuntimeType::External
+    }
+
+    fn can_carry_placement(&self, own: placement::OwnPlacer, placed: &placement::Placed) -> bool {
+        own.0.is_some() && !self.igw_external(placed.worker().as_ref())
+    }
+
+    fn placed_worker_usable(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.worker_registry
+            .get_by_url(worker.url())
+            .is_some_and(|current| {
+                let state = current.routing_state();
+                Arc::ptr_eq(&current, worker) && state.healthy && state.can_execute
+            })
+    }
+
+    fn has_selection_candidates(&self, model_id: &str, scope: Option<&InferencePoolScope>) -> bool {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        match scope {
+            Some(scope) => snapshot
+                .routing()
+                .inference_pool(scope.key())
+                .is_some_and(|pool| pool.http() > 0),
+            None => !snapshot.pool(RoutingPool::HttpRegular).is_empty(),
+        }
+    }
+
+    fn carried_handback<T>(&self, attempt: &TypedAttempt<'_, T>, served: &str) -> Option<Carried> {
+        let carried = attempt.caller?.extension::<HandedBack>()?;
+        let (outcome, preemptible) = carried.take_all();
+        let outcome = outcome?;
         let mut answer = if carried.model.as_ref() == served {
-            self.selection_answer(STREAMED_SITE, served, refusal)
+            match outcome {
+                HandedBackOutcome::Placed(placed) => {
+                    if let Some(wait) = preemptible.as_ref() {
+                        let mut noop = Context::from_waker(std::task::Waker::noop());
+                        if let Some(answer) = placement::poll_preemptible(wait, &mut noop) {
+                            drop((placed, preemptible));
+                            return Some(Carried::Answer(answer));
+                        }
+                    }
+                    let usable = attempt
+                        .scope
+                        .is_none_or(|scope| scope.accepts(placed.worker().as_ref()))
+                        && self.placed_worker_usable(placed.worker())
+                        && placed
+                            .dispatch_deadline()
+                            .is_none_or(|due| Instant::now() < due);
+                    if !usable {
+                        drop((placed, preemptible));
+                        return Some(Carried::Reselect);
+                    }
+                    if let Some(wait) =
+                        preemptible.and_then(|w| placement::restore_preemptible(w).err())
+                    {
+                        carried.state.lock().preemptible = Some(wait);
+                    }
+                    return Some(Carried::Placed(placed));
+                }
+                HandedBackOutcome::PutOut(answer) => {
+                    drop(preemptible);
+                    answer
+                }
+                HandedBackOutcome::Refusal(refusal) => {
+                    drop(preemptible);
+                    self.selection_answer(STREAMED_SITE, served, refusal)
+                }
+            }
         } else {
-            let pool = self.selection_candidates(served, attempt.scope);
-            if !pool.as_slice().is_empty() {
+            drop((outcome, preemptible));
+            if self.has_selection_candidates(served, attempt.scope) {
                 return None;
             }
             let model = attempt.model_id;
@@ -1014,7 +1099,7 @@ impl Router {
             self.report_refusal("Router::route_typed_request", model, response)
         };
         mark_non_retryable(&mut answer);
-        Some(answer)
+        Some(Carried::Answer(answer))
     }
 
     fn selection_candidates(
@@ -1059,7 +1144,11 @@ impl Router {
         } else {
             model_id
         };
-        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+        let shed = miss.is_shed();
+        let miss = match (scope, pool.as_slice()) {
+            (Some(_), []) => placement::SingleMiss::UNSAID,
+            _ => miss,
+        };
         let shedding = self.worker_registry.overload_shed_enabled();
         let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
             MissVerdict::AllOverloaded => return SelectionRefusal::AllOverloaded,
@@ -1091,6 +1180,7 @@ impl Router {
 
     fn with_attempt_inputs<T: GenerationRequest, R>(
         attempt: &TypedAttempt<'_, T>,
+        asked_again: bool,
         place: impl FnOnce(PlacementInputs<'_>, &T) -> R,
     ) -> R {
         attempt.lease.with_view(|view| {
@@ -1103,10 +1193,11 @@ impl Router {
                     rid_key: view.rid_key,
                     rid: view.request.rid(),
                     cache_namespace: view.cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter,
                     tried: &tried,
                     hold: None,
-                    asked_again: false,
+                    asked_again,
                     missed: None,
                 };
                 place(inputs, view.request)
@@ -1735,7 +1826,7 @@ impl Router {
                         )),
                     ));
                 }
-            } else if pool_workers.is_empty() {
+            } else if pool_workers.is_empty() && hold.is_none_or(|h| h.stated().is_none()) {
                 return Err(self.no_transcription_pool(model_id));
             }
             Self::with_transcription_inputs(attempt, |inputs| {
@@ -1785,6 +1876,7 @@ impl Router {
                 rid_key: routing.rid_key.as_deref(),
                 rid: attempt.body.rid(),
                 cache_namespace: routing.cache_namespace,
+                prefill_image_prefix: None,
                 candidate_filter,
                 tried: &tried,
                 hold: None,
@@ -2580,22 +2672,112 @@ enum SelectionRefusal {
     OfModel(Response),
 }
 
-#[derive(Clone)]
-struct HandedBackRefusal {
-    model: Arc<str>,
-    refusal: Arc<parking_lot::Mutex<Option<SelectionRefusal>>>,
+enum HandedBackOutcome {
+    Placed(placement::Placed),
+    PutOut(Response),
+    Refusal(SelectionRefusal),
 }
 
-impl HandedBackRefusal {
-    fn carry(req: &mut Request<Body>, model: &str, refusal: SelectionRefusal) {
+enum Carried {
+    Placed(placement::Placed),
+    Answer(Response),
+    Reselect,
+}
+
+struct HandedBackState {
+    outcome: Option<HandedBackOutcome>,
+    preemptible: Option<placement::Preemptible>,
+}
+
+#[derive(Clone)]
+struct HandedBack {
+    model: Arc<str>,
+    state: Arc<parking_lot::Mutex<HandedBackState>>,
+}
+
+impl HandedBack {
+    fn carry(req: &mut Request<Body>, model: &str, outcome: HandedBackOutcome) {
+        let wait = matches!(outcome, HandedBackOutcome::Placed(_))
+            .then(placement::take_preemptible)
+            .flatten();
         if let Some(caller) = req.extensions_mut().get_mut::<TenantRequestMeta>() {
-            let refusal = Arc::new(parking_lot::Mutex::new(Some(refusal)));
+            let state = HandedBackState {
+                outcome: Some(outcome),
+                preemptible: wait,
+            };
             caller.insert_extension(Self {
                 model: model.into(),
-                refusal,
+                state: Arc::new(parking_lot::Mutex::new(state)),
             });
         }
     }
+
+    fn carry_placed(req: &mut Request<Body>, model: &str, placed: placement::Placed) {
+        Self::carry(req, model, HandedBackOutcome::Placed(placed));
+    }
+
+    fn carry_refusal(req: &mut Request<Body>, model: &str, refusal: SelectionRefusal) {
+        Self::carry(req, model, HandedBackOutcome::Refusal(refusal));
+    }
+
+    fn state_of(req: &Request<Body>) -> Option<Arc<parking_lot::Mutex<HandedBackState>>> {
+        let caller = req.extensions().get::<TenantRequestMeta>()?;
+        Some(Arc::clone(&caller.extension::<Self>()?.state))
+    }
+
+    fn take_all(&self) -> (Option<HandedBackOutcome>, Option<placement::Preemptible>) {
+        let mut state = self.state.lock();
+        (state.outcome.take(), state.preemptible.take())
+    }
+}
+
+fn is_terminal_policy_refusal(answer: &Response) -> bool {
+    matches!(
+        extract_error_code_from_response(answer),
+        placement::POLICY_RATE_LIMIT_CODE
+            | placement::PREEMPTED_CODE
+            | placement::UNKNOWN_PROFILE_CODE
+    )
+}
+
+pub(crate) fn take_handback(
+    registry: &WorkerRegistry,
+    router: Option<&dyn RouterTrait>,
+    caller: &TenantRequestMeta,
+    model_id: &str,
+    route: &'static str,
+    is_stream: bool,
+) -> Option<Response> {
+    if router.is_some_and(|r| r.as_any().downcast_ref::<Router>().is_some()) {
+        return None;
+    }
+    let carried = caller.extension::<HandedBack>()?;
+    let (outcome, wait) = carried.take_all();
+    let canonical = registry.resolve_model_alias(model_id);
+    let canonical = canonical.as_deref().unwrap_or(model_id);
+    let same_model = carried.model.as_ref() == canonical;
+    let answer = match (same_model, outcome) {
+        (true, Some(HandedBackOutcome::PutOut(answer))) => Some(answer),
+        (true, Some(HandedBackOutcome::Refusal(SelectionRefusal::Ready(answer))))
+            if is_terminal_policy_refusal(&answer) =>
+        {
+            Some(answer)
+        }
+        (true, Some(HandedBackOutcome::Placed(_))) => {
+            wait.as_ref().filter(|wait| !wait.commit()).map(|wait| {
+                let mut noop = Context::from_waker(std::task::Waker::noop());
+                placement::poll_preemptible(wait, &mut noop)
+                    .unwrap_or_else(|| placement::preempted(Some(std::num::NonZeroU16::MIN)))
+            })
+        }
+        _ => None,
+    };
+    drop(wait);
+    let mut answer = answer?;
+    mark_non_retryable(&mut answer);
+    let outcome = Router::begin_route_for(registry, route, canonical, is_stream);
+    outcome.answered_typed(&answer, Instant::now());
+    Some(answer)
 }
 
 #[derive(Clone)]
@@ -3084,7 +3266,7 @@ impl Router {
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected.map_err(|miss| {
-                        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+                        let shed = miss.is_shed();
                         (waited || shed || miss.is_typed())
                             .then(|| self.selection_refusal(served, served, scope, miss))
                     });
@@ -3106,8 +3288,14 @@ impl Router {
                 REASON_MODEL_AMBIGUOUS
             };
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
-            if let Err(Some(refusal)) = selected {
-                HandedBackRefusal::carry(&mut req, served, refusal);
+            match selected {
+                Ok(placed) if self.can_carry_placement(own, &placed) => {
+                    HandedBack::carry_placed(&mut req, served, placed);
+                }
+                Err(Some(refusal)) => {
+                    HandedBack::carry_refusal(&mut req, served, refusal);
+                }
+                Ok(_) | Err(None) => {}
             }
             return Err(req);
         }
@@ -3123,12 +3311,15 @@ impl Router {
             }
         };
         let worker = placed.worker();
-        if self.enable_igw && worker.metadata().spec.runtime_type == RuntimeType::External {
+        if self.igw_external(worker.as_ref()) {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_MODEL_SELECTION);
             return Err(req);
         }
         if worker.mutates_request() {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_WORKER_MUTATES_BODY);
+            if self.can_carry_placement(own, &placed) {
+                HandedBack::carry_placed(&mut req, served, placed);
+            }
             return Err(req);
         }
         let shedding = self.worker_registry.overload_shed_enabled();
@@ -3361,13 +3552,70 @@ where
                     .await
                     {
                         Ok(response) => response,
-                        Err(req) => route_request(inner, req).await,
+                        Err(req) => {
+                            let carried = HandedBack::state_of(&req);
+                            watch_handed_back(carried, route_request(inner, req)).await
+                        }
                     }
                 })
                 .await;
             Ok(response)
         }))
     }
+}
+
+async fn watch_handed_back<W: Future<Output = Response>>(
+    carried: Option<Arc<parking_lot::Mutex<HandedBackState>>>,
+    work: W,
+) -> Response {
+    let Some(state) = carried else {
+        return work.await;
+    };
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        let polled = work.as_mut().poll(cx);
+        let wait = state.lock().preemptible.take();
+        let put_out = wait
+            .as_ref()
+            .and_then(|w| placement::poll_preemptible(w, cx));
+        match (put_out, polled) {
+            (Some(answer), Poll::Pending) => {
+                let mut guard = state.lock();
+                if matches!(guard.outcome, Some(HandedBackOutcome::Placed(_))) {
+                    let old = guard.outcome.replace(HandedBackOutcome::PutOut(answer));
+                    drop(guard);
+                    drop((old, wait));
+                    Poll::Pending
+                } else {
+                    let outcome = guard.outcome.take();
+                    drop(guard);
+                    drop((outcome, wait));
+                    Poll::Ready(answer)
+                }
+            }
+            (Some(answer), Poll::Ready(response)) => {
+                let outcome = state.lock().outcome.take();
+                let provisional = matches!(outcome, Some(HandedBackOutcome::Placed(_)));
+                drop((outcome, wait));
+                Poll::Ready(if provisional { response } else { answer })
+            }
+            (None, Poll::Ready(mut response)) => {
+                let outcome = state.lock().outcome.take();
+                match (outcome, wait) {
+                    (None, Some(wait)) => placement::attach_preemptible(&mut response, wait),
+                    other => drop(other),
+                }
+                Poll::Ready(response)
+            }
+            (None, Poll::Pending) => {
+                if let Some(wait) = wait {
+                    state.lock().preemptible = Some(wait);
+                }
+                Poll::Pending
+            }
+        }
+    })
+    .await
 }
 
 async fn route_request<S>(mut route: S, req: Request<Body>) -> Response
@@ -5139,7 +5387,8 @@ mod tests {
         let site = "Router::route_typed_request";
         let select = || {
             let own = own_placer(&router);
-            let selected = router.select_worker_for_attempt(&attempt, own, UNKNOWN_MODEL_ID, None);
+            let selected =
+                router.select_worker_for_attempt(&attempt, own, UNKNOWN_MODEL_ID, None, false);
             let worker = router
                 .selected_or_refusal(site, UNKNOWN_MODEL_ID, UNKNOWN_MODEL_ID, None, selected)
                 .expect("the pool has a worker to give");

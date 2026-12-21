@@ -22,15 +22,15 @@ use crate::{
     },
     stages::{
         cost_terms::signal_named,
-        filters::{has_room_rule, HasCapacity, HasRoomRule, HasRoomSignals},
+        filters::{HasCapacity, HasRoomRule, HasRoomSignals},
         pickers::{BestWithTemperature, SampledBest},
         registry::{
             profile_sent, FilterFactory, Found, PickerFactory, SentSlot, StageBuild, StageKind,
         },
         scorers::{
-            with_load_report_age_limit, FewestSessions, LeastCost, LeastCostSignals,
-            LeastCostWithDispatches, LeastRequests, ResidentWork, SessionAffinity,
-            DEFAULT_KV_PRESSURE_WEIGHT, DEFAULT_MEAN_PREFILL_TOKENS, DEFAULT_THROUGHPUT,
+            FewestSessions, LeastCost, LeastCostSignals, LeastCostWithDispatches, LeastRequests,
+            ResidentWork, SessionAffinity, DEFAULT_KV_PRESSURE_WEIGHT, DEFAULT_MEAN_PREFILL_TOKENS,
+            DEFAULT_THROUGHPUT,
         },
     },
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
@@ -137,7 +137,6 @@ fn least_cost_of(
     p: &LeastCostParams,
     signals: &[SignalColumn],
     sent: impl FnOnce() -> Arc<DispatchCredit>,
-    max_age_ms: Option<u64>,
     at: &At,
 ) -> Result<Box<dyn Scorer>, SpecError> {
     const COST_RANGE: &str = "a finite number from 0 to 1e15";
@@ -199,16 +198,15 @@ fn least_cost_of(
         ));
     }
     Ok(if !signal_terms.is_empty() {
-        let scorer = LeastCostSignals::new(
+        built_scorer(LeastCostSignals::new(
             scorer,
             reads_sent.then(sent),
             signal_terms.into_boxed_slice(),
-        );
-        with_load_report_age_limit(scorer, max_age_ms)
+        ))
     } else if reads_sent {
-        with_load_report_age_limit(LeastCostWithDispatches::new(scorer, sent()), max_age_ms)
+        built_scorer(LeastCostWithDispatches::new(scorer, sent()))
     } else {
-        with_load_report_age_limit(scorer, max_age_ms)
+        built_scorer(scorer)
     })
 }
 
@@ -340,17 +338,13 @@ fn scorer_of(
     sent: impl FnOnce() -> Arc<DispatchCredit>,
     at: &At,
 ) -> Result<Box<dyn Scorer>, SpecError> {
-    let max_age = from.reports.max_age_ms();
     Ok(match stage {
-        ScoreStage::LeastLoad(p) => with_load_report_age_limit(
-            LeastLoad::of_profile(
-                p.kv_pressure_weight.unwrap_or(DEFAULT_KV_PRESSURE_WEIGHT),
-                p.mean_prefill_tokens.unwrap_or(DEFAULT_MEAN_PREFILL_TOKENS),
-                p.default_throughput.unwrap_or(DEFAULT_THROUGHPUT),
-                sent(),
-            ),
-            max_age,
-        ),
+        ScoreStage::LeastLoad(p) => built_scorer(LeastLoad::of_profile(
+            p.kv_pressure_weight.unwrap_or(DEFAULT_KV_PRESSURE_WEIGHT),
+            p.mean_prefill_tokens.unwrap_or(DEFAULT_MEAN_PREFILL_TOKENS),
+            p.default_throughput.unwrap_or(DEFAULT_THROUGHPUT),
+            sent(),
+        )),
         ScoreStage::LeastRequests(_) => built_scorer(LeastRequests),
         ScoreStage::FewestSessions(_) => built_scorer(FewestSessions),
         ScoreStage::SessionAffinity(_) => built_scorer(SessionAffinity),
@@ -365,21 +359,13 @@ fn scorer_of(
             let above = |written: Option<f32>| written.is_some_and(|value| value > 0.0);
             let timed = p.accounting_time() != 0;
             if above(p.decay) || above(p.temperature) || timed {
-                with_load_report_age_limit(
-                    PrefixAffinity::tempered(p, gates).with_backend_queue(backend_queue),
-                    max_age,
-                )
+                built_scorer(PrefixAffinity::tempered(p, gates).with_backend_queue(backend_queue))
             } else {
-                with_load_report_age_limit(
-                    PrefixAffinity::new(p, gates).with_backend_queue(backend_queue),
-                    max_age,
-                )
+                built_scorer(PrefixAffinity::new(p, gates).with_backend_queue(backend_queue))
             }
         }
         ScoreStage::KvPressure(_) => built_scorer(KvPressure),
-        ScoreStage::WarmupSlice(p) => {
-            with_load_report_age_limit(WarmupSlice::new(p, gates), max_age)
-        }
+        ScoreStage::WarmupSlice(p) => built_scorer(WarmupSlice::new(p, gates)),
         ScoreStage::Bucket(p) => built_scorer(Bucket::new(p)),
         ScoreStage::ConsistentHash(p) => {
             let ring = ConsistentHash::new(p.bounded_load.as_ref());
@@ -388,10 +374,8 @@ fn scorer_of(
                 None => ring,
             })
         }
-        ScoreStage::ResidentWork(p) => {
-            with_load_report_age_limit(ResidentWork::new(p.request_tokens), max_age)
-        }
-        ScoreStage::LeastCost(p) => least_cost_of(p, from.signals, sent, max_age, at)?,
+        ScoreStage::ResidentWork(p) => built_scorer(ResidentWork::new(p.request_tokens)),
+        ScoreStage::LeastCost(p) => least_cost_of(p, from.signals, sent, at)?,
     })
 }
 
@@ -409,16 +393,8 @@ fn picker_of(
                 mut params: serde_json::Map<String, serde_json::Value>,
                 sent: &mut SentSlot| {
         in_key_order(&mut params);
-        let picker = StageBuild::built(
-            &params,
-            settings,
-            sent,
-            from.reports,
-            from.signals,
-            build,
-            Picker::needs,
-        )
-        .map_err(|error| error.at(&path()))?;
+        let picker = StageBuild::built(&params, settings, sent, from.signals, build, Picker::needs)
+            .map_err(|error| error.at(&path()))?;
         let answers = picker.name();
         if answers != named {
             return Err(misnamed(path(), StageKind::Picker, named, answers));
@@ -578,16 +554,8 @@ fn filtered<'a>(
                 mut params: serde_json::Map<String, serde_json::Value>,
                 sent: &mut SentSlot| {
         in_key_order(&mut params);
-        let filter = StageBuild::built(
-            &params,
-            settings,
-            sent,
-            from.reports,
-            from.signals,
-            build,
-            Filter::needs,
-        )
-        .map_err(|error| error.at(&path()))?;
+        let filter = StageBuild::built(&params, settings, sent, from.signals, build, Filter::needs)
+            .map_err(|error| error.at(&path()))?;
         let answers = filter.name();
         if answers != name {
             return Err(misnamed(path(), StageKind::Filter, name, answers));
@@ -663,9 +631,7 @@ fn filter_of(
     at: &At,
 ) -> Result<Box<dyn Filter>, SpecError> {
     match stage {
-        FilterStage::HasRoom(p) => {
-            has_room_of(p, from.signals, sent, from.reports.max_age_ms(), at)
-        }
+        FilterStage::HasRoom(p) => has_room_of(p, from.signals, sent, at),
         FilterStage::HasCapacity(_) => Ok(Box::new(HasCapacity)),
     }
 }
@@ -696,7 +662,6 @@ fn has_room_of(
     p: &HasRoomParams,
     signals: &[SignalColumn],
     sent: impl FnOnce() -> Arc<DispatchCredit>,
-    max_age_ms: Option<u64>,
     at: &At,
 ) -> Result<Box<dyn Filter>, SpecError> {
     if let Some(Written(written)) = &p.capacity {
@@ -758,13 +723,12 @@ fn has_room_of(
         reads_sent.then(sent),
     );
     Ok(if signal_terms.is_empty() && capacity_signal.is_none() {
-        has_room_rule(rule, max_age_ms)
+        Box::new(rule)
     } else {
         Box::new(HasRoomSignals::new(
             rule,
             signal_terms.into_boxed_slice(),
             capacity_signal,
-            max_age_ms,
         ))
     })
 }
@@ -855,16 +819,9 @@ fn scored(
                 None => 1.0,
             };
             in_key_order(&mut params);
-            let scorer = StageBuild::built(
-                &params,
-                settings,
-                sent,
-                from.reports,
-                from.signals,
-                build,
-                Scorer::needs,
-            )
-            .map_err(|error| error.at(&at.0))?;
+            let scorer =
+                StageBuild::built(&params, settings, sent, from.signals, build, Scorer::needs)
+                    .map_err(|error| error.at(&at.0))?;
             let answers = scorer.name();
             if answers != name {
                 return Err(misnamed(at.0, StageKind::Scorer, name, answers));
@@ -935,7 +892,7 @@ pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
 
 type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
 
-/// The build reads only block size, boundaries, block-hash bound and report age limit, no header;
+/// The build reads only block size, boundaries and block-hash bound, no header;
 /// `AppliedSpec::keep_from` relies on that.
 pub(super) fn check_profile(
     name: &str,

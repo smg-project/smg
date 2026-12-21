@@ -1433,3 +1433,46 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         .to_string();
     assert!(err.contains("Invalid messages at 3:"), "{err}");
 }
+
+#[test]
+fn rstrip_control_on_native_renderer_forces_deferred_encoding() {
+    let mut alphabet: Vec<char> = ByteLevelPreTokenizer::alphabet().into_iter().collect();
+    alphabet.sort_unstable();
+    let mut vocab = Vocab::default();
+    for (id, ch) in alphabet.into_iter().enumerate() {
+        vocab.insert(ch.to_string(), id as u32);
+    }
+    let model = BPE::builder()
+        .vocab_and_merges(vocab, Merges::new())
+        .build()
+        .unwrap();
+    let mut tokenizer = HfTokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(
+        ByteLevelPreTokenizer::default().add_prefix_space(false),
+    ));
+    tokenizer.with_decoder(Some(ByteLevelDecoder::default()));
+    tokenizer
+        .add_special_tokens(SPECIAL.map(|token| AddedToken::from(token, true)))
+        .unwrap();
+    tokenizer
+        .add_tokens(ADDED.iter().map(|&token| {
+            let entry = AddedToken::from(token, false).normalized(true);
+            if token == "<｜User｜>" {
+                entry.rstrip(true)
+            } else {
+                entry
+            }
+        }))
+        .unwrap();
+    let mut tok = HuggingFaceTokenizer::from_tokenizer(tokenizer);
+    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled);
+    tok.profile = tok.renderer.profile();
+
+    let messages = [json!({"role": "user", "content": " hello"})];
+    let rendered = render(&tok, &messages);
+    assert!(
+        matches!(rendered.encoding, PromptEncoding::Deferred(_)),
+        "rstrip control on native renderer must force deferred encoding"
+    );
+    assert_eq!(ids_of(&tok, rendered), segment_ids(&tok, &messages));
+}

@@ -89,6 +89,8 @@ impl Line {
     }
 }
 
+const SPARE_RINGS_CAP: usize = 64;
+
 #[derive(Debug, Default)]
 pub(super) struct Rings {
     /// Each band's ring, by band and place (the count at which its tenant joined the ring's back):
@@ -97,6 +99,7 @@ pub(super) struct Rings {
     places: FxHashMap<(i32, u64), u64>,
     tenants: FxHashMap<u64, u64>,
     joined: u64,
+    oversized: bool,
 }
 
 impl Rings {
@@ -109,6 +112,19 @@ impl Rings {
         self.tenants.is_empty()
     }
 
+    pub(super) fn prepare_reuse(&mut self) -> bool {
+        let ok = !self.oversized
+            && self.tenants.is_empty()
+            && self.lines.is_empty()
+            && self.places.is_empty()
+            && self.places.capacity() <= SPARE_RINGS_CAP
+            && self.tenants.capacity() <= SPARE_RINGS_CAP;
+        if ok {
+            self.joined = 0;
+        }
+        ok
+    }
+
     pub(super) fn file(&mut self, band: i32, id: u64, tenant: u64) {
         let hash_map::Entry::Vacant(unfiled) = self.tenants.entry(id) else {
             return;
@@ -118,6 +134,9 @@ impl Rings {
             self.joined += 1;
             self.joined
         });
+        if self.tenants.capacity() > SPARE_RINGS_CAP || self.places.capacity() > SPARE_RINGS_CAP {
+            self.oversized = true;
+        }
         self.stand(band, place, id, tenant);
     }
 
@@ -205,7 +224,13 @@ impl Rings {
 
     fn lower(&mut self, band: i32, tenant: u64, stood: u64) -> u64 {
         match self.places.entry((band, tenant)) {
-            hash_map::Entry::Vacant(free) => *free.insert(stood),
+            hash_map::Entry::Vacant(free) => {
+                let place = *free.insert(stood);
+                if self.places.capacity() > SPARE_RINGS_CAP {
+                    self.oversized = true;
+                }
+                place
+            }
             hash_map::Entry::Occupied(mut held) => {
                 let at = *held.get();
                 if at <= stood {

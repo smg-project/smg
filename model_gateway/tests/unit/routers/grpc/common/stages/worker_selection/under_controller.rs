@@ -64,6 +64,7 @@ mod put_out;
 mod route_rules;
 mod tenant_band;
 mod ticket_order;
+mod unproven_list;
 
 const MODEL: &str = "sample-model";
 const WITHIN: Duration = Duration::from_secs(20);
@@ -792,35 +793,35 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
 }
 
 fn keyed_by_size(plan: &str) -> PolicySpec {
-    let (sides, pinned) = if plan == "single" {
-        (r#""profile":"ring""#.to_owned(), "")
+    let (sides_long, sides_short, pinned) = if plan == "single" {
+        (
+            r#""profile":"ring""#.to_owned(),
+            r#""profile":"turns""#.to_owned(),
+            "",
+        )
     } else {
         let encode = if plan == "epd" {
             r#""encode":"turns","#
         } else {
             ""
         };
-        let sides =
+        let long =
             format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"turns","decode":"ring"}}"#);
-        (sides, r#","sides":["decode"]"#)
+        let short =
+            format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"turns","decode":"turns"}}"#);
+        (long, short, r#","sides":["decode"]"#)
     };
-    let binding = |size: &str, rule: &str| {
-        format!(r#"{{"match":{{"model":"*"{size}}},{sides},"sessions":"{rule}"}}"#)
-    };
-    let rule =
-        |header: &str| format!(r#"{{"sticky_header":"{header}","inflight_cap":65535{pinned}}}"#);
+    let rule = format!(r#"{{"inflight_cap":65535{pinned}}}"#);
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{{"headers":["x-talk","x-chat"]}},
+            "view":{{"headers":["x-talk","x-chat"],"routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
             "profiles":{{
                 "turns":{{"filter":["healthy"],"pick":"round-robin"}},
                 "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
-            "sessions":{{"talk":{talk},"chat":{chat}}},
-            "bindings":[{long},{short}]}}"#,
-        talk = rule("x-talk"),
-        chat = rule("x-chat"),
-        long = binding(r#","prompt_tokens":{"min":1024}"#, "talk"),
-        short = binding("", "chat"),
+            "sessions":{{"talk":{rule}}},
+            "bindings":[
+                {{"match":{{"model":"*","prompt_tokens":{{"min":1024}}}},{sides_long},"sessions":"talk"}},
+                {{"match":{{"model":"*"}},{sides_short}}}]}}"#,
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -852,22 +853,20 @@ async fn a_controller_decodes_an_encode_request_by_the_key_of_its_own_binding() 
 
     let long = vec![7_u32; 1024];
     let short = [7_u32; 8];
-    let rows = [
-        (&long[..], "x-talk", "x-chat"),
-        (&short[..], "x-chat", "x-talk"),
-    ];
-    for (tokens, own, other) in rows {
-        for (kept, varied) in [(own, other), (other, own)] {
-            let mut decodes = BTreeSet::new();
-            for n in 0..16 {
-                let stated = stating(kept, varied, n);
-                let selected = the_controller_places_sized(&stage, tokens, Some(&stated)).await;
-                assert_eq!(selected.placed, (1, 0), "one ask, the controller's");
-                decodes.insert(selected.pair.1);
-            }
-            let row = format!("{} token ids, one value of {kept}", tokens.len());
-            assert_eq!(decodes.len() == 1, kept == own, "{row}: {decodes:?}");
+    for (tokens, kept, varied, one) in [
+        (&long[..], "x-talk", "x-chat", true),
+        (&long[..], "x-chat", "x-talk", false),
+        (&short[..], "x-talk", "x-chat", false),
+    ] {
+        let mut decodes = BTreeSet::new();
+        for n in 0..16 {
+            let stated = stating(kept, varied, n);
+            let selected = the_controller_places_sized(&stage, tokens, Some(&stated)).await;
+            assert_eq!(selected.placed, (1, 0), "one ask, the controller's");
+            decodes.insert(selected.pair.1);
         }
+        let row = format!("{} token ids, one value of {kept}", tokens.len());
+        assert_eq!(decodes.len() == 1, one, "{row}: {decodes:?}");
     }
     assert!(stands(&app), "the session stood throughout");
 
@@ -948,16 +947,18 @@ async fn a_request_is_placed_by_the_key_of_its_own_binding(mode: WorkerSelection
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let stage = WorkerSelectionStage::new(Arc::clone(workers), Arc::clone(policies), mode, None);
 
-    for (tokens, own, other) in [(1024, "x-talk", "x-chat"), (8, "x-chat", "x-talk")] {
-        for (kept, varied) in [(own, other), (other, own)] {
-            let mut keyed = BTreeSet::new();
-            for n in 0..16 {
-                let stated = stating(kept, varied, n);
-                keyed.insert(the_controller_places_keyed(&stage, &app, tokens, &stated).await);
-            }
-            let row = format!("{tokens} token ids, one value of {kept}");
-            assert_eq!(keyed.len() == 1, kept == own, "{row}: {keyed:?}");
+    for (tokens, kept, varied, one) in [
+        (1024, "x-talk", "x-chat", true),
+        (1024, "x-chat", "x-talk", false),
+        (8, "x-talk", "x-chat", false),
+    ] {
+        let mut keyed = BTreeSet::new();
+        for n in 0..16 {
+            let stated = stating(kept, varied, n);
+            keyed.insert(the_controller_places_keyed(&stage, &app, tokens, &stated).await);
         }
+        let row = format!("{tokens} token ids, one value of {kept}");
+        assert_eq!(keyed.len() == 1, one, "{row}: {keyed:?}");
     }
     assert!(stands(&app), "the session stood throughout");
 
@@ -2050,9 +2051,9 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_encode_modes_pa
 fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{{"headers":["{SESSION_HEADER}"]}},
+            "view":{{"headers":["{SESSION_HEADER}"],"routing_key":{{"sources":[{{"header":"{SESSION_HEADER}"}}]}}}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
-            "sessions":{{"sticky":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
+            "sessions":{{"sticky":{{"inflight_cap":65535,
                                     "rule_placed":"untold","sides":["decode"]}}}},
             "admissions":{{"batch":{{
                 "load_limits":{{

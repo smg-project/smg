@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
@@ -79,7 +80,7 @@ impl LoadLimits {
         }
     }
 
-    fn before_count(&self) -> bool {
+    pub(crate) fn before_count(&self) -> bool {
         self.hold.follows() && self.latch.load(Relaxed) & BEFORE_COUNT != 0
     }
 
@@ -100,10 +101,16 @@ impl LoadLimits {
     /// Says whether a ticket of the admission waits for the model: the
     /// word a request of a held band reads first ([`Self::open`]).
     pub(crate) fn waits(&self, any: bool) {
-        if any {
-            self.latch.fetch_or(WAITS, SeqCst);
+        let was = if any {
+            self.latch.fetch_or(WAITS, SeqCst)
         } else {
-            self.latch.fetch_and(!WAITS, SeqCst);
+            self.latch.fetch_and(!WAITS, SeqCst)
+        };
+        if self.takes_ends
+            && ((was & WAITS != 0) != any)
+            && self.pools.iter().any(|p| p.sizing.is_some())
+        {
+            self.owes.1.fetch_add(if any { 1 } else { -1 }, SeqCst);
         }
     }
 
@@ -334,7 +341,7 @@ impl LoadLimits {
                 return true;
             }
             let (held, cap) = stated.read();
-            let added = rule.added_on(load);
+            let (held, added) = rule.live(load, turn, held, stated);
             let marks = rule.marks(&self.hold.entries, level, cap);
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
@@ -363,12 +370,15 @@ impl LoadLimits {
             if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
                 continue;
             }
-            let ((used, _), cap) = member.stated.get(at)?.read();
+            let turn = member.restating.load(SeqCst);
+            let stated = member.stated.get(at)?;
+            let (held, cap) = stated.read();
             if cap.is_infinite() {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
-            let load = used + rule.added_on(&member);
+            let ((used, _), added) = rule.live(&member, turn, held, stated);
+            let load = used + added;
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
             } else {
@@ -477,8 +487,8 @@ struct Booking {
     /// on that pool.
     on: [Option<Arc<Since>>; 2],
     part: Part,
-    /// The tokens of the part left to prefill, as the first pool's member
-    /// counts them: zero under load limits that read none.
+    /// The tokens of the part left to prefill, as the first pool's member counts them;
+    /// the whole prompt under unsized limits, so a later sized document counts the booking.
     left: i64,
     pools: u8,
     to_send: bool,
@@ -578,10 +588,31 @@ impl Booking {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn split_pool(&mut self, pool: u8) -> Self {
+        let (mut on, at) = ([None, None], usize::from(pool == DECODES));
+        let pools = self.pools & pool;
+        self.pools &= !pool;
+        on[at].clone_from(&self.on[at]);
+        let in_flight = self.in_flight.take_if(|_| pools & FIRST_POOL != 0);
+        Self {
+            on,
+            pools,
+            part: self.part,
+            left: self.left,
+            asked: false,
+            to_send: false,
+            in_flight,
+        }
+    }
+
     /// Only the original member can convert a booking. On a miss the caller counts
     /// the send on every current member, including a worker that rejoined.
+    #[inline(always)]
     fn sent(
         &mut self,
+        same_gen: bool,
         pool: u8,
         went: (WorkerId, u16),
         (part, held): (Part, Option<u32>),
@@ -605,16 +636,20 @@ impl Booking {
             return false;
         };
         let left = self.left_in(at);
-        let memberships = member.memberships(went);
+        let memberships = if same_gen {
+            member.memberships(went)
+        } else {
+            0
+        };
         if memberships == 0 {
             member.unpicked(self.part, left, release_in_flight);
             return false;
         }
+        member.went((self.part, left), (part, member.left_of(part, held)));
         if release_in_flight && member.load.live_worker.is_some() {
             member.load.add_unsent(-1);
             member.rejudged();
         }
-        member.went((self.part, left), (part, member.left_of(part, held)));
         if memberships > 1 {
             beside(member);
         }
@@ -736,6 +771,37 @@ impl Standing {
     }
 }
 
+pub(in crate::engine) type KeptBookings = Vec<(u64, Arc<Bookings>)>;
+
+/// Retained booking tables by generation, published whole so readers take no lock.
+/// Keeps holding documents' tables before their first booking and orphaned tables while
+/// records remain; `None` means no retained tables. Writer: `keep_bookings` under `telling`.
+#[derive(Debug, Default)]
+pub(crate) struct ActiveBookings {
+    documents: ArcSwapOption<KeptBookings>,
+}
+
+impl ActiveBookings {
+    pub(in crate::engine) fn load(&self) -> Guard<Option<Arc<KeptBookings>>> {
+        self.documents.load()
+    }
+
+    pub(in crate::engine) fn keep(&self, next: KeptBookings) {
+        self.documents
+            .store((!next.is_empty()).then(|| Arc::new(next)));
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(in crate::engine) fn of(&self, generation: u64) -> Option<Arc<Bookings>> {
+        #[cfg(test)]
+        tests::looked_up();
+        let kept = self.documents.load();
+        let mut rows = kept.as_deref()?.iter().rev();
+        rows.find_map(|(g, t)| (*g == generation).then(|| Arc::clone(t)))
+    }
+}
+
 /// Allocates `Arc<Bookings>` lazily so spec validation adds no allocation.
 #[derive(Debug, Default)]
 pub(super) struct LazyBookings(OnceLock<Arc<Bookings>>);
@@ -833,7 +899,10 @@ impl Admitted {
 
     /// Both ends inclusive; `None` where no admission keeps one.
     pub(crate) fn held_bands(&self) -> Option<(i32, i32)> {
-        let holding = self.admissions.iter().filter(|of| of.hold.keeps());
+        let holding = self
+            .admissions
+            .iter()
+            .filter(|of| of.bands.0 <= of.bands.1 && of.hold.keeps());
         let bands = holding.map(|of| of.bands);
         bands.reduce(|(least, most), (low, high)| (least.min(low), most.max(high)))
     }
@@ -868,7 +937,7 @@ impl Admitted {
         let left = if load_limits.sized() {
             i64::from(Left(part).whole().uncached)
         } else {
-            0
+            i64::from(part.tokens)
         };
         let mut booking = Booking {
             on: [None, None],
@@ -915,25 +984,34 @@ impl Admitted {
     /// its worker.
     pub(crate) fn sent_booked(
         &self,
-        key: Key,
-        pool: u8,
+        (generation, key): BookingKey,
+        (pool, keep): (u8, bool),
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
     ) -> bool {
-        let mut kept = self.bookings.of(key).lock();
+        if pool == 0 {
+            return false;
+        }
+        let same = generation == self.generation;
+        let other = (!same).then(|| self.active.get()?.of(generation)).flatten();
+        let own = same.then(|| self.bookings.get().map(Arc::as_ref)).flatten();
+        let Some(table) = own.or(other.as_deref()) else {
+            return false;
+        };
+        let mut kept = table.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return false;
         };
         let booking = record.get_mut();
-        booking.asked = false;
+        booking.asked = keep;
         let beside = |member: &Arc<Since>| self.sent_beside(went, sent.0, sent.1, member);
-        if booking.pools & !pool == 0 {
-            let mut booking = record.remove();
-            drop(kept);
-            booking.sent(pool, went, sent, beside)
+        let mut booking = if booking.pools & !pool == 0 && !keep {
+            record.remove()
         } else {
-            booking.sent(pool, went, sent, beside)
-        }
+            booking.split_pool(pool)
+        };
+        drop(kept);
+        booking.sent(same, pool, went, sent, beside)
     }
 
     /// The decodes' part of the booking under `key` books on to its
@@ -1407,6 +1485,10 @@ impl Admitted {
         let guard = make_guard();
         let reopened = target.is_some_and(|worker| self.judge_in_flight(worker, None));
         (guard, None, reopened)
+    }
+
+    pub(crate) fn judge_in_flight_for(&self, worker: (WorkerId, u16)) -> bool {
+        self.judge_in_flight(worker, None)
     }
 
     /// Returns whether any stale-cross revalidation cleared an overload mark and owed a wake.

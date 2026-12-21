@@ -142,7 +142,6 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `block_size` | The fallback block size, in tokens. | Above zero. | Unset |
 | `boundaries` | Token positions that prefix keying uses. | Above zero, strictly ascending. | Empty |
 | `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 4096 |
-| `max_report_age_ms` | A limit on a load report's age, in milliseconds. | 1 to 3599999. | Unset |
 | `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
 | `runtimes` | The runtime families a stage may tell apart. | Up to 64 unique names. | Empty |
@@ -162,10 +161,15 @@ Some fields have rules of their own:
   Where the engine hashes the text itself, that window is four bytes for each token of the block size.
 
 - **`block_size` under a controller.**
-  Set it to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
-  With another size no block of a prompt matches the controller's index of cache events, for any stage.
+  Omitted, a gateway there hashes by the model's size as its controller told it last, or by 16 tokens.
+  Set, it wins: with another size than the workers' no block of a prompt matches the controller's index of cache events, for any stage.
 
-- **A `block_size` that is not a model's size of record.**
+- **Prefix rings with `block_size` omitted.**
+  Validation checks `prefix_tokens` and `boundaries` against 16.
+  Under a larger told size, a block-keyed ring with smaller `prefix_tokens` and reached boundaries yields zero blocks and scores every worker 0.
+  Setting `block_size` explicitly keeps those keys.
+
+- **A set `block_size` that is not a model's size of record.**
   The controller's leader writes one warning for each such model, with both sizes.
   That size is its workers' widest stored block, or their widest registration before one is stored.
   The check reads the spec whole, not each model's binding.
@@ -202,26 +206,6 @@ An applied spec can read fewer block hashes than `max_block_hashes`:
   A text request is hashed only where a stage reads text windows.
 
 - A host asks `AppliedSpec::block_hashes_read` with the request's kind before it hashes.
-
-### The age of a load report
-
-`max_report_age_ms` limits the age of a load report that these stages count.
-A report exactly at the limit still counts.
-For an older report, each takes its unreported path:
-
-- `least-load`, `resident-work` and `least-cost`
-- `has-room` with a rule
-- the load gates of `prefix-affinity` and `warmup-slice`
-
-Other readers follow their own rules:
-
-- A host-registered stage reads a report under the limit through `build.load_report_reader()`.
-
-- A host-registered stage that reads `row.load` itself sees the report at any age.
-
-- Load limits on `load.` metrics respect `max_report_age_ms`, while a standalone controller's worker thresholds can still reflect older reports.
-
-- Plugins interpret report age themselves.
 
 ## Index
 
@@ -473,10 +457,12 @@ The same holds under `auto` in a host that states no count of hosts.
 So requests that are picked and not yet sent stand on no worker's load, and `would-hold` reads low under a burst.
 [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
-At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its booking until its send, as under `enforce`.
+Under a scheduler, a `share` under 1 or `auto` with a host count keeps each passing request's booking until its send, as under `enforce`.
 An arrival sees earlier picks, but requests that arrive before any pick can pass together.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 The standalone service judges at the whole `share`, whatever the spec states: a controller judges each worker once for every gateway.
+
+An admission with no scheduler keeps no booking at any `share`: its sends count at the send, not at the pick.
 
 With `share` under 1 a gateway keeps to its part of each worker.
 A worker's load then reads what its report holds of others, and the gateway's own sends and picks divided by the share.
@@ -496,6 +482,8 @@ The host may pass one request across all its auto load limits if the required wo
 
 A missing running window leaves that worker unbounded under `load.max_running`.
 The host still waits for the count before passing a second request.
+Without a scheduler, `has-capacity` reads those send-reading roles as overloaded on attempt-0 first decisions once that pass is spent, including `PlaceRequest::asked_again`.
+Retries (`attempt` above zero) and a pair's decode decided again still read each worker's own load.
 The gauge `smg_policy_hosts_wait_seconds` tells how long a spec waited for that count.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
@@ -526,11 +514,11 @@ At the scheduler's cap of tickets the next request is shed under `admission`.
 A request's priority picks its queue in `scheduler.queues` and plays no part in the order within it.
 Each queue's `size` and `timeout_ms` set its cap and longest wait.
 A queue at its `size` sheds the same way, while the other queues still take tickets.
-A queue's `reserved_share` keeps that share of each worker's ceiling free of the bands under the queue.
-For such a band a worker is overloaded at the band's own mark, while a request of the queue's bands is still placed.
+A queue's `limit_percent` is the percent of each worker's ceiling under which a request of its bands passes.
+What the queue leaves over that part stays free for the bands above, and no queue states more than the queue above it.
 
 A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band.
-No reserve holds such a ticket back: it is judged by each worker's whole ceiling.
+Such a ticket is judged by each worker's whole ceiling, whatever its queue's `limit_percent`.
 
 A queue that ages may also state `order`.
 Under `first-fit` the earliest ticket in the queue that fits one worker's remaining capacity goes where the queue's first one does not.
@@ -597,7 +585,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # required when a limit counts sends
+    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:
@@ -607,7 +595,7 @@ admissions:                          # at most 16
         - priority:                  # one whole number; unset = the top queue, one at most
           size:                      # required; the most tickets of the queue's bands
           timeout_ms:                # required; the longest that a ticket of the queue waits
-          reserved_share: 0          # the share of each worker's ceiling that the bands under the queue leave free
+          limit_percent: 100         # the percent of each worker's ceiling the queue's bands may fill
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
           can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
@@ -620,7 +608,7 @@ admissions:                          # at most 16
 | Field | What it holds | Default |
 |---|---|---|
 | `load_limits` | Up to six load limits across all roles. | None |
-| `scheduler` | Queues for limits that count sends. | Required exactly when a load limit names a `sent.` metric |
+| `scheduler` | Queues for limits that count sends. | None (optional; requires a `sent.` metric for each non-`encode` role under `load_limits`) |
 | `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -694,7 +682,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 | `priority` | The queue's priority, a signed 32-bit integer. The reader refuses a range here. | Unset: the top queue, holding every priority above the others (one queue at most) |
 | `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
-| `reserved_share` | The share of each worker's ceiling that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
+| `limit_percent` | The percent of each worker's ceiling under which those bands' requests pass, but for a starved ticket: a whole number, 1 to 100, at most that of the queue above. | `100` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower queue out. `true` only over a queue that writes a `preemptible` other than `never`. | `false` |
@@ -714,7 +702,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - With only reports or signals, leave out `scheduler`.
 
-- A `load.` metric reads the latest record at any age unless you set `view.max_report_age_ms`.
+- A `load.` metric reads the latest record at any age.
   A load limit that reads a signal needs that signal's `max_age_ms`.
 
 - A load limit whose `limit` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
@@ -722,7 +710,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 - An admission states `load_limits`, `rate_limits` or both.
   One that is on with neither is refused.
 
-- A scheduler requires at least one limit with a `sent.` metric, and such a limit requires a scheduler.
+- Load limits may stand without a scheduler.
+  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric.
 
 - Six words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.
@@ -752,14 +741,16 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under a controller a queue's `size` is the fleet's, as the scheduler's cap is.
   Where its controller gives no answer, a gateway bounds its own tickets by each queue's `size` too.
 
-- An example of a reserve: a worker's ceiling is 10, and the queue above a band reserves a share of 0.2.
-  For that band the worker is overloaded from a load of 8 on, and the last 2 stay free for the bands above.
+- An example of `limit_percent`: a worker's ceiling is 10, and the lower queue writes `limit_percent: 80`.
+  For that queue's bands the worker is overloaded from a load of 8 on, and the last 2 stay free for the bands above.
 
-- A band's mark on a worker is the worker's ceiling, less the `reserved_share` of every queue above the band.
-  A worker is overloaded for a band at that mark, and has capacity again at `reopen_at_percent` percent of it.
+- A band's mark on a worker is its queue's `limit_percent` of the worker's ceiling.
+  A worker is overloaded for a band at that mark, and reopens at `reopen_at_percent` percent of it.
+  Under `count-only` a request with no worker under its mark is placed and counted `would-hold`.
 
-- The `reserved_share` of a scheduler's queues sum under 1, so the lowest band keeps a part of every worker's ceiling.
-  Under `count-only` a request that finds no worker with capacity for its band is placed and counted `would-hold`.
+- No queue states a higher `limit_percent` than the queue above it: the same percent is taken.
+  A queue that leaves the word out states 100, so it is refused under a queue that states less.
+  The highest queue may state less than 100, and so may a scheduler's one queue.
 
 - An idle worker has capacity for every band.
   A request may pass on arrival even when its size exceeds its band's mark.
@@ -780,7 +771,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
 - A starved ticket uses each worker's whole ceiling.
-  It skips both the `reserved_share` of higher queues and the size check of `first-fit` or `best-fit`.
+  It skips both its queue's `limit_percent` and the size check of `first-fit` or `best-fit`.
 
 - A queue that states no threshold does not age.
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.
@@ -879,7 +870,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - So a queue that says `can_preempt` beside such a load limit states a `timeout_ms` over its host's report interval and a second.
 
 - A report sampled ahead of that request's send and told behind its end holds the room too, under any load limit.
-  A worker that reports no more holds it until its report grows stale.
+  A worker that reports no more holds it for as long as the load limit counts it.
 
 - A ticket looks once, at its filing.
   A request that gives up and asks again before the room went on can put a second request out.
@@ -950,8 +941,6 @@ The specs below write only the words that they need, and each word left out read
 
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -986,8 +975,6 @@ Here the scheduler also asks to hold requests, so the stock catalog refuses its 
 <!-- refused -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -1335,7 +1322,7 @@ It reads the frame's block hashes in its own index of cache events, over its own
 - It refuses a key by `view.routing_key` where the spec names the block, and by the binding's `sessions` where it does not.
 
 - A block is of the size the frame states, which is its gateway's.
-  Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16.
+  With `view.block_size` unset, a gateway uses the size its controller told last, else 16; an explicit `view.block_size` wins.
   With another size no block matches the controller's index, and the estimate is the whole prompt.
 
 - A gateway that decides a request itself, where no answer comes in time, estimates it by its own index.
@@ -1916,8 +1903,6 @@ Among what sends it elsewhere: the rule's cap (`inflight_cap`), a filter that re
 
 | `sessions.<name>` field | Default | Meaning |
 |---|---|---|
-| `sticky_header` | Required without `view.routing_key` | A header that holds the key. It must be listed in `view.headers`. |
-| `headers` | Empty: the sticky header alone | The headers looked up in order. A list that is not empty contains the sticky header. Each name is unique and listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time picks its worker. |
 | `ttl_s` | 14400 | Seconds an idle key stays pinned. Above zero. 4294967295 means no expiry. |
 | `sweep_s` | 120 | Seconds between sweeps of idle keys. Above zero. With a finite `ttl_s` the sweep is finite too. |
@@ -2094,7 +2079,6 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   The request that was issued the id bears no such header: a stage that reads that header in the view sees none on it.
 
 - The id comes back under the first header the binding reads a session's key from that takes 32 bytes.
-  A rule's own headers take them.
 
 - The target's header takes none where the key reads it too: its value names a worker.
   A rule is refused where no header of the key takes the id.
@@ -2146,6 +2130,9 @@ A host that issues none refuses a spec whose binding names a rule that issues id
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   chat:
     filter: [healthy, not-overloaded, not-tried]
@@ -2153,7 +2140,6 @@ profiles:
     pick: best
 sessions:
   sticky:
-    sticky_header: x-session-id
     issue_session_id: true
 bindings:
   - match: { model: "*" }
@@ -2380,12 +2366,10 @@ bindings:
 
 **A spec names its sources once.**
 
-- With `view.routing_key`, a sessions rule names neither `sticky_header` nor `headers`: a name there is refused.
-  The rule pins the key that the block reads.
+- A sessions rule names no key: `sticky_header` and `headers` are refused and point to `view.routing_key.sources`.
+  The rule pins the key that `view.routing_key` reads, and a binding that names a sessions rule requires `view.routing_key`.
 
-- Without it, a rule's own headers are the sources of its binding's requests.
-
-- A binding with no rule, in a spec with no `view.routing_key`, gives its requests no key.
+- A spec with no `view.routing_key` gives its requests no key.
   A `consistent-hash` scorer with no `prefix_tokens` scores every worker 0 for such a request.
 
 - A spec where such a binding names a profile of such a scorer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
@@ -2811,7 +2795,7 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
   A canary decides for its own binding alone.
 
 - A canary by `percent` draws a keyed request by its key there, read off the binding that takes the request.
-  The key comes of the spec's `view.routing_key`, or of that binding's `sessions` rule's own headers.
+  The key comes from the spec's `view.routing_key`.
   So a session stays on one side.
 
 - A request that carries no key is drawn by its decision's seed.
@@ -3203,7 +3187,6 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. | A larger amount, or `count-only`. |
-| `admissions.NAME.rate_limits[N].tenants` | Any entry, in an admission that is on, under the standalone controller. | Tenant ids listed in `tenants`, each overriding one amount of the limit at least. |
 | `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
 | `tenants` | A `priority` or a `max_priority`: under a named id where the host states no tenant, and under any id in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |

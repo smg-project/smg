@@ -22,6 +22,7 @@ use tokio::sync::{
 use tracing::{error, info, warn};
 
 use super::{
+    frame_block_sizes::{FrameBlockSizes, SharedSaid},
     frame_decision::{
         self,
         filing::{self, DecodeUnissued},
@@ -434,6 +435,7 @@ struct Mark {
 struct Shared {
     mark: Mark,
     samples: OnceLock<Box<[Mutex<Samples>]>>,
+    block_sizes: SharedSaid,
 }
 
 type Answered = Result<(u64, Decision, Option<wire::Leased>), Reason>;
@@ -547,6 +549,7 @@ impl DecisionSlots {
                     reads: reads.clone(),
                     frames: FrameBuffers::default(),
                     loads: FrameLoads::of(reads.loads.clone()),
+                    block_sizes: FrameBlockSizes::of(reads.objects.kv_tables()),
                     sample_count: SampleCount::default(),
                     faulted: false,
                     caught: false,
@@ -645,6 +648,7 @@ struct Deciding {
     reads: Reads,
     frames: FrameBuffers,
     loads: FrameLoads,
+    block_sizes: FrameBlockSizes,
     sample_count: SampleCount,
     faulted: bool,
     caught: bool,
@@ -1066,7 +1070,7 @@ impl Deciding {
             }
             Err(busy)
         };
-        store.deciding(|world| {
+        let answered = store.deciding(|world| {
             if world.samples_decisions() {
                 self.shared.sampled(
                     (self.index, store.decision_slots()),
@@ -1078,7 +1082,18 @@ impl Deciding {
             } else {
                 order(world)
             }
-        })
+        })?;
+        let stated = request.token_block_size();
+        if stated != 0 {
+            let (first, second) = self.frames.index_models(request.model());
+            self.block_sizes
+                .check(first, stated, &self.shared.block_sizes);
+            if let Some(second) = second {
+                self.block_sizes
+                    .check(second, stated, &self.shared.block_sizes);
+            }
+        }
+        Ok(answered)
     }
 }
 

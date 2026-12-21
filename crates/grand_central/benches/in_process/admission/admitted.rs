@@ -112,8 +112,9 @@ pub(super) fn fits(run: &Run) {
         "--admission enforced-issue, -turn, -stopped, -reach and -full: a single request's cell, one caller, --entry place; enforced-mix and enforced-queue: such a cell and entry, under --seconds"
     );
     assert!(
-        run.ticketed != Ticketed::Full || (run.order.is_none() && !run.bands && run.reserve == 0),
-        "--admission enforced-full: its one queue of the requests' band is the bench's own: no --order, --bands or --reserve"
+        run.ticketed != Ticketed::Full
+            || (run.order.is_none() && !run.bands && run.own_ceiling == 0),
+        "--admission enforced-full: its one queue of the requests' band is the bench's own: no --order, --bands or --own-ceiling"
     );
     assert!(
         !run.ticketed.by_many() || run.limit.is_none(),
@@ -185,12 +186,12 @@ pub(super) fn fits(run: &Run) {
         "--sizes: room for fewer of the largest prompt than the callers hold of the mean one: with more, most requests would pass"
     );
     assert!(
-        sizes == 0 || run.reserve == 0,
-        "--sizes: beside no --reserve: a band's share of room for one would not hold the largest prompt"
+        sizes == 0 || run.own_ceiling == 0,
+        "--sizes: beside no --own-ceiling: a band's part of the room for one would not hold the largest prompt"
     );
     assert!(
-        run.reserve == 0 || run.admission == Some(true),
-        "--reserve: an admission that holds the requests' band"
+        run.own_ceiling == 0 || run.admission == Some(true),
+        "--own-ceiling: an admission that holds the requests' band"
     );
 }
 
@@ -357,7 +358,7 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
         8 + standing(run)
     };
     let most = if held {
-        i32::from(run.reserve == 1)
+        i32::from(run.own_ceiling == 1)
     } else {
         -1
     };
@@ -388,12 +389,21 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
     if run.ticketed == Ticketed::Full {
         own.push((0, format!(r#""size":{FULL},"timeout_ms":{LONGEST_MS}"#)));
     }
-    let reserving = format!(r#""size":{waiting},"timeout_ms":1000,"reserved_share":0.25"#);
-    match run.reserve {
-        1 => own.push((1, reserving)),
-        2 => own.push((-1, reserving)),
+    let beside = format!(r#""size":{waiting},"timeout_ms":1000"#);
+    match run.own_ceiling {
+        1 => own.push((1, beside)),
+        2 => own.push((-1, beside)),
         _ => {}
     }
+    let lowered = match run.own_ceiling {
+        1 => Some(0),
+        2 => Some(-1),
+        _ => None,
+    };
+    let percent = |last: i32| match lowered {
+        Some(top) if last <= top => r#","limit_percent":75"#,
+        _ => "",
+    };
     let right = super::waited::queue(run, waiting);
     let puts_out = right.is_some();
     own.extend(right.map(|words| (0, words)));
@@ -408,18 +418,20 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
         } else {
             ""
         };
-        format!(r#"{{"priority":{last},"size":{waiting},"timeout_ms":1000{reach}}}"#)
+        let percent = percent(last);
+        format!(r#"{{"priority":{last},"size":{waiting},"timeout_ms":1000{percent}{reach}}}"#)
     };
     let mut queues = Vec::new();
     let mut least = None;
-    let needs = |words: &String| words.contains("reserved_share") || words.contains("can_preempt");
-    let lower = run.queues == 0 || own.first().is_some_and(|(_, words)| needs(words));
+    let needs = |(band, words): &(i32, String)| *band > 0 || words.contains("can_preempt");
+    let lower = run.queues == 0 || own.first().is_some_and(needs);
     for (band, words) in &own {
         let under = least.is_some() || lower;
         if under && least.is_none_or(|least| least < *band) {
             queues.push((band - 1, stretch(band - 1)));
         }
-        queues.push((*band, format!(r#"{{"priority":{band},{words}}}"#)));
+        let percent = percent(*band);
+        queues.push((*band, format!(r#"{{"priority":{band},{words}{percent}}}"#)));
         least = Some(band + 1);
     }
     if least.is_none_or(|least| least <= most) {
@@ -468,7 +480,6 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
     let binding = &document.bindings[own];
     let mut written = Vec::new();
-    let mut gated = false;
     if let Some(held) = run.admission {
         let plan = binding.plan.unwrap_or_default();
         let pools: &[&str] = if plan == PlanName::Single {
@@ -499,8 +510,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         let mut load_limits: Vec<_> = pools.iter().map(load_limit).collect();
         let load_limited = !run.elsewhere || run.elsewhere_encoders;
-        gated = plan == PlanName::Epd && load_limited;
-        if gated {
+        if plan == PlanName::Epd && load_limited {
             let encode = r#""encode":[{"limit":1e9,"metrics":[{"name":"load.queued"}]}]"#;
             load_limits.push(encode.to_owned());
         }
@@ -508,6 +518,18 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             written.push(r#""share":0.5"#.to_owned());
         }
         let (queues, cap) = scheduler_queues(run, held);
+        if let Some(highest) = queues
+            .iter()
+            .map(|(priority, _)| *priority)
+            .max()
+            .filter(|&highest| highest > 0)
+        {
+            document
+                .tenants
+                .entry("*".to_owned())
+                .or_default()
+                .max_priority = Some(highest);
+        }
         let mode = if run.enforced {
             r#""mode":"enforce","#
         } else {
@@ -609,9 +631,6 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let limited = format!("{{{limits}}}");
         let limited = serde_json::from_str(&limited).expect("an admission");
         document.admissions.insert("limited".to_owned(), limited);
-    }
-    if gated {
-        document.view.max_report_age_ms.get_or_insert(3_599_999);
     }
 }
 
@@ -899,10 +918,10 @@ pub(super) fn word(run: &Run) -> String {
         (true, false, false) => " bands=1",
         (false, ..) => "",
     };
-    let reserve = match run.reserve {
+    let own_ceiling = match run.own_ceiling {
         0 => "",
-        1 => " reserve=1",
-        _ => " reserve=2",
+        1 => " own-ceiling=1",
+        _ => " own-ceiling=2",
     };
     let load_limit = match (run.admission, line(run)) {
         (Some(_), Term::Tokens) => " load limit=tokens",
@@ -965,6 +984,6 @@ pub(super) fn word(run: &Run) -> String {
         (_, listed) => format!(" listed_tenants={listed} limit_named={}", run.limit_named),
     };
     format!(
-        "{tenants}{admission}{room}{sizes}{bands}{order}{queues}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"
+        "{tenants}{admission}{room}{sizes}{bands}{order}{queues}{own_ceiling}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"
     )
 }

@@ -30,7 +30,7 @@ use self::{
 };
 use crate::{
     connection::engine::EngineConnector,
-    health::circuit_breaker::CircuitState,
+    health::{circuit_breaker::CircuitState, liveness},
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
         endpoint::Endpoint,
@@ -341,6 +341,12 @@ struct TransitionTestHooks {
     before_model_deindex: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     after_worker_leave: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    before_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    after_worker_insert: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
 }
 
 pub(crate) struct ProbeSnapshot {
@@ -1703,7 +1709,17 @@ impl<G: Generation> WorkerRegistry<G> {
 
         new_worker.publish_series();
 
-        old_worker.abort_background_tasks();
+        if !Arc::ptr_eq(&old_worker, &new_worker) {
+            old_worker.abort_background_tasks();
+        }
+        if *new_worker.connection_mode() == ConnectionMode::Http
+            || matches!(status_policy, ReplacementStatus::StartAnew { .. })
+            || new_worker.connection_mode() != old_worker.connection_mode()
+            || new_worker.metadata().spec.runtime_type != old_worker.metadata().spec.runtime_type
+            || new_worker.metadata().base_url() != old_worker.metadata().base_url()
+        {
+            liveness::retire_engine_stall(&new_worker, "worker replaced");
+        }
 
         let old_models: HashSet<String> = self.models_left_by(&old_worker).into_iter().collect();
 
@@ -1749,6 +1765,9 @@ impl<G: Generation> WorkerRegistry<G> {
         self.warn_on_sampling_defaults_divergence_for_worker(&new_worker);
 
         if old_worker.worker_type() != new_worker.worker_type() {
+            if *old_worker.worker_type() == WorkerType::Decode {
+                Metrics::clear_pd_admission_window(old_worker.as_ref(), true);
+            }
             if let Some(mut type_workers) = self.type_workers.get_mut(old_worker.worker_type()) {
                 type_workers.remove(worker_id);
             }
@@ -1756,6 +1775,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 .entry(*new_worker.worker_type())
                 .or_default()
                 .insert(worker_id.clone());
+        } else if *old_worker.worker_type() == WorkerType::Decode {
+            Metrics::carry_pd_admission_window_published(old_worker.as_ref(), new_worker.as_ref());
         }
 
         if old_worker.connection_mode() != new_worker.connection_mode() {
@@ -1835,6 +1856,34 @@ impl<G: Generation> WorkerRegistry<G> {
         F: FnOnce(&Arc<dyn Worker>) -> (T, Option<WorkerStatus>),
     {
         self.transition_under_lock(worker_id, Some(expected_revision), f)
+    }
+
+    /// Runs `f` under the worker's mutation lock only while `worker` is still the live object
+    /// registered at its URL, serializing against same-URL replacement and removal.
+    pub fn with_current_worker<R>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
+        let lock = self
+            .worker_mutation_locks
+            .entry(worker_id.clone())
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock();
+        match self.workers.get(&worker_id) {
+            Some(standing) if Arc::ptr_eq(standing.value(), worker) => {
+                drop(standing);
+                Some(f())
+            }
+            Some(_) => None,
+            None => {
+                drop(_guard);
+                self.forget_lock_of_missing(&worker_id, lock);
+                None
+            }
+        }
     }
 
     /// A caller whose target depends on the current status reads it in `f`, under the lock, never
@@ -2137,14 +2186,31 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Reserve (or retrieve) a stable UUID for a worker URL.
     pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+        // Under the fleet lock, so a removal mid-teardown cannot hand out the id it is unbinding.
+        let _update = self.lock_global_for_reservation();
         self.url_to_id.entry(url.to_string()).or_default().clone()
     }
 
     /// Drop the id [`Self::reserve_id_for_url`] reserved for `url` unless a worker registered under
     /// it.
     pub fn release_reservation(&self, url: &str) {
-        self.url_to_id
-            .remove_if(url, |_, id| !self.workers.contains_key(id));
+        // Read before the lock: an id bound while this call waits is a successor's, not ours.
+        if let Some(bound) = self.url_to_id.get(url).map(|id| id.clone()) {
+            self.release_reservation_if_id(url, &bound);
+        }
+    }
+
+    /// Drop `url`'s reservation only while it still maps to `worker_id` and no worker is live.
+    pub fn release_reservation_if_id(&self, url: &str, worker_id: &WorkerId) {
+        let _update = self.lock_global_for_reservation();
+        self.url_to_id.remove_if(url, |_, id| {
+            id == worker_id && !self.workers.contains_key(id)
+        });
+    }
+
+    #[cfg(not(test))]
+    fn lock_global_for_reservation(&self) -> MutexGuard<'_, FleetUpdate> {
+        self.global_routing_update.lock()
     }
 
     /// Remove a worker by ID and clean up every index entry.
@@ -2223,6 +2289,9 @@ impl<G: Generation> WorkerRegistry<G> {
             // Retire the URL's series while the URL still maps to this id, so a same-URL
             // registration cannot have its fresh series retired.
             Metrics::remove_worker_metrics(worker.url(), Arc::downgrade(&worker));
+            if *worker.worker_type() == WorkerType::Decode {
+                Metrics::clear_pd_admission_window(worker.as_ref(), false);
+            }
             self.pool_sizes.left(worker.as_ref());
             if !keep_reservation {
                 self.url_to_id
@@ -2438,14 +2507,20 @@ impl<G: Generation> WorkerRegistry<G> {
         if self.workers.contains_key(&worker_id) {
             return None;
         }
+        #[cfg(test)]
+        self.pause_at_hook(|h| &mut h.before_worker_insert);
 
         // Record origin before the worker becomes visible: a visible worker with no origin would be
         // treated as mesh-imported.
         self.worker_origins.insert(worker_id.clone(), origin);
+        // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
+        // builds then, and a still-retired address hands out no-op ones.
+        Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        #[cfg(test)]
+        self.pause_at_hook(|h| &mut h.after_worker_insert);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
 
-        Metrics::worker_registered(worker.url());
         worker.publish_series();
         worker.republish_state();
         self.pool_sizes.entered(worker.as_ref());

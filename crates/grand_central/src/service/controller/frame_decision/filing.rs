@@ -5,7 +5,7 @@ use tracing::error;
 use super::{
     super::{
         decision_slots::DecisionCall,
-        lease_words::{issued_later, issuing},
+        lease_words::{issued_later, issuing, WakeOwed},
         wire::Checked,
     },
     Booked, DecodeBooked, PairBooked,
@@ -133,6 +133,7 @@ pub(crate) fn issue(
     } else {
         filed_side(store, first.id, record.term)
     };
+    let _wake = booked.then(|| WakeOwed(world));
     let filed = listed.and_then(|()| {
         if session.is_none() {
             store.issue_decided(record, told)
@@ -306,19 +307,19 @@ pub(crate) fn issue_pair(
         }
         if lease.side == Side::Decode {
             if let Some(target) = lease_events::decode_target(decision) {
-                stages.decode_issued(lease, &target, || {
-                    objects.lists_rank(target.id, target.dp_rank)
-                });
+                let present = || objects.lists_rank(target.id, target.dp_rank);
                 if booked {
-                    // The counts of sends hold the decode from here, so its part of the booking
-                    // ends behind them: a load limit reads it twice for an instant, never in
-                    // neither.
+                    let key = (lease.generation, Key::Lease(lease.id.0));
+                    stages.decode_issued_booked(lease, &target, present, (key, false));
                     decode_taken(front, lease);
+                } else {
+                    stages.decode_issued(lease, &target, present);
                 }
             }
         }
         stages.on_decision_issued(lease, decision);
     };
+    let _wake = stages.ends_sends().then(|| WakeOwed(world));
     let words = (chosen.decode_placing.under_canary(), prefill_row);
     let filed = both.and_then(|()| store.issue_decided_pair(record, side, words, told));
     if filed.is_err() && keeps() {
@@ -399,9 +400,9 @@ pub(crate) fn issue_decode(
                 ..*lease
             };
             let counts = world.spec().engine();
-            counts.decode_issued(&issued, &target, || {
-                objects.lists_rank(target.id, target.dp_rank)
-            });
+            let key = (issued.generation, Key::Lease(issued.id.0));
+            let present = || objects.lists_rank(target.id, target.dp_rank);
+            counts.decode_issued_booked(&issued, &target, present, (key, false));
         }
         let Some(engine) = issuing(world, lease) else {
             return;
@@ -421,8 +422,9 @@ pub(crate) fn issue_decode(
             }
         }
     };
-    let issued = store.issue_decided_decode(taken.gateway, lease, side, taken.now, told);
     let stages = world.spec().engine();
+    let _wake = stages.ends_sends().then(|| WakeOwed(world));
+    let issued = store.issue_decided_decode(taken.gateway, lease, side, taken.now, told);
     // A count of sends took the side here where its stages hear of it, and there alone the
     // decodes' part ends behind it; a side its sessions rule keeps books on to its dispatch
     // ([`decode_taken`]).

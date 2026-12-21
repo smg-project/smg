@@ -14,8 +14,8 @@ use rustc_hash::FxBuildHasher;
 
 use super::{
     common::{
-        credit_size_row, ensure_tenant_row, intern_tenant, MatchResult, SizeMap, TenantHashBuilder,
-        TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        credit_size_row, ensure_root_rows, intern_tenant, MatchResult, SizeMap, TenantBitset,
+        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -251,6 +251,8 @@ struct Node {
     text: RwLock<NodeText>,
     tenant_last_access_time: TenantMap<u64>,
     parent: RwLock<Option<Weak<Node>>>,
+    /// Parent `Arc<Node>` address for lock-free stale-edge checks (compared only, never dereferenced).
+    parent_ptr: AtomicUsize,
     last_tenant: RwLock<Option<TenantKey>>,
     /// Hash of the root-to-node path set by a hashed insert ending here; `0` when none did.
     path_hash: AtomicU64,
@@ -307,11 +309,9 @@ impl Node {
 
 /// A split re-parents a node in the same `text` write section that truncates it, so walkers check
 /// this under their `text` read guard to reject a child seen through a stale edge.
+#[inline]
 fn node_parent_is(node: &NodeRef, parent: &NodeRef) -> bool {
-    node.parent
-        .read()
-        .as_ref()
-        .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(parent)))
+    node.parent_ptr.load(Ordering::Acquire) == Arc::as_ptr(parent) as usize
 }
 
 #[derive(Debug)]
@@ -324,6 +324,8 @@ pub struct Tree {
     clear_epoch: Arc<AtomicU64>,
     active_merges: Arc<AtomicUsize>,
     merge_epoch: Arc<AtomicU64>,
+    /// Slots whose root tenant and size rows are present.
+    root_tenants: TenantBitset,
 }
 
 // For the heap
@@ -468,6 +470,7 @@ impl Tree {
                     ROOT_SHARD_COUNT,
                 ),
                 parent: RwLock::new(None),
+                parent_ptr: AtomicUsize::new(0),
                 last_tenant: RwLock::new(None),
                 path_hash: AtomicU64::new(0),
             }),
@@ -480,6 +483,7 @@ impl Tree {
             clear_epoch: Arc::new(AtomicU64::new(0)),
             active_merges: Arc::new(AtomicUsize::new(0)),
             merge_epoch: Arc::new(AtomicU64::new(0)),
+            root_tenants: TenantBitset::new(),
         }
     }
 
@@ -615,8 +619,12 @@ impl Tree {
     fn insert_text_hashed(&self, text: &str, tenant: &str, naming: Naming) {
         let tenant_id = intern_tenant(tenant);
 
-        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
-        ensure_tenant_row(&self.tenant_char_count, &tenant_id);
+        ensure_root_rows(
+            &self.root_tenants,
+            &self.root.tenant_last_access_time,
+            &self.tenant_char_count,
+            &tenant_id,
+        );
 
         self.insert_from(text, None, tenant_id, naming);
     }
@@ -673,6 +681,7 @@ impl Tree {
                         text: RwLock::new(NodeText::new(remaining.to_string())),
                         tenant_last_access_time: new_tenant_map(),
                         parent: RwLock::new(Some(Arc::downgrade(&prev))),
+                        parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
                         last_tenant: RwLock::new(Some(TenantKey::clone(&tenant_id))),
                         path_hash: AtomicU64::new(0),
                     });
@@ -718,6 +727,7 @@ impl Tree {
                             text: RwLock::new(matched_text),
                             children: new_children_map(),
                             parent: RwLock::new(Some(Arc::downgrade(&prev))),
+                            parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
                             tenant_last_access_time: tenant_map,
                             last_tenant: RwLock::new(last_tenant),
                             path_hash: AtomicU64::new(0),
@@ -733,6 +743,9 @@ impl Tree {
                             .children
                             .insert(first_new_char, Arc::clone(&matched_node));
                         *matched_node.parent.write() = Some(Arc::downgrade(&new_node));
+                        matched_node
+                            .parent_ptr
+                            .store(Arc::as_ptr(&new_node) as usize, Ordering::Release);
                         *matched_node_text_write = contracted_text;
                         drop(matched_node_text_write);
 
@@ -969,6 +982,7 @@ impl Tree {
             (None, None) => &self.root,
         };
         let (match_tenant, match_slow) = self.resolve_tenant_readonly(match_curr);
+        let matched_key = TenantKey::clone(&match_tenant);
         let result = self.finish_match(
             match_curr,
             match_tenant,
@@ -980,10 +994,18 @@ impl Tree {
         let Some(tenant) = select(&result) else {
             return result;
         };
-        let tenant_id = intern_tenant(tenant);
+        let tenant_id = if matched_key.as_ref() == tenant {
+            matched_key
+        } else {
+            intern_tenant(tenant)
+        };
 
-        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
-        ensure_tenant_row(&self.tenant_char_count, &tenant_id);
+        ensure_root_rows(
+            &self.root_tenants,
+            &self.root.tenant_last_access_time,
+            &self.tenant_char_count,
+            &tenant_id,
+        );
 
         // Each attach is made under the parent's child entry after confirming it still names the
         // node, so it serializes with `detach_if_empty` and never credits a detached node.
@@ -1349,8 +1371,14 @@ impl Tree {
 
     /// Only where it reads zero: an insert may have counted since the purge read the count.
     fn drop_count_at_zero(&self, tenant_id: &TenantId) {
-        self.tenant_char_count
-            .remove_if(tenant_id, |_, count| *count == 0);
+        self.tenant_char_count.remove_if(tenant_id, |key, count| {
+            if *count == 0 {
+                self.root_tenants.remove(key.slot());
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn collect_tenant_nodes_pruned(
@@ -1452,7 +1480,17 @@ impl Tree {
     /// split cannot leave the count off by the prefix.
     fn remove_tenant_from_node(&self, node: &NodeRef, tenant_id: &TenantId) -> usize {
         let text = node.text.read();
-        if node.tenant_last_access_time.remove(tenant_id).is_none() {
+        let removed = if Arc::ptr_eq(node, &self.root) {
+            node.tenant_last_access_time
+                .remove_if(tenant_id.as_ref(), |key, _| {
+                    self.root_tenants.remove(key.slot());
+                    true
+                })
+                .is_some()
+        } else {
+            node.tenant_last_access_time.remove(tenant_id).is_some()
+        };
+        if !removed {
             return 0;
         }
         text.char_count() + self.weight_of(node)
@@ -1521,8 +1559,10 @@ impl Tree {
     fn clear_inner(&self, between_children_and_tenants: impl FnOnce()) {
         self.root.children.clear();
         between_children_and_tenants();
+        self.root_tenants.clear();
         self.root.tenant_last_access_time.clear();
         self.tenant_char_count.clear();
+        self.root_tenants.clear();
         self.total_char_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
         *self.root.text.write() = NodeText::new(String::new());
@@ -1703,8 +1743,7 @@ fn path_from_root_status(
             };
             (first_char, parent)
         };
-        // Lock order matches `insert_from`: `parent.children` read guard, then
-        // `current.text.read()`, then `current.parent.read()`.
+        // Lock order matches `insert_from`: `parent.children` read guard, then `current.text.read()`.
         let edge = parent
             .children
             .get(&first_char)
@@ -2131,6 +2170,7 @@ impl Tree {
                 text: RwLock::new(NodeText::empty()),
                 tenant_last_access_time: new_tenant_map(),
                 parent: RwLock::new(Some(Arc::downgrade(target))),
+                parent_ptr: AtomicUsize::new(Arc::as_ptr(target) as usize),
                 last_tenant: RwLock::new(None),
                 path_hash: AtomicU64::new(0),
             });
@@ -2232,6 +2272,7 @@ impl Tree {
                         text: RwLock::new(NodeText::empty()),
                         tenant_last_access_time: new_tenant_map(),
                         parent: RwLock::new(None),
+                        parent_ptr: AtomicUsize::new(0),
                         last_tenant: RwLock::new(None),
                         path_hash: AtomicU64::new(0),
                     });
@@ -2263,6 +2304,7 @@ impl Tree {
                         text: RwLock::new(split_text),
                         tenant_last_access_time: local_child.tenant_last_access_time.clone(),
                         parent: RwLock::new(Some(Arc::downgrade(local))),
+                        parent_ptr: AtomicUsize::new(Arc::as_ptr(local) as usize),
                         last_tenant: RwLock::new(local_child.last_tenant.read().clone()),
                         path_hash: AtomicU64::new(0),
                     });
@@ -2286,6 +2328,9 @@ impl Tree {
                     // guard never see the truncated edge as top-level.
                     let mut local_child_text_write = local_child.text.write();
                     *local_child.parent.write() = Some(Arc::downgrade(&split_node));
+                    local_child
+                        .parent_ptr
+                        .store(Arc::as_ptr(&split_node) as usize, Ordering::Release);
                     *local_child_text_write = local_remainder_text;
                     drop(local_child_text_write);
                     split_node
@@ -2405,6 +2450,7 @@ impl Tree {
             text: RwLock::new(text),
             tenant_last_access_time: node.tenant_last_access_time.clone(),
             parent: RwLock::new(parent.map(Arc::downgrade)),
+            parent_ptr: AtomicUsize::new(parent.map_or(0, |p| Arc::as_ptr(p) as usize)),
             last_tenant: RwLock::new(node.last_tenant.read().clone()),
             path_hash: AtomicU64::new(0),
         });

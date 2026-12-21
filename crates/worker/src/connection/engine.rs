@@ -254,6 +254,11 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
     /// the bound of the connect.
     async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String>;
 
+    /// Whether this connector is configured to dial `grpcs://` endpoints over TLS.
+    fn supports_tls(&self) -> bool {
+        false
+    }
+
     /// Asked at an HTTP worker's first load poll and kept for its life, `None` included; a late ask
     /// is dropped at the poll's deadline, so it must be safe to cancel.
     async fn http_load_source(

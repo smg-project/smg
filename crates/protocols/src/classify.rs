@@ -6,13 +6,13 @@
 //! Classification reuses the embedding backend - the scheduler returns logits as
 //! "embeddings", and the classify layer applies softmax + label mapping.
 
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use validator::Validate;
+use validator::{Validate, ValidationErrors};
 
 use super::{
     common::{routing_text_of_input, GenerationRequest, UsageInfo},
-    embedding::validate_input,
+    embedding::{impl_input_request_deserialize, input_validation_errors, validate_input},
     validated::Normalizable,
 };
 
@@ -23,7 +23,7 @@ use super::{
 /// the validated extractor answers a body outside it in the gateway's error
 /// envelope before any worker sees it.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, Validate, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ClassifyRequest {
     /// ID of the model to use
     pub model: String,
@@ -34,7 +34,6 @@ pub struct ClassifyRequest {
     /// - Token IDs: [1, 2, 3] (advanced usage)
     ///
     /// Nothing empty: the public API's shape rule, shared with the embeddings route.
-    #[validate(custom(function = "validate_input"))]
     pub input: Value,
 
     /// Optional user identifier
@@ -49,6 +48,35 @@ pub struct ClassifyRequest {
     /// Additional fields not explicitly defined above (e.g. engine-specific parameters)
     #[serde(flatten)]
     pub other: serde_json::Map<String, Value>,
+}
+
+impl_input_request_deserialize!(
+    ClassifyRequest,
+    "struct ClassifyRequest",
+    fast: [],
+    extra: [
+        (User, user, "user", String, 1 << 2),
+        (Rid, rid, "rid", String, 1 << 3),
+        (Priority, priority, "priority", i32, 1 << 4),
+    ],
+);
+
+impl Validate for ClassifyRequest {
+    #[inline]
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        if matches!(&self.input, Value::String(text) if !text.is_empty()) {
+            return Ok(());
+        }
+        validate_classify_request_slow(self)
+    }
+}
+
+#[inline(never)]
+fn validate_classify_request_slow(req: &ClassifyRequest) -> Result<(), ValidationErrors> {
+    match validate_input(&req.input) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(input_validation_errors(&req.input, err)),
+    }
 }
 
 impl Normalizable for ClassifyRequest {}
@@ -72,7 +100,7 @@ impl GenerationRequest for ClassifyRequest {
 }
 
 /// Single classification result
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ClassifyData {
     /// Index of this result (for batch requests)
     pub index: u32,
@@ -85,7 +113,7 @@ pub struct ClassifyData {
 }
 
 /// Classification response
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ClassifyResponse {
     /// Unique request ID (format: "classify-{uuid}")
     pub id: String,
@@ -99,6 +127,58 @@ pub struct ClassifyResponse {
     pub data: Vec<ClassifyData>,
     /// Token usage info
     pub usage: UsageInfo,
+}
+
+// Distinct `const SLOT` values give each `SerializeStruct::serialize_field` call
+// its own single-caller monomorphization, so LLVM inlines the field write;
+// keep each slot unique within this module.
+#[repr(transparent)]
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl Serialize for ClassifyData {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            index,
+            label,
+            probs,
+            num_classes,
+        } = self;
+        let mut state = serializer.serialize_struct("ClassifyData", 4)?;
+        state.serialize_field("index", &SerSlot::<0, u32>(index))?;
+        state.serialize_field("label", &SerSlot::<1, str>(label.as_str()))?;
+        state.serialize_field("probs", &SerSlot::<2, Vec<f32>>(probs))?;
+        state.serialize_field("num_classes", &SerSlot::<3, u32>(num_classes))?;
+        state.end()
+    }
+}
+
+impl Serialize for ClassifyResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            object,
+            created,
+            model,
+            data,
+            usage,
+        } = self;
+        let mut state = serializer.serialize_struct("ClassifyResponse", 6)?;
+        state.serialize_field("id", &SerSlot::<4, str>(id.as_str()))?;
+        state.serialize_field("object", &SerSlot::<5, str>(object.as_str()))?;
+        state.serialize_field("created", &SerSlot::<6, u64>(created))?;
+        state.serialize_field("model", &SerSlot::<7, str>(model.as_str()))?;
+        state.serialize_field("data", &SerSlot::<8, [ClassifyData]>(data.as_slice()))?;
+        state.serialize_field("usage", &SerSlot::<9, UsageInfo>(usage))?;
+        state.end()
+    }
 }
 
 impl ClassifyResponse {

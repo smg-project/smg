@@ -1,9 +1,20 @@
+use std::{cell::RefCell, collections::BTreeMap};
+
+use serde_json::json;
+
 use super::{
     super::pair::{
+        asked_again::{in_turn, Gate, Reads},
         rows::{partners, stated, Answer, SATURATED},
         turns::{by_size, turn_about, LONG, SHORT},
     },
     *,
+};
+use crate::{
+    document::spec::{Admission, BindingSpec, Match, PlanName, ProfileNames},
+    engine::{
+        framework::admission::booked::tests::booked as kept_bookings, in_process::pair::BUFFERS,
+    },
 };
 
 fn turning() -> &'static InProcess {
@@ -479,4 +490,365 @@ fn a_held_encode_requests_first_shed_and_wait_ask_its_rule_no_more() {
             assert_eq!(lent, held, "item: {item}, a cell lent");
         }
     }
+}
+
+#[test]
+fn a_nested_scored_encode_in_header_read_during_a_turnless_probe_keeps_its_scores() {
+    let mut scored =
+        PolicySpec::epd_presets("round_robin", "round_robin", "least_load").expect("presets");
+    for profile in scored.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    let least_load_decode = scored.profiles["decode"].clone();
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    for profile in document.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    document.view.headers.push("x".into());
+    document
+        .profiles
+        .insert("least_load_decode".into(), least_load_decode);
+    let nested_binding = BindingSpec {
+        matcher: Match {
+            model: "nested-scored".to_owned(),
+            ..Match::default()
+        },
+        plan: Some(PlanName::Epd),
+        profile: Some(ProfileNames::Sides(BTreeMap::from([
+            ("prefill".to_owned(), "prefill".to_owned()),
+            ("decode".to_owned(), "least_load_decode".to_owned()),
+            ("encode".to_owned(), "encode".to_owned()),
+        ]))),
+        ..document.bindings[0].clone()
+    };
+    document.bindings.insert(0, nested_binding);
+    let engine = hosted(engine_of(&document));
+    let outer = Three::of([2, 3, 1], |_, _| false);
+    let inner = Three::of([1, 4, 1], |_, _| false);
+    for worker in inner.workers[1].iter().take(3) {
+        for _ in 0..20 {
+            worker.increment_load();
+        }
+    }
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let prefills = [outer.id(0, 0), outer.id(0, 1)];
+    let within = RefCell::new(Vec::new());
+    for _ in 0..24 {
+        let checks = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            if !prefills.contains(&worker_id(worker)) {
+                return true;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() > 5
+        };
+        let fired = Cell::new(false);
+        let place_nested = || {
+            if fired.replace(true) {
+                return;
+            }
+            let mut lists = inner.lists((&[PLAIN], &[1]));
+            lists.pair.decode_places = Some(&[0, 1, 2, 3]);
+            let nested = PlaceRequest {
+                encode: Some(items),
+                ..PlaceRequest::of("nested-scored", WorkerLists::Encode(lists))
+            };
+            let placed = engine.place(&nested).expect("nested encode placement");
+            within.borrow_mut().push(inner.places(&placed).1);
+        };
+        let reads = Reads(&place_nested);
+        let lists = outer.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            headers: &reads,
+            admits: Some(&rule),
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        let _ = engine.place(&request).expect("outer encode placement");
+    }
+    let within = within.into_inner();
+    assert_eq!(
+        within,
+        vec![3; 24],
+        "nested scored encode decodes: {within:?}"
+    );
+}
+
+#[test]
+fn a_nested_round_robin_encode_in_header_read_keeps_its_turn_and_outer_turnless_probe() {
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    for profile in document.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    document.view.headers.push("x".into());
+    let engine = hosted(engine_of(&document));
+    let outer = Three::of([2, 3, 1], |_, _| false);
+    let inner = Three::of([1, 4, 1], |_, _| false);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let prefills = [outer.id(0, 0), outer.id(0, 1)];
+    let rejected_decode = outer.id(1, 2);
+    let unrestricted = || {
+        let lists = outer.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        outer
+            .places(&engine.place(&request).expect("unrestricted"))
+            .1
+    };
+    let inner_unrestricted = || {
+        let lists = inner.lists((&[PLAIN], &[1]));
+        let request = PlaceRequest {
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        inner
+            .places(&engine.place(&request).expect("inner unrestricted"))
+            .1
+    };
+    let before = unrestricted();
+    let inner_before = inner_unrestricted();
+    let mut inner_after = 0;
+    let within = RefCell::new(Vec::new());
+    let mut outer_taken = [0; 3];
+    for i in 0..12 {
+        let checks = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            let id = worker_id(worker);
+            if id == rejected_decode {
+                return false;
+            }
+            if !prefills.contains(&id) {
+                return true;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() > 5
+        };
+        let fired = Cell::new(false);
+        let place_nested = || {
+            if fired.replace(true) {
+                return;
+            }
+            let lists = inner.lists((&[PLAIN], &[1]));
+            let nested = PlaceRequest {
+                encode: Some(items),
+                ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+            };
+            let placed = engine.place(&nested).expect("nested encode placement");
+            within.borrow_mut().push(inner.places(&placed).1);
+        };
+        let reads = Reads(&place_nested);
+        let lists = outer.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            headers: &reads,
+            admits: Some(&rule),
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        let placed = engine.place(&request).expect("outer encode placement");
+        outer_taken[outer.places(&placed).1] += 1;
+        if i == 0 {
+            let after = unrestricted();
+            assert_eq!(
+                after,
+                (before + 1) % 3,
+                "outer encode probe advanced A/B/C rotation"
+            );
+            let first = within
+                .borrow()
+                .first()
+                .copied()
+                .expect("first nested encode placement");
+            inner_after = inner_unrestricted();
+            assert_eq!(
+                first,
+                (inner_before + 1) % 4,
+                "nested encode pick broke inner rotation"
+            );
+            assert_eq!(
+                inner_after,
+                (inner_before + 2) % 4,
+                "nested encode pick did not advance inner rotation"
+            );
+        }
+    }
+    let within = within.into_inner();
+    assert_eq!(within.len(), 12, "nested encode placements: {within:?}");
+    assert_eq!(
+        within[1],
+        (inner_after + 1) % 4,
+        "nested encode turns diverged after bracket: {within:?}"
+    );
+    assert!(in_turn(&within[1..], 4), "nested encode turns: {within:?}");
+    assert_eq!(outer_taken, [6, 6, 0]);
+}
+
+#[test]
+fn a_nested_turnless_encode_probe_on_private_scratch_takes_no_rotation_turn() {
+    let engine = turning();
+    let host = Three::of([1, 1, 1], |_, _| false);
+    let inner = Three::of([2, 3, 1], |_, _| false);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let unrestricted = || {
+        let lists = inner.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        inner
+            .places(&engine.place(&request).expect("unrestricted"))
+            .1
+    };
+    let before = unrestricted();
+    let prefills = [inner.id(0, 0), inner.id(0, 1)];
+    let rejected_decode = inner.id(1, 2);
+    let saw_borrowed = Cell::new(false);
+    let fired = Cell::new(false);
+    let run_probe = || {
+        if fired.replace(true) {
+            return;
+        }
+        saw_borrowed.set(BUFFERS.with(|buffers| buffers.try_borrow_mut().is_err()));
+        let checks = Cell::new(0_u32);
+        let rule = |worker: &dyn Worker| {
+            let id = worker_id(worker);
+            if id == rejected_decode {
+                return false;
+            }
+            if !prefills.contains(&id) {
+                return true;
+            }
+            checks.set(checks.get() + 1);
+            checks.get() > 5
+        };
+        let lists = inner.lists((&[PLAIN], &[1, 1]));
+        let probe = PlaceRequest {
+            admits: Some(&rule),
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        let placed = engine.place(&probe).expect("nested encode probe");
+        assert_ne!(inner.places(&placed).1, 2);
+    };
+    let gate = Gate(&run_probe);
+    let whole = host.lists((&[PLAIN], &[1]));
+    let lists = EncodeLists {
+        pair: PairLists {
+            admission: &gate,
+            ..whole.pair
+        },
+        ..whole
+    };
+    let outer = PlaceRequest {
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+    };
+    let _ = engine.place(&outer).expect("outer encode placement");
+    assert!(fired.get(), "nested encode probe ran");
+    assert!(
+        saw_borrowed.get(),
+        "nested encode probe ran while BUFFERS borrowed"
+    );
+    let after = unrestricted();
+    assert_eq!(
+        after,
+        (before + 1) % 3,
+        "private-scratch encode probe advanced A/B/C rotation"
+    );
+}
+
+#[test]
+fn a_booked_turnless_encode_probe_takes_no_rotation_turn() {
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    let admission: Admission = serde_json::from_value(json!({
+        "share": 0.5,
+        "load_limits": {
+            "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid document");
+    let engine = hosted(InProcess::new(applied));
+    let three = Three::of([2, 3, 1], |_, _| false);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let bookings = || {
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted().expect("admission");
+        kept_bookings(admitted)
+    };
+    let unrestricted = || {
+        let lists = three.lists((&[PLAIN], &[1, 1]));
+        let request = PlaceRequest {
+            priority: -100,
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+        };
+        three
+            .places(&engine.place(&request).expect("unrestricted"))
+            .1
+    };
+    let before = unrestricted();
+    let prefills = [three.id(0, 0), three.id(0, 1)];
+    let rejected_decode = three.id(1, 2);
+    let checks = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        if id == rejected_decode {
+            return false;
+        }
+        if !prefills.contains(&id) {
+            return true;
+        }
+        checks.set(checks.get() + 1);
+        checks.get() > 2
+    };
+    let lists = three.lists((&[PLAIN], &[1, 1]));
+    let probe = PlaceRequest {
+        priority: -100,
+        admits: Some(&rule),
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+    };
+    let placed = engine.place(&probe).expect("booked probe placement");
+    assert_eq!(bookings(), 1, "probe kept a booking through decided_booked");
+    assert_ne!(three.places(&placed).1, 2);
+    drop(placed);
+    assert_eq!(bookings(), 0, "dropping placement releases booking");
+    let after = unrestricted();
+    assert_eq!(
+        after,
+        (before + 1) % 3,
+        "booked encode probe advanced A/B/C rotation"
+    );
 }

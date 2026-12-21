@@ -57,11 +57,9 @@ pub(super) async fn connect_engine(state: Arc<State>, inputs: ConnectInputs) {
             // (`info::log_engine_stats`): keep the samples from the first
             // batch on.
             client.keep_kv_transfer();
-            // Over `tcp://` (multi-node DP), the boot-time relay is deferred
-            // because each node binds and reports its own per-rank publisher
-            // address and topic at handshake. On same-host `ipc://`, keep the
-            // boot relay untouched (it already lays out rank `r` on
-            // `base_port + r`).
+            // Over `tcp://` (multi-node DP), each node reports its own per-rank publisher address
+            // and topic at handshake, so the relay is installed here. On same-host `ipc://`, the
+            // boot relay (rank `r` on `base_port + r`) stays unless it misses a managed rank.
             kv_events::install_handshake_relay(
                 &state.shared,
                 client,

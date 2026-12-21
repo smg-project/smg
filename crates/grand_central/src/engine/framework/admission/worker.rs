@@ -19,7 +19,8 @@ use tracing::warn;
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
     Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
+    USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -36,6 +37,14 @@ pub(crate) struct Verdicts<'a> {
     limits: &'a Arc<LoadLimits>,
     level: usize,
     pools: u8,
+    shut: bool,
+}
+
+impl Verdicts<'_> {
+    pub(crate) const fn shut(mut self, shut: bool) -> Self {
+        self.shut = shut;
+        self
+    }
 }
 
 impl Admitted {
@@ -54,14 +63,19 @@ impl Admitted {
             limits,
             level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
             pools,
+            shut: false,
         }
     }
 
     #[inline]
     pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> (bool, u64) {
+        let through = self.valid_through.load(Acquire);
+        if through == u64::MAX {
+            return (false, 0);
+        }
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
-        if due(self.valid_through.load(Acquire)) {
+        if due(through) {
             return self.refresh_due(clock, now, at);
         }
         (false, 0)
@@ -87,7 +101,6 @@ impl Held {
         &mut self,
         key: Key,
         now: u64,
-        age: u64,
         columns: &[SignalColumn],
         changed: bool,
         payloads: &mut super::DeferredPayloads,
@@ -95,8 +108,7 @@ impl Held {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return Some((self.valid_through, false));
         }
-        let reopened = self.restate(key, now, age, true, payloads)?;
-        let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
+        let reopened = self.restate(key, now, true, payloads)?;
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -105,11 +117,7 @@ impl Held {
                     .saturating_add(column.max_age_micros()?),
             )
         });
-        self.valid_through = ends
-            .chain(report)
-            .filter(|&end| end >= now)
-            .min()
-            .unwrap_or(u64::MAX);
+        self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
         Some((self.valid_through, reopened))
     }
 }
@@ -127,6 +135,9 @@ impl WorkerVerdict for Verdicts<'_> {
         let member = member_among(&self.senders, self.limits, pool, key)?;
         if member.memberships(key) == 0 {
             return None;
+        }
+        if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
+            return Some(true);
         }
         let mut word = member.load.over.load(SeqCst) & !NOT_READY;
         if word & UNREPORTED != 0 {
@@ -205,6 +216,11 @@ impl Stated {
     pub(super) fn read(&self) -> ((f64, f64), f64) {
         let word = |bits: &AtomicU64| f64::from_bits(bits.load(SeqCst));
         ((word(&self.load), word(&self.sends)), word(&self.cap))
+    }
+
+    #[inline(always)]
+    pub(super) fn reported(&self) -> f64 {
+        f64::from_bits(self.reported.load(SeqCst))
     }
 }
 
@@ -311,6 +327,16 @@ impl LoadLimits {
             }
         }
         self.moved_counted(pool, was, is);
+    }
+
+    pub(super) fn moved_over(&self, was: u64, is: u64) {
+        if !self.takes_ends {
+            return;
+        }
+        let on = |w: u64| i32::from(w & RETIRED == 0 && w & OVER_MASK != 0);
+        if on(is) != on(was) {
+            self.owes.1.fetch_add(on(is) - on(was), SeqCst);
+        }
     }
 
     fn add_free(&self, pool: usize, level: usize, by: i32) {
@@ -519,8 +545,9 @@ impl Since {
     pub(super) fn went(&self, booked: (Part, i64), sent: (Part, i64)) {
         if booked.0.tokens != sent.0.tokens || booked.1 != sent.1 {
             self.moved_by(booked, sent);
+        } else {
+            self.load.sent.add(sent.0, sent.1);
         }
-        self.load.sent.add(sent.0, sent.1);
     }
 
     #[cold]
@@ -528,11 +555,15 @@ impl Since {
     pub(super) fn moved_by(&self, booked: (Part, i64), sent: (Part, i64)) {
         let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
         self.load.on.shift(tokens, sent.1 - booked.1);
+        self.load.sent.add(sent.0, sent.1);
         self.rejudged();
     }
 
     #[inline(always)]
     pub(super) fn left_of(&self, part: Part, held: Option<u32>) -> i64 {
+        if self.pool == 0 && !self.load_limits.sized() {
+            return i64::from(part.tokens);
+        }
         let sized = |_: &u32| self.pool == 0 && self.load_limits.sized();
         let left = held.filter(sized);
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))
@@ -571,11 +602,16 @@ impl Since {
     pub(super) fn judged(&self) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
-            if newly_set != 0 && self.load.live_worker.is_some() {
+            if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
                 return self.stabilize(false);
             }
         }
         false
+    }
+
+    pub(super) fn has_sends(&self) -> bool {
+        self.load.sent.read() != (0, 0, 0)
+            || self.load.stated.iter().any(|s| s.sends.load(SeqCst) != 0)
     }
 
     #[cold]
@@ -596,10 +632,11 @@ impl Since {
                 continue;
             }
             // Read the stated part first. A restate drains the tally before publishing it.
+            let turn = self.load.restating.load(SeqCst);
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let added = rule.added_on(&self.load);
+            let (held, added) = rule.live(&self.load, turn, held, stated);
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
                     marks |= over_bit(at, level);
@@ -614,6 +651,7 @@ impl Since {
         if newly_set == 0 {
             return 0;
         }
+        load_limits.moved_over(was, was | marks);
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
@@ -671,7 +709,7 @@ impl Since {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
-        let live = self.load.live_worker.is_some();
+        let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
             let step = self.rejudged_step(notify, &mut pending);
             notify = false;
@@ -725,7 +763,7 @@ impl Since {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let added = rule.added_on(&self.load);
+                let (held, added) = rule.live(&self.load, turn, held, stated);
                 for level in 0..entries.levels() {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
@@ -764,8 +802,11 @@ impl Since {
                     deferred: false,
                 };
             }
+            #[cfg(test)]
+            super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    load_limits.moved_over(was, next);
                     let added = next & !was;
                     let cleared = was & !next;
                     let mid = was | next;
@@ -805,9 +846,10 @@ impl Since {
         let mut was = read;
         loop {
             let moved = was ^ read;
-            let next = (is & !moved) | (was & moved);
+            let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
@@ -832,7 +874,8 @@ impl Since {
         self.memberships.store(0, SeqCst);
         let (id, first, _) = self.worker;
         self.load_limits.size_on(self.pool, (id, first), None);
-        let was = self.load.over.fetch_or(UNCOUNTED, SeqCst);
+        let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
+        self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }
