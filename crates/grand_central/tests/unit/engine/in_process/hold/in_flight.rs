@@ -9336,3 +9336,438 @@ async fn sweep_panicking_secondary_payload_drop_still_releases_third_detached_bo
     let p3 = placed_guard(place(None).expect("third slot must be usable"));
     drop((p1, p2, p3));
 }
+
+#[tokio::test]
+async fn sent_in_flight_synchronous_waker_dropping_guard_does_not_deadlock() {
+    use tokio::runtime::Handle;
+
+    struct DropGuardOnWake {
+        guard: parking_lot::Mutex<Option<WorkerLoadGuard>>,
+        woke: AtomicBool,
+    }
+
+    impl Wake for DropGuardOnWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            drop(self.guard.lock().take());
+        }
+    }
+
+    // Run the whole scenario, turn futures included, in the monitored thread so a timeout panic
+    // cannot unwind through `Leaving::drop` on a deadlocked `Tickets::file`.
+    let (done_tx, done_rx) = mpsc::channel();
+    let rt = Handle::current();
+    let runner = thread::spawn(move || {
+        let _enter = rt.enter();
+        let load_limits = json!({
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+        });
+        let engine = counting_hosted(&holding(stock("round_robin"), 1, load_limits, 4));
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place = |ticket: Option<Ticket>| {
+            engine.place(&request(
+                -100,
+                0,
+                ticket,
+                WorkerLists::Single(members.lent()),
+            ))
+        };
+
+        let g1 = placed_guard(place(None).expect("first worker takes request"));
+        let g2 = placed_guard(place(None).expect("second worker takes request"));
+        let Err(Unplaced::Held(t1)) = place(None) else {
+            panic!("third request must hold when both workers are at 1/1");
+        };
+        let Err(Unplaced::Held(t2)) = place(None) else {
+            panic!("fourth request must hold behind t1");
+        };
+
+        let wake1 = Arc::new(DropGuardOnWake {
+            guard: parking_lot::Mutex::new(Some(g2)),
+            woke: AtomicBool::new(false),
+        });
+        let waker1 = Waker::from(Arc::clone(&wake1));
+        let mut cx1 = Context::from_waker(&waker1);
+        let mut turn1 = pin!(engine.turn(t1));
+        assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+
+        let (wake2, waker2) = recording_waker();
+        let mut cx2 = Context::from_waker(&waker2);
+        let mut turn2 = pin!(engine.turn(t2));
+        assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+        drop(g1);
+        assert!(wake1.woke.load(Ordering::SeqCst), "t1 waker ran");
+        assert!(wake2.0.load(Ordering::SeqCst), "re-entrant drop woke t2");
+        assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+        assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+        let _p1 = placed_guard(place(Some(t1)).expect("t1 claims its turn"));
+        let _p2 = placed_guard(place(Some(t2)).expect("t2 claims its turn"));
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("waking t1 must not deadlock when its synchronous waker drops an in-flight guard");
+    runner.join().expect("runner thread exits cleanly");
+}
+
+#[tokio::test]
+async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_apply() {
+    use tokio::runtime::Handle;
+
+    use crate::tracking::lease::DISPATCH_TTL;
+
+    struct DropGuardOnWake {
+        guard: parking_lot::Mutex<Option<WorkerLoadGuard>>,
+        woke: AtomicBool,
+    }
+
+    impl Wake for DropGuardOnWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            drop(self.guard.lock().take());
+        }
+    }
+
+    struct ReenterOnWake {
+        action: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        woke: AtomicBool,
+    }
+
+    impl Wake for ReenterOnWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            if let Some(action) = self.action.lock().take() {
+                action();
+            }
+        }
+    }
+
+    let run_bounded = |what: &'static str, f: Box<dyn FnOnce() + Send>| {
+        let (tx, rx) = mpsc::channel();
+        let rt = Handle::current();
+        let worker = thread::spawn(move || {
+            let _enter = rt.enter();
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|err| panic!("{what} must not deadlock on synchronous waker: {err}"));
+        worker.join().expect("worker thread exits cleanly");
+    };
+
+    let limits =
+        || json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+
+    // 1. give_up unbooks a turned ticket and wakes the next waiter outside Tickets::file.
+    run_bounded(
+        "give_up",
+        Box::new(move || {
+            let engine = counting_hosted(&holding(stock("round_robin"), 1, limits(), 4));
+            let list = pool(2);
+            let members = PublishedList::new(Arc::clone(&list));
+            let place = |ticket| {
+                engine.place(&request(
+                    -100,
+                    0,
+                    ticket,
+                    WorkerLists::Single(members.lent()),
+                ))
+            };
+            let g1 = placed_guard(place(None).expect("slot 1"));
+            let g2 = placed_guard(place(None).expect("slot 2"));
+            let Err(Unplaced::Held(t1)) = place(None) else {
+                panic!("t1 held")
+            };
+            let Err(Unplaced::Held(t2)) = place(None) else {
+                panic!("t2 held")
+            };
+            let Err(Unplaced::Held(t3)) = place(None) else {
+                panic!("t3 held")
+            };
+            drop(g1);
+
+            let wake2 = Arc::new(DropGuardOnWake {
+                guard: parking_lot::Mutex::new(Some(g2)),
+                woke: AtomicBool::new(false),
+            });
+            let waker2 = Waker::from(Arc::clone(&wake2));
+            let mut cx2 = Context::from_waker(&waker2);
+            let mut turn2 = pin!(engine.turn(t2));
+            assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+            let (wake3, waker3) = recording_waker();
+            let mut cx3 = Context::from_waker(&waker3);
+            let mut turn3 = pin!(engine.turn(t3));
+            assert!(turn3.as_mut().poll(&mut cx3).is_pending());
+
+            engine.give_up(t1, ReleaseReason::ClientGone);
+            assert!(wake2.woke.load(Ordering::SeqCst));
+            assert!(wake3.0.load(Ordering::SeqCst));
+            assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+            assert_eq!(turn3.as_mut().poll(&mut cx3), Poll::Ready(Turn::Now));
+        }),
+    );
+
+    // 2. sweep abandons a stale turn and wakes the next waiter outside Tickets::file.
+    run_bounded(
+        "sweep",
+        Box::new(move || {
+            let spec = queued(
+                holding(stock("round_robin"), 1, limits(), 4),
+                json!([{ "priority": -1, "size": 4, "timeout_ms": 60_000 }]),
+            );
+            let engine = counting_hosted(&spec);
+            let list = pool(2);
+            let members = PublishedList::new(Arc::clone(&list));
+            let place = |ticket| {
+                engine.place(&request(
+                    -100,
+                    0,
+                    ticket,
+                    WorkerLists::Single(members.lent()),
+                ))
+            };
+            let g1 = placed_guard(place(None).expect("slot 1"));
+            let g2 = placed_guard(place(None).expect("slot 2"));
+            let Err(Unplaced::Held(_t1)) = place(None) else {
+                panic!("t1 held")
+            };
+            let Err(Unplaced::Held(t2)) = place(None) else {
+                panic!("t2 held")
+            };
+            let Err(Unplaced::Held(t3)) = place(None) else {
+                panic!("t3 held")
+            };
+            drop(g1);
+
+            let wake2 = Arc::new(DropGuardOnWake {
+                guard: parking_lot::Mutex::new(Some(g2)),
+                woke: AtomicBool::new(false),
+            });
+            let waker2 = Waker::from(Arc::clone(&wake2));
+            let mut cx2 = Context::from_waker(&waker2);
+            let mut turn2 = pin!(engine.turn(t2));
+            assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+            let (wake3, waker3) = recording_waker();
+            let mut cx3 = Context::from_waker(&waker3);
+            let mut turn3 = pin!(engine.turn(t3));
+            assert!(turn3.as_mut().poll(&mut cx3).is_pending());
+
+            let later = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
+            engine.sweep(later);
+            assert!(wake2.woke.load(Ordering::SeqCst));
+            assert!(wake3.0.load(Ordering::SeqCst));
+            assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+            assert_eq!(turn3.as_mut().poll(&mut cx3), Poll::Ready(Turn::Now));
+        }),
+    );
+
+    // 3. close wakes multiple waiters (Wakes::Many) outside Tickets::file.
+    run_bounded(
+        "close",
+        Box::new(move || {
+            let engine = counting_hosted(&holding(stock("round_robin"), 1, limits(), 4));
+            let list = pool(2);
+            let members = PublishedList::new(Arc::clone(&list));
+            let place = |ticket| {
+                engine.place(&request(
+                    -100,
+                    0,
+                    ticket,
+                    WorkerLists::Single(members.lent()),
+                ))
+            };
+            let _g1 = placed_guard(place(None).expect("slot 1"));
+            let g2 = placed_guard(place(None).expect("slot 2"));
+            let Err(Unplaced::Held(t1)) = place(None) else {
+                panic!("t1 held")
+            };
+            let Err(Unplaced::Held(t2)) = place(None) else {
+                panic!("t2 held")
+            };
+            let snap = zero_load_snapshot(&list);
+
+            let wake1 = Arc::new(ReenterOnWake {
+                action: parking_lot::Mutex::new(Some(Box::new(move || {
+                    drop(g2);
+                    engine.reported(&snap, Instant::now());
+                }))),
+                woke: AtomicBool::new(false),
+            });
+            let waker1 = Waker::from(Arc::clone(&wake1));
+            let mut cx1 = Context::from_waker(&waker1);
+            let mut turn1 = pin!(engine.turn(t1));
+            assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+
+            let (wake2, waker2) = recording_waker();
+            let mut cx2 = Context::from_waker(&waker2);
+            let mut turn2 = pin!(engine.turn(t2));
+            assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+            engine.close_admission();
+            assert!(wake1.woke.load(Ordering::SeqCst));
+            assert!(wake2.0.load(Ordering::SeqCst));
+            assert!(matches!(
+                turn1.as_mut().poll(&mut cx1),
+                Poll::Ready(Turn::Closed { .. })
+            ));
+            assert!(matches!(
+                turn2.as_mut().poll(&mut cx2),
+                Poll::Ready(Turn::Closed { .. })
+            ));
+        }),
+    );
+
+    // 4. apply notifies unheld waiters after releasing Tickets::file and telling.
+    run_bounded(
+        "apply",
+        Box::new(move || {
+            let engine = counting_hosted(&holding(stock("round_robin"), 1, limits(), 4));
+            let list = pool(2);
+            let members = PublishedList::new(Arc::clone(&list));
+            let place_band =
+                |band| engine.place(&request(band, 0, None, WorkerLists::Single(members.lent())));
+            let _g1 = placed_guard(place_band(-100).expect("slot 1"));
+            let g2 = placed_guard(place_band(-100).expect("slot 2"));
+            let Err(Unplaced::Held(t1)) = place_band(-10) else {
+                panic!("t1 held")
+            };
+            let Err(Unplaced::Held(t2)) = place_band(-20) else {
+                panic!("t2 held")
+            };
+            let snap = zero_load_snapshot(&list);
+            let stale = counting_validated(&holding(stock("round_robin"), 1, limits(), 4));
+
+            let wake1 = Arc::new(ReenterOnWake {
+                action: parking_lot::Mutex::new(Some(Box::new(move || {
+                    drop(g2);
+                    engine.reported(&snap, Instant::now());
+                    assert!(engine.apply(stale).is_err());
+                }))),
+                woke: AtomicBool::new(false),
+            });
+            let waker1 = Waker::from(Arc::clone(&wake1));
+            let mut cx1 = Context::from_waker(&waker1);
+            let mut turn1 = pin!(engine.turn(t1));
+            assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+
+            let (wake2, waker2) = recording_waker();
+            let mut cx2 = Context::from_waker(&waker2);
+            let mut turn2 = pin!(engine.turn(t2));
+            assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+            let next = counting_validated(&queued(
+                holding(stock("round_robin"), 2, limits(), 4),
+                json!([{ "priority": -50, "size": 4, "timeout_ms": 1000 }]),
+            ));
+            engine.apply(next).expect("apply");
+            assert!(wake1.woke.load(Ordering::SeqCst));
+            assert!(wake2.0.load(Ordering::SeqCst));
+            assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+            assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+        }),
+    );
+
+    // 5. hand_evicted_room drops Wakes from Tickets::handed after releasing listed.lock_handoff().
+    run_bounded(
+        "handed",
+        Box::new(move || {
+            let noop = Waker::noop();
+            let mut noop_cx = Context::from_waker(noop);
+            let raw = pool(2);
+            let w_a = Arc::clone(&raw[0]);
+            let w_b = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+            let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_a), Arc::clone(&w_b)]);
+            let members = PublishedList::new(Arc::clone(&list));
+            let spec = putting_out(holding(
+                serde_json::from_value(json!({
+                    "apiVersion": "smg.policy/v1",
+                    "generation": 1,
+                    "profiles": {
+                        "p": {
+                            "filter": ["healthy", "not-overloaded", "not-tried"],
+                            "pick": "random"
+                        }
+                    },
+                    "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+                }))
+                .expect("handed policy spec"),
+                1,
+                json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] }),
+                4,
+            ));
+            let engine = counting_hosted(&spec);
+            let place = |priority: i32, ticket: Option<Ticket>| {
+                engine.place(&request(
+                    priority,
+                    0,
+                    ticket,
+                    WorkerLists::Single(members.lent()),
+                ))
+            };
+            drop(place(-100, None).expect("staffs pool"));
+
+            let g_b1 = Placed::from(Arc::clone(&w_b)).guard(None);
+            let g_b2 = Placed::from(Arc::clone(&w_b)).guard(None);
+            let (batch_res, batch_preempted) = engine.preemptible(|| place(-100, None));
+            let batch_p = batch_res.expect("batch places on w_a");
+            assert!(Arc::ptr_eq(&batch_p.worker, &w_a));
+            let batch_side = Box::new(batch_p.kept().sides().0);
+            let batch_placed = Placed::by_engine(Arc::clone(&w_a), Some(batch_side), None);
+            let batch_g1 = batch_placed.guard(None);
+            let end_batch = RequestEnd::of(&batch_g1);
+            assert!(!end_batch.is_empty());
+            let batch_g2 = batch_placed.guard(None);
+            assert_eq!(w_a.load(), 2);
+
+            let batch_preempted = batch_preempted.expect("batch is listed");
+            let mut batch_wait = pin!(batch_preempted.preempted());
+            assert!(batch_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+            let Err(Unplaced::Held(t_evict)) = place(-5, None) else {
+                panic!("high-band arrival must queue and evict the 2-guard batch");
+            };
+            let Poll::Ready(Unplaced::Held(t_put_back)) = batch_wait.as_mut().poll(&mut noop_cx)
+            else {
+                panic!("batch must be evicted");
+            };
+            engine.give_up(t_put_back, ReleaseReason::ClientGone);
+
+            let wake = Arc::new(DropGuardOnWake {
+                guard: parking_lot::Mutex::new(Some(batch_g2)),
+                woke: AtomicBool::new(false),
+            });
+            let waker = Waker::from(Arc::clone(&wake));
+            let mut cx = Context::from_waker(&waker);
+            let mut turn_evict = pin!(engine.turn(t_evict));
+            assert!(turn_evict.as_mut().poll(&mut cx).is_pending());
+
+            // Dropping batch_g1 enters hand_evicted_room under listed.lock_handoff(); Tickets::handed
+            // turns t_evict, whose waker drops batch_g2 and re-enters listed.lock_handoff().
+            drop(batch_g1);
+            assert!(wake.woke.load(Ordering::SeqCst), "handed waker ran");
+            assert_eq!(turn_evict.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+            drop((
+                place(-5, Some(t_evict)).expect("t_evict claims its handed turn"),
+                end_batch,
+                g_b1,
+                g_b2,
+            ));
+        }),
+    );
+}
