@@ -2511,10 +2511,11 @@ impl SchedulerState {
             }
         });
         self.running = running;
+        let prefill_left = self.waiting.iter().any(|w| !w.req.events.is_closed())
+            || self.running.iter().any(RunningReq::prefilling);
         if p.prefill_first
             && p.prefill_plan_ahead
-            && prefill_pass
-            && (!self.running.is_empty() || !self.waiting.is_empty())
+            && (prefill_left || (prefill_pass && !self.running.is_empty()))
         {
             self.planned_cutoff = Some(self.next_arrival_seq);
         }
@@ -7013,6 +7014,7 @@ mod tests {
         assert_eq!((drain_events(&mut rx0).0, drain_events(&mut rxl).0), (0, 1));
         assert!(run_step(&mut st, &p).0.is_empty());
         assert_eq!((drain_events(&mut rx0).0, drain_events(&mut rxl).0), (1, 1));
+        assert!(st.planned_cutoff.is_none());
         let _ad = push_req(&mut st, &p, "after_decode", 3, 32, 2);
         assert_eq!(run_step(&mut st, &p).0, ["after_decode"]);
 
@@ -7045,6 +7047,73 @@ mod tests {
     }
 
     #[test]
+    fn prefill_plan_ahead_decode_pass_with_waiting_prompts_fixes_following_prefill_pass() {
+        let p = plan_ahead(256);
+        let (mut st, mut rxd) = with_decoder(&p);
+        let mut rx1 = push_req(&mut st, &p, "p1", 2, 32, 8);
+        assert_eq!(run_step(&mut st, &p).0, ["p1"]);
+        assert_eq!((drain_events(&mut rxd).0, drain_events(&mut rx1).0), (0, 1));
+
+        let mut rx2 = push_req(&mut st, &p, "p2", 3, 32, 8);
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx1).0,
+                drain_events(&mut rx2).0
+            ),
+            (1, 1, 0)
+        );
+
+        let mut rx3 = push_req(&mut st, &p, "p3", 4, 32, 8);
+        assert_eq!(run_step(&mut st, &p).0, ["p2"]);
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx1).0,
+                drain_events(&mut rx2).0,
+                drain_events(&mut rx3).0
+            ),
+            (0, 0, 1, 0)
+        );
+
+        let mut rx4 = push_req(&mut st, &p, "p4", 5, 32, 8);
+        assert_eq!(run_step(&mut st, &p).0, ["p3"]);
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx2).0,
+                drain_events(&mut rx3).0,
+                drain_events(&mut rx4).0
+            ),
+            (0, 0, 1, 0)
+        );
+
+        assert_eq!(run_step(&mut st, &p).0, ["p4"]);
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx3).0,
+                drain_events(&mut rx4).0
+            ),
+            (0, 0, 1)
+        );
+
+        assert!(run_step(&mut st, &p).0.is_empty());
+        assert_eq!(
+            (
+                drain_events(&mut rxd).0,
+                drain_events(&mut rx1).0,
+                drain_events(&mut rx2).0,
+                drain_events(&mut rx3).0,
+                drain_events(&mut rx4).0
+            ),
+            (1, 1, 1, 1, 1)
+        );
+        assert!(st.planned_cutoff.is_none());
+    }
+
+    #[test]
     fn prefill_plan_ahead_empty_following_pass_admits_late_prompt_without_floor() {
         let p = EngineParams {
             timing: TimingModel::Linear {
@@ -7055,22 +7124,26 @@ mod tests {
             ..plan_ahead(32)
         };
         let want = Duration::from_millis(32);
-        for case in 0..5u8 {
+        for case in 0..6u8 {
             let mut st = SchedulerState::new();
-            let rx0 = push_req(
-                &mut st,
-                &p,
-                "r0",
-                1,
-                32,
-                if case == 0 || case == 3 { 1 } else { 4 },
-            );
+            let max_new = match case {
+                0 | 3 => 1,
+                5 => 2,
+                _ => 4,
+            };
+            let rx0 = push_req(&mut st, &p, "r0", 1, 32, max_new);
             let _rxp = (case == 3).then(|| push_req(&mut st, &p, "p0", 3, 32, 2));
             assert_eq!(run_step(&mut st, &p).0, ["r0"]);
+            let _rxp5 = (case == 5).then(|| {
+                let rx = push_req(&mut st, &p, "p0", 3, 32, 2);
+                assert!(run_step(&mut st, &p).0.is_empty());
+                assert!(st.running.is_empty() && st.planned_cutoff.is_some());
+                rx
+            });
             match case {
                 1 => assert_eq!(st.abort("r0", &p).len(), 1),
                 2 => drop(rx0),
-                3 => assert_eq!(st.abort("p0", &p).len(), 1),
+                3 | 5 => assert_eq!(st.abort("p0", &p).len(), 1),
                 _ => {}
             }
             let _rxl = push_req(&mut st, &p, "late", 2, 32, 2);
@@ -7093,9 +7166,9 @@ mod tests {
         let p_kv = EngineParams {
             prefill_first: true,
             prefill_plan_ahead: true,
-            ..base_params(4, 16, 8192, 3)
+            ..base_params(4, 20, 8192, 4)
         };
-        for (p, r0_len, p1_len, late_len) in [(p_run, 16, 16, 16), (p_kv, 8, 8, 2)] {
+        for (p, r0_len, p1_len, late_len) in [(p_run, 16, 16, 16), (p_kv, 12, 8, 2)] {
             let mut st = SchedulerState::new();
             let mut rx0 = push_req(&mut st, &p, "r0", 1, r0_len, 2);
             let _rxp1 = push_req(&mut st, &p, "p1", 2, p1_len, 4);
@@ -7104,9 +7177,15 @@ mod tests {
             let _rxl = push_req(&mut st, &p, "late", 3, late_len, 1);
             assert!(run_step(&mut st, &p).0.is_empty());
             assert_eq!((st.waiting.len(), drain_events(&mut rx0).0), (2, 1));
-            assert_eq!(run_step(&mut st, &p).0[0], "p1");
-            let _rxl2 = push_req(&mut st, &p, "late2", 4, 2, 2);
-            assert!(run_step(&mut st, &p).0.is_empty());
+            assert!(st.planned_cutoff.is_some());
+            let _rxd = push_req(&mut st, &p, "during_decode", 4, 2, 2);
+            let admitted = run_step(&mut st, &p).0;
+            if p.max_running == 1 {
+                assert_eq!(admitted, ["p1"]);
+            } else {
+                assert_eq!(admitted, ["p1", "late"]);
+                assert_eq!(run_step(&mut st, &p).0, ["during_decode"]);
+            }
         }
     }
 
@@ -7161,9 +7240,14 @@ mod tests {
         }
         drain_events(&mut rxa0);
         run_step(&mut st, &p_sp);
+        assert_eq!((st.preemptions, drain_events(&mut rxa0).0), (1, 1));
+        let sp_cutoff = st.planned_cutoff.expect("resumed victim fixes next pass");
+        let _rxs = push_req(&mut st, &p_sp, "during_sp", 3, 2, 2);
+        assert_eq!(st.effective_cutoff(), Some(sp_cutoff));
+        assert!(run_step(&mut st, &p_sp).0.is_empty());
         assert_eq!(
-            (st.preemptions, drain_events(&mut rxa0).0, st.planned_cutoff),
-            (1, 1, None)
+            st.waiting.front().expect("held").req.request_id,
+            "during_sp"
         );
 
         let (mut st, mut rxd) = with_decoder(&p);
@@ -7174,7 +7258,11 @@ mod tests {
         let _rxl = push_req(&mut st, &p, "late", 4, 16, 2);
         assert!(run_step(&mut st, &p).0.is_empty());
         assert_eq!(drain_events(&mut rxd).0, 1);
+        let _rxdd = push_req(&mut st, &p, "during_decode", 5, 16, 2);
         assert_eq!(run_step(&mut st, &p).0, ["late"]);
+        assert_eq!(drain_events(&mut rxd).0, 0);
+        assert_eq!(run_step(&mut st, &p).0, ["during_decode"]);
+        assert_eq!(drain_events(&mut rxd).0, 0);
 
         let mut st = SchedulerState::new();
         let _p0 = push_req(&mut st, &p, "p0", 2, 64, 4);
@@ -7189,7 +7277,11 @@ mod tests {
 
     #[test]
     fn prefill_plan_ahead_cold_shape_hold_defers_until_admitting_pass() {
-        let (p, hold) = (plan_ahead(32), Some(Duration::from_millis(100)));
+        let (p, p32, hold) = (
+            plan_ahead(128),
+            plan_ahead(32),
+            Some(Duration::from_millis(100)),
+        );
         let mut st = SchedulerState::new();
         let _rx0 = push_req(&mut st, &p, "r0", 1, 32, 4);
         assert_eq!(st.cold_shape_hold(100), hold);
@@ -7197,24 +7289,27 @@ mod tests {
         let _rxl = push_req(&mut st, &p, "late", 2, 64, 2);
         assert_eq!((st.cold_shape_hold(100), st.longest_run), (None, 32));
         assert!(run_step(&mut st, &p).0.is_empty());
+        let _rxl2 = push_req(&mut st, &p, "late2", 3, 96, 2);
         assert_eq!((st.cold_shape_hold(100), st.longest_run), (hold, 64));
         assert_eq!(run_step(&mut st, &p).0, ["late"]);
+        assert_eq!((st.cold_shape_hold(100), st.longest_run), (hold, 96));
+        assert_eq!(run_step(&mut st, &p).0, ["late2"]);
 
         let mut st = SchedulerState::new();
-        let _a0 = push_req(&mut st, &p, "a0", 1, 32, 4);
+        let _a0 = push_req(&mut st, &p32, "a0", 1, 32, 4);
         st.cold_shape_hold(0);
-        let _p1 = push_req(&mut st, &p, "p1", 2, 64, 2);
-        assert_eq!(run_step(&mut st, &p).0, ["a0"]);
+        let _p1 = push_req(&mut st, &p32, "p1", 2, 64, 2);
+        assert_eq!(run_step(&mut st, &p32).0, ["a0"]);
         assert_eq!(st.cold_shape_hold(100), hold);
 
         let mut st = SchedulerState::new();
-        let _b0 = push_req(&mut st, &p, "b0", 1, 32, 4);
+        let _b0 = push_req(&mut st, &p32, "b0", 1, 32, 4);
         st.cold_shape_hold(0);
-        st.step(&p);
-        assert_eq!(st.abort("b0", &p).len(), 1);
-        let _e = push_req(&mut st, &p, "late_empty", 2, 64, 2);
+        st.step(&p32);
+        assert_eq!(st.abort("b0", &p32).len(), 1);
+        let _e = push_req(&mut st, &p32, "late_empty", 2, 64, 2);
         assert_eq!(st.cold_shape_hold(100), hold);
-        assert_eq!(run_step(&mut st, &p).0, ["late_empty"]);
+        assert_eq!(run_step(&mut st, &p32).0, ["late_empty"]);
     }
 
     #[tokio::test]

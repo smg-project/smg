@@ -546,8 +546,8 @@ impl Config {
         cfg.check_global_l3()?;
         if cfg.engine.prefill_plan_ahead && !cfg.engine.prefill_first {
             return Err(
-                "--prefill-plan-ahead true fixes the pass after a prefill-only pass: it needs \
-                 --prefill-first true"
+                "--prefill-plan-ahead true fixes the next pass when a prefill-only pass runs or \
+                 prefill work waits: it needs --prefill-first true"
                     .to_string(),
             );
         }
@@ -1140,9 +1140,10 @@ pub fn usage() -> String {
        --block-size <n>         cache block/page size in tokens (default 16)\n\
        --prefix-cache <bool>    enable prefix caching + KV events (default true)\n\
        --prefill-first <bool>   SGLang-style: a pass with prefill runs prefill only (default false)\n\
-       --prefill-plan-ahead <bool>  with --prefill-first true: fix the pass after a prefill-only\n\
-                                pass when that pass starts, so arrivals during it wait one pass\n\
-                                longer (default false; needs --prefill-first true)\n\
+       --prefill-plan-ahead <bool>  with --prefill-first true: fix the next pass when a\n\
+                                prefill-only pass is put together or prefill work is left waiting,\n\
+                                so arrivals during that pass wait until the pass after (default\n\
+                                false; needs --prefill-first true)\n\
        --reserve-full-isl <bool>  admit a prompt only with KV room for all of it beyond its cached\n\
                                 blocks, head-of-line (vLLM's scheduler_reserve_full_isl; default true)\n\
        --context-length <n>     advertised context length (default 32768)\n\
