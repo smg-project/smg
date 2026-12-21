@@ -46,7 +46,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 ### `view.routing_key`
 
 Every binding uses this block where the view names it.
-Without it, a binding reads its sessions rule's headers, or gives its requests no key where it has no rule.
+Without it, a spec gives its requests no key, and no binding may name a sessions rule.
 The validator checks the block once and reports an entry's errors under `view.routing_key.sources[M]`.
 
 | Field | Type | Bounds | Default | Meaning |
@@ -189,13 +189,11 @@ The `least-cost` weight is at most 1e15.
 
 ## `sessions.<name>`
 
-With `view.routing_key`, write no `sticky_header`: the validator says it must be `left out while the spec names view.routing_key`.
-Without the block, write `sticky_header`: the validator says it must be `named while the spec names no view.routing_key`.
+A sessions rule reads its key from `view.routing_key`.
+A binding that names a sessions rule while the spec omits `view.routing_key` is refused.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `sticky_header` | string | Lower case; listed in `view.headers` | Required without `view.routing_key` | The header whose value is the session key. |
-| `headers` | list of strings | Unique; each listed in `view.headers` | `[]`: only the sticky header | The headers looked up in order for the key. |
 | `ttl_s` | integer | 1 or above; `4294967295` for ever | `14400` | How long an idle key stays pinned, in seconds. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps of idle keys. |
 | `assignment` | string | `delegate`, `random`, `min_load` or `min_group` | `delegate` | How a key seen for the first time finds its worker. |

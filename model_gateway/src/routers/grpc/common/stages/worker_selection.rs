@@ -673,6 +673,7 @@ impl<'a> SelectionInputs<'a> {
             rid_key: self.rid_key.as_deref(),
             rid: self.rid,
             cache_namespace: self.cache_namespace,
+            prefill_image_prefix: None,
             candidate_filter,
             tried: &[],
             hold: None,
@@ -743,8 +744,9 @@ impl WorkerSelectionStage {
                     .intermediate
                     .filter(|_| {
                         self.mode == WorkerSelectionMode::PrefillDecode
-                            && self.policy_registry.engine().is_none()
-                            && self.policy_registry.get_prefill_policy().name() == "cache_aware"
+                            && (self.policy_registry.engine().is_some()
+                                || self.policy_registry.get_prefill_policy().name()
+                                    == "cache_aware")
                     })
                     .and_then(|media| multimodal::prefill_image_prefix(inputs.ids, media)),
             ),
@@ -1171,6 +1173,7 @@ impl WorkerSelectionStage {
                             rid_key,
                             rid,
                             cache_namespace,
+                            prefill_image_prefix: None,
                             candidate_filter: None,
                             tried: &ctx.tried,
                             hold: None,
@@ -1261,6 +1264,7 @@ impl WorkerSelectionStage {
                     rid_key,
                     rid: ctx.routing.rid.as_deref(),
                     cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
                     hold: None,
@@ -1464,6 +1468,7 @@ impl WorkerSelectionStage {
             rid_key: self.policy_registry.derive_rid_key(rid),
             rid,
             cache_namespace: request.routing.cache_namespace,
+            prefill_image_prefix: None,
             candidate_filter: Some(&takes_the_request),
             tried: request.tried,
             hold: None,
@@ -1517,7 +1522,7 @@ impl WorkerSelectionStage {
         wire: Option<WireConstraint>,
         media: MediaDemands,
         demand: PairDemands,
-        prefill_image_prefix: Option<&PrefillImagePrefix>,
+        prefill_image_prefix: Option<&'a PrefillImagePrefix>,
         restated: impl Fn() -> placement::Stated + Send + Copy,
     ) -> Result<(AdmittedPdPair, PrefillAhead), Response> {
         // Who decides is read ahead of the admission and held to its end:
@@ -1557,7 +1562,8 @@ impl WorkerSelectionStage {
             sticky_key,
             |(prefill, _, _): &PlacedPdPair| prefill,
             move |capacity| {
-                let inputs = inputs().at_run(&mut ran);
+                let mut inputs = inputs().at_run(&mut ran);
+                inputs.prefill_image_prefix = prefill_image_prefix;
                 match held.take() {
                     Some((answer, stated)) => stage.placed_pd_pair_asked(
                         model, inputs, *wire, capacity, *demand, stated, answer,
@@ -2922,6 +2928,7 @@ impl WorkerSelectionStage {
                 rid_key,
                 rid,
                 cache_namespace,
+                prefill_image_prefix: None,
                 candidate_filter,
                 tried,
                 hold,
@@ -4287,6 +4294,10 @@ mod selection_tags;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/encode_callers.rs"]
 mod encode_callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/image_prefix.rs"]
+mod image_prefix;
 
 #[cfg(test)]
 mod tests {

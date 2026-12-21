@@ -1182,10 +1182,7 @@ fn check_estimated_alike(
         let own = sources.of_binding(earlier);
         if most != u32::MAX && beside.leaves_to_none(first) {
             let reads_ring = |name: &str| ring(name).is_some();
-            let key = own.as_ref().map(|_| match document.view.routing_key {
-                Some(_) => "view.routing_key".to_owned(),
-                None => format!("bindings[{first}].sessions"),
-            });
+            let key = own.as_ref().map(|_| "view.routing_key".to_owned());
             check_estimated_alone(first, earlier, key, reads_ring)?;
         }
         let last = beside.reach_of_a_request(first).min(specs.len() - 1);
@@ -1416,9 +1413,8 @@ fn check_binding_rules(
             let reason = "a rule the document lists under `sessions`";
             return Err(at.bad("sessions", format!("{name:?}"), reason));
         };
-        check_sessions(sessions, name, cx.view, cx.index)?;
+        let routing_key = check_sessions(name, cx.view, at)?;
         if sessions.issue_session_id {
-            let routing_key = cx.view.routing_key.as_ref();
             let issued =
                 check_issued_id(sessions, name, cx.index, cx.issues_session_ids, routing_key);
             if let Some((path, what)) = issued? {
@@ -1750,7 +1746,7 @@ impl PolicySpec {
         check_tenants(self, stated.tenants, &mut deferred)?;
         check_tenants_listed(self)?;
         // The sticky rules, each by its own shape, ahead of the bindings that name them.
-        check_session_rules(&self.sessions, &self.view, denied_headers)?;
+        check_session_rules(&self.sessions)?;
         // A binding addresses its profile by position in the built vector, which holds every
         // profile only once the deferred check has passed; the bound keeps the position in a u16.
         let mut positions: BTreeMap<&str, u16> = BTreeMap::new();
@@ -1767,11 +1763,6 @@ impl PolicySpec {
             let share = load_limits::HostShare::of(catalog.reads_share(), catalog.states_hosts());
             load_limits::admitted_of(self, &signal_columns, sent, share, &mut deferred)?
         };
-        #[cfg(feature = "in-process")]
-        if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {
-            needs.loads |= loads;
-            needs.prompt_size |= sizes;
-        }
         let mut bindings = Vec::with_capacity(self.bindings.len());
         let mut live_profiles = BTreeSet::new();
         if has_shadows {
@@ -1897,15 +1888,11 @@ impl PolicySpec {
         needs.headers |= !self.view.headers.is_empty();
         let mut engine = Engine::built(build, bindings, self.generation, needs);
         #[cfg(feature = "in-process")]
-        if let Some(admitted) = admitted {
-            engine.admit(admitted);
-        }
-        #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());
             let states = states || !self.view.priority.is_default();
             let matched = |binding: &BindingSpec| binding.matcher.priority.is_some();
-            let holds = engine.admitted().is_some_and(|on| {
+            let holds = admitted.as_ref().is_some_and(|on| {
                 on.queues_requests()
                     || (on.has_load_limits()
                         && (uses_added_stage(&self.profiles) || catalog.asks_controller()))
@@ -1944,6 +1931,10 @@ impl PolicySpec {
         engine.rows_apart(&apart);
         if matches_requests {
             engine.match_requests(asked);
+        }
+        #[cfg(feature = "in-process")]
+        if let Some(admitted) = admitted {
+            engine.admit(admitted);
         }
         #[cfg(feature = "in-process")]
         {
