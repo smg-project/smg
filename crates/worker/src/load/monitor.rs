@@ -934,6 +934,21 @@ impl PushedFile {
             ..Default::default()
         })
     }
+
+    fn sync_sampled_at(&mut self, fallback: Instant) {
+        let (mut rep, mut ph) = (None, None);
+        for (row, s) in self.report.loads.iter().zip(&self.samples) {
+            if let Some(at) = (!s.is_excluded()).then_some(row.sampled_at).flatten() {
+                let slot = if row.is_placeholder {
+                    &mut ph
+                } else {
+                    &mut rep
+                };
+                *slot = Some(slot.map_or(at, |prev: Instant| prev.max(at)));
+            }
+        }
+        self.report.sampled_at = rep.or(ph).or(Some(fallback));
+    }
 }
 
 /// Width verification of one rank on the current load stream: `Unattested`
@@ -1143,7 +1158,7 @@ fn keep_telemetry(
 
 /// A pushed record is sampled this much before its receipt on top of its own
 /// `age_ms`: the servicer-to-gateway one-way latency.
-const PUSHED_ONE_WAY_MARGIN: Duration = Duration::from_millis(20);
+pub(crate) const PUSHED_ONE_WAY_MARGIN: Duration = Duration::from_millis(20);
 const PUSHED_PUBLISH_WINDOW: Duration = Duration::from_millis(20);
 const POLLED_PUBLISH_WINDOW: Duration = PUSHED_PUBLISH_WINDOW;
 
@@ -1397,8 +1412,8 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         file.sync_rank_count();
+        file.sync_sampled_at(sampled_at);
         let report = &mut file.report;
-        report.sampled_at = Some(sampled_at);
         report.timestamp.clear();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
         // Keep the receipt and its row under the same lock.
@@ -1774,6 +1789,7 @@ impl<G: Generation> WorkerMonitor<G> {
             );
         }
         file.sync_rank_count();
+        file.sync_sampled_at(received);
         let keep = file.rank_set().unwrap_or(0);
         let report = &mut file.report;
         if departed || authoritative {
