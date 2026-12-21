@@ -1,6 +1,10 @@
 pub(crate) mod issued;
 
-use std::{cell::Cell, fmt, sync::OnceLock};
+use std::{
+    cell::Cell,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use smg_worker::identity::basic::Worker;
 
@@ -297,6 +301,9 @@ pub struct PlaceRequest<'a> {
     pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
     pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
     pub refusal_block_kept: Option<&'a Cell<Option<RefusalBlock>>>,
+    /// Admission name whose rate limits this request already paid; matching admissions skip
+    /// charging while load limits, scheduler queues, and preemption still run.
+    pub paid_admission: Option<&'a Cell<Option<Arc<str>>>>,
     /// In a call that sets a capped band, copy with `made: request.made.clone()` to
     /// preserve it. Outside a call use `made: Default::default()`.
     pub(crate) made: Cell<Option<i32>>,
@@ -343,6 +350,7 @@ impl<'a> PlaceRequest<'a> {
             refusal_amount_kept: None,
             would_refuse_kept: None,
             refusal_block_kept: None,
+            paid_admission: None,
             made: Cell::new(None),
             passed: false,
         }

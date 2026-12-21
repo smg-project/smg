@@ -1143,3 +1143,187 @@ fn a_labelled_place_under_another_picker_is_decided_whole_under_a_limit() {
     assert!(own.load_limits[0].get().is_some(), "a whole decision ran");
     assert!(own.labelled_charged(&document.spec, MODEL).is_none());
 }
+
+#[test]
+fn paid_admission_skips_duplicate_charge_only_for_same_admission_across_fast_and_held_paths() {
+    use crate::{engine::decision::ShedReason, tracking::lease::ReleaseReason};
+
+    let engine_of = |spec: &PolicySpec| {
+        let catalog = StageRegistry::builtin()
+            .stating_tenants()
+            .holding_requests();
+        let applied = AppliedSpec::validate_in(spec, &catalog, &[]).expect("a valid policy spec");
+        hosted_as(applied)
+    };
+    let list_of = |model: &str, url: &str| {
+        let worker: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .health_config(no_health_check())
+                .models(vec![ModelCard::new(model)])
+                .build(),
+        );
+        PublishedList::new(Arc::new([worker]))
+    };
+
+    // Fast `charged_ahead` path: rate-limit-only wildcard admission.
+    let fast_spec = limiting(
+        stock("round_robin"),
+        1,
+        json!([{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }]),
+    );
+    let fast = engine_of(&fast_spec);
+    let list_a = list_of(MODEL, "http://127.0.0.1:40101");
+    let list_b = list_of("other", "http://127.0.0.1:40102");
+    let paid = Cell::new(None);
+    let mut req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a.tenant = Some("t-fast");
+    req_a.paid_admission = Some(&paid);
+    let _p1 = fast.place(&req_a).expect("first ask passes");
+    assert_eq!(paid.take().as_deref(), Some("batch"));
+    paid.set(Some(Arc::from("batch")));
+
+    let mut req_b = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_b.tenant = Some("t-fast");
+    req_b.paid_admission = Some(&paid);
+    let _p2 = fast
+        .place(&req_b)
+        .expect("same paid admission skips duplicate RPM");
+    assert_eq!(limits_of(fast), [([1, 0, 0, 0, 0], 1)]);
+
+    let fresh = Cell::new(None);
+    let mut req_second = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_second.tenant = Some("t-fast");
+    req_second.paid_admission = Some(&fresh);
+    assert!(matches!(
+        fast.place(&req_second),
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        })
+    ));
+    assert!(fresh.into_inner().is_none(), "refusal writes no paid name");
+
+    // Distinct admissions: paying `gate_a` still charges `gate_b`.
+    let split_spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate_a": { "rate_limits": [{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }] },
+            "gate_b": { "rate_limits": [{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }] },
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "gate_a" },
+            { "match": { "model": "other" }, "profile": "p", "admission": "gate_b" },
+        ],
+    }))
+    .expect("two-admission spec");
+    let split = engine_of(&split_spec);
+    let paid_split = Cell::new(None);
+    let mut req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a.tenant = Some("t-split");
+    req_a.paid_admission = Some(&paid_split);
+    let _pa = split.place(&req_a).expect("gate_a passes");
+    assert_eq!(paid_split.take().as_deref(), Some("gate_a"));
+    paid_split.set(Some(Arc::from("gate_a")));
+
+    let mut req_b = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_b.tenant = Some("t-split");
+    req_b.paid_admission = Some(&paid_split);
+    let _pb = split.place(&req_b).expect("gate_b charged once");
+    assert_eq!(paid_split.into_inner().as_deref(), Some("gate_b"));
+
+    let mut req_b2 = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_b2.tenant = Some("t-split");
+    assert!(matches!(
+        split.place(&req_b2),
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        })
+    ));
+
+    // Held load-limit + scheduler path: same paid admission skips RPM while still holding on B.
+    let held_spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+                "rate_limits": [{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }],
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [{ "priority": 0, "size": 2, "timeout_ms": 60_000 }],
+                },
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }],
+    }))
+    .expect("held spec");
+    let held = engine_of(&held_spec);
+    let paid_held = Cell::new(None);
+    let mut req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a.tenant = Some("t-held");
+    req_a.paid_admission = Some(&paid_held);
+    let placed_a = held.place(&req_a).expect("model A placed");
+    drop(placed_a);
+    assert_eq!(paid_held.take().as_deref(), Some("batch"));
+    paid_held.set(Some(Arc::from("batch")));
+
+    let mut ahead_req = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    ahead_req.tenant = Some("t-ahead");
+    let ahead_b = held.place(&ahead_req).expect("ahead fills B");
+
+    let mut req_b_held = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_b_held.tenant = Some("t-held");
+    req_b_held.paid_admission = Some(&paid_held);
+    let ticket = match held.place(&req_b_held) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected B to hold on its own load limit, got {other:?}"),
+    };
+    held.give_up(ticket, ReleaseReason::Abandoned);
+    drop(ahead_b);
+
+    let mut req_b_ok = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_b_ok.tenant = Some("t-held");
+    req_b_ok.paid_admission = Some(&paid_held);
+    let _placed_b = held.place(&req_b_ok).expect("B passes once room frees");
+
+    let mut req_b_second = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    req_b_second.tenant = Some("t-held");
+    assert!(matches!(
+        held.place(&req_b_second),
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        })
+    ));
+
+    // Token + request rate-limit (`charge_at`) path.
+    let token_spec = limiting(
+        stock("round_robin"),
+        1,
+        json!([{ "by": "tenant", "requests_per_minute": 1, "tokens_per_minute": 1000, "mode": "enforce" }]),
+    );
+    let token_engine = engine_of(&token_spec);
+    let paid_tok = Cell::new(None);
+    let mut tok_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    tok_a.tenant = Some("t-tok");
+    tok_a.body_tokens = 10;
+    tok_a.paid_admission = Some(&paid_tok);
+    let _ta = token_engine.place(&tok_a).expect("token A passes");
+    assert_eq!(paid_tok.take().as_deref(), Some("batch"));
+    paid_tok.set(Some(Arc::from("batch")));
+
+    let mut tok_b = PlaceRequest::of("other", WorkerLists::Single(list_b.lent()));
+    tok_b.tenant = Some("t-tok");
+    tok_b.body_tokens = 10;
+    tok_b.paid_admission = Some(&paid_tok);
+    let _tb = token_engine
+        .place(&tok_b)
+        .expect("token B skips duplicate RPM for same admission");
+}

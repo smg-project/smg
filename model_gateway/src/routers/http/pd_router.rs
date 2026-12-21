@@ -931,6 +931,7 @@ impl PDRouter {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    ..Default::default()
                 },
                 sticky_key,
                 move || {
@@ -1174,6 +1175,7 @@ impl PDRouter {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    ..Default::default()
                 };
                 let pairs = || self.pd_pairs(model_id);
                 let noted = |(moved, guard): DecodeMoved| {
@@ -3564,6 +3566,7 @@ impl RouterTrait for PDRouter {
                     hold: Some(&hold),
                     asked_again: false,
                     missed: None,
+                    ..Default::default()
                 },
                 placement::stating(
                     &self.policy_registry,

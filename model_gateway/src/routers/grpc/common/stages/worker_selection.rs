@@ -679,6 +679,7 @@ impl<'a> SelectionInputs<'a> {
             hold: None,
             asked_again: false,
             missed: None,
+            ..Default::default()
         }
     }
 }
@@ -1179,6 +1180,7 @@ impl WorkerSelectionStage {
                             hold: None,
                             asked_again: false,
                             missed: None,
+                            ..Default::default()
                         };
                         let snapshot = self.canonical_snapshot(model_id);
                         let ask = asking.ask_of(
@@ -1270,6 +1272,7 @@ impl WorkerSelectionStage {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    ..Default::default()
                 };
                 let before = &ctx.workers;
                 let policies = &self.policy_registry;
@@ -1474,6 +1477,7 @@ impl WorkerSelectionStage {
             hold: None,
             asked_again: false,
             missed: None,
+            ..Default::default()
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -2934,6 +2938,7 @@ impl WorkerSelectionStage {
                 hold,
                 asked_again: false,
                 missed: None,
+                ..Default::default()
             },
             stated,
             answer,
