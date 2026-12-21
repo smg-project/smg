@@ -1,8 +1,7 @@
 use std::{
-    array,
     cell::RefCell,
     collections::{BTreeMap, HashMap},
-    marker::PhantomData,
+    rc::Rc,
     sync::Mutex,
     time::Duration,
 };
@@ -2593,81 +2592,160 @@ impl<S: tracing::Subscriber> Layer<S> for EventLines {
 }
 
 pub(super) struct RefusalLogState {
-    now: Mutex<Instant>,
-    throttles: [KeyedLogThrottle; Refusal::COUNT],
-}
-
-impl RefusalLogState {
-    pub(super) fn throttle(&self, kind: Refusal) -> &KeyedLogThrottle {
-        &self.throttles[kind.index()]
-    }
-
-    fn now(&self) -> Instant {
-        use std::sync::PoisonError;
-
-        *self.now.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+    now: std::cell::Cell<Instant>,
+    pub(super) throttles: RefusalThrottles,
 }
 
 thread_local! {
-    static TEST_REFUSAL_LOG: RefCell<Option<Arc<RefusalLogState>>> = const { RefCell::new(None) };
+    static TEST_REFUSAL_LOG: RefCell<Option<Rc<RefusalLogState>>> = const { RefCell::new(None) };
 }
 
-pub(super) fn refusal_log_scope() -> Option<Arc<RefusalLogState>> {
+pub(super) fn refusal_log_scope() -> Option<Rc<RefusalLogState>> {
     TEST_REFUSAL_LOG.with(|slot| slot.borrow().clone())
 }
 
 pub(super) fn refusal_log_now() -> Option<Instant> {
-    TEST_REFUSAL_LOG.with(|slot| slot.borrow().as_ref().map(|state| state.now()))
+    TEST_REFUSAL_LOG.with(|slot| slot.borrow().as_ref().map(|state| state.now.get()))
 }
 
 #[must_use = "dropping the value restores the real refusal log clock"]
 pub(crate) struct RefusalLogClock {
-    state: Arc<RefusalLogState>,
-    previous: Option<Arc<RefusalLogState>>,
-    _not_send: PhantomData<*const ()>,
+    state: Rc<RefusalLogState>,
 }
 
 impl RefusalLogClock {
     pub(crate) fn advance(&self, by: Duration) {
-        use std::sync::PoisonError;
-
-        let mut now = self
-            .state
-            .now
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *now += by;
+        self.state.now.set(self.state.now.get() + by);
     }
 }
 
 impl Drop for RefusalLogClock {
     fn drop(&mut self) {
-        let previous = self.previous.take();
         let _ = TEST_REFUSAL_LOG.try_with(|slot| {
-            *slot.borrow_mut() = previous;
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|current| Rc::ptr_eq(current, &self.state))
+            {
+                *slot = None;
+            }
         });
     }
 }
 
 /// Scopes fresh per-kind refusal throttles and a controllable clock to the current thread.
 pub(crate) fn refusal_log_clock() -> RefusalLogClock {
-    let state = Arc::new(RefusalLogState {
-        now: Mutex::new(Instant::now()),
-        throttles: array::from_fn(|_| {
-            KeyedLogThrottle::new(
-                REFUSAL_LINES_PER_SECOND,
-                REFUSAL_LOG_WINDOW,
-                REFUSAL_LOG_MODELS,
-            )
-        }),
+    let state = Rc::new(RefusalLogState {
+        now: std::cell::Cell::new(Instant::now()),
+        throttles: RefusalThrottles::new(),
     });
-    let previous = TEST_REFUSAL_LOG.with(|slot| slot.borrow_mut().replace(Arc::clone(&state)));
-    RefusalLogClock {
-        state,
-        previous,
-        _not_send: PhantomData,
+    TEST_REFUSAL_LOG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(
+            slot.is_none(),
+            "a refusal log scope is already installed on this thread"
+        );
+        *slot = Some(Rc::clone(&state));
+    });
+    RefusalLogClock { state }
+}
+
+#[test]
+fn overlapping_refusal_log_clock_guards_are_rejected() {
+    let first = refusal_log_clock();
+    let start = refusal_log_now().expect("first guard installed");
+    let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(refusal_log_clock));
+    assert!(
+        second.is_err(),
+        "a second active guard on one thread panics"
+    );
+    assert!(
+        refusal_log_scope().is_some(),
+        "rejected second guard leaves the active guard installed"
+    );
+    first.advance(Duration::from_millis(5));
+    assert_eq!(
+        refusal_log_now(),
+        Some(start + Duration::from_millis(5)),
+        "active guard clock still controls refusal_log_now"
+    );
+    drop(first);
+    assert!(refusal_log_scope().is_none());
+    let _next = refusal_log_clock();
+    assert!(refusal_log_scope().is_some());
+}
+
+#[test]
+fn every_refusal_kind_has_an_independent_allowance_on_the_same_key() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let clock = refusal_log_clock();
+    let registry = WorkerRegistry::new();
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
+    };
+    let model = "unregistered-model";
+    let allowance = usize::try_from(REFUSAL_LINES_PER_SECOND).unwrap();
+    let count = || lines.lock().unwrap().len();
+    let kinds = [
+        Refusal::NoAvailableWorkers,
+        Refusal::ModelNotFound,
+        Refusal::NoMediaRefCapableWorker,
+        Refusal::NoPlanBound,
+        Refusal::OverloadShed,
+    ];
+    let report_each = |kind: Refusal| match kind {
+        Refusal::NoAvailableWorkers => {
+            report_refusal(&registry, site, None, model, no_available_workers("down"))
+        }
+        Refusal::ModelNotFound => {
+            report_refusal(&registry, site, None, model, error::model_not_found(model))
+        }
+        Refusal::NoMediaRefCapableWorker => report_refusal(
+            &registry,
+            site,
+            None,
+            model,
+            no_media_ref_capable_worker("no vision worker"),
+        ),
+        Refusal::NoPlanBound => {
+            report_refusal(&registry, site, None, model, no_plan_bound(model, "single"))
+        }
+        Refusal::OverloadShed => report_candidate_overload_shed(
+            &registry,
+            site,
+            model,
+            2,
+            overload::selection_shed(model),
+        ),
+    };
+
+    for (i, &kind) in kinds.iter().enumerate() {
+        for _ in 0..(2 * allowance) {
+            let reported = report_each(kind);
+            assert!(reported.extensions().get::<ReportedRefusal>().is_some());
+        }
+        assert_eq!(
+            count(),
+            (i + 1) * allowance,
+            "kind {i} gets its own allowance even when sharing the empty key"
+        );
     }
+
+    clock.advance(REFUSAL_LOG_WINDOW - Duration::from_millis(1));
+    for kind in kinds {
+        report_each(kind);
+    }
+    assert_eq!(count(), kinds.len() * allowance);
+
+    clock.advance(Duration::from_millis(1));
+    for kind in kinds {
+        report_each(kind);
+    }
+    assert_eq!(count(), kinds.len() * allowance + kinds.len());
 }
 
 #[test]
@@ -2708,6 +2786,7 @@ fn the_refusal_line_writes_the_callers_model_name_quoted() {
 fn a_refusal_is_marked_and_written_once_at_warn_with_the_pools_state() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let clock = refusal_log_clock();
     let registry = WorkerRegistry::new();
     let down = BasicWorkerBuilder::new("http://worker-down:8080")
         .model(ModelCard::new("m1"))
@@ -2798,7 +2877,7 @@ fn a_refusal_is_marked_and_written_once_at_warn_with_the_pools_state() {
     refuse("m4", error::model_not_found("m4"));
     assert_eq!(count(), 4, "a new unknown name opens no fresh allowance");
 
-    std::thread::sleep(window + Duration::from_millis(10));
+    clock.advance(window);
     refuse("m1", no_available_workers("every worker is down"));
     assert!(line(4).contains("suppressed=3"), "{:?}", line(4));
     refuse("m5", error::model_not_found("m5"));
@@ -3027,6 +3106,7 @@ fn overload_shed_omits_mismatched_overloaded_field_for_wildcard_and_mixed_transp
 fn a_503_for_a_name_without_workers_shares_one_allowance_with_the_other_unknown_names() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let clock = refusal_log_clock();
     let registry = WorkerRegistry::new();
     let down = BasicWorkerBuilder::new("http://worker-down:8080")
         .model(ModelCard::new("m1"))
@@ -3087,7 +3167,7 @@ fn a_503_for_a_name_without_workers_shares_one_allowance_with_the_other_unknown_
         line(2)
     );
 
-    std::thread::sleep(window + Duration::from_millis(10));
+    clock.advance(window);
     refuse("x4");
     assert!(line(3).contains("model_id=\"x4\""), "{:?}", line(3));
     assert!(line(3).contains("suppressed=1"), "{:?}", line(3));
