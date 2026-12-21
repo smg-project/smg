@@ -274,7 +274,9 @@ fn flat_store_fields_and_content_hashes_only_wire_round_trip() {
         ..Default::default()
     };
     let hashes_wire = hashes_only.encode_to_vec();
+    // Packed field 14: tag ((14 << 3) | 2 = 0x72) and 16-byte length.
     assert_eq!(hashes_wire.len(), 1 + 1 + 16);
+    assert_eq!(&hashes_wire[..2], &[0x72, 0x10]);
     assert_eq!(
         common::KvBlocksStored::decode(hashes_wire.as_slice()).expect("group store decodes"),
         hashes_only
@@ -286,7 +288,11 @@ fn flat_store_fields_and_content_hashes_only_wire_round_trip() {
         block_size: 16,
         ..Default::default()
     };
-    let decoded_flat = common::KvBlocksStored::decode(flat.encode_to_vec().as_slice())
-        .expect("flat store decodes");
-    assert_eq!(decoded_flat, flat);
+    let flat_wire = flat.encode_to_vec();
+    // Tag, length, and 8 bytes per hash for packed fields 14 and 15; field 16 tag is 2 bytes.
+    assert_eq!(flat_wire.len(), (1 + 1 + 24) + (1 + 1 + 24) + (2 + 1));
+    assert_eq!(
+        common::KvBlocksStored::decode(flat_wire.as_slice()).expect("flat store decodes"),
+        flat
+    );
 }
