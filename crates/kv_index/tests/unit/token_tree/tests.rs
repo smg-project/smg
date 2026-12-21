@@ -4532,6 +4532,14 @@ fn assert_prefix_ownership_and_counts(tree: &TokenTree, tenants: &[&str]) {
     }
 }
 
+struct ReleaseFlag<'a>(&'a AtomicBool);
+
+impl Drop for ReleaseFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[test]
 fn evict_by_size_concurrent_extension_keeps_prefix_owned() {
     for shared_prefix in [false, true] {
@@ -4558,6 +4566,7 @@ fn evict_by_size_concurrent_extension_keeps_prefix_owned() {
         };
 
         thread::scope(|scope| {
+            let release = ReleaseFlag(&release_insert);
             let inserter = scope.spawn(|| {
                 tree.match_and_insert_with(&px, |_| {
                     in_select.store(true, Ordering::Release);
@@ -4596,7 +4605,7 @@ fn evict_by_size_concurrent_extension_keeps_prefix_owned() {
                 "evictor never entered leaf eviction on P"
             );
 
-            release_insert.store(true, Ordering::Release);
+            drop(release);
             let waited = Instant::now() + Duration::from_millis(50);
             while !p_node.children.contains_key(&x_key) && Instant::now() < waited {
                 thread::yield_now();
@@ -4683,6 +4692,7 @@ fn match_and_insert_replay_concurrent_eviction_keeps_prefix_owned() {
     let release_insert = AtomicBool::new(false);
 
     thread::scope(|scope| {
+        let release = ReleaseFlag(&release_insert);
         let inserter = scope.spawn(|| {
             tree.match_and_insert_with(&pc, |_| {
                 in_select.store(true, Ordering::Release);
@@ -4702,7 +4712,7 @@ fn match_and_insert_replay_concurrent_eviction_keeps_prefix_owned() {
         );
 
         let c_tokens_guard = c_node.tokens.write();
-        release_insert.store(true, Ordering::Release);
+        drop(release);
         let deadline = Instant::now() + Duration::from_secs(2);
         while !matches!(p_node.children.try_get_mut(&c_key), TryResult::Locked)
             && Instant::now() < deadline
@@ -4715,10 +4725,15 @@ fn match_and_insert_replay_concurrent_eviction_keeps_prefix_owned() {
         );
 
         let evictor = scope.spawn(|| tree.evict_tenant(&tenant("t1"), 0));
-        let waited = Instant::now() + Duration::from_millis(50);
-        while p_node.tenant_last_access_time.contains_key("t1") && Instant::now() < waited {
+        let waiting = |s: u32| s & LEAF_EVICTING != 0 && s & !LEAF_EVICTING != 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !waiting(p_node.leaf_state.load(Ordering::Acquire)) && Instant::now() < deadline {
             thread::yield_now();
         }
+        assert!(
+            waiting(p_node.leaf_state.load(Ordering::Acquire)),
+            "evictor never blocked on P's active replay extender"
+        );
 
         drop(c_tokens_guard);
         evictor.join().unwrap();
@@ -4877,4 +4892,110 @@ fn concurrent_leaf_extensions_and_evictions_preserve_tree_invariants() {
             assert_prefix_ownership(&tree);
         }
     }
+}
+
+#[test]
+fn remove_tenant_all_purges_ancestors_across_concurrent_splits() {
+    let full = make_tokens(345_000, 7);
+
+    let tree = TokenTree::new();
+    for pages in [1, 3, 5, 7] {
+        tree.insert_tokens(&full[..pages * PAGE_SIZE], "t1");
+    }
+    let mut passes = 0usize;
+    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
+        passes = pass;
+        if let Some(&split_pages) = [6usize, 4, 2].get(pass - 1) {
+            tree.insert_tokens(&full[..split_pages * PAGE_SIZE], "t2");
+        }
+    });
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "t1 retained ancestor tokens after splits across passes (passes={passes})"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    let tree = TokenTree::new();
+    for pages in [1, 3, 5, 7] {
+        tree.insert_tokens(&full[..pages * PAGE_SIZE], "t1");
+    }
+    let mut passes = 0usize;
+    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
+        passes = pass;
+        if pass == 1 {
+            for split_pages in [6, 4, 2] {
+                tree.insert_tokens(&full[..split_pages * PAGE_SIZE], "t2");
+            }
+        }
+    });
+    assert_eq!(
+        passes, 1,
+        "queued parents should purge the whole chain in one pass"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_full_walk_checks_parent_once_in_linear_time() {
+    let tree = TokenTree::new();
+    let parent = make_tokens(346_000, 1);
+    let children = 256usize;
+    for i in 0..children {
+        let mut seq = parent.clone();
+        seq.extend(make_tokens(347_000 + (i as u32) * 32, 1));
+        tree.insert_tokens(&seq, "t1");
+        tree.insert_tokens(&seq, "t2");
+    }
+    tree.add_tenant_tokens(intern_tenant("t1"), PAGE_SIZE);
+
+    CHILD_TENANT_CHECKS.with(|n| n.set(0));
+    tree.remove_tenant_all(&tenant("t1"));
+    let checks = CHILD_TENANT_CHECKS.with(|n| n.get());
+
+    assert_eq!(
+        reachable_tokens(&tree, "t1"),
+        0,
+        "t1 must be removed from parent and all children"
+    );
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t2")),
+        (children + 1) * PAGE_SIZE
+    );
+    assert!(
+        checks <= children,
+        "full-walk purge performed {checks} child tenant checks for {children} children (expected <= {children})"
+    );
+    assert_prefix_ownership(&tree);
+
+    let tree = TokenTree::new();
+    let parent = make_tokens(356_000, 1);
+    let split_children = 64usize;
+    let mut split_prefixes = Vec::with_capacity(split_children);
+    for i in 0..split_children {
+        let mut seq = parent.clone();
+        seq.extend(make_tokens(357_000 + (i as u32) * 64, 2));
+        tree.insert_tokens(&seq, "t1");
+        split_prefixes.push(seq[..2 * PAGE_SIZE].to_vec());
+    }
+    CHILD_TENANT_CHECKS.with(|n| n.set(0));
+    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
+        if pass == 1 {
+            for prefix in &split_prefixes {
+                tree.insert_tokens(prefix, "t2");
+            }
+        }
+    });
+    let split_checks = CHILD_TENANT_CHECKS.with(|n| n.get());
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert!(
+        split_checks <= 2 * split_children + 1,
+        "split-parent purge performed {split_checks} child tenant checks for {split_children} split children (expected <= {})",
+        2 * split_children + 1
+    );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
