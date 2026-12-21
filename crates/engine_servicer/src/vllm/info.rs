@@ -229,6 +229,9 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
             unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
         },
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     let dp_rank_count = i32::try_from(loads.len()).unwrap_or(i32::MAX);
     Ok(vllm::GetLoadsResponse {
         timestamp: chrono::Utc::now().to_rfc3339(),

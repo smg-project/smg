@@ -7687,3 +7687,56 @@ async fn open_loads_only_stream_terminates_and_rank_load_clears_on_engine_death(
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    let mut h = harness(model_info(), None).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 2,
+                num_waiting_reqs: 1,
+                kv_cache_usage: 0.4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("send stats");
+    wait_until(|| {
+        h.server
+            .state
+            .rank_load(Some(0))
+            .is_some_and(|load| load.running_requests == 2)
+    })
+    .await;
+
+    let state = Arc::clone(&h.server.state);
+    let err = crate::testing::get_loads_across_disconnect(
+        move || info::loads(&state, None),
+        || async {
+            h.engine_out
+                .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+                .await
+                .expect("send dead sentinel");
+            wait_until(|| {
+                !h.server
+                    .state
+                    .shared
+                    .engine()
+                    .expect("engine set")
+                    .is_alive()
+            })
+            .await;
+        },
+    )
+    .await
+    .expect_err("mid-GetLoads disconnect must return Unavailable instead of placeholders");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "engine is not alive");
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}

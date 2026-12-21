@@ -449,3 +449,60 @@ async fn open_subscribe_kv_events_streams_survive_drain_and_kv_publisher_rebind(
 
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() {
+    let dir = tempfile::tempdir().expect("servicer directory");
+    let handshake = handshake_address(dir.path());
+    let server = SglangServicerServer::start(config(dir.path(), &handshake, model_info()))
+        .expect("servicer starts");
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+
+    let engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(0),
+        sglang_ready_response(),
+    )
+    .await
+    .expect("engine handshake");
+    wait_until(|| server.engine_ready()).await;
+    let (mut engine_in, mut engine_out) = engine.split();
+
+    let mut gen = client
+        .generate(generate_request("sglang-mid-loads", true, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut engine_in).await;
+    send(
+        &mut engine_out,
+        &batch(
+            "sglang-mid-loads",
+            vec![10],
+            1,
+            None,
+            Some((3, 2, 400, 1000)),
+        ),
+    )
+    .await;
+    chunk(gen.message().bounded().await.unwrap().unwrap());
+
+    let state = Arc::clone(&server.state);
+    let err = crate::testing::get_loads_across_disconnect(
+        move || info::loads(&state, None),
+        || async {
+            engine_out
+                .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+                .await
+                .expect("send dead sentinel");
+            wait_until(|| !server.state.shared.engine().expect("engine set").is_alive()).await;
+        },
+    )
+    .await
+    .expect_err("mid-GetLoads disconnect must return Unavailable instead of placeholders");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "engine is not alive");
+
+    drop(gen);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}

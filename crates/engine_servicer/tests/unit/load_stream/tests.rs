@@ -654,16 +654,58 @@ async fn terminal_engine_disconnect_ends_load_stream_immediately_without_heartbe
     assert_eq!(queued_err.message(), "engine is not alive");
     assert!(queued.next().await.is_none());
 
-    let dead_at = Instant::now();
-    parked_source.alive.store(false, Ordering::Release);
-    parked_source.closed_tx.send_replace(true);
-    let parked_err = tokio::time::timeout(Duration::from_secs(1), parked.next())
-        .await
-        .expect("parked stream resolves immediately")
-        .expect("error item")
-        .expect_err("parked stream ends with Unavailable");
-    assert_eq!(parked_err.code(), Code::Unavailable);
-    assert_eq!(parked_err.message(), "engine is not alive");
-    assert_eq!(dead_at.elapsed(), Duration::ZERO);
+    let (min_gap_tx, _) = watch::channel(false);
+    let min_gap_source = Arc::new(LiveRanks {
+        inner: Ranks::new(vec![Some(idle(4))]),
+        alive: AtomicBool::new(true),
+        closed_tx: min_gap_tx,
+    });
+    let mut min_gap_parked = load_records(
+        Arc::clone(&min_gap_source) as Arc<dyn RankedLoads>,
+        Some(min_gap_source.inner.signal.clone()),
+        production(),
+    );
+    let _ = read(&mut min_gap_parked).await;
+    {
+        let min_gap_next = min_gap_parked.next();
+        tokio::pin!(min_gap_next);
+        assert!(
+            futures::poll!(min_gap_next.as_mut()).is_pending(),
+            "stream must enter its min_gap wait before disconnect"
+        );
+        let dead_at = Instant::now();
+        min_gap_source.alive.store(false, Ordering::Release);
+        min_gap_source.closed_tx.send_replace(true);
+        let err = tokio::time::timeout(Duration::from_secs(1), min_gap_next)
+            .await
+            .expect("min_gap stream resolves immediately")
+            .expect("error item")
+            .expect_err("min_gap stream ends with Unavailable");
+        assert_eq!(err.code(), Code::Unavailable);
+        assert_eq!(err.message(), "engine is not alive");
+        assert_eq!(dead_at.elapsed(), Duration::ZERO);
+    }
+    assert!(min_gap_parked.next().await.is_none());
+
+    tokio::time::advance(production().min_gap).await;
+    {
+        let parked_next = parked.next();
+        tokio::pin!(parked_next);
+        assert!(
+            futures::poll!(parked_next.as_mut()).is_pending(),
+            "parked stream must enter its wait before disconnect"
+        );
+        let dead_at = Instant::now();
+        parked_source.alive.store(false, Ordering::Release);
+        parked_source.closed_tx.send_replace(true);
+        let parked_err = tokio::time::timeout(Duration::from_secs(1), parked_next)
+            .await
+            .expect("parked stream resolves immediately")
+            .expect("error item")
+            .expect_err("parked stream ends with Unavailable");
+        assert_eq!(parked_err.code(), Code::Unavailable);
+        assert_eq!(parked_err.message(), "engine is not alive");
+        assert_eq!(dead_at.elapsed(), Duration::ZERO);
+    }
     assert!(parked.next().await.is_none());
 }

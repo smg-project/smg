@@ -2099,8 +2099,8 @@ impl Subscriber {
                 tokio::select! {
                     biased;
                     () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
-                    received = self.rx.recv() => Waited::Live(received),
                     () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                    received = self.rx.recv() => Waited::Live(received),
                 }
             } else {
                 Waited::Live(self.rx.recv().await)

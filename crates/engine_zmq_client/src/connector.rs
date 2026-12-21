@@ -1081,18 +1081,21 @@ impl<P: EngineProtocol> ClientInner<P> {
         }
     }
 
+    /// The caller holds `registry` with `closed` set, so `is_alive()` never reads false before
+    /// `closed()` turns true.
     fn close_routing(&self) {
         let mut routing = self.routing.lock();
         routing.closed = true;
         routing.ranks.clear();
         routing.load.clear();
+        drop(routing);
+        self.closed_tx.send_replace(true);
     }
 
     fn fail_in_flight(&self, error: Arc<Error>) {
         let mut registry = self.registry.lock();
         registry.fail_all(error);
         self.close_routing();
-        self.closed_tx.send_replace(true);
         drop(registry);
         self.loads_moved();
         self.load_changed.send_replace(());
@@ -2809,7 +2812,6 @@ impl<P: EngineProtocol> Dispatcher<P> {
         );
         registry.fail_all(Arc::new(Error::EngineCoreDead));
         self.inner.close_routing();
-        self.inner.closed_tx.send_replace(true);
         drop(registry);
         self.inner.loads_moved();
         self.inner.load_changed.send_replace(());
