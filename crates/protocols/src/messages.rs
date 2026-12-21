@@ -265,9 +265,9 @@ macro_rules! create_message_optional_fields {
         };
 
         /// Hand-written `Deserialize` for [`CreateMessageRequest`]: initializes
-        /// a heap-free request in the caller's `Result` return slot, fills
-        /// fields in place via a `Visitor<Value = ()>` with a `u32` bitmask,
-        /// and inserts unknown keys directly into `other` without flattening.
+        /// a heap-free request in a local slot, fills fields in place via a
+        /// `Visitor<Value = ()>` with a `u32` bitmask, and inserts unknown
+        /// keys directly into `other` without flattening.
         impl<'de> Deserialize<'de> for CreateMessageRequest {
             #[inline(always)]
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
