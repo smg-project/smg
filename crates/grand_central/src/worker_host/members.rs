@@ -405,6 +405,12 @@ impl Members {
         r.cut.ring.get_or_init(f)
     }
 
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn lent_if_cut(&self, role: Role) -> Option<LentList<'_>> {
+        self.by_role.get().map(|by_role| by_role.lent(place(role)))
+    }
+
     #[cfg(test)]
     pub(super) fn is_cut(&self) -> bool {
         self.by_role.get().is_some()
