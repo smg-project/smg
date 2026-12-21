@@ -133,9 +133,6 @@ The warning names the role and binding, or the profile for an implicit binding.
 A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
 Turning protection off without requesting refusal suppresses the missing-limit warning.
 
-A supplied `view.max_report_age_ms` still limits how long a load record counts.
-An expired record can leave the pool without capacity and cause HTTP 503 when shedding is on.
-
 Under Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
 Watch `smg_policy_admission_load_limit_use_ratio` and `smg_policy_admission_load_limit_workers`.
 
