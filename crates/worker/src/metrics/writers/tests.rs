@@ -1,4 +1,4 @@
-//! Run with `cargo test -p smg-worker --lib metrics::writers::tests`.
+//! Run with `cargo test -p smg-worker --features runtime --lib metrics::writers::tests`.
 
 use metrics_exporter_prometheus::PrometheusBuilder;
 
@@ -888,6 +888,32 @@ fn a_removal_or_the_registration_after_it_drops_the_kept_worker_counters() {
         keeps()
     });
     assert!(kept, "a first registration");
+}
+
+#[test]
+fn dropping_a_load_guard_after_removal_leaves_the_address_out_of_the_interner() {
+    use crate::{
+        identity::basic::WorkerLoadGuard,
+        test_support::{ready_worker, WorkerRegistry},
+    };
+
+    let registry = WorkerRegistry::new();
+    for keep in [true, false] {
+        handles::force_on_this_thread(Some(keep));
+        for key in [None, Some("sticky")] {
+            let url = format!("http://removed-guard-{keep}-{}", key.is_some());
+            let worker = ready_worker(&url, "m");
+            let id = registry.register(Arc::clone(&worker)).expect("registered");
+            let guard = WorkerLoadGuard::with_key(worker, key);
+            assert!(is_interned(&url));
+
+            registry.remove(&id).expect("removed");
+            assert!(!is_interned(&url));
+            drop(guard);
+            assert!(!is_interned(&url), "key: {key:?}, handles kept: {keep}");
+        }
+    }
+    handles::reset();
 }
 
 #[test]
