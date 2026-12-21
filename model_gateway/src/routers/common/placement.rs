@@ -62,7 +62,7 @@ use crate::{
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_misses_only_on_availability,
         policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry,
-        SelectWorkerInfo, UnderController, WorkerRole,
+        PrefillImagePrefix, SelectWorkerInfo, UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -133,6 +133,7 @@ pub(crate) struct PlacementInputs<'a> {
     pub rid_key: Option<&'a str>,
     pub rid: Option<&'a str>,
     pub cache_namespace: Option<CacheNamespace>,
+    pub prefill_image_prefix: Option<&'a PrefillImagePrefix>,
     pub candidate_filter: Option<CandidateFilter<'a>>,
     /// A retry skips these engines while another available candidate is left; a pool with nothing
     /// else left is used whole.

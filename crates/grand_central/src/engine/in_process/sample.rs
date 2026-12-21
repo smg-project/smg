@@ -47,10 +47,11 @@ fn found_by<'m>(maker: &'m impl RequestMaker, own_id: &'m [u8]) -> &'m [u8] {
 #[cold]
 #[inline(never)]
 fn sampled(own: Loaded<'_, '_>, record: impl FnOnce()) {
-    let _turn = super::pair::DecodeTurnGuard::keep();
-    let _ = own.caught(|| {
-        record();
-        Ok(())
+    super::pair::keeping_turns(own.document.spec.engine(), || {
+        let _ = own.caught(|| {
+            record();
+            Ok(())
+        });
     });
 }
 
