@@ -1,5 +1,8 @@
 use std::{
+    array,
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
+    marker::PhantomData,
     sync::Mutex,
     time::Duration,
 };
@@ -2586,6 +2589,84 @@ impl<S: tracing::Subscriber> Layer<S> for EventLines {
         let mut rendered = Render(String::new());
         event.record(&mut rendered);
         self.1.lock().unwrap().push(rendered.0);
+    }
+}
+
+pub(super) struct RefusalLogState {
+    now: Mutex<Instant>,
+    throttles: [KeyedLogThrottle; Refusal::COUNT],
+}
+
+impl RefusalLogState {
+    pub(super) fn throttle(&self, kind: Refusal) -> &KeyedLogThrottle {
+        &self.throttles[kind.index()]
+    }
+
+    fn now(&self) -> Instant {
+        use std::sync::PoisonError;
+
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+thread_local! {
+    static TEST_REFUSAL_LOG: RefCell<Option<Arc<RefusalLogState>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn refusal_log_scope() -> Option<Arc<RefusalLogState>> {
+    TEST_REFUSAL_LOG.with(|slot| slot.borrow().clone())
+}
+
+pub(super) fn refusal_log_now() -> Option<Instant> {
+    TEST_REFUSAL_LOG.with(|slot| slot.borrow().as_ref().map(|state| state.now()))
+}
+
+#[must_use = "dropping the value restores the real refusal log clock"]
+pub(crate) struct RefusalLogClock {
+    state: Arc<RefusalLogState>,
+    previous: Option<Arc<RefusalLogState>>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl RefusalLogClock {
+    pub(crate) fn advance(&self, by: Duration) {
+        use std::sync::PoisonError;
+
+        let mut now = self
+            .state
+            .now
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *now += by;
+    }
+}
+
+impl Drop for RefusalLogClock {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        let _ = TEST_REFUSAL_LOG.try_with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
+/// Scopes fresh per-kind refusal throttles and a controllable clock to the current thread.
+pub(crate) fn refusal_log_clock() -> RefusalLogClock {
+    let state = Arc::new(RefusalLogState {
+        now: Mutex::new(Instant::now()),
+        throttles: array::from_fn(|_| {
+            KeyedLogThrottle::new(
+                REFUSAL_LINES_PER_SECOND,
+                REFUSAL_LOG_WINDOW,
+                REFUSAL_LOG_MODELS,
+            )
+        }),
+    });
+    let previous = TEST_REFUSAL_LOG.with(|slot| slot.borrow_mut().replace(Arc::clone(&state)));
+    RefusalLogClock {
+        state,
+        previous,
+        _not_send: PhantomData,
     }
 }
 

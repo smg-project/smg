@@ -2164,35 +2164,37 @@ pub(crate) fn attach_refusal_reason(response: &mut Response, reason: impl Into<S
 
 pub(crate) const REFUSAL_LINES_PER_SECOND: u32 = 10;
 
+pub(crate) const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(1);
+
 pub(crate) const REFUSAL_LOG_MODELS: usize = 64;
 
 static NO_AVAILABLE_WORKERS_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
+    REFUSAL_LOG_WINDOW,
     REFUSAL_LOG_MODELS,
 );
 
 static MODEL_NOT_FOUND_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
+    REFUSAL_LOG_WINDOW,
     REFUSAL_LOG_MODELS,
 );
 
 static NO_MEDIA_REF_CAPABLE_WORKER_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
+    REFUSAL_LOG_WINDOW,
     REFUSAL_LOG_MODELS,
 );
 
 static NO_PLAN_BOUND_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
+    REFUSAL_LOG_WINDOW,
     REFUSAL_LOG_MODELS,
 );
 
 static OVERLOAD_SHED_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
+    REFUSAL_LOG_WINDOW,
     REFUSAL_LOG_MODELS,
 );
 
@@ -2219,6 +2221,20 @@ enum Refusal {
 }
 
 impl Refusal {
+    #[cfg(test)]
+    const COUNT: usize = 5;
+
+    #[cfg(test)]
+    const fn index(self) -> usize {
+        match self {
+            Self::NoAvailableWorkers => 0,
+            Self::ModelNotFound => 1,
+            Self::NoMediaRefCapableWorker => 2,
+            Self::NoPlanBound => 3,
+            Self::OverloadShed => 4,
+        }
+    }
+
     fn of(response: &Response) -> Option<Self> {
         match error::extract_error_code_from_response(response) {
             NO_AVAILABLE_WORKERS_CODE => Some(Self::NoAvailableWorkers),
@@ -2279,6 +2295,17 @@ pub(crate) fn report_refusal(
 ) -> Response {
     match Refusal::of(&refusal) {
         Some(kind) if refusal.extensions().get::<ReportedRefusal>().is_none() => {
+            #[cfg(test)]
+            if let Some(scope) = tests::refusal_log_scope() {
+                return report_refusal_under(
+                    scope.throttle(kind),
+                    registry,
+                    site,
+                    request_id,
+                    model_id,
+                    refusal,
+                );
+            }
             report_refusal_under(
                 kind.throttle(),
                 registry,
@@ -2303,6 +2330,18 @@ pub(crate) fn report_candidate_overload_shed(
         Some(kind @ Refusal::OverloadShed)
             if refusal.extensions().get::<ReportedRefusal>().is_none() =>
         {
+            #[cfg(test)]
+            if let Some(scope) = tests::refusal_log_scope() {
+                return report_refusal_with_counts(
+                    scope.throttle(kind),
+                    registry,
+                    site,
+                    None,
+                    model_id,
+                    Some(candidates),
+                    refusal,
+                );
+            }
             report_refusal_with_counts(
                 kind.throttle(),
                 registry,
@@ -2359,7 +2398,15 @@ fn report_refusal_with_counts(
         .pools
         .iter()
         .any(|(_, pool)| !snapshot.pool(*pool).is_empty());
-    if let Some(admitted) = throttle.admit(kind.key(model_id, registered)) {
+    let key = kind.key(model_id, registered);
+    #[cfg(not(test))]
+    let admitted = throttle.admit(key);
+    #[cfg(test)]
+    let admitted = match tests::refusal_log_now() {
+        Some(now) => throttle.admit_at(key, now),
+        None => throttle.admit(key),
+    };
+    if let Some(admitted) = admitted {
         let reason = refusal_reason(&refusal);
         // The model is the caller's text: as a string field it is written quoted, so a line break
         // in it never starts a line of its own.
