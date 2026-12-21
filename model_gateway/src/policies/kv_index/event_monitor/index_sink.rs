@@ -31,7 +31,7 @@ use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RowId(u64);
 
-type PendingMember = (String, i32, Option<Arc<dyn Worker>>);
+type PendingMember = (String, i32, Arc<dyn Worker>);
 
 enum EngineRow {
     Pending(u64, Vec<PendingMember>),
@@ -45,6 +45,8 @@ struct Row {
     engine_key: Option<String>,
     model_id: String,
     state: Mutex<WorkerStreamState>,
+    /// Held by `removed_count` from before it sets `state.removed` until its targets are purged, so
+    /// a caller that sees `removed` waits here for the purge. Lock order: `purge`, then `state`.
     purge: Mutex<()>,
     refused_members: Mutex<Vec<String>>,
 }
@@ -279,7 +281,7 @@ impl IndexSink {
         model_id: &str,
         worker_url: &str,
         rank: Option<usize>,
-        worker: Option<Arc<dyn Worker>>,
+        worker: Arc<dyn Worker>,
         pending: Option<PendingEngine>,
     ) -> Result<OpenRow, WorkerIdExhausted> {
         debug_assert!(pending.as_ref().is_none_or(|p| Arc::ptr_eq(&p.sink, self)));
@@ -309,7 +311,7 @@ impl IndexSink {
                 },
             )]));
         } else {
-            state.worker = worker;
+            state.worker = Some(worker);
         }
         let (engine_key, pending_id) = pending
             .filter(|_| state.targets.is_some())
@@ -347,7 +349,7 @@ impl IndexSink {
                     .targets
                     .take()
                     .and_then(|mut t| state.rank.and_then(|r| t.remove(&r)))
-                    .and_then(|t| t.worker);
+                    .map(|t| t.worker);
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
                     engine = %Endpoint::redacted_str(engine_key),
@@ -371,7 +373,7 @@ impl IndexSink {
         state: &mut WorkerStreamState,
         worker_url: &str,
         dp_rank: i32,
-        worker: Option<Arc<dyn Worker>>,
+        worker: Arc<dyn Worker>,
     ) -> (MemberEnroll, Option<RankTarget>) {
         let Some(targets) = &mut state.targets else {
             return (MemberEnroll::Unavailable, None);
@@ -412,7 +414,7 @@ impl IndexSink {
         engine_key: &str,
         worker_url: &str,
         rank: Option<usize>,
-        worker: Option<Arc<dyn Worker>>,
+        worker: Arc<dyn Worker>,
     ) -> MemberEnroll {
         let Some(dp_rank) = rank.and_then(|r| u16::try_from(r).ok()).map(i32::from) else {
             warn!(worker_url = %Endpoint::redacted_str(worker_url), ?rank, "Ignoring KV-event member: missing or out-of-range DP rank");
@@ -454,7 +456,7 @@ impl IndexSink {
         worker_url: &str,
         rank: Option<usize>,
     ) -> bool {
-        self.enroll_member_with_worker(engine_key, worker_url, rank, None) == MemberEnroll::Resync
+        self.enroll_member_checked(engine_key, worker_url, rank) == MemberEnroll::Resync
     }
 
     /// Drains queued members refused for capacity when `engine_key`'s carrier opened; a failed

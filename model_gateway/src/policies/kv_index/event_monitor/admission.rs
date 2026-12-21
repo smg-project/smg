@@ -20,7 +20,9 @@ use crate::policies::kv_index::{
 pub(super) struct RankTarget {
     pub(super) worker_id: u32,
     pub(super) worker_url: String,
-    pub(super) worker: Option<Arc<dyn Worker>>,
+    /// Kept alive, never read for data: while it lives a retired URL stays retired, so the purge's
+    /// zero gauge writes do not recreate the URL's series.
+    pub(super) worker: Arc<dyn Worker>,
     pub(super) index: WorkerIndexState<WorkerBlocks>,
 }
 
@@ -34,6 +36,7 @@ pub(super) struct WorkerStreamState {
     pub(super) rank: Option<i32>,
     pub(super) saw_unranked: bool,
     pub(super) targets: Option<HashMap<i32, RankTarget>>,
+    /// Same lifetime guard as `RankTarget::worker` for standalone rows.
     pub(super) worker: Option<Arc<dyn Worker>>,
     pub(super) removed: bool,
 }

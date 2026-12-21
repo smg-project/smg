@@ -109,7 +109,7 @@ impl KvEventHost for IndexHost {
         let Enrolled { index, pending } = ticket;
         match self
             .sink
-            .open_with_worker(index, model, url, rank, Some(Arc::clone(worker)), pending)
+            .open_with_worker(index, model, url, rank, Arc::clone(worker), pending)
         {
             Ok(row) => Some(row.into_feed()),
             Err(e) => {
@@ -154,7 +154,7 @@ impl KvEventHost for IndexHost {
             engine,
             worker.url(),
             worker.dp_rank(),
-            Some(Arc::clone(worker)),
+            Arc::clone(worker),
         )
     }
 
