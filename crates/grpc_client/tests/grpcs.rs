@@ -975,9 +975,9 @@ async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
     let _ = client.health_check().await.expect("first call over tls");
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let status = client
-        .health_check()
+    let status = tokio::time::timeout(Duration::from_secs(5), client.health_check())
         .await
+        .expect("redial ping timeout did not hang")
         .expect_err("redial fails on HTTP/2 ping timeout");
     let client_msg = dial_failure_without_peer(&status).expect("dial failure without peer");
     assert_eq!(client_msg, "HTTP/2 ping timed out");

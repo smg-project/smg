@@ -220,7 +220,10 @@ impl GrpcTlsConfig {
         let Some(key) = key.filter(|_| !certs.is_empty() && keys.next().is_none()) else {
             return Err("client identity must hold cert(s) and one private key".into());
         };
-        ParsedCertificate::try_from(&certs[0]).map_err(|_| "malformed client leaf certificate")?;
+        ParsedCertificate::try_from(&certs[0])
+            .map_err(|e| format!("client leaf certificate: {e}"))?;
+        // DER check only, the store is dropped: `RootCertStore::add` parses with webpki's
+        // trust-anchor rules, which skip CA-only critical extensions `ParsedCertificate` refuses.
         let mut chain = RootCertStore::empty();
         for (i, cert) in certs.iter().enumerate().skip(1) {
             chain
