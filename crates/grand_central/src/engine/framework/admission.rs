@@ -28,7 +28,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -349,7 +349,7 @@ impl LoadLimitRule {
         (over, percent_of(over, self.reopen))
     }
 
-    pub(super) fn reads_sends(&self) -> bool {
+    pub(crate) fn reads_sends(&self) -> bool {
         self.terms.sent_requests != 0.0
             || self.terms.sent_tokens != 0.0
             || self.terms.in_flight != 0.0
@@ -759,6 +759,10 @@ impl LoadLimits {
         left(tokens, held, self.floor)
     }
 
+    pub(crate) const fn scheduled(&self) -> bool {
+        self.bands.0 <= self.bands.1
+    }
+
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
     }
@@ -771,7 +775,7 @@ impl LoadLimits {
         self.local_pools == 0
     }
 
-    fn enforced_queue_pools(&self) -> u8 {
+    pub(crate) fn enforced_queue_pools(&self) -> u8 {
         if self.hears_no_report() && !self.needs_reports_to_hold() {
             self.local_pools
         } else {
@@ -1981,6 +1985,8 @@ struct Kept {
     workers: FxHashMap<Key, Held>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
+    /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
+    unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     share_changed: bool,
 }
@@ -2031,6 +2037,29 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
     debug_assert!(removed, "{key:?} was not filed under {url}");
 }
 
+type Unobservable = FxHashMap<u64, FxHashMap<Key, Arc<Since>>>;
+
+fn unindex_unobservable(map: &mut Unobservable, room: u64, key: Key) {
+    let empty = map
+        .get_mut(&room)
+        .is_some_and(|m| m.remove(&key).is_some() && m.is_empty());
+    if empty {
+        map.remove(&room);
+    }
+}
+
+fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
+    for m in held.of.iter().filter(|m| m.pool == 0) {
+        let room = m.load_limits.number();
+        if m.unobservable {
+            let members = map.entry(room).or_default();
+            members.insert(key, Arc::clone(&m.since));
+        } else {
+            unindex_unobservable(map, room, key);
+        }
+    }
+}
+
 /// Registrations a whole pass replaced or retired. Declare it before the `kept` guard and drop
 /// it after ticket wakes so destructors run unlocked and cannot skip wakes.
 #[derive(Default)]
@@ -2074,6 +2103,8 @@ fn rebind_held(
 ) -> Arc<dyn Worker> {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
+    #[cfg(test)]
+    tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
     if held.filed != incoming.filed {
@@ -2104,6 +2135,16 @@ struct Admission {
     counts: ArcSwap<Counts>,
 }
 
+impl Admission {
+    fn sizes_prompts(&self) -> bool {
+        (self.hold.enforce && self.hold.entries.by_size())
+            || self
+                .rules
+                .iter()
+                .any(|rule| rule.terms.sizes_sends() || rule.left.is_some())
+    }
+}
+
 #[derive(Debug)]
 struct Limited {
     name: Box<str>,
@@ -2124,6 +2165,8 @@ pub(crate) struct Admitted {
     valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
+    generation: u64,
+    active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
     bookings: booked::LazyBookings,
     columns: Box<[SignalColumn]>,
@@ -2170,6 +2213,8 @@ impl Admitted {
             valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
             kept: Mutex::default(),
+            generation: 0,
+            active: OnceLock::new(),
             bookings: booked::LazyBookings::default(),
             columns: Box::default(),
             untold: Vec::new(),
@@ -2191,6 +2236,14 @@ impl Admitted {
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+    pub(crate) fn share_active(&self, active: Arc<booked::ActiveBookings>) {
+        let shared = self.active.set(active).is_ok();
+        debug_assert!(shared, "shared once");
     }
 
     pub(crate) fn bookings(&self) -> &booked::Bookings {
@@ -2410,7 +2463,7 @@ impl Admitted {
         self.reads_window |= rules
             .iter()
             .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
-        self.keeps |= hold.keeps();
+        self.keeps |= bands.0 <= bands.1 && hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
             name: name.into(),
@@ -2431,13 +2484,16 @@ impl Admitted {
     }
 
     pub(crate) fn needs(&self) -> (bool, bool) {
-        let mut rules = self.admissions.iter().flat_map(|a| a.rules.iter());
-        let sizes = rules.any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
-        let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
-        (
-            self.has_load_limits(),
-            sizes || limits.any(Limit::counts_tokens),
-        )
+        let sizes = self.admissions.iter().any(Admission::sizes_prompts);
+        (self.has_load_limits(), sizes || self.trues)
+    }
+
+    pub(crate) fn sizes_prompts_at(&self, at: u32) -> bool {
+        let load = self
+            .of_binding(at)
+            .and_then(|admission| self.admissions.get(admission))
+            .is_some_and(Admission::sizes_prompts);
+        load || self.trues_at(at)
     }
 
     #[cfg(feature = "follower")]
@@ -2554,6 +2610,7 @@ impl Admitted {
             known,
             workers: held,
             by_url,
+            unobservable,
             expiries,
             ..
         } = &mut *kept;
@@ -2581,6 +2638,7 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        sync_unobservable(unobservable, key, held);
                         deferred.0.push(old);
                     }
                     held
@@ -2592,6 +2650,9 @@ impl Admitted {
                 }
             };
             held.join(load_limits, pool, key, wake);
+            if held.of.last().is_some_and(|m| m.unobservable) {
+                sync_unobservable(unobservable, key, held);
+            }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -2608,18 +2669,19 @@ impl Admitted {
     pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
-        let _kept = self.kept.lock();
+        let kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
-        for members in self.senders.load().values() {
-            for since in &**members {
-                if !std::ptr::eq(&*since.load_limits, load_limits) {
-                    continue;
-                }
-                if since.unobservable {
-                    reopened |= since.recheck_unobservable();
-                } else if stale_gen != 0 {
-                    reopened |= since.rejudged();
+        if let Some(members) = kept.unobservable.get(&load_limits.number()) {
+            for since in members.values() {
+                reopened |= since.recheck_unobservable();
+            }
+        }
+        if stale_gen != 0 {
+            let stale = |m: &&Member| !m.unobservable && std::ptr::eq(&*m.load_limits, load_limits);
+            for held in kept.workers.values() {
+                for m in held.of.iter().filter(stale) {
+                    reopened |= m.since.rejudged();
                 }
             }
         }
@@ -2762,6 +2824,7 @@ impl Admitted {
             known,
             workers,
             by_url,
+            unobservable,
             expiries,
             share_changed,
         } = kept;
@@ -2809,7 +2872,12 @@ impl Admitted {
                     let at = at_of(&member.load_limits);
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
-                let leave = held.leaving(stands);
+                for member in held.leaving(stands) {
+                    if member.unobservable {
+                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
+                    }
+                    member.since.gone();
+                }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -2825,13 +2893,11 @@ impl Admitted {
                             by_url,
                             expiries,
                         ));
+                        sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
                         }
                     }
-                }
-                for member in leave {
-                    member.since.gone();
                 }
             }
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
@@ -3456,6 +3522,24 @@ impl Engine {
         }
         if admitted.puts_out() {
             self.seat_flags |= PUTS_OUT;
+        }
+        let (loads, sizes) = admitted.needs();
+        self.needs.loads |= loads;
+        self.needs.prompt_size |= sizes;
+        if sizes {
+            for phase in PHASES {
+                for (at, entry) in (0_u32..).zip(&self.bindings) {
+                    if !entry.covers(phase) {
+                        continue;
+                    }
+                    if admitted.sizes_prompts_at(at) {
+                        self.phase_needs[slot(phase)].prompt_size = true;
+                    }
+                    if entry.binding.model == "*" && !self.asks_at(at) {
+                        break;
+                    }
+                }
+            }
         }
         self.admitted = Some(Arc::new(admitted));
         self.count_sends();

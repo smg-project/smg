@@ -24,7 +24,7 @@ use super::{
 use crate::{
     engine::{
         framework::admission::put_out::Mark,
-        in_process::{DigestInForce, Waiter},
+        in_process::{overlap::ToldBlockSizes, DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
     service::{
@@ -107,12 +107,16 @@ pub enum DecisionUnavailable {
 /// The specs a controller pushes over a link, for its holder ([`Link::spec_pushes`]).
 #[derive(Debug)]
 pub struct SpecPushes {
-    last: watch::Receiver<Option<Arc<SpecPush>>>,
+    last: watch::Receiver<Option<(u64, Arc<SpecPush>)>>,
 }
 
 impl SpecPushes {
     /// Waits for an unread push and returns the latest; `None` once no push can come.
     pub async fn next(&mut self) -> Option<Arc<SpecPush>> {
+        self.next_in_session().await.map(|(_, push)| push)
+    }
+
+    pub(super) async fn next_in_session(&mut self) -> Option<(u64, Arc<SpecPush>)> {
         loop {
             self.last.changed().await.ok()?;
             if let Some(push) = self.last.borrow_and_update().clone() {
@@ -149,13 +153,18 @@ impl Link {
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order; an
     /// open one is let go ([`Error::Redialed`]) once the dial and `Leader` ask have answered.
     pub async fn redial(&self, endpoint: Endpoint, gateway_id: &str) -> Result<(), Error> {
+        self.dial(endpoint, gateway_id, false).await
+    }
+
+    pub(crate) async fn dial(&self, ep: Endpoint, id: &str, mtls: bool) -> Result<(), Error> {
+        let (endpoint, gateway_id) = (ep, id);
         let shared = &self.shared;
         // One open at a time: a later dial's hello leaves after an earlier one's welcome, so
         // the controller and the link keep the same session.
         let _dialing = shared.dialing().await;
         let endpoint = kept_alive(endpoint);
-        let (mut stub, floor, offered) =
-            dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
+        let told = (!mtls).then_some(gateway_id);
+        let (mut stub, floor, offered) = dial_leader(endpoint.connect(), told, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let (seat, floor) = shared.seat(stub.clone(), floor, report, request);
@@ -166,8 +175,11 @@ impl Link {
             Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT)
                 .await
                 .inspect_err(|why| shared.refused(why))?;
+        if mtls {
+            super::require_mtls(&welcome, gateway_id)?;
+        }
         // Kept now: a decide stream that fails to open starts no session.
-        shared.welcomed(session, term, gateways);
+        shared.welcomed(session, term, gateways, &welcome.hashing);
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
@@ -226,10 +238,29 @@ impl Link {
         self.shared.gateways()
     }
 
+    #[inline]
+    pub(crate) fn hashing_block_size(&self, model: &str) -> Option<u32> {
+        self.shared.hashing_block_size(model)
+    }
+
+    pub(crate) fn hashing(&self) -> Arc<ToldBlockSizes> {
+        self.shared.hashing()
+    }
+
     /// Answers the push of `generation`: accepted (every later hello states it) or refused. Sent
     /// on the open session only (the next hello states what the holder runs); a full queue ends it.
+    /// After a redial, an earlier push's answer goes to the new session; `apply_pushes` drops it.
     pub fn spec_ack(&self, generation: u64, taken: Result<(), String>) {
-        self.shared.spec_ack(generation, taken);
+        self.shared.spec_ack(None, generation, taken);
+    }
+
+    pub(super) fn spec_ack_in_session(
+        &self,
+        session: u64,
+        generation: u64,
+        taken: Result<(), String>,
+    ) {
+        self.shared.spec_ack(Some(session), generation, taken);
     }
 
     /// Opens a watch of the controller's workers in a stream of its own on the link's channel,

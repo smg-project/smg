@@ -494,6 +494,8 @@ impl Leader {
             said: Arc::default(),
             owed: Vec::new(),
             vouched: true,
+            restoring_spec: None,
+            spec_sent: None,
         }
     }
 

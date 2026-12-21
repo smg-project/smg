@@ -55,6 +55,7 @@ mod shared;
 mod signals;
 mod starting;
 mod window;
+pub(super) use index::run_the_rebind_step;
 pub(super) use interleaved::run_the_crossing_step;
 
 const MODEL: &str = "model-a";
@@ -1146,6 +1147,24 @@ fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
 
+thread_local! {
+    static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_the_rejudge_step() {
+    if let Some(step) = AT_THE_REJUDGE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
+    AT_THE_REJUDGE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
+    interleaved::at_the_crossing(step);
+}
+
 #[test]
 fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -1897,14 +1916,14 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
         [[1.0], [0.0]],
         "the pick stands on its own admission's member"
     );
-    assert!(admitted.sent_booked(key, FIRST, (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((0, key), (FIRST, false), (ids[0], 0), (part, None)));
     assert_eq!(
         loads(),
         [[1.0], [1.0]],
         "the other admission's member takes the send"
     );
     assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
-    assert!(admitted.sent_booked(key, FIRST, (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((0, key), (FIRST, false), (ids[0], 0), (part, None)));
     assert_eq!(loads(), [[2.0], [2.0]], "both memberships predate the pick");
     admitted.sent(ids[0], 0, part);
     assert_eq!(loads(), [[3.0], [3.0]], "an unbooked send reaches both");

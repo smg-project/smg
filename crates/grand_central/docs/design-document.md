@@ -98,7 +98,7 @@ pub struct Match {
 A single request passes over a binding of `pd-pair` or `epd`.
 The first match in document order wins.
 The spec states its key sources once under `view.routing_key`, and every binding reads them.
-Without that block, a binding reads its sessions rule's headers, or reads no key where it has no rule.
+Without that block, a binding reads no key and may name no sessions rule.
 A binding may list labels of the view under its own `labels` key.
 The engine over worker lists holds each request to the workers whose rows carry every label, as places of the request (`Constraints::places`), behind the one call the function that decides a made single request makes and ahead of every way that decision runs (`engine/in_process/binding_labels.rs`).
 Such a request is made, but for one place.
