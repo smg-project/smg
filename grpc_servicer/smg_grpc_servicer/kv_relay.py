@@ -340,20 +340,26 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         "ownership": _text(tail["ownership"]),
         "session_id": _text(tail["session_id"]),
     }
+    bad_group = tail["group_idx"] is not None and tail_parsed["group_idx"] is None
     if kind == "BlockStored":
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
-            return WireEvent("malformed", "block_hashes")
+            return WireEvent("malformed", "block_hashes", **tail_parsed)
         tokens = _tokens(raw.get("token_ids"))
         if tokens is None:
-            return WireEvent("malformed", "token_ids")
+            return WireEvent("malformed", "token_ids", **tail_parsed)
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
-            return WireEvent("malformed", "block_size")
+            return WireEvent("malformed", "block_size", **tail_parsed)
+        if bad_group:
+            return WireEvent("malformed", "group_idx", **tail_parsed)
+        parent = fold_hash(raw.get("parent_block_hash"))
+        if raw.get("parent_block_hash") is not None and parent is None:
+            return WireEvent("malformed", "parent_block_hash", **tail_parsed)
         return WireEvent(
             kind,
             block_hashes=hashes,
-            parent_block_hash=fold_hash(raw.get("parent_block_hash")),
+            parent_block_hash=parent,
             token_ids=tokens[0],
             bigrams=tokens[1] is not None,
             bigram_words=tokens[1],
@@ -368,6 +374,8 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
             return WireEvent("malformed", "block_hashes")
+        if bad_group:
+            return WireEvent("malformed", "group_idx")
         return WireEvent(kind, block_hashes=hashes, **tail_parsed)
     if kind == "AllBlocksCleared":
         return WireEvent(kind, ownership=tail_parsed["ownership"])
@@ -473,8 +481,15 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
     )
 
 
+@dataclass
+class _GroupInfo:
+    main: bool
+    kind: str
+    sliding_window: int | None = None
+
+
 class _RankState:
-    __slots__ = ("tiers", "groups")
+    __slots__ = ("tiers", "groups", "default_main_copies")
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
@@ -485,7 +500,38 @@ class _RankState:
             int, dict[int, tuple[tuple[str | None, str | None], bytes | None, int]]
         ] = {}
         # cache group -> whether it is a main-attention group
-        self.groups: dict[int, bool] = {}
+        self.groups: dict[int, _GroupInfo] = {}
+        # (tier, hash) -> [remaining copy budget, {group: eligible count}]
+        self.default_main_copies: dict[tuple[int, int], list] = {}
+
+    def _add_default(self, group: int, tier: int, block_hash: int) -> None:
+        entry = self.default_main_copies.setdefault((tier, block_hash), [0, {}])
+        entry[0] = min(entry[0] + 1, COPIES_CAP)
+        entry[1][group] = min(entry[1].get(group, 0) + 1, COPIES_CAP)
+
+    def _take(self, group: int, tier: int, block_hash: int) -> bool:
+        entry = self.default_main_copies.get((tier, block_hash))
+        if not entry or entry[0] <= 0 or entry[1].get(group, 0) <= 0:
+            return False
+        entry[0] -= 1
+        if (left := entry[1][group] - 1) == 0:
+            del entry[1][group]
+        else:
+            entry[1][group] = left
+        if entry[0] == 0 or not entry[1]:
+            del self.default_main_copies[(tier, block_hash)]
+        return True
+
+    def _cap_default(self, tier: int, block_hash: int, left: int) -> None:
+        entry = self.default_main_copies.get((tier, block_hash))
+        if entry is None:
+            return
+        if left == 0:
+            del self.default_main_copies[(tier, block_hash)]
+        elif entry[0] > left:
+            entry[0] = left
+            for grp, cnt in entry[1].items():
+                entry[1][grp] = min(cnt, left)
 
 
 class Normalizer:
@@ -530,6 +576,15 @@ class Normalizer:
             self._drop("unknown_type", event_id)
             return None
         if event.kind == "malformed":
+            if (
+                (g := event.group_idx) is not None
+                and (k := event.kv_cache_spec_kind) is not None
+                and not _is_residency_agent(event.ownership)
+                and _locality_of(event.locality) is not None
+                and tier_of(event.medium) is not None
+            ):
+                info = _GroupInfo(k in MAIN_ATTENTION_KINDS, k, event.kv_cache_spec_sliding_window)
+                self.ranks.setdefault(rank, _RankState()).groups.setdefault(g, info)
             logger.debug("KV event %d field unreadable: %s", event_id, event.missing)
             self._drop("malformed", event_id)
             return None
@@ -537,7 +592,9 @@ class Normalizer:
             if _is_residency_agent(event.ownership):
                 self._drop("unsupported_ownership", event_id)
                 return None
-            self.ranks.pop(rank, None)
+            if (state := self.ranks.get(rank)) is not None:
+                state.tiers.clear()
+                state.default_main_copies.clear()
             self.counts.forwarded_cleared += 1
             cleared = common_pb2.KvCacheCleared()
             if event.ownership is not None:
@@ -567,26 +624,37 @@ class Normalizer:
         if tier is None:
             self._drop("unknown_medium", event_id)
             return None
-        if event.group_idx is not None:
+        kind, win = event.kv_cache_spec_kind, event.kv_cache_spec_sliding_window
+        default_main, hashes = False, event.block_hashes
+        if (g := event.group_idx) is not None:
             state = self.ranks.setdefault(rank, _RankState())
-            if event.kv_cache_spec_kind is not None:
-                main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
+            info = state.groups.get(g)
+            if kind is not None:
+                main = kind in MAIN_ATTENTION_KINDS
+                win = info.sliding_window if win is None and info and info.kind == kind else win
                 if learn_group:
-                    state.groups[event.group_idx] = main
+                    state.groups[g] = info if main and info else _GroupInfo(main, kind, win)
             else:
                 # A kind-less event follows its learned group; an unknown
                 # group counts as main, as a single-group publisher's does.
-                main = state.groups.get(event.group_idx, True)
-            if not main:
+                main, default_main = (info.main, False) if info else (True, True)
+                if info:
+                    kind, win = info.kind, info.sliding_window if win is None else win
+            if not learn_group and state.default_main_copies:
+                kept = [h for h in hashes if state._take(g, tier, h)]
+                hashes = hashes if main else kept
+            elif not main:
+                hashes = []
+            if not main and not hashes:
                 self._drop("non_main_attention_group", event_id)
                 return None
-        return tier, locality
+        return tier, locality, kind, win, default_main, hashes
 
     def _stored(self, event: WireEvent, rank: int, event_id: int):
         admitted = self._admit(event, rank, event_id, learn_group=True)
         if admitted is None:
             return None
-        tier, locality = admitted
+        tier, locality, spec_kind, sliding_window, default_main, _ = admitted
         if not event.block_hashes or not event.token_ids:
             self._drop("placeholder", event_id)
             return None
@@ -623,6 +691,13 @@ class Normalizer:
             else:
                 # A second physical copy: the digest stays, one more copy counted.
                 blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
+        if (g := event.group_idx) is not None and default_main:
+            state = self.ranks[rank]
+            for h in event.block_hashes:
+                state._add_default(g, tier, h)
+        elif (g := event.group_idx) is not None and spec_kind is not None:
+            main = spec_kind in MAIN_ATTENTION_KINDS
+            self.ranks[rank].groups[g] = _GroupInfo(main, spec_kind, sliding_window)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
@@ -653,8 +728,8 @@ class Normalizer:
         for name, value in (
             ("medium", event.medium),
             ("group_idx", event.group_idx),
-            ("kv_cache_spec_kind", event.kv_cache_spec_kind),
-            ("kv_cache_spec_sliding_window", event.kv_cache_spec_sliding_window),
+            ("kv_cache_spec_kind", spec_kind),
+            ("kv_cache_spec_sliding_window", sliding_window),
             ("ownership", event.ownership),
             ("session_id", event.session_id),
             ("lora_name", lora_name),
@@ -669,23 +744,23 @@ class Normalizer:
         admitted = self._admit(event, rank, event_id, learn_group=False)
         if admitted is None:
             return None
-        tier, locality = admitted
+        tier, locality, _, _, _, hashes = admitted
         state = self.ranks.get(rank)
         if state is not None:
             blocks_state = state.tiers.get(tier)
-            if blocks_state:
-                # One physical copy goes; the record goes with the last.
-                for block_hash in event.block_hashes:
-                    record = blocks_state.get(block_hash)
-                    if record is None:
-                        continue
-                    if record[2] <= 1:
+            # One physical copy goes; the record goes with the last.
+            for block_hash in hashes:
+                left = 0
+                if blocks_state and (record := blocks_state.get(block_hash)) is not None:
+                    left = record[2] - 1
+                    if left <= 0:
                         del blocks_state[block_hash]
+                        left = 0
                     else:
-                        blocks_state[block_hash] = (record[0], record[1], record[2] - 1)
-        removed = common_pb2.KvBlocksRemoved(
-            block_hashes=event.block_hashes, tier=tier, locality=locality
-        )
+                        blocks_state[block_hash] = (record[0], record[1], left)
+                if state.default_main_copies:
+                    state._cap_default(tier, block_hash, left)
+        removed = common_pb2.KvBlocksRemoved(block_hashes=hashes, tier=tier, locality=locality)
         cache_level = _CACHE_LEVEL[tier]
         if cache_level is not None:
             removed.cache_level = cache_level

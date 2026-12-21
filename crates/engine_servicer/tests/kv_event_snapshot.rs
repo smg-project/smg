@@ -467,10 +467,12 @@ fn wire_stored(stored: &KvBlocksStored) -> WireEvent {
 fn rehash(chunks: &[KvEventBatch], engine: EngineHash) -> Counts {
     let mut checker = Normalizer::with_hash_check(engine);
     let mut event_id = 0;
+    let mut out = Vec::new();
     for (rank, stored) in stores(chunks) {
         event_id += 1;
+        out.clear();
         checker
-            .normalize(wire_stored(stored), rank, event_id)
+            .normalize(wire_stored(stored), rank, event_id, &mut out)
             .expect("a snapshot store is forwardable");
     }
     checker.counts().clone()

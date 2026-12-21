@@ -233,6 +233,8 @@ pub struct LiveState {
     /// Learned from the stores (which name the kind) for the removals (which do not); kept when a
     /// rank is cleared because the groups describe the model.
     groups: HashMap<(Option<i32>, u32), bool>,
+    /// Per-rank signal state: `false` while window-only, `true` once a main group appears.
+    rank_main: HashMap<Option<i32>, bool>,
     last_tail: Option<Arc<StoredTail>>,
     order: u64,
     blocks: u64,
@@ -262,6 +264,32 @@ impl LiveState {
 
     /// Fold one normalized batch into the state.
     pub fn apply(&mut self, batch: &common::KvEventBatch) {
+        let has_main = batch.events.iter().any(|event| {
+            matches!(
+                &event.data,
+                Some(kv_cache_event::Data::Stored(s))
+                    if !s.blocks.is_empty()
+                        && match (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                            (Some(k), _) => MAIN_ATTENTION_KINDS.contains(&k),
+                            (None, g) => g.is_none(),
+                        }
+            )
+        });
+        if has_main && self.rank_main.insert(batch.dp_rank, true) == Some(false) {
+            if let Some(blocks) = self.ranks.get_mut(&batch.dp_rank) {
+                let keys: Vec<BlockKey> = blocks
+                    .index
+                    .keys()
+                    .copied()
+                    .filter(|&(_, lane, _)| lane == MAIN_LANE)
+                    .collect();
+                for key in keys {
+                    if let Some(entry) = blocks.remove(key) {
+                        self.blocks -= u64::from(entry.copies);
+                    }
+                }
+            }
+        }
         for event in &batch.events {
             match &event.data {
                 Some(kv_cache_event::Data::Stored(stored)) => self.store(batch.dp_rank, stored),
@@ -315,6 +343,14 @@ impl LiveState {
             stored.blocks.first().and_then(|block| block.cache_level),
         );
         let lane = self.lane_of(rank, stored.group_idx, stored.kv_cache_spec_kind.as_deref());
+        if lane != MAIN_LANE
+            && stored
+                .blocks
+                .iter()
+                .all(|block| !block.token_ids.is_empty())
+        {
+            self.rank_main.entry(rank).or_insert(false);
+        }
         let tail = self.tail_for(stored);
         let blocks = self.ranks.entry(rank).or_default();
         let mut parent = stored.parent_block_hash;
@@ -402,6 +438,12 @@ impl LiveState {
         self.counts.cleared += 1;
     }
 
+    pub(crate) fn reset_rank(&mut self, rank: Option<i32>) {
+        self.clear_rank(rank);
+        self.groups.retain(|&(r, _), _| r != rank);
+        self.rank_main.remove(&rank);
+    }
+
     fn detach(&mut self, rank: Option<i32>, blocks: RankBlocks) {
         if !blocks.copying.is_empty() {
             self.detached.push((rank, blocks));
@@ -414,6 +456,7 @@ impl LiveState {
             self.detach(rank, blocks);
         }
         self.groups.clear();
+        self.rank_main.clear();
         self.last_tail = None;
         self.blocks = 0;
     }
@@ -456,6 +499,13 @@ impl LiveState {
             .map_or(0, |entry| entry.copies)
     }
 
+    fn main_shown_ranks(&self) -> Vec<Option<i32>> {
+        self.rank_main
+            .iter()
+            .filter_map(|(&rank, &main)| main.then_some(rank))
+            .collect()
+    }
+
     /// The live set as it stands: the per-block records shared, nothing copied.
     pub fn snapshot(&self) -> Snapshot {
         let ranks = self
@@ -474,6 +524,7 @@ impl LiveState {
         Snapshot {
             ranks,
             blocks: self.blocks,
+            main_shown: self.main_shown_ranks(),
         }
     }
 
@@ -498,6 +549,7 @@ impl LiveState {
             ranks,
             at: 0,
             blocks: self.blocks,
+            main_shown: self.main_shown_ranks(),
         }
     }
 
@@ -618,6 +670,7 @@ pub(crate) struct SnapshotCopy {
     ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
     at: usize,
     blocks: u64,
+    main_shown: Vec<Option<i32>>,
 }
 
 impl SnapshotCopy {
@@ -629,6 +682,7 @@ impl SnapshotCopy {
                 .filter(|(_, entries)| !entries.is_empty())
                 .collect(),
             blocks: self.blocks,
+            main_shown: self.main_shown,
         }
     }
 }
@@ -642,6 +696,7 @@ pub(crate) struct SnapshotEntry {
 pub struct Snapshot {
     pub(crate) ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
     pub(crate) blocks: u64,
+    main_shown: Vec<Option<i32>>,
 }
 
 impl Snapshot {
@@ -661,6 +716,7 @@ pub struct RankCut {
 /// A snapshot ordered and cut into the batches a subscriber receives, built lazily chunk by chunk.
 pub struct SnapshotChunks {
     ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)>,
+    main_shown: Vec<Option<i32>>,
     cuts: Vec<(usize, usize, usize)>,
     stamps: Vec<(Option<i32>, u64, u64)>,
     count: u32,
@@ -674,6 +730,7 @@ impl SnapshotChunks {
     /// clear, stamped with the first cut and carrying its rank.
     pub fn new(snapshot: Snapshot, cuts: &BTreeMap<Option<i32>, RankCut>, timestamp: f64) -> Self {
         let blocks = snapshot.blocks;
+        let main_shown = snapshot.main_shown;
         let mut ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)> = snapshot
             .ranks
             .into_iter()
@@ -740,6 +797,7 @@ impl SnapshotChunks {
         let count = u32::try_from(stamps.len()).unwrap_or(u32::MAX);
         Self {
             ranks,
+            main_shown,
             cuts: chunks,
             stamps,
             count,
@@ -796,7 +854,8 @@ impl SnapshotChunks {
             });
         }
         if let Some(&(rank_index, start, end)) = self.cuts.get(index as usize) {
-            stored_events(&self.ranks[rank_index].1[start..end], &mut events);
+            let main = self.main_shown.contains(&dp_rank);
+            stored_events(&self.ranks[rank_index].1[start..end], main, &mut events);
         }
         Some(common::KvEventBatch {
             sequence_number,
@@ -953,7 +1012,11 @@ fn is_copy(units: &[Arc<LiveBlock>], at: usize) -> bool {
 }
 
 /// Each extra copy of a block is its own single-block event so the gateway counts it.
-fn stored_events(units: &[Arc<LiveBlock>], events: &mut Vec<common::KvCacheEvent>) {
+fn stored_events(
+    units: &[Arc<LiveBlock>],
+    main_shown: bool,
+    events: &mut Vec<common::KvCacheEvent>,
+) {
     let mut start = 0;
     while start < units.len() {
         let mut end = start + 1;
@@ -962,18 +1025,21 @@ fn stored_events(units: &[Arc<LiveBlock>], events: &mut Vec<common::KvCacheEvent
                 && !is_copy(units, end)
                 && units[end].parent() == Some(units[end - 1].hash)
                 && units[end].tier == units[end - 1].tier
+                && units[end].lane == units[end - 1].lane
                 && Arc::ptr_eq(&units[end].tail, &units[end - 1].tail)
             {
                 end += 1;
             }
         }
-        events.push(stored_event(&units[start..end]));
+        events.push(stored_event(&units[start..end], main_shown));
         start = end;
     }
 }
 
-fn stored_event(run: &[Arc<LiveBlock>]) -> common::KvCacheEvent {
+fn stored_event(run: &[Arc<LiveBlock>], main_shown: bool) -> common::KvCacheEvent {
     let tail = &run[0].tail;
+    let strip_group = main_shown && run[0].lane == MAIN_LANE && tail.kv_cache_spec_kind.is_none();
+    let strip_tokens = main_shown && run[0].lane != MAIN_LANE;
     common::KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
@@ -981,7 +1047,11 @@ fn stored_event(run: &[Arc<LiveBlock>]) -> common::KvCacheEvent {
                 .iter()
                 .map(|block| common::KvBlock {
                     block_hash: block.hash,
-                    token_ids: block.tokens.to_vec(),
+                    token_ids: if strip_tokens {
+                        Vec::new()
+                    } else {
+                        block.tokens.to_vec()
+                    },
                     block_size: block.block_size,
                     lora_id: block.extras.as_ref().and_then(|e| e.lora_id),
                     cache_level: block.cache_level(),
@@ -995,7 +1065,7 @@ fn stored_event(run: &[Arc<LiveBlock>]) -> common::KvCacheEvent {
             parent_block_hash: run[0].parent(),
             tier: tail.tier,
             medium: tail.medium.clone(),
-            group_idx: tail.group_idx,
+            group_idx: (!strip_group).then_some(tail.group_idx).flatten(),
             kv_cache_spec_kind: tail.kv_cache_spec_kind.clone(),
             kv_cache_spec_sliding_window: tail.kv_cache_spec_sliding_window,
             locality: tail.locality,
@@ -1003,7 +1073,7 @@ fn stored_event(run: &[Arc<LiveBlock>]) -> common::KvCacheEvent {
             session_id: tail.session_id.clone(),
             lora_name: tail.lora_name.clone(),
             cache_salt: tail.cache_salt.clone(),
-            group_mask: tail.group_mask,
+            group_mask: (!strip_group).then_some(tail.group_mask).flatten(),
         })),
     }
 }

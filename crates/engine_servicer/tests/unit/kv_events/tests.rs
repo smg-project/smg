@@ -4859,6 +4859,72 @@ async fn owned_clear_before_unowned_clear_at_cursor_still_restarts() {
 }
 
 #[tokio::test]
+async fn malformed_kvcr_store_before_unowned_clear_at_cursor_still_restarts() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    assert_eq!(read(&mut live).await.sequence_number, 0);
+
+    let owned_after_malformed_kvcr = rmp_serde::to_vec_named(&serde_json::json!([1.5, [
+        {
+            "type": "BlockStored",
+            "block_hashes": [99],
+            "parent_block_hash": "bad",
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "medium": "GPU",
+            "ownership": "kvcr",
+        },
+        {"type": "AllBlocksCleared", "ownership": "engine"},
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &owned_after_malformed_kvcr).await;
+
+    let restart_after_malformed_kvcr = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {
+            "type": "BlockStored",
+            "block_hashes": [99],
+            "parent_block_hash": "bad",
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "medium": "GPU",
+            "ownership": "kvcr",
+        },
+        {
+            "type": "BlockRemoved",
+            "block_hashes": "bad",
+            "medium": "GPU",
+            "ownership": "kvcr",
+        },
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &restart_after_malformed_kvcr).await;
+    lab.publish(1, &store_payload(3.0, &[31], Some(30))).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut fresh = lab.subscribe(0).expect("new incarnation");
+    let first = read(&mut fresh).await;
+    assert_eq!(first.sequence_number, 0);
+    assert!(is_cleared(&first.events[0]));
+    assert_eq!(stored_hashes(&first), vec![(None, vec![30])]);
+}
+
+#[tokio::test]
 async fn queued_due_records_include_queue_wait_in_age_ms() {
     struct AgedRanks;
     impl LoadSource for AgedRanks {
@@ -5140,6 +5206,74 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
     let second_age = record_of(&second).age_ms;
     assert!(
         second_age >= 95,
-        "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
+        "rank 1 due record must include its own and rank 1's 80ms construction delay after measurement (got {second_age})"
+    );
+}
+
+#[tokio::test]
+async fn restart_rank_clears_live_state_groups_for_restarted_rank_only() {
+    let lab = start_rank_lab(2, 50).await;
+    let window_batch = |rank: i32, hash: i64| common::KvEventBatch {
+        sequence_number: 1,
+        timestamp: 1.0,
+        dp_rank: Some(rank),
+        events: vec![common::KvCacheEvent {
+            event_id: 1,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: vec![common::KvBlock {
+                    block_hash: hash,
+                    block_size: 4,
+                    ..Default::default()
+                }],
+                tier: Some(KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                kv_cache_spec_kind: Some("sliding_window".to_string()),
+                ..Default::default()
+            })),
+        }],
+        snapshot: None,
+        load: None,
+    };
+    let kindless_batch = |rank: i32, hash: i64| common::KvEventBatch {
+        sequence_number: 2,
+        timestamp: 2.0,
+        dp_rank: Some(rank),
+        events: vec![common::KvCacheEvent {
+            event_id: 2,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: vec![common::KvBlock {
+                    block_hash: hash,
+                    token_ids: vec![1, 2, 3, 4],
+                    block_size: 4,
+                    ..Default::default()
+                }],
+                tier: Some(KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                ..Default::default()
+            })),
+        }],
+        snapshot: None,
+        load: None,
+    };
+
+    let mut shared = lock(&lab.relay.shared);
+    shared.state.apply(&window_batch(0, 10));
+    shared.state.apply(&window_batch(1, 20));
+    shared.restart_rank(0, Some(0));
+    shared.state.apply(&kindless_batch(0, 30));
+    shared.state.apply(&kindless_batch(1, 40));
+
+    assert_eq!(shared.state.copies(Some(0), KvCacheTier::Device, 30), 1);
+    assert_eq!(
+        shared
+            .state
+            .group_copies(Some(0), KvCacheTier::Device, 1, 30),
+        0
+    );
+    assert_eq!(
+        shared
+            .state
+            .group_copies(Some(1), KvCacheTier::Device, 1, 40),
+        1
     );
 }

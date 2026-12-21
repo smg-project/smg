@@ -1094,7 +1094,7 @@ impl Shared {
         record.unknown_before = 0;
         record.cleared = false;
         record.replayed_ahead = None;
-        self.state.clear_rank(dp_rank);
+        self.state.reset_rank(dp_rank);
         self.counts.publisher_restarts += 1;
         self.generation
     }
