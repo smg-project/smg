@@ -18,7 +18,7 @@ const MODEL: &str = "served-model";
 
 const WORKERS: [usize; 4] = [2, 8, 32, 128];
 
-const REGISTRY_READS: usize = 10;
+const REGISTRY_READS: usize = 12;
 
 fn registry_of(workers: usize) -> (WorkerRegistry, Arc<dyn Worker>) {
     let registry = WorkerRegistry::new();
@@ -67,6 +67,16 @@ fn reads_of_a_request(
         (
             "global_generation",
             calls_of(|| registry.global_generation()),
+        ),
+        ("fleet_snapshot", calls_of(|| registry.fleet_snapshot())),
+        (
+            "fleet_snapshot_alias",
+            calls_of(|| {
+                registry
+                    .fleet_snapshot()
+                    .resolve_model_alias(model)
+                    .is_some()
+            }),
         ),
         ("is_available", calls_of(|| worker.is_available())),
         (

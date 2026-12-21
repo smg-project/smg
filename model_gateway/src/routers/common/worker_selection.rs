@@ -22,7 +22,8 @@ use crate::routers::{
     common::{
         header_utils::{apply_provider_headers, extract_auth_header},
         overload, placement,
-        snapshot::{WorkerRegistry, WorkerRegistryExt},
+        retry::mark_non_retryable,
+        snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
     },
     error, provider_support,
 };
@@ -31,6 +32,7 @@ use crate::routers::{
 /// miss.
 pub struct WorkerSelector<'a> {
     registry: &'a WorkerRegistry,
+    pinned_fleet: Option<Arc<ModelWorkerSnapshot>>,
 }
 
 pub use smg_external_router::worker::SelectWorkerRequest;
@@ -86,7 +88,21 @@ fn router_takes(router: Option<&ExternalRouterSpec>, worker: &Arc<dyn Worker>) -
 
 impl<'a> WorkerSelector<'a> {
     pub fn new(registry: &'a WorkerRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            pinned_fleet: None,
+        }
+    }
+
+    pub(crate) fn with_fleet(mut self, fleet: Option<Arc<ModelWorkerSnapshot>>) -> Self {
+        self.pinned_fleet = fleet;
+        self
+    }
+
+    fn fleet_snapshot(&self) -> Arc<ModelWorkerSnapshot> {
+        self.pinned_fleet
+            .as_ref()
+            .map_or_else(|| self.registry.global_generation(), Arc::clone)
     }
 
     /// Check the inventory before prewarm. An OpenAI-compatible worker can
@@ -199,7 +215,7 @@ impl<'a> WorkerSelector<'a> {
             router.is_none_or(ExternalRouterSpec::may_take_custom_provider),
         );
         let readiness_before = self.registry.external_readiness_generation(scope);
-        let fleet = self.registry.global_generation();
+        let fleet = self.fleet_snapshot();
         let in_scope = |w: &Arc<dyn Worker>| router_takes(req.router.as_ref(), w);
         let eligible = |w: &Arc<dyn Worker>| {
             Self::matches_worker_filters(w, req)
@@ -248,7 +264,14 @@ impl<'a> WorkerSelector<'a> {
             } {
                 error::model_not_found(req.model_id)
             } else {
-                model_inventory_unavailable()
+                let mut resp = model_inventory_unavailable();
+                if self.pinned_fleet.is_some()
+                    && complete
+                    && !Arc::ptr_eq(fleet.members(), self.registry.global_generation().members())
+                {
+                    mark_non_retryable(&mut resp);
+                }
+                resp
             }
         })
     }
@@ -261,8 +284,8 @@ impl<'a> WorkerSelector<'a> {
         require_available: bool,
     ) -> Vec<Arc<dyn Worker>> {
         let workers: Vec<_> = self
-            .registry
-            .get_routing_workers()
+            .fleet_snapshot()
+            .members()
             .iter()
             .filter(|worker| Self::matches_worker_filters(worker, req))
             .filter(|worker| !require_available || worker.is_available())
@@ -320,8 +343,8 @@ impl<'a> WorkerSelector<'a> {
     /// Ignores the circuit breaker, to tell "model not found" from "all workers circuit-broken".
     fn any_worker_supports_model(&self, req: &SelectWorkerRequest<'_>) -> bool {
         let workers: Vec<_> = self
-            .registry
-            .get_routing_workers()
+            .fleet_snapshot()
+            .members()
             .iter()
             .filter(|worker| Self::matches_worker_filters(worker, req))
             .filter(|worker| worker.is_healthy())
