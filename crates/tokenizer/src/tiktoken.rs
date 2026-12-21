@@ -5516,7 +5516,7 @@ mod tests {
 
     #[test]
     fn test_encode_recognizes_special_tokens_in_input() {
-        // encode_with_special_tokens must recognize special token strings
+        // `encode` must recognize special token strings
         // so that chat-template-rendered text (containing e.g. <|endoftext|>)
         // produces single token IDs, not BPE sub-tokens.
         let tokenizer = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
