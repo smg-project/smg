@@ -227,3 +227,64 @@ fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
         assert_eq!(speaks_http2(D), None, "a gRPC row, switch {switch}");
     }
 }
+
+#[test]
+fn http2_probe_client_selects_only_discovered_clear_text_http2_rows_not_already_dialing_http2() {
+    const TLS: &str = "https://tls:8000";
+    let answered = |key, http_version| WorkerFacts {
+        http_version,
+        ..facts(key, 1)
+    };
+    let rows = [
+        (answered(A, HttpVersion::Http2), found_by_discovery(A)),
+        (answered(B, HttpVersion::Http11), found_by_discovery(B)),
+        (answered(C, HttpVersion::Unknown), found_by_discovery(C)),
+        (answered(TLS, HttpVersion::Http2), found_by_discovery(TLS)),
+        (
+            WorkerFacts {
+                wire_modes: WireModes::GRPC,
+                ..answered(D, HttpVersion::Http2)
+            },
+            found_by_discovery(D),
+        ),
+        (answered(E, HttpVersion::Http2), Registrant::Control),
+    ];
+
+    let own = clients_built(None, false);
+    let found = clients_built(None, false);
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry))
+        .with_http_clients(Arc::clone(&own))
+        .with_found_http_clients(Arc::clone(&found));
+    let store = MemoryStore::new();
+    for (stated, maker) in rows.clone() {
+        objects.upsert(&store, stated, maker);
+    }
+    let probe_of = |url: &str| {
+        let id = registry.get_id_by_url(url).expect("registered id");
+        objects.http2_probe_client(&id)
+    };
+    let slot = probe_of(A).expect("discovered clear-text Http2 row needs HTTP/2 revalidation");
+    let expected_h2 = found
+        .get(&HttpPoolConfig::default(), true)
+        .expect("found h2 client");
+    assert!(Arc::ptr_eq(&slot.client(), &expected_h2));
+    for skipped in [B, C, TLS, D, E] {
+        assert!(probe_of(skipped).is_none(), "{skipped} must not revalidate");
+    }
+
+    let h2_enabled = clients_built(None, true);
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry)).with_http_clients(Arc::clone(&h2_enabled));
+    let store = MemoryStore::new();
+    objects.upsert(
+        &store,
+        answered(A, HttpVersion::Http2),
+        found_by_discovery(A),
+    );
+    let id = registry.get_id_by_url(A).expect("registered id");
+    assert!(
+        objects.http2_probe_client(&id).is_none(),
+        "object already probing over HTTP/2 needs no separate HTTP/2 revalidation"
+    );
+}

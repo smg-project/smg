@@ -1478,4 +1478,192 @@ async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later
     Ok(())
 }
 
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_discovered_http2_worker_downgrading_to_http1_only_without_not_ready_revalidates_for_followers(
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+    use smg_worker::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        registry::{event::WorkerEvent, WorkerRegistry},
+        worker::WorkerStatus as ObjectStatus,
+    };
+    use tokio::net::TcpListener;
+
+    use crate::{
+        service::{
+            controller::{Scope, State},
+            worker_follower::{LinkKeeper, WorkerFollowerSettings},
+        },
+        store::{HealthPolicy, HttpVersion, WorkerStatus},
+        worker_host::{Members, Objects},
+    };
+
+    let accept_http2 = Arc::new(AtomicBool::new(true));
+    let (version_tx, version_rx) = mpsc::channel::<Version>();
+    let models = json!({
+        "object": "list",
+        "data": [{ "id": "served", "object": "model", "owned_by": "vllm" }],
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let accept_http2 = Arc::clone(&accept_http2);
+        async move {
+            let routes = Router::new().fallback(move |request: Request| {
+                let accept_http2 = Arc::clone(&accept_http2);
+                let version_tx = version_tx.clone();
+                let models = models.clone();
+                async move {
+                    if !accept_http2.load(Ordering::Acquire) && request.version() == Version::HTTP_2
+                    {
+                        return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+                    }
+                    match request.uri().path() {
+                        "/health" => StatusCode::OK.into_response(),
+                        "/v1/models" => Json(models).into_response(),
+                        "/generate" => {
+                            let _ = version_tx.send(request.version());
+                            (StatusCode::OK, r#"{"text":"ok"}"#).into_response()
+                        }
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[url.as_str()])?;
+    let mut config = valid();
+    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let mut controller = Controller::bind(config).await?;
+    controller.identity_as_told("gateway")?;
+    let gateway_addr = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway listener");
+    let (workers, store) = (controller.workers(), controller.store());
+    let mut readiness = controller.readiness();
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let run = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let found = until(SERVED, || {
+            workers
+                .read_row_under(&url)
+                .filter(|row| row.status == WorkerStatus::Ready)
+        })
+        .await
+        .expect("discovered worker must register Ready");
+        assert_eq!(found.facts.http_version, HttpVersion::Http2);
+
+        let mut fast = found.facts;
+        fast.health = HealthPolicy {
+            failure_threshold: 3,
+            success_threshold: 1,
+            check_interval_ms: 1_000,
+            timeout_ms: 1_000,
+            probes: true,
+        };
+        workers
+            .upsert(&store, fast, found.maker)
+            .expect("fast health policy applied");
+
+        let follower_store = Arc::new(MemoryStore::new());
+        let follower_registry = Arc::new(WorkerRegistry::<Members>::new());
+        let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+            client_identity: None,
+            ca_certificates: Vec::new(),
+            upstream_http2: true,
+            request_timeout_secs: 10,
+            pool_idle_timeout_secs: 30,
+        }));
+        let follower_objects =
+            Arc::new(Objects::new(Arc::clone(&follower_registry)).with_http_clients(clients));
+        let peer = WorkerFollowerSettings::of(
+            gateway_addr.to_string(),
+            None,
+            "gw-http2-downgrade".to_owned(),
+        );
+        let keeper = LinkKeeper::start(peer, follower_store, follower_objects, || {});
+
+        let initial = until(SERVED, || {
+            follower_registry
+                .get_by_url(&url)
+                .filter(|worker| worker.is_healthy() && worker.http2())
+        })
+        .await
+        .expect("follower must dial dual-protocol worker over HTTP/2");
+        let resp = initial
+            .http_client()
+            .post(initial.endpoint_url("/generate"))
+            .send()
+            .await
+            .expect("initial HTTP/2 request");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(version_rx.try_recv(), Ok(Version::HTTP_2));
+
+        let mut events = workers.registry().subscribe_events();
+        accept_http2.store(false, Ordering::Release);
+
+        let downgraded = until(Duration::from_secs(10), || {
+            let row = workers.read_row_under(&url)?;
+            let followed = follower_registry.get_by_url(&url)?;
+            (row.status == WorkerStatus::Ready
+                && row.facts.http_version == HttpVersion::Http11
+                && followed.is_healthy()
+                && !followed.http2())
+            .then_some(followed)
+        })
+        .await;
+        let downgraded = downgraded.expect(
+            "direct HTTP/2 -> HTTP/1.1 downgrade without NotReady must revalidate row and follower",
+        );
+        let resp = downgraded
+            .http_client()
+            .post(downgraded.endpoint_url("/generate"))
+            .send()
+            .await
+            .expect("post-downgrade HTTP/1.1 request");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(version_rx.try_recv(), Ok(Version::HTTP_11));
+
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    WorkerEvent::StatusChanged {
+                        new_status: ObjectStatus::NotReady | ObjectStatus::Failed,
+                        ..
+                    }
+                ),
+                "worker must stay Ready without passing through NotReady: {event:?}"
+            );
+        }
+
+        keeper.stop().await;
+        let _ = stop.send(());
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served?;
+    servers.abort_all();
+    Ok(())
+}
+
 mod written_rows;

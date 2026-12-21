@@ -20,7 +20,10 @@ use std::{
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use smg_worker::{
-    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
+    connection::{
+        engine::EngineConnector,
+        http_client::{LazyHttpClient, WorkerHttpClientCache},
+    },
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::{BasicWorker, Worker},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
@@ -73,7 +76,9 @@ use crate::{
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
-    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
+    store::{
+        GatewayId, HttpVersion, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow,
+    },
     tracking::HostCount,
 };
 
@@ -554,6 +559,26 @@ impl<G: Generation> Objects<G> {
         held.rows
             .get(object)
             .map(|laid| laid.remainder.row(laid.object.as_ref()))
+    }
+
+    pub(crate) fn http2_probe_client(&self, object: &ObjectId) -> Option<LazyHttpClient> {
+        let eligible = {
+            let held = self.held.read();
+            held.rows.get(object).is_some_and(|laid| {
+                laid.remainder.http_version == HttpVersion::Http2
+                    && !laid.object.http2()
+                    && matches!(
+                        &laid.remainder.maker,
+                        Registrant::Provider(by) if by.provider() == DISCOVERY
+                    )
+                    && answers_http2(&laid.remainder.row(laid.object.as_ref()))
+            })
+        };
+        if !eligible {
+            return None;
+        }
+        let clients = self.found_clients.as_ref().or(self.http_clients.as_ref())?;
+        clients.slot(&HttpPoolConfig::default(), true).ok()
     }
 
     fn row_before_of(&self, object: &ObjectId) -> Option<WorkerRow> {
