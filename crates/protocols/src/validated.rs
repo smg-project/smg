@@ -642,8 +642,7 @@ fn json_header_check(headers: &axum::http::HeaderMap) -> JsonHeaderCheck {
     }
 }
 
-#[cfg(feature = "axum")]
-#[inline]
+#[cfg(all(feature = "axum", test))]
 fn has_plain_json_content_type(req: &Request) -> bool {
     json_header_check(req.headers()).plain_json
 }
@@ -994,12 +993,12 @@ enum ExtractStart<T> {
 #[cfg(feature = "axum")]
 #[cold]
 #[inline(never)]
-fn cold_encoded_request<T>(req: Request) -> ExtractStart<T>
+fn cold_encoded_request<T>(req: Request, plain_json: bool) -> ExtractStart<T>
 where
     T: DeserializeOwned + Validate + Normalizable + Send + 'static,
 {
     match gunzipped(req) {
-        Ok(decoded) if has_plain_json_content_type(&decoded) => {
+        Ok(decoded) if plain_json => {
             ExtractStart::Plain(axum::RequestExt::into_limited_body(decoded))
         }
         Ok(decoded) => cold_non_plain_json::<T>(decoded),
@@ -1067,7 +1066,7 @@ where
         let check = json_header_check(req.headers());
         let start =
             if check.has_content_encoding && undecodable_content_encoding_present(&req).is_some() {
-                cold_encoded_request::<T>(req)
+                cold_encoded_request::<T>(req, check.plain_json)
             } else if check.plain_json {
                 ExtractStart::Plain(axum::RequestExt::into_limited_body(req))
             } else {
@@ -2109,6 +2108,10 @@ mod tests {
                 .header(CONTENT_ENCODING, "gzip")
                 .body(Body::from(gz.clone()))
                 .expect("gz_no_ct request");
+            assert!(
+                !has_plain_json_content_type(&gz_no_ct),
+                "gz_no_ct plain extra={extra_headers}"
+            );
             let (status, body) = extracted(gz_no_ct).await.err().unwrap_or_default();
             assert_eq!(
                 status,
@@ -2124,6 +2127,10 @@ mod tests {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(good))
                 .expect("ok request");
+            assert!(
+                has_plain_json_content_type(&ok_req),
+                "plain extra={extra_headers}"
+            );
             assert!(extracted(ok_req).await.is_ok(), "extra={extra_headers}");
 
             let dup_ok = with_extras(extra_headers)
@@ -2131,6 +2138,10 @@ mod tests {
                 .header(CONTENT_TYPE, "text/plain")
                 .body(Body::from(good))
                 .expect("dup_ok request");
+            assert!(
+                has_plain_json_content_type(&dup_ok),
+                "dup_ok plain extra={extra_headers}"
+            );
             assert!(
                 extracted(dup_ok).await.is_ok(),
                 "dup_ok extra={extra_headers}"
@@ -2141,6 +2152,10 @@ mod tests {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(good))
                 .expect("dup_bad request");
+            assert!(
+                !has_plain_json_content_type(&dup_bad),
+                "dup_bad plain extra={extra_headers}"
+            );
             let (status, _) = extracted(dup_bad).await.err().unwrap_or_default();
             assert_eq!(
                 status,
@@ -2153,6 +2168,10 @@ mod tests {
                 .header(CONTENT_ENCODING, "gzip")
                 .body(Body::from(gz.clone()))
                 .expect("gz request");
+            assert!(
+                has_plain_json_content_type(&gz_req),
+                "gzip plain extra={extra_headers}"
+            );
             assert!(
                 extracted(gz_req).await.is_ok(),
                 "gzip extra={extra_headers}"
@@ -2180,6 +2199,7 @@ mod tests {
             many_vals = many_vals.header("x-dup", "v");
         }
         let many_vals = many_vals.body(Body::from(good)).expect("many_vals request");
+        assert!(has_plain_json_content_type(&many_vals));
         assert!(extracted(many_vals).await.is_ok());
     }
 
