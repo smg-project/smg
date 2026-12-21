@@ -2316,8 +2316,9 @@ async fn a_step_that_skips_in_its_attempt_reads_skipped() {
     );
 }
 
-/// The engine's first cancel read is its scheduler's before it dispatches the step, its second the
-/// step's before the first attempt; the cancel lands between that second read and the attempt.
+/// Cancels the workflow just after the engine's cancel read number `cancel_on_read`, counted from
+/// 0, which still returns false. Read 0 is the scheduler's before it dispatches the step, read 1
+/// the step's before its first attempt.
 #[derive(Clone)]
 struct CancelAfterTheStepsRead {
     inner: InMemoryStore<TestWorkflowData>,
@@ -2769,6 +2770,7 @@ async fn on_failure_runs_when_cancel_lands_before_retry_begin_attempt() {
         )
         .with_retry(RetryPolicy {
             max_attempts: 3,
+            // Zero, so the backoff makes no cancel read and read 2 is the second attempt's check.
             backoff: BackoffStrategy::Fixed(Duration::ZERO),
         }),
     );

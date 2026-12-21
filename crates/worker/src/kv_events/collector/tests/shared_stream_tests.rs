@@ -2261,7 +2261,7 @@ fn a_stale_roster_snapshot_cannot_raise_unavailable_for_a_departed_member() {
                         };
                         (sub.roster.upgrade().expect("live roster"), sub.done.clone())
                     };
-                    let _ = ready_tx.send((roster, tokio::runtime::Handle::current()));
+                    let _ = ready_tx.send((roster, Handle::current()));
                     let _ = done.changed().await;
                     collector.stop().await;
                 });
