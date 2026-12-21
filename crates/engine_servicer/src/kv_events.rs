@@ -649,6 +649,7 @@ pub(crate) struct RankClock {
     last_record: Option<common::EngineLoad>,
     last_sent_at: Option<tokio::time::Instant>,
     idle_heartbeats: u32,
+    trailing_refresh_at: Option<tokio::time::Instant>,
 }
 
 impl RankClock {
@@ -657,6 +658,7 @@ impl RankClock {
             last_record: None,
             last_sent_at: None,
             idle_heartbeats: 0,
+            trailing_refresh_at: None,
         }
     }
 
@@ -667,18 +669,16 @@ impl RankClock {
         heartbeat_interval: Duration,
         heartbeat_backoff: Duration,
     ) -> bool {
-        let changed = self
-            .last_record
-            .as_ref()
-            .is_none_or(|last| load_changed(last, record));
+        let changed = self.changed_since_sent(record);
+        let trailing = self.trailing_refresh_due(now);
         let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
             .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
-        if !changed && silent_for < due_after {
+        if !changed && !trailing && silent_for < due_after {
             return false;
         }
-        self.idle_heartbeats = if changed {
+        self.idle_heartbeats = if changed || trailing {
             0
         } else {
             self.idle_heartbeats.saturating_add(1)
@@ -710,10 +710,29 @@ impl RankClock {
     pub(crate) fn sent(&mut self, record: &common::EngineLoad, now: tokio::time::Instant) {
         self.last_record = Some(record.clone());
         self.last_sent_at = Some(now);
+        self.trailing_refresh_at = None;
     }
 
     pub(crate) fn published(&mut self) {
         self.idle_heartbeats = 0;
+    }
+
+    pub(crate) fn schedule_trailing_refresh(&mut self) {
+        if let Some(at) = self.last_sent_at {
+            self.trailing_refresh_at = Some(at + STAMP_MAX_GAP);
+        }
+    }
+
+    pub(crate) fn trailing_refresh_at(&self) -> Option<tokio::time::Instant> {
+        self.trailing_refresh_at
+    }
+
+    pub(crate) fn trailing_refresh_due(&self, now: tokio::time::Instant) -> bool {
+        self.trailing_refresh_at.is_some_and(|at| now >= at)
+    }
+
+    pub(crate) fn clear_trailing_refresh(&mut self) {
+        self.trailing_refresh_at = None;
     }
 
     pub(crate) fn stamp_gate(&self, now: tokio::time::Instant) -> StampGate {
@@ -1826,9 +1845,9 @@ struct Subscriber {
     heartbeat_backoff: Duration,
     /// A rank's `load_only` batch repeats the rank's last sequence in `sent`.
     clocks: Vec<RankClock>,
-    /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
-    /// keep the other ranks' records waiting.
+    /// Standing `load_tick` deadline across batches so a busy rank cannot starve other ranks.
     next_tick: tokio::time::Instant,
+    /// Reused timer set to the earlier of `next_tick` and any rank's trailing refresh.
     tick_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     due: VecDeque<common::KvEventBatch>,
     sample: u64,
@@ -1861,7 +1880,11 @@ impl Subscriber {
         let gate = match index.and_then(|i| self.clocks.get_mut(i)) {
             Some(clock) => {
                 clock.published();
-                clock.stamp_gate(now)
+                let gate = clock.stamp_gate(now);
+                if gate == StampGate::Skip {
+                    clock.schedule_trailing_refresh();
+                }
+                gate
             }
             None => StampGate::Always,
         };
@@ -1871,12 +1894,13 @@ impl Subscriber {
         let Some(current) = source.load(rank) else {
             return batch;
         };
-        if gate == StampGate::IfChanged
-            && index
-                .and_then(|i| self.clocks.get(i))
-                .is_some_and(|clock| !clock.changed_since_sent(&current))
-        {
-            return batch;
+        if gate == StampGate::IfChanged {
+            if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+                if !clock.changed_since_sent(&current) {
+                    clock.schedule_trailing_refresh();
+                    return batch;
+                }
+            }
         }
         let record = self.record(rank, current, false, now);
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
@@ -1884,6 +1908,13 @@ impl Subscriber {
         }
         batch.load = Some(record);
         batch
+    }
+
+    fn next_wake(&self) -> tokio::time::Instant {
+        self.clocks
+            .iter()
+            .filter_map(RankClock::trailing_refresh_at)
+            .fold(self.next_tick, tokio::time::Instant::min)
     }
 
     fn current(&self, rank: Option<i32>) -> Option<common::EngineLoad> {
@@ -1915,20 +1946,38 @@ impl Subscriber {
         record
     }
 
-    fn queue_due_records(&mut self) {
-        let now = tokio::time::Instant::now();
+    fn queue_due_records(&mut self, now: tokio::time::Instant, on_tick: bool) {
         for index in 0..self.clocks.len() {
             let Some(&rank) = self.ranks.get(index) else {
                 continue;
             };
+            let trailing_due = self
+                .clocks
+                .get(index)
+                .is_some_and(|clock| clock.trailing_refresh_due(now));
+            if !on_tick && !trailing_due {
+                continue;
+            }
             // A gateway that predates `load_records_before_first_batch` would take the rank's first
             // batch for a duplicate of a heartbeat numbered 0, so without it the rank waits.
             let sequence_number = match self.sent.get(&Some(rank)).copied() {
                 Some(sequence) => sequence,
                 None if self.records_before_first_batch => 0,
-                None => continue,
+                None => {
+                    if trailing_due {
+                        if let Some(clock) = self.clocks.get_mut(index) {
+                            clock.clear_trailing_refresh();
+                        }
+                    }
+                    continue;
+                }
             };
             let Some(current) = self.current(Some(rank)) else {
+                if trailing_due {
+                    if let Some(clock) = self.clocks.get_mut(index) {
+                        clock.clear_trailing_refresh();
+                    }
+                }
                 continue;
             };
             let (interval, backoff) = (self.heartbeat_interval, self.heartbeat_backoff);
@@ -2017,17 +2066,26 @@ impl Subscriber {
                 return Some(Ok(self.stamped(batch)));
             }
             let received = if self.source.is_some() {
-                let initial_tick = self.next_tick;
+                let wake = self.next_wake();
                 let sleep = self
                     .tick_sleep
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(initial_tick)));
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(wake)));
+                if sleep.deadline() != wake {
+                    sleep.as_mut().reset(wake);
+                }
                 tokio::select! {
                     received = self.rx.recv() => received,
                     () = sleep.as_mut() => {
-                        sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + self.load_tick);
-                        self.queue_due_records();
+                        let now = tokio::time::Instant::now();
+                        let on_tick = now >= self.next_tick;
+                        if on_tick {
+                            self.next_tick = now + self.load_tick;
+                        }
+                        self.queue_due_records(now, on_tick);
+                        let next_wake = self.next_wake();
+                        if let Some(sleep) = self.tick_sleep.as_mut() {
+                            sleep.as_mut().reset(next_wake);
+                        }
                         continue;
                     }
                 }

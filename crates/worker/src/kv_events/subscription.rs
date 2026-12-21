@@ -2,7 +2,9 @@
 //! pushed load records, and tell the sink what the stream brought and that the worker left.
 
 use std::{
-    sync::{Arc, Weak},
+    num::NonZeroUsize,
+    sync::{Arc, LazyLock, Weak},
+    thread::available_parallelism,
     time::{Duration, Instant},
 };
 
@@ -110,10 +112,19 @@ const RECONNECT_FLOOR: Duration = Duration::from_millis(INITIAL_RECONNECT_DELAY_
 /// sink, since the servicers resume after the cursor and never resend them.
 const MAX_RECONNECT_DELAY_MS: u64 = 5_000;
 
-/// A sink's removal of a worker can be CPU-bound; it runs off Tokio workers, with this many at once
-/// during fleet-wide drains.
+/// Upper bound on concurrent CPU-bound worker removals off Tokio workers during fleet-wide drains;
+/// runtime concurrency is further capped at `available_parallelism()`.
 pub const MAX_CONCURRENT_SINK_REMOVALS: usize = 32;
 pub static SINK_REMOVAL_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+
+fn sink_removal_concurrency(available_parallelism: usize) -> usize {
+    available_parallelism.clamp(1, MAX_CONCURRENT_SINK_REMOVALS)
+}
+
+static HOST_SINK_REMOVAL_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| {
+    let cpus = available_parallelism().map_or(4, NonZeroUsize::get);
+    Semaphore::new(sink_removal_concurrency(cpus))
+});
 
 enum StreamResult {
     Ended,
@@ -292,10 +303,18 @@ impl Rounds {
     where
         S: KvEventSink + 'static,
     {
-        Self::remove_from_sink_with(&SINK_REMOVAL_PERMITS, sink, id, worker_url).await
+        Self::remove_from_sink_with(
+            &HOST_SINK_REMOVAL_PERMITS,
+            &SINK_REMOVAL_PERMITS,
+            sink,
+            id,
+            worker_url,
+        )
+        .await
     }
 
     async fn remove_from_sink_with<S>(
+        host_permits: &'static Semaphore,
         permits: &'static Semaphore,
         sink: Arc<S>,
         id: S::Id,
@@ -304,6 +323,13 @@ impl Rounds {
     where
         S: KvEventSink + 'static,
     {
+        let Ok(host_permit) = host_permits.acquire().await else {
+            error!(
+                worker_url = %Endpoint::redacted_str(worker_url),
+                "Host index cleanup semaphore closed"
+            );
+            return 1;
+        };
         let Ok(permit) = permits.acquire().await else {
             error!(
                 worker_url = %Endpoint::redacted_str(worker_url),
@@ -312,7 +338,7 @@ impl Rounds {
             return 1;
         };
         let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permits = (permit, host_permit);
             sink.removed_count(id)
         })
         .await;
@@ -2962,12 +2988,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sink_removals_allow_more_than_four_concurrent_drains() {
-        static TEST_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
-        assert_eq!(MAX_CONCURRENT_SINK_REMOVALS, 32);
+    async fn sink_removals_scale_with_host_parallelism_up_to_cap() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Condvar, PoisonError,
+        };
 
-        struct BarrierSink(std::sync::Barrier);
-        impl KvEventSink for BarrierSink {
+        assert_eq!(sink_removal_concurrency(0), 1);
+        assert_eq!(sink_removal_concurrency(1), 1);
+        assert_eq!(sink_removal_concurrency(4), 4);
+        assert_eq!(sink_removal_concurrency(16), 16);
+        assert_eq!(sink_removal_concurrency(64), MAX_CONCURRENT_SINK_REMOVALS);
+
+        struct CountingSink {
+            target: usize,
+            wait: Duration,
+            hold: Duration,
+            in_flight: AtomicUsize,
+            peak: AtomicUsize,
+            done: Mutex<bool>,
+            ready: Condvar,
+        }
+        impl CountingSink {
+            fn new(target: usize, wait: Duration, hold: Duration) -> Self {
+                Self {
+                    target,
+                    wait,
+                    hold,
+                    in_flight: AtomicUsize::new(0),
+                    peak: AtomicUsize::new(0),
+                    done: Mutex::new(false),
+                    ready: Condvar::new(),
+                }
+            }
+            fn peak(&self) -> usize {
+                self.peak.load(Ordering::Acquire)
+            }
+        }
+        impl KvEventSink for CountingSink {
             type Id = usize;
             type Batch = KvEventBatch;
             fn admit(&self, _: Self::Id, _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
@@ -2979,7 +3037,25 @@ mod tests {
                 None
             }
             fn removed(&self, _: Self::Id) {
-                self.0.wait();
+                let now = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak.fetch_max(now, Ordering::AcqRel);
+                {
+                    let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+                    if now >= self.target {
+                        *done = true;
+                        self.ready.notify_all();
+                    } else if !*done {
+                        let _ = self
+                            .ready
+                            .wait_timeout_while(done, self.wait, |reached| !*reached);
+                    }
+                }
+                if !self.hold.is_zero() {
+                    let hold = Mutex::new(());
+                    let guard = hold.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = Condvar::new().wait_timeout_while(guard, self.hold, |()| true);
+                }
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             fn block_size(&self, _: &str) -> Option<u32> {
                 None
@@ -2987,14 +3063,33 @@ mod tests {
             fn set_block_size(&self, _: &str, _: u32) {}
         }
 
+        let smoke = Arc::new(CountingSink::new(1, Duration::ZERO, Duration::ZERO));
+        assert_eq!(
+            Rounds::remove_from_sink(Arc::clone(&smoke), 0, "grpc://127.0.0.1:8000").await,
+            1
+        );
+        assert_eq!(smoke.peak(), 1);
+
         const PARALLEL: usize = 8;
-        let sink = Arc::new(BarrierSink(std::sync::Barrier::new(PARALLEL)));
+        static TEST_HOST: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        static TEST_GLOBAL: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        let wide = Arc::new(CountingSink::new(
+            PARALLEL,
+            Duration::from_secs(2),
+            Duration::ZERO,
+        ));
         let mut tasks = tokio::task::JoinSet::new();
         for id in 0..PARALLEL {
-            let sink = Arc::clone(&sink);
+            let sink = Arc::clone(&wide);
             tasks.spawn(async move {
-                Rounds::remove_from_sink_with(&TEST_PERMITS, sink, id, "grpc://127.0.0.1:8000")
-                    .await
+                Rounds::remove_from_sink_with(
+                    &TEST_HOST,
+                    &TEST_GLOBAL,
+                    sink,
+                    id,
+                    "grpc://127.0.0.1:8000",
+                )
+                .await
             });
         }
         let mut total = 0;
@@ -3002,5 +3097,34 @@ mod tests {
             total += res.expect("removal task joins");
         }
         assert_eq!(total, PARALLEL);
+        assert_eq!(wide.peak(), PARALLEL);
+
+        static SMALL_HOST: Semaphore = Semaphore::const_new(3);
+        static WIDE_GLOBAL: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        let capped = Arc::new(CountingSink::new(
+            3,
+            Duration::from_secs(2),
+            Duration::from_millis(40),
+        ));
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in 0..6 {
+            let sink = Arc::clone(&capped);
+            tasks.spawn(async move {
+                Rounds::remove_from_sink_with(
+                    &SMALL_HOST,
+                    &WIDE_GLOBAL,
+                    sink,
+                    id,
+                    "grpc://127.0.0.1:8000",
+                )
+                .await
+            });
+        }
+        let mut total = 0;
+        while let Some(res) = tasks.join_next().await {
+            total += res.expect("capped removal task joins");
+        }
+        assert_eq!(total, 6);
+        assert_eq!(capped.peak(), 3);
     }
 }

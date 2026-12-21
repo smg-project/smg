@@ -66,14 +66,14 @@ struct Bed {
 }
 
 impl Bed {
-    async fn start() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+    async fn start() -> Result<Self, String> {
+        let dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
         let handshake = format!("ipc://{}", dir.path().join("handshake").display());
         let mut publisher = PubSocket::new();
         let kv_endpoint = publisher
             .bind("tcp://127.0.0.1:0")
             .await
-            .expect("publisher binds")
+            .map_err(|err| format!("publisher bind failed: {err}"))?
             .to_string();
         let servicer = ServicerConfig {
             engine_startup_timeout: Duration::from_secs(30),
@@ -101,7 +101,7 @@ impl Bed {
             },
             media_processor: None,
         })
-        .expect("servicer starts");
+        .map_err(|err| format!("servicer start failed: {err}"))?;
         let engine = connect_to_frontend(
             &handshake,
             EngineId::from_engine_index(0),
@@ -111,29 +111,42 @@ impl Bed {
             },
         )
         .await
-        .expect("mock engine handshakes");
+        .map_err(|err| format!("mock engine handshake failed: {err}"))?;
         while !server.engine_ready() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let client = VllmEngineClient::connect(&format!("http://{}", server.address()))
             .await
-            .expect("client connects");
+            .map_err(|err| format!("client connect failed: {err}"))?;
         let mut stream = client
             .subscribe_kv_events_with_load_records(0)
             .await
-            .expect("subscribe");
+            .map_err(|err| format!("subscribe failed: {err}"))?;
         let ring: Vec<Vec<u8>> = (0..RING_SIZE as u64).map(payload).collect();
+        let mut primed = false;
         for _ in 0..500 {
-            publisher.send(frame(0, &ring[0])).await.expect("prime");
-            if let Ok(Ok(Some(batch))) =
-                tokio::time::timeout(Duration::from_millis(20), stream.message()).await
-            {
-                if !batch.events.is_empty() {
+            publisher
+                .send(frame(0, &ring[0]))
+                .await
+                .map_err(|err| format!("prime publish failed: {err}"))?;
+            match tokio::time::timeout(Duration::from_millis(20), stream.message()).await {
+                Ok(Ok(Some(batch))) if !batch.events.is_empty() => {
+                    primed = true;
                     break;
+                }
+                Ok(Ok(Some(_))) | Err(_) => {}
+                Ok(Ok(None)) => return Err("kv event stream closed during priming".to_string()),
+                Ok(Err(status)) => {
+                    return Err(format!("kv event stream failed during priming: {status}"));
                 }
             }
         }
-        Self {
+        if !primed {
+            return Err(
+                "kv event stream did not deliver priming batch after 500 attempts".to_string(),
+            );
+        }
+        Ok(Self {
             _dir: dir,
             _engine: engine,
             server,
@@ -142,10 +155,11 @@ impl Bed {
             stream,
             ring,
             next_seq: 1,
-        }
+        })
     }
 
-    async fn run_burst(&mut self, count: u64) -> (u64, u64) {
+    async fn run_burst(&mut self, count: u64) -> Result<(u64, u64), String> {
+        const CHUNK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
         let start = self.next_seq;
         let end = start + count - 1;
         self.next_seq = end + 1;
@@ -159,19 +173,44 @@ impl Bed {
                 self.publisher
                     .send(frame(s, body))
                     .await
-                    .expect("publish batch");
+                    .map_err(|err| format!("publish batch {s} failed: {err}"))?;
             }
+            let deadline = tokio::time::Instant::now() + CHUNK_DRAIN_TIMEOUT;
+            let mut expected_seq = seq;
             while received <= chunk_end - start {
-                let batch = self
-                    .stream
-                    .message()
+                let message = tokio::time::timeout_at(deadline, self.stream.message())
                     .await
-                    .expect("stream ok")
-                    .expect("stream open");
+                    .map_err(|_| {
+                        format!(
+                            "chunk drain timed out waiting for sequence {expected_seq} \
+                             (chunk {seq}..={chunk_end}, received {received} of {})",
+                            chunk_end - start + 1
+                        )
+                    })?
+                    .map_err(|status| {
+                        format!(
+                            "stream error waiting for sequence {expected_seq} \
+                             (chunk {seq}..={chunk_end}): {status}"
+                        )
+                    })?;
+                let Some(batch) = message else {
+                    return Err(format!(
+                        "stream closed waiting for sequence {expected_seq} \
+                         (chunk {seq}..={chunk_end})"
+                    ));
+                };
                 if batch.events.is_empty() {
                     continue;
                 }
                 if batch.sequence_number >= start {
+                    if batch.sequence_number != expected_seq {
+                        return Err(format!(
+                            "missing sequence {expected_seq} in chunk {seq}..={chunk_end}: \
+                             got sequence {}",
+                            batch.sequence_number
+                        ));
+                    }
+                    expected_seq += 1;
                     received += 1;
                     if batch.load.is_some() {
                         stamped += 1;
@@ -180,7 +219,7 @@ impl Bed {
             }
             seq = chunk_end + 1;
         }
-        (received, stamped)
+        Ok((received, stamped))
     }
 
     fn stop(self) {
@@ -198,8 +237,10 @@ fn bench_kv_event_stream(c: &mut Criterion) {
         .enable_all()
         .build()
         .expect("runtime");
-    let mut bed = runtime.block_on(Bed::start());
-    let (warm_rx, warm_stamped) = runtime.block_on(bed.run_burst(BURST_BATCHES));
+    let mut bed = runtime.block_on(Bed::start()).expect("bench bed starts");
+    let (warm_rx, warm_stamped) = runtime
+        .block_on(bed.run_burst(BURST_BATCHES))
+        .expect("warmup burst succeeds");
     eprintln!(
         "kv_event_stream burst: received={warm_rx} load_stamps={warm_stamped} ({:.2}%)",
         (warm_stamped as f64 / warm_rx as f64) * 100.0
@@ -212,7 +253,9 @@ fn bench_kv_event_stream(c: &mut Criterion) {
     group.sample_size(20);
     group.bench_function("live_burst_1000_batches", |b| {
         b.iter(|| {
-            let (rx, st) = runtime.block_on(bed.run_burst(BURST_BATCHES));
+            let (rx, st) = runtime
+                .block_on(bed.run_burst(BURST_BATCHES))
+                .expect("burst succeeds");
             total_rx += rx;
             total_stamped += st;
         });

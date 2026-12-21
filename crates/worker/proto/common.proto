@@ -47,19 +47,25 @@ message KvEventBatch {
   // batch the publisher sent (see KvSnapshotChunk).
   KvSnapshotChunk snapshot = 7;
   // The engine's load as the servicer knows it when it sends this batch (see
-  // EngineLoad); absent from servicers that predate the field.
+  // EngineLoad); absent from servicers that predate the field, when the load
+  // source is unavailable, or when a relay rate-limits event-batch stamps.
+  // An omitted field means no new sample, not zero load.
   EngineLoad load = 8;
 }
 
-// The servicer's load record, attached to every KvEventBatch it streams so a
-// subscriber learns the engine's queue, running set, KV usage and rate at
-// every scheduler step instead of at its GetLoads poll: the same numbers
-// GetLoads answers with, for the batch's dp_rank. A batch with `load_only`
-// set carries no events and repeats the last sequence sent on its stream;
-// the servicer sends one when the record changed without a KV event (an
-// admission served from cache, a completion), coalesced per stream, and as
-// a heartbeat while the engine is idle; the subscriber reads the load and
-// admits nothing.
+// The servicer's load record, carried on KvEventBatch streams so a subscriber
+// learns the engine's queue, running set, KV usage and rate without waiting for
+// a GetLoads poll: the same numbers GetLoads answers with, for the batch's
+// dp_rank. Relays may stamp every event batch (as the Python relays do) or
+// rate-limit event-batch stamps per rank: the Rust relay omits `load` when a
+// rank's last record is < 10 ms old, or unchanged and < 20 ms old, and schedules
+// a trailing `load_only` refresh within 20 ms whenever a stamp is suppressed.
+// An omitted `load` field means no new sample rather than zero load. A batch
+// with `load_only` set carries no events and repeats the last sequence sent on
+// its stream; the servicer sends one on a trailing refresh, when the record
+// changed without a KV event (an admission served from cache, a completion),
+// coalesced per stream, and as a heartbeat while the engine is idle; the
+// subscriber reads the load and admits nothing.
 message EngineLoad {
   uint32 running_requests = 1;
   uint32 waiting_requests = 2;
