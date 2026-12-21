@@ -135,3 +135,84 @@ fn the_host_has_no_queue_until_one_is_set_and_keeps_the_first() {
     assert!(!host.set_jobs(second));
     assert!(Arc::ptr_eq(&host.jobs().expect("standing queue"), &first));
 }
+
+#[test]
+fn an_owed_mark_is_retired_once_its_last_matching_row_is_gone_and_kept_while_draining() {
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    let objects = workers.objects();
+    let maker = Registrant::provider(DISCOVERY, URL).expect("discovery registrant");
+    let rank = |rank: u16, id: &str| WorkerFacts {
+        key: format!("{URL}@{rank}"),
+        engine: URL.to_owned(),
+        models: vec!["m".to_owned()],
+        dp_size: 2,
+        dp_rank: rank,
+        labels: BTreeMap::from([(DISCOVERY_ID_LABEL.to_owned(), id.to_owned())]),
+        ..WorkerFacts::default()
+    };
+    let row0 = objects
+        .upsert(&store, rank(0, "pod-a"), maker.clone())
+        .expect("rank 0");
+    let row1 = objects
+        .upsert(&store, rank(1, "pod-a"), maker.clone())
+        .expect("rank 1");
+    let host = Host::new(workers.holder(), None);
+    let key = Endpoint::parse_with_rank(URL).expect("valid url").0.key();
+    assert!(host.owed().owe(URL, Some("pod-a")));
+
+    let _ = host.workers();
+    assert!(
+        host.owed().0.lock().owed.contains_key(&key),
+        "mark must stay while worker stands"
+    );
+
+    let rev_of = |id| {
+        objects
+            .standing(&objects.object(id).expect("object"))
+            .expect("standing")
+            .revision
+    };
+
+    let rev0 = rev_of(row0.id());
+    assert!(objects.drain_row(&store, row0.id(), rev0));
+    let _ = host.workers();
+    assert!(
+        host.owed().0.lock().owed.contains_key(&key),
+        "mark must stay while removal is pending (draining)"
+    );
+
+    let rev0 = rev_of(row0.id());
+    assert!(objects.remove(&store, row0.id(), rev0).is_some());
+    let _ = host.workers();
+    assert!(
+        host.owed().0.lock().owed.contains_key(&key),
+        "mark must stay while another rank of the same instance still stands"
+    );
+
+    let rev1 = rev_of(row1.id());
+    assert!(objects.remove(&store, row1.id(), rev1).is_some());
+    let _ = host.workers();
+    assert!(
+        host.owed().0.lock().owed.is_empty(),
+        "mark must be retired once the worker's last row is gone"
+    );
+
+    let row_b = objects
+        .upsert(&store, rank(0, "pod-b"), maker)
+        .expect("pod-b");
+    assert!(host.owed().owe(URL, Some("pod-a")));
+    let _ = host.workers();
+    assert!(
+        host.owed().0.lock().owed.is_empty(),
+        "stale mark for pod-a must retire when only pod-b stands"
+    );
+    assert!(host.owed().owe(URL, Some("pod-b")));
+    let _ = host.workers();
+    assert!(
+        host.owed().0.lock().owed.contains_key(&key),
+        "mark for standing pod-b must be kept"
+    );
+    let rev_b = rev_of(row_b.id());
+    assert!(objects.remove(&store, row_b.id(), rev_b).is_some());
+}

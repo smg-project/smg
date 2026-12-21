@@ -1493,13 +1493,14 @@ async fn a_superseded_discovery_id_is_removed_across_consecutive_recovery_timeou
     tasks.abort_all();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_transient_discovery_id_change_preserves_a_recovery_refresh_across_a_b_a() {
     use std::{
         fs,
         sync::atomic::{AtomicBool, Ordering},
     };
 
+    use async_trait::async_trait;
     use axum::{
         extract::Request,
         http::{StatusCode, Version},
@@ -1507,8 +1508,104 @@ async fn a_transient_discovery_id_change_preserves_a_recovery_refresh_across_a_b
         Json, Router,
     };
     use serde_json::json;
-    use smg_service_discovery::{start_service_discovery, DISCOVERY_ID_LABEL};
+    use smg_service_discovery::{
+        start_service_discovery,
+        testing::{Queued, RecordedJobs},
+        DiscoveryHost, DISCOVERY_ID_LABEL,
+    };
+    use smg_worker::{
+        identity::{basic::Worker, endpoint::EndpointKey},
+        jobs::WorkerJobs,
+        registry::{WorkerId, WorkerOrigin},
+    };
     use tempfile::TempDir;
+    use tokio::sync::Notify;
+
+    use super::super::host::Host;
+
+    struct NotifyingJobs {
+        recorded: Arc<RecordedJobs>,
+        submitted: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl WorkerJobs for NotifyingJobs {
+        async fn remove_workers_at(
+            &self,
+            url: String,
+            guards: Vec<(WorkerId, u64)>,
+            asker: WorkerJobAsker,
+        ) -> Result<(), String> {
+            let out = self.recorded.remove_workers_at(url, guards, asker).await;
+            self.submitted.notify_waiters();
+            out
+        }
+
+        async fn refresh_worker_labels(
+            &self,
+            url: String,
+            asker: WorkerJobAsker,
+        ) -> Result<bool, String> {
+            self.recorded.refresh_worker_labels(url, asker).await
+        }
+
+        async fn add_worker(
+            &self,
+            spec: WorkerSpec,
+            mode: WorkerRegistrationMode,
+            asker: WorkerJobAsker,
+        ) -> Result<bool, String> {
+            let out = self.recorded.add_worker(spec, mode, asker).await;
+            self.submitted.notify_waiters();
+            out
+        }
+
+        async fn add_worker_with_pool_tls_digest(
+            &self,
+            spec: WorkerSpec,
+            mode: WorkerRegistrationMode,
+            asker: WorkerJobAsker,
+            expected_pool_tls_digest: Option<[u8; 32]>,
+        ) -> Result<bool, String> {
+            let out = self
+                .recorded
+                .add_worker_with_pool_tls_digest(spec, mode, asker, expected_pool_tls_digest)
+                .await;
+            self.submitted.notify_waiters();
+            out
+        }
+
+        fn job_in_flight(&self, url: &str) -> bool {
+            self.recorded.job_in_flight(url)
+        }
+    }
+
+    struct ObservingHost {
+        inner: Arc<Host>,
+        jobs: Arc<NotifyingJobs>,
+    }
+
+    impl DiscoveryHost for ObservingHost {
+        fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
+            self.inner.workers()
+        }
+
+        fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
+            self.inner.origin_of(worker_id)
+        }
+
+        fn stamp(&self, spec: &mut WorkerSpec) {
+            self.inner.stamp(spec);
+        }
+
+        fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
+            Some(Arc::clone(&self.jobs) as Arc<dyn WorkerJobs>)
+        }
+
+        fn take_refresh(&self, endpoint: &EndpointKey, discovery_id: &str) -> bool {
+            self.inner.take_refresh(endpoint, discovery_id)
+        }
+    }
 
     let http1_only = Arc::new(AtomicBool::new(false));
     let mode_flag = Arc::clone(&http1_only);
@@ -1626,14 +1723,58 @@ async fn a_transient_discovery_id_change_preserves_a_recovery_refresh_across_a_b
     );
 
     publish("pod-b:8000");
-    let pass_b = start_service_discovery(one_pass.runtime().clone(), discovery.host.clone())
+    let recorded = Arc::new(RecordedJobs::default());
+    let submitted = Arc::new(Notify::new());
+    let observing = Arc::new(ObservingHost {
+        inner: discovery.host.clone(),
+        jobs: Arc::new(NotifyingJobs {
+            recorded: Arc::clone(&recorded),
+            submitted: Arc::clone(&submitted),
+        }),
+    });
+    let pass_b = start_service_discovery(one_pass.runtime().clone(), observing)
         .await
         .expect("start transient pod-b pass");
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let saw_b = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let notified = submitted.notified();
+            tokio::pin!(notified);
+            let queued = recorded.queued();
+            if matches!(
+                queued.as_slice(),
+                [Queued::Remove { url: rem, .. }, Queued::Add { spec, .. }]
+                    if rem == &bare
+                        && spec.labels.get(DISCOVERY_ID_LABEL).map(String::as_str)
+                            == Some("pod-b:8000")
+            ) {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await;
+    assert!(
+        saw_b.is_ok(),
+        "transient B pass must submit removal of A and add of B: {:?}",
+        recorded.queued()
+    );
     pass_b.abort();
     let _ = pass_b.await;
+
+    let still_a = objects
+        .told_row_under(&store, &url)
+        .expect("pod-a row must remain stored until reverting pass");
+    assert_eq!(still_a.id, pod_a.id);
+    assert_eq!(
+        still_a
+            .facts
+            .labels
+            .get(DISCOVERY_ID_LABEL)
+            .map(String::as_str),
+        Some("pod-a:8000")
+    );
+    assert_eq!(still_a.facts.http_version, HttpVersion::Http2);
+    assert_ne!(still_a.status, WorkerStatus::Draining);
 
     publish("pod-a:8000");
     let pass_a = start_service_discovery(polling.runtime().clone(), discovery.host.clone())
@@ -1648,17 +1789,269 @@ async fn a_transient_discovery_id_change_preserves_a_recovery_refresh_across_a_b
                 break;
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let final_row = objects.told_row_under(&store, &url);
-    assert!(
-        refreshed.is_some(),
-        "transient A -> B -> A manifest flip must not drop A's HTTP/1.1 recovery refresh; final row: {:?}",
-        final_row.map(|r| (r.facts.labels.get(DISCOVERY_ID_LABEL).cloned(), r.facts.http_version))
+    let refreshed = refreshed.unwrap_or_else(|| {
+        panic!(
+            "transient A -> B -> A manifest flip must not drop A's HTTP/1.1 recovery refresh; final row: {:?}",
+            final_row.map(|r| (r.facts.labels.get(DISCOVERY_ID_LABEL).cloned(), r.facts.http_version))
+        )
+    });
+    assert_eq!(
+        refreshed.id, pod_a.id,
+        "reverting pass must refresh A in place via preserved owed mark"
     );
 
     pass_a.abort();
     let _ = pass_a.await;
+    tasks.abort_all();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_worker_retires_its_owed_mark_after_b_fails_and_disappears_while_failed_removal_preserves_it(
+) {
+    use std::{
+        fs,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+    use serde_json::json;
+    use smg_service_discovery::{start_service_discovery, DISCOVERY_ID_LABEL};
+    use tempfile::TempDir;
+
+    let http1_only = Arc::new(AtomicBool::new(false));
+    let fail_all = Arc::new(AtomicBool::new(false));
+    let fail_hits = Arc::new(AtomicUsize::new(0));
+    let mode_flag = Arc::clone(&http1_only);
+    let fail_flag = Arc::clone(&fail_all);
+    let hits = Arc::clone(&fail_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let url = format!("http://{addr}");
+    let bare = addr.to_string();
+    let routes = Router::new().fallback(move |request: Request| {
+        let mode_flag = Arc::clone(&mode_flag);
+        let fail_flag = Arc::clone(&fail_flag);
+        let hits = Arc::clone(&hits);
+        async move {
+            if fail_flag.load(Ordering::Acquire) {
+                hits.fetch_add(1, Relaxed);
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            if mode_flag.load(Ordering::Acquire) && request.version() == Version::HTTP_2 {
+                return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+            }
+            match request.uri().path() {
+                "/health" => StatusCode::OK.into_response(),
+                "/v1/models" => Json(models_of("served")).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+
+    let dir = TempDir::new().expect("manifest dir");
+    let manifest_path = dir.path().join("workers.json");
+    let publish = |id: Option<&str>| {
+        let incoming = dir.path().join("incoming.json");
+        let body = match id {
+            Some(id) => json!({ "version": 1, "workers": [{ "id": id, "url": &bare }] }),
+            None => json!({ "version": 1, "workers": [] }),
+        }
+        .to_string();
+        fs::write(&incoming, body).expect("write manifest");
+        fs::rename(&incoming, &manifest_path).expect("rename manifest");
+    };
+    publish(Some("pod-a:8000"));
+
+    let timing = StartTiming {
+        timeout_secs: 2,
+        delay_secs: 0,
+        check_interval_secs: 1,
+    };
+    let settings = DiscoverySettings::new(
+        DiscoveryConfig::File(FileDiscoveryConfig {
+            path: manifest_path.clone(),
+            check_interval_secs: 1,
+        }),
+        None,
+        None,
+    )
+    .expect("settings")
+    .starting_by(timing);
+
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
+    MemoryStore::set_term(store.as_ref(), TERM);
+    let objects = WorkerObjects::stating(
+        Arc::clone(&store),
+        Config::DEFAULT_WORKER_OVERLOAD,
+        FoundDial::default(),
+    )
+    .holder();
+    let calls = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
+    let leads = Arc::new(AtomicBool::new(true));
+    let leading_flag = Arc::clone(&leads);
+    let writer: Arc<dyn MembershipWriter> = Arc::new(ReplicaMembershipWriter::new(
+        Arc::new(calls),
+        Principal::replica("controller-a"),
+        move || {
+            if leading_flag.load(Ordering::Acquire) {
+                Ok(TERM)
+            } else {
+                Err(Status::failed_precondition("this replica does not lead"))
+            }
+        },
+    ));
+    let lease = ElectionSettings {
+        duration: Duration::from_secs(60),
+        renew_deadline: Duration::from_secs(30),
+        ..ElectionSettings::default()
+    };
+    let elector = Elector::alone("controller", lease).expect("an elector");
+    let (_entries, entered) = watch::channel(0);
+    let discovery = Discovery::registering(
+        &settings,
+        &objects,
+        writer,
+        elector.fence(),
+        Config::DEFAULT_WORKER_OVERLOAD,
+        (&store, entered),
+    )
+    .expect("discovery");
+    let queue = discovery.queue().expect("discovery queue");
+
+    let pass_init = start_service_discovery(settings.runtime().clone(), discovery.host.clone())
+        .await
+        .expect("start initial pass");
+    let mut pod_a = None;
+    for _ in 0..200 {
+        if let Some(row) = objects.told_row_under(&store, &url) {
+            pod_a = Some(row);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pod_a = pod_a.expect("pod-a must register initially");
+    assert_eq!(
+        pod_a
+            .facts
+            .labels
+            .get(DISCOVERY_ID_LABEL)
+            .map(String::as_str),
+        Some("pod-a:8000")
+    );
+    assert_eq!(pod_a.facts.http_version, HttpVersion::Http2);
+    pass_init.abort();
+    let _ = pass_init.await;
+
+    http1_only.store(true, Ordering::Release);
+    assert!(queue
+        .refresh_worker_labels(url.clone(), WorkerJobAsker::Health)
+        .await
+        .expect("queue refresh"));
+    for _ in 0..200 {
+        if !queue.job_in_flight(&url) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!queue.job_in_flight(&url));
+
+    leads.store(false, Ordering::Release);
+    let reg_id = objects.object(pod_a.id).expect("pod-a object id");
+    let rev = objects.registry().get(&reg_id).expect("worker").revision();
+    queue
+        .remove_workers_at(bare.clone(), vec![(reg_id, rev)], WorkerJobAsker::Discovery)
+        .await
+        .expect("queue failing removal");
+    for _ in 0..200 {
+        if !queue.job_in_flight(&bare) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!queue.job_in_flight(&bare));
+    assert!(
+        objects.told_row_under(&store, &url).is_some(),
+        "failed removal must leave pod-a stored"
+    );
+
+    leads.store(true, Ordering::Release);
+    let pass_recover = start_service_discovery(settings.runtime().clone(), discovery.host.clone())
+        .await
+        .expect("start recovery pass after failed removal");
+    let mut refreshed = None;
+    for _ in 0..300 {
+        if let Some(row) = objects.told_row_under(&store, &url) {
+            if row.facts.http_version == HttpVersion::Http11 {
+                refreshed = Some(row);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let refreshed = refreshed.expect("failed removal must preserve owed mark for A's recovery");
+    assert_eq!(refreshed.id, pod_a.id);
+    pass_recover.abort();
+    let _ = pass_recover.await;
+
+    assert!(queue
+        .refresh_worker_labels(url.clone(), WorkerJobAsker::Health)
+        .await
+        .expect("queue second refresh"));
+    for _ in 0..200 {
+        if !queue.job_in_flight(&url) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!queue.job_in_flight(&url));
+
+    fail_all.store(true, Ordering::Release);
+    publish(Some("pod-b:8000"));
+    let reconciler = start_service_discovery(settings.runtime().clone(), discovery.host.clone())
+        .await
+        .expect("start churn reconciler");
+    let mut removed = false;
+    for _ in 0..400 {
+        if objects.told_row_under(&store, &url).is_none() && fail_hits.load(Relaxed) > 0 {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        removed,
+        "pod-a must be removed and pod-b must attempt registration"
+    );
+
+    publish(None);
+    for _ in 0..400 {
+        if !queue.job_in_flight(&bare) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!queue.job_in_flight(&bare));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    reconciler.abort();
+    let _ = reconciler.await;
+
+    assert!(objects.told_row_under(&store, &url).is_none());
+    assert!(
+        discovery.host.owed().take_free(|_| false).is_empty(),
+        "owed mark must be retired once A's last row is removed and B fails and disappears"
+    );
     tasks.abort_all();
 }
 
