@@ -1,11 +1,10 @@
-//! Direct reads of tagged object lists: `ChatCompletionRequest` messages by
-//! `role`, and `ResponsesRequest` content parts and reasoning elements by
-//! `type`. While a [`DirectGuard`] from [`enter_direct`] is live, object items
-//! are read straight into the variant their kind names, buffering values that
-//! precede the kind key. Every read outside such a guard uses the derived read,
-//! which buffers into a generic tree. Both read the same values and refuse the
-//! same bodies: ignored values are parsed before they are dropped, and every
-//! refusal is worded by the derived read.
+//! Direct reads of tagged lists: `ChatCompletionRequest` messages by `role`,
+//! `ResponsesRequest` content parts and reasoning elements by `type`, and
+//! `InputContent`/`DocumentContent`/`ToolResultContent` blocks by `type`. While a [`DirectGuard`]
+//! from [`enter_direct`] is live, object items read straight into their variant
+//! (buffering pre-tag keys) and sequence items read their leading tag directly.
+//! Reads outside a guard use the derived read; both accept and refuse the same
+//! bodies, parse ignored values before dropping them, and keep derived errors.
 
 use std::{borrow::Cow, cell::Cell, fmt, marker::PhantomData};
 
@@ -40,17 +39,19 @@ impl Drop for DirectGuard {
     }
 }
 
-/// Enables direct reading for `ChatCompletionRequest` and `ResponsesRequest`
-/// (off for other types), restoring the prior state on drop without moving `T`
-/// across a closure. On refusal, re-parse outside the guard for full error
-/// paths; other types disable it because nested requests may not retry.
+/// Enables direct reading for `ChatCompletionRequest`, `ResponsesRequest`,
+/// `CreateMessageRequest`, and `CountMessageTokensRequest` (off for other
+/// types), restoring the prior state on drop without moving `T` across a
+/// closure. On refusal, re-parse outside the guard for full error paths; other
+/// types disable it because nested requests may not retry.
 #[cfg(feature = "axum")]
 #[inline]
 pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
-    let on = std::any::TypeId::of::<T>()
-        == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
-        || std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::responses::ResponsesRequest>();
+    let id = std::any::TypeId::of::<T>();
+    let on = id == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
+        || id == std::any::TypeId::of::<crate::responses::ResponsesRequest>()
+        || id == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
+        || id == std::any::TypeId::of::<crate::messages::CountMessageTokensRequest>();
     DirectGuard(DIRECT.replace(on), PhantomData)
 }
 
@@ -69,7 +70,17 @@ pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
     if DIRECT.get() {
-        deserializer.deserialize_seq(List(PhantomData))
+        deserializer.deserialize_seq(List::<T, Outer>(PhantomData))
+    } else {
+        Vec::deserialize(deserializer)
+    }
+}
+
+pub(crate) fn list_nested<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    if DIRECT.get() {
+        deserializer.deserialize_seq(List::<T, Nested>(PhantomData))
     } else {
         Vec::deserialize(deserializer)
     }
@@ -100,7 +111,7 @@ where
     };
     let mut before: Option<Before<'de>> = None;
     let mut first_slot = FirstSlot(None);
-    Item {
+    Item::<T, Outer, _> {
         items: &mut first_slot,
         before: &mut before,
         of: PhantomData,
@@ -111,7 +122,7 @@ where
         read.push(first_item);
     }
     for item in rest {
-        Item {
+        Item::<T, Outer, _> {
             items: &mut read,
             before: &mut before,
             of: PhantomData,
@@ -122,12 +133,15 @@ where
 }
 
 pub(crate) trait Sink<T> {
-    fn push(&mut self, value: T);
+    fn push(&mut self, value: T, fit: bool);
 }
 
 impl<T> Sink<T> for Vec<T> {
     #[inline]
-    fn push(&mut self, value: T) {
+    fn push(&mut self, value: T, fit: bool) {
+        if fit && self.is_empty() {
+            self.reserve_exact(1);
+        }
         Vec::push(self, value);
     }
 }
@@ -136,7 +150,7 @@ struct FirstSlot<T>(Option<T>);
 
 impl<T> Sink<T> for FirstSlot<T> {
     #[inline]
-    fn push(&mut self, value: T) {
+    fn push(&mut self, value: T, _fit: bool) {
         self.0 = Some(value);
     }
 }
@@ -149,6 +163,7 @@ pub(crate) trait ByKind: Sized {
         kind: Self::Kind,
         rest: D,
         out: &mut S,
+        fit: bool,
     ) -> Result<(), D::Error>;
 }
 
@@ -166,9 +181,63 @@ fn cautious_capacity<T>(hint: Option<usize>) -> usize {
     }
 }
 
-struct List<T>(PhantomData<T>);
+/// Wraps post-tag values in [`Strict`] at the outer boundary and keeps nested
+/// recursive reads inside the same deserializer type to avoid unbounded
+/// monomorphization.
+trait Pass<'de> {
+    const FIT: bool;
+    fn val<A: MapAccess<'de>, V: DeserializeSeed<'de>>(
+        m: &mut A,
+        s: V,
+    ) -> Result<V::Value, A::Error>;
+    fn push_seq<T: ByKind, A: SeqAccess<'de>, S: Sink<T>>(
+        kind: T::Kind,
+        seq: &mut A,
+        out: &mut S,
+    ) -> Result<(), A::Error>;
+}
 
-impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for List<T> {
+struct Outer;
+impl<'de> Pass<'de> for Outer {
+    const FIT: bool = false;
+    #[inline]
+    fn val<A: MapAccess<'de>, V: DeserializeSeed<'de>>(
+        m: &mut A,
+        s: V,
+    ) -> Result<V::Value, A::Error> {
+        m.next_value_seed(Strict(s))
+    }
+    fn push_seq<T: ByKind, A: SeqAccess<'de>, S: Sink<T>>(
+        kind: T::Kind,
+        seq: &mut A,
+        out: &mut S,
+    ) -> Result<(), A::Error> {
+        T::push_of_kind(kind, Strict(SeqAccessDeserializer::new(seq)), out, false)
+    }
+}
+
+struct Nested;
+impl<'de> Pass<'de> for Nested {
+    const FIT: bool = true;
+    #[inline]
+    fn val<A: MapAccess<'de>, V: DeserializeSeed<'de>>(
+        m: &mut A,
+        s: V,
+    ) -> Result<V::Value, A::Error> {
+        m.next_value_seed(s)
+    }
+    fn push_seq<T: ByKind, A: SeqAccess<'de>, S: Sink<T>>(
+        kind: T::Kind,
+        seq: &mut A,
+        out: &mut S,
+    ) -> Result<(), A::Error> {
+        T::push_of_kind(kind, SeqAccessDeserializer::new(seq), out, false)
+    }
+}
+
+struct List<T, P>(PhantomData<(T, P)>);
+
+impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P> {
     type Value = Vec<T>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -179,24 +248,31 @@ impl<'de, T: ByKind + Deserialize<'de>> Visitor<'de> for List<T> {
         let mut items = Vec::with_capacity(cautious_capacity::<T>(seq.size_hint()));
         let mut before: Option<Before<'de>> = None;
         while seq
-            .next_element_seed(Item {
+            .next_element_seed(Item::<T, P, _> {
                 items: &mut items,
                 before: &mut before,
                 of: PhantomData,
             })?
             .is_some()
         {}
+        if P::FIT {
+            items.shrink_to_fit();
+        }
         Ok(items)
     }
 }
 
-struct Item<'a, 'de, T, S = Vec<T>> {
+struct Item<'a, 'de, T, P = Outer, S = Vec<T>> {
     items: &'a mut S,
     before: &'a mut Option<Before<'de>>,
-    of: PhantomData<T>,
+    of: PhantomData<(T, P)>,
 }
 
-impl<'de, T: ByKind + Deserialize<'de>, S: Sink<T>> DeserializeSeed<'de> for Item<'_, 'de, T, S> {
+const MAX_RETAINED_SCRATCH_ENTRIES: usize = 4096 / size_of::<(Cow<'static, str>, Held<'static>)>();
+
+impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> DeserializeSeed<'de>
+    for Item<'_, 'de, T, P, S>
+{
     type Value = ();
 
     #[inline]
@@ -204,7 +280,11 @@ impl<'de, T: ByKind + Deserialize<'de>, S: Sink<T>> DeserializeSeed<'de> for Ite
         if let Some(before) = self.before.as_mut() {
             before.clear();
         }
-        deserializer.deserialize_any(self)
+        if P::FIT {
+            deserializer.deserialize_newtype_struct(T::KEY, self)
+        } else {
+            deserializer.deserialize_any(self)
+        }
     }
 }
 
@@ -240,7 +320,7 @@ fn collect_before<'a, 'de, A: MapAccess<'de>, T: ByKind>(
         *slot = map.next_value_seed(Hold)?;
     }
     loop {
-        match map.next_key_seed(Key)? {
+        match map.next_key_seed(KEY)? {
             None => return Err(de::Error::missing_field(T::KEY)),
             Some(key) if key == T::KEY => return Ok(before.as_mut_slice()),
             Some(key) => before.push((key, map.next_value_seed(Hold)?)),
@@ -248,11 +328,50 @@ fn collect_before<'a, 'de, A: MapAccess<'de>, T: ByKind>(
     }
 }
 
-impl<'de, T: ByKind + Deserialize<'de>, S: Sink<T>> Visitor<'de> for Item<'_, 'de, T, S> {
+#[cold]
+#[inline(never)]
+fn visit_late_tag_map<'de, T: ByKind, P: Pass<'de>, S: Sink<T>, A: MapAccess<'de>>(
+    has_first: bool,
+    before_slot: &mut Option<Before<'de>>,
+    items: &mut S,
+    mut map: A,
+) -> Result<(), A::Error> {
+    let out = (|| {
+        let before = collect_before::<A, T>(has_first, before_slot, &mut map)?;
+        let kind = map.next_value_seed(TagSeed::<T::Kind>(PhantomData))?;
+        T::push_of_kind(
+            kind,
+            MapAccessDeserializer::new(Rest::<_, T, P> {
+                before,
+                at: 0,
+                held: false,
+                of: PhantomData,
+                map,
+            }),
+            items,
+            P::FIT,
+        )
+    })();
+    if before_slot
+        .as_ref()
+        .is_some_and(|b| b.capacity() > MAX_RETAINED_SCRATCH_ENTRIES)
+    {
+        *before_slot = None;
+    }
+    out
+}
+
+impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> Visitor<'de>
+    for Item<'_, 'de, T, P, S>
+{
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(T::EXPECTING)
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
     }
 
     // Sequence-form items are rare; keeping this arm cold keeps the map fast
@@ -264,54 +383,50 @@ impl<'de, T: ByKind + Deserialize<'de>, S: Sink<T>> Visitor<'de> for Item<'_, 'd
             .next_element_seed(TagSeed::<T::Kind>(PhantomData))?
             .ok_or_else(|| de::Error::missing_field(T::KEY))?;
         let mut slot = FirstSlot(None);
-        T::push_of_kind(
-            kind,
-            Strict(SeqAccessDeserializer::new(&mut seq)),
-            &mut slot,
-        )?;
+        P::push_seq(kind, &mut seq, &mut slot)?;
         if seq.next_element_seed(Checked)?.is_some() {
             return Err(other_kind());
         }
         if let Some(item) = slot.0 {
-            self.items.push(item);
+            self.items.push(item, P::FIT);
         }
         Ok(())
     }
 
     #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let first = map.next_key_seed(FirstKey::<T> {
-            before: self.before,
-            of: PhantomData,
-        })?;
-        let before: &mut [(Cow<'de, str>, Held<'de>)] = if first == Some(true) {
-            &mut []
+        let first = if matches!(T::KEY.as_bytes(), b"role") {
+            map.next_key_seed(FirstKey::<true> {
+                key: T::KEY,
+                before: self.before,
+            })?
         } else {
-            collect_before::<A, T>(first.is_some(), self.before, &mut map)?
+            map.next_key_seed(FirstKey::<false> {
+                key: T::KEY,
+                before: self.before,
+            })?
         };
+        if first != Some(true) {
+            return visit_late_tag_map::<T, P, S, A>(first.is_some(), self.before, self.items, map);
+        }
         let kind = map.next_value_seed(PhantomData::<T::Kind>)?;
         T::push_of_kind(
             kind,
-            MapAccessDeserializer::new(Rest {
-                before,
-                at: 0,
-                held: false,
-                of: PhantomData::<T>,
-                map,
-            }),
+            MapAccessDeserializer::new(FastRest::<_, T, P>(map, PhantomData)),
             self.items,
+            P::FIT,
         )
     }
 }
 
-/// Checks whether an item's first key is `T::KEY` without returning a `Cow` on
+/// Checks whether an item's first key is `key` without returning a `Cow` on
 /// the common kind-first path; any other key is stashed in `before`.
-struct FirstKey<'a, 'de, T> {
+struct FirstKey<'a, 'de, const ROLE: bool> {
+    key: &'static str,
     before: &'a mut Option<Before<'de>>,
-    of: PhantomData<T>,
 }
 
-impl<'de, T: ByKind> DeserializeSeed<'de> for FirstKey<'_, 'de, T> {
+impl<'de, const ROLE: bool> DeserializeSeed<'de> for FirstKey<'_, 'de, ROLE> {
     type Value = bool;
 
     #[inline]
@@ -320,7 +435,7 @@ impl<'de, T: ByKind> DeserializeSeed<'de> for FirstKey<'_, 'de, T> {
     }
 }
 
-impl<'de, T: ByKind> Visitor<'de> for FirstKey<'_, 'de, T> {
+impl<'de, const ROLE: bool> Visitor<'de> for FirstKey<'_, 'de, ROLE> {
     type Value = bool;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -329,7 +444,7 @@ impl<'de, T: ByKind> Visitor<'de> for FirstKey<'_, 'de, T> {
 
     #[inline]
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<bool, E> {
-        if v == T::KEY {
+        if (ROLE && v == "role") || (!ROLE && v == self.key) {
             Ok(true)
         } else {
             push_first_before(self.before, Cow::Borrowed(v));
@@ -337,9 +452,9 @@ impl<'de, T: ByKind> Visitor<'de> for FirstKey<'_, 'de, T> {
         }
     }
 
-    #[inline]
+    #[cold]
     fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
-        if v == T::KEY {
+        if (ROLE && v == "role") || (!ROLE && v == self.key) {
             Ok(true)
         } else {
             push_first_before(self.before, Cow::Owned(v.to_owned()));
@@ -347,9 +462,9 @@ impl<'de, T: ByKind> Visitor<'de> for FirstKey<'_, 'de, T> {
         }
     }
 
-    #[inline]
+    #[cold]
     fn visit_string<E: de::Error>(self, v: String) -> Result<bool, E> {
-        if v == T::KEY {
+        if (ROLE && v == "role") || (!ROLE && v == self.key) {
             Ok(true)
         } else {
             push_first_before(self.before, Cow::Owned(v));
@@ -386,7 +501,7 @@ impl<'de, K: DeserializeSeed<'de>, T: ByKind> Visitor<'de> for RejectKey<K, T> {
         self.0.deserialize(BorrowedStrDeserializer::new(v))
     }
 
-    #[inline]
+    #[cold]
     fn visit_str<E: de::Error>(self, v: &str) -> Result<K::Value, E> {
         if v == T::KEY {
             return Err(de::Error::duplicate_field(T::KEY));
@@ -395,8 +510,8 @@ impl<'de, K: DeserializeSeed<'de>, T: ByKind> Visitor<'de> for RejectKey<K, T> {
     }
 }
 
-/// Reads an outer sequence-form kind tag without relaxing `deserialize_identifier`
-/// and with a distinct `Deserializer` type so `Item::visit_map` keeps its
+/// Reads a cold-path kind tag without relaxing `deserialize_identifier` and
+/// with a distinct `Deserializer` type so `Item::visit_map` keeps its
 /// single-caller inline of `T::Kind::deserialize`.
 struct TagSeed<K>(PhantomData<K>);
 
@@ -429,29 +544,39 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for TagOnly<D> {
 }
 
 /// A key of an item, borrowed from the body where it holds no escape.
-struct Key;
+pub(crate) struct Key<T = ()>(PhantomData<T>);
 
-impl<'de> DeserializeSeed<'de> for Key {
+pub(crate) const KEY: Key = Key(PhantomData);
+
+impl<'de, T> DeserializeSeed<'de> for Key<T> {
     type Value = Cow<'de, str>;
 
+    #[inline]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
 
-impl<'de> Visitor<'de> for Key {
+impl<'de, T> Visitor<'de> for Key<T> {
     type Value = Cow<'de, str>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a string key")
     }
 
+    #[inline]
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
         Ok(Cow::Borrowed(v))
     }
 
+    #[cold]
+    #[inline(never)]
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(Cow::Owned(v.to_owned()))
+        Ok(match v {
+            "type" => Cow::Borrowed("type"),
+            "role" => Cow::Borrowed("role"),
+            _ => Cow::Owned(v.to_owned()),
+        })
     }
 
     fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
@@ -459,36 +584,57 @@ impl<'de> Visitor<'de> for Key {
     }
 }
 
-/// A second kind key is refused as the derived read refuses it.
-struct Rest<'a, 'de, A, T> {
-    before: &'a mut [(Cow<'de, str>, Held<'de>)],
-    at: usize,
-    held: bool,
-    of: PhantomData<T>,
-    map: A,
-}
+/// Fast tag-first map pass with no pre-tag buffer; a second kind key is refused.
+struct FastRest<A, T, P>(A, PhantomData<(T, P)>);
 
-impl<'de, A: MapAccess<'de>, T: ByKind> Rest<'_, 'de, A, T> {
-    #[cold]
-    #[inline(never)]
-    fn next_before_key<K: DeserializeSeed<'de>>(
+impl<'de, A: MapAccess<'de>, T: ByKind, P: Pass<'de>> MapAccess<'de> for FastRest<A, T, P> {
+    type Error = A::Error;
+
+    #[inline]
+    fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, A::Error> {
-        self.held = true;
-        match self.before[self.at].0 {
-            Cow::Borrowed(key) => seed.deserialize(BorrowedStrDeserializer::new(key)),
-            Cow::Owned(ref key) => seed.deserialize(StrDeserializer::new(key)),
-        }
-        .map(Some)
+        self.0.next_key_seed(RejectKey::<K, T>(seed, PhantomData))
     }
 
-    #[cold]
-    #[inline(never)]
-    fn next_before_value<V: DeserializeSeed<'de>>(
+    #[inline]
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        P::val(&mut self.0, seed)
+    }
+}
+
+/// A second kind key is refused as the derived read refuses it.
+struct Rest<'a, 'de, A, T, P> {
+    before: &'a mut [(Cow<'de, str>, Held<'de>)],
+    at: usize,
+    held: bool,
+    of: PhantomData<(T, P)>,
+    map: A,
+}
+
+impl<'de, A: MapAccess<'de>, T: ByKind, P: Pass<'de>> MapAccess<'de> for Rest<'_, 'de, A, T, P> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
-        seed: V,
-    ) -> Result<V::Value, A::Error> {
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        if let Some((key, _)) = self.before.get(self.at) {
+            self.held = true;
+            return match *key {
+                Cow::Borrowed(key) => seed.deserialize(BorrowedStrDeserializer::new(key)),
+                Cow::Owned(ref key) => seed.deserialize(StrDeserializer::new(key)),
+            }
+            .map(Some);
+        }
+        self.map.next_key_seed(RejectKey::<K, T>(seed, PhantomData))
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        if !self.held {
+            return P::val(&mut self.map, seed);
+        }
         self.held = false;
         let value = self
             .before
@@ -499,31 +645,8 @@ impl<'de, A: MapAccess<'de>, T: ByKind> Rest<'_, 'de, A, T> {
     }
 }
 
-impl<'de, A: MapAccess<'de>, T: ByKind> MapAccess<'de> for Rest<'_, 'de, A, T> {
-    type Error = A::Error;
-
-    #[inline]
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, A::Error> {
-        if self.at < self.before.len() {
-            return self.next_before_key(seed);
-        }
-        self.map.next_key_seed(RejectKey::<K, T>(seed, PhantomData))
-    }
-
-    #[inline]
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
-        if !self.held {
-            return self.map.next_value_seed(Strict(seed));
-        }
-        self.next_before_value(seed)
-    }
-}
-
 #[derive(Default)]
-enum Held<'de> {
+pub(crate) enum Held<'de> {
     #[default]
     Null,
     Bool(bool),
@@ -535,7 +658,7 @@ enum Held<'de> {
     Map(Vec<(Cow<'de, str>, Held<'de>)>),
 }
 
-struct Hold;
+pub(crate) struct Hold;
 
 impl<'de> DeserializeSeed<'de> for Hold {
     type Value = Held<'de>;
@@ -596,7 +719,7 @@ impl<'de> Visitor<'de> for Hold {
         let mut entries = Vec::with_capacity(cautious_capacity::<(Cow<'de, str>, Held<'de>)>(
             map.size_hint(),
         ));
-        while let Some(key) = map.next_key_seed(Key)? {
+        while let Some(key) = map.next_key_seed(KEY)? {
             entries.push((key, map.next_value_seed(Hold)?));
         }
         Ok(Held::Map(entries))
@@ -605,7 +728,7 @@ impl<'de> Visitor<'de> for Hold {
 
 /// Each hint takes the kinds the JSON parser takes for it; every other hint and kind is refused,
 /// and a refused body is read again by the derived read.
-struct Replayed<'de, E>(Held<'de>, PhantomData<E>);
+pub(crate) struct Replayed<'de, E>(Held<'de>, PhantomData<E>);
 
 impl<'de, E: de::Error> IntoDeserializer<'de, E> for Held<'de> {
     type Deserializer = Replayed<'de, E>;
@@ -616,7 +739,7 @@ impl<'de, E: de::Error> IntoDeserializer<'de, E> for Held<'de> {
 }
 
 fn other_kind<E: de::Error>() -> E {
-    E::custom("a value of a different kind")
+    E::custom("a value of another kind")
 }
 
 macro_rules! kinds {
@@ -715,12 +838,20 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
-        self,
+        mut self,
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, E> {
         if name == HELD_LOGPROBS_TOKEN {
             return visitor.visit_seq(TwoShot(Some(self.0), false, PhantomData));
+        }
+        if let (true, Held::Map(entries)) = (matches!(name, "type" | "role"), &mut self.0) {
+            if let Some(i) = entries.iter().position(|(k, _)| k == name) {
+                if entries[i + 1..].iter().any(|(k, _)| k == name) {
+                    return Err(de::Error::duplicate_field(name));
+                }
+                entries[..=i].rotate_right(usize::from(i > 0));
+            }
         }
         visitor.visit_newtype_struct(self)
     }
@@ -778,7 +909,7 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
 
 /// Borrowed view of a [`Held`] tree for [`TwoShot`]'s first attempt so a
 /// structured variant can be tried without cloning or double-buffering.
-struct RefHeld<'a, 'de, E>(&'a Held<'de>, PhantomData<E>);
+pub(crate) struct RefHeld<'a, 'de, E>(&'a Held<'de>, PhantomData<E>);
 
 impl<'a, 'de, E: de::Error> IntoDeserializer<'de, E> for &'a Held<'de> {
     type Deserializer = RefHeld<'a, 'de, E>;
@@ -1322,12 +1453,28 @@ impl<'de> Visitor<'de> for Checked {
 }
 
 /// Read from the text a list grows by doubling, where the derived read sizes it from its tree.
-struct Fitted<T>(PhantomData<T>);
+pub(crate) struct Fitted<T>(pub(crate) PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for Fitted<T> {
+    type Value = Option<Vec<T>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
 
 pub(crate) fn fitted<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<T>>, D::Error> {
     deserializer.deserialize_option(Fitted(PhantomData))
+}
+
+pub(crate) fn fitted_vec<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    deserializer
+        .deserialize_seq(Fitted(PhantomData))
+        .map(Option::unwrap_or_default)
 }
 
 impl<'de, T: Deserialize<'de>> Visitor<'de> for Fitted<T> {
@@ -1399,24 +1546,27 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for MapOnly<V> {
     }
 }
 
-/// Field attributes may not stand behind `cfg_attr` or come from another macro as a fragment, since
-/// either could hide a serde attribute; `Self` in a field's type would mean the per-variant struct.
-/// A variant carrying `#[kind_read(via = <fn>)]` (at most one) skips the generated struct and
-/// dispatches [`ByKind::push_of_kind`] through `<fn>(MapOnly(rest))` (map form only), leaving
-/// field parity and [`fitted`] to `<fn>`.
+/// Wraps an internally tagged enum (`#[serde(tag = "...")]`, optional `rename_all`) for named or
+/// single-field tuple variants. Field attributes may not stand behind `cfg_attr` or come from
+/// another macro, since either could hide a serde attribute; `Self` in a field type means the
+/// per-variant struct. A variant's `#[kind_read(via = <fn>)]` (at most one) skips the generated
+/// struct for `<fn>(MapOnly(rest))` (map form only), leaving field parity and [`fitted`] to `<fn>`.
 macro_rules! by_kind {
-    (@key #[serde(tag = $key:literal)] $($more:tt)*) => { $key };
+    (@key #[serde(tag = $key:literal $(, rename_all = $rename_all:literal)?)] $($more:tt)*) => { $key };
     (@key #[$($other:tt)*] $($more:tt)*) => { $crate::kind_read::by_kind!(@key $($more)*) };
     (@known #[doc = $doc:literal] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
     (@known #[derive($($derive:tt)*)] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
     (@known #[serde_with::skip_serializing_none] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
-    (@known #[serde(tag = $key:literal)] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
+    (@known #[serde(tag = $key:literal $(, rename_all = $rename_all:literal)?)] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
     (@known #[serde(rename_all = $case:literal)] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
     (@known #[serde(rename = $name:literal)] $($more:tt)*) => { $crate::kind_read::by_kind!(@known $($more)*); };
     (@known) => {};
     (@vknown #[doc = $doc:literal] $($more:tt)*) => { $crate::kind_read::by_kind!(@vknown $($more)*); };
     (@vknown #[serde(rename = $name:literal)] $($more:tt)*) => { $crate::kind_read::by_kind!(@vknown $($more)*); };
     (@vknown) => {};
+    (@kind [$($kattr:tt)*] [$($variants:tt)*] #[serde(tag = $t:literal, rename_all = $case:literal)] $($more:tt)*) => {
+        $crate::kind_read::by_kind!(@kind [$($kattr)* #[serde(rename_all = $case)]] [$($variants)*] $($more)*);
+    };
     (@kind [$($kattr:tt)*] [$($variants:tt)*] #[serde(rename_all = $case:literal)] $($more:tt)*) => {
         $crate::kind_read::by_kind!(@kind [$($kattr)* #[serde(rename_all = $case)]] [$($variants)*] $($more)*);
     };
@@ -1459,13 +1609,13 @@ macro_rules! by_kind {
     (@f $ctx:tt [$($done:tt)*] [$($names:ident)*] [$($keep:tt)*] $field:ident : $fty:ty, $($more:tt)*) => {
         $crate::kind_read::by_kind!(@f $ctx [$($done)* $($keep)* $field: $fty,] [$($names)* $field] [] $($more)*)
     };
-    (@f ($name:ident $variant:ident $rest:ident $out:ident) [$($done:tt)*] [$($names:ident)*] []) => {{
+    (@f ($name:ident $variant:ident $rest:ident $out:ident $fit:ident) [$($done:tt)*] [$($names:ident)*] []) => {{
         #[derive(serde::Deserialize)]
         struct __ByKindFields {
             $($done)*
         }
         let fields = <__ByKindFields as serde::Deserialize>::deserialize($rest)?;
-        $crate::kind_read::Sink::push($out, $name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* });
+        $crate::kind_read::Sink::push($out, $name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* }, $fit);
         Ok(())
     }};
     (@v $emeta:tt $vis:vis $name:ident
@@ -1526,13 +1676,13 @@ macro_rules! by_kind {
             $($more)*
         );
     };
-    (@arm $name:ident $rest:ident $out:ident (via $variant:ident $reader:path)) => {{
+    (@arm $name:ident $rest:ident $out:ident $fit:ident (via $variant:ident $reader:path)) => {{
         let item = $reader($crate::kind_read::MapOnly($rest))?;
-        $crate::kind_read::Sink::push($out, item);
+        $crate::kind_read::Sink::push($out, item, $fit);
         Ok(())
     }};
-    (@arm $name:ident $rest:ident $out:ident (gen $variant:ident { $($body:tt)* })) => {
-        $crate::kind_read::by_kind!(@f ($name $variant $rest $out) [] [] [] $($body)*)
+    (@arm $name:ident $rest:ident $out:ident $fit:ident (gen $variant:ident { $($body:tt)* })) => {
+        $crate::kind_read::by_kind!(@f ($name $variant $rest $out $fit) [] [] [] $($body)*)
     };
     (@emit [$(#[$($emeta:tt)*])*] $vis:vis $name:ident
         [$($ev:tt)*] [$($kv:tt)*] [$([$($vcheck:tt)*])*] [$(($kind:ident $av:ident $($adata:tt)*))*]
@@ -1560,9 +1710,33 @@ macro_rules! by_kind {
                     kind: __ByKindKind,
                     rest: __D,
                     out: &mut __S,
+                    fit: bool,
                 ) -> ::std::result::Result<(), __D::Error> {
                     match kind {
-                        $( __ByKindKind::$av => $crate::kind_read::by_kind!(@arm $name rest out ($kind $av $($adata)*)), )*
+                        $( __ByKindKind::$av => $crate::kind_read::by_kind!(@arm $name rest out fit ($kind $av $($adata)*)), )*
+                    }
+                }
+            }
+        };
+    };
+    ($(#[$($emeta:tt)*])* $vis:vis enum $name:ident { $( $(#[$($vmeta:tt)*])* $variant:ident ( $inner:ty ) ),* $(,)? }) => {
+        #[derive(serde::Deserialize)] $(#[$($emeta)*])* $vis enum $name { $( $(#[$($vmeta)*])* $variant($inner) ),* }
+        const _: () = {
+            $crate::kind_read::by_kind!(@known $(#[$($emeta)*])*);
+            $( $crate::kind_read::by_kind!(@vknown $(#[$($vmeta)*])*); )*
+            $crate::kind_read::by_kind!(@kind [] [$( $(#[$($vmeta)*])* $variant ),*] $(#[$($emeta)*])*);
+            impl $crate::kind_read::ByKind for $name {
+                const KEY: &'static str = $crate::kind_read::by_kind!(@key $(#[$($emeta)*])*);
+                const EXPECTING: &'static str = concat!("internally tagged enum ", stringify!($name));
+                type Kind = __ByKindKind;
+                fn push_of_kind<'de, __D: serde::Deserializer<'de>, __S: $crate::kind_read::Sink<Self>>(
+                    kind: __ByKindKind,
+                    rest: __D,
+                    out: &mut __S,
+                    fit: bool,
+                ) -> ::std::result::Result<(), __D::Error> {
+                    match kind {
+                        $( __ByKindKind::$variant => { $crate::kind_read::Sink::push(out, $name::$variant(<$inner as serde::Deserialize>::deserialize(rest)?), fit); Ok(()) } )*
                     }
                 }
             }
@@ -1758,6 +1932,369 @@ mod tests {
         assert!(misplaced.is_empty(), "in the wrong list: {misplaced:#?}");
     }
 
+    /// `InputContentBlock` variants and malformed shapes, read by both roads:
+    /// the same serialized value or a refusal by both. Refusals for clients
+    /// are worded by the derived road when `ValidatedJson` retries outside
+    /// [`direct`].
+    #[test]
+    fn a_messages_content_block_is_read_as_the_derive_reads_it() {
+        use crate::messages::CreateMessageRequest;
+
+        let good = [
+            // text: leading, middle, trailing type, escapes, spaces, ignored keys, cache_control, citations
+            r#"{"type":"text","text":"hello"}"#,
+            r#"{"text":"type last","type":"text"}"#,
+            r#"{ "type" : "text" , "text" : "spaces" }"#,
+            r#"{"type":"\u0074ext","text":"escaped value"}"#,
+            r#"{"\u0074ype":"text","text":"escaped tag key"}"#,
+            r#"{"\u0074ext":"escaped key","type":"text"}"#,
+            r#"{"type":"text","text":"x","zz":1,"zz":2}"#,
+            r#"{"zz":{"a":[1,{"b":null}]},"text":"x","type":"text"}"#,
+            r#"{"cache_control":{"type":"ephemeral"},"text":"cached","type":"text"}"#,
+            r#"{"type":"text","text":"numeric nested cache","cache_control":{"type":0}}"#,
+            r#"{"cache_control":{"type":0},"text":"numeric nested cache sorted","type":"text"}"#,
+            r#"{"type":"image","source":{"type":1,"url":"https://example.com/a.png"}}"#,
+            r#"{"type":"document","source":{"type":1,"data":"plain"}}"#,
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":{"type":0}}"#,
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":{"type":1,"tool_id":"t1"}}"#,
+            r#"{"type":"text","text":"cited","citations":[{"type":"char_location","cited_text":"c","document_index":0,"document_title":null,"start_char_index":0,"end_char_index":1}]}"#,
+            r#"{"citations":[{"cited_text":"c","document_index":0,"document_title":"doc","end_page_number":2,"start_page_number":1,"type":"page_location"}],"text":"cited","type":"text"}"#,
+            // image: base64, url, file
+            r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}"#,
+            r#"{"source":{"type":"url","url":"https://example.com/a.png"},"type":"image"}"#,
+            r#"{"cache_control":null,"source":{"file_id":"file_1","type":"file"},"type":"image"}"#,
+            // document: base64, text, url, file, string content, nested InputContentBlock array
+            r#"{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AA=="},"title":"t","context":"c","citations":{"enabled":true}}"#,
+            r#"{"citations":{"enabled":false},"context":"c","source":{"data":"plain","type":"text"},"title":"t","type":"document"}"#,
+            r#"{"type":"document","source":{"type":"url","url":"https://example.com/a.pdf"}}"#,
+            r#"{"type":"document","source":{"type":"file","file_id":"file_2"}}"#,
+            r#"{"type":"document","source":{"type":"content","content":"doc text"}}"#,
+            r#"{"type":"document","source":{"type":"content","content":[{"type":"text","text":"nested"},{"text":"nested last","type":"text"}]}}"#,
+            r#"{"source":{"content":[{"text":"nested sorted","type":"text"}],"type":"content"},"type":"document"}"#,
+            // tool_use, server_tool_use, mcp_tool_use
+            r#"{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"location":"Boston","n":1,"neg":-2,"f":1.5,"ok":true,"nil":null,"arr":[1,{"k":"v"}]}}"#,
+            r#"{"id":"toolu_1","input":{"a":1,"a":2},"name":"get_weather","type":"tool_use"}"#,
+            r#"{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"weather"}}"#,
+            r#"{"id":"srvtoolu_1","input":{},"name":"web_search","type":"server_tool_use"}"#,
+            r#"{"type":"mcp_tool_use","id":"mcptoolu_1","name":"list","server_name":"srv","input":{"k":"v"}}"#,
+            r#"{"id":"mcptoolu_1","input":{},"name":"list","server_name":"srv","type":"mcp_tool_use"}"#,
+            // tool_result, mcp_tool_result
+            r#"{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}"#,
+            r#"{"content":[{"type":"text","text":"r"},{"type":"tool_reference","tool_name":"calc"}],"is_error":true,"tool_use_id":"toolu_1","type":"tool_result"}"#,
+            r#"{"type":"tool_result","tool_use_id":"toolu_1"}"#,
+            r#"{"content":null,"type":"tool_result","tool_use_id":"toolu_1"}"#,
+            r#"{"type":"mcp_tool_result","tool_use_id":"mcptoolu_1","content":"ok"}"#,
+            r#"{"content":[{"type":"text","text":"m"}],"is_error":false,"tool_use_id":"mcptoolu_1","type":"mcp_tool_result"}"#,
+            // thinking, redacted_thinking
+            r#"{"type":"thinking","thinking":"step 1","signature":"sig"}"#,
+            r#"{"thinking":"no sig","type":"thinking"}"#,
+            r#"{"signature":null,"thinking":"null sig","type":"thinking"}"#,
+            r#"{"type":"thinking","thinking":"null sig after","signature":null}"#,
+            r#"{"type":"redacted_thinking","data":"enc"}"#,
+            r#"{"data":"enc","type":"redacted_thinking"}"#,
+            // search_result
+            r#"{"type":"search_result","source":"https://example.com","title":"T","content":[{"type":"text","text":"body"}]}"#,
+            r#"{"content":[{"text":"body","type":"text"}],"source":"https://example.com","title":"T","type":"search_result"}"#,
+            r#"{"content":[{"text":"body","type":"\u0074ext"}],"source":"https://example.com","title":"T","type":"search_result"}"#,
+            r#"{"content":[{"text":"body","type":{"text":null}}],"source":"https://example.com","title":"T","type":"search_result"}"#,
+            r#"{"content":[{"text":"untyped"}],"source":"https://example.com","title":"T","type":"search_result"}"#,
+            // web_search_tool_result, tool_search_tool_result
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":[{"type":"web_search_result","title":"T","url":"https://example.com","encrypted_content":"e","page_age":null}]}"#,
+            r#"{"content":{"error_code":"unavailable","type":"web_search_tool_result_error"},"tool_use_id":"s1","type":"web_search_tool_result"}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"f","cache_control":{"type":"ephemeral"}}]}}"#,
+            r#"{"content":{"error_code":"too_many_requests","error_message":"slow down","type":"tool_search_tool_result_error"},"tool_use_id":"s2","type":"tool_search_tool_result"}"#,
+            // server tool results (all four variants + caller shapes)
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":{"url":"https://example.com"},"caller":{"type":"direct"}}"#,
+            r#"{"caller":{"tool_id":"t1","type":"code_execution_20250825"},"content":"ok","tool_use_id":"s3","type":"web_fetch_tool_result"}"#,
+            r#"{"caller":{"extra":1,"type":"future_caller"},"content":null,"tool_use_id":"s3","type":"code_execution_tool_result"}"#,
+            r#"{"caller":null,"content":[1,2],"tool_use_id":"s4","type":"bash_code_execution_tool_result"}"#,
+            r#"{"type":"text_editor_code_execution_tool_result","tool_use_id":"s5","content":"done"}"#,
+            // container_upload
+            r#"{"type":"container_upload","file_id":"file_3"}"#,
+            r#"{"cache_control":{"type":"ephemeral"},"file_id":"file_3","type":"container_upload"}"#,
+            // sequence form read directly through Item::visit_seq
+            r#"["text","seq text",null,null]"#,
+            r#"["tool_reference","tool_reference","get_weather",null,null]"#,
+            // adversarial ToolUseCaller / DocumentSource / ToolSearch / WebSearch shapes
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":{"a":1,"type":"code_execution_20250825","tool_id":"t1"}}"#,
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":{"type":"code_execution_20250825"}}"#,
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":42}"#,
+            r#"{"type":"document","source":{"url":123,"type":"text","data":"hello"}}"#,
+            r#"{"type":"document","source":{"content":[123],"type":"text","data":"hello"}}"#,
+            r#"{"type":"document","source":{"content":[{"bad":1}],"type":"url","url":"https://example.com/a.pdf"}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_search_result","error_code":"bad","tool_references":[]}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":"bad","error_code":"unavailable"}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_search_result","tool_references":[["tool_reference","a","details",null]]}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[123],"error_code":"unavailable"}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference"}],"error_code":"unavailable"}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference","tool_name":"a"},{"type":"tool_reference"},{"type":"tool_reference","tool_name":"b"}],"error_code":"unavailable","error_message":"down"}}"#,
+            r#"{"type":"document","source":["base64","application/pdf","AA=="]}"#,
+            r#"{"type":"document","source":["text","hello"]}"#,
+            r#"{"type":"document","source":["url","https://example.com/a.pdf"]}"#,
+            r#"{"type":"document","source":["file","file_2"]}"#,
+            r#"{"type":"document","source":["content","doc text"]}"#,
+            r#"{"type":"document","source":[1,"plain"]}"#,
+            r#"{"source":["content",[{"source":["content",[{"text":"leaf","type":"text"}]],"type":"document"}]],"type":"document"}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"ok"},{"text":"late","type":"text"},{"type":"tool_reference","tool_name":"get_weather"},{"type":"document","source":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"leaf"}]}],"type":"content"}}]}"#,
+            r#"{"content":[{"source":{"content":[{"content":[{"text":"leaf","type":"text"}],"tool_use_id":"t2","type":"tool_result"}],"type":"content"},"type":"document"}],"tool_use_id":"t1","type":"tool_result"}"#,
+            r#"{"type":"mcp_tool_result","tool_use_id":"m1","content":[{"type":"document","source":{"content":[{"type":"mcp_tool_result","tool_use_id":"m2","content":[{"type":"text","text":"leaf"}]}],"type":"content"}}]}"#,
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":["direct"]}"#,
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":["code_execution_20250825","t1"]}"#,
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":[1,"x",{"a":2}]}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error","unavailable"]}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{"unavailable":null}}}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error",{"unavailable":null}]}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":null}}}"#,
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":{"type":"future_caller","a":1,"a":2,"a":3}}"#,
+        ];
+        let bad = [
+            r#"{"type":"unknown","text":"x"}"#,
+            r#"{"text":"x","type":"unknown"}"#,
+            r#"{"text":"x"}"#,
+            r"{}",
+            r#"{"type":1,"text":"x"}"#,
+            r#"{"type":null,"text":"x"}"#,
+            r#"{"type":{},"text":"x"}"#,
+            r#"{"type":"text"}"#,
+            r#"{"type":"text","text":5}"#,
+            r#"{"text":5,"type":"text"}"#,
+            r#"{"type":"text","text":"a","text":"b"}"#,
+            r#"{"text":"a","text":"b","type":"text"}"#,
+            r#"{"text":"a","type":"text","text":"b"}"#,
+            r#"{"type":"text","type":"text","text":"x"}"#,
+            r#"{"type":"text","text":"x","type":"text"}"#,
+            r#"{"text":"x","type":"text","type":"text"}"#,
+            r#"{"type":"tool_use","id":"1","name":"f"}"#,
+            r#"{"type":"tool_result"}"#,
+            r#"{"type":"image","source":{"type":"unknown"}}"#,
+            r#"{"type":"tool_reference","tool_name":"get_weather"}"#,
+            r#"{"type":"text","text":"x","zz":"\udc00"}"#,
+            r#"{"zz":"\udc00","text":"x","type":"text"}"#,
+            r#"{"type":"document","source":{"type":"content","content":[{"type":"unknown"}]}}"#,
+            r#"{"content":[{"text":"body","type":{"text":null,"extra":1}}],"source":"https://example.com","title":"T","type":"search_result"}"#,
+            r#"{"content":[{"text":"body","type":{}}],"source":"https://example.com","title":"T","type":"search_result"}"#,
+            r#"{"type":"text","text":"x""#,
+            r#"{"type":"text","text":"x",}"#,
+            r#"{"text":"x" "type":"text"}"#,
+            r#""text""#,
+            r"7",
+            r"true",
+            r"null",
+            r"[]",
+            r#"["unknown","x"]"#,
+            r#"["text"]"#,
+            r#"["text","hello",null]"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{"unavailable":{}}}}"#,
+            r#"{"content":{"error_code":{"unavailable":{}},"type":"web_search_tool_result_error"},"tool_use_id":"s1","type":"web_search_tool_result"}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error",{"unavailable":{}}]}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error","unavailable","extra"]}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{"unavailable":null,"extra":null}}}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{}}}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":0}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":{}}}}"#,
+            r#"{"content":{"error_code":{"unavailable":{}},"type":"tool_search_tool_result_error"},"tool_use_id":"s2","type":"tool_search_tool_result"}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":null,"extra":null}}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{}}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":0}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference","tool_name":"a"},{"type":"tool_reference"},"\udc00"],"error_code":"unavailable"}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[["tool_reference","a",null,null,"extra","\udc00"]],"error_code":"unavailable"}}"#,
+            r#"{"type":"document","source":[]}"#,
+            r#"{"type":"document","source":["unknown","x"]}"#,
+            r#"{"type":"document","source":["base64","application/pdf"]}"#,
+            r#"{"type":"document","source":["base64","application/pdf","AA==","extra"]}"#,
+            r#"{"type":"document","source":["text","hello","\udc00"]}"#,
+            r#"{"type":"document","source":["content","doc text","extra"]}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"unknown"}]}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"text":"a","type":"text","type":"text"}]}"#,
+        ];
+        let read = |block: &str, direct_road: bool| {
+            let body = format!(
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":[{block},{{"type":"text","text":"end"}}]}}]}}"#
+            );
+            let parse = || serde_json::from_str::<CreateMessageRequest>(&body);
+            let parsed = if direct_road {
+                direct::<CreateMessageRequest, _>(parse)
+            } else {
+                parse()
+            };
+            parsed
+                .map(|request| serde_json::to_value(&request).expect("request serializes"))
+                .map_err(|e| e.to_string())
+        };
+        let mut misplaced = Vec::new();
+        for block in good {
+            let (direct, derived) = (read(block, true), read(block, false));
+            if derived.is_err() {
+                misplaced.push(format!("the derive refuses {block}: {derived:?}"));
+            }
+            assert_eq!(direct, derived, "{block}");
+        }
+        for block in bad {
+            let (direct, derived) = (read(block, true), read(block, false));
+            if derived.is_ok() {
+                misplaced.push(format!("the derive accepts {block}"));
+            }
+            assert_eq!(direct.is_ok(), derived.is_ok(), "{block}");
+        }
+        assert!(misplaced.is_empty(), "in the wrong list: {misplaced:#?}");
+
+        let drained_body = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference","tool_name":"a"},{"type":"tool_reference"},{"type":"tool_reference","tool_name":"b"}],"error_code":"unavailable","error_message":"down"}}]}]}"#;
+        let drained = direct::<CreateMessageRequest, _>(|| {
+            serde_json::from_str::<CreateMessageRequest>(drained_body)
+        })
+        .expect("draining valid-invalid-valid tool_references preserves error fallback");
+        assert!(matches!(
+            &drained.messages[0].content,
+            crate::messages::InputContent::Blocks(blocks)
+                if matches!(
+                    blocks.as_slice(),
+                    [crate::messages::InputContentBlock::ToolSearchToolResult(
+                        crate::messages::ToolSearchToolResultBlock {
+                            content: crate::messages::ToolSearchToolResultContent::Error(
+                                crate::messages::ToolSearchToolResultError {
+                                    error_type,
+                                    error_code: crate::messages::ToolSearchToolResultErrorCode::Unavailable,
+                                    error_message: Some(msg),
+                                }
+                            ),
+                            ..
+                        }
+                    )] if error_type == "tool_search_tool_result_error" && msg == "down"
+                )
+        ));
+
+        let pos_body = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_search_result","tool_references":[["tool_reference","a","details",null]]}}]}]}"#;
+        let pos = direct::<CreateMessageRequest, _>(|| {
+            serde_json::from_str::<CreateMessageRequest>(pos_body)
+        })
+        .expect("positional tool_references reads directly into Results");
+        assert!(matches!(
+            &pos.messages[0].content,
+            crate::messages::InputContent::Blocks(blocks)
+                if matches!(
+                    blocks.as_slice(),
+                    [crate::messages::InputContentBlock::ToolSearchToolResult(
+                        crate::messages::ToolSearchToolResultBlock {
+                            content: crate::messages::ToolSearchToolResultContent::Results(
+                                crate::messages::ToolSearchResultContent { tool_references, .. }
+                            ),
+                            ..
+                        }
+                    )] if matches!(
+                        tool_references.as_slice(),
+                        [crate::messages::ToolReferenceBlock {
+                            tool_name,
+                            description: Some(desc),
+                            ..
+                        }] if tool_name == "a" && desc == "details"
+                    )
+                )
+        ));
+    }
+
+    /// Through `ValidatedJson`, accepted and refused `InputContentBlock` bodies
+    /// produce the same answer under `application/json` (the direct road) as
+    /// under `application/vnd.api+json` (the derived road): same serialized
+    /// value when accepted, same status, `RejectionCode`, error type, code,
+    /// param and message when refused.
+    #[tokio::test]
+    async fn a_messages_entry_check_answer_matches_the_derived_read() {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+        use serde_json::Value;
+
+        use crate::{
+            messages::CreateMessageRequest,
+            validated::{RejectionCode, ValidatedJson},
+        };
+
+        async fn extract(
+            content_type: &str,
+            body: Vec<u8>,
+        ) -> Result<Value, (StatusCode, Option<RejectionCode>, Value)> {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .expect("request builds");
+            match ValidatedJson::<CreateMessageRequest>::from_request(req, &()).await {
+                Ok(ValidatedJson(parsed)) => Ok(serde_json::to_value(&parsed).expect("serializes")),
+                Err(resp) => {
+                    let status = resp.status();
+                    let code = resp.extensions().get::<RejectionCode>().cloned();
+                    let bytes = to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .expect("refusal body reads");
+                    let envelope: Value =
+                        serde_json::from_slice(&bytes).expect("refusal is JSON envelope");
+                    Err((status, code, envelope))
+                }
+            }
+        }
+
+        let accepted = [
+            r#"{"type":"text","text":"hello"}"#,
+            r#"{"cache_control":{"type":"ephemeral"},"text":"sorted","type":"text"}"#,
+            r#"{"\u0074ype":"text","\u0074ext":"escaped"}"#,
+            // Derived ContentDeserializer accepts a numeric variant index on nested
+            // internally tagged enums; the direct road accepts it in one pass too.
+            r#"{"type":"text","text":"numeric nested tag","cache_control":{"type":0}}"#,
+            r#"{"cache_control":{"type":0},"text":"numeric nested tag sorted","type":"text"}"#,
+            r#"{"type":"image","source":{"type":1,"url":"https://example.com/a.png"}}"#,
+        ];
+        for block in accepted {
+            let body = format!(
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":[{block}]}}]}}"#
+            )
+            .into_bytes();
+            let direct = extract("application/json", body.clone()).await;
+            let derived = extract("application/vnd.api+json", body).await;
+            assert!(direct.is_ok(), "expected accepted: {block}: {direct:?}");
+            assert_eq!(direct, derived, "{block}");
+        }
+
+        // Non-UTF-8 byte inside an ignored field falls back to the derived read.
+        let non_utf8 = b"{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ok\",\"extra\":\"\xff\"}]}]}".to_vec();
+        let direct = extract("application/json", non_utf8.clone()).await;
+        let derived = extract("application/vnd.api+json", non_utf8).await;
+        assert_eq!(direct, derived, "non-UTF-8 ignored field");
+
+        let refused = [
+            r#"{"text":"missing type"}"#,
+            r#"{"type":"bogus","text":"x"}"#,
+            r#"{"type":1,"text":"x"}"#,
+            r#"{"type":"text","type":"text","text":"x"}"#,
+            r#"{"type":"text"}"#,
+            r#"{"type":"text","text":5}"#,
+            r#"{"text":5,"type":"text"}"#,
+            r#"{"text":"a","text":"b","type":"text"}"#,
+            r#"{"type":"text","text":"x","zz":"\udc00"}"#,
+            r#"{"type":"tool_reference","tool_name":"get_weather"}"#,
+            r#"{"type":"document","source":{"type":"content","content":[{"type":"bogus"}]}}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{"unavailable":{}}}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":{}}}}"#,
+            r"7",
+            r#"{"type":"text","text":"unterminated""#,
+        ];
+        for block in refused {
+            let body = format!(
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":[{block}]}}]}}"#
+            )
+            .into_bytes();
+            let direct = extract("application/json", body.clone()).await;
+            let derived = extract("application/vnd.api+json", body).await;
+            let Err((status, ref code, ref envelope)) = direct else {
+                panic!("expected refusal for {block}");
+            };
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{block}: {envelope}");
+            assert!(code.is_some(), "expected RejectionCode for {block}");
+            assert_eq!(direct, derived, "{block}");
+        }
+    }
+
     #[tokio::test]
     async fn chat_via_array_forms_are_refused_as_the_derive_refuses_them() {
         use axum::{body::Body, extract::FromRequest, http::Request};
@@ -1840,7 +2377,7 @@ mod tests {
         let body = r#"{"ids":[1,2],"kind":"numbers"}"#;
         let mut items: Vec<Wrapped> = Vec::new();
         let mut before = None;
-        let read = super::Item {
+        let read = super::Item::<_, super::Outer, _> {
             items: &mut items,
             before: &mut before,
             of: std::marker::PhantomData,
@@ -1851,7 +2388,7 @@ mod tests {
 
         let snake = r#"{"value":"ok","kind":"snake_case"}"#;
         let mut snake_items: Vec<Wrapped> = Vec::new();
-        let read = super::Item {
+        let read = super::Item::<_, super::Outer, _> {
             items: &mut snake_items,
             before: &mut before,
             of: std::marker::PhantomData,
@@ -2121,7 +2658,13 @@ mod tests {
 
         for count in [1usize, 2, 3, 5, 16, 128] {
             let values: Vec<serde_json::Value> = (0..count)
-                .map(|i| serde_json::json!({"type": "input_text", "text": format!("p{i}")}))
+                .map(|i| {
+                    if i == 0 {
+                        serde_json::json!(["input_text", "p0"])
+                    } else {
+                        serde_json::json!({"type": "input_text", "text": format!("p{i}")})
+                    }
+                })
                 .collect();
             let direct_parts: Vec<ResponseContentPart> =
                 super::slice(&values).expect("slice parses");
@@ -2170,7 +2713,7 @@ mod tests {
 
         use serde::de::{
             value::{Error as ValError, StrDeserializer},
-            DeserializeSeed, MapAccess, Visitor,
+            DeserializeSeed, MapAccess,
         };
 
         struct OversizedHintMap {
@@ -2210,27 +2753,119 @@ mod tests {
             }
         }
 
-        let mut items: Vec<Wrapped> = Vec::new();
         let mut before = None;
-        super::Item {
-            items: &mut items,
-            before: &mut before,
-            of: std::marker::PhantomData,
-        }
-        .visit_map(OversizedHintMap { step: 0 })
-        .expect("map parses");
-        assert_eq!(
-            items,
-            vec![Wrapped::SnakeCase {
-                value: "ok".to_string()
-            }]
-        );
+        let mut map = OversizedHintMap { step: 0 };
+        let first = map
+            .next_key_seed(super::FirstKey::<false> {
+                key: <Wrapped as super::ByKind>::KEY,
+                before: &mut before,
+            })
+            .expect("first key reads");
+        assert_eq!(first, Some(false));
+        let held = super::collect_before::<_, Wrapped>(true, &mut before, &mut map)
+            .expect("collect_before parses");
+        assert_eq!(held.len(), 1);
         let cap = before.expect("before buffer allocated").capacity();
         let max_cap = super::cautious_capacity::<(Cow<'_, str>, super::Held<'_>)>(Some(usize::MAX));
         assert_eq!(
             cap, max_cap,
             "collect_before must cap preallocation at cautious_capacity, not want + 1"
         );
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct WrappedPayload {
+        value: u32,
+    }
+
+    crate::kind_read::by_kind! {
+    #[derive(Debug, PartialEq)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum WrappedNewtype {
+        NumberValue(WrappedPayload),
+    }
+    }
+
+    /// A newtype-variant enum wrapped in `by_kind!` applies `rename_all` to
+    /// its kind tag and reads the inner type directly with keys before or
+    /// after the tag.
+    #[test]
+    fn a_wrapped_newtype_enum_is_read_by_its_kind() {
+        use serde::de::DeserializeSeed;
+
+        for body in [
+            r#"{"kind":"number_value","value":7}"#,
+            r#"{"value":7,"kind":"number_value"}"#,
+        ] {
+            let mut items: Vec<WrappedNewtype> = Vec::new();
+            let mut before = None;
+            let read = super::Item::<_, super::Outer, _> {
+                items: &mut items,
+                before: &mut before,
+                of: std::marker::PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(body));
+            assert!(read.is_ok(), "{body}");
+            assert_eq!(
+                items,
+                vec![WrappedNewtype::NumberValue(WrappedPayload { value: 7 })],
+                "{body}"
+            );
+        }
+    }
+
+    crate::kind_read::by_kind! {
+    #[derive(Debug, PartialEq)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum WrappedNamed {
+        NumberValue {
+            value: u32,
+        },
+    }
+    }
+
+    /// A named-field enum wrapped in `by_kind!` applies `rename_all` to its
+    /// kind tag just as the derived read does.
+    #[test]
+    fn a_wrapped_named_enum_applies_rename_all() {
+        use serde::de::DeserializeSeed;
+
+        for body in [
+            r#"{"kind":"number_value","value":7}"#,
+            r#"{"value":7,"kind":"number_value"}"#,
+        ] {
+            let mut items: Vec<WrappedNamed> = Vec::new();
+            let mut before = None;
+            let direct_read = super::Item::<_, super::Outer, _> {
+                items: &mut items,
+                before: &mut before,
+                of: std::marker::PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(body));
+            assert!(direct_read.is_ok(), "{body}");
+            assert_eq!(
+                items,
+                vec![WrappedNamed::NumberValue { value: 7 }],
+                "{body}"
+            );
+            assert_eq!(
+                serde_json::from_str::<WrappedNamed>(body).ok(),
+                Some(WrappedNamed::NumberValue { value: 7 }),
+                "{body}"
+            );
+        }
+
+        let wrong_case = r#"{"kind":"NumberValue","value":7}"#;
+        let mut items: Vec<WrappedNamed> = Vec::new();
+        let mut before = None;
+        let direct_wrong = super::Item::<_, super::Outer, _> {
+            items: &mut items,
+            before: &mut before,
+            of: std::marker::PhantomData,
+        }
+        .deserialize(&mut serde_json::Deserializer::from_str(wrong_case));
+        assert!(direct_wrong.is_err());
+        assert!(serde_json::from_str::<WrappedNamed>(wrong_case).is_err());
     }
 
     /// `DirectGuard` turns direct reading on for `ChatCompletionRequest` and
@@ -2295,7 +2930,7 @@ mod tests {
         let mut items: Vec<ChatMessage> = Vec::new();
         let mut before = None;
         let mut de = serde_json::Deserializer::from_str(r#"["tool","result","c1","more"]"#);
-        let err = super::Item {
+        let err = super::Item::<_, super::Outer, _> {
             items: &mut items,
             before: &mut before,
             of: PhantomData,
@@ -2305,5 +2940,117 @@ mod tests {
         assert!(!err.to_string().is_empty());
         assert!(items.is_empty());
         assert_eq!(items.capacity(), 0);
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn nested_duplicate_late_discriminator_refuses_without_rebuilding_subtree() {
+        use std::marker::PhantomData;
+
+        use serde::de::DeserializeSeed;
+
+        use crate::messages::{CreateMessageRequest, InputContentBlock};
+
+        let held_dup_with_bad_source = super::Held::Map(vec![
+            (std::borrow::Cow::Borrowed("a"), super::Held::U64(1)),
+            (std::borrow::Cow::Borrowed("b"), super::Held::U64(2)),
+            (std::borrow::Cow::Borrowed("c"), super::Held::U64(3)),
+            (
+                std::borrow::Cow::Borrowed("source"),
+                super::Held::Str(std::borrow::Cow::Borrowed("not_a_source_map")),
+            ),
+            (
+                std::borrow::Cow::Borrowed("type"),
+                super::Held::Str(std::borrow::Cow::Borrowed("document")),
+            ),
+            (
+                std::borrow::Cow::Borrowed("type"),
+                super::Held::Str(std::borrow::Cow::Borrowed("text")),
+            ),
+        ]);
+        let mut items: Vec<InputContentBlock> = Vec::new();
+        let mut before = None;
+        let err = super::Item::<InputContentBlock, super::Nested, _> {
+            items: &mut items,
+            before: &mut before,
+            of: PhantomData,
+        }
+        .deserialize(super::Replayed::<serde_json::Error>(
+            held_dup_with_bad_source,
+            PhantomData,
+        ))
+        .expect_err("duplicate late discriminator must refuse before replaying source");
+        assert!(
+            err.to_string().contains("duplicate field `type`"),
+            "unexpected error: {err}"
+        );
+        assert!(before.is_none());
+
+        let mut nested = r#"{"type":"text","text":"leaf"}"#.to_string();
+        for _ in 0..16 {
+            nested = format!(
+                r#"{{"source":{{"type":"content","content":[{nested}]}},"type":"document","type":"text"}}"#
+            );
+        }
+        let body = format!(
+            r#"{{"model":"claude-3-5-sonnet","max_tokens":16,"messages":[{{"role":"user","content":[{nested}]}}]}}"#
+        );
+        let direct_err = direct::<CreateMessageRequest, _>(|| {
+            serde_json::from_str::<CreateMessageRequest>(&body)
+        })
+        .expect_err("direct read must refuse nested duplicate late discriminator");
+        let stock_err = serde_json::from_str::<CreateMessageRequest>(&body)
+            .expect_err("stock read must refuse nested duplicate late discriminator");
+        assert!(direct_err.to_string().contains("duplicate field `type`"));
+        assert!(stock_err.to_string().contains("duplicate field `type`"));
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn oversized_pre_tag_scratch_buffer_is_released_after_item_while_small_buffer_reuses() {
+        use std::{fmt::Write, marker::PhantomData};
+
+        use serde::de::DeserializeSeed;
+
+        use crate::messages::{CreateMessageRequest, InputContentBlock};
+
+        let make_block = |ignored: usize| {
+            let mut s = String::from("{");
+            for i in 0..ignored {
+                let _ = write!(s, r#""k{i}":{i},"#);
+            }
+            s.push_str(r#""type":"text","text":"ok"}"#);
+            s
+        };
+
+        let small_json = make_block(6);
+        let huge_json = make_block(100);
+        let mut items: Vec<InputContentBlock> = Vec::new();
+        let mut before = None;
+        direct::<CreateMessageRequest, _>(|| {
+            super::Item::<InputContentBlock, super::Outer, _> {
+                items: &mut items,
+                before: &mut before,
+                of: PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(&small_json))
+            .expect("small pre-tag block parses");
+            assert!(matches!(items.as_slice(), [InputContentBlock::Text(_)]));
+            let small_cap = before.as_ref().map_or(0, Vec::capacity);
+            assert!(small_cap > 0 && small_cap <= super::MAX_RETAINED_SCRATCH_ENTRIES);
+
+            super::Item::<InputContentBlock, super::Outer, _> {
+                items: &mut items,
+                before: &mut before,
+                of: PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(&huge_json))
+            .expect("oversized pre-tag block parses");
+            assert!(matches!(
+                items.as_slice(),
+                [InputContentBlock::Text(_), InputContentBlock::Text(_)]
+            ));
+            assert!(before.is_none());
+        });
     }
 }

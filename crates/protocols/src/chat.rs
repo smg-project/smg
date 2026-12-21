@@ -12,10 +12,11 @@ use super::{
     common::{
         default_true, deserialize_null_as_empty_vec, deserialize_null_as_false,
         deserialize_null_as_true, empty_tool_name, invalid, invalid_at, is_false, is_true,
-        json_type_name, on_field, validate_json_schema_shape, validate_logit_bias, validate_stop,
-        CachePartition, ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse,
-        FunctionChoice, GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool,
-        ToolCall, ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
+        json_type_name, on_field, push_custom_error, push_range_error, schema_validation_error,
+        validate_json_schema_shape, validate_logit_bias, validate_stop, CachePartition,
+        ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse, FunctionChoice,
+        GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool, ToolCall,
+        ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
     },
     sampling_params::{validate_top_k_value, validate_top_p_value},
 };
@@ -1467,12 +1468,19 @@ where
     })
 }
 
+#[cold]
+#[inline(never)]
+fn empty_messages_error() -> validator::ValidationError {
+    invalid(
+        "empty_array",
+        "Invalid 'messages': empty array. Expected an array with minimum length 1, but got an empty array instead.".to_string(),
+    )
+}
+
+#[inline]
 fn validate_messages(messages: &[ChatMessage]) -> Result<(), validator::ValidationError> {
     if messages.is_empty() {
-        return Err(invalid(
-            "empty_array",
-            "Invalid 'messages': empty array. Expected an array with minimum length 1, but got an empty array instead.".to_string(),
-        ));
+        return Err(empty_messages_error());
     }
 
     Ok(())
@@ -1870,50 +1878,6 @@ impl ChatCompletionRequest {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn add_range_error<T: Serialize>(
-    errors: &mut Option<ValidationErrors>,
-    field: &'static str,
-    val: T,
-    min: Option<T>,
-    max: Option<T>,
-) {
-    let mut err = validator::ValidationError::new("range");
-    if let Some(min) = min {
-        err.add_param(Cow::from("min"), &min);
-    }
-    if let Some(max) = max {
-        err.add_param(Cow::from("max"), &max);
-    }
-    err.add_param(Cow::from("value"), &val);
-    errors
-        .get_or_insert_with(ValidationErrors::new)
-        .add(field, err);
-}
-
-#[cold]
-#[inline(never)]
-fn add_custom_error<T: Serialize + ?Sized>(
-    errors: &mut Option<ValidationErrors>,
-    field: &'static str,
-    value: &T,
-    mut err: validator::ValidationError,
-) {
-    err.add_param(Cow::from("value"), &value);
-    errors
-        .get_or_insert_with(ValidationErrors::new)
-        .add(field, err);
-}
-
-#[cold]
-#[inline(never)]
-fn schema_error(err: validator::ValidationError) -> ValidationErrors {
-    let mut errors = ValidationErrors::new();
-    errors.add("__all__", err);
-    errors
-}
-
 #[inline]
 fn check_range<T: ValidateRange<T> + Copy + Serialize>(
     errors: &mut Option<ValidationErrors>,
@@ -1924,7 +1888,7 @@ fn check_range<T: ValidateRange<T> + Copy + Serialize>(
 ) {
     if let Some(val) = value {
         if !val.validate_range(min, max, None, None) {
-            add_range_error(errors, field, val, min, max);
+            push_range_error(errors, field, val, min, max);
         }
     }
 }
@@ -1937,7 +1901,7 @@ fn check_custom<T: Serialize + ?Sized>(
     check: fn(&T) -> Result<(), validator::ValidationError>,
 ) {
     if let Err(err) = check(value) {
-        add_custom_error(errors, field, value, err);
+        push_custom_error(errors, field, value, err);
     }
 }
 
@@ -1950,7 +1914,7 @@ fn check_custom_copy<T: Copy + Serialize>(
 ) {
     if let Some(val) = value {
         if let Err(err) = check(val) {
-            add_custom_error(errors, field, &val, err);
+            push_custom_error(errors, field, &val, err);
         }
     }
 }
@@ -2017,7 +1981,7 @@ impl ChatCompletionRequest {
         if let Some(errors) = errors {
             return Err(errors);
         }
-        validate_chat_cross_parameters(self, provider()).map_err(schema_error)
+        validate_chat_cross_parameters(self, provider()).map_err(schema_validation_error)
     }
 
     /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:
