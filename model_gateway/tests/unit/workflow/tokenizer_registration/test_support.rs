@@ -46,3 +46,15 @@ pub(crate) fn model_on_other_shard(failures: &TokenizerLoadFailures, model: &str
     failures.forget_if_blank(model);
     found.expect("no model name hashed to a different DashMap shard")
 }
+
+impl TokenizerLoadFailures {
+    pub(crate) fn in_flight_count(&self, model: &str) -> u32 {
+        self.by_model.get(model).map_or(0, |s| s.in_flight)
+    }
+
+    pub(crate) fn active_candidate_count(&self, model: &str) -> usize {
+        self.by_model
+            .get(model)
+            .map_or(0, |s| s.active_candidates.len())
+    }
+}

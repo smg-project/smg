@@ -980,7 +980,7 @@ impl JobHost for AppContext {
                     .await
                 }
                 .await;
-                finish_tokenizer_load(context, &config.name, &result).await;
+                finish_tokenizer_load(context, &config.name, &config.id, &result).await;
                 result
             }
             Job::RemoveTokenizer { request } => {

@@ -224,6 +224,7 @@ async fn load_tokenizer_of_import(
 pub(crate) async fn finish_tokenizer_load(
     context: &AppContext,
     model: &str,
+    job_id: &str,
     result: &Result<String, String>,
 ) {
     let Err(error) = result else {
@@ -232,15 +233,16 @@ pub(crate) async fn finish_tokenizer_load(
             &context.tokenizer_registry,
             &context.worker_registry,
             model,
-            result,
+            Some(job_id),
         );
         return;
     };
-    let Some((job_id, (source, chat_template_path))) =
+    let Some((handoff_id, (source, chat_template_path))) =
         context.tokenizer_load_failures.finish_failed_load(
             &context.tokenizer_registry,
             &context.worker_registry,
             model,
+            Some(job_id),
             error,
             |r| {
                 r.worker
@@ -253,7 +255,7 @@ pub(crate) async fn finish_tokenizer_load(
     };
     info!("Retrying tokenizer registration job for model {model} from {source}");
     let config = TokenizerConfigRequest {
-        id: job_id.clone(),
+        id: handoff_id.clone(),
         name: model.to_owned(),
         source,
         chat_template_path,
@@ -273,9 +275,10 @@ pub(crate) async fn finish_tokenizer_load(
     if let Err(e) = submit {
         warn!("Failed to submit tokenizer job for model {model}: {e}");
         context.tokenizer_load_failures.abort_handoff(
+            &context.tokenizer_registry,
             &context.worker_registry,
             model,
-            &job_id,
+            &handoff_id,
             &format!("the registration job was not accepted: {e}"),
         );
     }

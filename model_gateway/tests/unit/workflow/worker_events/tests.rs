@@ -1188,11 +1188,17 @@ async fn status_changed_to_ready_while_load_in_flight_retries_once_on_final_fail
             .await
             .expect("final attempt of initial load entered");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 1);
         assert!(app.tokenizer_load_failures.blocks_auto_reload(MODEL));
 
         app.worker_registry
             .transition_status(&worker_id, WorkerStatus::Ready);
         wait_for_event_fence(&app, "ready-inflight-processed").await;
+        assert_eq!(
+            app.tokenizer_load_failures.in_flight_count(MODEL),
+            1,
+            "Ready event while in-flight must not submit a duplicate job"
+        );
         assert_eq!(
             calls.load(Ordering::SeqCst),
             3,
@@ -1202,14 +1208,15 @@ async fn status_changed_to_ready_while_load_in_flight_retries_once_on_final_fail
 
         release.notify_one();
         tokio::time::timeout(WAIT, async {
-            while !app.tokenizer_registry.contains(MODEL)
+            while (!app.tokenizer_registry.contains(MODEL)
+                || app.tokenizer_load_failures.in_flight_count(MODEL) > 0)
                 && app.tokenizer_load_failures.get(MODEL).is_none()
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("in-flight load reached an outcome");
+        .expect("in-flight load reached an outcome and drained");
 
         assert!(
             app.tokenizer_registry.contains(MODEL),
@@ -1218,6 +1225,7 @@ async fn status_changed_to_ready_while_load_in_flight_retries_once_on_final_fail
             calls.load(Ordering::SeqCst)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(MODEL), 0);
         assert_eq!(app.tokenizer_load_failures.get(MODEL), None);
         stop.send(()).expect("stop controller");
     };
@@ -1464,6 +1472,7 @@ async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_o
             &app.tokenizer_registry,
             &app.worker_registry,
             "m",
+            Some("j1"),
             "boom",
             |r| {
                 r.worker
@@ -1495,6 +1504,7 @@ async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_o
             &app.tokenizer_registry,
             &app.worker_registry,
             "m",
+            Some("j2"),
             "boom",
             |r| {
                 r.worker
@@ -1523,6 +1533,7 @@ async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_o
                 &app.tokenizer_registry,
                 &app.worker_registry,
                 "m",
+                Some("j3"),
                 "first failure",
                 |r| {
                     r.worker
@@ -1538,6 +1549,7 @@ async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_o
             &app.tokenizer_registry,
             &app.worker_registry,
             "m",
+            Some(&handoff_id),
             "second failure",
             |r| {
                 r.worker

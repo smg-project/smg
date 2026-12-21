@@ -260,7 +260,9 @@ fn a_load_failure_is_recorded_once_per_entry_and_cleared_by_the_next_load() {
 
     failures.load_started("m");
     assert_eq!(failures.get("m"), None);
-    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", &Err(error.clone()));
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", None, &error, |_| false)
+        .is_none());
     assert_eq!(
         failures.get("m"),
         Some(TokenizerLoadFailure::Failed(error.clone()))
@@ -272,13 +274,7 @@ fn a_load_failure_is_recorded_once_per_entry_and_cleared_by_the_next_load() {
 
     failures.load_started("m");
     assert_eq!(failures.get("m"), None, "a load accepted: pending again");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "m",
-        &Ok("m completed".to_string()),
-    );
+    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", None);
     assert_eq!(failures.get("m"), None);
     assert!(!failures.clear("m"));
 }
@@ -297,21 +293,13 @@ fn a_failure_is_not_recorded_while_another_load_of_the_model_is_in_flight() {
     assert_eq!(failures.get("m"), None);
 
     failures.load_started("m");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "m",
-        &Err("first".to_string()),
-    );
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", None, "first", |_| false)
+        .is_none());
     assert_eq!(failures.get("m"), None, "a load is still in flight");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "m",
-        &Err("second".to_string()),
-    );
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", None, "second", |_| false)
+        .is_none());
     assert_eq!(
         failures.get("m"),
         Some(TokenizerLoadFailure::Failed("second".to_string()))
@@ -350,13 +338,9 @@ fn a_failed_load_of_a_name_nobody_serves_is_not_recorded() {
     let registry = TokenizerRegistry::new();
     let workers = WorkerRegistry::new();
     failures.load_started("/models/x");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "/models/x",
-        &Err("boom".to_string()),
-    );
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "/models/x", None, "boom", |_| false)
+        .is_none());
     assert_eq!(failures.get("/models/x"), None);
 }
 
@@ -374,13 +358,16 @@ async fn a_failed_duplicate_registration_of_a_registered_tokenizer_is_no_failure
         .await
         .expect("the mock tokenizer loads");
     failures.load_started("m");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "m",
-        &Err("Tokenizer 'm' already exists (id: id)".to_string()),
-    );
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            None,
+            "Tokenizer 'm' already exists (id: id)",
+            |_| false,
+        )
+        .is_none());
     assert_eq!(failures.get("m"), None);
 }
 
@@ -1419,4 +1406,333 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
 
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+fn register_ready_grpc_worker(
+    workers: &WorkerRegistry,
+    url: &str,
+    model: &str,
+) -> (WorkerId, Arc<dyn Worker>) {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(model))
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let worker_id = workers
+        .register(Arc::clone(&worker))
+        .expect("register worker");
+    (worker_id, worker)
+}
+
+#[tokio::test]
+async fn delayed_success_after_delete_preserves_removed_marker() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (worker_id, worker) = register_ready_grpc_worker(&workers, "grpc://del:30000", "m");
+    let recovery = PendingReadyRecovery {
+        worker_id,
+        worker: Arc::downgrade(&worker),
+        candidate: ("/src/ready".to_owned(), None),
+    };
+
+    failures.load_started_job("m", "j-a", ("/src/a".to_owned(), None));
+    failures.load_started_job("m", "j-b", ("/src/b".to_owned(), None));
+    registry
+        .load("j-b", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+
+    assert!(registry.remove_by_id("j-b").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert!(!registry.contains("m"));
+
+    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", Some("j-b"));
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert!(
+        failures.blocks_reconcile("m", "/src/other", None),
+        "delayed success of deleted entry must preserve removed_during_flight"
+    );
+    assert!(!failures.should_submit_ready_recovery("m", recovery.clone()));
+
+    let retry =
+        failures.finish_failed_load(&registry, &workers, "m", Some("j-a"), "a failed", |_| true);
+    assert!(
+        retry.is_none(),
+        "Ready event after DELETE must not trigger reload when A fails"
+    );
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert!(failures.blocks_auto_reload("m"));
+    assert!(!failures.should_submit_ready_recovery("m", recovery));
+
+    failures.clear("m");
+    failures.load_started_job("m", "j-c", ("/src/c".to_owned(), None));
+    registry
+        .load("j-c", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    assert!(registry.remove_by_id("j-c").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", Some("j-c"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Removed),
+        "single-job DELETE between publication and completion must record Removed"
+    );
+
+    failures.load_started_job("m", "j-d", ("/src/d".to_owned(), None));
+    registry
+        .load("j-d", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", Some("j-d"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.get("m"), None);
+    assert!(!failures.blocks_auto_reload("m"));
+}
+
+#[test]
+fn per_job_candidates_retire_on_completion_handoff_and_overlap() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (worker_id, worker) = register_ready_grpc_worker(&workers, "grpc://cand:30000", "m");
+
+    failures.load_started_job("m", "j-a", ("/src/a".to_owned(), None));
+    failures.load_started_job("m", "j-b", ("/src/b".to_owned(), None));
+    assert!(failures.blocks_reconcile("m", "/src/a", None));
+    assert!(failures.blocks_reconcile("m", "/src/b", None));
+    assert_eq!(failures.active_candidate_count("m"), 2);
+
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-a"), "a failed", |_| false)
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert!(
+        !failures.blocks_reconcile("m", "/src/a", None),
+        "failed job A candidate must retire immediately while B still runs"
+    );
+    assert!(failures.blocks_reconcile("m", "/src/b", None));
+    assert_eq!(failures.active_candidate_count("m"), 1);
+
+    failures.load_started_job("m", "j-b2", ("/src/b".to_owned(), None));
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-b"), "b failed", |_| false)
+        .is_none());
+    assert!(failures.blocks_reconcile("m", "/src/b", None));
+    assert_eq!(failures.active_candidate_count("m"), 1);
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-b2"), "b2 failed", |_| {
+            false
+        })
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.active_candidate_count("m"), 0);
+
+    failures.load_started_job("m", "j-c", ("/src/c".to_owned(), None));
+    assert!(!failures.should_submit_ready_recovery(
+        "m",
+        PendingReadyRecovery {
+            worker_id,
+            worker: Arc::downgrade(&worker),
+            candidate: ("/src/r".to_owned(), None),
+        },
+    ));
+    let (handoff_id, handoff_cand) = failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-c"), "c failed", |_| true)
+        .expect("handoff to recovery candidate");
+    assert_eq!(handoff_cand, ("/src/r".to_owned(), None));
+    assert!(
+        !failures.blocks_reconcile("m", "/src/c", None),
+        "handoff must retire failing job's candidate"
+    );
+    assert!(failures.blocks_reconcile("m", "/src/r", None));
+    assert_eq!(failures.active_candidate_count("m"), 1);
+    failures.load_started_job("m", &handoff_id, handoff_cand);
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some(&handoff_id),
+            "r failed",
+            |_| false,
+        )
+        .is_none());
+    assert_eq!(failures.active_candidate_count("m"), 0);
+
+    failures.load_started_job("m", "ov-0", ("/src/ov-0".to_owned(), None));
+    for i in 1..=20 {
+        failures.load_started_job("m", &format!("ov-{i}"), (format!("/src/ov-{i}"), None));
+        let prev = format!("ov-{}", i - 1);
+        assert!(failures
+            .finish_failed_load(
+                &registry,
+                &workers,
+                "m",
+                Some(&prev),
+                "overlap failed",
+                |_| false,
+            )
+            .is_none());
+        assert_eq!(
+            failures.active_candidate_count("m"),
+            1,
+            "continuous overlap must not leak completed historical sources"
+        );
+        assert!(!failures.blocks_reconcile("m", &format!("/src/ov-{}", i - 1), None));
+        assert!(failures.blocks_reconcile("m", &format!("/src/ov-{i}"), None));
+    }
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("ov-20"),
+            "last overlap failed",
+            |_| false,
+        )
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.active_candidate_count("m"), 0);
+}
+
+#[tokio::test]
+async fn flapping_worker_ready_events_do_not_starve_usable_recovery_candidate() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (id_a, worker_a) = register_ready_grpc_worker(&workers, "grpc://a:30000", "m");
+    let (id_b, worker_b) = register_ready_grpc_worker(&workers, "grpc://b:30000", "m");
+    let cand_a = (
+        "/src/shared".to_owned(),
+        Some("/tpl/valid.jinja".to_owned()),
+    );
+    let cand_b = (
+        "/src/shared".to_owned(),
+        Some("/tpl/broken.jinja".to_owned()),
+    );
+    let rec_a = PendingReadyRecovery {
+        worker_id: id_a.clone(),
+        worker: Arc::downgrade(&worker_a),
+        candidate: cand_a.clone(),
+    };
+    let rec_b = PendingReadyRecovery {
+        worker_id: id_b.clone(),
+        worker: Arc::downgrade(&worker_b),
+        candidate: cand_b.clone(),
+    };
+    let is_standing_ready = |r: &PendingReadyRecovery| {
+        r.worker.upgrade().is_some_and(|w| {
+            workers
+                .get(&r.worker_id)
+                .is_some_and(|s| Arc::ptr_eq(&s, &w) && s.status() == WorkerStatus::Ready)
+        })
+    };
+
+    failures.load_started_job("m", "j0", cand_b.clone());
+    assert!(!failures.should_submit_ready_recovery("m", rec_a.clone()));
+    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    let (h0, picked0) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j0"),
+            "j0 failed",
+            is_standing_ready,
+        )
+        .expect("FIFO recovery must select A first");
+    assert_eq!(
+        picked0, cand_a,
+        "FIFO recovery must select earlier Ready worker A before newer B"
+    );
+    failures.load_started_job("m", &h0, picked0);
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some(&h0), "h0 failed", |_| false)
+        .is_none());
+
+    failures.load_started_job("m", "j1", cand_b.clone());
+    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    assert!(!failures.should_submit_ready_recovery("m", rec_a.clone()));
+    let (h1, picked1) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j1"),
+            "j1 failed",
+            is_standing_ready,
+        )
+        .expect("FIFO recovery selects B first");
+    assert_eq!(picked1, cand_b);
+    failures.load_started_job("m", &h1, picked1);
+
+    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    let (h2, picked2) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some(&h1),
+            "h1 failed",
+            is_standing_ready,
+        )
+        .expect("flapping worker B must not starve usable worker A");
+    assert_eq!(
+        picked2, cand_a,
+        "flapping worker B returning to Ready during retry must queue behind A"
+    );
+    failures.load_started_job("m", &h2, picked2);
+    registry
+        .load(&h2, "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", Some(&h2));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.get("m"), None);
+
+    assert!(registry.remove("m").is_some());
+    failures.load_started_job("m", "j2", ("/src/init".to_owned(), None));
+    assert!(!failures.should_submit_ready_recovery("m", rec_a.clone()));
+    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    workers.transition_status(&id_a, WorkerStatus::NotReady);
+    let (h3, picked3) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j2"),
+            "j2 failed",
+            is_standing_ready,
+        )
+        .expect("FIFO skips non-Ready A and selects standing Ready B");
+    assert_eq!(picked3, cand_b);
+    failures.load_started_job("m", &h3, picked3);
+    workers.transition_status(&id_a, WorkerStatus::Ready);
+    assert!(!failures.should_submit_ready_recovery("m", rec_a));
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some(&h3),
+            "h3 failed",
+            is_standing_ready,
+        )
+        .is_none());
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
 }

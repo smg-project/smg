@@ -1,4 +1,8 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{mpsc, Arc},
+    thread,
+    time::Duration,
+};
 
 use llm_multimodal::PreProcessorConfig;
 use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer, LoadOutcome, TokenizerRegistry};
@@ -325,7 +329,7 @@ async fn cleanup_does_not_erase_concurrent_replacement_no_source_failure() {
     let mut context = remove_from_registries(&app_context, first).await;
 
     let mut guard = lock_failure_entry(&app_context.tokenizer_load_failures, "m");
-    let cleanup = std::thread::spawn(move || {
+    let cleanup = thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -369,9 +373,9 @@ async fn cleanup_does_not_erase_concurrent_replacement_no_source_failure() {
         .tokenizer_load_failures
         .record("m", TokenizerLoadFailure::Failed("old".to_owned())));
     let mut guard2 = lock_failure_entry(&app_context2.tokenizer_load_failures, "m");
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (started_tx, started_rx) = mpsc::channel();
     let ctx2 = Arc::clone(&app_context2);
-    let cleanup2 = std::thread::spawn(move || {
+    let cleanup2 = thread::spawn(move || {
         started_tx.send(()).unwrap();
         ReleaseTokenizerStep::release_if_unserved(&ctx2, "m");
     });
