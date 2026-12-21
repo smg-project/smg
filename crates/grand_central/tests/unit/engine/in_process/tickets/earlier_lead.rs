@@ -870,3 +870,64 @@ fn a_request_whose_turn_came_starved_before_a_take_is_never_put_out() {
         assert_eq!(ends, [TicketEnd::Turn], "{case}");
     }
 }
+
+#[test]
+fn leave_all_keeps_waits_for_a_ticket_filed_during_an_unlocked_refresh() {
+    struct FileInGap<'a> {
+        spec: Spec,
+        tickets: &'a Tickets,
+        now: Instant,
+        calls: Cell<u32>,
+    }
+
+    impl Rooms for FileInGap<'_> {
+        type Room<'a>
+            = &'a Pool
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.spec.room(admission, model, pools)
+        }
+
+        fn needs_unobservable_refresh(&self, _room: &&Pool) -> bool {
+            self.calls.get() == 0
+        }
+
+        fn refresh_unobservable(&self, room: &&Pool) {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call == 0 {
+                let put_back = Asked {
+                    minted_under: PUT_BACK,
+                    ..asked(-100, 99)
+                };
+                let _ = self.tickets.admit(&put_back, *room, &self.spec, self.now);
+            }
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let wrapped = FileInGap {
+        spec: Spec::of(0),
+        tickets: &tickets,
+        now,
+        calls: Cell::new(0),
+    };
+    let _first = held(tickets.admit(&under(1, NORTH, 1), wrapped.spec.pool(), &wrapped.spec, now));
+    let _second = held(tickets.admit(&under(1, NORTH, 2), wrapped.spec.pool(), &wrapped.spec, now));
+    assert!(tickets.lead_taken(&wrapped, led(2), now));
+    assert_eq!(wrapped.calls.get(), 1);
+    assert!(
+        wrapped.spec.pool().waits.get(),
+        "ticket filed during unlocked refresh in leave_all must keep room WAITS set"
+    );
+}

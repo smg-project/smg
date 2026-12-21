@@ -1058,6 +1058,8 @@ Beside `--policy-spec` a gateway refuses the first three **[built]**:
 | `--pd-admission-wait-secs` | It bounds how long a pair waits for a free place on its decode worker. | A load limit of the role `decode` on `candidate.in_flight`, and a queue's `timeout_ms`. |
 | `--disable-pd-admission` | It switches the gateway's own decode admission off. | Nothing: that admission does not apply under a spec. |
 
+Main writes the prefill cap under its own name for that count, `sent.in_flight` **[built]**.
+
 The flags go in four steps, in this order:
 
 1. The spec can say what the flag says.

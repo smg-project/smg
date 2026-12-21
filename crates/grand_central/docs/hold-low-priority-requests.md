@@ -658,12 +658,14 @@ It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 
 
 Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
 It refuses them under a controller too, where the gateway states `--policy-spec`.
-In the spec, write the cap as a load limit of the `prefill` role on `sent.requests`, and the wait as a queue of that admission's scheduler.
+In the spec, write the cap as a load limit of the `prefill` role on `sent.in_flight`, and the wait as a queue of that admission's scheduler.
 
-That load limit is not a strict cap on the requests in flight.
-`sent.requests` counts a send until its request ends or its worker's report states it, so more requests than the limit can prefill on one worker at once.
-[Load limits](#load-limits) shows how a `load.` name beside it counts the work a report states.
-Where the cap must be strict, keep the three flags and state no `--policy-spec`.
+`sent.in_flight` counts each pair on its prefill worker from its pick until its prefill ends, and no load report clears it.
+A gateway under a controller's address refuses that name: there, write `sent.requests`.
+`sent.requests` is no cap on the requests in flight: it counts a send until its request ends or its worker's report states it.
+
+Requests that arrive at the same instant are each checked before any of them is placed, so together they can pass either limit.
+Where no request may pass the cap, keep the three flags and state no `--policy-spec`.
 
 Under a controller with no `--policy-spec`, a request whose turn has come can still wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
 That limit is off unless its flag is above zero, and it counts the requests in flight on each prefill worker.
