@@ -22,8 +22,8 @@ use tonic::Status;
 
 use super::{
     connection_reset::{
-        apply_to_reference, assert_matches_reference, content_hash, event_batch, removed_event,
-        snapshot_chunks, stored_event, TestHost,
+        apply_to_reference, assert_matches_reference, assert_replay_recovered, content_hash,
+        event_batch, removed_event, replay_batches, snapshot_chunks, stored_event, TestHost,
     },
     series_value,
 };
@@ -53,20 +53,6 @@ fn assert_snapshot_wire_shape(chunks: &[KvEventBatch], first_seq: u64) {
     );
 }
 
-fn pre_partition_batches() -> [KvEventBatch; 3] {
-    [
-        event_batch(
-            1,
-            vec![
-                stored_event(None, &[1, 2, 3]),
-                stored_event(None, &[10, 11]),
-            ],
-        ),
-        event_batch(2, vec![stored_event(Some(3), &[4])]),
-        event_batch(3, vec![removed_event(&[4])]),
-    ]
-}
-
 #[derive(Clone, Copy, Debug)]
 enum PartitionPhase {
     Initial,
@@ -93,7 +79,7 @@ struct PartitionEngine {
     pre_partition: ScriptedEngine,
     post_heal: ScriptedEngine,
     partition_duration: Duration,
-    post_heal_pause: Option<(usize, Arc<Notify>)>,
+    post_heal_pauses: Vec<(usize, Arc<Notify>)>,
     state: Arc<Mutex<PartitionState>>,
 }
 
@@ -102,13 +88,13 @@ impl PartitionEngine {
         pre_partition: Script,
         post_heal: Script,
         partition_duration: Duration,
-        post_heal_pause: Option<(usize, Arc<Notify>)>,
+        post_heal_pauses: Vec<(usize, Arc<Notify>)>,
     ) -> Self {
         Self {
             pre_partition: ScriptedEngine::new(pre_partition),
             post_heal: ScriptedEngine::new(post_heal),
             partition_duration,
-            post_heal_pause,
+            post_heal_pauses,
             state: Arc::new(Mutex::new(PartitionState {
                 phase: PartitionPhase::Initial,
                 attempts: Vec::new(),
@@ -265,10 +251,12 @@ impl EngineConnection for PartitionEngine {
             SubscribeAction::Hang => std::future::pending().await,
             SubscribeAction::Refuse => Err(Status::unavailable("network partition")),
             SubscribeAction::PostHeal(index) => {
-                if let Some((pause_at, notify)) = &self.post_heal_pause {
-                    if index == *pause_at {
-                        notify.notified().await;
-                    }
+                if let Some((_, notify)) = self
+                    .post_heal_pauses
+                    .iter()
+                    .find(|(pause_at, _)| *pause_at == index)
+                {
+                    notify.notified().await;
                 }
                 self.post_heal.subscribe_kv_events(start_seq).await
             }
@@ -372,21 +360,22 @@ async fn five_second_partition_recovers_via_replay_cursor_without_degrading() {
     let handle = Arc::new(recorder.handle());
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let [b1, b2, b3] = pre_partition_batches();
-    let b4 = event_batch(4, vec![removed_event(&[3, 11])]);
-    let b5 = event_batch(5, vec![stored_event(Some(2), &[5, 6])]);
-    let b6 = event_batch(6, vec![stored_event(Some(10), &[12])]);
+    let batches = replay_batches();
 
     let engine = PartitionEngine::new(
         Script::Stream(vec![
-            Ok(b1.clone()),
-            Ok(b2.clone()),
-            Ok(b3.clone()),
+            Ok(batches[0].clone()),
+            Ok(batches[1].clone()),
+            Ok(batches[2].clone()),
             Err(Status::unavailable("partition")),
         ]),
-        Script::StreamOpen(vec![Ok(b4.clone()), Ok(b5.clone()), Ok(b6.clone())]),
+        Script::StreamOpen(vec![
+            Ok(batches[3].clone()),
+            Ok(batches[4].clone()),
+            Ok(batches[5].clone()),
+        ]),
         Duration::from_secs(5),
-        None,
+        Vec::new(),
     );
 
     let worker_url = "grpc://partition-5s-replay:9000";
@@ -438,93 +427,14 @@ async fn five_second_partition_recovers_via_replay_cursor_without_degrading() {
         Some(6.0)
     );
 
-    let worker_id = host.index().worker_id(worker_url).expect("worker interned");
-    let mut reference = ReferenceIndexer::new();
-    for batch in [&b1, &b2, &b3, &b4, &b5, &b6] {
-        apply_to_reference(&mut reference, worker_id, batch);
-    }
-
-    let evicted_chain_a = vec![
-        content_hash(1),
-        content_hash(2),
-        content_hash(3),
-        content_hash(4),
-    ];
-    let evicted_chain_b = vec![content_hash(10), content_hash(11)];
-    let live_chain_a = vec![
-        content_hash(1),
-        content_hash(2),
-        content_hash(5),
-        content_hash(6),
-    ];
-    let live_chain_b = vec![content_hash(10), content_hash(12)];
-    let unstored = vec![content_hash(99)];
-
-    assert_eq!(
-        reference.find_matches(&evicted_chain_a).get(&worker_id),
-        Some(&2)
-    );
-    assert_eq!(
-        reference.find_matches(&evicted_chain_b).get(&worker_id),
-        Some(&1)
-    );
-    assert_eq!(
-        reference.find_matches(&live_chain_a).get(&worker_id),
-        Some(&4)
-    );
-    assert_eq!(
-        reference.find_matches(&live_chain_b).get(&worker_id),
-        Some(&2)
-    );
-    assert_matches_reference(
-        host.index(),
-        &reference,
-        worker_id,
-        &[
-            evicted_chain_a,
-            evicted_chain_b,
-            live_chain_a,
-            live_chain_b,
-            unstored,
-        ],
-    );
-
-    assert_eq!(host.index().entry_count(), 6);
-    let stats = host.index().chain_stats().expect("chain index stats");
-    assert!(
-        (2..=6).contains(&stats.runs_live),
-        "live runs must match post-recovery chains, saw {}",
-        stats.runs_live
-    );
-
-    assert_eq!(
-        host.cursor(0),
-        Some(KvCursor {
-            applied: 6,
-            replay_pending: false,
-            degraded: false,
-        })
-    );
-    assert!(!host.is_rank_degraded(0));
-    assert_eq!(host.degraded_ranks(), 0);
-    assert_eq!(
-        series_value(&handle, "smg_kv_event_degraded_ranks", &[&worker_label]),
-        Some(0.0)
-    );
-    assert_eq!(
-        series_value(
-            &handle,
-            "smg_kv_event_stream_errors_total",
-            &[&worker_label, "error=\"unavailable\""],
-        ),
-        Some(1.0)
-    );
+    assert_replay_recovered(&host, worker_url, &batches);
 
     collector.on_worker_removed(worker_url).await;
     assert_eq!(host.index().current_size(), 0);
     let cleared_stats = host.index().chain_stats().expect("chain index stats");
     assert_eq!(cleared_stats.blocks_live, 0);
     assert_eq!(cleared_stats.runs_live, 0);
+    assert_eq!(cleared_stats.runs_died, 4);
 }
 
 /// A 60-second virtual-time partition follows the full deterministic backoff ramp up to
@@ -536,7 +446,7 @@ async fn sixty_second_partition_recovers_via_out_of_range_resync_and_snapshot() 
     let handle = Arc::new(recorder.handle());
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let [b1, b2, b3] = pre_partition_batches();
+    let [b1, b2, b3, ..] = replay_batches();
     let snapshot = snapshot_chunks(
         1000,
         &[
@@ -572,7 +482,7 @@ async fn sixty_second_partition_recovers_via_out_of_range_resync_and_snapshot() 
             ]),
         ]),
         Duration::from_secs(60),
-        None,
+        Vec::new(),
     );
 
     let worker_url = "grpc://partition-60s-resync:9000";
@@ -697,11 +607,9 @@ async fn sixty_second_partition_recovers_via_out_of_range_resync_and_snapshot() 
 
     assert_eq!(host.index().entry_count(), 6);
     let stats = host.index().chain_stats().expect("chain index stats");
-    assert!(
-        (2..=6).contains(&stats.runs_live),
-        "live runs must match post-recovery chains with no leaked pre-partition runs, saw {}",
-        stats.runs_live
-    );
+    assert_eq!(stats.blocks_live, 7);
+    assert_eq!(stats.runs_live, 3);
+    assert_eq!(stats.runs_died, 2);
 
     assert_eq!(
         host.cursor(0),
@@ -739,18 +647,20 @@ async fn sixty_second_partition_recovers_via_out_of_range_resync_and_snapshot() 
     let cleared_stats = host.index().chain_stats().expect("chain index stats");
     assert_eq!(cleared_stats.blocks_live, 0);
     assert_eq!(cleared_stats.runs_live, 0);
+    assert_eq!(cleared_stats.runs_died, 5);
 }
 
-/// After a 60-second partition and `OutOfRange` resync, a partial snapshot marks the
-/// rank degraded in state and metrics until a subsequent complete snapshot clears it,
-/// with distinct block counts and gauges across every phase.
+/// After a 60-second partition and `OutOfRange` resync, a transient refusal grows backoff
+/// to 200ms before a partial snapshot marks the rank degraded and resets backoff to 100ms.
+/// Rejecting the refresh cursor with `OutOfRange` clears degraded state and retries at
+/// cursor 0 immediately, where a complete snapshot plus live batch finishes recovery.
 #[tokio::test(start_paused = true)]
 async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_snapshot() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = Arc::new(recorder.handle());
     let _guard = metrics::set_default_local_recorder(&recorder);
 
-    let [b1, b2, b3] = pre_partition_batches();
+    let [b1, b2, b3, ..] = replay_batches();
     let partial_snapshot = snapshot_chunks(
         1000,
         &[
@@ -772,6 +682,7 @@ async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_s
     );
     assert_snapshot_wire_shape(&complete_snapshot, 1005);
     let live_1007 = event_batch(1007, vec![stored_event(Some(52), &[53])]);
+    let release_refresh = Arc::new(Notify::new());
     let release_complete = Arc::new(Notify::new());
 
     let engine = PartitionEngine::new(
@@ -783,11 +694,13 @@ async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_s
         ]),
         Script::Sequence(vec![
             Script::Refuse(Status::out_of_range("cursor evicted")),
+            Script::Refuse(Status::unavailable("still settling")),
             Script::Stream(vec![
                 Ok(partial_snapshot[0].clone()),
                 Ok(partial_snapshot[1].clone()),
                 Err(Status::unavailable("stream refresh")),
             ]),
+            Script::Refuse(Status::out_of_range("partial snapshot cursor expired")),
             Script::StreamOpen(vec![
                 Ok(complete_snapshot[0].clone()),
                 Ok(complete_snapshot[1].clone()),
@@ -795,7 +708,10 @@ async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_s
             ]),
         ]),
         Duration::from_secs(60),
-        Some((2, Arc::clone(&release_complete))),
+        vec![
+            (3, Arc::clone(&release_refresh)),
+            (4, Arc::clone(&release_complete)),
+        ],
     );
 
     let worker_url = "grpc://partition-60s-degraded:9000";
@@ -843,6 +759,10 @@ async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_s
         series_value(&handle, "smg_kv_event_degraded_ranks", &[&worker_label]),
         Some(1.0)
     );
+    let partial_stats = host.index().chain_stats().expect("chain index stats");
+    assert_eq!(partial_stats.blocks_live, 2);
+    assert_eq!(partial_stats.runs_live, 1);
+    assert_eq!(partial_stats.runs_died, 2);
 
     let worker_id = host.index().worker_id(worker_url).expect("worker interned");
     let mut reference = ReferenceIndexer::new();
@@ -858,6 +778,39 @@ async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_s
         &[pre_partition.clone(), partial_chain.clone()],
     );
 
+    release_refresh.notify_one();
+    wait_for_partition(
+        &host,
+        &engine,
+        "second OutOfRange resync clears degraded state",
+        |h| {
+            h.resync_snapshots()
+                .iter()
+                .filter(|snapshot| snapshot.0 == ResyncReason::OutOfRange)
+                .count()
+                == 2
+        },
+    )
+    .await;
+
+    assert_eq!(host.cursor(0), Some(KvCursor::default()));
+    assert!(!host.is_rank_degraded(0));
+    assert_eq!(host.degraded_ranks(), 0);
+    assert_eq!(
+        series_value(&handle, "smg_kv_event_degraded_ranks", &[&worker_label]),
+        Some(0.0)
+    );
+    assert_eq!(
+        series_value(&handle, "smg_kv_index_blocks", &[&worker_label]),
+        Some(0.0)
+    );
+    assert_eq!(host.index().current_size(), 0);
+    assert_eq!(host.index().entry_count(), 0);
+    let resynced_stats = host.index().chain_stats().expect("chain index stats");
+    assert_eq!(resynced_stats.blocks_live, 0);
+    assert_eq!(resynced_stats.runs_live, 0);
+    assert_eq!(resynced_stats.runs_died, 3);
+
     release_complete.notify_one();
     wait_for_partition(&host, &engine, "complete snapshot and live seq 1007", |h| {
         h.cursor(0).is_some_and(|cursor| cursor.applied == 1007)
@@ -868,21 +821,50 @@ async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_s
     let attempts = engine.attempts();
     let healed_index = assert_partition_backoff_schedule(&attempts, Duration::from_secs(60));
     assert_eq!(healed_index, 17);
-    assert_eq!(attempts.len(), 20);
+    assert_eq!(attempts.len(), 22);
     let (rejected_seq, rejected_at) = attempts[healed_index];
-    let (zero_cursor_seq, zero_cursor_at) = attempts[healed_index + 1];
-    let (refresh_seq, refresh_at) = attempts[healed_index + 2];
+    let (settling_seq, settling_at) = attempts[healed_index + 1];
+    let (partial_seq, partial_at) = attempts[healed_index + 2];
+    let (refresh_rejected_seq, refresh_rejected_at) = attempts[healed_index + 3];
+    let (complete_zero_seq, complete_zero_at) = attempts[healed_index + 4];
     assert_eq!(rejected_seq, 3);
-    assert_eq!(zero_cursor_seq, 0);
+    assert_eq!(settling_seq, 0);
     assert_eq!(
-        zero_cursor_at, rejected_at,
+        settling_at, rejected_at,
         "OutOfRange resync must resubscribe from cursor 0 without sleeping"
     );
-    assert_eq!(refresh_seq, 1000);
+    assert_eq!(partial_seq, 0);
     assert_eq!(
-        refresh_at.saturating_duration_since(zero_cursor_at),
+        partial_at.saturating_duration_since(settling_at),
         RECONNECT_FLOOR,
-        "applied partial snapshot must reset reconnect backoff to initial floor"
+        "post-OutOfRange refusal must back off from initial 100ms floor"
+    );
+    assert_eq!(refresh_rejected_seq, 1000);
+    assert_eq!(
+        refresh_rejected_at.saturating_duration_since(partial_at),
+        RECONNECT_FLOOR,
+        "applied partial snapshot must reset grown 200ms backoff back to 100ms floor"
+    );
+    assert_eq!(complete_zero_seq, 0);
+    assert_eq!(
+        complete_zero_at, refresh_rejected_at,
+        "second OutOfRange resync must retry from cursor 0 without sleeping"
+    );
+    assert_eq!(
+        host.resync_snapshots()
+            .iter()
+            .filter(|snapshot| {
+                **snapshot
+                    == (
+                        ResyncReason::OutOfRange,
+                        0,
+                        0,
+                        Some(KvCursor::default()),
+                        Some(0.0),
+                    )
+            })
+            .count(),
+        2
     );
 
     assert_eq!(host.applied_at(1006), (3, Some(1006), Some(3.0)));
@@ -911,6 +893,7 @@ async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_s
     let stats = host.index().chain_stats().expect("chain index stats");
     assert_eq!(stats.blocks_live, 4);
     assert_eq!(stats.runs_live, 1);
+    assert_eq!(stats.runs_died, 3);
 
     assert_eq!(
         host.cursor(0),
@@ -926,7 +909,35 @@ async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_s
         series_value(&handle, "smg_kv_event_degraded_ranks", &[&worker_label]),
         Some(0.0)
     );
+    assert_eq!(
+        series_value(
+            &handle,
+            "smg_kv_event_resyncs_total",
+            &[&worker_label, "reason=\"out_of_range\""],
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        series_value(
+            &handle,
+            "smg_kv_event_resyncs_total",
+            &[&worker_label, "reason=\"snapshot\""],
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        series_value(
+            &handle,
+            "smg_kv_event_stream_errors_total",
+            &[&worker_label, "error=\"unavailable\""],
+        ),
+        Some(2.0)
+    );
 
     collector.on_worker_removed(worker_url).await;
     assert_eq!(host.index().current_size(), 0);
+    let cleared_stats = host.index().chain_stats().expect("chain index stats");
+    assert_eq!(cleared_stats.blocks_live, 0);
+    assert_eq!(cleared_stats.runs_live, 0);
+    assert_eq!(cleared_stats.runs_died, 4);
 }
