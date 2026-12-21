@@ -87,8 +87,8 @@ struct Cli {
     /// Listeners (gateway, control, replication) that trust x-smg-principal
     /// without verification. Anyone who can reach one can act as any caller
     /// of its scopes. Use only on loopback or behind a mesh that verifies
-    /// callers. Omit listeners with a client CA. On an unlisted listener,
-    /// only Replicate can establish a principal from a verified client certificate
+    /// callers. Omit listeners with a client CA: those identify callers from
+    /// their verified client certificate
     #[arg(
         long,
         value_name = "LISTENER",
@@ -262,8 +262,9 @@ struct Cli {
     runtime_worker_threads: Option<u16>,
 
     /// Deciding threads, from 1 to 256, each behind a queue of 128
-    /// requests, sharded by gateway and request ID (one per model for
-    /// report-sensitive stages). Default: one a CPU, eight at most
+    /// requests, sharded by gateway and request ID (or by model under a
+    /// report-sensitive stage or lease-dependent admission). Default: one
+    /// a CPU, eight at most
     #[arg(long, default_value_t = default_decide_shards(), value_parser = clap::value_parser!(u16).range(1..=256), help_heading = "Runtime")]
     decide_shards: u16,
 

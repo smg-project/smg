@@ -1,8 +1,6 @@
 //! Each waiting ticket reserves a turn on its pools; arrivals take none, and a booking puts the
 //! part on the picked workers before any turn is given back.
 
-#[cfg(feature = "controller")]
-use std::cell::Cell;
 use std::{
     collections::hash_map::{Entry, OccupiedEntry},
     sync::{
@@ -675,11 +673,11 @@ impl Ending {
     }
 }
 
-/// The key a booking is kept under: its request's seed, or the number of
-/// its request's lease. The value says which of the two it is. A host
-/// states a request's seed and a store mints a lease's number, so one
-/// number may be both: a booking kept under the one is never found under
-/// the other.
+/// The key a booking is kept under: its request's seed, the number of its
+/// request's lease, or a controller's transient pending id before filing.
+/// A host states a request's seed and a store mints a lease's number, so
+/// one number may be both: a booking kept under one kind is never found
+/// under another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     Seed(u64),
@@ -689,7 +687,8 @@ pub(crate) enum Key {
 }
 
 #[cfg(feature = "controller")]
-pub(crate) struct PendingBooking(Option<u64>);
+#[must_use = "the pending-booking scope ends when this guard drops"]
+pub(crate) struct PendingBooking(Option<(usize, u64, u64)>);
 
 #[cfg(feature = "controller")]
 impl Drop for PendingBooking {
@@ -703,29 +702,29 @@ static NEXT_PENDING: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(feature = "controller")]
 thread_local! {
-    static PENDING_BOOKING: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
-#[cfg(feature = "controller")]
-pub(crate) fn pending_booking() -> PendingBooking {
-    PendingBooking(PENDING_BOOKING.replace(Some(0)))
+    static PENDING_BOOKING: std::cell::Cell<Option<(usize, u64, u64)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[inline(always)]
-fn booking_key(key: Key, allocate: bool) -> Key {
+fn booking_key(owner: usize, key: Key, allocate: bool, consume: bool) -> Key {
     #[cfg(feature = "controller")]
-    if matches!(key, Key::Seed(_)) {
-        return match PENDING_BOOKING.get() {
-            None => key,
-            Some(0) if allocate => {
-                let id = NEXT_PENDING.fetch_add(1, Relaxed);
-                PENDING_BOOKING.set(Some(id));
-                Key::Pending(id)
+    if let (Key::Seed(seed), Some((active, id, kept))) = (key, PENDING_BOOKING.get()) {
+        if active == owner {
+            if allocate && id == 0 {
+                let next = NEXT_PENDING.fetch_add(1, Relaxed);
+                PENDING_BOOKING.set(Some((owner, next, seed)));
+                return Key::Pending(next);
             }
-            Some(id) => Key::Pending(id),
-        };
+            if !allocate && id != 0 && kept == seed {
+                if consume {
+                    PENDING_BOOKING.set(None);
+                }
+                return Key::Pending(id);
+            }
+        }
     }
-    let _ = allocate;
+    let _ = (owner, allocate, consume);
     key
 }
 
@@ -905,6 +904,16 @@ impl Bookings {
 }
 
 impl Admitted {
+    /// Scopes one controller decision on `self`, from booking through filing.
+    /// Only the first `Key::Seed` booked on `self` remaps to `Key::Pending` until
+    /// `rekey` or `unbook` consumes it; other `Admitted` instances stay on `Key::Seed`.
+    #[cfg(feature = "controller")]
+    #[must_use = "bind to a named guard spanning decision through filing"]
+    pub(crate) fn pending_booking(&self) -> PendingBooking {
+        let owner = std::ptr::from_ref(self).addr();
+        PendingBooking(PENDING_BOOKING.replace(Some((owner, 0, 0))))
+    }
+
     #[inline(always)]
     pub(crate) const fn holds(&self) -> bool {
         self.keeps
@@ -971,7 +980,7 @@ impl Admitted {
         pools: u8,
         picked: &Target,
     ) -> bool {
-        let key = booking_key(key, true);
+        let key = booking_key(std::ptr::from_ref(self).addr(), key, true, false);
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -1071,7 +1080,7 @@ impl Admitted {
     /// takes it at its send, which ends the part ([`Self::unbook`]), as
     /// its release does. Its prefill's end leaves it ([`Bookings::left`]).
     pub(crate) fn books_to_send(&self, key: Key) {
-        let key = booking_key(key, false);
+        let key = booking_key(std::ptr::from_ref(self).addr(), key, false, false);
         if let Some(booking) = self.bookings.of(key).lock().booked.get_mut(&key) {
             booking.to_send = true;
         }
@@ -1083,13 +1092,19 @@ impl Admitted {
     /// another document's engine, or a request that booked none. What
     /// the limits charged the request stands until its own end.
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
-        self.bookings().unbook(booking_key(key, false), pools);
+        let key = booking_key(std::ptr::from_ref(self).addr(), key, false, true);
+        self.bookings().unbook(key, pools);
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn rekey(&self, seed: u64, lease: u64) {
-        self.bookings()
-            .rekey(booking_key(Key::Seed(seed), false), lease);
+        let from = booking_key(
+            std::ptr::from_ref(self).addr(),
+            Key::Seed(seed),
+            false,
+            true,
+        );
+        self.bookings().rekey(from, lease);
     }
 
     /// Unwind-safe rollback of a newly recorded booking in `Booking::keep` /
@@ -1097,7 +1112,7 @@ impl Admitted {
     /// Releases local tallies and removes the map entry without calling
     /// `Worker::load()`, avoiding double-panics during unwind.
     pub(crate) fn rollback_unbook(&self, key: Key, pools: u8) {
-        let key = booking_key(key, false);
+        let key = booking_key(std::ptr::from_ref(self).addr(), key, false, false);
         let mut kept = self.bookings.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return;
@@ -1146,17 +1161,15 @@ impl Bookings {
         }
     }
 
-    /// Moves the booking kept under the seed `seed` to the number `lease`
-    /// of its request's lease. A controller keeps a request's booking
-    /// under its seed at the decision ([`Admitted::record`]). From the filing
-    /// on it keeps it under the lease's number: the words the file tells
-    /// of that lease end it there ([`Self::unbook`]). Nothing moves where
-    /// no booking stands under the seed.
+    /// Moves the booking kept under `from` to `Key::Lease(lease)`. A
+    /// controller keeps a decision's booking under a transient pending key
+    /// (or its seed) until filing ([`Admitted::record`], [`Admitted::pending_booking`]),
+    /// then under the lease's number so lifecycle words end it ([`Self::unbook`]).
+    /// Nothing moves where no booking stands under `from`.
     ///
-    /// Another request's seed that reads as the lease's number is another
-    /// key ([`Key`]). Its booking stands where it stood, and the words of
-    /// that lease never reach it. A lease whose own number keeps a booking
-    /// already takes no second: the moved one ends at once.
+    /// A seed or pending key whose number matches the lease's number is another
+    /// [`Key`] variant, so its booking is untouched. A lease whose number keeps
+    /// a booking already takes no second: the moved one ends at once.
     #[cfg(feature = "controller")]
     fn rekey(&self, from: Key, lease: u64) {
         let to = Key::Lease(lease);
@@ -1305,7 +1318,7 @@ impl Admitted {
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
     ) -> (bool, bool) {
-        let key = booking_key(key, true);
+        let key = booking_key(std::ptr::from_ref(self).addr(), key, true, false);
         let mut kept = self.bookings.of(key).lock();
         let booked = kept.record(key, || self.put_on(load_limits, part, pools, picked));
         let stored = if charged.any() {
@@ -1390,7 +1403,8 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     pub(crate) fn give_up_key(&self, key: Key, now: impl FnOnce() -> u64) {
-        if let Some(charged) = self.given_up_under(booking_key(key, false)) {
+        let key = booking_key(std::ptr::from_ref(self).addr(), key, false, false);
+        if let Some(charged) = self.given_up_under(key) {
             self.untrued(charged, now);
         }
     }
@@ -1539,6 +1553,10 @@ impl Admitted {
         let guard = make_guard();
         let reopened = target.is_some_and(|worker| self.judge_in_flight(worker, None));
         (guard, None, reopened)
+    }
+
+    pub(crate) fn judge_in_flight_for(&self, worker: (WorkerId, u16)) -> bool {
+        self.judge_in_flight(worker, None)
     }
 
     /// Returns whether any stale-cross revalidation cleared an overload mark and owed a wake.

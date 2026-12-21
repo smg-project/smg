@@ -27,7 +27,7 @@ use tonic::service::Routes;
 use crate::{
     engine_link::EngineLink,
     health_probe,
-    kv_events::{self, record_with_queue, RankLoads},
+    kv_events::{self, record_with_queue, RankLoads, Sample},
     metrics::{Identity, ServicerMetrics},
     proto_json,
     servicer::{self, Shared, WireState},
@@ -226,10 +226,10 @@ impl RankLoads for State {
     fn rank_load_with_status(
         &self,
         dp_rank: Option<i32>,
-    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
+    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, Sample)> {
         let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
         Some((
-            record_with_queue(&load, load.num_waiting_uncached_tokens),
+            record_with_queue(&load, load.num_waiting_uncached_tokens, reported),
             reported,
         ))
     }

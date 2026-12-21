@@ -144,7 +144,9 @@ macro_rules! realtime_session_optional_fields {
             }
         }
 
-        // Compile-time exhaustiveness guard for RealtimeSessionCreateRequest fields.
+        // Compile-time exhaustiveness guard for RealtimeSessionCreateRequest fields;
+        // wire names live in RealtimeSessionField/RealtimeKeySeed, and heap-owning defaults
+        // (such as output_modalities via audio()) are written after parsing when absent.
         const _: fn(&RealtimeSessionCreateRequest) = |req| {
             let RealtimeSessionCreateRequest {
                 r#type: _,
@@ -153,19 +155,24 @@ macro_rules! realtime_session_optional_fields {
             } = req;
         };
 
+        /// No slot owns heap data, so `write_fresh_field` never leaks.
+        #[inline(always)]
+        fn wire_default_realtime_session() -> RealtimeSessionCreateRequest {
+            RealtimeSessionCreateRequest {
+                r#type: RealtimeSessionType::Realtime,
+                model: None,
+                $( $field: None, )*
+            }
+        }
+
         #[cold]
         #[inline(never)]
         fn finish_realtime_session_with_optional_fields<'de, A: de::MapAccess<'de>>(
             mut field: RealtimeSessionField,
             mut map: A,
+            req: &mut RealtimeSessionCreateRequest,
             mut seen: u16,
-            model: Option<String>,
-        ) -> Result<RealtimeSessionCreateRequest, A::Error> {
-            let mut req = RealtimeSessionCreateRequest {
-                r#type: RealtimeSessionType::Realtime,
-                model,
-                $( $field: None, )*
-            };
+        ) -> Result<(), A::Error> {
             seen |= field.bit();
 
             loop {
@@ -191,7 +198,7 @@ macro_rules! realtime_session_optional_fields {
                         if seen & RealtimeSessionField::OutputModalities.bit() == 0 {
                             write_fresh_field(&mut req.output_modalities, audio());
                         }
-                        return Ok(req);
+                        return Ok(());
                     };
                     match next {
                         Some(known) => {
@@ -262,6 +269,11 @@ impl<'de, const FAST: bool> Visitor<'de> for RealtimeKeySeed<FAST> {
         self.visit_str(value)
     }
 
+    #[inline(always)]
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        self.visit_str(&value)
+    }
+
     #[cold]
     fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
         Ok(std::str::from_utf8(value)
@@ -272,10 +284,10 @@ impl<'de, const FAST: bool> Visitor<'de> for RealtimeKeySeed<FAST> {
 
 impl<'de> Deserialize<'de> for RealtimeSessionCreateRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RealtimeSessionCreateRequestVisitor;
+        struct RealtimeSessionCreateRequestVisitor<'a>(&'a mut RealtimeSessionCreateRequest);
 
-        impl<'de> Visitor<'de> for RealtimeSessionCreateRequestVisitor {
-            type Value = RealtimeSessionCreateRequest;
+        impl<'de> Visitor<'de> for RealtimeSessionCreateRequestVisitor<'_> {
+            type Value = ();
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("struct RealtimeSessionCreateRequest")
@@ -283,7 +295,7 @@ impl<'de> Deserialize<'de> for RealtimeSessionCreateRequest {
 
             #[cold]
             #[inline(never)]
-            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
                 const EXPECTING: &str = "struct RealtimeSessionCreateRequest with 12 elements";
                 macro_rules! next_req {
                     ($idx:expr) => {
@@ -291,26 +303,29 @@ impl<'de> Deserialize<'de> for RealtimeSessionCreateRequest {
                             .ok_or_else(|| de::Error::invalid_length($idx, &EXPECTING))?
                     };
                 }
-                Ok(RealtimeSessionCreateRequest {
-                    r#type: next_req!(0),
-                    audio: next_req!(1),
-                    include: next_req!(2),
-                    instructions: next_req!(3),
-                    max_output_tokens: next_req!(4),
-                    model: next_req!(5),
-                    output_modalities: seq.next_element()?.unwrap_or_else(audio),
-                    prompt: next_req!(7),
-                    tool_choice: next_req!(8),
-                    tools: next_req!(9),
-                    tracing: next_req!(10),
-                    truncation: next_req!(11),
-                })
+                let req = self.0;
+                req.r#type = next_req!(0);
+                write_fresh_field(&mut req.audio, next_req!(1));
+                write_fresh_field(&mut req.include, next_req!(2));
+                write_fresh_field(&mut req.instructions, next_req!(3));
+                write_fresh_field(&mut req.max_output_tokens, next_req!(4));
+                write_fresh_field(&mut req.model, next_req!(5));
+                write_fresh_field(
+                    &mut req.output_modalities,
+                    seq.next_element()?.unwrap_or_else(audio),
+                );
+                write_fresh_field(&mut req.prompt, next_req!(7));
+                write_fresh_field(&mut req.tool_choice, next_req!(8));
+                write_fresh_field(&mut req.tools, next_req!(9));
+                write_fresh_field(&mut req.tracing, next_req!(10));
+                write_fresh_field(&mut req.truncation, next_req!(11));
+                Ok(())
             }
 
-            #[inline(never)]
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            #[inline]
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let req = self.0;
                 let mut seen: u16 = 0;
-                let mut model: Option<String> = None;
 
                 while let Some(field) = map.next_key_seed(RealtimeKeySeed::<true>)? {
                     match field {
@@ -325,12 +340,12 @@ impl<'de> Deserialize<'de> for RealtimeSessionCreateRequest {
                             if seen & RealtimeSessionField::Model.bit() != 0 {
                                 return Err(de::Error::duplicate_field("model"));
                             }
-                            write_fresh_field(&mut model, map.next_value()?);
+                            write_fresh_field(&mut req.model, map.next_value()?);
                             seen |= RealtimeSessionField::Model.bit();
                         }
                         Some(optional) => {
                             return finish_realtime_session_with_optional_fields(
-                                optional, map, seen, model,
+                                optional, map, req, seen,
                             );
                         }
                         None => {
@@ -343,34 +358,27 @@ impl<'de> Deserialize<'de> for RealtimeSessionCreateRequest {
                     return Err(de::Error::missing_field("type"));
                 }
 
-                let output_modalities = audio();
-                Ok(RealtimeSessionCreateRequest {
-                    r#type: RealtimeSessionType::Realtime,
-                    audio: None,
-                    include: None,
-                    instructions: None,
-                    max_output_tokens: None,
-                    model,
-                    output_modalities,
-                    prompt: None,
-                    tool_choice: None,
-                    tools: None,
-                    tracing: None,
-                    truncation: None,
-                })
+                write_fresh_field(&mut req.output_modalities, audio());
+                Ok(())
             }
         }
 
-        deserializer.deserialize_struct(
-            "RealtimeSessionCreateRequest",
-            RealtimeSessionField::FIELDS,
-            RealtimeSessionCreateRequestVisitor,
-        )
+        let mut out: Result<Self, D::Error> = Ok(wire_default_realtime_session());
+        if let Ok(req) = &mut out {
+            if let Err(err) = deserializer.deserialize_struct(
+                "RealtimeSessionCreateRequest",
+                RealtimeSessionField::FIELDS,
+                RealtimeSessionCreateRequestVisitor(req),
+            ) {
+                out = Err(err);
+            }
+        }
+        out
     }
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RealtimeSessionCreateResponse {
     pub client_secret: RealtimeSessionClientSecret,
     #[serde(rename = "type")]
@@ -417,7 +425,7 @@ fn validate_transcription_session_create_request(
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RealtimeTranscriptionSessionCreateResponse {
     pub id: String,
     pub object: String,
@@ -722,10 +730,250 @@ fn validate_client_secret_create_request(
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RealtimeSessionClientSecret {
     pub expires_at: i64,
     pub value: Redacted,
+}
+
+// Direct `Serialize` impls for Realtime session response types: per-slot wrappers
+// inline hot fields while keeping optional sub-structs out-of-line, preserving
+// exact JSON output and serde data-model events (`serialize_some` / `skip_field`).
+mod response_ser {
+    use serde::{
+        ser::{SerializeSeq, SerializeStruct},
+        Serialize, Serializer,
+    };
+
+    use super::{
+        RealtimeSessionClientSecret, RealtimeSessionCreateResponse,
+        RealtimeTranscriptionSessionCreateResponse,
+    };
+
+    struct Slot<const S: u8, T>(T);
+
+    impl<const S: u8, T: Serialize> Serialize for Slot<S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            self.0.serialize(s)
+        }
+    }
+
+    struct Slice<'a, const S: u8, T>(&'a [T]);
+
+    impl<const S: u8, T: Serialize> Serialize for Slice<'_, S, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            if self.0.is_empty() {
+                s.serialize_seq(Some(0))?.end()
+            } else {
+                let mut seq = s.serialize_seq(Some(self.0.len()))?;
+                for item in self.0 {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+        }
+    }
+
+    macro_rules! ser_opt {
+        ($s:ident, $k:literal, $opt:expr, $wrap:expr) => {
+            if let Some(v) = $opt {
+                $s.serialize_field($k, &Some($wrap(v)))?;
+            } else {
+                $s.skip_field($k)?;
+            }
+        };
+    }
+
+    struct ClientSecretSlot<'a, const E: u8, const V: u8>(&'a RealtimeSessionClientSecret);
+
+    impl<const E: u8, const V: u8> Serialize for ClientSecretSlot<'_, E, V> {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let RealtimeSessionClientSecret { expires_at, value } = self.0;
+            let mut s = serializer.serialize_struct("RealtimeSessionClientSecret", 2)?;
+            s.serialize_field("expires_at", &Slot::<E, _>(*expires_at))?;
+            s.serialize_field("value", &Slot::<V, _>(value))?;
+            s.end()
+        }
+    }
+
+    impl Serialize for RealtimeSessionClientSecret {
+        #[inline]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            ClientSecretSlot::<0, 1>(self).serialize(serializer)
+        }
+    }
+
+    #[inline(never)]
+    fn serialize_realtime_response_full<S: Serializer>(
+        resp: &RealtimeSessionCreateResponse,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let RealtimeSessionCreateResponse {
+            client_secret,
+            r#type,
+            audio,
+            include,
+            instructions,
+            max_output_tokens,
+            model,
+            output_modalities,
+            prompt,
+            tool_choice,
+            tools,
+            tracing,
+            truncation,
+        } = resp;
+        let len = 2
+            + usize::from(audio.is_some())
+            + usize::from(include.is_some())
+            + usize::from(instructions.is_some())
+            + usize::from(max_output_tokens.is_some())
+            + usize::from(model.is_some())
+            + usize::from(output_modalities.is_some())
+            + usize::from(prompt.is_some())
+            + usize::from(tool_choice.is_some())
+            + usize::from(tools.is_some())
+            + usize::from(tracing.is_some())
+            + usize::from(truncation.is_some());
+        let mut s = serializer.serialize_struct("RealtimeSessionCreateResponse", len)?;
+        s.serialize_field(
+            "client_secret",
+            &Slot::<6, _>(ClientSecretSlot::<29, 30>(client_secret)),
+        )?;
+        s.serialize_field("type", &Slot::<7, _>(r#type))?;
+        ser_opt!(s, "audio", audio, Slot::<8, _>);
+        ser_opt!(s, "include", include.as_deref(), Slice::<9, _>);
+        ser_opt!(s, "instructions", instructions.as_deref(), Slot::<10, _>);
+        ser_opt!(s, "max_output_tokens", max_output_tokens, Slot::<11, _>);
+        ser_opt!(s, "model", model.as_deref(), Slot::<12, _>);
+        ser_opt!(
+            s,
+            "output_modalities",
+            output_modalities.as_deref(),
+            Slice::<13, _>
+        );
+        ser_opt!(s, "prompt", prompt, Slot::<14, _>);
+        ser_opt!(s, "tool_choice", tool_choice, Slot::<15, _>);
+        ser_opt!(s, "tools", tools.as_deref(), Slice::<16, _>);
+        ser_opt!(s, "tracing", tracing, Slot::<17, _>);
+        ser_opt!(s, "truncation", truncation, Slot::<18, _>);
+        s.end()
+    }
+
+    impl Serialize for RealtimeSessionCreateResponse {
+        #[inline]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let Self {
+                client_secret,
+                r#type,
+                audio,
+                include,
+                instructions,
+                max_output_tokens,
+                model,
+                output_modalities,
+                prompt,
+                tool_choice,
+                tools,
+                tracing,
+                truncation,
+            } = self;
+            if audio.is_some()
+                || include.is_some()
+                || instructions.is_some()
+                || max_output_tokens.is_some()
+                || prompt.is_some()
+                || tool_choice.is_some()
+                || tools.is_some()
+                || tracing.is_some()
+                || truncation.is_some()
+            {
+                return serialize_realtime_response_full(self, serializer);
+            }
+            let len = 2 + usize::from(model.is_some()) + usize::from(output_modalities.is_some());
+            let mut s = serializer.serialize_struct("RealtimeSessionCreateResponse", len)?;
+            s.serialize_field(
+                "client_secret",
+                &Slot::<2, _>(ClientSecretSlot::<31, 32>(client_secret)),
+            )?;
+            s.serialize_field("type", &Slot::<3, _>(r#type))?;
+            s.skip_field("audio")?;
+            s.skip_field("include")?;
+            s.skip_field("instructions")?;
+            s.skip_field("max_output_tokens")?;
+            ser_opt!(s, "model", model.as_deref(), Slot::<4, _>);
+            ser_opt!(
+                s,
+                "output_modalities",
+                output_modalities.as_deref(),
+                Slice::<5, _>
+            );
+            s.skip_field("prompt")?;
+            s.skip_field("tool_choice")?;
+            s.skip_field("tools")?;
+            s.skip_field("tracing")?;
+            s.skip_field("truncation")?;
+            s.end()
+        }
+    }
+
+    #[inline(never)]
+    fn serialize_transcription_response_full<S: Serializer>(
+        resp: &RealtimeTranscriptionSessionCreateResponse,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let RealtimeTranscriptionSessionCreateResponse {
+            id,
+            object,
+            r#type,
+            audio,
+            expires_at,
+            include,
+        } = resp;
+        let len = 3
+            + usize::from(audio.is_some())
+            + usize::from(expires_at.is_some())
+            + usize::from(include.is_some());
+        let mut s =
+            serializer.serialize_struct("RealtimeTranscriptionSessionCreateResponse", len)?;
+        s.serialize_field("id", &Slot::<19, _>(id.as_str()))?;
+        s.serialize_field("object", &Slot::<20, _>(object.as_str()))?;
+        s.serialize_field("type", &Slot::<21, _>(r#type))?;
+        ser_opt!(s, "audio", audio, Slot::<22, _>);
+        ser_opt!(s, "expires_at", *expires_at, Slot::<23, _>);
+        ser_opt!(s, "include", include.as_deref(), Slice::<24, _>);
+        s.end()
+    }
+
+    impl Serialize for RealtimeTranscriptionSessionCreateResponse {
+        #[inline(never)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let Self {
+                id,
+                object,
+                r#type,
+                audio,
+                expires_at,
+                include,
+            } = self;
+            if audio.is_some() || include.is_some() {
+                return serialize_transcription_response_full(self, serializer);
+            }
+            let len = 3 + usize::from(expires_at.is_some());
+            let mut s =
+                serializer.serialize_struct("RealtimeTranscriptionSessionCreateResponse", len)?;
+            s.serialize_field("id", &Slot::<25, _>(id.as_str()))?;
+            s.serialize_field("object", &Slot::<26, _>(object.as_str()))?;
+            s.serialize_field("type", &Slot::<27, _>(r#type))?;
+            s.skip_field("audio")?;
+            ser_opt!(s, "expires_at", *expires_at, Slot::<28, _>);
+            s.skip_field("include")?;
+            s.end()
+        }
+    }
 }
 
 #[serde_with::skip_serializing_none]
@@ -964,6 +1212,111 @@ mod tests {
                 !s.trim().is_empty(),
                 "byte=0x{b:02x}"
             );
+        }
+    }
+
+    #[test]
+    fn deserialize_in_place_seed_matches_derived_oracle_on_wire_value_and_errors() {
+        #[derive(Debug, Deserialize, Serialize)]
+        enum DerivedSessionType {
+            #[serde(rename = "realtime")]
+            Realtime,
+        }
+
+        #[serde_with::skip_serializing_none]
+        #[derive(Debug, Deserialize, Serialize)]
+        struct DerivedRequest {
+            #[serde(rename = "type")]
+            r#type: DerivedSessionType,
+            audio: Option<RealtimeAudioConfig>,
+            include: Option<Vec<RealtimeIncludeOption>>,
+            instructions: Option<String>,
+            max_output_tokens: Option<MaxOutputTokens>,
+            model: Option<String>,
+            #[serde(default = "audio")]
+            output_modalities: Option<Vec<OutputModality>>,
+            prompt: Option<ResponsePrompt>,
+            tool_choice: Option<RealtimeToolChoiceConfig>,
+            tools: Option<RealtimeToolsConfig>,
+            tracing: Option<RealtimeTracingConfig>,
+            truncation: Option<RealtimeTruncation>,
+        }
+
+        let valid_cases = [
+            r#"{"type":"realtime","model":"m"}"#,
+            r#"{"model":"m","type":"realtime"}"#,
+            r#"{"type":{"realtime":null},"model":"m"}"#,
+            r#"{"type":"realtime"}"#,
+            r#"{"type":"realtime","model":null}"#,
+            r#"{"extra":1,"type":"realtime","model":"m","extra2":{"k":[1,true,null]}}"#,
+            r#"{"type":"realtime","model":"m","output_modalities":null}"#,
+            r#"{"type":"realtime","model":"m","output_modalities":["text"]}"#,
+            r#"{"instructions":"hi","audio":null,"include":null,"max_output_tokens":null,"prompt":null,"tool_choice":null,"tools":null,"tracing":null,"truncation":null,"type":"realtime","model":"m"}"#,
+            r#"{"instructions":"Be concise.","output_modalities":["text","audio"],"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}},"output":{"voice":"alloy","speed":1.1}},"include":["item.input_audio_transcription.logprobs"],"max_output_tokens":512,"prompt":{"id":"p1","version":"1"},"tool_choice":"auto","tools":{"type":"function","name":"weather","description":"d","parameters":{"type":"object"}},"tracing":"auto","truncation":"disabled","type":"realtime","model":"gpt-4o-realtime","ignored":true}"#,
+            r#"["realtime",null,null,"hi",128,"m",["text"],null,"auto",null,"auto","auto"]"#,
+            r#"["realtime",null,null,"hi",128,"m",null,null,"auto",null,"auto","auto"]"#,
+        ];
+
+        for raw in valid_cases {
+            let actual: RealtimeSessionCreateRequest = serde_json::from_str(raw).unwrap();
+            let expected: DerivedRequest = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                serde_json::to_value(&actual).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "str parity mismatch for {raw}"
+            );
+
+            let val: Value = serde_json::from_str(raw).unwrap();
+            let actual_val: RealtimeSessionCreateRequest =
+                serde_json::from_value(val.clone()).unwrap();
+            let expected_val: DerivedRequest = serde_json::from_value(val).unwrap();
+            assert_eq!(
+                serde_json::to_value(&actual_val).unwrap(),
+                serde_json::to_value(&expected_val).unwrap(),
+                "value parity mismatch for {raw}"
+            );
+        }
+
+        let error_cases = [
+            r#"{"model":"m"}"#,
+            r#"{"instructions":"a","model":"m"}"#,
+            r#"{"type":"other","model":"m"}"#,
+            r#"{"type":123,"model":"m"}"#,
+            r#"{"type":null,"model":"m"}"#,
+            r#"{"type":{},"model":"m"}"#,
+            r#"{"type":"realtime","model":123}"#,
+            r#"{"type":"realtime","type":"realtime","model":"m"}"#,
+            r#"{"type":"realtime","model":"a","model":"b"}"#,
+            r#"{"type":"realtime","instructions":"a","type":"realtime"}"#,
+            r#"{"type":"realtime","model":"m","instructions":"a","instructions":"b"}"#,
+            r#"["realtime",null,null,"hi",128,"m"]"#,
+            "123",
+            r#""realtime""#,
+            "null",
+        ];
+
+        for raw in error_cases {
+            let actual_err = serde_json::from_str::<RealtimeSessionCreateRequest>(raw).unwrap_err();
+            let expected_err = serde_json::from_str::<DerivedRequest>(raw).unwrap_err();
+            assert_eq!(
+                actual_err.classify(),
+                expected_err.classify(),
+                "error category mismatch for {raw}: actual={actual_err}, expected={expected_err}"
+            );
+        }
+
+        for raw in [r#""realtime""#, r#"{"realtime":null}"#] {
+            let a: RealtimeSessionType = serde_json::from_str(raw).unwrap();
+            let e: DerivedSessionType = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                serde_json::to_value(&a).unwrap(),
+                serde_json::to_value(&e).unwrap()
+            );
+        }
+        for raw in [r#""other""#, "0", "null", "{}", "[]"] {
+            let a = serde_json::from_str::<RealtimeSessionType>(raw).unwrap_err();
+            let e = serde_json::from_str::<DerivedSessionType>(raw).unwrap_err();
+            assert_eq!(a.classify(), e.classify(), "type err mismatch for {raw}");
         }
     }
 }

@@ -438,3 +438,151 @@ async fn a_throughput_in_its_window_is_read_again_every_load_tick() {
         "nothing in motion: the heartbeat is the only read"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_records_include_queue_wait_in_age_ms() {
+    let mut r0 = record(1, 0);
+    r0.age_ms = 10;
+    let mut r1 = record(2, 0);
+    r1.age_ms = 25;
+    let ranks = Ranks::new(vec![Some(r0), Some(r1)]);
+    let mut stream = ranks.stream(cadence());
+
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(first.load.as_ref().expect("rank 0 load").age_ms, 10);
+
+    tokio::time::advance(Duration::from_millis(150)).await;
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    assert_eq!(
+        second.load.as_ref().expect("rank 1 load").age_ms,
+        175,
+        "queued rank 1 record must include 150ms queue wait"
+    );
+}
+
+#[tokio::test]
+async fn buffered_rank_age_excludes_earlier_rank_read_time() {
+    struct SlowRank0;
+    impl RankedLoads for SlowRank0 {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.extend_from_slice(&[0, 1]);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            if rank == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let mut load = record(u32::try_from(rank).ok()? + 1, 0);
+            load.age_ms = if rank == 0 { 10 } else { 25 };
+            Some(load)
+        }
+    }
+
+    let mut stream = load_records(Arc::new(SlowRank0), None, cadence());
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = first.load.as_ref().expect("rank 0 load").age_ms;
+    assert!(
+        (10..50).contains(&first_age),
+        "rank 0 age should stay near 10ms (got {first_age})"
+    );
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let age_ms = second.load.as_ref().expect("rank 1 load").age_ms;
+    assert!(
+        age_ms < 75,
+        "rank 1 age_ms must not include rank 0's 100ms read delay (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn first_record_includes_post_measurement_delay_in_age_ms() {
+    struct SlowRank1;
+    impl RankedLoads for SlowRank1 {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.extend_from_slice(&[0, 1]);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            if rank == 1 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            let mut load = record(u32::try_from(rank).ok()? + 1, 0);
+            load.age_ms = if rank == 0 { 10 } else { 25 };
+            Some(load)
+        }
+    }
+
+    let mut stream = load_records(Arc::new(SlowRank1), None, cadence());
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let age_ms = first.load.as_ref().expect("rank 0 load").age_ms;
+    assert!(
+        age_ms >= 110,
+        "rank 0 first record must include delay after its measurement (got {age_ms})"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn record_construction_delay_after_measurement_is_included_in_age_ms() {
+    struct MeasuredEarlier;
+    impl RankedLoads for MeasuredEarlier {
+        fn rank_ids(&self, ranks: &mut Vec<i32>) {
+            ranks.extend_from_slice(&[0, 1, 2]);
+        }
+
+        fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
+            let mut load = record(u32::try_from(rank).ok()?, 0);
+            load.age_ms = match rank {
+                0 => 10,
+                1 => 25,
+                _ => 0,
+            };
+            Some(load)
+        }
+
+        fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+            let measured_at = (rank != 2).then(|| Instant::now() - Duration::from_millis(120));
+            self.rank_record(rank).map(|record| LoadSample {
+                record,
+                sampled_at: None,
+                measured_at,
+            })
+        }
+    }
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let mut stream = load_records(Arc::new(MeasuredEarlier), None, cadence());
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(
+        first.load.as_ref().expect("rank 0 load").age_ms,
+        130,
+        "first record must include 120ms construction delay after measurement"
+    );
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    assert_eq!(
+        second.load.as_ref().expect("rank 1 load").age_ms,
+        195,
+        "buffered record must include 120ms construction delay plus 50ms queue wait"
+    );
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let placeholder = read(&mut stream).await;
+    assert_eq!(placeholder.dp_rank, Some(2));
+    assert_eq!(
+        placeholder
+            .load
+            .as_ref()
+            .expect("rank 2 placeholder")
+            .age_ms,
+        0,
+        "unreported placeholder without measured_at stays at age_ms=0"
+    );
+}

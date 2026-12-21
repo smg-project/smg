@@ -4,6 +4,8 @@
 //! a restore the workers', health's and loads' tables in that order; no path holding one of these
 //! then locks a turn.
 
+#[cfg(feature = "controller")]
+use std::{collections::hash_map::Entry as MapEntry, sync::atomic::Ordering::Acquire};
 use std::{
     fmt,
     ops::{Deref, DerefMut},
@@ -20,6 +22,8 @@ use std::{
 
 use arc_swap::Guard;
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
+#[cfg(feature = "controller")]
+use rustc_hash::FxHashMap;
 
 use super::{takes_dispatch, Key, Leases, MemoryStore};
 #[cfg(feature = "controller")]
@@ -51,9 +55,72 @@ enum Entry {
     Said(Said),
     #[cfg(feature = "controller")]
     TakenBack(super::DecodeIssue, lease::ReleaseReason),
+    #[cfg(feature = "controller")]
+    AbandonWaiting,
 }
 
 const _: () = assert!(size_of::<Entry>() == size_of::<Said>());
+
+#[cfg(feature = "controller")]
+#[derive(Default)]
+pub(super) struct Waiting {
+    count: AtomicUsize,
+    primary: Mutex<FxHashMap<(GatewayId, u64), (LeaseId, bool)>>,
+    extra: Mutex<Vec<((GatewayId, u64), LeaseId)>>,
+}
+
+#[cfg(feature = "controller")]
+impl Waiting {
+    pub(super) fn insert(&self, key: (GatewayId, u64), lease: LeaseId) {
+        let mut primary = self.primary.lock();
+        let added = match primary.entry(key) {
+            MapEntry::Vacant(slot) => {
+                slot.insert((lease, false));
+                true
+            }
+            MapEntry::Occupied(slot) if slot.get().0 == lease => false,
+            MapEntry::Occupied(_) => {
+                let mut extra = self.extra.lock();
+                let seen = extra.contains(&(key, lease));
+                if !seen {
+                    extra.push((key, lease));
+                }
+                !seen
+            }
+        };
+        self.count.fetch_add(usize::from(added), Release);
+    }
+
+    pub(super) fn remove(&self, key: (GatewayId, u64), lease: LeaseId) {
+        if self.count.load(Relaxed) == 0 {
+            return;
+        }
+        let (mut primary, mut extra) = (self.primary.lock(), self.extra.lock());
+        let removed = if primary.get(&key).is_some_and(|&(id, _)| id == lease) {
+            match extra.iter().position(|&(k, _)| k == key) {
+                Some(at) => primary.insert(key, (extra.swap_remove(at).1, false)),
+                None => primary.remove(&key),
+            };
+            true
+        } else {
+            let pos = extra.iter().position(|&item| item == (key, lease));
+            pos.map(|at| extra.swap_remove(at)).is_some()
+        };
+        self.count.fetch_sub(usize::from(removed), Release);
+    }
+
+    pub(super) fn find(&self, key: (GatewayId, u64)) -> Option<LeaseId> {
+        (self.count.load(Acquire) != 0)
+            .then(|| self.primary.lock().get(&key).map(|&(id, _)| id))
+            .flatten()
+    }
+
+    fn set_queued(&self, key: (GatewayId, u64), lease: LeaseId, queued: bool) -> Option<bool> {
+        let mut primary = self.primary.lock();
+        let slot = primary.get_mut(&key).filter(|(id, _)| *id == lease)?;
+        Some(std::mem::replace(&mut slot.1, queued) != queued)
+    }
+}
 
 type Handed = (GatewayId, LeaseId, Entry);
 
@@ -124,6 +191,8 @@ pub(super) struct Behind {
 pub(super) struct File {
     turn: Mutex<Behind>,
     next_due: Arc<super::NextDue>,
+    #[cfg(feature = "controller")]
+    pub(super) waiting: Option<Arc<Waiting>>,
     shown: Shown,
     working: Working,
     progress: Progress,
@@ -139,6 +208,8 @@ impl File {
         Self {
             turn: Mutex::new(Behind { leases, ring }),
             next_due,
+            #[cfg(feature = "controller")]
+            waiting: None,
             shown: Shown {
                 hands,
                 watched: AtomicBool::new(false),
@@ -440,9 +511,19 @@ impl Files {
             DecisionSlot::COUNT
         );
         let names = 0..=u8::MAX;
-        let files = names
+        let files: Box<[File]> = names
             .take(deciders.max(1))
-            .map(|number| File::new(leases(), Some(DecisionSlot::new(number))))
+            .map(|number| {
+                let mut file = File::new(leases(), Some(DecisionSlot::new(number)));
+                #[cfg(feature = "controller")]
+                if deciders > 1 {
+                    let waiting = Arc::new(Waiting::default());
+                    file.turn.get_mut().leases.waiting = Some(Arc::clone(&waiting));
+                    file.waiting = Some(waiting);
+                }
+                let _ = &mut file;
+                file
+            })
             .collect();
         Self {
             files,
@@ -627,7 +708,7 @@ impl MemoryStore {
             }
             if file.may_act() {
                 if let Some(mut turn) = file.try_take().filter(|_| !reached(limit)) {
-                    self.apply_frames(at, &mut turn, |taken| taken >= limit);
+                    self.apply_frames(at, &mut turn, |taken| taken >= limit, None);
                 }
             }
             through &= reached(capture());
@@ -693,22 +774,25 @@ impl MemoryStore {
 
     /// `false` where another thread is at work: what waits is that thread's to apply.
     pub(super) fn applied(&self, at: usize, turn: &mut Turn<'_>) -> bool {
-        self.apply_frames(at, turn, |_| false)
+        self.apply_frames(at, turn, |_| false, None).0
     }
 
     #[inline(always)]
-    fn apply_frames(
+    pub(super) fn apply_frames(
         &self,
         at: usize,
         turn: &mut Turn<'_>,
         reached_mark: impl Fn(u64) -> bool,
-    ) -> bool {
+        target: Option<(GatewayId, u64)>,
+    ) -> (bool, bool) {
         if !self.files[at].may_act() {
-            return false;
+            return (false, false);
         }
         let Behind { leases, ring } = &mut *turn.behind;
         let progress = &self.files[at].progress;
         let mut one = OneLoad::default();
+        let mut ended = false;
+        let _ = (target, &mut ended);
         while ring.waits() {
             // Counted before the pop: a frame out of the ring is never missing from the count.
             let taken = progress.taken.load(Relaxed) + 1;
@@ -724,13 +808,58 @@ impl MemoryStore {
                 Entry::TakenBack(issue, reason) => {
                     self.apply_taken_back(at, leases, key, issue, reason, &mut one);
                 }
+                #[cfg(feature = "controller")]
+                Entry::AbandonWaiting => {
+                    let waits = leases
+                        .records
+                        .get(&key)
+                        .is_some_and(|held| leases.waits(&key, held));
+                    if let Some(found) = waits.then(|| leases.abandon(&key)).flatten() {
+                        self.tell_abandoned(at, one.world(self), &found);
+                        ended |= target == Some((found.record.gateway, found.record.request));
+                    }
+                }
             }
             progress.applied.store(taken, Release);
             if reached_mark(taken) {
                 break;
             }
         }
-        true
+        (true, ended)
+    }
+
+    #[cfg(feature = "controller")]
+    #[cold]
+    pub(super) fn hand_abandon_waiting(
+        &self,
+        at: usize,
+        key: (GatewayId, u64),
+        lease: LeaseId,
+    ) -> super::AskedAgain {
+        use super::AskedAgain::{Missing, Pending};
+        let file = &self.files[at];
+        let Some(waiting) = file.waiting.as_deref() else {
+            return Missing;
+        };
+        let frame = (key.0, lease, Entry::AbandonWaiting);
+        if waiting.set_queued(key, lease, true) == Some(true)
+            && file.shown.hands.write(frame).is_err()
+        {
+            waiting.set_queued(key, lease, false);
+            return Pending;
+        }
+        fence(SeqCst);
+        if let Some(turn) = file.may_act().then(|| file.try_take()).flatten() {
+            let outcome = self.asked_again_in(at, turn, key);
+            if outcome != Pending {
+                return outcome;
+            }
+        }
+        if waiting.find(key).is_some() {
+            Pending
+        } else {
+            Missing
+        }
     }
 
     /// A hand pushes, fences and reads the mark; a leaver clears it, fences and reads the ring
