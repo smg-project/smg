@@ -227,3 +227,150 @@ fn a_written_block_of_an_admission_that_is_on_asks_its_hosts_word() {
     assert!(queued_under(busy).validate_in(&silent(), &[]).is_ok());
     assert!(taken_where_built(&holding(least()), &silent()));
 }
+
+#[test]
+fn has_capacity_refusal_validates_bounds_agreement_and_host_support() {
+    assert_eq!(
+        RefusalSpec::default().status_or(RefusalSpec::OVERLOAD_STATUS),
+        503
+    );
+    let doc = |profiles: Value, bindings: Value| -> PolicySpec {
+        serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": profiles,
+            "bindings": bindings,
+        }))
+        .expect("a policy spec")
+    };
+    let cap = |refusal: Value| {
+        json!({
+            "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true, "refusal": refusal } }],
+            "pick": "round-robin"
+        })
+    };
+    let unbound = doc(
+        json!({
+            "p": { "pick": "round-robin" },
+            "unused": cap(json!({ "status": 529, "headers": { "x-busy": "workers" } })),
+        }),
+        json!([{ "profile": "p" }]),
+    );
+    assert!(unbound.validate().is_ok());
+
+    let conflict = doc(
+        json!({
+            "p": {
+                "filter": [
+                    { "has-capacity": { "refusal": { "status": 529 } } },
+                    { "has-capacity": { "refusal": { "status": 502 } } },
+                ],
+                "pick": "round-robin"
+            }
+        }),
+        json!([]),
+    );
+    let expected = bad(
+        "profiles.p.filter[1].has-capacity.refusal",
+        "another answer than that of filter[0]",
+    );
+    assert_eq!(refused_field(&conflict), expected);
+
+    let agrees = doc(
+        json!({
+            "p": { "pick": "round-robin" },
+            "unused": {
+                "filter": [
+                    { "has-capacity": { "refusal": { "status": 529 } } },
+                    { "has-capacity": { "refuse_when_all_overloaded": true } },
+                    { "has-capacity": { "refusal": { "status": 529 } } },
+                ],
+                "pick": "round-robin"
+            }
+        }),
+        json!([{ "profile": "p" }]),
+    );
+    assert!(agrees.validate().is_ok());
+
+    let lacks = |path: &str| SpecError::NotInBuild {
+        path: path.to_owned(),
+        what: BLOCK_WITH_NO_ANSWER,
+    };
+    let silent = StageRegistry::builtin();
+    let bound = doc(
+        json!({ "p": cap(json!({ "status": 529 })) }),
+        json!([{ "profile": "p" }]),
+    );
+    let bindingless = doc(json!({ "p": cap(json!({ "status": 529 })) }), json!([]));
+    assert_eq!(
+        bound.validate_in(&silent, &[]).expect_err("refused"),
+        lacks("profiles.p.filter[1].has-capacity.refusal")
+    );
+    assert_eq!(
+        bindingless.validate_in(&silent, &[]).expect_err("refused"),
+        lacks("profiles.p.filter[1].has-capacity.refusal")
+    );
+    #[cfg(feature = "in-process")]
+    {
+        let naming = StageRegistry::builtin().naming_profiles();
+        let via_override = doc(
+            json!({
+                "p": { "pick": "round-robin" },
+                "alt": cap(json!({ "headers": { "x-busy": "1" } })),
+            }),
+            json!([{ "profile": "p", "override": "allowed" }]),
+        );
+        assert_eq!(
+            via_override.validate_in(&naming, &[]).expect_err("refused"),
+            lacks("profiles.alt.filter[1].has-capacity.refusal")
+        );
+        let answers = naming.answering_refusal_blocks();
+        for spec in [&bound, &bindingless, &via_override] {
+            assert!(spec.validate_in(&answers, &[]).is_ok());
+        }
+    }
+}
+
+#[test]
+fn reached_profiles_covers_direct_shadow_canary_override_and_empty_bindings() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "direct": { "pick": "round-robin" },
+            "shadowed": { "pick": "round-robin" },
+            "canaried": { "pick": "round-robin" },
+            "unused": { "pick": "round-robin" }
+        },
+        "bindings": [{
+            "profile": "direct",
+            "shadow": "shadowed",
+            "canary": { "profile": "canaried", "percent": 10 }
+        }]
+    }))
+    .expect("spec parses");
+    let reached = spec.reached_profiles();
+    assert!(reached("direct"));
+    assert!(reached("shadowed"));
+    assert!(reached("canaried"));
+    assert!(!reached("unused"));
+
+    let empty: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "only": { "pick": "round-robin" } }
+    }))
+    .expect("spec parses");
+    assert!(empty.reached_profiles()("only"));
+
+    let with_override: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "direct": { "pick": "round-robin" },
+            "alt": { "pick": "round-robin" }
+        },
+        "bindings": [{ "profile": "direct", "override": "allowed" }]
+    }))
+    .expect("spec parses");
+    assert!(with_override.reached_profiles()("alt"));
+}

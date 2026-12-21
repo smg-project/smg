@@ -1235,6 +1235,50 @@ fn test_snapshot_bincode_round_trip() {
 }
 
 #[test]
+fn tree_snapshot_total_edge_bytes_sums_utf8_edge_lengths_across_round_trip() {
+    let tree = Tree::new();
+    tree.insert_text("hello world", "w1");
+    tree.insert_text("hello café", "w2");
+    tree.insert_text("日本語", "w1");
+    tree.insert_text("🚀✨", "w2");
+
+    // Shared prefix "hello " splits once, leaving six nodes with 20 chars and 32 UTF-8 bytes.
+    let expected_bytes =
+        "hello ".len() + "world".len() + "café".len() + "日本語".len() + "🚀✨".len();
+    assert_eq!(expected_bytes, 32);
+
+    let snapshot = tree.snapshot();
+    assert_eq!(snapshot.node_count(), 6);
+    assert_eq!(snapshot.total_edge_bytes(), expected_bytes);
+
+    let encoded = snapshot.to_bytes().expect("serialize snapshot");
+    let decoded = TreeSnapshot::from_bytes(&encoded).expect("deserialize snapshot");
+    assert_eq!(decoded, snapshot);
+    assert_eq!(decoded.total_edge_bytes(), expected_bytes);
+
+    let rebuilt = Tree::from_snapshot(&decoded);
+    let round_tripped = rebuilt.snapshot();
+    assert_eq!(round_tripped.node_count(), 6);
+    assert_eq!(round_tripped.total_edge_bytes(), expected_bytes);
+    assert_eq!(
+        rebuilt
+            .match_prefix_with_counts("hello café")
+            .matched_char_count,
+        10
+    );
+    assert_eq!(
+        rebuilt
+            .match_prefix_with_counts("日本語")
+            .matched_char_count,
+        3
+    );
+    assert_eq!(
+        rebuilt.match_prefix_with_counts("🚀✨").matched_char_count,
+        2
+    );
+}
+
+#[test]
 fn test_merge_disjoint_trees() {
     let tree1 = Tree::new();
     tree1.insert_text("Hello", "worker-1");

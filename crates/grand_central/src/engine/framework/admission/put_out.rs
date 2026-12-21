@@ -997,7 +997,7 @@ impl LoadLimits {
             arrival.map_or(0, |(part, pools)| {
                 let open = pools & self.enforced_queue_pools() & !lacking;
                 let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
-                let untaken = pools.filter(|&pool| !self.taken_on(pool, (level, part), true));
+                let untaken = pools.filter(|&pool| !self.taken_on(pool, (level, part), false));
                 untaken.fold(0, |untaken, pool| untaken | 1 << pool)
             })
         };

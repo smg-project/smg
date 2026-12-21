@@ -304,23 +304,30 @@ pub(super) fn ensure_resampled_within_cap(
     Ok(resampled)
 }
 
-/// Match torchaudio's default `functional.resample`: band-limited sinc
-/// interpolation with a Hann window, filter width 6, and rolloff 0.99.
-pub(super) fn bandlimited_resample(
+/// Resamples `samples` into `output`, clearing prior elements and reusing its capacity.
+pub(super) fn bandlimited_resample_into(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
-) -> Result<Vec<f32>, TransformError> {
+    output: &mut Vec<f32>,
+) -> Result<(), TransformError> {
     const LOWPASS_FILTER_WIDTH: f32 = 6.0;
     const ROLLOFF: f32 = 0.99;
 
+    output.clear();
     if src_sample_rate == 0 || dst_sample_rate == 0 {
         return Err(TransformError::ShapeError(
             "audio resampling rates must be positive".to_string(),
         ));
     }
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
-        return Ok(samples.to_vec());
+        if output.capacity() < samples.len() {
+            output
+                .try_reserve_exact(samples.len())
+                .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+        }
+        output.extend_from_slice(samples);
+        return Ok(());
     }
     let target_len = ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
 
@@ -361,16 +368,28 @@ pub(super) fn bandlimited_resample(
         )
     })?;
 
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(target_len)
-        .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+    if output.capacity() < target_len {
+        output
+            .try_reserve_exact(target_len)
+            .map_err(|error| reserve_refused("failed to allocate resampled audio", error))?;
+    }
 
     #[cfg(target_arch = "x86_64")]
-    if convolve_rows(&mut output, samples, &kernel, orig_freq, width, target_len)? {
-        return Ok(output);
+    if convolve_rows(output, samples, &kernel, orig_freq, width, target_len)? {
+        return Ok(());
     }
-    convolve_blocks(&mut output, samples, &kernel, orig_freq, width, target_len)?;
+    convolve_blocks(output, samples, &kernel, orig_freq, width, target_len)
+}
+
+/// Match torchaudio's default `functional.resample`: band-limited sinc
+/// interpolation with a Hann window, filter width 6, and rolloff 0.99.
+pub(super) fn bandlimited_resample(
+    samples: &[f32],
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+) -> Result<Vec<f32>, TransformError> {
+    let mut output = Vec::new();
+    bandlimited_resample_into(samples, src_sample_rate, dst_sample_rate, &mut output)?;
     Ok(output)
 }
 
@@ -2212,6 +2231,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bandlimited_resample_into_clears_prior_elements_and_reuses_capacity() {
+        let mut out = vec![-999.25_f32; 512];
+        let initial_ptr = out.as_ptr() as usize;
+        assert!(super::bandlimited_resample_into(&[0.5; 16], 0, 16_000, &mut out).is_err());
+        assert!(out.is_empty(), "zero-rate error must leave output cleared");
+
+        out.resize(512, -999.25);
+        super::bandlimited_resample_into(&[], 48_000, 16_000, &mut out).unwrap();
+        assert!(out.is_empty(), "empty input must clear prior elements");
+
+        out.resize(512, -999.25);
+        let passthrough = [0.25_f32, -0.5, 0.75, 0.125];
+        super::bandlimited_resample_into(&passthrough, 16_000, 16_000, &mut out).unwrap();
+        assert_eq!(out.as_ptr() as usize, initial_ptr);
+        assert_eq!(out, passthrough);
+
+        for (src_rate, dst_rate, len) in [
+            (48_000, 16_000, 300),
+            (44_100, 16_000, 300),
+            (8_000, 16_000, 150),
+        ] {
+            let input: Vec<f32> = (0..len).map(|i| (i as f32 * 0.03).sin() * 0.5).collect();
+            let want = bandlimited_resample(&input, src_rate, dst_rate).unwrap();
+            out.clear();
+            out.resize(512, -999.25);
+            super::bandlimited_resample_into(&input, src_rate, dst_rate, &mut out).unwrap();
+            assert_eq!(
+                out.as_ptr() as usize,
+                initial_ptr,
+                "{src_rate}->{dst_rate} must reuse existing capacity"
+            );
+            assert_eq!(
+                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{src_rate}->{dst_rate} must match bandlimited_resample without prior elements"
+            );
+        }
+
+        let input: Vec<f32> = (0..300).map(|i| (i as f32 * 0.05).cos() * 0.4).collect();
+        let want = bandlimited_resample(&input, 48_000, 16_000).unwrap();
+        let mut small = vec![-123.5_f32; 8];
+        super::bandlimited_resample_into(&input, 48_000, 16_000, &mut small).unwrap();
+        assert_eq!(
+            small.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "growing from non-empty small capacity must clear prior elements"
+        );
     }
 
     #[test]
