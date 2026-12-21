@@ -31,7 +31,7 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
-            written, Apart, DecodeOrigin, Engine, FollowsBy, Issuing, PairPools, PrefillHolders,
+            written, Apart, Engine, FollowsBy, Issuing, PairPools, PairTurns, PrefillHolders,
             Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
@@ -43,7 +43,7 @@ use crate::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
             Session, SessionCountedUnder, WireModes, WorkerId,
         },
-        RefusedPlaces, TokenKey,
+        RefusedPlaces,
     },
     stages::Lifecycle,
     tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -117,6 +117,7 @@ impl GatesRead {
         has
     }
 
+    #[inline(never)]
     fn stamp(
         &self,
         prefills: &mut [Candidate],
@@ -534,9 +535,9 @@ impl<'a> PairLists<'a> {
         }
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
-            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+            |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
                 hold::once(&mut taken, || {
-                    let left = hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    let left = hold::pair_estimate(engine, load_limits, facts, prefills);
                     hold::pair_step(engine, load_limits, facts, None, now, left)
                 })
             },
@@ -578,7 +579,7 @@ impl<'a> PairLists<'a> {
         now: Instant,
         request: &mut Request<'_>,
         (held, decided): (Option<&Target>, Option<&HeldDecision<'_>>),
-        token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        token_key: impl overlap::SideKeys<'p>,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
         sends_to: impl Fn(&Target) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
@@ -647,21 +648,15 @@ impl<'a> PairLists<'a> {
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
-            let stands = spec.engine().pair_rows_stand(facts);
-            let mut live = live.rested_where(stands, |word| {
-                self.prefill_stalled.is_empty()
-                    && self.decode_stalled.is_empty()
-                    && match held {
-                        Some(_) => prefill_records.stood(word),
-                        None => prefill_records.stands(workers, word),
-                    }
-                    && decode_records.stands(decode_workers, word)
-            });
-            let mut decode_live = live.for_side(Role::Decode, decode_key);
+            let mut live = live;
+            let stands = spec.engine().pair_rows_stand(facts)
+                && self.prefill_stalled.is_empty()
+                && self.decode_stalled.is_empty();
+            let mut probed = false;
             let mut read = None;
             let apart;
             let came = facts.seed;
-            let view = decode_live.decode_kv(spec.engine(), decode_workers.len());
+            let view = live.decode_kv(spec.engine(), decode_workers.len());
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts
@@ -669,6 +664,16 @@ impl<'a> PairLists<'a> {
             let mut facts = measured.as_ref().unwrap_or(facts);
             if spec.engine().pairs_drawn()
                 && held.is_none()
+                && {
+                    if stands {
+                        live = live.rested_where(true, |w| {
+                            probed = true;
+                            prefill_records.stands(workers, w)
+                                && decode_records.stands(decode_workers, w)
+                        });
+                    }
+                    true
+                }
                 && PoolRecords::pair_drawn_now(
                     spec.engine(),
                     live.rests(),
@@ -695,6 +700,8 @@ impl<'a> PairLists<'a> {
                 && !spec.engine().needs_for_phase(Phase::Prefill).affinity
                 && !spec.engine().needs_for_phase(Phase::Decode).affinity
             {
+                probed = true;
+                let decode_live = live.for_side(Role::Decode, decode_key);
                 let (classes, admission) = (self.classes, self.admission);
                 let GatesRead {
                     prefills: asked_prefills,
@@ -734,12 +741,6 @@ impl<'a> PairLists<'a> {
                 };
                 if buffers.gates.asked() {
                     read = Some(&buffers.gates);
-                    // Gate calls can change availability on either list.
-                    live = live.rested_where(live.rests(), |word| {
-                        prefill_records.stands(workers, word)
-                            && decode_records.stands(decode_workers, word)
-                    });
-                    decode_live = live.for_side(Role::Decode, decode_key);
                     if buffers.gates.refused() {
                         prefill_records.refused_draw(&fallback, facts.now_micros);
                     }
@@ -752,32 +753,67 @@ impl<'a> PairLists<'a> {
                     facts = &apart;
                 }
             }
+            let counted = held.filter(|_| cx.counted_on_decode).and_then(|h| h.pair);
+            let keep = counted.is_none();
+            let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
+            let decode_prep =
+                decode_records.prepare_kept((decode_workers, &live), (decodes, dk, keep));
+            let prefill_prep = match held {
+                Some(h) => {
+                    let rows = prefills.taken();
+                    rows.clear();
+                    if let Some(i) = prefill_records.held_place(h.id, h.position) {
+                        rows.extend(prefill_records.fixed().get(i as usize));
+                    }
+                    None
+                }
+                None => Some(prefill_records.prepare_kept((workers, &live), (prefills, pk, true))),
+            };
+            let (p, d) = (prefills.stamp_rows(), decodes.stamp_rows());
+            match read {
+                Some(read) => read.stamp(p, d, self.classes, self.admission),
+                None => stamp(p, d, self.classes, self.admission),
+            }
+            // A probe that failed before admission is not repeated: only an answer under the
+            // current word or the summary (`PoolRecords::stood`) can rest the lists now.
+            let failed = probed && !live.rests();
+            live = live.rested_where(stands, |w| {
+                let ok = |r: &PoolRecords, ws, p| if p { r.stood(w) } else { r.stands(ws, w) };
+                ok(prefill_records, workers, failed || held.is_some())
+                    && ok(decode_records, decode_workers, failed)
+            });
+            let named;
+            let d_live = if verdicts.is_some() || pk || dk {
+                named = live.for_side(Role::Decode, decode_key);
+                &named
+            } else {
+                &live
+            };
             // Never reuse a single held row or the adjusted decode rows below for another decision.
             let turns = spec.engine().turns_a_set();
-            let (prefills, prefill_facts) = match held {
-                Some(held) => held_prefill(prefill_records, workers, &live, held, prefills.taken()),
-                None => {
-                    let written = prefill_records.write_kept(workers, &live, prefills);
+            let (prefills, prefill_reported) = match prefill_prep {
+                None => (
+                    held_prefill(prefill_records, workers, &live, prefills.taken()),
+                    false,
+                ),
+                Some(prep) => {
+                    let (written, reported) =
+                        prefill_records.finish_kept((workers, &live), prefills, prep, probed);
                     if turns {
                         let scratch = &mut buffers.scratch;
-                        prefill_records.say_whole_side(PairSide::Prefill, written.0, scratch);
+                        prefill_records.say_whole_side(PairSide::Prefill, written, scratch);
                     }
-                    written
+                    (written, reported)
                 }
             };
-            let counted = held
-                .filter(|_| cx.counted_on_decode)
-                .and_then(|held| held.pair);
-            let (decodes, decode_facts) = match counted {
-                Some(_) => decode_records.write(decode_workers, &decode_live, decodes.taken()),
-                None => {
-                    let written = decode_records.write_kept(decode_workers, &decode_live, decodes);
-                    if turns {
-                        let scratch = &mut buffers.scratch;
-                        decode_records.say_whole_side(PairSide::Decode, written.0, scratch);
-                    }
-                    written
-                }
+            let (decodes, decode_reported) =
+                decode_records.finish_kept((decode_workers, d_live), decodes, decode_prep, probed);
+            if keep && turns {
+                decode_records.say_whole_side(PairSide::Decode, decodes, &mut buffers.scratch);
+            }
+            let pool = match held {
+                None => prefill_records.facts(&live, prefill_reported),
+                Some(_) => decode_records.facts(d_live, decode_reported),
             };
             // The counted decode's worker may have moved within the list.
             if let Some(first) = counted {
@@ -794,10 +830,6 @@ impl<'a> PairLists<'a> {
                         row.session_in_flight -= 1;
                     }
                 }
-            }
-            match read {
-                Some(read) => read.stamp(prefills, decodes, self.classes, self.admission),
-                None => stamp(prefills, decodes, self.classes, self.admission),
             }
             let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
             let cut;
@@ -913,12 +945,16 @@ impl<'a> PairLists<'a> {
                 classes: Some(self.classes),
                 ..PairPools::default()
             };
+            let p = stated
+                .map_or(cx.places, |s| s[0].places)
+                .filter(|_| stepped.sizes());
+            let places = overlap::Eligible::from_places(p, prefill_records);
             let over_columns = |scratch: &mut Scratch,
-                                prefill_column: &[AffinityFacts],
+                                prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
                                 room: &mut Decision| {
                 let pools = PairPools {
-                    prefill_affinity: prefill_column,
+                    prefill_affinity: prefill_column.rows(),
                     decode_affinity: decode_column,
                     table: self.classes.table(),
                     first: self.classes.first(),
@@ -931,7 +967,7 @@ impl<'a> PairLists<'a> {
                             *room = answer;
                             return;
                         }
-                        let (sides, pool) = ((cx, sides), &prefill_facts);
+                        let (sides, pool) = ((cx, sides), &pool);
                         decide_records(engine, facts, sides, unmet, pool, pools, scratch, room);
                         if facts.seed != came {
                             match room {
@@ -943,9 +979,8 @@ impl<'a> PairLists<'a> {
                     }
                     Some(held) => {
                         let side = (cx, stated.map_or(cx, |[_, decodes]| decodes), unmet[1]);
-                        let pool = &decode_facts;
                         *room =
-                            decide_decode_records(engine, facts, side, pool, pools, held, scratch);
+                            decide_decode_records(engine, facts, side, &pool, pools, held, scratch);
                     }
                 }
             };
@@ -970,12 +1005,8 @@ impl<'a> PairLists<'a> {
                             first: self.classes.first(),
                             ..lists
                         };
-                        let pool = match held {
-                            None => &prefill_facts,
-                            Some(_) => &decode_facts,
-                        };
                         let (request, sides) = ((facts, *lends), (cx, stated));
-                        let read = (pool, &pools);
+                        let read = (&pool, &pools);
                         ask_sides(loaded, request, sides, read, held, decision, scratch, said);
                     }
                 }
@@ -998,7 +1029,7 @@ impl<'a> PairLists<'a> {
                     facts,
                     first,
                     || listed(decode, decode_records),
-                    &mut buffers.columns,
+                    (&mut buffers.columns, places),
                     scratch,
                     token_key,
                     hashed,
@@ -1014,8 +1045,9 @@ impl<'a> PairLists<'a> {
                 facts,
                 first,
                 || listed(decode, decode_records),
-                &mut buffers.columns,
+                (&mut buffers.columns, places),
                 scratch,
+                token_key,
                 &sends_to,
                 over_columns,
                 turned,
@@ -1045,7 +1077,7 @@ pub(super) trait PairStep {
     fn take(
         &mut self,
         facts: &RequestFacts<'_>,
-        prefills: &[AffinityFacts],
+        prefills: &overlap::Column,
         cx: &Constraints<'_>,
     ) -> Option<Decision>;
 
@@ -1062,7 +1094,7 @@ impl PairStep for NoStep {
     fn take(
         &mut self,
         _: &RequestFacts<'_>,
-        _: &[AffinityFacts],
+        _: &overlap::Column,
         _: &Constraints<'_>,
     ) -> Option<Decision> {
         None
@@ -1073,13 +1105,13 @@ pub(super) struct StepBy<F>(pub(super) F);
 
 impl<F> PairStep for StepBy<F>
 where
-    F: FnMut(&RequestFacts<'_>, &[AffinityFacts], &Constraints<'_>) -> Option<Decision>,
+    F: FnMut(&RequestFacts<'_>, &overlap::Column, &Constraints<'_>) -> Option<Decision>,
 {
     #[inline(always)]
     fn take(
         &mut self,
         facts: &RequestFacts<'_>,
-        prefills: &[AffinityFacts],
+        prefills: &overlap::Column,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
         (self.0)(facts, prefills, cx)
@@ -1115,21 +1147,20 @@ pub(super) fn tried_engines(
 /// Read only the held prefill in O(1) via [`PoolRecords::held_place`]. Reading another
 /// worker can move its breaker from open to half-open at timeout.
 #[inline(never)]
-fn held_prefill<'a, 'f>(
-    records: &'f PoolRecords,
+fn held_prefill<'a>(
+    records: &PoolRecords,
     workers: &[Arc<dyn Worker>],
-    live: &Live<'f>,
-    held: &Target,
+    live: &Live<'_>,
     rows: &'a mut Vec<Candidate>,
-) -> (&'a mut [Candidate], PoolFacts<'f>) {
-    rows.clear();
-    if let Some(row) = records
-        .held_place(held.id, held.position)
-        .and_then(|place| records.read(workers, live, place))
-    {
-        rows.push(row);
+) -> &'a mut [Candidate] {
+    if let Some(row) = rows.first_mut() {
+        let (class, capacity) = (row.pair_class, row.has_capacity);
+        if let Some(mut fresh) = records.read(workers, live, row.position) {
+            (fresh.pair_class, fresh.has_capacity) = (class, capacity);
+            *row = fresh;
+        }
     }
-    (rows.as_mut_slice(), PoolFacts::default())
+    rows.as_mut_slice()
 }
 
 /// Read only place buffers written for this request, since an unconstrained side can leave old
@@ -1149,7 +1180,7 @@ thread_local! {
     pub(super) static BUFFERS: RefCell<Buffers> = RefCell::new(Buffers::default());
 
     static SAID_APART: Cell<Option<ShedOver>> = const { Cell::new(None) };
-    static SAID_APART_TURN: Cell<Option<DecodeOrigin>> = const { Cell::new(None) };
+    static SAID_APART_TURN: Cell<PairTurns> = const { Cell::new((None, None)) };
 }
 
 /// Save a nested decision's shed result before its private scratch goes away.
@@ -1157,7 +1188,7 @@ thread_local! {
 #[inline(never)]
 pub(super) fn said_apart(scratch: &Scratch) {
     SAID_APART.set(scratch.shed_over());
-    SAID_APART_TURN.set(scratch.decode_turn());
+    SAID_APART_TURN.set(scratch.pair_turns());
 }
 
 /// Read only after a pair or encode saturation shed or an encode shed under the places name, before
@@ -1169,22 +1200,41 @@ pub(super) fn shed_over() -> Option<ShedOver> {
     })
 }
 
-pub(super) fn decode_turn() -> Option<DecodeOrigin> {
-    BUFFERS.with(|buffers| match buffers.try_borrow() {
-        Ok(buffers) => buffers.scratch.decode_turn(),
+pub(super) fn pair_turns() -> Option<PairTurns> {
+    Result::ok(BUFFERS.try_with(|buffers| match buffers.try_borrow() {
+        Ok(buffers) => buffers.scratch.pair_turns(),
         Err(_) => SAID_APART_TURN.get(),
-    })
+    }))
 }
 
-fn restore_decode_turn(turn: Option<DecodeOrigin>) {
-    BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
-        Ok(mut buffers) => buffers.scratch.set_decode_turn(turn),
-        Err(_) => SAID_APART_TURN.set(turn),
+fn restore_pair_turns(turns: PairTurns) {
+    let _ = BUFFERS.try_with(|buffers| match buffers.try_borrow_mut() {
+        Ok(mut buffers) => buffers.scratch.set_pair_turns(turns),
+        Err(_) => SAID_APART_TURN.set(turns),
     });
 }
 
-/// Missing classes default to zero, which pairs with nobody.
+struct PairTurnsGuard(Option<PairTurns>);
+
+impl Drop for PairTurnsGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(turns) = self.0 {
+            restore_pair_turns(turns);
+        }
+    }
+}
+
+/// A host callback or a synchronous `Waker` in `run` can place another request on this thread,
+/// and that decision resets the turns the placing call reads once `run` returns.
 #[inline(always)]
+pub(super) fn keeping_turns<T>(engine: &Engine, run: impl FnOnce() -> T) -> T {
+    let _saved = PairTurnsGuard(engine.some_take_turns().then(pair_turns).flatten());
+    run()
+}
+
+/// Missing classes default to zero, which pairs with nobody.
+#[inline(never)]
 pub(super) fn stamp(
     prefills: &mut [Candidate],
     decodes: &mut [Candidate],
@@ -1342,9 +1392,9 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
-    let saved = decode_turn();
-    own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
-    restore_decode_turn(saved);
+    keeping_turns(engine, || {
+        own.word_caught(|| tell_first(engine, &lease, &decode, decision, told))
+    });
     Some((lease, session))
 }
 
@@ -1587,7 +1637,7 @@ pub(super) fn decide<'p>(
     target: Option<&Target>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
@@ -1639,14 +1689,14 @@ pub(super) fn judge_first(
     clippy::too_many_arguments,
     reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word, its controller's word and its own room"
 )]
-fn decide_with<'p, 'h>(
+pub(super) fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
     held: (Option<&Target>, Option<&HeldDecision<'_>>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1746,7 +1796,7 @@ pub(super) fn decided<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1854,7 +1904,7 @@ pub(super) fn decided_again<'p, 'h>(
     held: (&HeldDecision<'_>, &HeldDecision<'_>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1884,7 +1934,7 @@ fn decided_beside<'p, 'h>(
     held: Option<(&HeldDecision<'_>, &HeldDecision<'_>)>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1924,7 +1974,7 @@ fn decided_holding<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1986,7 +2036,7 @@ fn decided_sizing<'p, 'h>(
     load_limits: &Arc<LoadLimits>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -2018,9 +2068,9 @@ fn decided_sizing<'p, 'h>(
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
             hold::once(&mut taken, || {
-                let left = hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                let left = hold::pair_estimate(own, load_limits, facts, prefills);
                 hold::pair_step(own, load_limits, facts, late, now, left)
             })
         },
@@ -2079,7 +2129,7 @@ fn decided_settling<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,

@@ -1144,7 +1144,11 @@ impl Router {
         } else {
             model_id
         };
-        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+        let shed = miss.is_shed();
+        let miss = match (scope, pool.as_slice()) {
+            (Some(_), []) => placement::SingleMiss::UNSAID,
+            _ => miss,
+        };
         let shedding = self.worker_registry.overload_shed_enabled();
         let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
             MissVerdict::AllOverloaded => return SelectionRefusal::AllOverloaded,
@@ -1189,6 +1193,7 @@ impl Router {
                     rid_key: view.rid_key,
                     rid: view.request.rid(),
                     cache_namespace: view.cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter,
                     tried: &tried,
                     hold: None,
@@ -1821,7 +1826,7 @@ impl Router {
                         )),
                     ));
                 }
-            } else if pool_workers.is_empty() {
+            } else if pool_workers.is_empty() && hold.is_none_or(|h| h.stated().is_none()) {
                 return Err(self.no_transcription_pool(model_id));
             }
             Self::with_transcription_inputs(attempt, |inputs| {
@@ -1871,6 +1876,7 @@ impl Router {
                 rid_key: routing.rid_key.as_deref(),
                 rid: attempt.body.rid(),
                 cache_namespace: routing.cache_namespace,
+                prefill_image_prefix: None,
                 candidate_filter,
                 tried: &tried,
                 hold: None,
@@ -3260,7 +3266,7 @@ impl Router {
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected.map_err(|miss| {
-                        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+                        let shed = miss.is_shed();
                         (waited || shed || miss.is_typed())
                             .then(|| self.selection_refusal(served, served, scope, miss))
                     });

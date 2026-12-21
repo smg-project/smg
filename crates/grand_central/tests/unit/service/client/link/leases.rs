@@ -972,3 +972,59 @@ fn the_link_keeps_the_keys_of_the_workers_that_left_last_in_two_generations() {
     link.key_row(Some(WorkerId(u64::MAX - 1)), None);
     assert_eq!(stated(u64::MAX - 1), 0);
 }
+
+#[test]
+fn unanswered_forgets_lazily_preserves_eviction_order_and_compacts() {
+    let id_of = |n: usize| Id::of(&n.to_be_bytes());
+    let mut unanswered = Unanswered::default();
+    unanswered.keep(&id_of(0));
+    unanswered.keep(&id_of(0));
+    assert_eq!(
+        (unanswered.ids.len(), unanswered.oldest_first.len()),
+        (1, 1)
+    );
+
+    unanswered.keep(&id_of(1));
+    unanswered.forget(id_of(0).as_slice());
+    assert_eq!(
+        (unanswered.ids.len(), unanswered.oldest_first.len()),
+        (1, 2)
+    );
+    unanswered.keep(&id_of(0));
+    for n in 2..UNANSWERED {
+        unanswered.keep(&id_of(n));
+    }
+    assert_eq!(unanswered.ids.len(), UNANSWERED);
+    assert!(unanswered.contains(&id_of(1)) && unanswered.contains(&id_of(0)));
+
+    unanswered.keep(&id_of(UNANSWERED));
+    assert_eq!(unanswered.ids.len(), UNANSWERED);
+    assert!(!unanswered.contains(&id_of(1)));
+    assert!(unanswered.contains(&id_of(0)) && unanswered.contains(&id_of(UNANSWERED)));
+
+    unanswered.keep(&id_of(UNANSWERED + 1));
+    assert!(!unanswered.contains(&id_of(0)));
+    assert!(unanswered.contains(&id_of(2)));
+
+    let mut storm = Unanswered::default();
+    for n in 0..UNANSWERED {
+        storm.keep(&id_of(n));
+    }
+    for n in (0..UNANSWERED).rev() {
+        storm.forget(id_of(n).as_slice());
+    }
+    assert!(storm.ids.is_empty() && storm.oldest_first.is_empty());
+
+    let mut compacted = Unanswered::default();
+    compacted.keep(&id_of(0));
+    for n in 1..2 * UNANSWERED {
+        compacted.keep(&id_of(n));
+        compacted.forget(id_of(n).as_slice());
+    }
+    assert_eq!(compacted.ids.len(), 1);
+    assert_eq!(compacted.oldest_first.len(), 2 * UNANSWERED);
+    compacted.keep(&id_of(2 * UNANSWERED));
+    assert_eq!(compacted.ids.len(), 2);
+    assert_eq!(compacted.oldest_first.len(), 2);
+    assert!(compacted.contains(&id_of(0)) && compacted.contains(&id_of(2 * UNANSWERED)));
+}

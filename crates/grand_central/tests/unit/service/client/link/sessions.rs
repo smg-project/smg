@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::view::fingerprint;
 
 #[tokio::test]
 async fn a_session_that_fails_to_open_takes_no_report_from_the_line() {
@@ -160,4 +161,298 @@ async fn two_dials_at_once_take_their_turns() {
     assert!(matches!(second, Err(Error::NoAnswer { .. })), "{second:?}");
     assert_eq!(started.elapsed(), 2 * ANSWER_WAIT);
     assert!(link.stands());
+}
+
+#[test]
+fn decide_streams_clamps_advertised_cap() {
+    for (advertised, expected) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 4), (256, 4)] {
+        let mut told = welcome(1, Duration::ZERO);
+        told.max_decide_streams = advertised;
+        assert_eq!(decide_streams(&told), expected, "cap {advertised}");
+    }
+    let print = fingerprint(b"req");
+    assert_eq!(lane_of(print, 0), 0);
+    assert_eq!(lane_of(print, 1), 0);
+}
+
+#[tokio::test]
+async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (controller, session) = mpsc::unbounded_channel();
+    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+    let number = seat.session();
+    let first = shared.hello(GATEWAY, floor, 3);
+    let _reports = Box::pin(shared.session_frames(number, first, reports));
+    let mut told = welcome(16, Duration::ZERO);
+    told.max_decide_streams = 256;
+    shared.welcomed(number, WELCOME_TERM, Some(0), &[]);
+
+    let mut req_streams = Vec::new();
+    let mut answer_txs = Vec::new();
+    let mut decides = Vec::new();
+    for _ in 0..4 {
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
+        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
+        answer_txs.push(ans_tx);
+        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
+    }
+    let readers = shared
+        .start(
+            number,
+            told,
+            WELCOME_TERM,
+            UnboundedReceiverStream::new(session),
+            decides,
+        )
+        .expect("striped session starts");
+    assert_eq!(readers.len(), 5);
+    drop(seat);
+
+    let mut asks = Vec::new();
+    for id in 1..=8u8 {
+        let mut fut = Box::pin(link.ask(request(id), WAIT));
+        assert!(poll(fut.as_mut()).is_pending(), "ask {id} queued");
+        asks.push(fut);
+    }
+
+    let mut seen_per_lane = [0usize; 4];
+    let mut lane_of_id = FxHashMap::default();
+    for (lane, stream) in req_streams.iter_mut().enumerate() {
+        while let Poll::Ready(Some(req)) = poll(pin!(stream.next())) {
+            let id = req.request_id[0];
+            let print = fingerprint(&[id]);
+            let expected = usize::try_from(print % 4).expect("lane in range");
+            assert_eq!(lane, lane_of(print, 4), "home lane for id {id}");
+            assert_eq!(lane, expected, "fingerprint lane for id {id}");
+            seen_per_lane[lane] += 1;
+            lane_of_id.insert(id, lane);
+        }
+    }
+    assert_eq!(lane_of_id.len(), 8);
+    assert!(
+        seen_per_lane.iter().filter(|&&count| count > 0).count() >= 2,
+        "expected striping across multiple lanes before any spill: {seen_per_lane:?}"
+    );
+
+    for id in 9..=64u8 {
+        let mut fut = Box::pin(link.ask(request(id), WAIT));
+        assert!(poll(fut.as_mut()).is_pending(), "ask {id} queued");
+        asks.push(fut);
+    }
+    assert!(matches!(
+        link.ask(request(65), WAIT).await,
+        Err(DecisionUnavailable::NoCredit)
+    ));
+
+    for (lane, stream) in req_streams.iter_mut().enumerate() {
+        while let Poll::Ready(Some(req)) = poll(pin!(stream.next())) {
+            seen_per_lane[lane] += 1;
+            lane_of_id.insert(req.request_id[0], lane);
+        }
+    }
+    assert_eq!(seen_per_lane, [16, 16, 16, 16]);
+    assert_eq!(lane_of_id.len(), 64);
+
+    answer_txs[2]
+        .send(Ok(DecideAnswer {
+            request_id: Vec::new(),
+            term: WELCOME_TERM + 1,
+            answer: Some(decide_answer::Answer::Credit(Credit { window: 1 })),
+            encode: None,
+        }))
+        .expect("credit grant on lane 2");
+    within(async {
+        while link.term_floor() < WELCOME_TERM + 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let spill_id = (65..=u8::MAX)
+        .find(|&id| lane_of(fingerprint(&[id]), 4) == 3)
+        .expect("an id whose home lane wraps onto lane 2");
+    let mut spilled = Box::pin(link.ask(request(spill_id), WAIT));
+    assert!(poll(spilled.as_mut()).is_pending());
+    let routed = within(req_streams[2].next())
+        .await
+        .expect("spilled onto lane 2");
+    assert_eq!(routed.request_id, [spill_id]);
+    answer_txs[2]
+        .send(Ok(DecideAnswer {
+            request_id: vec![spill_id],
+            term: WELCOME_TERM + 1,
+            answer: Some(decision(99, &[Side::Single])),
+            encode: None,
+        }))
+        .expect("answer on lane 2");
+    let (dec, _) = within(spilled).await.expect("spilled ask answered");
+    assert_eq!(dec.leases[0].id, 99);
+
+    let last = answer_txs.pop().expect("lane 3 sender");
+    closes(&link, || drop(last)).await;
+    for fut in asks {
+        assert!(matches!(within(fut).await, Err(DecisionUnavailable::Ended)));
+    }
+    Peer::readers_end(readers).await;
+    drop(controller);
+    drop(answer_txs);
+}
+
+#[tokio::test]
+async fn is_current_session_tracks_seat_start_unseat_and_close() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    assert!(!shared.is_current_session(0));
+    assert!(!shared.is_current_session(1));
+
+    let seat = seated(&link);
+    let first = seat.session();
+    assert!(shared.is_current_session(first));
+    drop(seat);
+    assert!(!shared.is_current_session(first));
+
+    let mut peer = Peer::new(1);
+    let peer_shared = Arc::clone(&peer.link.shared);
+    let active = peer_shared.state().session;
+    assert!(peer_shared.is_current_session(active));
+    assert!(!peer_shared.is_current_session(active + 1));
+    peer.end_session().await;
+    assert!(!peer_shared.is_current_session(active));
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let session = peer.link.shared.state().session;
+    assert!(peer.link.shared.is_current_session(session));
+    let mut buffered = Box::pin(peer.link.ask(request(1), WAIT));
+    assert!(poll(buffered.as_mut()).is_pending());
+    for _ in 0..FRAME_QUEUE {
+        peer.link.queue_frame(gone(7));
+    }
+    let ended_at_close = Rc::new(Cell::new(None));
+    let observed = Rc::clone(&ended_at_close);
+    let mut requests = peer.requests;
+    AT_THE_CLOSE.with(|at| {
+        *at.borrow_mut() = Some(Box::new(move || {
+            observed.set(Some(matches!(
+                poll(pin!(requests.next())),
+                Poll::Ready(None)
+            )));
+        }));
+    });
+    closes(&peer.link, || peer.link.queue_frame(gone(8))).await;
+    assert_eq!(
+        ended_at_close.get(),
+        Some(true),
+        "decide_requests ended before hand_back"
+    );
+    assert!(!peer.link.shared.is_current_session(session));
+    assert!(matches!(
+        within(buffered).await,
+        Err(DecisionUnavailable::Ended)
+    ));
+
+    let mut peer = Peer::patient(1);
+    peer.read_hello().await;
+    let session = peer.link.shared.state().session;
+    assert!(peer.link.shared.is_current_session(session));
+    for _ in 0..FRAME_QUEUE {
+        peer.link.queue_frame(gone(7));
+    }
+    closes(&peer.link, || peer.link.spec_ack(7, Ok(()))).await;
+    assert!(!peer.link.shared.is_current_session(session));
+
+    let mut peer = Peer::new(1);
+    let old_session = peer.link.shared.state().session;
+    let mut redialed_ask = Box::pin(peer.link.ask(request(2), WAIT));
+    assert!(poll(redialed_ask.as_mut()).is_pending());
+    let next_seat = seated(&peer.link);
+    assert!(!peer.link.shared.is_current_session(old_session));
+    assert!(peer.link.shared.is_current_session(next_seat.session()));
+    assert!(matches!(
+        poll(pin!(peer.requests.next())),
+        Poll::Ready(None)
+    ));
+    assert!(matches!(
+        within(redialed_ask).await,
+        Err(DecisionUnavailable::Ended)
+    ));
+    drop(next_seat);
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_decides_opens_lanes_concurrently_under_one_deadline() {
+    let started = Instant::now();
+    let mut next_lane = 0usize;
+    let opened = open_decides(4, ANSWER_WAIT, || {
+        let lane = next_lane;
+        next_lane += 1;
+        async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(lane)
+        }
+    })
+    .await
+    .expect("four 3s opens finish inside one 5s deadline");
+    assert_eq!(opened, vec![0, 1, 2, 3]);
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+
+    let started = Instant::now();
+    let kept = Arc::new(());
+    let mut next_lane = 0usize;
+    let timed_out = open_decides(4, ANSWER_WAIT, || {
+        let lane = next_lane;
+        next_lane += 1;
+        let hold = Arc::clone(&kept);
+        async move {
+            let delay = if lane == 3 {
+                ANSWER_WAIT + Duration::from_secs(1)
+            } else {
+                Duration::from_secs(1)
+            };
+            tokio::time::sleep(delay).await;
+            Ok(hold)
+        }
+    })
+    .await;
+    assert!(
+        matches!(
+            timed_out,
+            Err(Error::NoAnswer {
+                what: "the decide stream's open",
+                wait,
+            }) if wait == ANSWER_WAIT
+        ),
+        "{timed_out:?}"
+    );
+    assert_eq!(started.elapsed(), ANSWER_WAIT);
+    assert_eq!(Arc::strong_count(&kept), 1);
+
+    let started = Instant::now();
+    let kept = Arc::new(());
+    let mut next_lane = 0usize;
+    let failed = open_decides(4, ANSWER_WAIT, || {
+        let lane = next_lane;
+        next_lane += 1;
+        let hold = Arc::clone(&kept);
+        async move {
+            match lane {
+                0 => Ok(hold),
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Err(Status::unavailable("down").into())
+                }
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(hold)
+                }
+            }
+        }
+    })
+    .await;
+    assert!(matches!(failed, Err(Error::Status(_))), "{failed:?}");
+    assert_eq!(started.elapsed(), Duration::from_millis(100));
+    assert_eq!(Arc::strong_count(&kept), 1);
 }

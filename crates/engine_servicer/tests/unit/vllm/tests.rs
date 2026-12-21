@@ -3466,12 +3466,20 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
         let mut expected = common::EngineLoad::from(load);
         expected.waiting_uncached_tokens =
             Some(u32::try_from(load.num_waiting_uncached_tokens).unwrap_or(0));
-        assert_eq!(
-            state.rank_load(Some(load.dp_rank)),
-            Some(expected),
-            "rank {}",
-            load.dp_rank
-        );
+        let actual = state
+            .rank_load(Some(load.dp_rank))
+            .expect("relay rank record");
+        if load.is_placeholder {
+            assert_eq!(actual.age_ms, 0, "rank {}", load.dp_rank);
+        } else {
+            assert!(
+                actual.age_ms > 0,
+                "rank {} must report sample age",
+                load.dp_rank
+            );
+            expected.age_ms = actual.age_ms;
+        }
+        assert_eq!(actual, expected, "rank {}", load.dp_rank);
     }
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(2)).is_none());
@@ -7467,5 +7475,148 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
     assert!(r2.gen_throughput > 0.0, "{r2:?}");
     drop(s1);
     drop(s2);
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn pushed_load_age_tracks_staleness_and_idle_stays_fresh() {
+    let mut h = harness(model_info(), None).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let cold = kv_events::LoadSource::load(&source, Some(0)).expect("cold placeholder");
+    assert_eq!(
+        (cold.running_requests, cold.age_ms, cold.dp_rank_count),
+        (0, 0, Some(0))
+    );
+
+    let mut wave1 = h
+        .client
+        .generate(generate_request("w1", true, Vec::new()))
+        .await
+        .expect("wave 1")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let cold_pending = kv_events::LoadSource::load(&source, Some(0)).expect("cold pending");
+    assert_eq!(
+        (cold_pending.age_ms, cold_pending.dp_rank_count),
+        (0, Some(0))
+    );
+    assert!(cold_pending.waiting_uncached_tokens.unwrap_or(0) > 0);
+
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![10],
+            None,
+            Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    chunk_tokens(wave1.message().bounded().await.unwrap().unwrap());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let busy_stale = kv_events::LoadSource::load(&source, Some(0)).expect("stale busy");
+    assert_eq!(busy_stale.running_requests, 1);
+    assert!(
+        busy_stale.age_ms >= 100,
+        "cached busy vLLM snapshot must age between batches: {busy_stale:?}"
+    );
+
+    let before_refresh = Instant::now();
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![11],
+            None,
+            Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    chunk_tokens(wave1.message().bounded().await.unwrap().unwrap());
+    let refreshed = kv_events::LoadSource::load(&source, Some(0)).expect("refreshed busy");
+    let refresh_ceiling = u32::try_from(before_refresh.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        refreshed.age_ms <= refresh_ceiling,
+        "fresh batch must reset age: got {} > {refresh_ceiling}",
+        refreshed.age_ms
+    );
+
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![12],
+            Some(EngineCoreFinishReason::Stop),
+            Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    while wave1.message().bounded().await.unwrap().is_some() {}
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let idle = kv_events::LoadSource::load(&source, Some(0)).expect("confirmed idle");
+    assert_eq!(
+        (idle.running_requests, idle.age_ms),
+        (0, 0),
+        "confirmed idle vLLM rank must stay fresh: {idle:?}"
+    );
+
+    let _wave2 = h
+        .client
+        .generate(generate_request("w2", true, Vec::new()))
+        .await
+        .expect("wave 2")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let post_idle = kv_events::LoadSource::load(&source, Some(0)).expect("wave 2 cached idle");
+    assert_eq!(post_idle.running_requests, 0);
+    assert!(
+        post_idle.age_ms >= 100,
+        "cached running=0 snapshot during wave 2 must report real age: {post_idle:?}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn unindexed_engine_pushed_placeholder_stays_untouched_from_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
+        .expect("servicer starts");
+    let engine = connect_to_frontend(&handshake, EngineId::from(b"unindexed"), ready_response())
+        .await
+        .expect("unindexed mock engine handshake");
+    wait_until(|| server.engine_ready()).await;
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let (mut engine_in, _engine_out) = engine.split();
+    let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
+
+    let _pending = client
+        .generate(generate_request("u1", true, Vec::new()))
+        .await
+        .expect("generate on unindexed engine")
+        .into_inner();
+    recv_add(&mut engine_in).await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("unindexed placeholder");
+    assert_eq!(pushed.age_ms, 0);
+    assert_eq!(pushed.dp_rank_count, Some(0));
+    assert_eq!(pushed.waiting_uncached_tokens, Some(3));
+
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }

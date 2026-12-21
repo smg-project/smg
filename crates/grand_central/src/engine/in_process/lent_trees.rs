@@ -617,6 +617,19 @@ impl<H: TreeHost> LentTrees<H> {
         });
     }
 
+    /// Removes each address in `addresses` from every lent token tree, string tree and placement
+    /// map.
+    pub fn forget_workers<S: AsRef<str>>(&self, addresses: &[S]) {
+        if addresses.is_empty() {
+            return;
+        }
+        let left = Left {
+            addresses: addresses.iter().map(|a| a.as_ref().to_owned()).collect(),
+            unheard: 0,
+        };
+        self.forget_the_removed(&left);
+    }
+
     /// A worker is taken out even where one stands at the address again: its cache may not have
     /// outlived the one that left.
     fn forget_the_removed(&self, left: &Left) {
@@ -650,12 +663,10 @@ impl<H: TreeHost> LentTrees<H> {
             .map(|store| Arc::clone(&store.maps))
             .collect();
         for maps in &maps {
-            left.purge(
-                || {
-                    self.host.sweep(maps, Duration::ZERO, Instant::now());
-                },
-                |worker| maps.remove_worker(worker),
-            );
+            if left.unheard > 0 {
+                self.host.sweep(maps, Duration::ZERO, Instant::now());
+            }
+            maps.remove_workers(&left.addresses);
         }
     }
 }
