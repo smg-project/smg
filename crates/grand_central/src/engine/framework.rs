@@ -1002,6 +1002,7 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
+    liveness_full: bool,
 }
 
 /// The list a decision shed its request over, by the decision's own word

@@ -857,6 +857,9 @@ pub(super) fn paired<const SHADOW: bool>(
             {
                 return Some(Decision::Pick(taken));
             }
+            if !SHADOW {
+                scratch.liveness_full = true;
+            }
             taken.trace
         };
         trace.lifted = LiftedVeto::None;

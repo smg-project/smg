@@ -348,6 +348,10 @@ impl EncoderClasses {
     pub(super) fn opened(&self) -> &[u32] {
         &self.opened
     }
+
+    pub(super) fn retain_opened(&mut self, keep: impl Fn(u32) -> bool) {
+        self.opened.retain(|&at| keep(at));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -594,3 +594,121 @@ fn encoders_over_their_limits_under_has_capacity_are_saturated() {
     let decision = bed.decide_in(&shedding, &mut Scratch::new());
     assert_eq!(shed_of(&decision).0, ShedReason::NoEndpoints);
 }
+
+#[test]
+fn an_overloaded_encoder_beside_an_open_one_places_when_no_open_encoder_serves_a_pair() {
+    let steering = engine();
+    let mut shedding = engine();
+    shedding.shed_when_all_vetoed(0);
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0)];
+    bed.prefill_classes = vec![2];
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision.pick().expect("overloaded encoder places the pair");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(0));
+    assert_eq!(placed.encoders().len(), 1);
+    assert_eq!(placed.encoders()[0].position, 1);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+    assert!(bed.decide_with(&shedding).0.pick().is_none());
+
+    let mut stalled_prefill = row(1, Role::Prefill, 1, 0);
+    stalled_prefill.health.stalled = true;
+    bed.prefills.push(stalled_prefill);
+    bed.prefill_classes.push(1);
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision
+        .pick()
+        .expect("healthy pair wins over stalled pair");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(0));
+    assert_eq!(placed.encoders()[0].position, 1);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+
+    bed.prefills[1].health.stalled = false;
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision.pick().expect("open encoder serves healthy pair");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::None);
+
+    let (facts, _) = bed.asked();
+    let held_prefill = Constraints {
+        places: Some(&[0]),
+        ..Constraints::default()
+    };
+    let open_cx = Constraints::default();
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&held_prefill, &open_cx, &open_cx],
+    );
+    let pick = decision
+        .pick()
+        .expect("overloaded encoder serves held prefill place");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(0));
+    assert_eq!(placed.encoders()[0].position, 1);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+
+    bed.encoders.push(overloaded(row(2, Role::Encode, 0, 0)));
+    bed.facts.push(pushing(1));
+    bed.prefills[0].health.stalled = true;
+    bed.prefills[0].in_flight = 5;
+    bed.prefills[1].health.stalled = true;
+    bed.prefills[1].in_flight = 0;
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision.pick().expect("least-loaded stalled pair picked");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+}
+
+#[test]
+fn full_stalled_prefill_falls_back_to_overloaded_encoder_while_full_healthy_prefill_waits() {
+    let mut spec = document();
+    spec.profiles
+        .get_mut("prefill")
+        .expect("prefill")
+        .filter
+        .push("has-capacity".into());
+    let steering = spec.validate().expect("valid");
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    let mut stalled_full = row(1, Role::Prefill, 1, 0);
+    stalled_full.health.stalled = true;
+    stalled_full.has_capacity = false;
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), stalled_full];
+    bed.prefill_classes = vec![2, 1];
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision
+        .pick()
+        .expect("full stalled prefill falls back to overloaded encoder");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(0));
+    assert_eq!(placed.encoders()[0].position, 1);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+
+    bed.prefills[1].health.stalled = false;
+    let (decision, _) = bed.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "has-capacity"),
+        "healthy full prefill keeps waiting instead of lifting encoder overload"
+    );
+
+    bed.prefills[1] = overloaded(bed.prefills[1]);
+    let (decision, _) = bed.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "has-capacity"),
+        "overloaded full prefill keeps waiting instead of lifting encoder overload"
+    );
+}
