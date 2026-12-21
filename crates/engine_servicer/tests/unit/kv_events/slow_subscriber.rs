@@ -18,40 +18,12 @@ impl Drop for LiveChannelGuard {
 }
 
 async fn start_relay(ranks: i32, history_batches: usize, live_capacity: usize) -> RankLab {
-    let mut publishers = Vec::with_capacity(ranks as usize);
-    let mut sources = Vec::with_capacity(ranks as usize);
-    for rank in 0..ranks {
-        let mut publisher = PubSocket::new();
-        let endpoint = publisher
-            .bind("tcp://127.0.0.1:0")
-            .await
-            .expect("publisher binds")
-            .to_string();
-        publishers.push(publisher);
-        sources.push(RankSource {
-            rank,
-            endpoint,
-            replay_endpoint: None,
-            topic: None,
-        });
-    }
-    let relay = {
+    let lab = {
         let _guard = LiveChannelGuard::set(live_capacity);
-        KvEventRelay::new(RelayConfig {
-            sources,
-            topic: "kv".to_string(),
-            history_batches,
-            history_bytes: 64 << 20,
-            replay_timeout: DEFAULT_REPLAY_TIMEOUT,
-            replay_idle: DEFAULT_REPLAY_IDLE,
-            load_tick: DEFAULT_LOAD_TICK,
-            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
-            heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
-        })
+        start_rank_lab(ranks, history_batches).await
     };
-    relay.start();
     assert_eq!(live_channel_capacity(), LIVE_CHANNEL);
-    RankLab { publishers, relay }
+    lab
 }
 
 fn kv_block(hash: i64) -> common::KvBlock {
@@ -105,17 +77,6 @@ fn remove_batch(rank: i32, seq: u64, hashes: &[i64]) -> common::KvEventBatch {
         dp_rank: Some(rank),
         snapshot: None,
         load: None,
-    }
-}
-
-fn emit_batch(relay: &KvEventRelay, batch: &common::KvEventBatch) {
-    relay.preload([batch.clone()]);
-    let receivers = relay.live.receiver_count();
-    if receivers > 0 {
-        let _ = relay.live.send(Live::Batch(Arc::new(LiveBatch::new(
-            batch.clone(),
-            receivers,
-        ))));
     }
 }
 
@@ -274,13 +235,14 @@ async fn slow_subscriber_lagging_past_live_channel_only_recovers_via_history_ref
     for expected in &burst {
         assert_eq!(read(&mut slow).await, *expected);
     }
-    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
-    assert_eq!(lab.relay.counts().served_snapshots, 0);
+    assert!(futures::poll!(slow.next()).is_pending());
 
     let resumed = store_batch(0, 5, Some(202), &[203]);
     emit_batch(&lab.relay, &resumed);
     assert_eq!(read(&mut fast).await, resumed);
     assert_eq!(read(&mut slow).await, resumed);
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+    assert_eq!(lab.relay.counts().served_snapshots, 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -349,7 +311,7 @@ async fn multi_rank_slow_subscriber_data_loss_rebuilds_independent_rank_snapshot
 
 #[tokio::test(flavor = "current_thread")]
 async fn unpolled_slow_subscriber_evicted_before_first_read_gets_data_loss_and_snapshot() {
-    let lab = start_relay(1, 2, 2).await;
+    let lab = start_relay(1, 3, 2).await;
     let mut fast = lab.subscribe(0).expect("fast subscriber");
     let mut slow = lab.subscribe(0).expect("slow subscriber");
 
@@ -379,4 +341,34 @@ async fn unpolled_slow_subscriber_evicted_before_first_read_gets_data_loss_and_s
         stored_hashes(&chunks[0]),
         vec![(None, vec![50]), (None, vec![52, 53])]
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unpolled_slow_subscriber_within_history_is_refilled_from_sequence_zero() {
+    let lab = start_relay(1, 8, 2).await;
+    let mut fast = lab.subscribe(0).expect("fast subscriber");
+    let mut slow = lab.subscribe(0).expect("slow subscriber");
+
+    let burst = [
+        store_batch(0, 0, None, &[60, 61]),
+        store_batch(0, 1, Some(61), &[62]),
+        remove_batch(0, 2, &[60]),
+        store_batch(0, 3, Some(62), &[63]),
+    ];
+    for batch in &burst {
+        emit_batch(&lab.relay, batch);
+        assert_eq!(read(&mut fast).await, *batch);
+    }
+
+    for expected in &burst {
+        assert_eq!(read(&mut slow).await, *expected);
+    }
+    assert!(futures::poll!(slow.next()).is_pending());
+
+    let resumed = store_batch(0, 4, Some(63), &[64]);
+    emit_batch(&lab.relay, &resumed);
+    assert_eq!(read(&mut fast).await, resumed);
+    assert_eq!(read(&mut slow).await, resumed);
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+    assert_eq!(lab.relay.counts().served_snapshots, 0);
 }
