@@ -38,6 +38,7 @@ pub struct Worker {
     pub(super) prior_received: u64,
     pub(super) prior_aborts: u64,
     pub(super) prior_received_at_replace: u64,
+    pub(super) replaced_at: Option<Instant>,
     pub(super) prior_receipts: Vec<Receipt>,
 }
 
@@ -69,6 +70,16 @@ impl Worker {
 
     pub(crate) fn prior_before_registration(&self) -> u64 {
         self.prior_received_at_replace
+    }
+
+    pub(crate) fn replaced_at(&self) -> Option<Instant> {
+        self.replaced_at
+    }
+
+    pub(crate) fn prior_receipts_before_registration(&self) -> &[Receipt] {
+        let n =
+            usize::try_from(self.prior_received_at_replace).unwrap_or(self.prior_receipts.len());
+        &self.prior_receipts[..n.min(self.prior_receipts.len())]
     }
 
     #[cfg(test)]
@@ -111,6 +122,7 @@ impl Bed {
                 prior_received: 0,
                 prior_aborts: 0,
                 prior_received_at_replace: 0,
+                replaced_at: None,
                 prior_receipts: Vec::new(),
             });
         }

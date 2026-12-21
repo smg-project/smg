@@ -2626,7 +2626,7 @@ expect:
         ),
         (
             "shows: Restart gateway.\nworkers: [{ name: a }]\nscript: [{ restart: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `restart` of a gateway is not supported yet",
+            "step 1 of the script: `restart` of a gateway without `controller` is not supported yet",
         ),
         (
             "shows: Send to unjoined.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ send: { as: s, to: b } }, { join: b }]\nexpect: [{ answers: { of: s, status: 200 } }]",
@@ -2662,7 +2662,7 @@ expect:
         ),
         (
             "shows: Kill gateway.\nworkers: [{ name: a }]\nscript: [{ kill: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `kill` of a gateway is not supported yet",
+            "step 1 of the script: `kill` of a gateway without `controller` is not supported yet",
         ),
         (
             "shows: Replace controller.\ncontroller: { replicas: [lead] }\nworkers: [{ name: a }]\nscript: [{ replace: lead }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
@@ -2670,7 +2670,7 @@ expect:
         ),
         (
             "shows: Replace gateway.\nworkers: [{ name: a }]\nscript: [{ replace: gateway }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
-            "step 1 of the script: `replace` of a gateway is not supported yet",
+            "step 1 of the script: `replace` of a gateway without `controller` is not supported yet",
         ),
         (
             "shows: Replace before join.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ replace: b }, { join: b }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",

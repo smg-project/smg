@@ -38,7 +38,9 @@ impl Bed {
         let old_ids = self.deregister_worker(name).await?;
         self.stop_worker_process(name).await?;
         let prior = self.worker(name)?.prior_received;
-        self.worker_mut(name)?.prior_received_at_replace = prior;
+        let worker = self.worker_mut(name)?;
+        worker.prior_received_at_replace = prior;
+        worker.replaced_at = Some(Instant::now());
         self.spawn_worker_process(name).await?;
         self.register_worker(name, Some(&old_ids)).await
     }
