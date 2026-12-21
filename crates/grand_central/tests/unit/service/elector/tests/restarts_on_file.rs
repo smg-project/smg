@@ -1,5 +1,3 @@
-//! A change of leader over the lease file a controller elects on, as the
-//! pages promise it for a restart, a clean shutdown and a lost file.
 #![cfg(feature = "controller")]
 
 use std::path::Path;

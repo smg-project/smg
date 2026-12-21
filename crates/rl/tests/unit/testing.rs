@@ -1,6 +1,3 @@
-//! Shared fakes for unit tests: an in-memory registry view and an in-process
-//! fake engine that records what it receives.
-
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
@@ -62,9 +59,6 @@ pub fn worker(id: &str, url: &str, runtime: RuntimeType) -> RlWorkerInfo {
     }
 }
 
-/// One plain client shared by every fake worker, standing in for the
-/// gateway's per-worker negotiated client; the process-level TLS crypto
-/// provider is installed before it is built.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test binary's client factory; the process TLS crypto provider is installed first"
@@ -77,7 +71,6 @@ pub fn test_client() -> Arc<reqwest::Client> {
     }))
 }
 
-/// One recorded request seen by a fake engine.
 #[derive(Debug, Clone)]
 pub struct Seen {
     pub method: Method,
@@ -96,8 +89,6 @@ struct EngineState {
     in_flight: Arc<Mutex<(usize, usize)>>, // (current, max observed)
 }
 
-/// An in-process engine that answers every route with a fixed status/body,
-/// records requests, and tracks peak concurrency.
 pub struct FakeEngine {
     pub url: String,
     state: EngineState,
@@ -161,8 +152,6 @@ async fn handle(State(st): State<EngineState>, req: Request) -> Response {
     (st.status, Json(json!(st.body))).into_response()
 }
 
-/// A worker's engine connection that records the control calls it is given
-/// and answers each with a fixed outcome.
 #[derive(Debug)]
 pub struct FakeCalls {
     answer: Result<Vec<RankReply>, CallFailure>,
@@ -177,7 +166,6 @@ impl FakeCalls {
         })
     }
 
-    /// Every rank succeeded, saying nothing.
     pub fn succeeding(ranks: usize) -> Arc<Self> {
         Self::answering(Ok(vec![
             RankReply {
@@ -209,8 +197,6 @@ impl RlControlCalls for FakeCalls {
     }
 }
 
-/// A TokenSpeed ZMQ worker with no control app, whose engine connection
-/// carries the RL routes as `calls`.
 pub fn zmq_worker(id: &str, calls: Arc<FakeCalls>) -> RlWorkerInfo {
     let mut w = worker(
         id,

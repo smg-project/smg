@@ -1,5 +1,3 @@
-//! The stage registry can declare label support in builds with in-process worker lists.
-
 #![cfg(feature = "in-process")]
 
 use super::super::{
@@ -41,7 +39,6 @@ fn engine_of(bindings: &str) -> Engine {
     checked(&document(bindings)).expect("the document validates")
 }
 
-/// The view fixes each selector's bit. Worker lists use distinct nonzero masks in ascending order.
 #[test]
 fn a_binding_holds_the_bit_of_each_selector_it_lists() {
     let engine = engine_of(
@@ -78,7 +75,6 @@ fn a_binding_holds_the_bit_of_each_selector_it_lists() {
     assert!(!plain.holds_labels_for("m", Phase::Single));
 }
 
-/// For a model and phase, the first unconditional match makes later labelled bindings unreachable.
 #[test]
 fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
     let engine = engine_of(
@@ -93,7 +89,6 @@ fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
     assert_eq!(held, [true, false, true]);
 }
 
-/// A loan is scoped to its guard, the engine and facts addresses, and the phase.
 #[test]
 fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
     let sized = engine_of(
@@ -179,7 +174,6 @@ fn the_labels_road_lends_the_place_of_the_binding_its_lookup_found() {
     assert!(held == 0b010 && at.is_none(), "a document the engine walks");
 }
 
-/// On every plan, labels require registry support and exact matches in `view.labels`.
 #[test]
 fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
     let unlisted =
@@ -213,7 +207,6 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
         model: "m",
         ..RequestFacts::default()
     };
-    // Each side of the pair uses the same mask.
     let sides = [(r#""pd-pair""#, ""), (r#""epd""#, r#""encode":"turns","#)];
     for (plan, encode) in sides {
         let several = document(&format!(
@@ -231,7 +224,6 @@ fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
     assert_eq!(single.pair_labels_lent(&request, &mut None), 0);
 }
 
-/// One pick sees the caller's whole list, so the caller must first select matching workers.
 #[test]
 fn the_place_of_a_labelled_binding_is_not_one_picks() {
     let engine = engine_of(
@@ -255,7 +247,6 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert_eq!(engine.not_alone(), Some(named));
     assert_eq!(in_the_way.to_string(), "the binding's match on labels");
     assert!(engine.alone_for("gold-1", Phase::Single).is_none());
-    // Here `labelled_for` gives the mask index where only labels constrain built-in round robin.
     let labelled = |engine: &Engine, model| {
         let place = engine.labelled_for(model, Phase::Single);
         place.map(|(_, at, _, _)| at)
@@ -277,7 +268,6 @@ fn the_place_of_a_labelled_binding_is_not_one_picks() {
     assert_eq!(labelled(&two, "chat-1"), None);
 }
 
-/// These cases ask about eligibility and never call `pick`.
 #[derive(Debug)]
 struct Named(&'static str);
 
@@ -309,7 +299,6 @@ impl Picker for Named {
     }
 }
 
-/// The builder must confirm a picker can use a subset. A built-in name and `picks_alone` cannot.
 #[test]
 fn a_labelled_place_is_one_picks_by_the_kind_its_builder_says() {
     let names = ["round-robin", "passthrough", "random", "best", "mine"];
@@ -356,12 +345,10 @@ fn a_labelled_place_is_one_picks_by_the_kind_its_builder_says() {
     assert!(engine.picks_labelled());
 }
 
-/// In these four cases labels require building the request, even with no key or only bare facts.
 #[test]
 fn a_labelled_binding_leaves_no_request_with_no_key_to_one_pick() {
     let short = |document: &PolicySpec| {
         let engine = checked(document).expect("the document validates");
-        // The stage or sessions rule still takes precedence when reporting what blocks one pick.
         let named = match engine.place_for("model-a", Phase::Single) {
             Place::NotAlone { in_the_way, .. } => Some(in_the_way),
             _ => None,

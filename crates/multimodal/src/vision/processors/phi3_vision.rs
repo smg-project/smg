@@ -1,25 +1,4 @@
-//! Phi3-Vision image processor.
-//!
-//! This module implements the Phi3-Vision image preprocessing pipeline with
-//! Dynamic High Definition (HD) transform, which tiles images into 336x336 crops.
-//!
-//! # Processing Pipeline
-//!
-//! 1. **HD Transform**: Resize (Pillow's bilinear, what torchvision's
-//!    `resize` runs on a PIL image) and pad image to multiples of 336
-//! 2. **Normalize**: `ToTensor` then CLIP `Normalize`, in torchvision's steps
-//! 3. **Create Global Image**: torch's bicubic interpolation (no
-//!    antialiasing) to 336x336
-//! 4. **Tile**: Reshape into (num_tiles, 3, 336, 336)
-//! 5. **Concatenate**: [global_image, tiles...]
-//! 6. **Pad**: Zero-pad to (num_crops+1, 3, 336, 336)
-//!
-//! # Key Features
-//!
-//! - Dynamic resolution via HD transform
-//! - Default num_crops: 16
-//! - CLIP normalization: mean=[0.48145466, 0.4578275, 0.40821073], std=[0.26862954, 0.26130258, 0.27577711]
-//! - Token count formula: `((h//336)*(w//336)+1)*144 + 1 + (h//336+1)*12`
+//! Phi3-Vision image processor: the Dynamic HD transform, which tiles images into 336x336 crops.
 
 use std::{borrow::Cow, ops::Range};
 
@@ -38,50 +17,29 @@ use crate::{
     },
 };
 
-/// CLIP normalization mean values.
 pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
 
-/// CLIP normalization std values.
 pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
-/// Default number of crops for HD transform.
 pub(crate) const DEFAULT_NUM_CROPS: usize = 16;
 
-/// Tile size used in Phi3-Vision (336x336).
 pub(crate) const TILE_SIZE: u32 = 336;
 
-/// Phi3-Vision image processor.
-///
-/// Implements Dynamic HD transform with tile-based processing.
 #[derive(Debug, Clone)]
 pub struct Phi3VisionProcessor {
-    /// Maximum number of HD crops (not including global).
     num_crops: usize,
-    /// Normalization mean.
     mean: [f64; 3],
-    /// Normalization std.
     std: [f64; 3],
-    /// Every byte through `ToTensor` then `Normalize(mean, std)`, per
-    /// channel: the values of both paths, built once when the processor is
-    /// made.
     table: [[f32; 256]; 3],
-    /// The table's value for 255 in each channel: the float of every byte
-    /// of the white rows `padding_336` gives a canvas, which are written as
-    /// a fill of it.
     white: [f32; 3],
 }
 
-/// The white rows `padding_336` gave a canvas above and below the image's
-/// rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WhiteRows {
     above: usize,
     below: usize,
 }
 
-/// An image after [`Phi3VisionProcessor::hd_transform`]: the canvas, the
-/// white rows it holds as rows, and its floats from
-/// [`Phi3VisionProcessor::hd_tensor`].
 struct HdImage {
     canvas: DynamicImage,
     white: Option<WhiteRows>,
@@ -95,18 +53,15 @@ impl Default for Phi3VisionProcessor {
 }
 
 impl Phi3VisionProcessor {
-    /// Create a new Phi3-Vision processor with default settings.
     pub(crate) fn new() -> Self {
         Self::with_norm(DEFAULT_NUM_CROPS, CLIP_MEAN, CLIP_STD)
     }
 
-    /// Create a processor with custom settings.
     #[cfg(test)]
     fn with_config(num_crops: usize) -> Self {
         Self::with_norm(num_crops, CLIP_MEAN, CLIP_STD)
     }
 
-    /// Create a processor from preprocessor config.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
         Self::with_norm(
             config.num_crops.unwrap_or(DEFAULT_NUM_CROPS),
@@ -123,10 +78,6 @@ impl Phi3VisionProcessor {
         )
     }
 
-    /// [`Self::from_preprocessor_config`] for a config nobody has checked,
-    /// as the registry's: refuses an `image_mean` or `image_std` of fewer
-    /// than three channels before either is read, then what
-    /// [`Self::validate`] refuses.
     pub(crate) fn from_unchecked_config(
         config: &PreProcessorConfig,
     ) -> Result<Self, TransformError> {
@@ -146,8 +97,6 @@ impl Phi3VisionProcessor {
         Ok(processor)
     }
 
-    /// A processor of `num_crops` crops normalized by `mean` and `std`,
-    /// its table built from them.
     fn with_norm(num_crops: usize, mean: [f64; 3], std: [f64; 3]) -> Self {
         let table = transforms::to_tensor_then_normalize_table(&mean, &std);
         Self {
@@ -159,11 +108,6 @@ impl Phi3VisionProcessor {
         }
     }
 
-    /// Refuse a crop count of zero, which leaves every image without a
-    /// tile; one whose sizes do not fit: an HD width (`num_crops * 336`)
-    /// past `u32`, or one image's `float32` crops past `usize`; and a mean
-    /// and std whose table holds a value that is not finite (a std of zero
-    /// or too near it, a mean past `f32`).
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
         if self.num_crops == 0 {
             return Err(TransformError::ShapeError(
@@ -187,20 +131,15 @@ impl Phi3VisionProcessor {
         Ok(())
     }
 
-    /// The shape of a batch of `images` images: `[images, num_crops + 1, 3,
-    /// 336, 336]`. A crop count that cannot have one added stays `usize::MAX`,
-    /// whose batch [`batch_len`] refuses.
+    /// A crop count that cannot have one added stays `usize::MAX`, whose batch [`batch_len`]
+    /// refuses.
     fn batch_shape(&self, images: usize) -> [usize; 5] {
         let tile = TILE_SIZE as usize;
         [images, self.num_crops.saturating_add(1), 3, tile, tile]
     }
 
-    /// The HD transform's target size for an image of `width` x `height`
-    /// in landscape orientation (the transform turns a portrait image on its
-    /// side first): the scale is the largest whose tiles fit the crop budget,
-    /// the width `scale * 336`, the height that width over the aspect ratio.
-    /// Both sides must have a pixel: the scale loop does not end on a zero
-    /// side (`hd_target_or_refuse` refuses one before calling this).
+    /// `height` must not exceed `width`, and both sides must have a pixel: the scale loop does not
+    /// end on a zero side.
     fn hd_target(&self, width: u32, height: u32) -> (u32, u32) {
         let ratio = width as f64 / height as f64;
         let mut scale = 1.0f64;
@@ -213,14 +152,8 @@ impl Phi3VisionProcessor {
         (new_w, new_h)
     }
 
-    /// The HD transform's target for an image as given (either orientation),
-    /// refused when it has no pixel on its shorter side (a landscape image's
-    /// height, a portrait image's width): an image whose longer side is more
-    /// than `num_crops * 336` times its shorter side scales to a target with
-    /// a zero side, on which the reference's resize raises rather than
-    /// producing a pad-only tile. An image with no pixel on a side to begin
-    /// with is refused before the target is computed: the scale loop divides
-    /// by the shorter side and would not end on it.
+    /// A target with a zero side is refused because the reference's resize raises on it rather than
+    /// producing a pad-only tile.
     fn hd_target_or_refuse(&self, width: u32, height: u32) -> Result<(u32, u32), TransformError> {
         if width == 0 || height == 0 {
             return Err(TransformError::ShapeError(format!(
@@ -235,8 +168,6 @@ impl Phi3VisionProcessor {
         };
         let target = self.hd_target(long, short);
         if target.0 == 0 || target.1 == 0 {
-            // The target in the image's own orientation: a portrait image
-            // loses its width, not its height.
             let (target_w, target_h) = if width < height {
                 (target.1, target.0)
             } else {
@@ -252,12 +183,6 @@ impl Phi3VisionProcessor {
         Ok(target)
     }
 
-    /// The HD transform's output size for an image as given, in the image's
-    /// own orientation, from the target alone: the target's height padded up
-    /// to whole tiles (`padding_336`; the width is whole tiles already), the
-    /// sides swapped back for a portrait image, which the transform turns on
-    /// its side and back. The token count needs only this size, not the
-    /// transformed image.
     fn hd_output_size(&self, width: u32, height: u32) -> Result<(u32, u32), TransformError> {
         let (target_w, target_h) = self.hd_target_or_refuse(width, height)?;
         let padded_h = target_h.div_ceil(TILE_SIZE) * TILE_SIZE;
@@ -268,32 +193,12 @@ impl Phi3VisionProcessor {
         })
     }
 
-    /// HD transform: resize and pad image to multiples of 336.
-    ///
-    /// Algorithm:
-    /// 1. If width < height, transpose (flip over main diagonal)
-    /// 2. Calculate scale: while scale * ceil(scale/ratio) <= hd_num: scale++
-    /// 3. Resize to new_w = scale * 336, new_h = new_w / ratio
-    /// 4. Pad height to multiple of 336 (centered, white padding)
-    /// 5. If transposed, transpose back
-    ///
-    /// With the canvas, the white rows the padding gave it, where it has any
-    /// as rows (none for an image already whole tiles high, and none for a
-    /// transposed one, whose band the transpose back turns into columns),
-    /// and its floats from [`Self::hd_tensor`], which both paths read: no
-    /// caller takes a canvas without them.
     fn hd_transform(&self, image: &DynamicImage) -> HdImage {
         let (width, height) = image.dimensions();
 
         let transposed = width < height;
-        // The transposed copy of a portrait image lives in this block only:
-        // it is read by the resize and freed before the canvas is turned back
-        // and its floats are made.
         let (padded, white) = {
             let img = if transposed {
-                // Transpose (PIL's Image.TRANSPOSE): the pixel at (x, y) goes
-                // to (y, x). RGB8 and L8 transpose in one blocked pass; any
-                // other layout goes through flip + quarter turn.
                 Cow::Owned(match image {
                     DynamicImage::ImageRgb8(rgb) => {
                         DynamicImage::ImageRgb8(transforms::transpose_rgb(rgb))
@@ -310,24 +215,18 @@ impl Phi3VisionProcessor {
             let (width, height) = img.dimensions();
             let (new_w, new_h) = self.hd_target(width, height);
 
-            // The reference resizes the PIL image through torchvision's
-            // `resize` at its default interpolation, which is
-            // `PIL.Image.resize(BILINEAR)`: Pillow's triangle filter widened
-            // by the downscale factor, in its fixed point, two passes. Its
-            // rows are written straight into the canvas padded to whole tiles
-            // high.
+            // The reference resizes through torchvision's `resize` default, which is
+            // `PIL.Image.resize(BILINEAR)`: Pillow's triangle filter in its fixed point, two
+            // passes.
             let padded = self.padding_336(new_w, new_h, |rows| {
                 transforms::resize_bilinear_pil_pooled_into(&img, new_w, new_h, rows);
             });
-            if let Cow::Owned(DynamicImage::ImageLuma8(grey)) = img {
-                buffer_pool::recycle(grey.into_raw());
+            if let Cow::Owned(owned) = img {
+                buffer_pool::recycle_image(owned);
             }
             padded
         };
 
-        // Transpose back if needed (transpose is self-inverse). The image has
-        // then been read for the last time and its canvas is offered back to
-        // the pool it came from.
         let (canvas, white) = if transposed {
             let turned = transforms::transpose_rgb(&padded);
             buffer_pool::recycle(padded.into_raw());
@@ -343,16 +242,8 @@ impl Phi3VisionProcessor {
         }
     }
 
-    /// An image of `width` x `height` padded to whole tiles high (centered,
-    /// white padding), its rows written by `write_rows` straight into the
-    /// middle of the canvas; an image already whole tiles high is the canvas
-    /// whole. `write_rows` must write every byte of the slice it is given
-    /// (`width * height * 3` bytes): the canvas is not cleared, and a pooled
-    /// one holds the bytes of an earlier request. The canvas is a buffer from
-    /// the pool's `take` (a plain allocation outside the pooled range), which
-    /// its last reader offers back to the pool: `process_single_image`, or the
-    /// transpose back. With it, the white rows above and below the image's,
-    /// `None` when there are none.
+    /// `write_rows` must write every byte of its slice: the canvas is not cleared, and a pooled one
+    /// holds an earlier request's bytes.
     #[expect(
         clippy::unused_self,
         reason = "method logically belongs to the processor; keeps API consistent"
@@ -370,10 +261,6 @@ impl Phi3VisionProcessor {
         let target_h = ((height as f64 / TILE_SIZE as f64).ceil() * TILE_SIZE as f64) as u32;
         let top_padding = (target_h - height) / 2;
 
-        // The canvas is a buffer of the pool, so its bytes are a previous
-        // request's and every one of them is written here: the image's rows
-        // are one block in its middle (the two have one width), and the band
-        // above them and the band below are white.
         let top = top_padding as usize * width as usize * 3;
         let mut canvas = buffer_pool::take(width as usize * target_h as usize * 3);
         let (above, rest) = canvas.split_at_mut(top);
@@ -389,10 +276,6 @@ impl Phi3VisionProcessor {
         (canvas, white)
     }
 
-    /// The HD image's normalized floats: the white rows `padding_336` gave it
-    /// (`white`) as a fill of the table's value for 255, and the image rows
-    /// converted to `f32` via `(byte / 255.0 - mean) / std` (AVX2 on x86-64,
-    /// the kept table elsewhere).
     fn hd_tensor(&self, hd_image: &DynamicImage, white: Option<WhiteRows>) -> Array3<f32> {
         #[cfg(target_arch = "x86_64")]
         if avx2::detected() {
@@ -416,12 +299,8 @@ impl Phi3VisionProcessor {
         }
     }
 
-    /// Create global image by bicubic interpolation to 336x336.
-    ///
-    /// The reference interpolates the normalized tensor with
-    /// `torch.nn.functional.interpolate(mode='bicubic')`: no antialiasing,
-    /// `align_corners=False`, the `a = -0.75` cubic; `resize_bicubic_torch_f32`
-    /// is that kernel bit for bit.
+    /// The reference uses `torch.nn.functional.interpolate(mode='bicubic')`: no antialiasing,
+    /// `align_corners=False`, `a = -0.75`; `resize_bicubic_torch_f32` matches it bit for bit.
     #[expect(
         clippy::unused_self,
         reason = "method logically belongs to the processor; keeps API consistent"
@@ -431,8 +310,6 @@ impl Phi3VisionProcessor {
     }
 
     /// Calculate number of image tokens for given HD size.
-    ///
-    /// Formula: `((h//336)*(w//336)+1)*144 + 1 + (h//336+1)*12`
     #[expect(
         clippy::unused_self,
         reason = "method logically belongs to the processor; keeps API consistent"
@@ -441,49 +318,34 @@ impl Phi3VisionProcessor {
         let grid_h = h / TILE_SIZE as usize;
         let grid_w = w / TILE_SIZE as usize;
 
-        // ((h//336)*(w//336)+1)*144 + 1 + (h//336+1)*12
         (grid_h * grid_w + 1) * 144 + 1 + (grid_h + 1) * 12
     }
 
-    /// Process a single image through the full pipeline and append its
-    /// `[num_crops + 1, 3, 336, 336]` values (`slot_len` of them) to
-    /// `values`: the global image, the HD image's tiles in row-major order,
-    /// zeros for the crops the image does not fill.
     fn process_single_image(
         &self,
         image: &DynamicImage,
         slot_len: usize,
         values: &mut Vec<f32>,
     ) -> ((usize, usize), usize) {
-        // 1. Keep RGB8 and L8 borrowed (L8 skips `to_rgb8()`: it spreads at
-        //    identity, spreads then resizes three channels on upscale, and
-        //    resamples one channel on downscale); convert any other layout.
         let image = match image {
             DynamicImage::ImageRgb8(_) | DynamicImage::ImageLuma8(_) => Cow::Borrowed(image),
             other => Cow::Owned(DynamicImage::ImageRgb8(other.to_rgb8())),
         };
 
-        // 2. HD transform, and 3. to tensor [0, 1] and normalize, in
-        //    torchvision's steps (the reference composes `ToTensor` and
-        //    `Normalize`: three roundings)
+        // The reference composes `ToTensor` and `Normalize`: three roundings.
         let HdImage {
             canvas: hd_image,
             tensor,
             ..
         } = self.hd_transform(&image);
         let (hd_w, hd_h) = hd_image.dimensions();
-        // The HD image has been read for the last time: its buffer is offered
-        // to the pool, which keeps a padding's canvas for the next request
-        // (`padding_336` says what the buffer of an unpadded image is).
         buffer_pool::recycle_image(hd_image);
 
-        // 4. The global image (336x336) comes first
         let tile = TILE_SIZE as usize;
         let end = values.len() + slot_len;
         let (global, _) = self.create_global_image(&tensor).into_raw_vec_and_offset();
         values.extend_from_slice(&global);
 
-        // 5. The HD image's tiles, row-major, as far as the crops go
         let (h, w) = (hd_h as usize, hd_w as usize);
         let (planes, _) = tensor.into_raw_vec_and_offset();
         'tiles: for grid_y in 0..h / tile {
@@ -500,21 +362,17 @@ impl Phi3VisionProcessor {
         }
         scratch::give_f32(planes);
 
-        // 6. Zeros for the crops the image does not fill
         values.resize(end, 0.0);
 
-        // Calculate token count
         let num_tokens = self.calculate_num_tokens(h, w);
 
-        // The returned size is the HD-transformed image size.
         ((h, w), num_tokens)
     }
 }
 
 impl Phi3VisionProcessor {
-    /// `(byte - 255 * mean) / (255 * std)` in `f32`, the fused order, in the
-    /// form a wire carries: the nearest a `PixelNorm` comes to the three
-    /// roundings of `ToTensor` then `Normalize` whose values the wire holds.
+    /// The nearest a `PixelNorm` comes to the three roundings of `ToTensor` then `Normalize`, whose
+    /// values the wire holds.
     fn norm(&self) -> PixelNorm {
         let tile = TILE_SIZE as usize;
         PixelNorm {
@@ -525,11 +383,6 @@ impl Phi3VisionProcessor {
         }
     }
 
-    /// [`Self::process_single_image`] written once through `writer` into
-    /// `slot`, the image's `[num_crops + 1, 3, 336, 336]` words: the global
-    /// image's floats, the HD image's tiles in tile order (from its floats,
-    /// or from its bytes through `writer` where one is given), zero words for
-    /// the crops the image does not fill.
     fn write_single_image(
         &self,
         image: &DynamicImage,
@@ -551,14 +404,11 @@ impl Phi3VisionProcessor {
         let tile = TILE_SIZE as usize;
         let crop_bytes = 3 * tile * tile * dtype.element_size();
 
-        // The global image is interpolated from the normalized floats, which
-        // no byte table gives: its 336x336 floats are written as words.
         let (global, _) = self.create_global_image(&tensor).into_raw_vec_and_offset();
         let (global_slot, rest) = slot.split_at_mut(crop_bytes);
         write_floats(global_slot, &global, dtype);
         scratch::give_f32(global);
 
-        // The HD image's tiles, row-major, as far as the crops go.
         let (rows, columns) = (h / tile, w / tile);
         let tiles = (rows * columns).min(self.num_crops);
         let (tile_slot, unfilled) = rest.split_at_mut(tiles * crop_bytes);
@@ -572,11 +422,8 @@ impl Phi3VisionProcessor {
                 &planes, w, columns, image_rows, self.white, dtype, tile_slot,
             );
         } else {
-            // No white rows: the plain walk, apart from the banded one above
-            // on purpose. Called with every row as an image row, that one
-            // writes these bytes through a clamp of each tile's rows and six
-            // empty fills a tile, two for each channel plane; a canvas with
-            // no band takes neither here.
+            // Kept apart from the banded walk on purpose: that one adds a clamp of each tile's rows
+            // and six empty fills a tile, which a canvas with no band does not need.
             let run_bytes = tile * dtype.element_size();
             let mut runs = tile_slot.chunks_exact_mut(run_bytes);
             for index in 0..tiles {
@@ -593,15 +440,12 @@ impl Phi3VisionProcessor {
         scratch::give_f32(planes);
         buffer_pool::recycle_image(hd_image);
 
-        // Zero words for the crops the image does not fill.
         unfilled.fill(0);
         ((h, w), self.calculate_num_tokens(h, w))
     }
 
-    /// Returns the tile table writer for `dtype`, or `None` when tiles go through [`write_floats`].
-    /// `bfloat16` and `float32` always use `write_floats`; `float16` does only when the AVX2+F16C
-    /// kernel runs, since table lookup beats many-step scalar rounding elsewhere. Both roads write
-    /// identical bytes.
+    /// `float16` uses `write_floats` only when the AVX2+F16C kernel runs, since the table beats
+    /// scalar rounding elsewhere; both roads write identical bytes.
     fn tile_writer_for(&self, dtype: EncoderDtype) -> Option<WireWriter> {
         match dtype {
             EncoderDtype::Float16 if !f16c_kernel_runs() => {
@@ -614,8 +458,6 @@ impl Phi3VisionProcessor {
         }
     }
 
-    /// [`VisionPreProcessor::preprocess`] written once in `dtype` through
-    /// `writer`.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -645,9 +487,6 @@ impl Phi3VisionProcessor {
     }
 }
 
-/// The tiles of an HD image (`width` pixels of interleaved RGB bytes a row,
-/// `columns` tiles a row) written row-major through `writer`'s tables, each
-/// tile's three channel planes in turn, until `tile_slot` is full.
 fn write_tiles_through_tables(
     rgb: &[u8],
     width: usize,
@@ -676,12 +515,6 @@ fn write_tiles_through_tables(
     }
 }
 
-/// The tiles of an HD image's floats (`planes`, three planes of `width`
-/// floats a row, `columns` tiles a row) written row-major in `dtype` into
-/// `tile_slot`, as many as it holds, each tile's three channel planes in
-/// turn: the rows of `image_rows` from the floats, the white rows outside
-/// them as a fill of the word of `white[c]`, the value every float of
-/// theirs holds.
 fn write_float_tiles_under_white_rows(
     planes: &[f32],
     width: usize,
@@ -699,12 +532,6 @@ fn write_float_tiles_under_white_rows(
         write_floats(&mut word[..dtype.element_size()], &[value], dtype);
         word
     });
-    // `preprocess_wire` returns `None` for the uint8 wire before it calls
-    // this, so `dtype` is a float dtype here and `words` holds that dtype's
-    // word of each channel's white value: in each tile, the rows above the
-    // image's and below them are a fill of it, and the image's own rows are
-    // its floats written as words one run at a time, as `write_floats`
-    // writes any float run.
     debug_assert!(
         !matches!(dtype, EncoderDtype::Uint8),
         "the uint8 wire has no float tiles"
@@ -712,7 +539,6 @@ fn write_float_tiles_under_white_rows(
     for (index, crop) in tile_slot.chunks_exact_mut(3 * tile * run_bytes).enumerate() {
         let (grid_y, grid_x) = (index / columns, index % columns);
         let rows = grid_y * tile..(grid_y + 1) * tile;
-        // The tile's rows above the image's, among them, and below them.
         let first = image_rows.start.clamp(rows.start, rows.end);
         let last = image_rows.end.clamp(first, rows.end);
         for ((plane, block), word) in planes
@@ -732,9 +558,6 @@ fn write_float_tiles_under_white_rows(
     }
 }
 
-/// `dst` filled with `dtype`'s word of one value, again and again: the
-/// first `dtype.element_size()` bytes of `word`, as [`write_floats`] writes
-/// that value into them.
 fn fill_words(dst: &mut [u8], word: [u8; 4], dtype: EncoderDtype) {
     let [a, b, c, d] = word;
     match dtype {
@@ -744,10 +567,7 @@ fn fill_words(dst: &mut [u8], word: [u8; 4], dtype: EncoderDtype) {
     }
 }
 
-/// The length of a batch buffer of `shape`'s elements, `element_size` units
-/// each: the float tensor in elements (`1`), the wire in bytes. The reserve's
-/// refusal when `usize` cannot count it: a wrapped length would reserve less
-/// than the crops written.
+/// A wrapped length would reserve less than the crops written.
 fn batch_len(shape: &[usize; 5], element_size: usize) -> Result<usize, TransformError> {
     shape
         .iter()
@@ -755,14 +575,11 @@ fn batch_len(shape: &[usize; 5], element_size: usize) -> Result<usize, Transform
         .ok_or_else(|| reserve_refused(format!("{shape:?} overflows usize")))
 }
 
-/// The refusal of a batch buffer that cannot be reserved, for `reason`.
 fn reserve_refused(reason: impl std::fmt::Display) -> TransformError {
     TransformError::ReserveRefused(format!("cannot reserve Phi-3 patch output: {reason}"))
 }
 
-/// A Phi3-Vision batch's outputs around its encoder input: every image's
-/// HD size (`(width, height)`) and token count, and the `image_sizes`
-/// (`[batch, 2]`, height then width) and `num_img_tokens` the model reads.
+/// `image_sizes` is `[batch, 2]`, height then width.
 fn with_image_sizes(
     encoder_input: EncoderInput,
     sizes: Vec<(u32, u32)>,
@@ -811,9 +628,6 @@ impl VisionPreProcessor for Phi3VisionProcessor {
             self.hd_target_or_refuse(width, height)?;
         }
 
-        // The batch [B, num_crops+1, 3, 336, 336], written once per image.
-        // Pooled: it is the encoder input's storage, which returns to the
-        // pool when the input is written out.
         let shape = self.batch_shape(images.len());
         let len = batch_len(&shape, 1)?;
         let mut flat_data = scratch::try_take_f32_cap(len).map_err(reserve_refused)?;
@@ -827,7 +641,6 @@ impl VisionPreProcessor for Phi3VisionProcessor {
             all_num_tokens.push(num_tokens);
         }
 
-        // Phi3-Vision expects [B, num_crops+1, C, H, W]
         let encoder_input = ndarray::ArrayD::<f32>::from_shape_vec(IxDyn(&shape), flat_data)
             .map_err(|e| TransformError::InvalidShape {
                 expected: format!("valid 5D shape, but failed with error: {e}"),
@@ -840,10 +653,7 @@ impl VisionPreProcessor for Phi3VisionProcessor {
         ))
     }
 
-    /// The batch written once in `dtype`, the tiles straight in tile order:
-    /// every word is the float path's value narrowed, or its four bytes in
-    /// `float32`, and no batch of floats is made. `None` for `uint8` (the
-    /// processor emits floats).
+    /// `None` for `uint8` (the processor emits floats).
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
@@ -866,14 +676,11 @@ impl VisionPreProcessor for Phi3VisionProcessor {
     }
 
     fn get_processed_size(&self) -> Option<(u32, u32)> {
-        // Phi3-Vision has dynamic size based on HD transform
         None
     }
 }
 
-/// AVX2 planar deinterleave and torchvision `ToTensor` + `Normalize`
-/// (`(byte / 255.0 - mean) / std`) for the HD canvas. Every arithmetic step
-/// rounds in IEEE-754 `f32`, producing the exact bits of
+/// Every arithmetic step rounds in IEEE-754 `f32`, producing the exact bits of
 /// [`transforms::to_tensor_then_normalize_table`].
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(
@@ -1061,11 +868,6 @@ mod tests {
     use super::*;
     use crate::test_support::{create_test_image, lcg_bytes};
 
-    /// The HD resize writes its rows into the canvas, a buffer of the pool,
-    /// which hands back the bytes of a previous request (and fills a fresh one
-    /// with the sentinel in a debug build): every byte is written, so an image
-    /// resized into a buffer filled with the sentinel equals the one the
-    /// unpooled resize writes on zeroed buffers.
     #[test]
     fn the_hd_resize_writes_every_byte_of_a_pooled_buffer() {
         use crate::buffer_pool::SENTINEL;
@@ -1081,10 +883,6 @@ mod tests {
         );
     }
 
-    /// The HD resize of an image that needs padding writes its rows straight
-    /// into the padded canvas: the canvas is the one image buffer the
-    /// transform takes from the pool, not a second one beside the resized
-    /// rows.
     #[test]
     fn the_hd_resize_writes_its_rows_into_the_padded_canvas() {
         use crate::{
@@ -1092,9 +890,8 @@ mod tests {
             vision::execution::on_caller,
         };
         let processor = Phi3VisionProcessor::with_config(4);
-        // 1344x1200 resizes to a width of 672 and pads to 672x672: the resized
-        // rows and the canvas fall in one class of the pool, which holds one
-        // buffer of it.
+        // 1344x1200 resizes to a width of 672 and pads to 672x672: the resized rows and the canvas
+        // fall in one class of the pool, which holds one buffer of it.
         let image = create_test_image(1344, 1200, Rgb([90, 120, 150]));
         let pool: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
         let kept = vec![0u8; allocation_capacity(672 * 672 * 3)];
@@ -1125,11 +922,9 @@ mod tests {
         let hd_image = processor.hd_transform(&image).canvas;
         let (w, h) = hd_image.dimensions();
 
-        // Should be multiple of 336
         assert_eq!(h % 336, 0);
         assert_eq!(w % 336, 0);
 
-        // Should respect num_crops limit
         let num_tiles = (h / 336) * (w / 336);
         assert!(num_tiles <= processor.num_crops as u32);
     }
@@ -1142,7 +937,6 @@ mod tests {
         let hd_image = processor.hd_transform(&image).canvas;
         let (w, h) = hd_image.dimensions();
 
-        // Should be multiple of 336
         assert_eq!(h % 336, 0);
         assert_eq!(w % 336, 0);
     }
@@ -1155,7 +949,6 @@ mod tests {
         let hd_image = processor.hd_transform(&image).canvas;
         let (w, h) = hd_image.dimensions();
 
-        // Should be multiple of 336
         assert_eq!(h % 336, 0);
         assert_eq!(w % 336, 0);
     }
@@ -1164,15 +957,12 @@ mod tests {
     fn test_calculate_num_tokens() {
         let processor = Phi3VisionProcessor::new();
 
-        // 1344x1344 -> 4x4 grid -> (16+1)*144 + 1 + (4+1)*12 = 2448 + 1 + 60 = 2509
         let tokens = processor.calculate_num_tokens(1344, 1344);
         assert_eq!(tokens, 2509);
 
-        // 1008x1344 -> 3x4 grid -> (12+1)*144 + 1 + (3+1)*12 = 1872 + 1 + 48 = 1921
         let tokens = processor.calculate_num_tokens(1008, 1344);
         assert_eq!(tokens, 1921);
 
-        // 1344x1008 -> 4x3 grid -> (12+1)*144 + 1 + (4+1)*12 = 1872 + 1 + 60 = 1933
         let tokens = processor.calculate_num_tokens(1344, 1008);
         assert_eq!(tokens, 1933);
     }
@@ -1186,7 +976,6 @@ mod tests {
 
         assert_eq!(result.batch_size(), 1);
 
-        // Check output shape is [1, num_crops+1, 3, 336, 336]
         let shape = result.encoder_input.shape();
         assert_eq!(shape.len(), 5);
         assert_eq!(shape[0], 1); // batch
@@ -1195,7 +984,6 @@ mod tests {
         assert_eq!(shape[3], 336); // height
         assert_eq!(shape[4], 336); // width
 
-        // Check model-specific outputs
         assert!(result.model_specific.contains_key("image_sizes"));
         assert!(result.model_specific.contains_key("num_img_tokens"));
     }
@@ -1218,9 +1006,6 @@ mod tests {
         assert_eq!(result.feature_token_counts.len(), 2);
     }
 
-    /// A batch is its images' own outputs in turn, and the crops an image
-    /// does not fill are zeros: an image's slot starts where the slot before
-    /// it ends, whatever that image filled.
     #[test]
     fn a_batch_is_its_images_in_turn_and_unfilled_crops_are_zero() {
         use crate::test_support::lcg_rgb_image;
@@ -1246,7 +1031,6 @@ mod tests {
             joined.extend_from_slice(values);
             filled_crops.push(filled);
         }
-        // Two of the three leave crops unfilled; the tall one fills them all.
         assert_eq!(filled_crops, [13, 17, 16]);
 
         let batch = processor
@@ -1255,9 +1039,6 @@ mod tests {
         assert_eq!(batch.encoder_input.as_f32().as_slice().unwrap(), joined);
     }
 
-    /// Writes `batch` once through `preprocess_wire` and twice through
-    /// `preprocess` and the write, in every float dtype, and holds the two to
-    /// the same bytes and the same outputs around them.
     fn assert_the_one_pass_wire_is_the_written_tensor(
         processor: &Phi3VisionProcessor,
         batch: &[&DynamicImage],
@@ -1313,12 +1094,6 @@ mod tests {
         }
     }
 
-    /// The one-pass wire against the float path written out, byte for byte,
-    /// in `bfloat16`, `float16` and `float32`: odd sizes, a wide and a tall
-    /// (transposed) image, one that fills every crop, one whose sides are
-    /// whole tiles, a gray and a translucent image, a batch whose images fill
-    /// different crop counts (the zero crops), fewer crops, and the config's
-    /// own mean and std.
     #[test]
     fn the_one_pass_wire_is_the_float_tensor_written_in_every_dtype() {
         use crate::test_support::lcg_rgb_image;
@@ -1370,10 +1145,6 @@ mod tests {
         );
     }
 
-    /// The canvas reports the white rows it was padded with: none for an
-    /// image whole tiles high, one row below an image a row short of a tile,
-    /// all but one row around an image one row high; and none for a tall
-    /// image, whose white band the transpose back turns into columns.
     #[test]
     fn the_canvas_reports_its_white_rows_as_padded() {
         let processor = Phi3VisionProcessor::with_config(4);
@@ -1415,26 +1186,10 @@ mod tests {
         assert_eq!(tall.white, None);
     }
 
-    /// The fill of the white rows gives the floats the table walk gives, bit
-    /// for bit, and the words that writing the walked floats gives, under
-    /// the normalizations here: the checkpoint's, a config's own, means and
-    /// stds at their extremes, and five whose `table[c][255]` is `-0.0` or
-    /// subnormal, which `validate` accepts, or NaN or an infinity of each
-    /// sign, which it refuses and `from_preprocessor_config` does not. The
-    /// kept value is the table's own for 255; a 256x336 canvas whose image
-    /// rows hold every byte value in every channel reads the same both ways
-    /// with white rows above and below of 0 and 0, 0 and 1, 1 and 0, 1 and
-    /// 1, 147 and 147, 168 and 167, 167 and 168, 0 and 335, and 335 and 0
-    /// (every band height is
-    /// [`every_band_height_filled_is_the_table_walked`]'s), and so does
-    /// every canvas the HD rule gives the images here. The wire
-    /// of a 16:9 and a 4:3 image in each float dtype is the float path's
-    /// floats written out.
     #[test]
     fn the_white_rows_filled_read_and_write_as_the_table_walked() {
         use crate::test_support::lcg_rgb_image;
 
-        /// A normalization and a test of what its `table[0][255]` is.
         struct Norm {
             mean: [f64; 3],
             std: [f64; 3],
@@ -1523,9 +1278,7 @@ mod tests {
             }
             for crops in [1, 4, 16] {
                 let processor = Phi3VisionProcessor::with_norm(crops, mean, std);
-                // A width at which an image of one or two rows keeps a row:
-                // with one crop, an image wider than 336 times its height
-                // resizes to no row at all.
+                // With one crop, an image wider than 336 times its height resizes to no row at all.
                 let thin = if crops == 1 { 336 } else { 1344 };
                 for (w, h) in [
                     (672, 335),
@@ -1570,12 +1323,6 @@ mod tests {
         }
     }
 
-    /// Under the checkpoint's normalization, a 256x336 canvas whose image
-    /// rows hold every byte value in every channel reads the same through
-    /// the fill as through the table walk, bit for bit, for every band
-    /// height from 0 to 335 rows split around the image (half above, rounded
-    /// down, the rest below), and at heights 0, 1, 2, 168, 294 and 335 also
-    /// with the band all above and all below: 348 canvases.
     #[test]
     fn every_band_height_filled_is_the_table_walked() {
         let processor = Phi3VisionProcessor::with_config(4);
@@ -1620,8 +1367,6 @@ mod tests {
         assert_eq!(cases, height + 2 * placed_three_ways.len());
     }
 
-    /// Marked `white` fills wide-image white rows on floats, `bfloat16`/`float32` wires, and
-    /// `float16` when `f16c_kernel_runs()` (table bytes otherwise); square and tall stay unchanged.
     #[test]
     fn both_paths_take_the_white_rows_from_the_kept_value() {
         use crate::test_support::lcg_rgb_image;
@@ -1689,8 +1434,6 @@ mod tests {
                 assert_eq!(white_rows, 3 * 2 * 294, "{path}");
             }
         }
-        // The global view is interpolated from the canvas's floats, white rows included: the marked
-        // processor's float-tile wires, global view and all, are its float path written out.
         let floats = marked.preprocess(&[&wide]).unwrap();
         let mut global_dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
         if f16c_kernel_runs() {
@@ -1747,7 +1490,6 @@ mod tests {
         assert_eq!(processor.num_crops, 8);
         assert_eq!(processor.mean, [0.5, 0.5, 0.5]);
         assert_eq!(processor.std, [0.5, 0.5, 0.5]);
-        // The kept table is the config's mean and std, not the default's.
         assert_eq!(
             processor.table,
             transforms::to_tensor_then_normalize_table(&[0.5; 3], &[0.5; 3])
@@ -1756,8 +1498,6 @@ mod tests {
 
     #[test]
     fn test_transpose_equivalence() {
-        // Test that fliph().rotate270() correctly implements PIL's Image.TRANSPOSE
-        // TRANSPOSE swaps x and y coordinates: pixel at (x, y) goes to (y, x)
         use image::{GenericImageView, Rgb, RgbImage};
 
         let mut img = RgbImage::new(100, 200);
@@ -1769,19 +1509,12 @@ mod tests {
         let img = DynamicImage::ImageRgb8(img);
         let transposed = img.fliph().rotate270();
 
-        // After TRANSPOSE: (x, y) -> (y, x)
         assert_eq!(transposed.get_pixel(0, 0).0[0..3], [255, 0, 0]); // (0,0) -> (0,0)
         assert_eq!(transposed.get_pixel(0, 99).0[0..3], [0, 255, 0]); // (99,0) -> (0,99)
         assert_eq!(transposed.get_pixel(199, 0).0[0..3], [0, 0, 255]); // (0,199) -> (199,0)
         assert_eq!(transposed.get_pixel(199, 99).0[0..3], [255, 255, 0]); // (99,199) -> (199,99)
     }
 
-    /// The pixel values of the checkpoint's own image processor (num_crops 4),
-    /// bit for bit in `f32` and on the bfloat16 wire, on four generator
-    /// images: a landscape and a portrait (the transposed path) that pad to
-    /// 672x672, a 7x5 image, and a 1000x60 one whose HD size is 1344x336 (the
-    /// width axis at four times the tile). The digests are SHA-256 of the
-    /// processor's `pixel_values` bytes.
     #[test]
     fn pixel_values_match_the_checkpoint_processor() {
         use sha2::{Digest, Sha256};
@@ -1861,9 +1594,6 @@ mod tests {
         }
     }
 
-    /// An image with no pixel on a side never reaches the HD transform's scale
-    /// loop, which divides by the shorter side and would not end: the batch
-    /// and the token count refuse it first, in either orientation and at 0x0.
     #[test]
     fn an_image_with_a_zero_side_is_refused_before_the_hd_transform() {
         let processor = Phi3VisionProcessor::with_config(4);
@@ -1888,9 +1618,6 @@ mod tests {
         }
     }
 
-    /// The token count from the declared size alone agrees with the count the
-    /// transformed image gives, at both crop budgets, in both orientations,
-    /// whether or not the target's height needs padding to a whole tile.
     #[test]
     fn the_token_count_from_the_declared_size_matches_the_transformed_image() {
         for num_crops in [4, 16] {
@@ -1923,12 +1650,6 @@ mod tests {
         }
     }
 
-    /// An image whose longer side is more than `num_crops * 336` times its
-    /// shorter side scales to a target with no pixel on its shorter side
-    /// (6000x1 -> 1344x0 at four crops, 1x6000 -> 0x1344), on which the
-    /// reference's resize raises: the batch and the token count refuse it
-    /// with the sizes named in the image's own orientation, while the 1344x1
-    /// edge that keeps a pixel is served.
     #[test]
     fn an_image_with_no_pixel_of_height_after_the_hd_transform_is_refused() {
         let processor = Phi3VisionProcessor::with_config(4);
@@ -1968,8 +1689,6 @@ mod tests {
         assert!(matches!(result, Err(TransformError::EmptyBatch)));
     }
 
-    /// The float path's batch and the one-pass wire in every float dtype,
-    /// for a processor made without [`Phi3VisionProcessor::validate`].
     fn both_paths(
         processor: &Phi3VisionProcessor,
         image: &DynamicImage,
@@ -1991,8 +1710,6 @@ mod tests {
         results
     }
 
-    /// A batch of 2^40 crops is more bytes than any allocation holds: the
-    /// request reads an error, on the float path and on the one-pass wire.
     #[test]
     fn a_batch_that_cannot_be_reserved_is_an_error() {
         let processor = Phi3VisionProcessor::with_config(1 << 40);
@@ -2008,11 +1725,6 @@ mod tests {
         }
     }
 
-    /// A batch of 2^46 crops is more elements than `usize` counts: the size
-    /// overflows before any room is asked, and the request reads an error,
-    /// on the float path and on the one-pass wire. A batch whose floats
-    /// `usize` counts but whose two-byte words it does not is refused as an
-    /// overflow on every wire, the words counted in bytes.
     #[test]
     fn a_batch_whose_size_overflows_is_an_error() {
         let image = create_test_image(1, 1, Rgb([0, 0, 0]));
@@ -2039,9 +1751,6 @@ mod tests {
         }
     }
 
-    /// `validate` refuses a crop count of zero, one whose HD width
-    /// (`num_crops * 336`) passes `u32`, and `usize::MAX`; it keeps the
-    /// default and the largest count whose HD width fits.
     #[test]
     fn validate_refuses_no_crop_and_a_crop_count_past_the_hd_width() {
         let largest = (u32::MAX / TILE_SIZE) as usize;
@@ -2058,12 +1767,6 @@ mod tests {
         }
     }
 
-    /// A mean and std whose table holds a value that is not finite are
-    /// refused by `validate`: a std of zero, one that is zero in `f32`, one
-    /// so small the division overflows, a mean past `f32`. The unchecked
-    /// road refuses a mean or a std of fewer than three channels without
-    /// reading it, also beside a crop count of zero, and takes a config that
-    /// sets neither and one whose small std still gives finite values.
     #[test]
     fn a_table_that_is_not_finite_and_a_short_mean_or_std_are_refused() {
         let from = |json: &str| {
@@ -2099,18 +1802,12 @@ mod tests {
         }
     }
 
-    /// The padded canvas is a buffer of the pool. Its bytes are a previous
-    /// request's (the sentinel in a debug build), so the image's rows and
-    /// the two white bands must cover every one of them; and a request
-    /// returns the buffer, for a wide image (the canvas is the HD image) and
-    /// for a tall one (the canvas is transposed back, then returned).
     #[test]
     fn the_padded_canvas_is_taken_from_the_pool_and_returned_to_it() {
         use crate::vision::execution::on_caller;
         static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         buffer_pool::with_pool(&POOL, || {
             let processor = Phi3VisionProcessor::with_config(4);
-            // 672x378 pads to 672x672: 147 white rows above and 147 below.
             let rows = RgbImage::from_raw(672, 378, lcg_bytes(672 * 378 * 3, 7)).expect("672x378");
             let mut expected = RgbImage::from_pixel(672, 672, Rgb([255, 255, 255]));
             image::imageops::replace(&mut expected, &rows, 0, 147);
@@ -2138,8 +1835,6 @@ mod tests {
                     "round {round}: the canvas is idle in the pool"
                 );
             }
-            // On the caller's thread every band of the resize takes and returns its buffer here,
-            // so what the pool holds does not depend on how the resize is split across threads.
             for (width, height) in [(1920, 1080), (1080, 1920)] {
                 let image = create_test_image(width, height, Rgb([90, 120, 150]));
                 on_caller(|| processor.preprocess(&[&image])).expect("a photo");
@@ -2158,10 +1853,6 @@ mod tests {
         });
     }
 
-    /// `hd_tensor` matches `to_tensor_by_table` bit for bit across all 256 byte
-    /// values in every channel, across five normalizations, across pixel counts
-    /// leaving every remainder modulo 16 (`1..=33`), and with symmetric and
-    /// asymmetric white-row bands.
     #[test]
     fn hd_tensor_matches_the_table_bit_for_bit_across_all_bytes_and_tails() {
         let norms = [
@@ -2171,8 +1862,6 @@ mod tests {
             ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
             ([0.123456, 0.654321, 0.999999], [0.333333, 0.777777, 1e-20]),
         ];
-        // Every byte 0..=255 in each channel, shifted per channel so all three
-        // channels carry distinct bytes in every pixel.
         let all_bytes: Vec<u8> = (0..256_u32)
             .flat_map(|b| [b as u8, b.wrapping_add(85) as u8, b.wrapping_add(170) as u8])
             .collect();
@@ -2192,8 +1881,6 @@ mod tests {
             );
         }
 
-        // Tail lengths 1..=33 (no white rows) and banded white rows (symmetric
-        // and asymmetric) with both small and multi-band widths.
         let processor = Phi3VisionProcessor::with_config(4);
         for pixels in (1_usize..=33).chain([67]) {
             let img = DynamicImage::ImageRgb8(
@@ -2246,10 +1933,6 @@ mod tests {
         }
     }
 
-    /// Eight threads sharing one `Phi3VisionProcessor` produce bit-identical
-    /// `preprocess` and `preprocess_wire` outputs across all supported dtypes
-    /// and canvas shapes (1x1, landscape padded, portrait transposed, RGBA,
-    /// grayscale, and a 16-crop grid).
     #[test]
     fn hd_tensor_is_bit_identical_across_wires_formats_and_eight_threads() {
         use std::sync::Arc;
@@ -2325,7 +2008,6 @@ mod tests {
             );
         }
 
-        // Largest default grid (num_crops = 16).
         let big_proc = Phi3VisionProcessor::new();
         let big = DynamicImage::ImageRgb8(
             RgbImage::from_raw(500, 500, lcg_bytes(500 * 500 * 3, 29)).unwrap(),
@@ -2356,16 +2038,10 @@ mod tests {
         buffer_pool::recycle_image(canvas);
     }
 
-    /// Every decoded DynamicImage color type (L8, L16 across all 65,536 u16
-    /// values, LA8, LA16, RGB8, RGBA8, RGB16, RGBA16) at small, square,
-    /// landscape, portrait, and strip sizes produces bit-identical output to
-    /// `DynamicImage::ImageRgb8(image.to_rgb8())` across `preprocess`,
-    /// `preprocess_wire` (bf16, f16, f32), and multi-image batches.
     #[test]
     fn every_color_type_and_size_matches_to_rgb8_on_all_entries() {
         let processor = Phi3VisionProcessor::with_norm(4, CLIP_MEAN, CLIP_STD);
 
-        // Exhaustive check over all 65,536 u16 values of ImageLuma16.
         let l16_all = DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(256, 256, |x, y| {
             image::Luma([((y << 8) | x) as u16])
         }));
@@ -2399,10 +2075,6 @@ mod tests {
             );
         }
 
-        // L8 at num_crops = 4: upscaled sizes (1x1..336x336, 400x300, 300x400,
-        // 600x10, 10x600), exact identity (672x672 -> 672x672), and downscaling
-        // landscape, portrait (via transpose_luma), and strip sizes taking the
-        // single-channel resize.
         let sizes = [
             (1u32, 1u32, (672u32, 672u32)),
             (16, 16, (672, 672)),
@@ -2459,7 +2131,6 @@ mod tests {
             }
         }
 
-        // All remaining DynamicImage variants (LA8, LA16, RGB8, RGBA8, RGB16, RGBA16).
         let (w, h) = (37u32, 53u32);
         let n = w as usize * h as usize;
         let variants = [
@@ -2533,7 +2204,6 @@ mod tests {
             );
         }
 
-        // Mixed multi-image batch (landscape L8, portrait L8, RGB8).
         let b0 = DynamicImage::ImageLuma8(
             image::GrayImage::from_raw(120, 80, lcg_bytes(120 * 80, 1)).unwrap(),
         );
@@ -2575,19 +2245,13 @@ mod tests {
         );
     }
 
-    /// Direct checks on `transpose_luma` (portrait, overlong container, empty)
-    /// and `resize_bilinear_pil_pooled_into` (identity and downscale on L8),
-    /// plus buffer-pool recycling for both the single-channel resize and the
-    /// portrait transpose.
     #[test]
     fn gray_luma_resize_and_transpose_match_to_rgb8_and_recycle_pool() {
         use crate::buffer_pool::BufferPool;
 
-        // Empty transpose stays total.
         let empty = image::GrayImage::new(0, 0);
         assert_eq!(transforms::transpose_luma(&empty).dimensions(), (0, 0));
 
-        // Portrait with overlong container matches fliph().rotate270().
         let mut raw = lcg_bytes(73 * 139, 41);
         raw.extend_from_slice(&[0xEE; 9]);
         let grey = image::GrayImage::from_raw(73, 139, raw).unwrap();
@@ -2599,7 +2263,6 @@ mod tests {
         assert_eq!(got.dimensions(), want.dimensions());
         assert_eq!(got.as_raw(), want.as_raw());
 
-        // Identity and downscale through resize_bilinear_pil_pooled_into match RGB8.
         for ((iw, ih), (ow, oh)) in [((336, 336), (336, 336)), ((800, 600), (672, 504))] {
             let l8 = DynamicImage::ImageLuma8(
                 image::GrayImage::from_raw(iw, ih, lcg_bytes(iw as usize * ih as usize, iw))
@@ -2613,12 +2276,8 @@ mod tests {
             assert_eq!(got, want, "{iw}x{ih} -> {ow}x{oh}");
         }
 
-        // Pool check: the single-channel resize's output and the portrait
-        // transpose buffer both return to the pool.
         static MINE_RESIZE: BufferPool = BufferPool::new();
         buffer_pool::with_pool(&MINE_RESIZE, || {
-            // Width-only 1200x756 -> 1008x756 takes no intermediate band buffer;
-            // only the recycled 762,048 B single-channel output enters the 1 MiB class.
             let l8 = DynamicImage::ImageLuma8(
                 image::GrayImage::from_raw(1200, 756, lcg_bytes(1200 * 756, 5)).unwrap(),
             );
@@ -2634,8 +2293,6 @@ mod tests {
 
         static MINE_PORTRAIT: BufferPool = BufferPool::new();
         buffer_pool::with_pool(&MINE_PORTRAIT, || {
-            // 900x1200 portrait: transpose_luma holds 1,080,000 B (2 MiB class)
-            // and the 672x672x3 canvas holds 1,354,752 B (also 2 MiB class).
             let portrait = DynamicImage::ImageLuma8(
                 image::GrayImage::from_raw(900, 1200, lcg_bytes(900 * 1200, 9)).unwrap(),
             );
@@ -2650,8 +2307,6 @@ mod tests {
         });
     }
 
-    /// Pins `Float16` tile-writer dispatch to `encoder_inputs::f16c_kernel_runs()` and observes
-    /// actual F16C kernel values converted on a 1x1 `Float16` wire request.
     #[test]
     fn float16_wire_selects_fast_write_floats_road_when_f16c_active() {
         let processor = Phi3VisionProcessor::new();
@@ -2683,8 +2338,6 @@ mod tests {
         );
     }
 
-    /// Verifies `write_floats` equals `WireWriter::of_table` on 256x3 levels, white runs, four
-    /// configs, square 1x1..4x4 and 16-crop grids, mixed batches, and dirty pools.
     #[test]
     fn float16_wire_matches_table_road_across_every_level_config_grid_and_dirty_buffer() {
         use crate::{buffer_pool::BufferPool, test_support::lcg_rgb_image};
@@ -2747,7 +2400,6 @@ mod tests {
             assert_eq!(got_float, got_table, "{name} float road vs table road");
         }
 
-        // Square 1x1..4x4 grids via `with_config(n * n)`.
         let tile = TILE_SIZE as usize;
         for n in 1..=4usize {
             let p = Phi3VisionProcessor::with_config(n * n);
@@ -2763,7 +2415,6 @@ mod tests {
             assert_eq!(slot_float, slot_table, "dirty slot square {n}x{n}");
         }
 
-        // Default 16-crop grids: 4x4, 5x3, 3x5, 4x4, and 16x1 (plus 4x1 in the 256x17 loop).
         let processor = Phi3VisionProcessor::new();
         let table_writer = WireWriter::of_table(&processor.table, EncoderDtype::Float16).unwrap();
         let imgs = [

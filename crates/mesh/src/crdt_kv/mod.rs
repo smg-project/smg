@@ -1,7 +1,3 @@
-// ============================================================================
-// CRDT OR-Map - High-Performance Transparent CRDT KV Storage
-// ============================================================================
-
 mod crdt;
 mod engine;
 mod epoch_max_wins;
@@ -11,7 +7,6 @@ mod operation;
 mod replica;
 mod watermark;
 
-// Export core types
 pub use crdt::CrdtOrMap;
 pub use epoch_max_wins::{decode, encode, EpochCount, EPOCH_MAX_WINS_ENCODED_LEN};
 pub use merge_strategy::MergeStrategy;

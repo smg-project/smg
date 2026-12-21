@@ -1,16 +1,11 @@
-//! Refusal order determines which shortfall to name across enforcing limits.
-//! Each limit counts only its own first shortfall, regardless of list order.
-
 use std::{cell::RefCell, thread};
 
 use super::*;
 
-/// Requests and tokens are per minute at the full host share.
 fn enforcing(by: RateLimitBy, requests: Option<u32>, tokens: Option<u32>) -> Limit {
     Limit::new(by, requests, tokens, 1.0).enforcing(true)
 }
 
-/// Pass the same enforcement flag the engine keeps for the list.
 fn refused(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Option<NoRoom> {
     let enforces = limits.iter().any(Limit::enforces);
     judge(limits, enforces, tenant, tokens, now, |_| ())
@@ -75,7 +70,6 @@ fn a_refusal_names_the_first_amount_with_no_room() {
     assert_eq!(counts.would_refuse, [0, 0, 0, 0, 0, 0]);
 }
 
-/// A request above a new tenant's full token limit counts as a refusal without creating a counter.
 #[test]
 fn a_request_no_retry_helps_names_its_amount() {
     let by_admission = [enforcing(RateLimitBy::Admission, Some(10), Some(100))];
@@ -110,7 +104,6 @@ fn several_limits_name_the_first_amount_in_the_order_whatever_their_place() {
         };
         let (a, b) = (tenant(1), tenant(2));
         assert_eq!(lacking(&limits, a, 90, MINUTE), None);
-        // The admission lacks ten tokens, and the tenant its one request.
         assert_eq!(
             lacking(&limits, a, 20, MINUTE),
             Some(LimitAmount::Requests),
@@ -128,7 +121,6 @@ fn several_limits_name_the_first_amount_in_the_order_whatever_their_place() {
     }
 }
 
-/// Recording charges must preserve the judge's choice of amount.
 #[test]
 fn the_judge_that_marks_names_the_amount_too() {
     let limits = [
@@ -144,8 +136,6 @@ fn the_judge_that_marks_names_the_amount_too() {
     assert_eq!(limits[1].read().refused, [1, 0, 0, 0, 0, 0]);
 }
 
-/// Even when another limit refuses, a non-enforcing limit counts what it would refuse
-/// without affecting the amount named.
 #[test]
 fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
     let limit = Limit::new(RateLimitBy::Admission, Some(2), Some(100), 1.0);
@@ -188,7 +178,6 @@ fn a_limit_that_does_not_enforce_counts_what_it_would_refuse_by_amount() {
         [0, 1, 0, 0, 0, 0],
         "it has room for five tokens"
     );
-    // An unseen tenant has its full budget, even when checked without taking a counter.
     assert_eq!(
         lacking(&limits, tenant(2), 51, MINUTE),
         Some(LimitAmount::Requests)
@@ -233,7 +222,6 @@ fn a_limit_that_does_not_enforce_tells_the_amount_it_would_refuse_by() {
     assert_eq!(limits[1].read().would_refuse, [1, 0, 0, 0, 0, 0]);
 }
 
-/// Each refusal must count once under one amount across all tenant table locks.
 #[test]
 fn the_counts_by_amount_sum_to_the_results_count_over_every_lock() {
     let limits = [enforcing(RateLimitBy::Tenant, Some(1), Some(1_000))];
@@ -253,7 +241,6 @@ fn the_counts_by_amount_sum_to_the_results_count_over_every_lock() {
     assert_eq!(counts.refused, [800, 0, 0, 0, 0, 0]);
 }
 
-/// Only `Refused` and `WouldRefuse` report rows by amount, in refusal order.
 #[test]
 fn the_rows_by_amount_are_those_of_the_amounts_a_limit_states() {
     let both = Limit::new(RateLimitBy::Admission, Some(1), Some(10), 1.0);
@@ -283,8 +270,6 @@ fn the_rows_by_amount_are_those_of_the_amounts_a_limit_states() {
     );
 }
 
-/// Keep inherited counts visible across scrapes. For each result, omit an unstated
-/// amount if its count is zero.
 #[test]
 fn a_successor_keeps_the_row_of_an_amount_it_states_no_more() {
     let standing = [enforcing(RateLimitBy::Admission, Some(1), None)];
@@ -307,8 +292,6 @@ fn a_successor_keeps_the_row_of_an_amount_it_states_no_more() {
     );
 }
 
-/// The longest wait across all amounts sets the hint, so tokens can rule out a retry
-/// even when the refusal names requests.
 #[test]
 fn a_refusal_no_retry_helps_names_the_first_amount_all_the_same() {
     let no_retry = |amount| {

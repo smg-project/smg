@@ -1,6 +1,5 @@
 use super::*;
 
-/// `RequestFacts::in_flight` returns the row's own count.
 #[test]
 fn a_rows_requests_in_flight_are_the_rows_own() {
     let row = |position, in_flight| Candidate {
@@ -37,12 +36,8 @@ fn health_flags_compose_into_the_two_routability_reads() {
 #[test]
 #[expect(clippy::print_stdout, reason = "the case reports the candidate layout")]
 fn a_candidate_row_is_two_lines_and_its_affinity_facts_20_bytes() {
-    // The filters walk the rows once a filter, so the rows' stride is a
-    // cost every policy pays: the pin is exact, 128 bytes at a 64-byte
-    // alignment, and a change of any number here carries the crate's
-    // decision bench (`benches/decision.rs`) where the pull-request gate
-    // runs as well as on a build host: the two read a narrower stride in
-    // opposite directions.
+    // The pin is exact, 128 bytes at a 64-byte alignment; a change must be checked against the
+    // decision bench (`benches/decision.rs`).
     let size = size_of::<Candidate>();
     let alignment = align_of::<Candidate>();
     println!("Candidate size {size} bytes, alignment {alignment} bytes");
@@ -50,9 +45,6 @@ fn a_candidate_row_is_two_lines_and_its_affinity_facts_20_bytes() {
     assert_eq!(size_of::<AffinityFacts>(), 20);
 }
 
-/// A record made ready is one the health and admission filters keep
-/// and an engine of its own, and every field it does not write is the
-/// default's. A default record is dropped by three of those filters.
 #[test]
 fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
     use crate::{
@@ -90,30 +82,14 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
     assert_eq!(format!("{rest:?}"), format!("{unset:?}"));
 }
 
-/// A request's facts are copied where a decision narrows or resumes
-/// them, so their size is a cost of those decisions: the pin is exact.
-/// The signal cells are one word, for every signal, and the client's
-/// key is one word more. The ring a caller lends is two words, where
-/// the request stands on it two more, and a pair's decode side's own
-/// places there two more. A text's two lengths are one word: its
-/// characters fill what was spare, and its bytes take the word. The
-/// word that says the request's own id handed its session key is one
-/// byte of what is spare. The match of a lent tree that named the rows
-/// is two counts beside them, one word more
-/// ([`AffinityRows::tree`]). The blocks of its prompt that a worker
-/// holds, which the estimate of a request's uncached tokens reads, are
-/// the last two bytes that were spare: a count of blocks, where a count
-/// of tokens would take a word. The borrowed decode view adds one
-/// word per decision. A field the facts gain beyond the spare
-/// bytes moves this number and carries the decision bench's cells
-/// that copy the facts (`benches/decision.rs`).
 #[test]
 fn a_requests_facts_take_the_pinned_bytes() {
-    assert_eq!(size_of::<RequestFacts<'_>>(), 336);
+    // Decisions copy the facts, so the pin is exact; run `benches/decision.rs` when it moves.
+    assert_eq!(size_of::<RequestFacts<'_>>(), 344);
 }
 
 #[test]
-fn a_candidate_rows_fields_take_111_bytes() {
+fn a_candidate_rows_fields_take_119_bytes() {
     // The row is written once per candidate per decision, so what its
     // fields take is a cost every policy pays. The alignment leaves
     // spare bytes, so the row's size no longer says it, and a field
@@ -146,6 +122,7 @@ fn a_candidate_rows_fields_take_111_bytes() {
         load,
         load_sampled_at_micros,
         decode_slot,
+        load_publication,
         session_hit,
         session_in_flight,
         pair_class,
@@ -160,14 +137,9 @@ fn a_candidate_rows_fields_take_111_bytes() {
         key,
         engine,
     );
-    assert_eq!(ends.into_iter().max(), Some(111));
+    assert_eq!(ends.into_iter().max(), Some(119));
 }
 
-/// A request's size in blocks is its tokens over its block size: the size
-/// its host counted with where the request states one, the view's where
-/// it states none. It is never under one, and never under the block
-/// hashes the host sent. A request of text states its length and no
-/// count of tokens: its windows are bytes.
 #[test]
 fn a_requests_blocks_are_its_tokens_over_its_block_size_and_never_under_its_hashes() {
     let hashes = [1u64, 2, 3];
@@ -177,20 +149,14 @@ fn a_requests_blocks_are_its_tokens_over_its_block_size_and_never_under_its_hash
         block_hashes: &hashes[..hashed],
         ..RequestFacts::default()
     };
-    // 100 tokens at the view's 16 are six whole blocks.
     assert_eq!(sized(100, 0, 0).blocks(16), 6);
     assert_eq!(sized(100, 0, 0).block_size_or(16), 16);
-    // At the size its host counted with, the view's is not read.
     assert_eq!(sized(100, 32, 0).blocks(16), 3);
     assert_eq!(sized(100, 32, 0).block_size_or(16), 32);
-    // Under one block, and with no token counted: one block.
     assert_eq!(sized(5, 0, 0).blocks(16), 1);
     assert_eq!(sized(0, 0, 0).blocks(16), 1);
-    // Never under the hashes the host sent, and over them by its tokens.
     assert_eq!(sized(20, 0, 3).blocks(16), 3);
     assert_eq!(sized(100, 0, 3).blocks(16), 6);
-    // A text of 200 two-byte characters is 400 bytes: six windows of 64.
-    // Read by its characters it would be three.
     let text = RequestFacts {
         hash_kind: HashKind::Text,
         prompt_chars: 200,
@@ -222,9 +188,6 @@ fn a_filled_affinity_column_reads_the_entry_at_the_candidates_index() {
     assert_eq!(read, [3, 5, 8]);
 }
 
-/// A column that holds an entry is never read as a default past its
-/// end: zero is a real answer (a cold worker), so a forgiving read would
-/// turn a column filled for another pool into a routing change.
 #[test]
 #[should_panic(expected = "index out of bounds")]
 fn a_read_past_a_filled_affinity_column_is_not_a_default() {
@@ -236,9 +199,6 @@ fn a_read_past_a_filled_affinity_column_is_not_a_default() {
     let _ = facts.affinity_at(1);
 }
 
-/// A pass's walk of the rows named reads each row as the search does, in
-/// whatever order the pass asks: ascending, a row twice, a row behind
-/// the cursor.
 #[test]
 fn a_walk_of_the_rows_named_reads_each_row_as_the_search_does() {
     let holders = [(1, 4, 0), (4, 9, 2), (5, 1, 7), (9, 3, 0)].map(
@@ -264,15 +224,11 @@ fn a_walk_of_the_rows_named_reads_each_row_as_the_search_does() {
             assert_eq!(walk.entry(row), named.entry(row), "row {row} of {order:?}");
         }
     }
-    // No row named: nothing held at any row.
     let mut walk = AffinityRows::default().walk();
     assert_eq!(walk.entry(0), AffinityFacts::default());
     assert_eq!(walk.entry(3), AffinityFacts::default());
 }
 
-/// Rows named in the column's place read through the same accessor: a
-/// named row reads what the host said it holds, by both readings, and
-/// every other row nothing held. Beside a column the column is read.
 #[test]
 fn rows_named_in_the_columns_place_read_what_each_holds() {
     let holders = [
@@ -299,16 +255,12 @@ fn rows_named_in_the_columns_place_read_what_each_holds() {
         (held.overlap_blocks, held.predicted_blocks)
     });
     assert_eq!(read, [(0, 0), (9, 0), (0, 0), (3, 7), (0, 0)]);
-    // A row is named whatever it holds: a tree's match names a row of
-    // no whole block, whose entry reads as nothing held.
     let rows = facts.named.expect("rows named");
     let named = [0, 1, 2, 4, 511].map(|index| rows.names(index));
     assert_eq!(named, [false, true, false, true, false]);
     let mut walk = rows.walk();
     let walked = [0, 1, 4, 2].map(|index| walk.names(index));
     assert_eq!(walked, [false, true, true, false]);
-    // A tree's match clears a threshold by one division of its two
-    // counts, and a request of no size clears none.
     assert!(TreeMatch::new(31, 100).clears(0.3));
     assert!(!TreeMatch::new(3, 10).clears(0.3));
     assert!(!TreeMatch::new(0, 0).clears(0.0));
@@ -321,7 +273,6 @@ fn rows_named_in_the_columns_place_read_what_each_holds() {
         RequestFacts::default().affinity_at(1),
         AffinityFacts::default()
     );
-    // Beside a column the column is read.
     let column = [
         AffinityFacts::default(),
         AffinityFacts {
@@ -353,8 +304,6 @@ fn an_identity_fingerprint_is_stable_and_never_zero() {
     assert!(!a.is_none());
     assert!(Identity::NONE.is_none());
     assert_eq!(Identity::hashed(a.hash).hash, a.hash);
-    // The empty key is present too: a fingerprint is never the absent
-    // marker.
     assert_ne!(fingerprint(b""), 0);
 }
 
@@ -377,9 +326,8 @@ fn a_sessions_value_is_pinned_for_a_fixed_key_model_and_each_phase() {
     assert_eq!(of(Phase::Prefill), 0x619f_dbb0_c262_9a55);
     assert_eq!(of(Phase::Decode), 0x3e92_fbbd_183d_f4b6);
     assert_eq!(of(Phase::Encode), 0x3780_ba54_336a_57d0);
-    // The lift of a zero result is a term of the formula. The mix sends
-    // 0 to 0 and no other value there, so one key of a model and phase
-    // would read as no session: it reads 1, and is a session.
+    // The mix sends 0 to 0 and no other value there, so a zero result is lifted to 1 to stay a
+    // session.
     let lifted = RequestFacts {
         model: "model-a",
         session_key: Identity::hashed(0x2bb0_c344_f139_5abd),
@@ -391,9 +339,6 @@ fn a_sessions_value_is_pinned_for_a_fixed_key_model_and_each_phase() {
     assert!(!lifted.is_none());
 }
 
-/// The formula runs backwards: a session's value gives its key's
-/// fingerprint within the same model and phase, on the contract's own
-/// numbers and across keys, models and phases.
 #[test]
 fn a_sessions_value_gives_its_keys_fingerprint_back_within_its_model_and_phase() {
     let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
@@ -422,15 +367,11 @@ fn a_sessions_value_gives_its_keys_fingerprint_back_within_its_model_and_phase()
         let read = key_of_session(session, fingerprint(name.as_bytes()), phase);
         assert_eq!(read, key, "key-{index} under {name}, {phase:?}");
     }
-    // No session has no key, and neither has the one value a model and
-    // a phase give the fingerprint no key has.
     assert_eq!(key_of_session(0, model, Phase::Single), 0);
     assert_eq!(
         key_of_session(0xc771_96d2_b9cf_9497, model, Phase::Single),
         0
     );
-    // The value the formula lifts a zero result to reads as the key it
-    // sends there by itself, whose session it is too.
     let sent = key_of_session(1, model, Phase::Single);
     let lifted = RequestFacts {
         model: "model-a",
@@ -440,10 +381,6 @@ fn a_sessions_value_gives_its_keys_fingerprint_back_within_its_model_and_phase()
     assert_eq!((sent, lifted.session().get()), (0xbddd_7c85_982a_9f6f, 1));
 }
 
-/// A caller in the crate that keeps the fingerprint of a model's name
-/// states a key's session by the formula's own entry: the value a
-/// request's facts give, across keys, models and phases, and `1` for the
-/// key the formula lifts there.
 #[test]
 fn a_kept_fingerprint_states_the_session_a_requests_facts_give() {
     let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
@@ -476,15 +413,11 @@ fn a_session_is_one_key_in_one_model_and_phase_whatever_form_the_key_takes() {
         session_key: Identity::plain("conversation-7"),
         ..RequestFacts::default()
     };
-    // A host that holds the key's fingerprint alone names the same
-    // session.
     let hashed = RequestFacts {
         session_key: Identity::hashed(fingerprint(b"conversation-7")),
         ..plain
     };
     assert_eq!(plain.session(), hashed.session());
-    // So does a host that carries the model's fingerprint, made once a
-    // model, where this one fingerprints the name at the read.
     let carried = RequestFacts {
         model_fingerprint: ModelFingerprint::of("model-a"),
         ..plain
@@ -505,12 +438,9 @@ fn a_session_is_one_key_in_one_model_and_phase_whatever_form_the_key_takes() {
     for other in [other_model, other_phase, other_key] {
         assert_ne!(plain.session(), other.session());
     }
-    // The model's part is its name as the request carries it: no name
-    // is a name too.
     let unnamed = RequestFacts { model: "", ..plain };
     assert!(!unnamed.session().is_none());
     assert_ne!(unnamed.session(), plain.session());
-    // No key, no session.
     let keyless = RequestFacts {
         session_key: Identity::NONE,
         ..plain
@@ -518,12 +448,6 @@ fn a_session_is_one_key_in_one_model_and_phase_whatever_form_the_key_takes() {
     assert!(keyless.session().is_none());
 }
 
-/// A session key's count stands on a worker's object under one of two
-/// names. Under the key's text the name is the text the request
-/// carries, and a key carried as its fingerprint alone has none. Under
-/// the session's number it is the number's sixteen digits: one name for
-/// the key in either form, another for another model. A request with
-/// no key has no name under either.
 #[test]
 fn a_sessions_count_is_named_by_where_it_stands() {
     let plain = RequestFacts {
@@ -555,7 +479,6 @@ fn a_sessions_count_is_named_by_where_it_stands() {
     let keyless = RequestFacts::default();
     assert_eq!(named(text, &keyless), None);
     assert_eq!(named(number, &keyless), None);
-    // The number's text: every digit, the highest first.
     let text_of = |value| {
         let mut buffer = [0; Session::TEXT_LEN];
         Session::from_raw(value).text(&mut buffer).to_owned()
@@ -565,9 +488,8 @@ fn a_sessions_count_is_named_by_where_it_stands() {
     assert_eq!(text_of(0x0123_4567_89ab_cdef), "0123456789abcdef");
 }
 
-/// A carried fingerprint is the host's word that it is the name's. A
-/// debug build stops the read of one that is another name's; a release
-/// build trusts it, and the request is then that other model's session.
+/// A carried fingerprint is the host's word that it is the name's; a debug build stops on a
+/// mismatch, a release build trusts it.
 #[test]
 #[cfg_attr(
     debug_assertions,

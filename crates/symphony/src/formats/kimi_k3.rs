@@ -1,19 +1,11 @@
-//! Kimi K3: a turn of tagged regions. The template writes every region between an `<|open|>` tag
-//! and a `<|close|>` tag, each a special token followed by the region's word and the `<|sep|>`
-//! token: the thought between `<|open|>think<|sep|>` and `<|close|>think<|sep|>`, the answer
-//! between `<|open|>response<|sep|>` and `<|close|>response<|sep|>`, the calls of one turn between
-//! `<|open|>tools<|sep|>` and `<|close|>tools<|sep|>`, each call between
-//! `<|open|>call tool="…" index="N"<|sep|>` and `<|close|>call<|sep|>`, and the whole turn closed
-//! by `<|close|>message<|sep|>`. As recorded for `moonshotai/Kimi-K3`.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Kimi K3: a turn of tagged regions, each between an `<|open|>` and a `<|close|>` tag of a special
+//! token, the region's word, any attributes and `<|sep|>`, as recorded for `moonshotai/Kimi-K3`.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::attributed::Tags,
 };
 
-/// The Kimi K3 table.
 pub fn kimi_k3() -> Format {
     let format = Format::new("kimi_k3")
         .terminal("think_open", "<|open|>think<|sep|>")
@@ -83,10 +75,8 @@ mod tests {
         Declared,
     };
 
-    /// The generation prompt's tail: the assistant's message opened, and its thought.
     const PROMPT: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>";
 
-    /// A recorded output: an empty thought, an empty answer, one call with a string and an object.
     const OUTPUT: &str = concat!(
         "<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|>",
         "<|open|>tools<|sep|><|open|>call tool=\"ChaDri_change_drink\" index=\"1\"<|sep|>",
@@ -248,9 +238,6 @@ mod tests {
         assert_eq!(starts, [(0, "f"), (1, "g"), (2, "h")]);
         assert_eq!(arguments_of(&events, 0), r#"{"a": true}"#);
         assert_eq!(arguments_of(&events, 1), "{}");
-        // The block's close ended `h` inside a string: the model ended the call, so the string
-        // is closed with the value's bytes whole, and the one word of no bytes before the
-        // closing quote says the marker closed it.
         assert_eq!(arguments_of(&events, 2), r#"{"b": "x"}"#);
         let at = events
             .iter()
@@ -272,8 +259,6 @@ mod tests {
 
     #[test]
     fn the_end_of_turn_tag_closes_whatever_is_open() {
-        // A thought, an answer and a call each cut by `<|close|>message<|sep|>`: the region ends,
-        // and the tag is wrapping.
         let thought = "A thought.<|close|>message<|sep|>";
         let events = run(PROMPT, &[thought]);
         assert_eq!(bytes(&events), thought);
@@ -326,7 +311,6 @@ mod tests {
         );
         assert_eq!(arguments_of(&events, 0), "{}");
 
-        // The answer's opening ends the thought the same way, at every cut.
         let answer =
             "A plan.<|open|>response<|sep|>Hi<|close|>response<|sep|><|close|>message<|sep|>";
         for cut in 0..answer.len() {
@@ -386,10 +370,6 @@ mod tests {
 
     #[test]
     fn a_partial_argument_close_at_the_stop_is_a_cut_tag_not_the_values_text() {
-        // `<|close|>argument` begins no engine terminal, so it reaches the assembler, whose scanner
-        // holds it as the start of the argument's close. At the model's own stop it is a tag the
-        // end cut short, never the value's text: the string closes on its own bytes, the call
-        // ends, and the tail is dropped after it, every byte in its place.
         let output = concat!(
             "<|close|>think<|sep|><|open|>tools<|sep|>",
             "<|open|>call tool=\"f\" index=\"1\"<|sep|>",
@@ -418,7 +398,6 @@ mod tests {
             event,
             Event::Malformed { text, why: MalformedReason::OpenAtTheStop } if text.text.is_empty()
         )));
-        // Cut by the token limit, nothing closes: the prefix as written, every byte kept.
         let cut = drive_to(
             &mut Engine::with_call_ids(Arc::new(kimi_k3()), Declared::default(), ids()),
             PROMPT,
@@ -439,9 +418,6 @@ mod tests {
             "<|open|>call tool=\"f\" index=\"1\"<|sep|>",
             "<|open|>argument key=\"x\" type=\"number\"<|sep|>1"
         );
-        // The model's own end of output there ends the call as its closing tag would: the value
-        // held for its close is refused, and no close is made up for a call the syntax refused
-        // bytes in, so no word says the stop closed it.
         let stopped = run(PROMPT, &[output]);
         assert_eq!(arguments_of(&stopped, 0), "");
         assert!(!stopped.iter().any(|event| matches!(
@@ -451,10 +427,6 @@ mod tests {
                 ..
             }
         )));
-        // A partial structural terminal at the end of the output (`<|close|>` begins the
-        // argument's, the call's and the tools' close) is a tag the end cut short: it is dropped,
-        // and the call ends as the stream's end ends it, the stop closing the string the model
-        // left open and saying so, a cut leaving it open.
         let output = concat!(
             "<|close|>think<|sep|><|open|>tools<|sep|>",
             "<|open|>call tool=\"f\" index=\"1\"<|sep|>",
@@ -475,7 +447,6 @@ mod tests {
         );
         assert_eq!(arguments_of(&cut, 0), r#"{"x": "Paris"#);
         assert_eq!(bytes(&cut), output);
-        // Cut by the token limit, nothing closes.
         let output = concat!(
             "<|close|>think<|sep|><|open|>tools<|sep|>",
             "<|open|>call tool=\"f\" index=\"1\"<|sep|>",
@@ -506,8 +477,6 @@ mod tests {
 
     #[test]
     fn an_earlier_turns_regions_in_the_prompt_move_nothing() {
-        // The replay starts at the last assistant message tag, so an earlier turn's call block,
-        // closed or not, and a user's quoted tag are not entered.
         for earlier in [
             concat!(
                 "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|>",
@@ -557,8 +526,6 @@ mod tests {
         ] {
             let events = run(PROMPT, &[output]);
             assert_eq!(bytes(&events), output, "{ending}");
-            // Refused whole: the bytes dropped as the model's failed call, never content, behind
-            // the counted event of no bytes.
             assert!(
                 !events.iter().any(|event| matches!(
                     event,
@@ -576,13 +543,9 @@ mod tests {
         }
     }
 
-    /// The generation prompt's tail with thinking off: the assistant's message opened, and its
-    /// answer's region.
     const PROMPT_THINKING_OFF: &str =
         "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>";
 
-    /// A short answer and the turn's closing structure, one token each: how a cut by
-    /// `max_tokens` lands between them.
     const PONG: [&str; 10] = [
         "P",
         "ong",
@@ -598,10 +561,8 @@ mod tests {
 
     #[test]
     fn a_tag_the_end_of_the_output_cut_short_is_dropped_not_released_as_content() {
-        // The output cut after 8 of the turn's 10 tokens ends in `<|close|>message`, a tag the
-        // cut left unfinished (smg-lab #116): it begins with a whole `<|close|>` token, which the
-        // model cannot write as text, so it is wrapping, never content. Cut after 7 the same
-        // holds for the bare `<|close|>`; cut after 6, or whole, the answer stands alone.
+        // A tag that begins with a whole `<|close|>` token cannot be the model's text, so a cut
+        // `<|close|>message` is wrapping, never content.
         for cut in [6, 7, 8, 9] {
             let events = run(PROMPT_THINKING_OFF, &PONG[..cut]);
             assert_eq!(
@@ -629,8 +590,6 @@ mod tests {
 
     #[test]
     fn a_thought_cut_inside_its_closing_tag_keeps_the_thought_alone() {
-        // Thinking on: the prompt opened the thought, the cut falls inside `<|close|>think<|sep|>`.
-        // The thought is the thought; the unfinished tag reaches neither field.
         let events = run(PROMPT, &["Thought", "<|close|>", "think"]);
         assert_eq!(reasoning(&events), "Thought", "{events:?}");
         assert_eq!(content(&events), "", "{events:?}");
@@ -640,22 +599,14 @@ mod tests {
 
     #[test]
     fn a_tail_shorter_than_a_structural_token_stays_text_at_the_end() {
-        // Inside a structural token the bytes so far may be text (`<|clo` could be the model's
-        // own, and no stream splits the token anyway), so they stay, as every parser keeps a
-        // partial marker at the end of the output.
+        // Bytes inside a structural token may be the model's own text (`<|clo`), so they stay as
+        // text at the end of the output.
         let events = run(PROMPT_THINKING_OFF, &["Pong.", "<|clo"]);
         assert_eq!(content(&events), "Pong.<|clo", "{events:?}");
     }
 
     #[test]
     fn a_call_cut_after_an_arguments_close_keeps_every_byte_in_order() {
-        // The output cut right after the `<|close|>` of a number argument, inside a call: the
-        // assembler still holds the argument's bytes, which came before the cut tag, so the call
-        // ends first (its bytes, malformed, and its end) and the cut tag is dropped after them;
-        // every byte in exactly one event, in the output's order, and none of it content. Cut
-        // by the token limit the argument is the call's own fragment, as written; at the model's own
-        // stop the call ends as its closing tag would end it, the held number refused and no close
-        // made up for a call the syntax refused bytes in, so no word says the stop closed it.
         let tokens = [
             "<|open|>tools<|sep|><|open|>call tool=\"f\" index=\"1\"<|sep|>",
             "<|open|>argument key=\"n\" type=\"number\"<|sep|>",
@@ -709,7 +660,6 @@ mod tests {
         );
         let stopped = run(PROMPT_THINKING_OFF, &tokens);
         in_order(&stopped);
-        // The held number is refused, so the call gets no close: no whole value, as at the cut.
         assert_eq!(arguments_of(&stopped, 0), "");
         assert!(
             stopped.iter().any(|event| matches!(
@@ -726,7 +676,6 @@ mod tests {
             )),
             "the held number is refused, never content: {stopped:?}"
         );
-        // Nothing is closed for a call the syntax refused bytes in: the stop announces no close.
         assert!(!stopped.iter().any(|event| matches!(
             event,
             Event::Malformed {
@@ -738,10 +687,8 @@ mod tests {
 
     #[test]
     fn a_cut_tag_the_state_keeps_as_text_when_whole_stays_text() {
-        // Content has no row for the thought's close, so a whole `<|close|>think<|sep|>` there is
-        // text, where the model put it; the same tag cut short is text too, not a drop: the cut
-        // is judged as the whole tag would be. (In the thought, where the table has the row, the
-        // cut tag is dropped: `a_thought_cut_inside_its_closing_tag_keeps_the_thought_alone`.)
+        // Content has no row for the thought's close, so a whole or cut `<|close|>think<|sep|>`
+        // there is text, judged as the whole tag would be.
         let whole = run(
             PROMPT_THINKING_OFF,
             &["Pong.", "<|close|>", "think", "<|sep|>"],
@@ -752,11 +699,6 @@ mod tests {
         assert_eq!(bytes(&cut), "Pong.<|close|>think");
     }
 
-    /// A call whose arguments the model wrote as JSON and closed with a `json` region of its own
-    /// (seen live): the call is read with no arguments and gets no close, so a client is told it
-    /// failed rather than handed `{}`, and the JSON with the region's tags is refused as the
-    /// model's failed call, counted and never content, where `{…}<|close|>json<|sep|>` reached
-    /// the client as content before.
     #[test]
     fn arguments_written_as_json_in_a_region_of_the_models_own_are_refused_never_content() {
         const OUTPUT: &str = concat!(
@@ -803,13 +745,6 @@ mod tests {
         }
     }
 
-    /// The reply written straight into the prefilled thought and the turn closed by the answer's
-    /// closer, never by the thought's (seen on about 1 % of very long turns): the closer ends the
-    /// thought as the end-of-turn tag would and is dropped as wrapping, whole and at every cut
-    /// alike, so no marker reaches the client; the reply stays the thought's text, every byte of
-    /// the output in one event. Before the row the closer was the thought's text, by the engine's
-    /// rule for a terminal no row leads out on. The end-of-turn tag alone, the shape's other
-    /// variant, ends the thought the same way.
     #[test]
     fn a_thought_closed_by_the_answers_closer_ends_there_and_the_closer_is_dropped() {
         for closers in [
@@ -833,8 +768,6 @@ mod tests {
                 "a marker in the text, closed by {closers}: {events:?}"
             );
         }
-        // The answer's closer, event by event: the thought the prompt opened, the reply, the
-        // closer dropped, the thought ended, the turn's end dropped.
         let events = run(
             PROMPT,
             &["The answer is 42.<|close|>response<|sep|><|close|>message<|sep|>"],

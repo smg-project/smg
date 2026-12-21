@@ -1,13 +1,8 @@
-//! The cases of a policy spec that matches by a request's caller, as this
-//! gateway's start checks it, and of the tenant caps it writes when it
-//! builds a spec from its routing settings.
-
 use smg_grand_central::document::{CanarySpec, ProfileNames};
 
 use super::*;
+use crate::observability::logging::test_support::traced_lines_assert;
 
-/// A spec whose first binding matches by `matcher`, the fields of a JSON
-/// object, ahead of a binding that takes every request.
 fn matching(matcher: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -22,8 +17,6 @@ fn matching(matcher: &str) -> PolicySpec {
     spec
 }
 
-/// A gateway's settings with its priority scheduler on or off, and its
-/// tenant header trusted or not.
 fn gateway(scheduler: bool, trusts_header: bool) -> RouterConfig {
     let mut config = RouterConfig {
         priority_scheduler_enabled: scheduler,
@@ -33,14 +26,11 @@ fn gateway(scheduler: bool, trusts_header: bool) -> RouterConfig {
     config
 }
 
-/// What the start answers `spec` under `config`, over the gateway's own
-/// catalog ([`RouterConfig::stage_table`]).
 fn hosted(config: &RouterConfig, spec: &PolicySpec) -> Result<(), SpecError> {
     let stages = config.stage_table(None);
     config.hosted_policy(spec, &stages).map(|_| ())
 }
 
-/// The refusal of the first binding's `field` at `value` for `reason`.
 fn refused(field: &str, value: &str, reason: &'static str) -> Result<(), SpecError> {
     Err(SpecError::BadField {
         path: format!("bindings[0].match.{field}"),
@@ -49,8 +39,6 @@ fn refused(field: &str, value: &str, reason: &'static str) -> Result<(), SpecErr
     })
 }
 
-/// A gateway takes a `match.tenant` that is a key its own check resolves a request to: an
-/// authenticated caller's, an address's, the anonymous one, or a trusted tenant header's.
 #[test]
 fn a_spec_matches_by_a_tenant_key_this_gateway_resolves() {
     for scheduler in [false, true] {
@@ -64,8 +52,6 @@ fn a_spec_matches_by_a_tenant_key_this_gateway_resolves() {
     assert_eq!(hosted(&gateway(false, true), &spec), Ok(()));
 }
 
-/// A `match.tenant` no request resolves to is refused at the start by path, value and reason: a
-/// text that is no tenant key, and a `header:` key while the tenant header is not trusted.
 #[test]
 fn a_tenant_no_request_resolves_to_is_refused_by_its_path() {
     for key in ["acme", "auth:", "ip:not-an-address", "tenant:acme"] {
@@ -84,8 +70,6 @@ fn a_tenant_no_request_resolves_to_is_refused_by_its_path() {
     assert!(said.starts_with(begins), "{said}");
 }
 
-/// The gateway accepts priority ranges above, below and between the scheduler's classes, ranges
-/// containing a class's number, and a one-number range that is no class's.
 #[test]
 fn a_priority_match_is_taken_across_any_valid_range_with_the_scheduler_on_or_off() {
     for scheduler in [true, false] {
@@ -108,8 +92,6 @@ fn a_priority_match_is_taken_across_any_valid_range_with_the_scheduler_on_or_off
     }
 }
 
-/// A spec whose one binding names a canary by `tenants`, the ids of a JSON
-/// list.
 fn canary_of(tenants: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -126,8 +108,6 @@ fn canary_of(tenants: &str) -> PolicySpec {
     spec
 }
 
-/// A canary by `tenants` is checked as a `match.tenant` is: tenant keys are taken, and the engine
-/// says the spec reads the tenant; an unresolvable id is refused by the canary's own path.
 #[test]
 fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     use crate::{
@@ -162,7 +142,6 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let by_header = canary_of(r#"["header:acme"]"#);
     assert_eq!(hosted(&gateway(false, true), &by_header), Ok(()));
 
-    // Over the stock table, which says no tenant is stated, the crate's check refuses the field.
     let stock = config.hosted_policy(&by_keys, &StageRegistry::builtin());
     let (stock, path) = (stock.err(), "bindings[0].canary.tenants");
     assert!(
@@ -171,8 +150,6 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     );
 }
 
-/// `spec`, whose one binding places a pair, with a canary on its decode
-/// side that takes the pairs `by` names: the fields of a JSON object.
 fn decode_canary(mut spec: PolicySpec, by: &str) -> PolicySpec {
     spec.generation = 1;
     let mut next = spec.profiles["decode"].clone();
@@ -187,16 +164,11 @@ fn decode_canary(mut spec: PolicySpec, by: &str) -> PolicySpec {
     spec
 }
 
-/// A spec whose one binding places a pair under `pd-pair`, with a canary
-/// on its decode side ([`decode_canary`]).
 fn pair_canary(by: &str) -> PolicySpec {
     let spec = PolicySpec::pair_presets("round_robin", "round_robin");
     decode_canary(spec.expect("presets"), by)
 }
 
-/// A spec whose one binding places an encode request under `epd`, with a
-/// canary on its pair's decode side ([`decode_canary`]). Its view lists
-/// the header `x-canary`.
 fn epd_canary(by: &str) -> PolicySpec {
     let spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let mut spec = decode_canary(spec.expect("presets"), by);
@@ -204,8 +176,6 @@ fn epd_canary(by: &str) -> PolicySpec {
     spec
 }
 
-/// A pair's canary by `tenants` is checked as a single binding's is (pair routes state their
-/// caller): tenant keys are taken, an unresolvable id is refused by the canary's own path.
 #[test]
 fn a_pairs_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let config = gateway(false, false);
@@ -231,8 +201,6 @@ fn a_pairs_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     }
 }
 
-/// An `epd` canary by a share or a header is taken (the catalog says the word; neither reads a
-/// caller); by `tenants` it is checked as a pair's is, the encode route stating its caller too.
 #[test]
 fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
     let config = gateway(false, false);
@@ -259,8 +227,6 @@ fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
         assert_eq!(hosted(&config, &by_ids), refusal, "{ids}");
     }
 
-    // A fault of the document's own check is answered under such a canary
-    // as under every other.
     let mut stray = by_keys;
     let canary = stray.bindings[0].canary.as_mut().expect("the canary");
     let ProfileNames::Sides(sides) = &mut canary.profile else {
@@ -274,8 +240,6 @@ fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
     );
 }
 
-/// Both tables take matches by prompt size and priority. The gateway's
-/// catalog also states a tenant, with the scheduler on or off.
 #[test]
 fn the_catalog_says_what_this_gateway_states_of_a_caller() {
     let by_size = matching(r#""prompt_tokens":{"min":8}"#);
@@ -298,8 +262,6 @@ fn the_catalog_says_what_this_gateway_states_of_a_caller() {
     }
 }
 
-/// The document's own check refuses a `match.priority` whose `min` is
-/// above its `max` and names the bound that is wrong.
 #[test]
 fn an_inverted_priority_range_is_refused_by_the_documents_own_check() {
     for (range, min) in [
@@ -316,8 +278,6 @@ fn an_inverted_priority_range_is_refused_by_the_documents_own_check() {
     }
 }
 
-/// A judge the host's own table brings stays ahead of the gateway's: a spec the host refuses is
-/// refused in the host's words, and one it takes still meets the gateway's check of a caller.
 #[test]
 fn a_hosts_own_judge_is_asked_ahead_of_the_gateways() {
     let hosts = |spec: &PolicySpec| match spec.generation {
@@ -345,8 +305,6 @@ fn a_hosts_own_judge_is_asked_ahead_of_the_gateways() {
     );
 }
 
-/// A pair's plan stands beside a single binding that matches by a tenant, as a pair's binding does:
-/// its request states its caller like a single one, so an unresolvable tenant is refused there.
 #[test]
 fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
     let spec = |pairs: &str| -> PolicySpec {
@@ -379,8 +337,6 @@ fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
     assert_eq!(unresolved, Err(refusal));
 }
 
-/// The spec that the routing settings of `config` mean, as a gateway with
-/// no spec of its own runs it.
 fn built(config: &RouterConfig) -> PolicySpec {
     let built = config.policy_document().expect("the settings' spec");
     let in_force = config.policy_document_in_force();
@@ -388,15 +344,11 @@ fn built(config: &RouterConfig) -> PolicySpec {
     built
 }
 
-/// A gateway whose scheduler settings stand at their defaults builds a spec with no `tenants`, as a
-/// preset does: every request is held at priority 0, the number of the class `default`.
 #[test]
 fn a_gateway_at_its_schedulers_defaults_builds_a_spec_with_no_cap() {
     assert!(built(&RouterConfig::default()).tenants.is_empty());
 }
 
-/// A `priority_scheduler_default_max_class` that is not `default` is the built spec's cap for every
-/// tenant, the entry `"*"`, by the class's number; the start's own check takes the spec.
 #[test]
 fn a_default_max_class_of_the_scheduler_is_the_built_specs_cap_for_every_tenant() {
     for (class, number) in [("interactive", 100), ("system", 200), ("bulk", -100)] {
@@ -411,8 +363,6 @@ fn a_default_max_class_of_the_scheduler_is_the_built_specs_cap_for_every_tenant(
     }
 }
 
-/// Each tenant of the scheduler's file is an entry of the built spec, by its class's number; a key
-/// no request of this gateway resolves to is left out (the spec's check would refuse it).
 #[test]
 fn a_tenant_of_the_schedulers_file_is_an_entry_of_the_built_spec() {
     let file = tempfile::NamedTempFile::new().expect("a scheduler file");
@@ -422,7 +372,6 @@ fn a_tenant_of_the_schedulers_file_is_an_entry_of_the_built_spec() {
         priority_scheduler_config: Some(file.path().display().to_string()),
         ..RouterConfig::default()
     };
-    // The tenant header is not trusted: no request resolves to `header:team`.
     let spec = built(&config);
     assert_eq!(spec.tenants.keys().collect::<Vec<_>>(), ["auth:acme"]);
     assert_eq!(spec.tenants["auth:acme"].max_priority, Some(100));
@@ -436,8 +385,6 @@ fn a_tenant_of_the_schedulers_file_is_an_entry_of_the_built_spec() {
     assert_eq!(hosted(&trusting, &spec), Ok(()));
 }
 
-/// When the scheduler's file cannot be read, the routing settings still
-/// build a spec. It writes no cap and logs the field whose read failed.
 #[test]
 #[tracing_test::traced_test]
 fn a_failed_read_of_the_schedulers_settings_leaves_the_built_spec_without_a_cap() {
@@ -450,7 +397,7 @@ fn a_failed_read_of_the_schedulers_settings_leaves_the_built_spec_without_a_cap(
     };
     let spec = config.policy_document().expect("the settings' spec");
     assert!(spec.tenants.is_empty());
-    logs_assert(|lines: &[&str]| {
+    traced_lines_assert(|lines: &[&str]| {
         let said = "the spec built from the routing settings takes no priority cap";
         let warnings = lines
             .iter()
@@ -466,8 +413,6 @@ fn a_failed_read_of_the_schedulers_settings_leaves_the_built_spec_without_a_cap(
 }
 
 impl RouterConfig {
-    /// [`RouterConfig::hosted_policy_with_caps`] for a case that holds no
-    /// maker: by the caps read here, as a maker reads them once.
     pub(crate) fn hosted_policy_with_labels(
         &self,
         labels: &BTreeMap<String, String>,
@@ -479,8 +424,6 @@ impl RouterConfig {
     }
 }
 
-/// A maker of later specs reads the scheduler's settings once: a spec it rebuilds for a worker's
-/// label holds those caps and reads no file, which may be gone since.
 #[test]
 fn a_rebuilt_spec_holds_the_caps_that_its_maker_read() {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -498,14 +441,11 @@ fn a_rebuilt_spec_holds_the_caps_that_its_maker_read() {
     let rebuilt = config.hosted_policy_with_caps(&labels, 7, &stock, caps.as_ref());
     let (document, _) = rebuilt.expect("the labelled spec");
     assert_eq!(document.tenants["auth:acme"].max_priority, Some(-100));
-    // A maker whose read failed holds no cap, as the start's own spec.
     let rebuilt = config.hosted_policy_with_caps(&labels, 8, &stock, None);
     let (document, _) = rebuilt.expect("the labelled spec");
     assert!(document.tenants.is_empty());
 }
 
-/// A configuration takes the spec its settings printed beside them, with the scheduler's caps
-/// under `tenants` or without; a spec with other entries there is another document.
 #[test]
 fn a_configuration_takes_the_spec_it_printed_beside_its_own_settings() {
     let config = RouterConfig {
@@ -539,8 +479,6 @@ fn a_configuration_takes_the_spec_it_printed_beside_its_own_settings() {
     assert!(refused.to_string().contains("tenants"), "{refused}");
 }
 
-/// A worker's `policy` label rebuilds the spec in force with the scheduler's caps, as the start's
-/// own spec holds them: a label lifts no tenant's cap.
 #[test]
 fn a_spec_rebuilt_for_a_workers_label_keeps_the_schedulers_caps() {
     let config = RouterConfig {

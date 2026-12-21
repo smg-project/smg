@@ -1,12 +1,6 @@
-//! The controller counts requests over an admission or tenant limit as `would-refuse`
-//! in `count-only` mode. The regular HTTP router still sends them to the worker.
-//! A tenant limit gives each tenant a separate budget.
-
 use super::*;
 
-/// Requests per minute.
 const BUDGET: u32 = 3;
-/// Target controller placements, two over budget.
 const ANSWERED: u64 = 5;
 
 fn counting_by(by: &str) -> PolicySpec {
@@ -17,9 +11,9 @@ fn counting_by(by: &str) -> PolicySpec {
     placement::hold::limited_spec(document, limits)
 }
 
-/// The gateway uses the same spec locally if the controller answers late. The selection
-/// series counts controller placements, but `limit_counted` includes late decisions too.
-/// The controller's decision count can therefore range from `wanted` to the number sent.
+/// The gateway uses the same spec locally if the controller answers late. The loop counts
+/// controller placements, but `limit_counted` includes late decisions too, so it ranges from
+/// `wanted` to the number sent.
 async fn generated_until_answered(
     router: &Router,
     series: &metrics_exporter_prometheus::PrometheusHandle,
@@ -43,8 +37,6 @@ async fn generated_until_answered(
     sent
 }
 
-/// The budget refills evenly at one request per 20 seconds. If the controller places
-/// `ANSWERED` requests for one caller within `WITHIN`, at least one exceeds the budget.
 async fn counted_and_refused_no_request(by: &str) {
     let spec = counting_by(by);
     let (controller, [address, admin], _file) = controller_limiting(&spec).await;

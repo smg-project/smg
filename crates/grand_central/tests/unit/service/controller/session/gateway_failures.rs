@@ -1,6 +1,3 @@
-//! A gateway's failed ends under its own ids, said over its sessions: what one session may count
-//! on a worker's breaker, what a session that starts again counts, and what counts nothing.
-
 use super::*;
 
 /// Sends `ends` under own ids numbered from `first`, then a second hello, which the session
@@ -33,8 +30,6 @@ const FAILED: (u16, Class) = (500, Class::ServerError);
 const OPEN: usize = CircuitBreakerConfig::DEFAULT.failure_threshold as usize;
 const OWN_CAP: usize = OPEN - 1;
 
-/// One short of the threshold in one session leaves the breaker closed. A gateway that connects
-/// again counts from nothing: its first failed end is the next in the row, and opens it by itself.
 #[tokio::test]
 async fn a_gateway_that_connects_again_opens_a_breaker_by_itself() {
     let mut bed = bed(PATIENT).await;
@@ -62,8 +57,6 @@ async fn a_gateway_that_connects_again_opens_a_breaker_by_itself() {
     );
 }
 
-/// A 429, a failed connect and a cancel said under own ids record nothing, whatever status
-/// each states: none starts the row again, and none adds to it.
 #[tokio::test]
 async fn a_429_a_failed_connect_and_a_cancel_under_own_ids_record_nothing() {
     let mut bed = bed(PATIENT).await;

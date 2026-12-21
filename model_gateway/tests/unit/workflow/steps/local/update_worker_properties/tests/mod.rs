@@ -53,7 +53,6 @@ fn make_app_context(workers: &[Arc<dyn Worker>]) -> Arc<AppContext> {
     app_context_for_tests(router_config, registry)
 }
 
-/// Each worker's id and revision, as the find step captures them.
 fn snapshot_of(app_context: &AppContext, workers: &[Arc<dyn Worker>]) -> Vec<(WorkerId, u64)> {
     workers
         .iter()
@@ -94,9 +93,6 @@ fn make_context(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// A `constrained_decoding` label sent in an update must name a policy,
-/// as at registration: a typo is refused where the labels are merged,
-/// and a policy goes through.
 #[tokio::test]
 async fn a_constrained_decoding_label_update_must_name_a_policy() {
     let worker: Arc<dyn Worker> = Arc::new(
@@ -156,7 +152,6 @@ fn make_refresh_context(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// Prove the step's `result` is a success; a failure names the caller's line.
 #[track_caller]
 fn step_succeeds(result: WorkflowResult<StepResult>) {
     assert_eq!(result.unwrap(), StepResult::Success);
@@ -180,8 +175,6 @@ async fn a_connected_group_with_unchanged_labels_installs_its_ranks_in_the_polic
     }
 }
 
-/// A gRPC decode worker over `labels`, with `discovered` on record as the
-/// engine's read, and `dp` its rank and size when it is a DP rank.
 fn grpc_decode_worker(
     dp: Option<(usize, usize)>,
     labels: HashMap<String, String>,
@@ -203,15 +196,8 @@ fn grpc_decode_worker(
     )
 }
 
-/// A DP flag only the operator set still sizes the engine's share on a
-/// refresh: the fresh window is mapped with the width the worker's labels
-/// use, so the rank follows the engine's new window and the record keeps
-/// the share, not the whole window.
 #[tokio::test]
 async fn a_rank_whose_dp_flag_only_the_operator_set_follows_the_engines_window() {
-    // A rank worker over an engine that reports no DP label, with
-    // `enable_dp_attention` set in the worker's config: the rank carries
-    // the share of the engine's 256, and the record has it in rank space.
     let worker = grpc_decode_worker(
         Some((2, 8)),
         labels_of(&[
@@ -223,7 +209,6 @@ async fn a_rank_whose_dp_flag_only_the_operator_set_follows_the_engines_window()
     assert_eq!(worker.max_running_requests(), Some(32));
     let app_ctx = make_app_context(std::slice::from_ref(&worker));
 
-    // The engine restarts with a window of 512, still naming no DP label.
     let fresh = labels_of(&[("max_running_requests", "512")]);
     let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), fresh);
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
@@ -253,10 +238,6 @@ async fn a_rank_whose_dp_flag_only_the_operator_set_follows_the_engines_window()
     );
 }
 
-/// A label refresh replaces what discovery read before with what the
-/// engine reports now, keeps the operator's labels and the worker's
-/// status, records the new discovered set, and lets the decode admission
-/// window follow; the same report again rebuilds nothing.
 #[tokio::test]
 async fn a_label_refresh_follows_the_engine_and_keeps_the_operators_labels() {
     let discovered = labels_of(&[("max_num_seqs", "256"), ("page_size", "128")]);
@@ -300,7 +281,6 @@ async fn a_label_refresh_follows_the_engine_and_keeps_the_operators_labels() {
         "a refresh keeps the worker routable"
     );
 
-    // The same report again changes nothing: no rebuild, no updated worker.
     let revision = rebuilt.revision();
     let mut again = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&rebuilt), fresh);
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut again).await);
@@ -316,11 +296,6 @@ async fn a_label_refresh_follows_the_engine_and_keeps_the_operators_labels() {
     assert!(again.data.updated_workers.as_ref().unwrap().is_empty());
 }
 
-/// The engine's KV transfer metadata arrives in its report under label
-/// names: it is never a label (as at registration), a reported role fills
-/// a field the operator left unset while a configured connector stands,
-/// and the engine's id is the worker's live id from then on, rebuilt or
-/// not.
 #[tokio::test]
 async fn a_label_refresh_keeps_the_engines_kv_metadata_out_of_the_labels_and_in_its_fields() {
     let discovered = labels_of(&[("max_num_seqs", "256")]);
@@ -376,7 +351,6 @@ async fn a_label_refresh_keeps_the_engines_kv_metadata_out_of_the_labels_and_in_
     );
     assert!(rebuilt.kv_engine_id_confirmed());
 
-    // The same labels with a new engine id: no rebuild, the live id follows.
     let revision = rebuilt.revision();
     let fresh = labels_of(&[("max_num_seqs", "8"), ("kv_engine_id", "engine-restarted")]);
     let mut again = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&rebuilt), fresh);
@@ -393,9 +367,6 @@ async fn a_label_refresh_keeps_the_engines_kv_metadata_out_of_the_labels_and_in_
     assert_eq!(current.kv_engine_id().as_deref(), Some("engine-restarted"));
 }
 
-/// An engine that reports a `constrained_decoding` naming no policy is
-/// refused by the refresh as at registration: the job fails with the
-/// reason and the worker keeps the labels it had.
 #[tokio::test]
 async fn a_label_refresh_refuses_a_constrained_decoding_that_names_no_policy() {
     let discovered = labels_of(&[("max_num_seqs", "256"), ("constrained_decoding", "always")]);
@@ -427,15 +398,11 @@ async fn a_label_refresh_refuses_a_constrained_decoding_that_names_no_policy() {
     );
 }
 
-/// A key an update sets is the operator's from then on, even when the
-/// value it sets is the one the engine reported: a later refresh keeps it
-/// while the engine's own value moves.
 #[tokio::test]
 async fn a_label_set_by_an_update_stays_the_operators_through_a_refresh() {
     let discovered = labels_of(&[("max_num_seqs", "256"), ("page_size", "128")]);
     let worker = grpc_decode_worker(None, discovered.clone(), discovered);
     let app_ctx = make_app_context(std::slice::from_ref(&worker));
-    // The update sets the window to the very value the engine had reported.
     let mut update = make_context(
         Arc::clone(&app_ctx),
         Arc::clone(&worker),
@@ -453,9 +420,6 @@ async fn a_label_set_by_an_update_stays_the_operators_through_a_refresh() {
             .contains_key("max_num_seqs"),
         "the key the update set left the discovered set"
     );
-    // The engine restarts with the same window and another page size: the
-    // worker is rebuilt, and the key the operator owns stays out of the
-    // recorded report.
     let mut rebuild = make_refresh_context(
         Arc::clone(&app_ctx),
         Arc::clone(&updated),
@@ -483,7 +447,6 @@ async fn a_label_set_by_an_update_stays_the_operators_through_a_refresh() {
             .contains_key("max_num_seqs"),
         "the operator's key stays out of the recorded report through a rebuild"
     );
-    // The engine now reports another window: the operator's stays.
     let mut refresh = make_refresh_context(
         Arc::clone(&app_ctx),
         Arc::clone(&rebuilt),
@@ -511,14 +474,8 @@ async fn a_label_set_by_an_update_stays_the_operators_through_a_refresh() {
     );
 }
 
-/// On an attention-DP rank worker the window label is the rank's share,
-/// recorded in rank space at registration; a refresh maps the engine's
-/// fresh labels through the same rule, so the share follows the engine's
-/// new window, and an operator's hand-set window still wins.
 #[tokio::test]
 async fn a_rank_workers_window_follows_the_engine_in_rank_space() {
-    // The engine runs attention DP over 8 ranks with a window of 256: a
-    // rank worker carries the share, 32, and records it in rank space.
     let discovered = smg_worker::workflow::labels_for_rank(
         &labels_of(&[("max_running_requests", "256"), ("attn_dp_size", "8")]),
         Some((0, 8)),
@@ -530,8 +487,6 @@ async fn a_rank_workers_window_follows_the_engine_in_rank_space() {
     );
     let worker = grpc_decode_worker(Some((0, 8)), discovered.clone(), discovered.clone());
     assert_eq!(worker.max_running_requests(), Some(32));
-    // The operator pinned another rank's window by hand: registration kept
-    // only the hand-set key (`labels_for_rank` with the operator's labels).
     let pinned = grpc_decode_worker(
         Some((1, 8)),
         labels_of(&[("max_num_seqs", "16"), ("attn_dp_size", "8")]),
@@ -540,7 +495,6 @@ async fn a_rank_workers_window_follows_the_engine_in_rank_space() {
     assert_eq!(pinned.max_running_requests(), Some(16));
     let app_ctx = make_app_context(&[Arc::clone(&worker), Arc::clone(&pinned)]);
 
-    // The engine restarts with a window of 512: the share is 64.
     let fresh = labels_of(&[("max_running_requests", "512"), ("attn_dp_size", "8")]);
     for rank in [&worker, &pinned] {
         let mut refresh =
@@ -581,9 +535,6 @@ async fn a_rank_workers_window_follows_the_engine_in_rank_space() {
     );
 }
 
-/// A rank registered from a provisional read (no attention-DP label yet)
-/// carries the whole window; once the engine's answer names the width,
-/// the refresh moves the rank to its share instead of the whole figure.
 #[tokio::test]
 async fn a_rank_registered_from_a_provisional_read_takes_its_share_on_refresh() {
     let discovered = labels_of(&[("max_running_requests", "256")]);
@@ -623,9 +574,6 @@ async fn a_rank_registered_from_a_provisional_read_takes_its_share_on_refresh() 
     );
 }
 
-/// A refresh writes back against the revision it read: a worker that
-/// changed during the read (an update, a replacement) is left as it is,
-/// and one that was removed is not re-added.
 #[tokio::test]
 async fn a_label_refresh_is_dropped_when_the_worker_changed_or_left_during_the_read() {
     let worker: Arc<dyn Worker> = Arc::new(
@@ -639,11 +587,8 @@ async fn a_label_refresh_is_dropped_when_the_worker_changed_or_left_during_the_r
     let app_ctx = make_app_context(std::slice::from_ref(&worker));
     let fresh = labels_of(&[("max_num_seqs", "8")]);
 
-    // Changed during the read: the snapshot's revision is stale.
     let mut refresh =
         make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), fresh.clone());
-    // An operator update lands while the read is in flight: the registry
-    // replaces the worker and bumps its revision.
     let id = app_ctx
         .worker_registry
         .get_id_by_url("grpc://decode-b:8000")
@@ -668,9 +613,8 @@ async fn a_label_refresh_is_dropped_when_the_worker_changed_or_left_during_the_r
     );
     assert!(refresh.data.updated_workers.as_ref().unwrap().is_empty());
 
-    // Removed during the read, and registered again at the same address:
-    // the refresh must neither bring the old worker back nor touch the new
-    // one (a fresh registration starts at the revision the snapshot had).
+    // Removed during the read, and registered again at the same address: the refresh must neither
+    // bring the old worker back nor touch the new one.
     let current = app_ctx
         .worker_registry
         .get_by_url("grpc://decode-b:8000")
@@ -702,10 +646,6 @@ async fn a_label_refresh_is_dropped_when_the_worker_changed_or_left_during_the_r
     assert!(refresh.data.updated_workers.as_ref().unwrap().is_empty());
 }
 
-/// The cap is held where the labels are merged, not only at the admin
-/// check: a worker already at the cap refuses an update with a new key
-/// (updates queued together each passed the early check), while one that
-/// rewrites keys the worker has goes through.
 #[tokio::test]
 async fn the_label_cap_holds_over_the_labels_the_step_merges() {
     let mut builder = BasicWorkerBuilder::new("http://full:8000").status(WorkerStatus::Ready);
@@ -732,9 +672,6 @@ async fn the_label_cap_holds_over_the_labels_the_step_merges() {
     step_succeeds(UpdateWorkerPropertiesStep.execute(&mut rewrite).await);
 }
 
-/// A worker a provider registered after its update was accepted keeps
-/// its labels: the step refuses them against the worker it would change.
-/// An update of what no provider publishes still applies to it.
 #[tokio::test]
 async fn an_update_of_labels_is_refused_for_a_worker_discovered_since_it_was_accepted() {
     let worker: Arc<dyn Worker> = Arc::new(
@@ -766,10 +703,6 @@ async fn an_update_of_labels_is_refused_for_a_worker_discovered_since_it_was_acc
     assert_eq!(updated[0].priority(), 3);
 }
 
-/// An update writes back against the registration its find step found:
-/// one replaced since (a provider registering the address) keeps what
-/// replaced it, and one removed since is not brought back. The update
-/// fails instead.
 #[tokio::test]
 async fn an_update_is_dropped_for_a_worker_replaced_or_removed_since_it_was_found() {
     let worker: Arc<dyn Worker> = Arc::new(
@@ -817,12 +750,6 @@ async fn an_update_is_dropped_for_a_worker_replaced_or_removed_since_it_was_foun
     );
 }
 
-/// A removal's `Draining` mark stands until the removal takes the worker:
-/// a connect signal queued before the mark, an update of a worker whose
-/// health checks are off, and the late activation of a registration whose
-/// worker was replaced since each made the worker `Ready` inside its drain.
-/// A registration of the URL alone starts its worker without the mark,
-/// `Pending`.
 #[tokio::test]
 async fn a_draining_worker_is_put_back_into_service_by_no_other_writer() {
     use smg_worker::health::port::HealthSink;
@@ -849,8 +776,7 @@ async fn a_draining_worker_is_put_back_into_service_by_no_other_writer() {
     registry.transition_status(&id, WorkerStatus::Draining);
     let status = || registry.get(&id).unwrap().status();
 
-    // A status change moves no revision: a signal queued before the mark
-    // still matches.
+    // A status change moves no revision: a signal queued before the mark still matches.
     assert_eq!(registry.connected(&id, queued), None);
     assert_eq!(status(), WorkerStatus::Draining, "after the connect signal");
 
@@ -880,10 +806,6 @@ async fn a_draining_worker_is_put_back_into_service_by_no_other_writer() {
     assert_eq!(status(), WorkerStatus::Pending, "after a registration");
 }
 
-/// The last step of a registration reaches the worker an update rebuilt
-/// under its id since the registry write: the activation goes through the
-/// registry, by the id that stands under the URL, and is published as a
-/// `StatusChanged` event for that id.
 #[tokio::test]
 async fn an_activation_reaches_the_worker_an_update_rebuilt_since() {
     use smg_worker::registry::event::WorkerEvent;
@@ -949,9 +871,6 @@ async fn an_activation_reaches_the_worker_an_update_rebuilt_since() {
     );
 }
 
-/// A registration of the URL over a worker its removal drains: the new
-/// worker starts without the mark, its activation puts it in service, and
-/// the removal, pinned to the worker it drained, leaves it.
 #[tokio::test]
 async fn a_registration_over_a_draining_worker_serves_again_and_outlives_the_removal() {
     use smg_worker::workflow::RemoveFromWorkerRegistryStep;
@@ -973,7 +892,6 @@ async fn a_registration_over_a_draining_worker_serves_again_and_outlives_the_rem
     let app_ctx = make_app_context(std::slice::from_ref(&found));
     let registry = &app_ctx.worker_registry;
     let id = registry.get_id_by_url(url).unwrap();
-    // The removal's selection, then its drain step.
     let pinned = found.revision();
     registry.transition_status(&id, WorkerStatus::Draining);
     let status = || registry.get(&id).unwrap().status();
@@ -1074,8 +992,6 @@ async fn pd_update_preserves_connector_and_pair_descriptor() {
             Arc::clone(&worker),
             HashMap::from([
                 ("tier".to_string(), "gold".to_string()),
-                // A window set by the update is the worker's only window:
-                // the discovered one under the other name goes.
                 ("max_running_requests".to_string(), "512".to_string()),
             ]),
         );
@@ -1123,10 +1039,8 @@ async fn pd_update_preserves_connector_and_pair_descriptor() {
     }
 }
 
-/// A PATCH rebuilds the worker. The breaker it was registered with
-/// (gateway defaults plus overrides) and the breaker's live state must
-/// come through; a rebuild on the built-in defaults would silently
-/// re-arm a worker the breaker had taken out of rotation.
+/// A PATCH rebuilds the worker; the breaker's config and live state must come through, or a worker
+/// the breaker took out of rotation is silently re-armed.
 #[tokio::test]
 async fn update_keeps_the_circuit_breaker_config_and_state() {
     let config = CircuitBreakerConfig {
@@ -1182,7 +1096,6 @@ async fn pd_update_retains_live_kv_engine_state() {
         assert_eq!(updated.kv_engine_id().as_deref(), current_id);
         assert!(!updated.kv_engine_id_confirmed());
 
-        // A probe that began before the update still holds the old worker.
         worker.refresh_kv_engine_id(Some("engine-late".to_string()));
         worker.set_kv_engine_id_confirmed(true);
         assert_eq!(updated.kv_engine_id().as_deref(), Some("engine-late"));
@@ -1198,10 +1111,8 @@ async fn pd_update_retains_live_kv_engine_state() {
     }
 }
 
-/// A label-only PATCH must not disturb a ZMQ worker's transport: the engine
-/// handshakes once at its own startup, so losing the connected client (or
-/// the addresses and engine count that define the sockets) would black-hole
-/// every request until the engine group is restarted.
+/// A label-only PATCH must not disturb a ZMQ worker's transport: the engine handshakes once at its
+/// own startup, so losing the connected client would black-hole every request.
 #[tokio::test]
 async fn zmq_update_preserves_transport_state_and_the_live_client() {
     let dir = tempfile::tempdir().unwrap();
@@ -1274,8 +1185,6 @@ async fn zmq_update_preserves_transport_state_and_the_live_client() {
         new.metadata().spec.labels.get("tier"),
         Some(&"gold".to_string())
     );
-    // The handshake bound an operator set survives the rebuild: the live value,
-    // not the builder's default.
     assert_eq!(
         new.metadata().zmq_startup_timeout,
         Duration::from_secs(7200),
@@ -1286,8 +1195,6 @@ async fn zmq_update_preserves_transport_state_and_the_live_client() {
         Some(handshake.as_str())
     );
     assert_eq!(new.metadata().zmq_engine_count(), Some(2));
-    // The overload block survives a metadata-only update, and so does the
-    // effective threshold resolved from it.
     assert_eq!(new.metadata().spec.overload.waiting_requests, Some(8));
     assert_eq!(new.metadata().overload.waiting_requests, Some(8));
     assert!(
@@ -1304,16 +1211,10 @@ async fn zmq_update_preserves_transport_state_and_the_live_client() {
     assert!(Arc::ptr_eq(&adopted, &client));
     assert_eq!(new.status(), WorkerStatus::Ready);
 
-    // Neither side of a ZMQ replacement may materialize an HTTP client
-    // it will never use.
     assert!(old.http_client.cell_is_empty());
     assert!(new.http_client.cell_is_empty());
 }
 
-/// A ZMQ worker whose link is up against a mock engine that advertised
-/// `max_model_len` at its handshake: `recorded` is what registration read
-/// from the model's files, `by_hand` the operator's own labels on top. The
-/// engine and its socket directory ride along to stay alive.
 async fn zmq_worker_with_its_link(
     max_model_len: u64,
     recorded: HashMap<String, String>,
@@ -1374,10 +1275,6 @@ async fn zmq_worker_with_its_link(
     (worker, client, engine, dir)
 }
 
-/// A ZMQ worker's label refresh (the connect signal's, once its handshake is
-/// in) reads the window the link learned there: the rebuilt card carries it
-/// for admission to read, what registration recorded stays, and the live
-/// link is kept.
 #[tokio::test]
 async fn a_zmq_refresh_gives_the_card_the_handshake_window() {
     use crate::workflow::steps::local::RediscoverLabelsStep;
@@ -1431,11 +1328,6 @@ async fn a_zmq_refresh_gives_the_card_the_handshake_window() {
     assert!(Arc::ptr_eq(&adopted, &client), "the live link is kept");
 }
 
-/// A context window the operator set by hand on a ZMQ worker stays its only
-/// window when the handshake names a wider one under the name the reader
-/// prefers: the refresh merges as registration does (`merge_labels`), the
-/// handshake's figure is not added beside the operator's limit, and the
-/// worker is kept as it is.
 #[tokio::test]
 async fn a_zmq_refresh_keeps_the_window_the_operator_set() {
     use crate::workflow::steps::local::RediscoverLabelsStep;
@@ -1475,9 +1367,8 @@ async fn a_zmq_refresh_keeps_the_window_the_operator_set() {
     );
 }
 
-/// An HTTP worker's replacement must adopt the same shared client — a
-/// fresh client would silently detach it from the worker-client cache
-/// entry the old worker was keeping alive.
+/// An HTTP worker's replacement must adopt the same shared client, or it detaches from the
+/// worker-client cache entry the old worker keeps alive.
 #[tokio::test]
 async fn http_update_adopts_the_materialized_shared_client() {
     let client = Arc::new(http_client());
@@ -1499,8 +1390,6 @@ async fn http_update_adopts_the_materialized_shared_client() {
     assert!(Arc::ptr_eq(&adopted, &client));
 }
 
-/// The adopted client speaks one HTTP version; the replacement must keep
-/// describing it correctly.
 #[tokio::test]
 async fn http_update_preserves_http2() {
     let worker: Arc<dyn Worker> = Arc::new(
@@ -1519,9 +1408,6 @@ async fn http_update_preserves_http2() {
     assert!(updated.http2());
 }
 
-/// A worker over the cap through the labels discovered at registration
-/// still takes an update that adds no key: a priority alone, or a rewrite
-/// of keys it has; one that would add a key is refused.
 #[tokio::test]
 async fn a_worker_over_the_cap_takes_updates_that_add_no_key() {
     let mut builder = BasicWorkerBuilder::new("http://over:8000").status(WorkerStatus::Ready);
@@ -1555,12 +1441,8 @@ async fn a_worker_over_the_cap_takes_updates_that_add_no_key() {
     );
 }
 
-/// Every rank is checked before any is replaced: when the second of two
-/// ranks refuses the merge, the first keeps its labels too.
 #[tokio::test]
 async fn a_refused_rank_leaves_no_partial_update_behind() {
-    // Each rank is built as a registration builds it: its address beside
-    // the base it is built from.
     let first: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://rank:8000")
             .dp_config(0, 2)
@@ -1619,8 +1501,6 @@ fn registered(spec: WorkerSpec, labels: HashMap<String, String>) -> Arc<dyn Work
     registered_worker(spec, labels, HashMap::new())
 }
 
-/// A worker registered from a discovery read: the labels are on record as
-/// the engine's, so a refresh lets them follow it.
 fn discovered(spec: WorkerSpec, labels: HashMap<String, String>) -> Arc<dyn Worker> {
     registered_worker(spec, labels.clone(), labels)
 }
@@ -1742,9 +1622,6 @@ async fn the_model_card_follows_a_label_update() {
     assert_eq!(app_ctx.worker_registry.get_by_model("m").len(), 1);
 }
 
-/// A value the operator set by hand stands: a card with its own context
-/// window keeps it when the label changes; the labels show the engine's
-/// value all the same.
 #[tokio::test]
 async fn a_card_value_set_by_hand_stands_over_a_label_update() {
     let mut spec = WorkerSpec::new("http://w:8000");
@@ -1767,9 +1644,6 @@ async fn a_card_value_set_by_hand_stands_over_a_label_update() {
     assert_eq!(updated.metadata().spec.labels["max_model_len"], "8192");
 }
 
-/// A parser override a label update names must be one the gateway reads
-/// with, as at registration: an unknown name is refused and the worker is
-/// left as it was; a known one reaches the card.
 #[tokio::test]
 async fn a_parser_override_from_a_label_update_must_be_known() {
     let worker = registered(
@@ -1809,9 +1683,6 @@ async fn a_parser_override_from_a_label_update_must_be_known() {
     );
 }
 
-/// A parser name the engine reports at a refresh is refused like one a
-/// request carries: the job fails with the door's sentence, which does not
-/// repeat the name, and the worker is left as it was.
 #[tokio::test]
 async fn a_refreshed_parser_name_with_a_control_character_is_refused() {
     for label in ["tool_parser", "reasoning_parser"] {
@@ -1842,10 +1713,6 @@ async fn a_refreshed_parser_name_with_a_control_character_is_refused() {
     }
 }
 
-/// A `constrained_decoding` value the engine reports at a refresh with a
-/// control character in it is refused: the job fails in a sentence that
-/// names the label and does not repeat the value, and the worker is left
-/// as it was.
 #[tokio::test]
 async fn a_refreshed_decoding_policy_with_a_control_character_is_refused() {
     let worker = discovered(
@@ -1875,9 +1742,6 @@ async fn a_refreshed_decoding_policy_with_a_control_character_is_refused() {
     assert!(Arc::ptr_eq(&kept, &worker), "the worker was left as it was");
 }
 
-/// An external worker's cards come from the provider's model list, not
-/// from labels: a label update leaves them as they are, whether the
-/// worker serves one model or several.
 #[tokio::test]
 async fn an_external_workers_cards_are_left_as_they_are() {
     for cards in [
@@ -1917,10 +1781,6 @@ async fn an_external_workers_cards_are_left_as_they_are() {
     }
 }
 
-/// A parser override a label update brings in is checked against the
-/// other workers of the model, as at registration: the warning names the
-/// peer whose override differs, not the worker itself, whose old card is
-/// still registered while the new one is checked.
 #[tokio::test]
 async fn a_conflicting_parser_override_from_a_label_update_is_warned_about() {
     use crate::observability::logging::test_support::every_line;
@@ -1953,10 +1813,6 @@ async fn a_conflicting_parser_override_from_a_label_update_is_warned_about() {
     );
 }
 
-/// A registration whose label carries an empty role registers no role (the
-/// empty value is none, as the refresh reads it), so the refresh that reads
-/// the engine's real role and connector fills both fields; a field holding
-/// `Some("")` was never filled.
 #[tokio::test]
 async fn a_refresh_fills_the_fields_an_empty_registration_label_left_unset() {
     use openai_protocol::worker::WorkerModels;
@@ -2019,9 +1875,6 @@ async fn a_refresh_fills_the_fields_an_empty_registration_label_left_unset() {
     assert!(!rebuilt.metadata().spec.labels.contains_key("kv_role"));
 }
 
-/// A gRPC worker a gateway-shaped grammar reaches (its role generates tokens
-/// and its runtime's request carries a constraint), over `labels` with
-/// `discovered` on record as the engine's read.
 fn grpc_worker_a_grammar_reaches(
     url: &str,
     labels: HashMap<String, String>,
@@ -2038,8 +1891,6 @@ fn grpc_worker_a_grammar_reaches(
     )
 }
 
-/// One label refresh of the worker registered at `url` with the report
-/// `fresh`; the worker the registry holds behind it.
 async fn refreshed_with(
     app_ctx: &Arc<AppContext>,
     url: &str,
@@ -2057,7 +1908,6 @@ async fn refreshed_with(
         .expect("the worker stays registered")
 }
 
-/// The count of grammar start warnings among the captured log `lines`.
 fn grammar_start_warnings(lines: &[&str]) -> usize {
     lines
         .iter()
@@ -2065,10 +1915,6 @@ fn grammar_start_warnings(lines: &[&str]) -> usize {
         .count()
 }
 
-/// A label refresh that takes a worker's grammar start away says so once, in
-/// the words of a registration: the engine named a start and names none now.
-/// The same report again says nothing more, and neither does a report that
-/// names a start.
 #[tokio::test]
 async fn a_label_refresh_warns_once_of_a_grammar_start_the_engine_stops_naming() {
     use crate::observability::logging::test_support::every_line;
@@ -2116,10 +1962,6 @@ async fn a_label_refresh_warns_once_of_a_grammar_start_the_engine_stops_naming()
     });
 }
 
-/// A worker registered on a read that found nothing was not warned of, for
-/// its engine had named nothing yet. The first refresh that reads its engine
-/// and finds no start owes the warning, once: not again when the same report
-/// comes back, nor at a later report that still names no start.
 #[tokio::test]
 async fn a_worker_registered_unread_is_warned_at_its_first_refresh_without_a_grammar_start() {
     use crate::observability::logging::test_support::every_line;
@@ -2148,9 +1990,6 @@ async fn a_worker_registered_unread_is_warned_at_its_first_refresh_without_a_gra
     });
 }
 
-/// A refresh the registry drops writes no warning: the worker changed while
-/// its engine was read, and it stays as the newer registration holds it, its
-/// grammar start included.
 #[tokio::test]
 async fn a_dropped_label_refresh_does_not_warn_of_a_grammar_start() {
     use crate::observability::logging::test_support::every_line;
@@ -2162,8 +2001,6 @@ async fn a_dropped_label_refresh_does_not_warn_of_a_grammar_start() {
     let app_ctx = make_app_context(std::slice::from_ref(&worker));
     let silent = labels_of(&[("page_size", "128")]);
     let mut refresh = make_refresh_context(Arc::clone(&app_ctx), Arc::clone(&worker), silent);
-    // An update lands while the engine is read: the registry replaces the
-    // worker, and the snapshot of the refresh is stale.
     let id = app_ctx.worker_registry.get_id_by_url(URL).unwrap();
     let patched: Arc<dyn Worker> = Arc::new(
         worker
@@ -2217,8 +2054,6 @@ async fn discovered_bootstrap_port_follows_refresh_and_respects_configured_port(
     assert_eq!(updated.bootstrap_port(), Some(9001));
     assert_eq!(updated.metadata().spec.bootstrap_port, None);
 
-    // A manual update with an invalid bootstrap port label fails without
-    // replacing the live worker.
     let mut bad = make_context(
         Arc::clone(&app_ctx),
         Arc::clone(&updated),
@@ -2238,7 +2073,6 @@ async fn discovered_bootstrap_port_follows_refresh_and_respects_configured_port(
         Some(9001)
     );
 
-    // Initial discovery failure (no port) picks up a port on the next refresh.
     const MISSING_URL: &str = "http://prefill-port-missing:8000";
     let missing: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(MISSING_URL)
@@ -2267,7 +2101,6 @@ async fn discovered_bootstrap_port_follows_refresh_and_respects_configured_port(
         Some(8999)
     );
 
-    // An explicitly configured spec.bootstrap_port stays pinned across refresh.
     const PINNED_URL: &str = "http://prefill-port-pinned:8000";
     let pinned: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(PINNED_URL)
@@ -2305,4 +2138,278 @@ async fn discovered_bootstrap_port_follows_refresh_and_respects_configured_port(
             .bootstrap_port(),
         Some(9100)
     );
+}
+
+async fn created_local_worker(
+    app_ctx: &Arc<AppContext>,
+    url: &str,
+    own: Option<ModelCard>,
+    discovered: &[(&str, &str)],
+) -> Arc<dyn Worker> {
+    use openai_protocol::worker::WorkerModels;
+    use smg_worker::workflow::{CreateLocalWorkerStep, WorkerKind};
+
+    use crate::workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data};
+
+    let mut spec = WorkerSpec::new(url);
+    if let Some(card) = own {
+        spec.models = WorkerModels::Single(Box::new(card));
+    }
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(app_ctx),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Http);
+    data.http_client_handle = Some(Arc::new(http_client()));
+    data.discovered_labels = labels_of(discovered);
+    let mut registration = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep
+            .execute(&mut registration)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    Arc::clone(&registration.data.actual_workers.as_ref().unwrap()[0])
+}
+
+#[tokio::test]
+async fn a_context_window_set_by_hand_stands_over_a_label_refresh() {
+    let mut windows = Vec::new();
+    for (url, before, now) in [
+        (
+            "http://hand-first:8000",
+            &[("context_length", "4096")][..],
+            &[("context_length", "8192")][..],
+        ),
+        (
+            "http://hand-fallback:8000",
+            &[("context_length", "abc"), ("max_model_len", "4096")][..],
+            &[("context_length", "abc"), ("max_model_len", "8192")][..],
+        ),
+    ] {
+        let app_ctx = make_app_context(&[]);
+        let worker = created_local_worker(
+            &app_ctx,
+            url,
+            Some(ModelCard::new("m").with_context_length(4096)),
+            before,
+        )
+        .await;
+        app_ctx
+            .worker_registry
+            .register(Arc::clone(&worker))
+            .unwrap();
+        let mut refresh = make_refresh_context(Arc::clone(&app_ctx), worker, labels_of(now));
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+        let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+        windows.push((url, rebuilt.context_length("m")));
+    }
+    assert_eq!(
+        windows,
+        vec![
+            ("http://hand-first:8000", Some(4096)),
+            ("http://hand-fallback:8000", Some(4096)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_label_derived_context_window_follows_a_label_refresh_while_an_operator_parser_stands() {
+    let url = "http://derived-window:8000";
+    let app_ctx = make_app_context(&[]);
+    let worker = created_local_worker(
+        &app_ctx,
+        url,
+        Some(ModelCard::new("m").with_tool_parser("json")),
+        &[
+            ("context_length", "abc"),
+            ("max_model_len", "4096"),
+            ("tool_parser", "json"),
+        ],
+    )
+    .await;
+    assert_eq!(worker.context_length("m"), Some(4096));
+    app_ctx
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .unwrap();
+    let fresh = labels_of(&[
+        ("context_length", "abc"),
+        ("max_model_len", "8192"),
+        ("tool_parser", "steptml"),
+    ]);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), worker, fresh);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(rebuilt.context_length("m"), Some(8192));
+    assert_eq!(
+        rebuilt.models().remove(0).tool_parser.as_deref(),
+        Some("json")
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_carries_the_card_record_and_a_replacement_drops_it() {
+    let url = "http://carry-replace:8000";
+    let app_ctx = make_app_context(&[]);
+    let worker = created_local_worker(
+        &app_ctx,
+        url,
+        Some(ModelCard::new("m").with_context_length(4096)),
+        &[],
+    )
+    .await;
+    let id = app_ctx
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .unwrap();
+
+    // First refresh adds a matching label and rebuilds via carrying; second moves it.
+    let mut first = make_refresh_context(
+        Arc::clone(&app_ctx),
+        worker,
+        labels_of(&[("context_length", "abc"), ("max_model_len", "4096")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut first).await);
+    let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(
+        rebuilt
+            .metadata()
+            .spec
+            .labels
+            .get("max_model_len")
+            .map(String::as_str),
+        Some("4096")
+    );
+    let mut second = make_refresh_context(
+        Arc::clone(&app_ctx),
+        rebuilt,
+        labels_of(&[("context_length", "abc"), ("max_model_len", "8192")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut second).await);
+    let carried = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(
+        carried
+            .metadata()
+            .spec
+            .labels
+            .get("max_model_len")
+            .map(String::as_str),
+        Some("8192")
+    );
+    assert_eq!(carried.context_length("m"), Some(4096));
+
+    // Full replacement without a hand-set window drops the old record with the old card.
+    let replacement = created_local_worker(
+        &app_ctx,
+        url,
+        None,
+        &[
+            ("served_model_name", "m"),
+            ("context_length", "abc"),
+            ("max_model_len", "4096"),
+        ],
+    )
+    .await;
+    assert!(app_ctx
+        .worker_registry
+        .replace_claiming_local_unless_draining(&id, replacement, carried.revision()));
+    let replaced = app_ctx.worker_registry.get_by_url(url).unwrap();
+    let mut after_replace = make_refresh_context(
+        Arc::clone(&app_ctx),
+        replaced,
+        labels_of(&[
+            ("served_model_name", "m"),
+            ("context_length", "abc"),
+            ("max_model_len", "8192"),
+        ]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut after_replace).await);
+    assert_eq!(
+        app_ctx
+            .worker_registry
+            .get_by_url(url)
+            .unwrap()
+            .context_length("m"),
+        Some(8192)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_update_failure_retires_already_replaced_rank_stalls() {
+    use smg_worker::{identity::basic::StallReason, kv_events::SubscriptionKind};
+
+    use crate::policies::kv_index::event_monitor::KvEventMonitor;
+
+    let make = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m"))
+                .dp_config(rank, 2)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let rank0 = make(0);
+    let rank1 = make(1);
+    let base = make_app_context(&[Arc::clone(&rank0), Arc::clone(&rank1)]);
+    let mut ctx = AppContext::clone(&base);
+    let monitor = Arc::new(KvEventMonitor::new());
+    monitor.set_worker_registry(&ctx.worker_registry);
+    ctx.kv_event_monitor = Some(Arc::clone(&monitor));
+    let app_context = Arc::new(ctx);
+
+    monitor
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    assert!(rank0.set_stall(Some(StallReason::Wedged)));
+    rank0.runtime_state().unwrap().note_engine_stall(true);
+
+    let mut snapshot = snapshot_of(&app_context, &[Arc::clone(&rank0), Arc::clone(&rank1)]);
+    snapshot[1].1 += 1;
+    let data = WorkerUpdateWorkflowData {
+        asker: WorkerJobAsker::Api,
+        config: WorkerUpdateRequest {
+            priority: None,
+            cost: None,
+            labels: Some(labels_of(&[("k", "v")])),
+            api_key: None,
+            health: None,
+        },
+        worker_url: rank0.base_url().to_string(),
+        app_context: Some(Arc::clone(&app_context)),
+        workers_to_update: Some(vec![Arc::clone(&rank0), Arc::clone(&rank1)]),
+        updated_workers: None,
+        refresh_discovered_labels: false,
+        fresh_engine_labels: None,
+        expanded_zmq_source: None,
+        snapshot: Some(snapshot),
+    };
+    let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert!(UpdateWorkerPropertiesStep
+        .execute(&mut context)
+        .await
+        .is_err());
+
+    let replaced0 = app_context
+        .worker_registry
+        .get_by_url(rank0.url())
+        .expect("rank0 was replaced before rank1 failed");
+    assert_eq!(
+        replaced0.stall_reason(),
+        None,
+        "partial failure in UpdateWorkerPropertiesStep must retire already-replaced rank's engine wedge"
+    );
+    assert!(!replaced0.runtime_state().unwrap().engine_stalled());
+    monitor.stop().await;
 }

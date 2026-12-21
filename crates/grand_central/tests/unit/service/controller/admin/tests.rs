@@ -68,7 +68,6 @@ async fn the_probes_follow_the_state_and_liveness_never_fails() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body, r#"{"status":"not ready","reason":"starting"}"#);
 
-    // Serving behind a closed fence: ready, and a follower.
     phase.send_replace(Phase::Serving);
     let (status, content_type, body) = get(app.clone(), "/readiness").await;
     assert_eq!(status, StatusCode::OK);
@@ -78,9 +77,6 @@ async fn the_probes_follow_the_state_and_liveness_never_fails() {
     assert!(scrape.contains("smg_grand_central_state{state=\"follower\"} 1"));
     assert!(scrape.contains("smg_grand_central_state{state=\"leader\"} 0"));
 
-    // The candidate, alone over its own lease, takes it and leads: the
-    // probe and the gauge say leader with no message between the
-    // election and the admin listener.
     elector.lead_at(Instant::now());
     let (status, _, body) = get(app.clone(), "/readiness").await;
     assert_eq!(status, StatusCode::OK);
@@ -136,12 +132,9 @@ async fn version_and_metrics_render_the_controllers_own() {
 async fn the_scrape_reads_the_stores_counts_at_each_render() {
     let (_elector, _phase, _steps, reader) = fenced();
     let store = Arc::new(MemoryStore::new());
-    // The holder of the worker objects counts its rows outside the lists.
     let objects = holder(&store);
     let rows = Arc::clone(&objects);
     let lists = Arc::clone(&store);
-    // What the load monitor's reader answers for the flips: the case
-    // moves it.
     let flips = Arc::new(AtomicU64::new(0));
     let read = Arc::clone(&flips);
     let app = router(Admin {
@@ -183,7 +176,6 @@ async fn the_scrape_reads_the_stores_counts_at_each_render() {
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"zones\"} 0"));
     assert!(body.contains("smg_grand_central_overload_flips_total 0"));
 
-    // A member the lists do not name is counted at the next scrape.
     join(member("stray", "beta", "west"));
     join(member("far", "alpha", "north"));
     let (_, _, body) = get(app.clone(), "/metrics").await;
@@ -191,17 +183,11 @@ async fn the_scrape_reads_the_stores_counts_at_each_render() {
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"zones\"} 2"));
     assert!(body.contains("smg_grand_central_overload_flips_total 0"));
 
-    // The flips are the load monitor's, read at each scrape.
     flips.store(3, Ordering::Relaxed);
     let (_, _, body) = get(app, "/metrics").await;
     assert!(body.contains("smg_grand_central_overload_flips_total 3"));
 }
 
-/// The scrape hands the render the store whose engine counts the shadow
-/// decisions. Under a document whose binding names a shadow the endpoint
-/// shows the binding's series at zero, by the text a gateway's endpoint
-/// shows them under. A shadow a deciding thread counts is on the next
-/// scrape.
 #[tokio::test]
 async fn the_scrape_shows_the_shadow_decisions_the_stores_engine_counted() {
     let (_elector, _phase, _steps, reader) = fenced();
@@ -223,11 +209,6 @@ async fn the_scrape_shows_the_shadow_decisions_the_stores_engine_counted() {
     assert!(scrape.contains(&format!("{agreed} 3\n")), "{scrape}");
 }
 
-/// The page ends with the series the store's engine keeps itself. Under a
-/// document that turns an admission on those are the admission's
-/// families, by the text a gateway's endpoint shows them under, each
-/// count at zero from the first scrape. Under a document that turns none
-/// on the page holds none of them.
 #[tokio::test]
 async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
     let (_elector, _phase, _steps, reader) = fenced();
@@ -251,9 +232,6 @@ async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
     );
     store.apply(spec).expect("above the unbound start");
     let (_, _, scrape) = get(app, "/metrics").await;
-    // The spec's two names are the recorder's on a controller's page, of
-    // the spec its source keeps: the store's engine appends neither. No
-    // source is bound here, so the page holds neither name.
     assert!(!scrape.contains("smg_policy_spec_"), "{scrape}");
     for row in [
         "# TYPE smg_policy_admission_requests_total counter",
@@ -265,10 +243,6 @@ async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
     }
 }
 
-/// The scrape appends what the store's engine keeps of its admissions, by
-/// the text a gateway's endpoint shows it under. Under a document whose
-/// admission states a limit the endpoint shows the limit's two families
-/// from the first scrape. A document with no admission adds no such row.
 #[tokio::test]
 async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
     let (_elector, _phase, _steps, reader) = fenced();
@@ -360,4 +334,71 @@ async fn the_scrape_shows_full_session_table_refusals_from_zero() {
         scrape.contains("smg_policy_session_table_full_total 1\n"),
         "{scrape}"
     );
+}
+
+#[tokio::test]
+async fn the_scrape_tells_an_unproven_list_of_workers_while_this_replica_leads() {
+    let (mut elector, phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let series = "smg_grand_central_worker_list_unproven";
+    let scraped = |app: axum::Router| async move {
+        let (_, _, scrape) = get(app, "/metrics").await;
+        let line = scrape.lines().find(|line| line.starts_with(series));
+        line.map(str::to_owned)
+    };
+    let read = |unproven: u8| Some(format!("{series} {unproven}"));
+    phase.send_replace(Phase::Serving);
+    store.lead_taken(1, true);
+    assert_eq!(scraped(app.clone()).await, read(0), "it does not lead");
+    let now = Instant::now();
+    elector.lead_at(now);
+    store.lead_opened(now);
+    assert_eq!(scraped(app.clone()).await, read(1), "it leads, unproven");
+    store.list_proven();
+    elector.tick(Instant::now()).expect("a renewal");
+    assert_eq!(scraped(app).await, read(0), "it leads a proven list");
+}
+
+#[tokio::test]
+async fn the_scrape_tells_an_unproven_list_from_the_take_until_the_drain() {
+    let (mut elector, phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let series = "smg_grand_central_worker_list_unproven";
+    let scraped = |app: axum::Router| async move {
+        let (_, _, scrape) = get(app, "/metrics").await;
+        let line = scrape.lines().find(|line| line.starts_with(series));
+        line.map(str::to_owned)
+    };
+    let read = |unproven: u8| Some(format!("{series} {unproven}"));
+    let now = Instant::now();
+    store.lead_taken(1, true);
+    elector.lead_at(now);
+    store.lead_opened(now);
+    assert_eq!(
+        scraped(app.clone()).await,
+        read(1),
+        "it leads while starting"
+    );
+    phase.send_replace(Phase::Draining);
+    assert!(
+        elector.fence().leader_term(Instant::now()).is_some(),
+        "the fence is still open"
+    );
+    assert_eq!(scraped(app).await, read(0), "it drains");
 }

@@ -1,5 +1,3 @@
-//! The backend in use, below the manager and the reservation handle that both call it.
-
 use std::sync::Arc;
 
 use uuid::Uuid;
@@ -9,8 +7,6 @@ use super::{
     local_backend::LocalRateLimitBackend,
 };
 
-/// `Local` lets managers and handles call synchronous methods without boxing a future.
-/// `Dyn` is any other backend, called through the trait object.
 #[derive(Clone)]
 pub(crate) enum Backend {
     Local(Arc<LocalRateLimitBackend>),

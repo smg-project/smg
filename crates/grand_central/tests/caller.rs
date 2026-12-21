@@ -1,12 +1,3 @@
-//! These integration tests use the `in_process` example unchanged through the public API.
-//! Cases that drive the program supply its sends and use the worker crate's test feed
-//! in place of a load monitor. Check client responses and sends without keeping leases.
-//!
-//! The example's `Engine` exposes only [`InProcess::place`]. A second decode ask goes
-//! through the returned placement.
-//!
-//! [`InProcess::place`]: smg_grand_central::engine::InProcess::place
-
 #![expect(clippy::expect_used, reason = "a case that stops on a broken setup")]
 
 use std::{future::Future, sync::Arc};
@@ -80,7 +71,6 @@ fn started(
     started_as(Plan::Single, spec, fleet, sends)
 }
 
-/// Gateway settings determine the plan and spec. The default mode routes to single workers.
 fn under_settings(
     settings: &RoutingSettings,
     fleet: &[Arc<dyn Worker>],
@@ -101,7 +91,6 @@ fn under(
     under_settings(&settings(policy), fleet, sends)
 }
 
-/// Both sides inherit `policy`.
 fn under_pairs(
     policy: PolicySettings,
     fleet: &[Arc<dyn Worker>],
@@ -110,7 +99,6 @@ fn under_pairs(
     under_settings(&pair_settings(policy), fleet, sends)
 }
 
-/// Both sides of the pair inherit `policy`. Encoders keep their default.
 fn under_encode(
     policy: PolicySettings,
     fleet: &[Arc<dyn Worker>],

@@ -46,13 +46,10 @@ use crate::{
     },
 };
 
-/// A request context for model "m" over the mock tokenizer, and the
-/// tokenizer.
 async fn context() -> (RequestContext, Arc<dyn Tokenizer>) {
     context_over(WorkerRegistry::new()).await
 }
 
-/// The same over `registry`, whose workers serve model "m".
 async fn context_over(registry: WorkerRegistry) -> (RequestContext, Arc<dyn Tokenizer>) {
     context_of(
         registry,
@@ -63,7 +60,6 @@ async fn context_over(registry: WorkerRegistry) -> (RequestContext, Arc<dyn Toke
     .await
 }
 
-/// [`context_over`] for the chat request `body`.
 async fn context_of(
     registry: WorkerRegistry,
     body: serde_json::Value,
@@ -83,7 +79,6 @@ async fn context_of(
     )
 }
 
-/// A media context for one image, under multimodal components in `mode`.
 fn media(mode: MmProcessingMode, placeholders: PlaceholderTokens) -> MediaContext {
     media_for(
         MediaPlan::new([MediaContentPart::ImageUrl {
@@ -97,7 +92,6 @@ fn media(mode: MmProcessingMode, placeholders: PlaceholderTokens) -> MediaContex
     )
 }
 
-/// A media context for `plan`, under multimodal components in `mode`.
 fn media_for(
     plan: MediaPlan,
     mode: MmProcessingMode,
@@ -121,9 +115,6 @@ fn media_for(
     }
 }
 
-/// A prompt long enough for the blocking pool is lent to its encode and is the
-/// stage's again, whole and in place, once the prompt is prepared: the stages
-/// read the rendered text behind this call.
 #[tokio::test]
 async fn a_prompt_encoded_on_the_blocking_pool_is_the_stages_again() {
     let (mut ctx, tokenizer) = context().await;
@@ -150,9 +141,6 @@ async fn a_prompt_encoded_on_the_blocking_pool_is_the_stages_again() {
     assert_eq!(text.as_ptr(), address, "the text came back, not a copy");
 }
 
-/// A rendered prompt whose anchors do not match the plan is refused by
-/// name before any media is fetched: one image planned, no anchor
-/// token in the prompt.
 #[tokio::test]
 async fn a_prompt_whose_anchors_miss_the_plan_is_refused_by_name() {
     let (mut ctx, tokenizer) = context().await;
@@ -183,14 +171,10 @@ async fn a_prompt_whose_anchors_miss_the_plan_is_refused_by_name() {
     );
 }
 
-/// A processing failure with no verdict that the request's media is at
-/// fault (here, a model whose `config.json` does not parse) keeps the
-/// stage's ERROR line and stays unmarked, though its answer is a 400.
 #[tokio::test]
 async fn a_processing_failure_with_no_client_verdict_keeps_the_error_line() {
-    // The media context names where the model's configuration is looked
-    // for: a local directory, alive to the end of the test, so the load
-    // fails on this host, with no fetch.
+    // The media context names a local directory for the model's configuration, so the load fails on
+    // this host with no fetch.
     let model_dir = unreadable_model_dir();
     let (mut ctx, tokenizer) = context().await;
     let mut placeholders = PlaceholderTokens::default();
@@ -222,11 +206,6 @@ async fn a_processing_failure_with_no_client_verdict_keeps_the_error_line() {
     );
 }
 
-/// Media a worker processes itself leaves as references: the tokens are
-/// the renderer's, no intermediate is built, and the pipeline pin the
-/// worker selection reads is set from the plan. The plan is an audio
-/// reference, whose pin is not the state's default, so a pin left
-/// unwritten fails the test.
 #[tokio::test]
 async fn media_a_worker_processes_itself_leaves_as_references_with_the_pin_set() {
     let (mut ctx, tokenizer) = context().await;
@@ -272,9 +251,6 @@ async fn media_a_worker_processes_itself_leaves_as_references_with_the_pin_set()
     assert_eq!(ctx.state.media_refs_pipeline, expected_pin);
 }
 
-/// Media kept as references carries the spec's answer to whether the
-/// language model reads the grid tensors, as placeholder preparation
-/// recorded it: worker selection reads it off the plan.
 #[tokio::test]
 async fn kept_references_carry_the_specs_answer_on_the_grids() {
     for reads in [true, false] {
@@ -312,10 +288,6 @@ async fn kept_references_carry_the_specs_answer_on_the_grids() {
     }
 }
 
-/// A hinted image forwarded to a fleet whose workers apply the hints leaves
-/// with the hint demand set, the one worker selection and the dispatch's
-/// wire read for every attempt; the same image without hints leaves it
-/// unset.
 #[tokio::test]
 async fn hinted_media_forwarded_to_workers_that_apply_hints_sets_the_hint_demand() {
     let image = |max_long_side_pixel| {
@@ -385,10 +357,6 @@ async fn hinted_media_forwarded_to_workers_that_apply_hints_sets_the_hint_demand
     }
 }
 
-/// A hinted request pinned to SGLang (a LoRA adapter) keeps its hints with
-/// the router, as no SGLang worker applies them: on a fleet of workers that
-/// apply hints it is not forwarded, and with no media spec to preprocess it
-/// it is the hint's refusal. The same request without the adapter forwards.
 #[tokio::test]
 async fn a_hinted_request_pinned_to_sglang_keeps_its_hints_with_the_router() {
     let fleet = || {
@@ -458,8 +426,6 @@ async fn a_hinted_request_pinned_to_sglang_keeps_its_hints_with_the_router() {
     }
 }
 
-/// A prompt without media is the renderer's tokens and nothing else: no
-/// intermediate, no references, no pipeline pin.
 #[tokio::test]
 async fn a_prompt_without_media_is_the_renderers_tokens_and_nothing_else() {
     let (mut ctx, tokenizer) = context().await;
@@ -486,7 +452,6 @@ async fn a_prompt_without_media_is_the_renderers_tokens_and_nothing_else() {
     assert_eq!(ctx.state.media_refs_pipeline, PipelinePin::Any);
 }
 
-/// The code and the message of a 400.
 async fn refusal(response: Response) -> (String, String) {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let code = response
@@ -506,17 +471,6 @@ async fn refusal(response: Response) -> (String, String) {
     (code, message)
 }
 
-/// Media the gateway processes itself under a placement that forwards
-/// references where it can is refused for a modality no engine of the
-/// pool takes before any byte is fetched, with the matrix's sentence:
-/// the refusal worker selection gave after the fetch and the decode.
-/// One row for each way the placement resolves to the gateway. Every
-/// pool holds a worker that processes references itself, so
-/// preparation's check passes. The media is inline and does not decode,
-/// and the model's configuration does not load, so a request that
-/// reached the pipeline would fail there, with another code and no fetch.
-/// Two controls after the rows do: media an engine of the pool takes
-/// passes the check and fails in the pipeline, under the pipeline's code.
 #[tokio::test]
 async fn media_the_gateway_resolves_to_process_is_refused_before_the_fetch() {
     fn refs_worker(url: &str) -> Arc<dyn Worker> {
@@ -557,7 +511,6 @@ async fn media_the_gateway_resolves_to_process_is_refused_before_the_fetch() {
         placeholders.insert(modality, "token".to_string());
         placeholders
     }
-    // An anchor the worker expands itself: the model's own opt-in.
     fn expandable(modality: Modality) -> PlaceholderTokens {
         let mut placeholders = anchored(modality);
         placeholders.set_worker_expandable(modality, true);
@@ -653,10 +606,6 @@ async fn media_the_gateway_resolves_to_process_is_refused_before_the_fetch() {
         assert_eq!(message, sentence, "{name}");
     }
 
-    // The controls: the check refuses only what no engine of the pool
-    // takes. Each request resolves to the gateway as the first row's
-    // does, passes the check, reaches the pipeline and fails there on
-    // the model's configuration.
     for (name, workers, plan, placeholders) in [
         (
             "the first row's pool and an image, which its engine takes",
@@ -699,7 +648,6 @@ async fn media_the_gateway_resolves_to_process_is_refused_before_the_fetch() {
     }
 }
 
-/// An in-flight multimodal request survives tokenizer removal evicting its bundle-only config.
 #[tokio::test]
 async fn in_flight_multimodal_request_survives_config_eviction() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};

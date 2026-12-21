@@ -1,9 +1,6 @@
-//! A load limit of the running window over a worker that states none.
-
 use super::*;
 use crate::engine::{framework::admission::edges::tests::logged, DecisionEngine};
 
-/// The load limit of these cases: each worker's own running window.
 fn of_the_window() -> Value {
     json!({ "single": [{
         "limit": "load.max_running",
@@ -11,7 +8,6 @@ fn of_the_window() -> Value {
     }] })
 }
 
-/// A ready worker at the place `at` whose label states `window`, or none.
 fn windowed((at, window): (usize, Option<u16>)) -> Arc<dyn Worker> {
     let mut worker = <BasicWorkerBuilder>::new(url(at))
         .worker_type(WorkerType::Regular)
@@ -26,7 +22,6 @@ fn windowed((at, window): (usize, Option<u16>)) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// The load limit's rows on `engine`'s page: each series' own word and its value.
 fn rows(engine: &InProcess) -> Vec<String> {
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -64,7 +59,6 @@ fn a_replaced_worker_keeps_no_old_verdict() {
     assert_eq!(load_limits_of(engine), [(0.0, 2.0, 1)]);
 }
 
-/// It always has capacity, is counted apart and left out of the ratio, and is warned of once.
 #[test]
 fn a_worker_that_states_no_window_always_has_capacity_and_is_counted_apart() {
     let engine = hosted(&admitting(stock("round_robin"), 1, of_the_window()));
@@ -99,7 +93,6 @@ fn a_worker_that_states_no_window_always_has_capacity_and_is_counted_apart() {
     drop(flying);
 }
 
-/// No ceiling stands to read a use over: the ratio reads 0, not the 1 of a load limit with no worker.
 #[test]
 fn a_load_limit_whose_every_worker_states_no_window_reads_a_ratio_of_zero() {
     let engine = hosted(&admitting(stock("round_robin"), 1, of_the_window()));

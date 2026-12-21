@@ -2,7 +2,6 @@ use prost::Message;
 use smg_grpc_client::common_proto as common;
 
 #[test]
-/// Keep PD references intact and reject metadata the SGLang wire cannot express.
 fn sglang_media_refs_preserve_video_and_refuse_lossy_conversion() {
     let mut request = ProtoGenerateRequest::Sglang(Box::default());
     let refs = vllm::MediaRefs {
@@ -41,9 +40,6 @@ fn sglang_media_refs_preserve_video_and_refuse_lossy_conversion() {
     assert_eq!(mm.video_urls, ["data:video/mp4;base64,AA=="]);
 }
 
-/// The SGLang wire has no field for a per-item hint: a hinted reference
-/// is refused there, never sent with its hint dropped, and the request
-/// keeps what it held. The vLLM wire carries the hints as they came.
 #[test]
 fn a_hinted_reference_is_refused_on_the_sglang_wire_and_kept_on_vllms() {
     let plain = vllm::MediaRefs {
@@ -91,9 +87,6 @@ fn a_hinted_reference_is_refused_on_the_sglang_wire_and_kept_on_vllms() {
     }
 }
 
-/// The raw-file request's wire bytes are the files, length-delimited in
-/// order, whether the generated field holds them as shared or as owned
-/// bytes: what the TRT-LLM servicer reads does not change with the type.
 #[test]
 fn trtllm_raw_images_encode_as_the_files_length_delimited_in_order() {
     let files: [&[u8]; 2] = [b"abc", b"de"];
@@ -114,7 +107,6 @@ fn trtllm_raw_images_encode_as_the_files_length_delimited_in_order() {
 }
 
 #[test]
-/// Account for all inline pixels and raw media across supported engine payloads.
 fn inline_bytes_counts_every_inline_tensor_and_raw_image() {
     let trtllm = MultimodalData::Trtllm(TrtllmMultimodalData {
         image_data: vec![
@@ -405,14 +397,10 @@ fn set_data_parallel_rank_per_engine() {
         ProtoGenerateRequest::TokenSpeed(req) if req.data_parallel_rank == Some(5)
     ));
 
-    // Engines without the proto field ignore the pin
     let mut mlx_req = ProtoGenerateRequest::Mlx(Box::default());
     mlx_req.set_data_parallel_rank(1);
 }
 
-/// A PD room moves into a rank's residue class and keeps its other bits,
-/// within `[0, i64::MAX)` from every room; a request without a room, or a
-/// rank outside the ranks, is left as it was.
 #[test]
 fn a_kv_bootstrap_room_moves_into_its_ranks_residue_class() {
     let room_of = |request: &ProtoGenerateRequest| match request {
@@ -480,8 +468,6 @@ fn vllm_mm_data(modality: common::Modality) -> VllmMultimodalData {
 
 #[test]
 fn vllm_modality_round_trips_into_proto() {
-    // The video path must set the proto `modality` so the servicer routes to
-    // vLLM's video modality; the image path must set image.
     let video = vllm_mm_data(common::Modality::Video).into_proto();
     assert_eq!(video.modality, common::Modality::Video as i32);
     assert_eq!(video.im_token_id, Some(151656));
@@ -504,7 +490,6 @@ fn extend_stop_token_ids_reaches_every_variant() {
         _ => panic!("variant changed"),
     }
 
-    // TRT-LLM keeps ids on the request itself.
     let mut req = ProtoGenerateRequest::Trtllm(Box::default());
     req.extend_stop_token_ids(&ids);
     match &req {
@@ -512,7 +497,6 @@ fn extend_stop_token_ids_reaches_every_variant() {
         _ => panic!("variant changed"),
     }
 
-    // Missing sampling params: untouched, no panic.
     let mut req = ProtoGenerateRequest::TokenSpeed(Box::default());
     req.extend_stop_token_ids(&ids);
 }
@@ -530,7 +514,6 @@ fn chunk_semantics_follow_the_response_shape() {
         .chunk_semantics()
         .is_delta());
 
-    // Every other shape reports running totals.
     for chunk in [
         ProtoGenerateStreamChunk::Sglang(sglang::GenerateStreamChunk::default()),
         ProtoGenerateStreamChunk::Trtllm(trtllm::GenerateStreamChunk::default()),
@@ -586,9 +569,6 @@ fn tokenspeed_generate_messages_expose_the_engine_weight_version() {
     );
 }
 
-/// Only a control item of the SGLang wire exports a prepared layout: an item
-/// of every other wire answers none, and so do an SGLang item that carries
-/// output beside its layout bytes and one that carries no layout bytes.
 #[test]
 fn only_an_sglang_control_item_exports_a_prepared_layout() {
     for item in [

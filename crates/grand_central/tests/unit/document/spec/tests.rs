@@ -64,9 +64,6 @@ fn a_parameter_key_written_twice_is_refused_inside_maps_and_lists() {
     );
 }
 
-/// The order a file writes a registered scorer's parameter keys in is
-/// in no digest, at any depth: two files that write one map in two
-/// orders are one document. A value that differs is another.
 #[test]
 fn the_order_of_a_scorers_parameter_keys_is_in_no_digest() {
     let document = |score: &str| -> PolicySpec {
@@ -99,8 +96,6 @@ fn the_order_of_a_scorers_parameter_keys_is_in_no_digest() {
     );
 }
 
-/// A registered scorer that reads the affinity column and says nothing
-/// of a gate of its own.
 #[derive(Debug)]
 struct ReadsColumn;
 
@@ -124,45 +119,33 @@ impl Scorer for ReadsColumn {
     }
 }
 
-/// A profile weighs load against affinity where one of its scorers says
-/// so of itself, and by nothing a stage is fed. Each of the two
-/// affinity stages says so, behind the view's report age limit too. A
-/// registered scorer that reads the column and says nothing leaves its
-/// profile's need standing and its profile unmarked, and beside one of
-/// the two it changes nothing.
 #[test]
 fn a_profile_weighs_by_a_scorers_own_word_and_by_no_need() {
     let mut catalog = StageRegistry::builtin();
     catalog
         .scorer("reads-column", || Box::new(ReadsColumn))
         .expect("a free name");
-    // The profile's need for the column, then its word.
-    let said = |score: &str, view: &str| {
+    let said = |score: &str| {
         let document = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"p":{{"score":[{score}],"pick":"best"}}}}}}"#
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":[{score}],"pick":"best"}}}}}}"#
         ));
         let (engine, ..) = document
             .built(&catalog, &[])
             .expect("the document validates");
         (engine.profiles()[0].needs().affinity, engine.weighs(0))
     };
-    for view in ["{}", r#"{"max_report_age_ms":500}"#] {
-        assert_eq!(said(r#""prefix-affinity""#, view), (true, true), "{view}");
-        assert_eq!(said(r#""warmup-slice""#, view), (true, true), "{view}");
-        assert_eq!(said(r#""reads-column""#, view), (true, false), "{view}");
-        let both = r#""reads-column","warmup-slice""#;
-        assert_eq!(said(both, view), (true, true), "{view}");
-        assert_eq!(said(r#""least-load""#, view), (false, false), "{view}");
-    }
+    assert_eq!(said(r#""prefix-affinity""#), (true, true));
+    assert_eq!(said(r#""warmup-slice""#), (true, true));
+    assert_eq!(said(r#""reads-column""#), (true, false));
+    let both = r#""reads-column","warmup-slice""#;
+    assert_eq!(said(both), (true, true));
+    assert_eq!(said(r#""least-load""#), (false, false));
 }
 
 pub(in crate::document) fn doc(text: &str) -> PolicySpec {
     serde_json::from_str(text).expect("a well-formed document")
 }
 
-/// An admission that writes its required fields alone: one load limit, and
-/// a scheduler with the retry range and one queue of the bands under 0,
-/// which states its size and its longest wait.
 pub(in crate::document) fn least_admission() -> Admission {
     let written = r#"{"load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.requests"}]}]},
         "scheduler":{"retry_after_s":{"min":1,"max":2},
@@ -188,31 +171,34 @@ fn spec_with_pick(pick: &str) -> PolicySpec {
     ))
 }
 
-/// How the crate's cases reach the sticky rule a binding follows. A rule
-/// stands under a name in the document's `sessions` block and its binding
-/// names it: each word here takes the binding's place and goes by that name.
 impl PolicySpec {
-    /// The rule that the binding at `at` names.
     pub(crate) fn rule(&self, at: usize) -> Option<&SessionsSpec> {
         self.sessions_of(self.bindings.get(at)?)
     }
 
-    /// That rule, to change where it stands.
     pub(crate) fn rule_mut(&mut self, at: usize) -> Option<&mut SessionsSpec> {
         let name = self.bindings.get(at)?.sessions.as_ref()?;
         self.sessions.get_mut(name)
     }
 
-    /// Has the binding at `at` follow `rule`, or none. The rule is written
-    /// under the name the binding says already, and under `rule_<at>` where
-    /// it says none. A binding that drops its rule takes the rule out of
-    /// the document.
     pub(crate) fn set_rule(&mut self, at: usize, rule: Option<SessionsSpec>) {
         let binding = &mut self.bindings[at];
         match rule {
             Some(rule) => {
                 let name = binding.sessions.get_or_insert_with(|| format!("rule_{at}"));
                 self.sessions.insert(name.clone(), rule);
+                if self.view.routing_key.is_none() {
+                    let header = self
+                        .view
+                        .headers
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| MANUAL_SESSION_HEADER.to_owned());
+                    self.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+                        header: Some(header),
+                        ..KeySourceSpec::default()
+                    }]));
+                }
             }
             None => {
                 if let Some(name) = binding.sessions.take() {
@@ -223,7 +209,6 @@ impl PolicySpec {
     }
 }
 
-/// Two profiles, an allow-listed header and the tenants named by the bindings.
 pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
     let mut spec = doc(&format!(
         r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
@@ -239,10 +224,12 @@ pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
     spec
 }
 
-/// [`spec_with_binding`] over one binding of the fields `binding`, which
-/// follows `rule` under the name `sticky`.
 pub(super) fn spec_with_rule(binding: &str, rule: &str) -> PolicySpec {
     let mut document = spec_with_binding(&format!(r#"{{{binding},"sessions":"sticky"}}"#));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-session-id".into()),
+        ..KeySourceSpec::default()
+    }]));
     document.set_rule(
         0,
         Some(serde_json::from_str(rule).expect("a well-formed rule")),
@@ -250,8 +237,6 @@ pub(super) fn spec_with_rule(binding: &str, rule: &str) -> PolicySpec {
     document
 }
 
-/// [`spec_with_rule`] over a binding of the profile `p`, under a view that
-/// lists `sources` as its routing key.
 fn spec_with_session_sources(rule: &str, sources: &str) -> PolicySpec {
     let mut document = spec_with_rule(r#""profile":"p""#, rule);
     let block = format!(r#"{{"sources":[{sources}]}}"#);
@@ -322,37 +307,24 @@ fn every_preset_validates_and_declares_its_needs() {
         assert_eq!(engine.needs().loads, load_aware, "{name}");
         let ring = ["consistent_hashing", "prefix_hash"].contains(&name);
         assert_eq!(engine.needs().ring, ring, "{name}");
-        // A request's block hashes are fed where a stage reads them: the
-        // affinity stage and the ring's prefix form.
         let hashes = ["cache_aware", "prefix_hash"].contains(&name);
         assert_eq!(engine.needs().token_hashes, hashes, "{name}");
         assert_eq!(engine.needs().text_hashes, hashes, "{name}");
         assert!(!engine.needs().text, "{name}");
-        // The request's size is counted where a stage places by it or
-        // takes a share of it: a host that sends a request on unread
-        // reads it for that stage.
         let sized = ["bucket", "cache_aware"].contains(&name);
         assert_eq!(engine.needs().prompt_size, sized, "{name}");
-        // The affinity stage's source is left out: it reads each worker
-        // by what it has, its cache events or the prefixes sent to it.
         assert_eq!(engine.needs().events, name == "cache_aware", "{name}");
         assert_eq!(
             engine.needs().sent_prefixes,
             name == "cache_aware",
             "{name}"
         );
-        // The affinity column is fed where an affinity stage reads it
-        // and nowhere else: a preset without one declares no column.
         assert_eq!(engine.needs().affinity, name == "cache_aware", "{name}");
-        // The same preset alone weighs load against affinity: its two
-        // affinity stages say so of themselves, and no other stage does.
         assert_eq!(engine.weighs(0), name == "cache_aware", "{name}");
         assert_eq!(engine.needs().headers, name == "manual", "{name}");
         assert!(!engine.needs().active_sessions, "{name}");
         assert!(!engine.needs().session_in_flight, "{name}");
         assert!(engine.profile_for("any", Phase::Single).is_some(), "{name}");
-        // One profile bound to every model and phase under the `single` plan:
-        // the per-phase and per-binding reads are the summary.
         for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
             assert_eq!(engine.needs_for_phase(phase), engine.needs(), "{name}");
             assert_eq!(engine.needs_for("any", phase), engine.needs(), "{name}");
@@ -364,10 +336,6 @@ fn every_preset_validates_and_declares_its_needs() {
     );
 }
 
-/// The needs are read per binding and per phase: a pd-pair binding's
-/// prefill side reads what the prefill profile's stages read, its decode
-/// side the decode profile's, and a phase's fold spans every binding
-/// that covers it.
 #[test]
 fn the_needs_are_read_per_binding_and_per_phase() {
     let text = r#"{
@@ -395,18 +363,13 @@ fn the_needs_are_read_per_binding_and_per_phase() {
     assert_eq!(engine.needs(), loads.or(headers));
     assert_eq!(engine.needs_for("pd/x", Phase::Prefill), loads);
     assert_eq!(engine.needs_for("pd/x", Phase::Decode), headers);
-    // The catch-all takes single requests and other models. Its profile reads nothing.
     assert_eq!(engine.needs_for("pd/x", Phase::Single), Needs::default());
     assert_eq!(engine.needs_for("other", Phase::Prefill), Needs::default());
-    // The single plan covers every phase.
     assert_eq!(engine.needs_for_phase(Phase::Prefill), loads);
     assert_eq!(engine.needs_for_phase(Phase::Decode), headers);
     assert_eq!(engine.needs_for_phase(Phase::Single), Needs::default());
     assert_eq!(engine.needs_for_phase(Phase::Encode), Needs::default());
 
-    // The shape the gateway's configuration produces: every model's pair
-    // phases bound first, the catch-all behind it. The catch-all decides
-    // no pair request, so its stages add nothing to the pair phases.
     let text = r#"{
           "apiVersion": "smg.policy/v1",
           "profiles": {
@@ -427,16 +390,8 @@ fn the_needs_are_read_per_binding_and_per_phase() {
     assert_eq!(engine.needs_for_phase(Phase::Encode), loads);
 }
 
-/// The needs rows are what a host must feed: a host that feeds, for a
-/// model and a phase, every row whose glob matches the model feeds what
-/// the decision of that model and phase reads, with no copy of the
-/// bindings' order or of the pair's rule. A pair's decode profile is a
-/// decode row of the pair binding's glob, two bindings of one glob write
-/// one row a phase, and nothing to feed is no row.
 #[test]
 fn the_needs_rows_feed_what_every_decision_reads() {
-    /// What a host feeds for `model` and `phase`: the union of the rows
-    /// whose glob matches.
     fn fed(engine: &Engine, model: &str, phase: Phase) -> Needs {
         engine
             .needs_rows()
@@ -462,7 +417,6 @@ fn the_needs_rows_feed_what_every_decision_reads() {
     };
     let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
 
-    // The pair writes a decode row for its model glob. The catch-all writes none.
     let text = r#"{
           "apiVersion": "smg.policy/v1",
           "profiles": {
@@ -488,8 +442,6 @@ fn the_needs_rows_feed_what_every_decision_reads() {
         }
     }
 
-    // The first binding reads headers in every phase. Each row for the model also
-    // includes the second binding's loads.
     let text = r#"{
           "apiVersion": "smg.policy/v1",
           "profiles": {
@@ -560,9 +512,8 @@ fn a_document_round_trips_and_names_its_mistakes() {
         .expect("default")
         .filter
         .push("wire-compatible".into());
-    // The catalog names no filter of a gateway's wires: the deciders
-    // read them before any profile runs, and a profile that lists one
-    // is refused by its name.
+    // The catalog names no filter of a gateway's wires: the deciders read them before any profile
+    // runs.
     assert_eq!(
         unknown_filter.validate().err(),
         Some(SpecError::UnknownFilter {
@@ -620,8 +571,19 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
     assert!(err.contains("unknown field `ttl`"), "{err}");
 }
 
-/// A `kind` with no value reads as left out: the document is the one
-/// without the line, and it validates.
+#[test]
+fn a_view_that_writes_a_report_age_limit_is_refused_as_an_unknown_field() {
+    let err = parse_error(
+        r#"{ "apiVersion": "smg.policy/v1", "view": { "max_report_age_ms": 15000 },
+          "profiles": { "p": { "pick": "random" } } }"#,
+    );
+    assert!(err.contains("unknown field `max_report_age_ms`"), "{err}");
+    let yaml = "apiVersion: smg.policy/v1\nview:\n  max_report_age_ms: 15000\nprofiles:\n  p:\n    pick: random\n";
+    let err = serde_yaml::from_str::<PolicySpec>(yaml).expect_err("a refused document");
+    let err = err.to_string();
+    assert!(err.contains("unknown field `max_report_age_ms`"), "{err}");
+}
+
 #[test]
 fn a_kind_with_no_value_reads_as_left_out() {
     let no_value = doc(r#"{ "apiVersion": "smg.policy/v1", "kind": null,
@@ -634,9 +596,6 @@ fn a_kind_with_no_value_reads_as_left_out() {
         .expect("a kind with no value reads as left out");
 }
 
-/// A key written twice in one of the document's maps is refused by name
-/// where it is read. This includes profile definitions, index keys,
-/// tenant ids, sessions rules and the sides of a binding's profile map.
 #[test]
 fn a_map_key_written_twice_is_refused_by_name() {
     let documents = [
@@ -670,7 +629,6 @@ fn a_map_key_written_twice_is_refused_by_name() {
             "{refused}"
         );
     }
-    // Each key once reads as before.
     let read = doc(r#"{"apiVersion":"smg.policy/v1","index":{"a*":{}},
             "profiles":{"p":{"pick":"random"},"q":{"pick":"round-robin"}},
             "bindings":[{"plan":"pd-pair","profile":{"prefill":"p","decode":"q"}}]}"#);
@@ -683,9 +641,8 @@ fn a_map_key_written_twice_is_refused_by_name() {
     assert_eq!(names.of("prefill"), Some("p"));
 }
 
-/// The YAML form of the five maps is refused in the same words: its
-/// reader hands a key written twice to the map's own read, which kept
-/// the last of the two before.
+/// The YAML reader hands a key written twice to the map's own read, which kept the last of the two
+/// before.
 #[test]
 fn a_map_key_written_twice_in_yaml_is_refused_by_name() {
     let documents = [
@@ -831,9 +788,6 @@ fn a_plan_names_every_side_and_refuses_a_side_outside_it() {
     assert!(err.contains("unknown variant `triple`"), "{err}");
 }
 
-/// The document's `bounded_load` reaches the scorer: a decision through
-/// the validated engine passes a loaded owner on, where the plain ring
-/// would keep it.
 #[test]
 fn the_document_s_bounded_load_reaches_the_consistent_hash_scorer() {
     use crate::engine::{
@@ -893,9 +847,6 @@ fn the_document_s_bounded_load_reaches_the_consistent_hash_scorer() {
     );
 }
 
-/// The `epd` plan binds its three sides: the encode phase resolves to
-/// the encode profile, the pair phases to theirs, and a single request
-/// to none. A side left unnamed is refused by name.
 #[test]
 fn the_epd_plan_binds_its_three_sides() {
     let epd =
@@ -1013,10 +964,6 @@ fn a_weight_or_parameter_out_of_range_is_refused_by_its_path() {
     }
 }
 
-/// The scores combine by each weight's share of the weights' sum. A
-/// profile whose sum is not finite, or has no finite reciprocal, is
-/// refused at its score list: its shares would lose the order of every
-/// row. A weight under the normal range beside one that is not passes.
 #[test]
 fn weights_whose_sum_gives_no_finite_share_are_refused_at_the_score_list() {
     for score in [
@@ -1034,16 +981,9 @@ fn weights_whose_sum_gives_no_finite_share_are_refused_at_the_score_list() {
         .expect("a sum in the normal range");
 }
 
-/// The uncached credit validates beside a hash index, as it does beside a
-/// tree index and beside none: the validator refuses the word nowhere. A
-/// single request under a hash index may be decided inside a placement
-/// map its host lends, and its pick of a worker the request's head names
-/// states the head, which the profile's count of sends reads. The classic
-/// policy credits a holder of its map the boundary it holds
-/// (`select_worker_hash`, model_gateway/src/policies/cache_aware.rs). So
-/// beside each index the profile's count credits a send's remainder where
-/// the profile writes the word, and counts every send whole where it
-/// unsets the word or leaves it out.
+/// The classic policy credits a holder of its map the boundary it holds (`select_worker_hash`,
+/// model_gateway/src/policies/cache_aware.rs), so the count credits a send's remainder only where
+/// the profile writes the word.
 #[test]
 fn the_uncached_credit_validates_beside_a_hash_index() {
     let with = |index: &str, spill: &str| {
@@ -1069,16 +1009,10 @@ fn the_uncached_credit_validates_beside_a_hash_index() {
 
 #[test]
 fn a_misspelt_or_unknown_scorer_is_refused_by_name() {
-    // A key that is no built-in's parses, since a catalog may add the
-    // name; the validator refuses it by name, whatever is written under
-    // it.
     match spec_with_score(r#"{"least_load":{"kv_pressure_weight":5}}"#).validate() {
         Err(SpecError::UnknownScorer { name, .. }) => assert_eq!(name, "least_load"),
         other => panic!("validated as {other:?}"),
     }
-    // With parameters, a built-in's one-key map goes to its parameter
-    // struct whole, so the message names the key instead of "no variant
-    // matched".
     let err = parse_error(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"least-requests":{"kv_pressure_weight":5}}],"pick":"best"}}}"#,
     );
@@ -1115,14 +1049,6 @@ fn a_model_glob_is_a_single_leading_or_trailing_star() {
     }
 }
 
-/// A catalog's judge is the validator's first question
-/// ([`StageRegistry::judged_by`]). Its refusal is answered in its own
-/// words, ahead of every check of the document's content: of a document
-/// the validator takes over the same table with no judge, and of that
-/// document under a version this build does not read. A document the
-/// judge takes is the validator's, to take or to refuse in its own words.
-/// The stock table judges nothing, and a later judge replaces the one
-/// before.
 #[test]
 fn a_hosts_judge_is_asked_ahead_of_every_check_of_the_content() {
     fn refusal() -> SpecError {
@@ -1132,7 +1058,6 @@ fn a_hosts_judge_is_asked_ahead_of_every_check_of_the_content() {
             reason: "a tenant any request of this host has",
         }
     }
-    // A host that refuses every document that matches by a tenant.
     let by_tenant = |document: &PolicySpec| {
         let mut matchers = document.bindings.iter().map(|binding| &binding.matcher);
         if matchers.any(|matcher| matcher.tenant.is_some()) {
@@ -1159,17 +1084,11 @@ fn a_hosts_judge_is_asked_ahead_of_every_check_of_the_content() {
     );
     assert!(plain.validate_in(&judged, &[]).is_ok());
     assert_eq!(unread(&plain).validate_in(&judged, &[]).err(), version);
-    // No judge, and a judge handed behind another.
     assert_eq!(unread(&named).validate_in(&stating(), &[]).err(), version);
     let replaced = judged.judged_by(|_| Ok(()));
     assert!(named.validate_in(&replaced, &[]).is_ok());
 }
 
-/// A judge handed beside another ([`StageRegistry::judged_also_by`]) keeps
-/// the one the catalog holds. That one is asked first and the new one
-/// behind it: a document both would refuse is refused in the first one's
-/// words, and one the first takes still meets the second. Over a catalog
-/// that holds no judge the new one alone is asked.
 #[test]
 fn a_judge_handed_beside_another_is_asked_behind_it() {
     fn refusal(reason: &'static str) -> SpecError {
@@ -1179,7 +1098,6 @@ fn a_judge_handed_beside_another_is_asked_behind_it() {
             reason,
         }
     }
-    // A judge that refuses the documents numbered `numbers`, for `reason`.
     fn refusing(
         numbers: [u64; 2],
         reason: &'static str,
@@ -1228,8 +1146,6 @@ fn the_plans_section_says_when_a_pairs_decode_is_picked() {
     };
     let applied =
         |spec: &PolicySpec| AppliedSpec::validate(spec).map(|applied| applied.decode_pick());
-    // A document that names no rule, and one that names the other rule
-    // of the plan alone, pick the decode with the prefill.
     for plans in ["", r#","plans":{"pd-pair":{"pairing":"strict"}}"#] {
         let spec = document(plans);
         assert_eq!(
@@ -1249,11 +1165,9 @@ fn the_plans_section_says_when_a_pairs_decode_is_picked() {
     assert_eq!(spec.plans.pd_pair.decode, DecodePick::AfterPrefill);
     assert_eq!(spec.plans.pd_pair.pairing, Pairing::default());
     assert_eq!(applied(&spec).ok(), Some(DecodePick::AfterPrefill));
-    // The document written back names the rule, and reads back the same.
     let written = serde_json::to_string(&spec).expect("the document writes");
     assert!(written.contains(r#""decode":"after-prefill""#), "{written}");
     assert_eq!(doc(&written), spec);
-    // A start with no document picks with the prefill.
     assert_eq!(
         AppliedSpec::unbound().decode_pick(),
         DecodePick::WithPrefill
@@ -1283,7 +1197,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
           "apiVersion": "smg.policy/v1",
           "generation": 7,
           "tenants": { "acme": {} },
-          "view": { "headers": ["x-session-id", "x-tenant-tier"], "block_size": 16, "boundaries": [256, 1024], "max_block_hashes": 128 },
+          "view": { "headers": ["x-session-id", "x-tenant-tier"], "block_size": 16, "boundaries": [256, 1024], "max_block_hashes": 128, "routing_key": { "sources": [{ "header": "x-session-id" }] } },
           "index": { "*": { "kind": "hash", "ttl_s": 180, "max_size": 67108864, "sweep_s": 120 } },
           "profiles": {
             "cache_aware": {
@@ -1305,7 +1219,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
             "spare": { "filter": ["not-overloaded"], "pick": "random" }
           },
           "plans": { "pd-pair": { "pairing": "lenient" } },
-          "sessions": { "sticky": { "sticky_header": "x-session-id", "headers": ["x-session-id"], "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },
+          "sessions": { "sticky": { "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },
           "bindings": [
             { "match": { "model": "pd/*", "tenant": "acme", "priority": { "max": -1 },
                          "header": { "name": "x-tenant-tier", "values": ["gold"] },
@@ -1331,11 +1245,6 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
     );
     assert!(written.contains(r#""pick":{"best-with-temperature":{"temperature":0.05}}"#));
     assert!(written.contains(r#""override":"allowed""#));
-    // The shape is whole; this build lacks the stages, in document order.
-    // The uncached credit beside the hash index is none of them, and
-    // neither is the document's one profile that reads a hash ring by a
-    // prompt's heads: the first is the tenant its pair's binding matches
-    // by, under a host that states none.
     assert_eq!(
         not_in_build(&spec),
         ("bindings[0].match.tenant".to_string(), "the tenant matcher")
@@ -1345,10 +1254,6 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
     assert_eq!(from_yaml, spec);
 }
 
-/// A filter entry is written as it was read: a bare name as the string
-/// it always was, a name with parameters as its one-key map, the keys
-/// of every map in order. The order a file wrote the keys in is in no
-/// digest.
 #[test]
 fn a_filter_entry_round_trips_a_bare_name_as_a_string_and_a_map_as_a_map() {
     let document = |entry: &str| {
@@ -1379,8 +1284,6 @@ fn a_filter_entry_round_trips_a_bare_name_as_a_string_and_a_map_as_a_map() {
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
     let from_yaml: PolicySpec = serde_yaml::from_str(&yaml).expect("yaml round trip");
     assert_eq!(from_yaml, spec);
-    // Another order of the same keys is the same document, and another
-    // value is another.
     let reordered = document(r#"{"min-free":{"by":{"class":"a","zone":3},"slots":2}}"#);
     assert_eq!(reordered.digest(), spec.digest());
     assert_eq!(
@@ -1389,7 +1292,6 @@ fn a_filter_entry_round_trips_a_bare_name_as_a_string_and_a_map_as_a_map() {
     );
     let moved = document(r#"{"min-free":{"slots":3,"by":{"zone":3,"class":"a"}}}"#);
     assert_ne!(moved.digest(), spec.digest());
-    // An entry names one filter.
     for (entry, message) in [
         (r#"{"min-free":{"slots":2},"healthy":{}}"#, "single key"),
         ("{}", "names one filter"),
@@ -1405,8 +1307,6 @@ fn a_filter_entry_round_trips_a_bare_name_as_a_string_and_a_map_as_a_map() {
     }
 }
 
-/// YAML reads a bare `true`, a number or `~` as no string. A filter of
-/// such a name is written in quotes, as a scorer of such a name is.
 #[test]
 fn a_filter_name_yaml_reads_as_no_string_is_written_in_quotes() {
     let document = |entry: &str| {
@@ -1493,7 +1393,6 @@ fn a_document_built_in_code_is_this_version_and_validates() {
     assert!(!text.contains("kind"), "{text}");
 }
 
-/// A warm-up slice reads no spill gate, so `prefix-affinity` entries beside one may write distinct limits.
 #[test]
 fn a_warmup_slice_loads_beside_two_spill_gates() {
     let (wide, tight) = (
@@ -1517,18 +1416,12 @@ fn a_warmup_slice_loads_beside_two_spill_gates() {
     }
 }
 
-/// The spill parameters of a prefix-affinity entry reach the gates the
-/// profile's stages share: under a relative threshold of four a holder
-/// three times as loaded as the mean keeps its request; under the
-/// default (1.5, plus the margin) it spills. Of two entries each spills
-/// by its own gate.
 #[test]
 fn the_spill_parameters_of_the_spec_reach_the_profiles_gates() {
     use crate::engine::{
         AffinityFacts, Candidate, Constraints, Health, PoolFacts, RequestFacts, Scratch, WorkerId,
     };
     let hashes = [0u64; 16];
-    // The first worker holds the whole request; the column says so.
     let held = [
         AffinityFacts {
             overlap_blocks: 16,
@@ -1577,8 +1470,6 @@ fn the_spill_parameters_of_the_spec_reach_the_profiles_gates() {
         0,
         "under the default gate the loaded holder spills"
     );
-    // Two entries, each under its own gate: the heavier one keeps the
-    // holder whichever is written first.
     let heavy = r#"{"prefix-affinity":{"weight":4.0,"spill":{"rel":4.0}}}"#;
     let light = r#"{"prefix-affinity":{"weight":1.0}}"#;
     for score in [format!("{light},{heavy}"), format!("{heavy},{light}")] {
@@ -1616,9 +1507,6 @@ fn validate_in_leaves_an_unnumbered_document_at_generation_zero() {
     assert_eq!(store.snapshot().spec().generation(), standing);
 }
 
-/// `best` takes a sample in the parameter form and stays the unit by its
-/// name: the sample is a whole number from 1 to 64 and the profile's
-/// need, and the cache-aware preset states sixteen.
 #[test]
 fn the_best_picker_takes_a_sample_in_the_parameter_form() {
     let sampled = spec_with_pick(r#"{"best":{"sample":16}}"#);
@@ -1630,7 +1518,6 @@ fn the_best_picker_takes_a_sample_in_the_parameter_form() {
         "{written}"
     );
     assert_eq!(doc(&written), sampled);
-    // By its name it is the unit: the whole pool, and no sample needed.
     let unit = spec_with_pick(r#""best""#);
     assert_eq!(unit.validate().expect("validates").needs().sample, 0);
     for sample in [0, 65] {
@@ -1648,12 +1535,6 @@ fn the_best_picker_takes_a_sample_in_the_parameter_form() {
     assert_eq!(preset.validate().expect("validates").needs().sample, 16);
 }
 
-/// The guard of each stock stage's word on what the gateways report of
-/// leases
-/// ([`Filter::refuses_by_reports`](crate::engine::Filter::refuses_by_reports)),
-/// over the catalog's own lists: a profile of each stock stage says no
-/// line. The same lists hold the fewest requests to the rows' counts:
-/// its profiles decide otherwise over rows that carry none.
 #[test]
 fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
     use crate::engine::{view::Identity, Health, PoolFacts, Scratch, WorkerId};
@@ -1704,7 +1585,6 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
         let built = forms.iter().find_map(|form| document(form).validate().ok());
         built.unwrap_or_else(|| panic!("no form validates: {forms:?}"))
     };
-    // Counts that part the rows, and rows that read none.
     let counts = [5, 1, 3, 0, 4, 2, 6, 1];
     let row = |(position, in_flight): (u32, u32)| Candidate {
         position,
@@ -1723,8 +1603,6 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
         generation: 1,
         ..PoolFacts::default()
     };
-    // One engine a feed: a stage that keeps a rotation starts each
-    // feed's decisions at the same place.
     let run = |forms: &[String], rows: &[Candidate]| {
         let engine = build(forms);
         let picks = |seed: u64| {
@@ -1748,12 +1626,8 @@ fn every_catalog_stage_says_no_line_on_what_gateways_report_of_leases() {
         (0..32).map(picks).collect::<Vec<_>>()
     };
     for forms in &profiles {
-        // The counts part the rows: the fewest requests answer by them.
         let moved = run(forms, &own) != run(forms, &bare);
         assert!(moved || !forms[0].contains("least-requests"), "{forms:?}");
-        // No stock stage takes a silent stage's side: each says it
-        // refuses by nothing a gateway reports of leases, so a decision
-        // under it applies nothing first.
         let (_, _, applies_first) = build(forms).reads_for("m", Phase::Single);
         assert!(!applies_first, "a stock stage says no line: {forms:?}");
     }

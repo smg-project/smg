@@ -77,7 +77,6 @@ impl Replica {
         assert!(removed.is_some());
     }
 
-    /// A registry entry without a row in the holder.
     fn register_stray(&self) {
         let stray = ready_worker(STRAY, MODEL);
         assert!(self.objects.registry().register(stray).is_some());
@@ -106,7 +105,6 @@ fn a_workers_reach_is_what_its_row_states() {
     assert_eq!(Reach::of(&RowRemainder::of(&row)), local(7, both));
 }
 
-/// Omitting wires skips the wire check even for a worker with no wires.
 #[test]
 fn a_list_is_whole_for_wires_every_worker_shares_one_of() {
     let both = HTTP.union(GRPC);
@@ -118,7 +116,6 @@ fn a_list_is_whole_for_wires_every_worker_shares_one_of() {
     assert!(!list.whole(Some(WireModes::ZMQ)));
     let all = both.union(WireModes::ZMQ);
     assert!(list.whole(Some(all)));
-    // A gateway advertising only unknown wires has an explicit empty set.
     assert!(!list.whole(Some(WireModes::NONE)));
 
     let silent = ListReach::new([any(HTTP), any(WireModes::NONE)]);
@@ -128,7 +125,6 @@ fn a_list_is_whole_for_wires_every_worker_shares_one_of() {
     assert_eq!(silent.worker_count(), 2);
 }
 
-/// Even the local worker's own gateway must check each worker individually.
 #[test]
 fn a_host_local_worker_ends_the_lists_wholeness() {
     let list = ListReach::new([any(HTTP), local(1, HTTP)]);
@@ -136,7 +132,6 @@ fn a_host_local_worker_ends_the_lists_wholeness() {
     assert!(!list.whole(Some(HTTP)));
 }
 
-/// Workers without a row appear in neither list. Equal reach still occupies separate positions.
 #[test]
 fn each_roles_reach_states_each_lent_worker_at_its_place() {
     let replica = Replica::new();
@@ -152,6 +147,8 @@ fn each_roles_reach_states_each_lent_worker_at_its_place() {
     replica.write(ENCODE, Role::Encode, any(GRPC));
     let generation = replica.generation();
     assert_eq!(generation.members().len(), 8);
+    let unstated_before = replica.objects.unstated();
+    assert!(unstated_before >= 1);
 
     let singles = [
         (SINGLE_0, any(HTTP)),
@@ -170,7 +167,7 @@ fn each_roles_reach_states_each_lent_worker_at_its_place() {
         replica.lent(&generation, Role::Encode),
         [(ENCODE, any(GRPC))]
     );
-    assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
+    assert_eq!(replica.objects.unstated(), unstated_before, "no cut on ask");
 
     let single = replica.objects.reach(&generation, Role::Single);
     assert!(!single.whole(None), "one gateway alone dials a single");
@@ -181,7 +178,6 @@ fn each_roles_reach_states_each_lent_worker_at_its_place() {
     assert!(ptr::eq(single, again), "cut once");
 }
 
-/// A generation's first read fixes both lists. A worker removed between reads stays in both.
 #[test]
 fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
     let replica = Replica::new();
@@ -191,11 +187,12 @@ fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
     assert_eq!(before.members().len(), 2);
 
     replica.remove(SINGLE_0);
-    let reach = replica.objects.reach(&before, Role::Single);
+    let lazy = Members::of(Arc::clone(before.members()));
+    let reach = replica.objects.reach(&lazy, Role::Single);
     assert_eq!(reach.workers.as_ref(), [local(3, HTTP)]);
     assert_eq!(replica.objects.unstated(), 1);
     let stood = [(SINGLE_1, local(3, HTTP))];
-    assert_eq!(replica.lent(&before, Role::Single), stood);
+    assert_eq!(replica.lent(&lazy, Role::Single), stood);
     assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
 
     let next = replica.generation();
@@ -207,7 +204,6 @@ fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
     assert_eq!(replica.objects.unstated(), 1, "one read of its rows");
 }
 
-/// This holder builds from rows, so changing gateways replaces the object in a new generation.
 #[test]
 fn a_built_holders_next_generation_states_a_reach_that_moved() {
     let replica = Replica::new();
@@ -230,8 +226,8 @@ fn a_built_holders_next_generation_states_a_reach_that_moved() {
 #[test]
 fn asks_of_a_list_and_of_its_reach_that_meet_cut_both_once() {
     let replica = Replica::new();
-    replica.register_stray();
     replica.write(SINGLE_0, Role::Single, local(3, HTTP));
+    replica.register_stray();
     let generation = replica.generation();
     let start = Barrier::new(8);
     let ask = |reach_first: bool| {
@@ -257,7 +253,6 @@ fn asks_of_a_list_and_of_its_reach_that_meet_cut_both_once() {
     assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
 }
 
-/// Controller placement and the gateway's veto must agree on both reachability and shared wires.
 #[test]
 fn one_rule_says_what_a_gateway_takes_of_a_worker() {
     let (me, other) = (GatewayId(7), GatewayId(9));
@@ -277,7 +272,6 @@ fn one_rule_says_what_a_gateway_takes_of_a_worker() {
     assert_eq!(local(7, HTTP).taken_by(other, Some(HTTP)), Take::Unreached);
 }
 
-/// Only the substitute must be reachable by this gateway. It must cover every original wire.
 #[test]
 fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
     let me = GatewayId(7);

@@ -1,7 +1,3 @@
-//! A gateway's session through the bound controller: the grace period behind
-//! its stream's end, a term floor above the term, and a serve dropped under
-//! an open session.
-
 use std::time::{Duration, Instant};
 
 use smg_grand_central::{
@@ -24,9 +20,6 @@ use tonic::{codegen::tokio_stream::wrappers::ReceiverStream, Code};
 
 use crate::{config, stating};
 
-/// A gateway's session through the bound controller. It is welcomed under
-/// the leader's term, and the run loop's sweep lets it go a grace period
-/// after its stream's end: the lease it held is released then, not before.
 #[tokio::test]
 async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
     const GATEWAY: &str = "gateway-a";
@@ -85,7 +78,6 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
             other => panic!("a Welcome answers a Hello: {other:?}"),
         };
 
-        // A lease the gateway holds, as a decision records it.
         let now = Instant::now();
         store
             .issue(LeaseRecord {
@@ -108,8 +100,6 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
             .expect("a lease under the leader's term");
         assert_eq!(store.live(gateway), 1);
 
-        // The stream ends. The gateway stays present for the grace period,
-        // then the sweep releases what it held.
         drop(frames);
         drop(answers);
         let ended = Instant::now();
@@ -244,11 +234,8 @@ async fn a_future_floor_leaves_the_lone_controller_leading_until_a_retry_can_rai
     served.expect("a clean stop");
 }
 
-/// A host cancels a served controller by dropping it. A gateway's session
-/// that is still open keeps its task, and the task keeps the service's
-/// shared state with the election's door. The door holds the election's
-/// words weakly: the election hears its handle go and closes the fence at
-/// the drop, not at the session's close.
+/// The door holds the election's words weakly, so the election closes the fence at the drop, not at
+/// the session's close.
 #[tokio::test]
 async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
     const GATEWAY: &str = "gateway-a";
@@ -325,11 +312,6 @@ async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
     }
 }
 
-/// A link's session through the bound controller that runs a spec file.
-/// Its welcome states the generation in force, and the file's document is
-/// pushed behind it. The file's next document is pushed while the session
-/// stands. The link's answers end nothing, and the spec read call lists the
-/// last one.
 #[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_next_document() {
@@ -385,8 +367,6 @@ async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_ne
         assert_eq!(push.format, "yaml");
         link.spec_ack(1, Ok(()));
 
-        // The file's next document: the controller's watch reads it once it
-        // stood still, and the session that stands is pushed it.
         std::fs::write(file.path(), &second).expect("the second document is written");
         let push = timeout(PATIENCE, pushes.next())
             .await
@@ -394,8 +374,6 @@ async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_ne
             .expect("the link stands");
         assert_eq!(push.generation, 2);
         assert_eq!(push.document, second.as_bytes());
-        // A refusal is an answer too: the read call lists it once the
-        // session read it, and the session stands behind it.
         link.spec_ack(2, Err("refused by the case".to_owned()));
         let mut control = GrandCentralClient::connect(at(Scope::Control))
             .await
@@ -430,13 +408,6 @@ async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_ne
     served.expect("the serve returns");
 }
 
-/// A link's session welcomed ahead of its document's bytes. The
-/// controller's file shows one document, and the store then takes a second
-/// by its own entry, which passes no door: the controller runs a generation
-/// whose bytes its door does not hold, as a replica does whose store took
-/// its generation by another road than its file. The welcome states that
-/// generation and no push follows it. When the file shows that document,
-/// the door keeps its bytes and the session that stands is pushed them.
 #[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_link_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_the_file_shows_them() {
@@ -462,8 +433,6 @@ async fn a_link_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_the_fi
         .spec_file(file.path())
         .await
         .expect("the document validates");
-    // The second document by the store's own entry: the door holds the
-    // first one's bytes, and none of the generation the store runs now.
     let mut running: PolicySpec = serde_yaml::from_str(&second).expect("a document");
     running.generation = 2;
     let running = AppliedSpec::validate(&running).expect("a valid document");
@@ -488,8 +457,6 @@ async fn a_link_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_the_fi
         assert_eq!(link.welcome().generation, 2);
         let mut pushes = link.spec_pushes();
 
-        // The file shows the document the store runs: the door keeps its
-        // bytes, and the session that stands is pushed them.
         std::fs::write(file.path(), &second).expect("the second document is written");
         let push = timeout(PATIENCE, pushes.next())
             .await
@@ -503,15 +470,6 @@ async fn a_link_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_the_fi
     served.expect("the serve returns");
 }
 
-/// A host under the bound controller comes to run each spec the controller
-/// runs. The crate's keeper holds the host's one link, and the crate's
-/// reader of the pushes runs beside it over the host's own engine. The
-/// file's spec is pushed behind the welcome and goes in force under that
-/// engine's next number, and so does the file's next spec while the
-/// session stands. The spec read call lists the host's answer to each. A
-/// spec whose view reads a header the host denies is taken by the
-/// controller and refused by the host in its check's own words: the read
-/// call lists the refusal, and the host's engine keeps the spec before.
 #[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
@@ -532,13 +490,11 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
     use smg_worker::registry::WorkerRegistry;
 
     const HOST: &str = "gateway-a";
-    /// A header this host denies a spec's view. The controller denies it
-    /// to none.
+    /// A header this host denies a spec's view. The controller denies it to none.
     const DENIED: &str = "x-tenant-id";
     const REFUSAL: &str = "view.headers[0]: header \"x-tenant-id\" is on the deny-list";
     const PATIENCE: Duration = Duration::from_secs(20);
 
-    /// Waits until `reached` answers true, a case's patience at most.
     async fn until<F: Future<Output = bool>>(what: &str, mut reached: impl FnMut() -> F) {
         let waited = timeout(PATIENCE, async {
             while !reached().await {
@@ -555,7 +511,6 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
     };
     let (first, second) = (document("", "random"), document("", "round-robin"));
     let reads_denied = document("view:\n  headers: [x-tenant-id]\n", "random");
-    // A document's digest, as an engine that runs it states it.
     let digest = |text: &str| {
         let read = Format::Yaml
             .read(text.as_bytes())
@@ -588,7 +543,6 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let at = |scope| addresses.of(scope).expect("every scope is mounted");
 
-        // The host's own engine, under a spec of its own until a push.
         let own = PolicySpec::preset("least_load").expect("a preset of this build");
         let own = AppliedSpec::validate(&own).expect("the preset validates");
         let engine = InProcess::new(own);
@@ -598,8 +552,6 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
             (spec.generation(), spec.digest())
         };
 
-        // The keeper dials the host's one link, and the reader of its
-        // pushes puts each spec in force on the engine.
         let address = at(Scope::Gateway).to_string();
         let settings = WorkerFollowerSettings::of(address, None, HOST.to_owned());
         let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
@@ -613,7 +565,6 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
         let control = GrandCentralClient::connect(format!("http://{}", at(Scope::Control)))
             .await
             .expect("the listener accepts");
-        // Whether the read call lists `answer` as this host's last one.
         let answered = |answer: GatewayAckRow| {
             let mut control = control.clone();
             async move {
@@ -632,18 +583,15 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
         };
 
         let steps = async {
-            // The file's spec, pushed behind the welcome.
             let pushed = (started + 1, digest(&first));
             until("the first spec in force", || async { runs() == pushed }).await;
             until("the first answer", || answered(taken(1))).await;
 
-            // The file's next spec, pushed while the session stands.
             std::fs::write(file.path(), &second).expect("the second document is written");
             let pushed = (started + 2, digest(&second));
             until("the next spec in force", || async { runs() == pushed }).await;
             until("the next answer", || answered(taken(2))).await;
 
-            // A spec the controller takes and this host refuses.
             std::fs::write(file.path(), &reads_denied).expect("the third document is written");
             let mut refused = GatewayAckRow::default();
             refused.gateway_id = HOST.to_owned();

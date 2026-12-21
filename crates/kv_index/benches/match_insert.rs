@@ -1,15 +1,5 @@
-//! Per-request cost of the cache-aware trees: the fused match-and-insert the
-//! gateway runs once per routed request, plus the event-driven path's request
-//! hashing and size check.
-//!
-//! Workload: 64 tenants (worker URLs) sharing a 512-token (2 KiB) system
-//! prompt, each with its own 64-token (256-char) user turn. "hit" replays a
-//! known prompt and routes it to its matched tenant, the steady state of a
-//! warm tree; "hit_other" routes it to another tenant, the path on which
-//! the insert replay attaches a tenant; "miss" appends a never-seen turn
-//! each time; "hit_8_threads"
-//! runs the hit path on eight threads against one tree and reports wall time
-//! divided by operations.
+//! Workload: 64 tenants (worker URLs) sharing a 512-token (2 KiB) system prompt, each with its own
+//! 64-token (256-char) user turn.
 #![expect(clippy::expect_used)]
 
 use std::{
@@ -25,9 +15,10 @@ use std::{
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use kv_index::{
+    churn::{Churn, ChurnConfig, FreeOrder, Rng},
     compute_content_hash, compute_request_content_hashes, request_prefix_hashes, ChainBlockMap,
-    ChainIndex, ChainIndexStats, ContentHash, GroupKind, SequenceHash, ShardedChainIndex,
-    StoredBlock, TokenTree, Tree, WorkerGroups,
+    ChainIndex, ChainIndexStats, ContentHash, GroupKind, ReferenceIndexer, SequenceHash,
+    ShardedChainIndex, StoredBlock, TokenTree, Tree, WorkerGroups,
 };
 
 const TENANTS: usize = 64;
@@ -42,7 +33,6 @@ fn tenant(i: usize) -> String {
 }
 
 fn mix(seed: u64) -> u64 {
-    // splitmix64 step: cheap, deterministic, well spread.
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -99,14 +89,10 @@ fn warm_string_tree() -> (Arc<Tree>, Vec<String>, Vec<String>) {
     (tree, tenants, prompts)
 }
 
-/// Bench-owned tenant names by name, so the select closure can hand back the
-/// matched tenant (the common hit outcome) with one lookup.
 fn by_name(tenants: &[String]) -> HashMap<&str, &str> {
     tenants.iter().map(|t| (t.as_str(), t.as_str())).collect()
 }
 
-/// Rebuilt from scratch every `MISS_BATCH` misses (in the untimed setup), so
-/// the miss path measures a tree of bounded, repeatable size.
 const MISS_BATCH: u64 = 256;
 
 fn bench_token_tree(c: &mut Criterion) {
@@ -127,10 +113,6 @@ fn bench_token_tree(c: &mut Criterion) {
         });
     });
 
-    // The request routes to a tenant other than the one it matched: the insert
-    // replay attaches the routed tenant on every path node (confirming each
-    // edge first) instead of taking the skip branch that "hit" measures. Its
-    // own warm tree, so the rows after it see the tree "hit" left.
     let (other_tree, other_tenants, other_prompts) = warm_token_tree();
     let next_names: HashMap<&str, &str> = other_tenants
         .iter()
@@ -191,7 +173,6 @@ fn bench_token_tree(c: &mut Criterion) {
                 }
             });
             let elapsed = start.elapsed();
-            // Normalise to the requested iteration count.
             Duration::from_secs_f64(
                 elapsed.as_secs_f64() * iters as f64 / (per_thread * THREADS as u64) as f64,
             )
@@ -218,15 +199,9 @@ fn bench_string_tree(c: &mut Criterion) {
         });
     });
 
-    // The request routes to a tenant other than the one it matched: the insert
-    // replay attaches the routed tenant on every path node (confirming each
-    // edge first) instead of taking the skip branch that "hit" measures. The
-    // attachment happens once per tenant per tree, and criterion runs a whole
-    // batch of setups before the first timed call, so each input carries its
-    // own tree, rebuilt every TENANTS setups: every group of TENANTS
-    // consecutive calls replays onto a tree no earlier call has touched. The
-    // routine returns the tree, so its last drop falls outside the timed
-    // region. Its own trees, so the rows after it see the tree "hit" left.
+    // The request routes to a tenant other than the one it matched: the insert replay attaches the
+    // routed tenant on every path node instead of taking the skip branch that "hit" measures. It
+    // attaches once per tenant per tree, so the tree is rebuilt every TENANTS setups.
     let mut other_tree = warm_string_tree().0;
     let next_names: HashMap<&str, &str> = tenants
         .iter()
@@ -319,8 +294,6 @@ fn bench_event_path(c: &mut Criterion) {
         b.iter(|| compute_request_content_hashes(&prompt_2048, 16).len());
     });
 
-    // An indexer with 64 workers each holding 32 blocks: the size check the
-    // policy runs per request before taking the event-driven path.
     let indexer = ChainIndex::new();
     for w in 0..TENANTS {
         let worker_id = indexer.intern_worker(&tenant(w)).expect("worker id");
@@ -340,11 +313,6 @@ fn bench_event_path(c: &mut Criterion) {
         b.iter(|| indexer.current_size());
     });
 
-    // A hybrid worker's view over a 128-block request (block 16): the
-    // prefix hashes the rule reads, then the rule itself with the window's
-    // tail at the depth (a handful of lookups) and with nothing retained on
-    // the path (the whole path scanned): what a decision pays per hybrid
-    // holder beyond the index's lookup.
     let hashes = compute_request_content_hashes(&prompt_2048, 16);
     let prefixes = request_prefix_hashes(&hashes);
     let named: Vec<(SequenceHash, ContentHash)> = hashes
@@ -376,7 +344,6 @@ fn bench_event_path(c: &mut Criterion) {
     group.finish();
 }
 
-/// Blocks of a content chain as an engine hashes them (the engine hash is the chain hash).
 fn chain_blocks(stream: u64, len: usize) -> Vec<StoredBlock> {
     let contents: Vec<ContentHash> = (0..len)
         .map(|p| compute_content_hash(&[stream as u32, (stream >> 32) as u32, p as u32]))
@@ -391,8 +358,6 @@ fn chain_blocks(stream: u64, len: usize) -> Vec<StoredBlock> {
         .collect()
 }
 
-/// A chain index in which `holders` workers hold one 88-block chain: the shape of the Mooncake
-/// replay, where nineteen of twenty stores land on a run another worker built.
 fn shared_run(holders: usize) -> (ChainIndex, Vec<StoredBlock>) {
     let index = ChainIndex::with_max_workers(64);
     let blocks = chain_blocks(1, 88);
@@ -407,8 +372,8 @@ fn shared_run(holders: usize) -> (ChainIndex, Vec<StoredBlock>) {
 }
 
 /// One store of `blocks` for `worker` and the removal of the same blocks, on a lane map that
-/// holds nothing else: the two calls the gateway's apply step makes for an engine's batch. Out
-/// of line so a count reads it by name.
+/// holds nothing else: the gateway apply step's store and removal calls (it calls them and
+/// `apply_cleared` through `ShardedChainIndex`). Out of line so a count reads it by name.
 #[inline(never)]
 fn store_and_remove(
     index: &ChainIndex,
@@ -423,16 +388,8 @@ fn store_and_remove(
     index.apply_removed(worker, hashes, map);
 }
 
-/// Lane maps a store-and-removal row stores into in turn. A map draws the key of its hash
-/// where it is built, and the instructions of a pair move with the draw, by more than a tenth
-/// between two maps: a batch of whole rounds reads the mean over these maps.
 const LANE_MAPS: usize = 1024;
 
-/// Panics unless a round of `pair` leaves `index` as it found it: the blocks it held before
-/// the first pair, and the counters it had after the first round. That round sizes every lane
-/// map. Where a pair hangs a run, the first pair takes a run header and arena words, and each
-/// later pair gets them back from the free lists. `runs_died` counts what happened, not what
-/// the index holds: it rises by the `runs` a pair hangs and unlinks.
 fn assert_pairs_leave_the_index_as_found(index: &ChainIndex, runs: usize, mut pair: impl FnMut()) {
     let held = index.debug_blocks();
     for _ in 0..LANE_MAPS {
@@ -473,7 +430,7 @@ fn assert_pairs_leave_the_index_as_found(index: &ChainIndex, runs: usize, mut pa
 /// the shared and the divergent store, each with the removal of the same blocks in the same
 /// timed call. A pair leaves the index's blocks as it found them, so nothing is set up between
 /// iterations and a count of a row reads the two calls and no set-up; the rows above keep theirs
-/// inside the count. A divergent row's `split_at_44` names where its chain diverges: no run splits.
+/// inside the count. `split_at_44` names the divergence: one prefix holder, so no run splits.
 fn bench_chain_index_store(c: &mut Criterion) {
     let mut group = c.benchmark_group("chain_index_store");
     group.throughput(Throughput::Elements(88));
@@ -504,7 +461,6 @@ fn bench_chain_index_store(c: &mut Criterion) {
     let mut forked = blocks[..44].to_vec();
     forked.extend(chain_blocks(2, 88).into_iter().skip(44));
     let forked = {
-        // Re-chain the fork's engine hashes from the shared prefix.
         let contents: Vec<ContentHash> = forked.iter().map(|block| block.content_hash).collect();
         contents
             .iter()
@@ -554,9 +510,6 @@ fn bench_chain_index_store(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("chain_index_store_and_remove");
     group.throughput(Throughput::Elements(88));
-    // Each row on an index of its own, so it starts from nothing the rows above stored. A pair
-    // of the divergent row hangs one run off the shared one and unlinks it again. The worker's
-    // lane map is empty after a pair, so the next pair takes the next map.
     for (row, chain, runs) in [
         ("shared_chain/88_blocks/19_holders", &blocks[..], 0),
         ("divergent_chain/88_blocks/split_at_44", &forked[..], 1),
@@ -577,8 +530,6 @@ fn bench_chain_index_store(c: &mut Criterion) {
     group.finish();
 }
 
-/// A chain index in which `holders` workers hold one 8-block head and the first `deep` of them
-/// the 64-block chain it starts: a prompt head the whole fleet holds, a few workers deeper.
 fn fleet_head(holders: usize, deep: usize) -> (ChainIndex, Vec<ContentHash>) {
     let index = ChainIndex::with_max_workers(1024);
     let blocks = chain_blocks(2, 64);
@@ -594,7 +545,6 @@ fn fleet_head(holders: usize, deep: usize) -> (ChainIndex, Vec<ContentHash>) {
     (index, request)
 }
 
-/// One lookup with every holder listed, out of line so a count reads it by name.
 #[inline(never)]
 fn lookup_listed(index: &ChainIndex, request: &[ContentHash]) -> usize {
     let mut scored = 0usize;
@@ -602,8 +552,6 @@ fn lookup_listed(index: &ChainIndex, request: &[ContentHash]) -> usize {
     scored
 }
 
-/// One lookup that keeps the sixteen deepest holders, out of line as the listed one is. The
-/// draw is a caller's: one step of a stream and a multiply.
 #[inline(never)]
 fn lookup_deepest(
     index: &ChainIndex,
@@ -626,10 +574,6 @@ fn lookup_deepest(
     kept.len()
 }
 
-/// The lookup of the chain index: a request of 88 blocks that twenty workers hold whole (the
-/// Mooncake shape, one run walked), the same request against two shards holding it on both, and a request
-/// whose 8-block head 64 and 512 workers hold, three of them all of it: every holder listed,
-/// and the sixteen deepest read under a cap.
 fn bench_chain_index_lookup(c: &mut Criterion) {
     let mut group = c.benchmark_group("chain_index_lookup");
     group.throughput(Throughput::Elements(1));
@@ -659,8 +603,6 @@ fn bench_chain_index_lookup(c: &mut Criterion) {
             scored
         });
     });
-    // A head the whole fleet holds: what a caller that keeps sixteen holders pays to have every
-    // holder listed, and what the read under a cap costs it.
     for holders in [64usize, 512] {
         let (fleet, request) = fleet_head(holders, 3);
         group.bench_function(format!("64_blocks/{holders}_hold_the_head/listed"), |b| {
@@ -677,12 +619,129 @@ fn bench_chain_index_lookup(c: &mut Criterion) {
     group.finish();
 }
 
+/// Gateway lookup (`find_matches` and map drop), out of line so a count reads it by name.
+#[inline(never)]
+fn lookup_matches(index: &ShardedChainIndex, request: &[ContentHash]) -> usize {
+    index.find_matches(request, false).scores.len()
+}
+
+fn holders_checked(
+    index: &ShardedChainIndex,
+    reference: &ReferenceIndexer,
+    request: &[ContentHash],
+) -> usize {
+    let mut found: Vec<(u32, u32)> = index
+        .find_matches(request, false)
+        .scores
+        .into_iter()
+        .collect();
+    found.sort_unstable();
+    let expected: Vec<(u32, u32)> = reference.find_matches(request).into_iter().collect();
+    assert_eq!(found, expected, "the index answers the reference indexer");
+    found.len()
+}
+
+/// Stopped at 25,000 so callgrind fills the fleet quickly; full caches take >2M requests.
+const FLEET_REQUESTS: usize = 25_000;
+/// Seeded post-fill block count (of 1,048,576); churn-draw or arena-cap changes move it.
+const FLEET_BLOCKS_HELD: usize = 372_534;
+/// Power of two so the harness's doubling warm-up batches (>= 64) run whole rounds.
+const FLEET_LIST: usize = 64;
+/// The churn bench's seed.
+const FLEET_SEED: u64 = 20_261_006;
+
+/// Fills the 128-worker fleet via `Churn` (which routes to the best holder) and draws
+/// `FLEET_LIST` pool-prefix queries checked against `ReferenceIndexer`.
+fn churned_fleet() -> (ShardedChainIndex, Vec<Vec<ContentHash>>) {
+    let index = ShardedChainIndex::new(1, 1024);
+    let mut reference = ReferenceIndexer::new();
+    let mut churn = Churn::new(
+        ChurnConfig {
+            workers: 128,
+            chains: 4000,
+            min_chain_len: 16,
+            max_chain_len: 256,
+            share: 0.7,
+            cache_blocks: 8192,
+            free_order: FreeOrder::TailFirst,
+            decode_blocks: 4,
+            decode_probability: 1.0,
+            restart_every: 0,
+            refill_requests: 0,
+            seed: FLEET_SEED,
+        },
+        &index,
+    );
+    for _ in 0..FLEET_REQUESTS {
+        churn.step(&index, Some(&mut reference));
+    }
+    assert_eq!(
+        index.current_size(),
+        FLEET_BLOCKS_HELD,
+        "blocks the fleet holds"
+    );
+    let chains = &churn.pool.chains;
+    let mut rng = Rng::new(FLEET_SEED + 1);
+    let requests: Vec<Vec<ContentHash>> = (0..FLEET_LIST)
+        .map(|_| {
+            let chain = &chains[rng.below(chains.len())];
+            chain.contents[..1 + rng.below(chain.contents.len())].to_vec()
+        })
+        .collect();
+    let holders: usize = requests
+        .iter()
+        .map(|request| holders_checked(&index, &reference, request))
+        .sum();
+    assert_eq!(holders, FLEET_LIST, "one holder a listed request");
+    (index, requests)
+}
+
+/// Gateway lookup (`find_matches` on 1 shard, 1,024 slots): 20-holder chain and 128-worker
+/// churned fleet (built lazily so runs filtering out the fleet row skip the fill).
+fn bench_find_matches(c: &mut Criterion) {
+    let mut group = c.benchmark_group("find_matches");
+    group.throughput(Throughput::Elements(1));
+
+    let index = ShardedChainIndex::new(1, 1024);
+    let mut reference = ReferenceIndexer::new();
+    let blocks = chain_blocks(1, 88);
+    for w in 0..20 {
+        let worker = index.intern_worker(&tenant(w)).expect("worker id");
+        let mut map = ChainBlockMap::default();
+        index
+            .apply_stored(worker, &blocks, None, &mut map)
+            .expect("store");
+        reference
+            .apply_stored(worker, &blocks, None)
+            .expect("reference store");
+    }
+    let request: Vec<ContentHash> = blocks.iter().map(|block| block.content_hash).collect();
+    assert_eq!(index.current_size(), 20 * 88, "blocks the twenty hold");
+    assert_eq!(holders_checked(&index, &reference, &request), 20);
+    group.bench_function("88_blocks/20_holders", |b| {
+        b.iter(|| lookup_matches(&index, &request));
+    });
+
+    let mut fleet = None;
+    let mut next = 0usize;
+    group.bench_function("fleet_128_workers/1_holder", |b| {
+        let (index, requests) = &*fleet.get_or_insert_with(churned_fleet);
+        b.iter(|| {
+            let request = &requests[next % FLEET_LIST];
+            next += 1;
+            lookup_matches(index, request)
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_token_tree,
     bench_string_tree,
     bench_event_path,
     bench_chain_index_store,
-    bench_chain_index_lookup
+    bench_chain_index_lookup,
+    bench_find_matches
 );
 criterion_main!(benches);

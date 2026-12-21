@@ -1,7 +1,3 @@
-//! A leader's generation at a replica that follows: which one it runs,
-//! which one it refuses, when the source's document stood, and the lock a
-//! followed generation enters under.
-
 use std::{
     cell::Cell,
     future::Future,
@@ -56,21 +52,17 @@ fn a_standby_runs_its_leaders_generation_under_the_leaders_number() {
     yaml(&leader, LEAST_LOAD).expect("a changed document");
     let told = sent(&leader);
     assert_eq!(told, leader.sent(2), "the standing one, by its number");
-    // A generation that stands no longer is sent by its number alone.
     assert_eq!(leader.sent(1), worker_wire::generation_told(1));
 
     let (store, standby) = generations();
     followed(&standby, &told).expect("above the unbound one");
     assert_eq!(standing(&store), standing(&led));
-    // The read call answers the leader's bytes, form and time.
     assert_eq!(
         wire::spec_document(standby.document(0).expect("held")),
         wire::spec_document(leader.document(0).expect("held"))
     );
     assert_eq!(standby.apply_counts().applied, 1);
-    // Told again, it changes nothing.
     followed(&standby, &told).expect("the standing one again");
-    // Nor does an event with no document, whatever its number.
     followed(&standby, &worker_wire::generation_told(9)).expect("no document");
     assert_eq!(standing(&store), standing(&led));
     assert_eq!(standby.apply_counts().applied, 1);
@@ -99,12 +91,10 @@ fn a_generation_that_is_not_above_the_standing_one_is_not_followed() {
     yaml(&leader, RANDOM).expect("a valid document");
     let (store, standby) = generations();
     yaml(&standby, LEAST_LOAD).expect("a valid document");
-    // Its own number over another document.
     let own = standing(&store);
     let refused = followed(&standby, &sent(&leader)).expect_err("another document");
     assert_eq!((refused.path, refused.why), (NUMBER, NOT_ABOVE));
     assert_eq!(standing(&store), own);
-    // A number under its own, whatever the document.
     yaml(&standby, RANDOM).expect("a changed document");
     let own = standing(&store);
     assert_eq!(own.0, 2);
@@ -112,7 +102,6 @@ fn a_generation_that_is_not_above_the_standing_one_is_not_followed() {
     assert_eq!((refused.path, refused.why), (NUMBER, NOT_ABOVE));
     assert_eq!(standing(&store), own);
     assert_eq!(standby.document(0).expect("held").generation, 2);
-    // Its own number over its own bytes, in another form.
     let mut told = sent(&standby);
     told.document.as_mut().expect("a document").format = "json".to_owned();
     let refused = followed(&standby, &told).expect_err("another form");
@@ -134,11 +123,9 @@ fn an_event_this_replica_cannot_run_is_refused_by_its_path() {
         })
     };
     let mut told = worker_wire::generation_told(2);
-    // A stage this build does not hold.
     told.document = push(&LEAST_LOAD.replace("healthy", "no-such-stage"), "yaml");
     let refused = followed(&standby, &told).expect_err("a stage this build lacks");
     assert_eq!(refused.path, "generation.document");
-    // A form it does not know, and an event that names no number.
     told.document = push(LEAST_LOAD, "toml");
     let refused = followed(&standby, &told).expect_err("no such form");
     assert_eq!(refused.path, "generation.document.format");
@@ -146,19 +133,13 @@ fn an_event_this_replica_cannot_run_is_refused_by_its_path() {
     assert_eq!(refused.expect_err("no number").path, NUMBER);
     assert_eq!(standing(&store), own);
     assert_eq!(standby.apply_counts().applied, 1);
-    // The same event with a document that runs is followed.
     told.document = push(LEAST_LOAD, "yaml");
     followed(&standby, &told).expect("above its own");
     assert_eq!(standing(&store).0, 2);
 }
 
-/// A standby does not follow a leader's generation whose bindings
-/// differ on the overload switch. A leader of an older build took the
-/// document. This build's pass refuses it, and the standby keeps its
-/// own generation. A later generation that says one word is followed.
 #[test]
 fn a_standby_does_not_follow_a_generation_whose_bindings_differ_on_the_overload_switch() {
-    // The older build's door: the stock pass, which takes the document.
     let led = Arc::new(MemoryStore::new());
     let stock_pass = AppliedSpec::validate_digested;
     let leader = Generations::validating(Arc::clone(&led), stock(), stock_pass, None);
@@ -178,10 +159,6 @@ fn a_standby_does_not_follow_a_generation_whose_bindings_differ_on_the_overload_
     assert_eq!(standing(&store).0, 3);
 }
 
-/// Held bytes of another generation are not the standing one's. Where
-/// another writer's generation runs, an event at the standing number
-/// over the bytes this door holds is no word of what stands: it is
-/// refused as a number that is not above.
 #[test]
 fn an_event_over_the_held_bytes_of_another_generation_is_not_the_standing_one() {
     let (store, door) = generations();
@@ -191,7 +168,6 @@ fn an_event_over_the_held_bytes_of_another_generation_is_not_the_standing_one() 
     store
         .apply(AppliedSpec::validate(&next).expect("a valid document"))
         .expect("above the standing one");
-    // A leader whose generation 2 runs the bytes this door holds under 1.
     let (_, leader) = generations();
     yaml(&leader, LEAST_LOAD).expect("a valid document");
     yaml(&leader, RANDOM).expect("a changed document");
@@ -199,9 +175,6 @@ fn an_event_over_the_held_bytes_of_another_generation_is_not_the_standing_one() 
     assert_eq!(standing(&store).0, 2);
 }
 
-/// The document the source handed last stood on its replica once it was
-/// applied here or told by a leader, and at no other time: not while
-/// it only passed, and not while a leader told another one.
 #[test]
 fn the_sources_document_stood_once_it_was_applied_or_told() {
     let (_, alone) = generations();
@@ -213,7 +186,6 @@ fn the_sources_document_stood_once_it_was_applied_or_told() {
     door.defer(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
     assert!(!door.source_stood(), "passed, never applied");
-    // A leader tells another document, then the source's own.
     let (_, leader) = generations();
     yaml(&leader, LEAST_LOAD).expect("a valid document");
     followed(&door, &sent(&leader)).expect("above no generation");
@@ -229,8 +201,6 @@ fn the_sources_document_stood_once_it_was_applied_or_told() {
     taken.at_take();
     assert!(taken.source_stood(), "applied at its first take");
 
-    // The source's later word replaces its start's: a file that moves
-    // to the document its replica follows holds what stands.
     let (_, moved) = generations();
     moved
         .defer(LEAST_LOAD.into(), Format::Yaml)
@@ -244,13 +214,6 @@ fn the_sources_document_stood_once_it_was_applied_or_told() {
     assert!(moved.source_stood(), "the source handed what stands");
 }
 
-/// What the door knows of a file that a replica that follows shows it,
-/// by the order of the hand and of the generations. Shown ahead of the
-/// generation that brings its document, the document stands once that
-/// generation enters, and stays stood when its leader replaces it: a
-/// mount that lags. Shown behind the generation that replaced it, it
-/// has not stood since: a rollback. A file with no document never
-/// stood. The door applies nothing of a hand and keeps no byte of it.
 #[test]
 fn a_shown_document_stood_by_the_order_of_its_hand_and_the_generations() {
     let (store, door) = generations();
@@ -287,10 +250,6 @@ fn a_shown_document_stood_by_the_order_of_its_hand_and_the_generations() {
     );
 }
 
-/// A leader's generation holds the door's lock from its pass until it
-/// lands: held behind the pass, and let go behind the entry. No apply
-/// comes between the two. An event that changes nothing holds it the
-/// same way.
 #[test]
 fn a_followed_generation_holds_the_doors_lock_from_its_pass_until_it_lands() {
     let (_, leader) = generations();
@@ -309,15 +268,11 @@ fn a_followed_generation_holds_the_doors_lock_from_its_pass_until_it_lands() {
     assert!(locked(), "held by an event that changes nothing");
     again.land(None).expect("nothing to land");
     assert!(!locked());
-    // An event the door refuses holds nothing behind its refusal.
     yaml(&standby, LEAST_LOAD).expect("its own second generation");
     assert!(standby.following(&told).is_err(), "under its own");
     assert!(!locked());
 }
 
-/// The hand of a replica that follows waits for the lock a generation
-/// enters under, the one of the bytes held: a hand and an entry stand
-/// in one order, whichever thread runs first.
 #[test]
 fn a_hand_waits_for_the_lock_a_generation_enters_under() {
     let (_, door) = generations();
@@ -340,8 +295,6 @@ fn a_hand_waits_for_the_lock_a_generation_enters_under() {
     assert!(!door.source_stood());
 }
 
-/// A door with a spec store bound follows no document: no standby
-/// follows beside a store, and the refusal names the document.
 #[test]
 fn a_door_beside_a_spec_store_follows_no_document() {
     let (_, leader) = generations();
@@ -357,9 +310,6 @@ fn a_door_beside_a_spec_store_follows_no_document() {
     assert_eq!(standing(&store), own);
 }
 
-/// A leader's generation this replica cannot follow is passed once: the
-/// same event sent again at a retry is refused from the door's memory,
-/// by the same words. Another generation is passed anew.
 #[test]
 fn a_refused_generation_sent_again_is_refused_from_memory() {
     thread_local! {
@@ -390,7 +340,6 @@ fn a_refused_generation_sent_again_is_refused_from_memory() {
     assert_eq!(standing(&store).0, 2);
 }
 
-/// How many warnings of a differing file this thread logs from the call, while the guards live.
 fn warnings() -> (
     impl Fn() -> usize,
     (tracing::Dispatch, tracing::subscriber::DefaultGuard),
@@ -413,18 +362,15 @@ fn warnings() -> (
     (said, (second, kept))
 }
 
-/// A frame at the head of a stream under `term` starts `door`'s sync, as the standby's does.
 fn synced(door: &Generations, term: u64) {
     door.streams_under(term);
     door.compare_now();
 }
 
-/// What a scrape reads of `door` where its standby is synced whenever it does not lead.
 fn differs(door: &Generations) -> bool {
     door.file_differs(door.lead().is_none())
 }
 
-/// A door under `elector`'s fence that shows `file`, then follows `leader` on term 9's stream.
 fn following_with(elector: &Elector, leader: &Generations, file: &[u8]) -> Generations {
     let (_, door) = generations_under(elector.fence());
     door.shown(Some(file), Format::Yaml);
@@ -456,7 +402,6 @@ fn an_audits_base_differs_only_under_a_line_above_the_audits() {
     assert!(differs(&door), "the base, under a higher line");
 }
 
-/// The file names the leader's number under another document, before the generation and after.
 #[test]
 fn a_file_under_its_leaders_number_with_another_document_differs() {
     let (_, leader) = generations();
@@ -527,7 +472,6 @@ fn a_file_refused_under_its_line_while_leading_is_compared_once_it_follows() {
     assert!(differs(&door), "the file names 1 under another document");
 }
 
-/// A take lands while one comparison runs: the comparison keys its warning by the term it sampled.
 #[test]
 fn a_comparison_reads_the_term_it_led_once() {
     let (_, leader) = generations();
@@ -542,7 +486,6 @@ fn a_comparison_reads_the_term_it_led_once() {
     };
     followed(&door, &sent(&leader)).expect("above no generation");
     door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
-    // A restore under term 1, voided by the term 2 this replica led since.
     door.restored_without_generation(1);
     journal.led.store(2, Ordering::Relaxed);
     let (said, _kept) = warnings();
@@ -555,7 +498,6 @@ fn a_comparison_reads_the_term_it_led_once() {
     let first = warned(&|| synced(&door, 3));
     journal.takes.store(true, Ordering::Relaxed);
     let inside = warned(&|| door.compare_now());
-    // Behind the take, before the loop forgets the sync it had of the last leader.
     let stale = warned(&|| door.compare_now());
     lag.forget();
     lag.applied(Instant::now());
@@ -567,8 +509,6 @@ fn a_comparison_reads_the_term_it_led_once() {
     );
 }
 
-/// The rule, every case: a synced replica reports a differing file where the sync's stream is
-/// above every term it led and no restore's loss stands above them.
 #[test]
 fn a_file_is_reported_by_the_rule_in_every_case() {
     for (led, lost, stream, differs) in cases() {
@@ -591,7 +531,6 @@ fn a_file_is_reported_by_the_rule_in_every_case() {
     }
 }
 
-/// Every (led, lost, synced term, differs) over terms 0 to 3.
 fn cases() -> impl Iterator<Item = (u64, u64, u64, bool)> {
     (0..4).flat_map(|led| {
         (0..4).flat_map(move |lost| {
@@ -600,7 +539,6 @@ fn cases() -> impl Iterator<Item = (u64, u64, u64, bool)> {
     })
 }
 
-/// A frame of term 3's stream lands, then this replica takes term 4 before the comparison.
 #[test]
 fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
     let (journal, door, lag) = synced_door();
@@ -614,7 +552,6 @@ fn a_frame_of_a_stream_before_a_take_counts_for_no_sync_after_it() {
     lag.applied(Instant::now());
     journal.led.store(4, Ordering::Relaxed);
     let behind = warned(&|| synced(&door, 3));
-    // Term 5's leader: the lease is read at its take, and its frame lands.
     let next = Take {
         holder: "leader@case".to_owned(),
         stamp: 2,
@@ -656,7 +593,6 @@ fn a_sync_the_leases_take_starts_compares_the_file() {
     }
 }
 
-/// A door following `RANDOM` whose file holds `LEAST_LOAD`, over a journal the test moves.
 fn synced_door() -> (Arc<TakesAfterARead>, Generations, LagWriter) {
     let (_, leader) = generations();
     yaml(&leader, RANDOM).expect("a valid document");
@@ -672,7 +608,6 @@ fn synced_door() -> (Arc<TakesAfterARead>, Generations, LagWriter) {
     (journal, door, lag)
 }
 
-/// A journal that keeps nothing and whose led term rises right after one read.
 #[derive(Default)]
 struct TakesAfterARead {
     led: AtomicU64,
@@ -733,7 +668,6 @@ impl Journal for TakesAfterARead {
     }
 }
 
-/// Per state and event: the warnings the event writes, and what a scrape reads after it.
 #[test]
 fn a_standby_reports_its_file_only_against_its_present_leaders_generation() {
     use Event::*;
@@ -795,53 +729,36 @@ fn a_standby_reports_its_file_only_against_its_present_leaders_generation() {
 enum State {
     Leads,
     NotSynced,
-    /// Synced, running the generation its leader sent.
     Synced,
-    /// A former leader whose successor replayed it nothing: its own generation is the leader's.
     LedThenSynced,
     RestoredWithoutGeneration,
-    /// Restored with no generation, then led and released, synced again.
     RestoredTookReleased,
-    /// Synced, then its standby's loop forgot the sync at a new term.
     TermJustChanged,
-    /// Restored with no generation, then a newer leader's term start followed by its place alone.
     RestoredThenNewerLeader,
-    /// A restore with no generation lands between a take's stamp and its rise in the store.
     RestoredInTakeWindow,
-    /// Restored with no generation, then took a term the store had followed already.
     RestoredTakeRejected,
-    /// Warned of its file, then led and released, not synced yet.
     WarnedThenLed,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Event {
     FileChanged,
-    /// The file changed to a document that does not parse.
     FileRefused,
     TermChanged,
-    /// A newer leader's snapshot that states no generation.
     Restore,
-    /// A newer leader's snapshot that states its new document.
     RestoreStating,
-    /// A newer leader's snapshot that states the generation this replica runs.
     RestoreConfirming,
     SyncGained,
     SyncLost,
-    /// The leader applies another document, and its event lands here with it.
     DocumentLands,
-    /// A newer leader's start, with its generation's number alone.
     NumberOnly,
-    /// A newer leader's start, with the generation this replica runs.
     Confirmed,
-    /// An event the door refuses.
     Refused,
     Take,
     Release,
     Scrape,
 }
 
-/// A standby whose file holds `LEAST_LOAD`, beside a leader that runs `RANDOM`.
 struct Standby {
     elector: Elector,
     store: Arc<MemoryStore>,
@@ -849,8 +766,6 @@ struct Standby {
     door: Arc<Generations>,
     follower: Follower,
     lag: (LagWriter, Arc<Lag>),
-    /// The starts of the sync, read after each event as the serve's task
-    /// reads them ([`Generations::compares_at_syncs`]).
     syncs: watch::Receiver<u64>,
 }
 
@@ -968,7 +883,6 @@ impl Standby {
         match event {
             Event::FileChanged => file(&with_line(LEAST_LOAD, 9)),
             Event::FileRefused => file(b"{ no policy"),
-            // The standby's loop forgets its sync at a new term.
             Event::TermChanged | Event::SyncLost => self.lag.0.forget(),
             Event::Restore => {
                 self.successor();
@@ -984,7 +898,6 @@ impl Standby {
                 self.restore(Some(&sent(&self.leader.2)));
             }
             Event::SyncGained => {
-                // The lease's next leader is above every term this replica led.
                 if self.leader.1.term() <= self.store.led() {
                     self.successor();
                 }
@@ -1014,14 +927,12 @@ impl Standby {
         }
     }
 
-    /// A take as the election reports one: above every term the lease said, then the store's rise.
     fn take(&mut self) {
         let term = self.stamp(true);
         self.store.set_term(term);
         self.lag.0.forget();
     }
 
-    /// The elector's take, above the leader's term where `above`: its stamp and the door's step.
     fn stamp(&mut self, above: bool) -> u64 {
         let now = Instant::now();
         if above {
@@ -1034,7 +945,6 @@ impl Standby {
         }
     }
 
-    /// The leader's store takes a term above every one this standby's elector holds.
     fn successor(&self) {
         let term = self.elector.fence().term().max(self.leader.1.term()) + 1;
         self.leader.0.set_term(term);
@@ -1047,8 +957,6 @@ impl Standby {
         assert_eq!(restored, Ok(true), "a cut at {at:?}");
     }
 
-    /// The leader's log past this standby's place, as its stream sends it; a snapshot that states
-    /// the leader's generation where the log holds no such place.
     fn stream(&self, bare: bool) -> Result<(), Halt> {
         let place = match self.follower.place() {
             nothing if nothing == Position::default() => {
@@ -1065,8 +973,6 @@ impl Standby {
         self.send(&entries, bare)
     }
 
-    /// `entries` applied a batch each; a generation's event carries the document the leader holds
-    /// under its number, unless `bare`.
     fn send(&self, entries: &[Entry], bare: bool) -> Result<(), Halt> {
         let held = self.leader.2.standing_sent().filter(|_| !bare);
         let number = |told: &proto::GenerationEvent| told.status.as_ref().map(|s| s.generation);
@@ -1093,7 +999,6 @@ impl Standby {
         Ok(())
     }
 
-    /// A scrape's read: whether the file differs, under the sync the sample reads.
     fn scrape(&self) -> u8 {
         let synced = self.door.lead().is_none()
             && self

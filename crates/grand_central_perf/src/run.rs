@@ -13,7 +13,7 @@ use std::{
     fs::{self, File},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -28,6 +28,10 @@ pub const SAMPLE_EVERY: Duration = Duration::from_micros(500);
 
 /// The event `perf stat` counts: user instructions alone, so no counter is shared.
 pub const PERF_EVENT: &str = "instructions:u";
+
+/// How often a start that finds its program file busy is tried again, and the pause between.
+const BUSY_TRIES: u32 = 100;
+const BUSY_PAUSE: Duration = Duration::from_millis(10);
 
 /// How a run counts instructions (`--counters`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -243,6 +247,15 @@ impl Memory {
         self.hwm_kb = self.hwm_kb.max(of("VmHWM"));
         self.samples += 1;
     }
+
+    fn sample(&mut self, ready: &mut bool, status: &str, ahead: &[Option<&str>]) -> bool {
+        if *ready {
+            self.take(status);
+            return false;
+        }
+        *ready = !ahead.contains(&Some(name_of(status)));
+        *ready
+    }
 }
 
 /// A `/proc/<pid>/status` as text, its bytes that are not UTF-8 replaced: the kernel cuts
@@ -250,6 +263,28 @@ impl Memory {
 fn read_status(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8(fs::read(path)?)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+}
+
+fn name_of(status: &str) -> &str {
+    let first = status.lines().next().unwrap_or_default();
+    first.strip_prefix("Name:\t").unwrap_or(first)
+}
+
+fn starter_id(status: &str, exe: &str) -> Result<(String, PathBuf)> {
+    let text = read_status(Path::new(status)).with_context(|| format!("reading {status}"))?;
+    let link = fs::read_link(exe).with_context(|| format!("reading {exe}"))?;
+    Ok((name_of(&text).into(), link))
+}
+
+fn exe_matches(exe: &Path, target: &Path, err: &mut Option<io::Error>) -> bool {
+    match fs::read_link(exe) {
+        Ok(link) => link == target,
+        Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(3) => false,
+        Err(e) => {
+            *err = Some(e);
+            false
+        }
+    }
 }
 
 /// Whether a run's memory can be read here, by a read of `status` (this process's
@@ -351,27 +386,67 @@ fn ended(
     Ok(found)
 }
 
+/// Starts `command` and gives the moment of the try that started it. A file written a moment
+/// ago can still be open for writing in a child that another thread forked and that is not yet
+/// its own program: only the "text file busy" this gives is tried again, [`BUSY_TRIES`] times.
+pub(crate) fn spawn_past_busy_file(command: &mut Command) -> io::Result<(Child, Instant)> {
+    spawn_past_busy_file_with(command, BUSY_TRIES, || thread::sleep(BUSY_PAUSE))
+}
+
+fn spawn_past_busy_file_with(
+    command: &mut Command,
+    mut tries: u32,
+    mut pause: impl FnMut(),
+) -> io::Result<(Child, Instant)> {
+    loop {
+        let began = Instant::now();
+        match command.spawn() {
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy && tries > 0 => {
+                tries -= 1;
+                pause();
+            }
+            started => return started.map(|child| (child, began)),
+        }
+    }
+}
+
 /// One plain run of a program's line, pinned to `cores` where given, its memory read
 /// while it runs.
 pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Path) -> Result<Ran> {
     let words = argv(&[], cores, program, line);
     let (out, err) = streams(scratch)?;
-    let started = Instant::now();
-    let mut child = Command::new(&words[0])
+    let (starter, own) = cfg!(target_os = "linux")
+        .then(|| starter_id("/proc/thread-self/status", "/proc/self/exe"))
+        .transpose()?
+        .unzip();
+    let ahead = [starter.as_deref(), cores.map(|_| words[0].as_str())];
+    let target = own.and_then(|own| fs::canonicalize(program).ok().filter(|p| *p != own));
+    let mut command = Command::new(&words[0]);
+    command
         .args(&words[1..])
         .stdin(Stdio::null())
         .stdout(File::create(&out)?)
-        .stderr(File::create(&err)?)
-        .spawn()
-        .with_context(|| format!("starting {}", words[0]))?;
-    // The pinning tool becomes the program in one process: the number is the program's.
-    // A read ahead of that sees the tool, whose memory is under a program's: the largest
-    // reads are the program's.
+        .stderr(File::create(&err)?);
+    let (mut child, started) =
+        spawn_past_busy_file(&mut command).with_context(|| format!("starting {}", words[0]))?;
+    // A child keeps its starter's memory and name until exec, then the pinning tool's. Memory
+    // changes before the name, and a read samples memory before the name, so a read counts once
+    // an earlier read gave another name or the program's own exe (which changes with the memory).
     let status_file = PathBuf::from(format!("/proc/{}/status", child.id()));
+    let exe_file = status_file.with_file_name("exe");
     let mut memory = Memory::default();
+    let mut is_program = false;
+    let mut exe_error = None;
     let status = loop {
         if let Ok(text) = read_status(&status_file) {
-            memory.take(&text);
+            let seen = !is_program
+                && ahead.contains(&Some(name_of(&text)))
+                && target
+                    .as_deref()
+                    .is_some_and(|t| exe_matches(&exe_file, t, &mut exe_error));
+            if memory.sample(&mut is_program, &text, if seen { &[] } else { &ahead }) {
+                continue;
+            }
         }
         if let Some(status) = child.try_wait().context("waiting for the program")? {
             break status;
@@ -379,6 +454,9 @@ pub fn plain(program: &Path, line: &[String], cores: Option<&str>, scratch: &Pat
         thread::sleep(SAMPLE_EVERY);
     };
     let seconds = started.elapsed().as_secs_f64();
+    if let Some(error) = exe_error.filter(|_| !is_program && status.success()) {
+        return Err(error).with_context(|| format!("reading {}", exe_file.display()));
+    }
     Ok(Ran {
         words: ended(&words, status, &out, &err)?,
         memory,
@@ -404,7 +482,6 @@ pub fn instructions_of(text: &str) -> Option<f64> {
 /// An older valgrind spaces the line as `I   refs`.
 pub fn valgrind_instructions_of(text: &str) -> Option<f64> {
     text.lines().find_map(|line| {
-        // A log line opens with the process's number between two `==`.
         let said = line.splitn(3, "==").nth(2).unwrap_or(line).trim_start();
         let count = said.strip_prefix('I')?.trim_start().strip_prefix("refs:")?;
         count
@@ -427,7 +504,6 @@ pub fn counted(
 ) -> Result<(f64, Ran)> {
     let (out, err) = streams(scratch)?;
     let count_file = scratch.join(counter.file());
-    // The file of the run before this one goes first: no count is read twice.
     match fs::remove_file(&count_file) {
         Err(err) if err.kind() != ErrorKind::NotFound => {
             return Err(err).with_context(|| format!("clearing {}", count_file.display()));

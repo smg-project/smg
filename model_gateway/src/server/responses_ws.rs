@@ -1,9 +1,5 @@
-//! Connection-scoped Responses continuations over WebSocket.
-//!
-//! Reuses the native validated Responses pipeline. `store=false` histories
-//! live only on this authenticated socket, with bounded LRU state. Dropping
-//! the socket drops its history and any in-flight response body; this never
-//! flushes the inference engine's shared radix/KV cache.
+//! `store=false` histories live only on this authenticated socket; dropping it never flushes the
+//! inference engine's shared radix/KV cache.
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, Write},
@@ -41,7 +37,6 @@ use crate::{
     tenant::{DataPlaneCaller, TenantKey},
 };
 
-/// The protected POST service and limits shared by this listener's sessions.
 #[derive(Clone)]
 pub(super) struct Dispatch {
     pub(super) service: axum::Router,
@@ -53,7 +48,6 @@ pub(super) struct Dispatch {
     pub(super) connections: Arc<Connections>,
 }
 
-/// Marks a socket turn after it is expanded to a normal POST request.
 #[derive(Clone)]
 pub(super) struct SocketTurn {
     tenant: TenantKey,
@@ -131,8 +125,7 @@ fn require_original_tenant(
     }
 }
 
-/// Check the current key map again before the socket's expanded body can
-/// reach request hooks. The normal auth and tenant checks also run downstream.
+/// Check the current key map again before the socket's expanded body can reach request hooks.
 pub(super) async fn before_request_hooks(
     axum::extract::State(auth): axum::extract::State<AuthConfig>,
     request: Request<Body>,
@@ -164,8 +157,6 @@ pub(super) async fn tenant_binding_guard(
     next.run(request).await
 }
 
-/// Called by the normal POST handler after auth, tenant resolution, admission,
-/// body limits and typed validation. No generation or durable storage is done.
 pub(super) fn prewarm_response(request: ResponsesRequest) -> Response {
     let response = ResponsesResponse::builder(
         format!("resp_{}", uuid::Uuid::now_v7().simple()),
@@ -276,8 +267,6 @@ impl SessionCache {
         Ok(expanded)
     }
     fn remember(&mut self, id: &str, input: &[Value], output: &[Value]) {
-        // Cache the serialized transcript so small JSON items cannot expand
-        // into an unaccounted tree of allocations for the lifetime of a session.
         let Some(limit) = (MAX_CACHE_BYTES / 3).checked_sub(id.len()) else {
             return;
         };
@@ -317,8 +306,6 @@ impl SessionCache {
         }
     }
 }
-/// Stops encoding at the byte budget. The POST retains the bytes and the
-/// history charge counts them without allocating another copy of the JSON.
 struct JsonLimit<W> {
     writer: W,
     written: usize,
@@ -418,8 +405,6 @@ fn prepare(
             Some("type"),
         ));
     }
-    // A connection serializes its responses. Never silently accept multiplexed
-    // stream routing that this handler cannot honor.
     if body.contains_key("stream_id") {
         return Err(error(
             "unsupported_parameter",
@@ -487,8 +472,7 @@ fn prepare(
         }
     };
     body.insert("stream".into(), Value::Bool(true));
-    // This pilot supports only socket-scoped history; unstored responses
-    // are never promoted to persistent history.
+    // Unstored responses are never promoted to persistent history.
     body.insert("store".into(), Value::Bool(false));
     Ok(Prepared {
         body,
@@ -554,7 +538,6 @@ async fn upstream_error(socket: &mut WebSocket, response: Response) -> bool {
     )
     .await
 }
-/// Decode native SSE with the shared codec; forward JSON events without SSE framing.
 struct Events(SseDecoder);
 impl Default for Events {
     fn default() -> Self {
@@ -590,9 +573,8 @@ impl Events {
     }
 }
 
-// Capture before serving auth consumes the bearer header. Only an internal
-// request extension crosses that boundary; clients cannot manufacture it.
-// Each generated turn still reauthenticates through the protected POST route.
+// Capture before serving auth consumes the bearer header; only an internal request extension
+// crosses that boundary, which clients cannot manufacture.
 #[derive(Clone)]
 pub(super) struct UpgradeCredential(Option<HeaderValue>, Option<SocketAddr>);
 pub(super) async fn capture_credential(
@@ -630,7 +612,6 @@ pub(super) async fn upgrade(
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         return response;
     };
-    // Browsers may only upgrade from a single, explicitly allowed Origin.
     let mut origins = headers.get_all(header::ORIGIN).iter();
     if let Some(origin) = origins.next() {
         let allowed = origin.to_str().is_ok_and(|origin| {
@@ -806,9 +787,6 @@ async fn serve(
             }
             continue;
         }
-        // Keep the client transcript for replay. Each protected POST runs
-        // the current hooks once over the assembled transcript, just as a
-        // client sending the entire conversation would.
         let Prepared {
             body: fields,
             input,
@@ -847,8 +825,6 @@ async fn serve(
             .insert("content-type", HeaderValue::from_static("application/json"));
         axum::extract::DefaultBodyLimit::max(dispatch.max_payload_bytes).apply(&mut body);
         metrics::counter!("smg_responses_ws_requests_total").increment(1);
-        // Invoke the real protected POST service in process. No extra network
-        // hop, alternative tokenizer, parser, routing or generation path.
         let future = dispatch.service.clone().oneshot(body);
         tokio::pin!(future);
         let response = loop {

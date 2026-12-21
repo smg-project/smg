@@ -1,8 +1,3 @@
-//! For these profiles, a single decision reading a whole column of sent prefixes can use the
-//! lent token tree if the index holds no block, the token request carries no hashes and the
-//! host names an entry at the tree's page size. The same descent can store a sent prompt.
-//! The tree and the sent-prefix record do not see each other's sends.
-
 use std::{
     cell::Cell,
     ptr,
@@ -11,8 +6,6 @@ use std::{
 
 use super::*;
 
-/// `names` supplies a token entry, `sends` models the caller accepting targets, and a missing
-/// target means a shed.
 #[derive(Clone, Copy)]
 struct Ask {
     phase: Phase,
@@ -46,8 +39,6 @@ impl Ask {
     }
 }
 
-/// Rows pair indexed and sent blocks. `pages` records requested page sizes and `lists`
-/// counts requests for hashes.
 #[derive(Debug, PartialEq)]
 struct Read {
     column: Vec<(u32, u32)>,
@@ -64,9 +55,6 @@ fn stated(bed: &Bed, asked: &[u32], row: u32) -> Overlap {
     decision.pick().map(Pick::overlap).unwrap_or_default()
 }
 
-/// With `listed`, the host already hashed the prompt, so the facts carry the list and the
-/// callback returns none. Otherwise the lookup can request hashes, as when a caller supplies
-/// an entry and `Made::leaves_hashes` defers hashing.
 fn decided(
     bed: &Bed,
     (tokens, text): (Option<&[u32]>, Option<&str>),
@@ -126,7 +114,6 @@ fn decided(
     (read, decision)
 }
 
-/// The gateway lends a model's single-phase tree through `EngineCaches::token_tree`.
 #[test]
 fn a_decision_handed_its_column_whole_is_decided_inside_its_hosts_token_tree() {
     let (affinity, tree) = lending(false);
@@ -150,7 +137,6 @@ fn a_decision_handed_its_column_whole_is_decided_inside_its_hosts_token_tree() {
     assert_eq!(recorded_blocks(&bed), 0, "the record is not written");
 }
 
-/// For these four blocks, the tree and record must report the same overlap for the same sends.
 #[test]
 fn a_pick_states_its_workers_entry_of_the_column_the_tree_filled() {
     let asked = tokens(1_000, 4);
@@ -168,7 +154,6 @@ fn a_pick_states_its_workers_entry_of_the_column_the_tree_filled() {
     assert_eq!(stated(&record, &asked, 2), miss);
 }
 
-/// The record uses hashes the host already computed, even when a tree is available.
 #[test]
 fn a_request_that_carries_its_list_keeps_the_records_road() {
     let (affinity, tree) = lending(false);
@@ -197,7 +182,6 @@ fn a_request_that_carries_its_list_keeps_the_records_road() {
     assert_eq!(read(&bed, &asked, Ask::SHED).column, nobody);
 }
 
-/// A failed entry lookup falls back to hashes. Text and an absent tree skip the entry lookup.
 #[test]
 fn every_other_request_of_such_a_profile_keeps_the_records_road() {
     let asked = tokens(1_000, 4);
@@ -233,7 +217,6 @@ fn every_other_request_of_such_a_profile_keeps_the_records_road() {
     assert_eq!(of_text(Ask::to(1)), on_record(&nobody, &[]));
     assert_eq!(of_text(Ask::SHED), on_record(&sent, &[]));
     assert!(tree.get_tenant_token_counts().is_empty());
-    // With a block in the index, the index alone decides this token request.
     let (affinity, tree) = lending(true);
     let bed = Bed::new(affinity, handed_whole(), 4);
     assert_eq!(read(&bed, &asked, Ask::to(1)), on_record(&nobody, &[]));
@@ -259,7 +242,6 @@ fn a_prompt_longer_than_its_hashes_is_handed_whole_inside_the_tree() {
     assert_eq!(read(&bed, &long, Ask::SHED).column, capped);
 }
 
-/// A nonempty prompt under one block yields one hash when listed, but neither path records it.
 #[test]
 fn a_prompt_under_one_block_names_nobody_on_either_road() {
     let short: Vec<u32> = (1_000..1_000 + BLOCK - 4).collect();
@@ -282,7 +264,6 @@ fn a_prompt_under_one_block_names_nobody_on_either_road() {
         };
         assert_eq!(read(&bed, &short, ask), on_record);
     }
-    // No token: a list of no hash either way, so the tree's road.
     for ask in [Ask::to(1), Ask::SHED] {
         assert_eq!(read(&bed, &[], ask), inside());
         assert_eq!(read(&bed, &[], ask.listed()), inside());
@@ -330,7 +311,6 @@ impl CacheIndexes for LendsLater {
     }
 }
 
-/// A list made during lookup leaves the call's original unhashed input intact for later asks.
 #[test]
 fn a_calls_later_ask_is_decided_by_the_table_that_stands_at_it() {
     let tree = Arc::new(TokenTree::with_config(BLOCK as usize, Default::default()));
@@ -393,7 +373,6 @@ fn decodes(spec: AppliedSpec) -> (Bed, Arc<TokenTree>) {
     (Bed::new(affinity, spec, 4), tree)
 }
 
-/// Here a standalone decode resolves to the pair's whole-column profile and shares its table.
 #[test]
 fn a_request_asked_alone_at_a_sides_phase_walks_the_tree_the_pairs_side_walks() {
     let spec = paired_as(|mut document| {
@@ -439,16 +418,42 @@ fn a_request_asked_alone_at_a_sides_phase_walks_the_tree_the_pairs_side_walks() 
         let whole = table.column_tree().expect("the tree of a column");
         assert!(ptr::eq(whole, walks.1), "one tree of the place");
         let key = entry.named.as_ref().map(|(_, key)| key);
-        let (mut column, mut decided, mut seen) = (Column::default(), None, Vec::new());
+        let mut column = Column::default();
+        for (places, bits, want) in [
+            (&[][..], 0u64, 0),
+            (&[0][..], 1 << 0, 0),
+            (&[1][..], 1 << 1, 4),
+            (&[0, 2][..], (1 << 0) | (1 << 2), 0),
+            (&[0, 1, 2][..], (1 << 0) | (1 << 1) | (1 << 2), 4),
+        ] {
+            let mask = [bits];
+            for eligible in [Eligible::Places(places), Eligible::Bits(&mask)] {
+                let mut decided = None;
+                walk_side(
+                    Some(walks).zip(key),
+                    (&bed.workers, eligible),
+                    &paired,
+                    &mut column,
+                    &mut decided,
+                    |_| None,
+                    |rows, _| {
+                        assert_eq!(held(rows.rows()), [(0, 0), (0, 4), (0, 0), (0, 0)]);
+                        assert_eq!(rows.deepest(), want);
+                    },
+                );
+            }
+        }
+        let (mut decided, mut seen) = (None, Vec::new());
         walk_side(
             Some(walks).zip(key),
-            &bed.workers,
+            (&bed.workers, Eligible::All),
             &paired,
             &mut column,
             &mut decided,
             |decision| decision.pick().map(|_| bed.workers[2].url()),
             |rows, decided| {
-                seen = held(rows);
+                seen = held(rows.rows());
+                assert_eq!(rows.deepest(), 4);
                 *decided = Some(picked(2, bed.ids[2]));
             },
         );

@@ -1,28 +1,5 @@
-//! A pre-tokenizer chain of three `Split` stages, matched with one scan.
-//!
-//! One family of byte-level BPE tokenizers pre-tokenizes in three stages,
-//! each a `Split` that cuts the pieces of the stage before it:
-//!
-//! ```text
-//! \p{N}{1,3}
-//! [一-龥぀-ゟ゠-ヿ]+
-//! [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-//! ```
-//!
-//! Digit runs are cut into groups of up to three, runs of one class (CJK ideographs and kana in
-//! the files that ship it) are cut out of what is left, and a six-alternative template cuts the
-//! rest, each stage applied to each piece of the stage before it on its own: a lead-in, a
-//! lookahead or a run that gives characters back never reaches past the piece it is in.
-//!
-//! [`Scanner`] produces the same pieces in one pass, not three that each interpret a program
-//! character by character. The first two stages come down to character classes read left to
-//! right: a character of the digit class opens a group of up to the bound, a character of the
-//! run class a run that a digit ends (the digit stage cut there), anything else a stretch that
-//! the next digit or run character ends. The template is decided inside each piece
-//! (`template_match`), as [`super::pattern::Scanner`] decides the GPT-4 family's template, with
-//! the piece's end as the end of the text for every decision. Classes and digit bound are the
-//! parsed patterns' own; the classes are the parser's, so the scan and the programs cannot read
-//! a category differently, and the programs stay as the matcher the tests hold the scan against.
+//! One pass that cuts text as a three-stage `Split` chain (digit groups, one-class runs, a
+//! six-alternative template) does; each stage sees only the pieces of the one before it.
 
 use super::{
     block,
@@ -31,56 +8,33 @@ use super::{
     Pieces, Stage,
 };
 
-/// A part of the template that one class fills: its bit in a character's
-/// role bits.
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
 enum Role {
-    /// The first stage's class (`\p{N}`), taken in groups up to its bound.
     Digit,
-    /// The second stage's class, taken in runs.
     Run,
-    /// The punctuation before a letter run (`[!-/:-@\[-`{-~]`).
     PunctLead,
-    /// The letters after it (`[A-Za-z]+`).
     PunctLetter,
-    /// The optional lead-in of a letter run (`[^\r\n\p{L}\p{P}\p{S}]?`).
     Lead,
-    /// A letter run (`[\p{L}\p{M}]+`).
     Word,
-    /// The optional space before a punctuation run (` ?`).
     PunctSpace,
-    /// A punctuation run (`[\p{P}\p{S}]+`).
     Punct,
-    /// The line breaks after a punctuation run (`[\r\n]*`).
     PunctBreak,
-    /// The whitespace before line breaks (`\s*`).
     BreakSpace,
-    /// A run of line breaks (`[\r\n]+`).
     Break,
-    /// Whitespace that leaves its last character to what follows (`\s+`
-    /// before `(?!\S)`).
     TrailSpace,
-    /// What may not follow that whitespace (`\S`).
     NotTrail,
-    /// A whitespace run (`\s+`).
     Space,
 }
 
-/// The roles, so many bits of a character.
 const ROLES: usize = 14;
 
 /// The characters that end a stretch between the first two stages' pieces: every decision of
 /// the template inside such a stretch reads one as the end of the text.
 const STAGE_STOP: Bits = Role::Digit.bit() | Role::Run.bit();
 
-/// The role bits that let the stages after the first cut a group of the first: a character of
-/// the second stage's class, or one that opens a match of the template, alone (a letter, a
-/// punctuation mark, whitespace) or before a letter (the punctuation lead). A group whose
-/// characters hold none of them is one piece: the second stage finds no run in it and the
-/// template no match at any of its characters. The lead-in of a letter run and the space before
-/// punctuation are not among them: each opens a match only before a character that holds one
-/// of these bits.
+/// A group with none of these bits is one piece; the lead-in and the space before punctuation are
+/// left out, since each opens a match only before a character holding one of these bits.
 const GROUP_CUTS: Bits = Role::Run.bit()
     | Role::PunctLead.bit()
     | Role::Word.bit()
@@ -114,19 +68,13 @@ impl Role {
     }
 }
 
-/// What one pattern is as a stage of the chain, read from its parsed tree
-/// once; `Scanner::recognize` puts three of them together.
 #[derive(Debug, Clone)]
 pub(super) enum Part {
-    /// A run of one class, `1..=max` characters at a time.
     Run { class: usize, max: u32 },
-    /// The six-alternative template: the class of each role, in the order
-    /// of [`TEMPLATE_ROLES`].
     Template([usize; ROLES - 2]),
 }
 
 impl Part {
-    /// The part `root` is, if it is one.
     pub(super) fn recognize(root: &Node) -> Option<Self> {
         match root {
             Node::Class(class) => Some(Self::Run {
@@ -185,28 +133,17 @@ impl Part {
     }
 }
 
-/// The one-pass matcher of a three-stage chain.
 #[derive(Debug, Clone)]
 pub(super) struct Scanner {
-    /// The role bits of a character: the two stage classes, then the
-    /// template's roles in the order of [`TEMPLATE_ROLES`].
     roles: Roles,
-    /// The most characters of the digit class one group holds.
     digits: u32,
-    /// Whether the letter and white-space runs may take the word scans
-    /// (`Roles::run_end_as_in`): no stop class holds an ASCII character of
-    /// the scanned sets, so a word of members never hides a stop.
+    /// Word scans need that no stop class holds an ASCII character of the scanned sets, so a word
+    /// of members never hides a stop.
     word_scans: bool,
-    /// Whether the encoder may read a text by blocks: [`block`]'s pass cuts plain ASCII text as
-    /// this scanner does ([`Self::reads_ascii_as_blocks`]).
     blocks: bool,
 }
 
 impl Scanner {
-    /// The scanner of `stages`, when they are a chain of a bounded run, an
-    /// unbounded run and the template, each passing its matches and gaps
-    /// on; `None` for every other stage list, which the stage patterns
-    /// match in turn.
     pub(super) fn recognize(stages: &[Stage]) -> Option<Self> {
         let [first, second, third] = stages else {
             return None;
@@ -238,7 +175,6 @@ impl Scanner {
         classes.push(&first.pattern.classes()[*digit]);
         classes.push(&second.pattern.classes()[*run]);
         for (role, class) in TEMPLATE_ROLES.iter().zip(template) {
-            // the bit of a role is its place in this list
             debug_assert_eq!(*role as usize, classes.len());
             classes.push(&third.pattern.classes()[*class]);
         }
@@ -258,12 +194,8 @@ impl Scanner {
         })
     }
 
-    /// Whether [`block`]'s pass cuts plain ASCII text as this scanner does. The pass computes the
-    /// starts from the plain ASCII sets, so every role must hold, of ASCII, exactly its set: the
-    /// ten digits in the first stage's class and nothing in the second's, the letters, the
-    /// punctuation marks and the whitespace in the template's places, and every other character
-    /// as a lead-in alone (a control character: the pass leaves a block that holds one to the
-    /// scanner). The digit bound must fit a block's shifts.
+    /// [`block`]'s pass computes starts from the plain ASCII sets, so every role must hold exactly
+    /// its ASCII set; the digit bound must fit a block's shifts.
     fn reads_ascii_as_blocks(roles: &Roles, digits: u32) -> bool {
         let ascii = |test: &dyn Fn(u8) -> bool| {
             (0..128u8)
@@ -297,11 +229,6 @@ impl Scanner {
             && (digits < u64::BITS || digits == u32::MAX)
     }
 
-    /// Calls `f` with each piece of `text` as its byte range, in order; the pieces tile the text,
-    /// as three `Split` stages that keep their gaps leave no character out. Test entry point
-    /// with the dispatch the encoder uses to [`Self::pieces_block_words`] and
-    /// [`Self::pieces_other`] (`words` turns on word scans; [`Self::by_blocks`] selects
-    /// [`block`]'s pass).
     #[cfg(test)]
     pub(super) fn pieces<F: FnMut(usize, usize)>(&self, text: &str, words: bool, f: F) {
         if words && self.by_blocks(text, true) {
@@ -311,21 +238,14 @@ impl Scanner {
         }
     }
 
-    /// Walks `text` through [`Self::pieces_by_blocks`] with word scans on (`WORDS = true`).
-    /// Separate from [`Self::pieces_other`] so callers can compile a different per-piece callback
-    /// into the template and non-word loops without perturbing the block-words loop's register
-    /// allocation. Caller must ensure [`Self::by_blocks`]`(text, true)` holds: otherwise the
-    /// fixed ASCII pass does not match this scanner's cuts.
+    /// Caller must ensure [`Self::by_blocks`]`(text, true)` holds: otherwise the fixed ASCII pass
+    /// does not match this scanner's cuts.
     pub(super) fn pieces_block_words<F: FnMut(usize, usize)>(&self, text: &str, mut f: F) {
         debug_assert!(self.by_blocks(text, true));
         self.pieces_by_blocks::<true, F>(text, &mut f);
     }
 
-    /// Walks `text` through the remaining chain loops (`pieces_by_blocks`
-    /// with `WORDS = false`, or [`Self::pieces_as`] with word scans on or off).
-    /// When `words` is true, the caller has already ruled out
-    /// [`Self::by_blocks`]`(text, true)`, so this enters `pieces_as::<true, F>`
-    /// directly without repeating `block::has_stretch`.
+    /// When `words` is true, the caller has already ruled out [`Self::by_blocks`]`(text, true)`.
     pub(super) fn pieces_other<F: FnMut(usize, usize)>(&self, text: &str, words: bool, mut f: F) {
         if words {
             debug_assert!(!self.by_blocks(text, true));
@@ -337,13 +257,6 @@ impl Scanner {
         }
     }
 
-    /// Whether `text` is read by blocks, decided as the pass's other caller decides it
-    /// (`Pattern::by_blocks`): [`block`]'s pass cuts as this scanner does, the text is no
-    /// shorter than the pass's bound, and one of the places it is asked at
-    /// ([`block::has_stretch`]) begins an ASCII stretch. A text of under one step between two
-    /// such places is asked at its opening alone, and one that takes no word scans (`words`) has
-    /// answered that (it does not open as ASCII text): it is not asked and is not read by blocks.
-    /// A longer text in another script pays the test and keeps the scanner's own loop.
     #[inline]
     pub(super) fn by_blocks(&self, text: &str, words: bool) -> bool {
         self.blocks
@@ -352,18 +265,8 @@ impl Scanner {
             && block::has_stretch(text.as_bytes())
     }
 
-    /// Walks `text` through [`block`]'s pass, word scans on or off, backing
-    /// [`Self::pieces_block_words`] and [`Self::pieces_other`]. The pass cuts each stretch of
-    /// plain ASCII. What lies between two stretches and behind the last one (text beyond ASCII,
-    /// a block with a control character, a blank run the pass declines, the text's last block)
-    /// is cut here by the scanner's loop with a bound, from the piece the pass left open up to
-    /// the first piece start a walk further on. Behind a stretch of four blocks or more the pass
-    /// is tried again two blocks on; where it cut less the walk goes twice as far as the one
-    /// before, up to [`block::MAX_WALK`]. The pass begins at any piece start and the scanner at
-    /// any other: no rule of the template reads the text before a piece's start, and a group of
-    /// the first stage begins at each of its cuts. Out of line: compiled into
-    /// [`Self::pieces_other`], it made the scanner's own loop there dearer (counted on a
-    /// memorized text of 1.5 KB in another script: about a hundred instructions a text).
+    /// The pass may begin at any piece start: no template rule reads text before a piece's start,
+    /// and a first-stage group begins at each of its cuts.
     #[inline(never)]
     fn pieces_by_blocks<const WORDS: bool, F: FnMut(usize, usize)>(&self, text: &str, f: &mut F) {
         #[cfg(test)]
@@ -372,9 +275,8 @@ impl Scanner {
         let mut walk = 2 * block::BLOCK;
         while pos < text.len() {
             let open = block::chain_pieces(text.as_bytes(), pos, self.digits, f);
-            // The pass reads two blocks before it cuts one, so a short
-            // stretch pays for more blocks than it cuts: only a stretch of
-            // four blocks says the text reads by blocks here.
+            // The pass reads two blocks before it cuts one, so only a stretch of four blocks says
+            // the text reads by blocks here.
             walk = if open - pos >= 4 * block::BLOCK {
                 2 * block::BLOCK
             } else {
@@ -384,27 +286,19 @@ impl Scanner {
         }
     }
 
-    /// A piece end off the walk's main path (a digit group or a run taken
-    /// whole, the text before a match or after the last one): the callback
-    /// out of line, so that a callback compiled into the walk stands at the
-    /// template's match alone.
     #[inline(never)]
     fn aside<F: FnMut(usize, usize)>(f: &mut F, start: usize, end: usize) {
         f(start, end);
     }
 
-    /// Walks `text` by the scanner's own loop, with the word scans on or off,
-    /// backing [`Self::pieces_other`].
     fn pieces_as<const WORDS: bool, F: FnMut(usize, usize)>(&self, text: &str, f: &mut F) {
         #[cfg(test)]
         super::Walks::count_chain_as(WORDS);
         self.pieces_from::<WORDS, false, F>(text, 0, usize::MAX, f);
     }
 
-    /// The pieces of `text` from `from`, a piece's start, to its end; with
-    /// `BOUNDED`, to the first piece start at or behind `until`, which is
-    /// answered (the text's length when there is none): the walk by blocks
-    /// reads the text between two stretches of the pass this way.
+    /// With `BOUNDED`, stops at the first piece start at or behind `until` and returns it (the
+    /// text's length when there is none).
     #[inline(always)]
     fn pieces_from<const WORDS: bool, const BOUNDED: bool, F: FnMut(usize, usize)>(
         &self,
@@ -420,9 +314,6 @@ impl Scanner {
             }
             let after = pos + len;
             pos = if c & Role::Digit.bit() != 0 {
-                // The first stage: a group of up to the bound; the stages
-                // after it see the group on its own. `any` gathers the role
-                // bits of its characters.
                 let mut end = after;
                 let mut count = 1;
                 let mut any = c;
@@ -437,19 +328,13 @@ impl Scanner {
                     }
                 }
                 if any & GROUP_CUTS == 0 {
-                    // No character of the group is of the second stage's
-                    // class or opens a match of the template: the group is
-                    // one piece, and the two stages' reads of it are left
-                    // out.
                     Self::aside(f, pos, end);
                 } else {
                     self.group_pieces::<WORDS, F>(text, pos, end, f);
                 }
                 end
             } else if c & Role::Run.bit() != 0 {
-                // The second stage, inside a gap of the first: a run that
-                // the next digit ends, since the first stage cut there.
-                // `every` keeps the role bits all its characters share.
+                // A run that the next digit ends, since the first stage cut there.
                 let mut end = after;
                 let mut every = c;
                 while let Some((d, n)) = self.roles.at(text, end) {
@@ -460,18 +345,12 @@ impl Scanner {
                     end += n;
                 }
                 if every & Role::Word.bit() != 0 && c & Role::PunctLead.bit() == 0 {
-                    // Every character is a letter of the template and the
-                    // first opens no punctuation match: the template's
-                    // letter run takes the run whole, so the run is one
-                    // piece and the template's read of it is left out.
                     Self::aside(f, pos, end);
                     end
                 } else {
                     self.template_pieces::<WORDS, false, F>(text, pos, end, 0, usize::MAX, f)
                 }
             } else {
-                // A gap of both: the stretch to the next digit or run
-                // character, which the template cuts as it reads it.
                 self.template_pieces::<WORDS, BOUNDED, F>(
                     text,
                     pos,
@@ -485,12 +364,6 @@ impl Scanner {
         pos
     }
 
-    /// The second and third stages over one group of the first, `text[start..end]`: the runs of
-    /// the second stage's class in it and the stretches between them, each cut by the template.
-    /// The walk brings only a group that holds a character of [`GROUP_CUTS`]: any other is one
-    /// piece, as a group of a digit class is, and the stages applied here would cut nothing in
-    /// it. Out of line so a single-caller instantiation for [`Self::pieces_block_words`] is not
-    /// inlined into `pieces_by_blocks`.
     #[inline(never)]
     fn group_pieces<const WORDS: bool, F: FnMut(usize, usize)>(
         &self,
@@ -517,11 +390,8 @@ impl Scanner {
         }
     }
 
-    /// The template's pieces of `text[start..end]`, a piece of the stages before it, or, with
-    /// `stop` bits, of the text from `start` up to the first character holding one of them (a
-    /// stretch between the first two stages' pieces, which the template cuts with that character
-    /// as the end of the text, so the stretch is read once, not scanned to its end first): its
-    /// matches, and the text between them as pieces of their own. Answers where the piece ended.
+    /// With `stop` bits, the template cuts up to the first character holding one of them, read as
+    /// the end of the text; returns where the piece ended.
     fn template_pieces<const WORDS: bool, const BOUNDED: bool, F: FnMut(usize, usize)>(
         &self,
         text: &str,
@@ -543,8 +413,6 @@ impl Scanner {
                     f(start + pos, start + matched);
                     pos = matched;
                     gap = matched;
-                    // The walk by blocks stops at the first piece start at
-                    // or behind its bound (`BOUNDED`).
                     if BOUNDED && start + matched >= until {
                         break;
                     }
@@ -558,8 +426,6 @@ impl Scanner {
         start + pos
     }
 
-    /// The role bits of the character at `pos` and its length, `None` at
-    /// the end of the text or at a character holding one of `stop`.
     #[inline(always)]
     fn at_in(&self, text: &str, pos: usize, stop: Bits) -> Option<(Bits, usize)> {
         self.roles
@@ -567,18 +433,11 @@ impl Scanner {
             .filter(|(bits, _)| bits & stop == 0)
     }
 
-    /// The end of the run of characters holding `bit` that starts at `pos`,
-    /// a character holding one of `stop` ending it as the text's end would
-    /// ([`Roles::run_end_in`], the one byte loop with stop bits).
     #[inline(always)]
     fn run_end_in(&self, text: &str, pos: usize, bit: Bits, stop: Bits) -> usize {
         self.roles.run_end_in(text, pos, bit, stop)
     }
 
-    /// [`Self::run_end_in`] through the word scan `SCAN` of the role's ASCII
-    /// members, eight bytes at a time, when no stop class has a character
-    /// among them (read at recognition) and the encoder passes the scans on
-    /// (`WORDS`); byte by byte otherwise.
     #[inline(always)]
     fn run<const SCAN: u8, const WORDS: bool>(
         &self,
@@ -594,12 +453,8 @@ impl Scanner {
         }
     }
 
-    /// The end of the template's match that starts at `pos`, where a character with the role
-    /// bits `c` of `len` bytes stands, if one does: the first of the six alternatives that
-    /// matches there, as the engine picks it; a character holding one of `stop` is the end of
-    /// the text. Compiled into each copy of the template's loop (a bounded copy serves the walk
-    /// by blocks): as a routine with two callers this was a call a piece (counted: about twenty
-    /// instructions a piece on the walk, two on a short text).
+    /// Takes the first of the six alternatives that matches, as the engine picks it; a character
+    /// holding one of `stop` is the end of the text.
     #[inline(always)]
     fn template_match<const WORDS: bool>(
         &self,
@@ -610,7 +465,6 @@ impl Scanner {
         stop: Bits,
     ) -> Option<usize> {
         let after = pos + len;
-        // 1. Punctuation followed by letters: the letter run after it.
         if c & Role::PunctLead.bit() != 0 {
             if let Some((d, n)) = self.at_in(text, after, stop) {
                 if d & Role::PunctLetter.bit() != 0 {
@@ -623,7 +477,6 @@ impl Scanner {
                 }
             }
         }
-        // 2. A letter run, with the lead-in when a letter follows it.
         if c & Role::Lead.bit() != 0 {
             if let Some((d, n)) = self.at_in(text, after, stop) {
                 if d & Role::Word.bit() != 0 {
@@ -644,8 +497,6 @@ impl Scanner {
                 stop,
             ));
         }
-        // 3. A punctuation run, with the space when punctuation follows it,
-        //    and the line breaks after the run.
         if c & Role::PunctSpace.bit() != 0 {
             if let Some((d, n)) = self.at_in(text, after, stop) {
                 if d & Role::Punct.bit() != 0 {
@@ -658,9 +509,8 @@ impl Scanner {
             let end = self.run_end_in(text, after, Role::Punct.bit(), stop);
             return Some(self.run_end_in(text, end, Role::PunctBreak.bit(), stop));
         }
-        // 4. Whitespace ending in line breaks: the greedy whitespace run
-        //    gives back to the last position where a line break stands,
-        //    inside the run or right after it.
+        // The greedy whitespace run gives back to the last position where a line break stands,
+        // inside the run or right after it.
         let mut end = pos;
         let mut last_break = None;
         loop {
@@ -681,8 +531,7 @@ impl Scanner {
         if let Some(start) = last_break {
             return Some(self.run_end_in(text, start, Role::Break.bit(), stop));
         }
-        // 5. Whitespace before a non-space: the greedy run gives back its
-        //    last character while a non-space follows it, down to one.
+        // The greedy run gives back its last character while a non-space follows it, down to one.
         if c & Role::TrailSpace.bit() != 0 {
             let mut end =
                 self.run::<{ WordScan::SPACES }, WORDS>(text, after, Role::TrailSpace.bit(), stop);
@@ -698,7 +547,6 @@ impl Scanner {
                 end = shorter;
             }
         }
-        // 6. The whitespace run.
         if c & Role::Space.bit() != 0 {
             return Some(self.run::<{ WordScan::SPACES }, WORDS>(
                 text,
@@ -734,8 +582,6 @@ mod tests {
     const DIGITS: &str = r"\p{N}{1,3}";
     const ONE_DIGIT: &str = r"\p{N}";
     const RUNS: &str = "[一-龥぀-ゟ゠-ヿ]+";
-    /// A bounded stage and a run stage whose classes overlap (`a` to `f` are in both): a digit
-    /// group holds run-class characters and a run meets a digit-class character.
     const HEX: &str = "[0-9a-f]{1,3}";
     const LETTERS: &str = "[a-z]+";
     const TEMPLATE: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
@@ -756,7 +602,6 @@ mod tests {
             .collect()
     }
 
-    /// The pieces of the scanner, as byte ranges of `text`.
     fn scanned(scanner: &Scanner, text: &str) -> Vec<(usize, usize)> {
         let mut pieces = Vec::new();
         scanner.pieces(text, true, &mut |start, end| pieces.push((start, end)));
@@ -769,7 +614,6 @@ mod tests {
         pieces
     }
 
-    /// The pieces of the engine: a `Sequence` of `Split`s over the text.
     fn engine(patterns: &[&str], text: &str) -> Vec<(usize, usize)> {
         let stages: Vec<(&str, SplitDelimiterBehavior)> = patterns
             .iter()
@@ -778,7 +622,6 @@ mod tests {
         engine_with(&stages, text)
     }
 
-    /// Like `engine`, with each stage's behavior given.
     fn engine_with(stages: &[(&str, SplitDelimiterBehavior)], text: &str) -> Vec<(usize, usize)> {
         let sequence = Sequence::new(
             stages
@@ -802,8 +645,6 @@ mod tests {
             .collect()
     }
 
-    /// A `MergedWithNext` stage (a run of line breaks before the byte-level regex) glues each
-    /// match to the text after it as the engine does: runs between words, at both ends, adjacent, none.
     #[test]
     fn a_merged_stage_walks_as_the_engine_glues() {
         const LINE_BREAKS: &str = r"(?:\r?\n)+(?!\r?\n)";
@@ -837,11 +678,6 @@ mod tests {
         }
     }
 
-    /// Text shaped for the chain's stages: digit runs of every length up to and past the bound,
-    /// digits beyond ASCII, ideographs and kana with the punctuation and symbols their blocks
-    /// hold, Thai and Indic letters with marks, punctuation before letters in every case, clitic
-    /// spellings, and runs of spaces, tabs and line breaks before letters, digits, quotes and
-    /// brackets.
     const PARTS: &[&str] = &[
         "1",
         "22",
@@ -930,10 +766,6 @@ mod tests {
             .collect()
     }
 
-    /// The walk by blocks cuts as the scanner alone does, on ASCII stretches shaped around the
-    /// chain's three rules (`block::chain_pieces`), with text beyond the pass's classes mixed in
-    /// never, rarely or often (`odd_every`), so the pass begins and hands back at every kind of
-    /// piece start and at every block edge.
     #[test]
     fn the_walk_by_blocks_cuts_as_the_scanner_alone() {
         const PLAIN: &[&str] = &[
@@ -1031,8 +863,6 @@ mod tests {
             for round in 0..3000usize {
                 let odd_every = [0u64, 64, 8][round % 3];
                 let mut text = String::new();
-                // One round in eight is long, so that its walks double
-                // further.
                 let parts = (150 + round % 250) * if round % 8 == 7 { 8 } else { 1 };
                 for _ in 0..parts {
                     let pick = pseudo_random(&mut state);
@@ -1057,7 +887,6 @@ mod tests {
                 assert_eq!(by_blocks, alone, "with the word scans; text {text:?}");
             }
         }
-        // The pass itself cuts plain text up to its last blocks.
         let plain = "word, 12  345 (x) don't\n  go ".repeat(40);
         let mut cut = 0;
         let open = block::chain_pieces(plain.as_bytes(), 0, 3, &mut |_, _| cut += 1);
@@ -1068,20 +897,11 @@ mod tests {
         );
     }
 
-    /// A run of blanks behind a line break that fills the whole block behind its first blank:
-    /// whether that blank starts a piece hangs on the byte that ends the run, which the pass
-    /// reads past the next block (`Edge::starts` of `block`).
+    /// Blanks behind a line break that fill the block behind their first blank: whether that
+    /// blank starts a piece hangs on the byte that ends the run, which the pass reads past the next
+    /// block.
     #[test]
     fn a_block_of_blanks_behind_a_line_break_is_cut_as_the_engine_cuts_it() {
-        // The generated texts above hold no run that long. The break stands at every offset of
-        // a block, the run is from just under one block to three blocks long, and it ends in
-        // each kind of byte the pass can meet there: the text's end; a letter; a digit, which
-        // the chain's template never sees, alone and before a line break (the run ends at the
-        // digit all the same); a control character, whose block is the scanner's; a line break
-        // of either kind, with which the run is one piece from its first break on; and beyond
-        // ASCII, where the pass declines, a letter, a digit, and whitespace before a line break
-        // (the run goes on through it). The scanner alone and the walk by blocks cut each text
-        // as the engine does.
         const ENDS: &[&str] = &[
             "", "x", "1", "1\n", "\u{1}", "\n", "\r", "\u{e9}", "\u{663}", "\u{a0}\n",
         ];
@@ -1126,29 +946,21 @@ mod tests {
         }
     }
 
-    /// A text is read by blocks only where the pass serves it: from its bound on, with an ASCII
-    /// stretch at a place it is asked at; other scripts keep the scanner's loop.
     #[test]
     fn a_text_is_read_by_blocks_only_with_an_ascii_stretch() {
         let scanner = Scanner::recognize(&chain(&[DIGITS, RUNS, TEMPLATE])).expect("the scanner");
         let ascii = "word ".repeat(block::MIN_BYTES);
         assert!(scanner.by_blocks(&ascii, true));
         assert!(!scanner.by_blocks(&ascii[..block::MIN_BYTES - 1], true));
-        // A text under one step between two places is asked at its opening
-        // alone: one that takes no word scans has answered that it does not
-        // open as ASCII, and is not asked.
         assert!(ascii.len() < block::SAMPLE);
         assert!(!scanner.by_blocks(&ascii, false));
         let cyrillic = "слово ".repeat(block::MIN_BYTES);
         assert!(cyrillic.len() >= block::SAMPLE);
         assert!(!scanner.by_blocks(&cyrillic, true));
         assert!(!scanner.by_blocks(&cyrillic, false));
-        // The stretch may stand at any place a longer text is asked at,
-        // whether the text takes the word scans or not.
         let late = format!("{}{ascii}", "я".repeat(block::SAMPLE / 2));
         assert!(scanner.by_blocks(&late, true));
         assert!(scanner.by_blocks(&late, false));
-        // A chain the pass does not cut as keeps the scanner on any text.
         let overlapping =
             Scanner::recognize(&chain(&[HEX, LETTERS, TEMPLATE])).expect("the scanner");
         assert!(!overlapping.by_blocks(&ascii, true));
@@ -1165,8 +977,6 @@ mod tests {
         let overlapping = Scanner::recognize(&chain(&[HEX, LETTERS, TEMPLATE]))
             .expect("overlapping classes take the scanner");
         assert_eq!(overlapping.digits, 3);
-        // The gain of the word scans rests on these: a class change that
-        // kept the ids and lost the scans fails here, not in a benchmark.
         assert!(scanner.word_scans, "the shipped shape takes the word scans");
         assert!(
             !overlapping.word_scans,
@@ -1186,9 +996,6 @@ mod tests {
                 "{role:?}"
             );
         }
-        // Fewer or more stages, the stages in another order, the GPT-4
-        // family's template as the third stage, a bounded second stage, a
-        // stage that drops its gaps, a stage that drops its matches.
         for stages in [
             chain(&[DIGITS, TEMPLATE]),
             chain(&[TEMPLATE]),
@@ -1243,15 +1050,11 @@ mod tests {
         }
     }
 
-    /// With `a` to `f` in both the digit and the run class, a group is cut by the run stage
-    /// inside it and a run ends at a digit-class character, as the stages applied in turn cut.
     #[test]
     fn overlapping_classes_cut_a_group_by_the_run_class_and_end_a_run_at_the_digit_class() {
         let patterns = [HEX, LETTERS, TEMPLATE];
         let stages = chain(&patterns);
         let scanner = Scanner::recognize(&stages).expect("the scanner");
-        // Only those two cuts produce these pieces: `1a2` reads `1a|2` without the first, `xd1`
-        // reads `xd|1` without the second.
         for (text, pieces) in [
             ("1a2", vec![(0, 1), (1, 2), (2, 3)]),
             ("ab12cd", vec![(0, 2), (2, 3), (3, 4), (4, 6)]),
@@ -1265,16 +1068,9 @@ mod tests {
         }
     }
 
-    /// A second-stage run of letters of the template and a first-stage group with no character
-    /// of `GROUP_CUTS` are one piece without the later stages' read; the stages cut the others.
     #[test]
     fn a_run_of_letters_and_a_plain_group_are_one_piece_and_the_stages_cut_the_others() {
-        // A punctuation lead that is a letter too, with a run class that
-        // holds it: `ab` is the first alternative's match inside the run.
         const LEAD_A: &str = "[!a][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
-        // The stages still cut: a run with a punctuation mark or a symbol of its block in it, a
-        // run that a punctuation lead opens, a group with a letter, a punctuation mark or a
-        // space in it.
         for (patterns, text, pieces) in [
             ([DIGITS, RUNS, TEMPLATE], "日本語の文章", vec![(0, 18)]),
             ([DIGITS, RUNS, TEMPLATE], "か\u{3099}き", vec![(0, 9)]),
@@ -1292,9 +1088,6 @@ mod tests {
             ([DIGITS, RUNS, TEMPLATE], "١٢٣٤", vec![(0, 6), (6, 8)]),
             ([DIGITS, "[a-zé]+", LEAD_A], "abé", vec![(0, 2), (2, 4)]),
             ([HEX, RUNS, TEMPLATE], "1a2", vec![(0, 2), (2, 3)]),
-            // A group class that holds a punctuation mark and a space: each
-            // is a match of the template inside the group. The full stop is
-            // a punctuation lead too; the ideographic one is not.
             (
                 [r"[0-9 .]{1,3}", RUNS, TEMPLATE],
                 "1.2",

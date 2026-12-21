@@ -1,6 +1,3 @@
-//! The settings a host reads for worker discovery, one type a provider, and
-//! the error a provider answers settings it cannot honor with.
-
 use std::{collections::HashMap, path::PathBuf};
 
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -8,11 +5,9 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 /// Why a provider refuses its settings.
 #[derive(Debug, thiserror::Error)]
 pub enum DiscoveryConfigError {
-    /// A rule no one field carries is broken: `reason` says which.
     #[error("Validation failed: {reason}")]
     ValidationFailed { reason: String },
 
-    /// One field's value is refused.
     #[error("Invalid value for field '{field}': {value} - {reason}")]
     InvalidValue {
         field: String,
@@ -23,19 +18,7 @@ pub enum DiscoveryConfigError {
 
 pub type DiscoveryConfigResult<T> = Result<T, DiscoveryConfigError>;
 
-/// Worker discovery: the one provider that finds this host's workers, and its settings.
 /// Presence means discovery is on; there is no `enabled` flag.
-///
-/// Serialized as a `provider` tag beside the provider's own flat fields:
-///
-/// ```yaml
-/// discovery:
-///   provider: kubernetes
-///   selector: { app: worker }
-///   port: 8000
-/// ```
-///
-/// [`deserialize_discovery`] also reads the untagged flat Kubernetes object.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 #[expect(
@@ -73,19 +56,8 @@ impl From<ConsulDiscoveryConfig> for DiscoveryConfig {
     }
 }
 
-/// Deserialize a host's `discovery` field from the tagged shape or the flat Kubernetes object.
-///
-/// The flat object has no `provider` tag and carries an `enabled` flag; a missing tag means
-/// Kubernetes, the only provider that object could describe. `enabled: false` becomes `None`
-/// because canonical output has no `enabled`: a disabled config read and written back must
-/// stay disabled.
-///
-/// Fields are read only after the object is buffered to find its tag, so a YAML scalar keeps
-/// its YAML type: a label value that looks like a number or boolean must be quoted
-/// (`version: "1"`).
-///
-/// Public so every input surface, the Python binding's `discovery` mapping included, reads
-/// discovery by the same rules.
+/// `enabled: false` becomes `None` so a disabled config read and written back stays disabled; a
+/// YAML label value that looks like a number or boolean must be quoted.
 pub fn deserialize_discovery<'de, D>(deserializer: D) -> Result<Option<DiscoveryConfig>, D::Error>
 where
     D: Deserializer<'de>,
@@ -119,18 +91,13 @@ pub struct KubernetesDiscoveryConfig {
     pub namespace: Option<String>,
     pub port: u16,
     pub check_interval_secs: u64,
-    /// Regular mode
     pub selector: HashMap<String, String>,
-    /// EPD mode encode
     #[serde(default)]
     pub encode_selector: HashMap<String, String>,
-    /// PD mode prefill
     pub prefill_selector: HashMap<String, String>,
-    /// PD mode decode
     pub decode_selector: HashMap<String, String>,
     pub bootstrap_port_annotation: String,
-    /// Annotation listing a pod's worker data ports (comma-separated).
-    /// Absent on a pod = single worker at `port`.
+    /// Comma-separated; absent on a pod = single worker at `port`.
     #[serde(default = "default_worker_ports_annotation")]
     pub worker_ports_annotation: String,
     #[serde(default = "default_kv_connector_annotation")]
@@ -141,10 +108,8 @@ pub struct KubernetesDiscoveryConfig {
     /// equal. The value is trimmed; an absent or empty label states none.
     #[serde(default = "default_pairing_protocol_label")]
     pub pairing_protocol_label: String,
-    /// Router node discovery for HA (Kubernetes label selector)
     #[serde(default)]
     pub router_selector: HashMap<String, String>,
-    /// Annotation key to read mesh port from Router Pods
     #[serde(default = "default_router_mesh_port_annotation")]
     pub router_mesh_port_annotation: String,
     /// Source for per-worker model_id override: `namespace`, `label:<key>`, or `annotation:<key>`
@@ -203,10 +168,6 @@ fn default_discovery_check_interval_secs() -> u64 {
 }
 
 /// File worker discovery: the workers listed in a JSON manifest on disk.
-///
-/// The manifest is reread in full whenever it changes, and every `check_interval_secs` in case
-/// a change went unreported. It may be absent at startup: discovery reads it once a writer
-/// creates it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileDiscoveryConfig {
     pub path: PathBuf,
@@ -215,13 +176,6 @@ pub struct FileDiscoveryConfig {
 }
 
 /// Slurm worker discovery: one worker on every node of each running job whose name maps to a type.
-///
-/// Every `check_interval_secs`, `squeue` lists the running jobs with a mapped name, scoped to
-/// `user` and, when given, `account` and `partition`; `scontrol` resolves each job's nodes, and
-/// every node serves one inference server on `port`.
-///
-/// `job_names` map to regular workers, the other lists to the disaggregated-routing pools. A
-/// name maps to one type only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlurmDiscoveryConfig {
     #[serde(default)]
@@ -232,9 +186,7 @@ pub struct SlurmDiscoveryConfig {
     pub prefill_job_names: Vec<String>,
     #[serde(default)]
     pub decode_job_names: Vec<String>,
-    /// The port of every discovered server.
     pub port: u16,
-    /// The bootstrap port of the encode and prefill workers.
     #[serde(default)]
     pub bootstrap_port: Option<u16>,
     /// The user whose jobs are discovered; by default, the user `squeue` runs as.
@@ -248,14 +200,8 @@ pub struct SlurmDiscoveryConfig {
     pub check_interval_secs: u64,
 }
 
-/// Consul worker discovery: the instances of one Consul service whose health checks all pass,
-/// each configured by its `smg_*` service metadata.
-///
-/// Read with blocking queries, so a change applies as Consul reports it; every
-/// `check_interval_secs` the last good list is reconciled again. `address` is Consul's HTTP API
-/// (default `CONSUL_HTTP_ADDR` or `127.0.0.1:8500`); `datacenter` defaults to the agent's own.
-/// The ACL token and TLS settings come from Consul's own environment variables, never from this
-/// configuration.
+/// Consul worker discovery: the instances of one Consul service whose health checks all pass, each
+/// configured by its `smg_*` service metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConsulDiscoveryConfig {
     pub service: String,

@@ -1,17 +1,9 @@
-//! Without an override, a later decode uses the binding matching its own prompt size.
-//! It runs that binding's canary decode profile if the first decision took the canary
-//! and the later binding names a canary. Otherwise it runs the binding's own decode
-//! profile. The placement keeps the original decode label and encoder.
-
 use super::{super::pair::canary::taking, *};
 use crate::document::spec::{Bounds, Override};
 
 const LONG: &[u32] = &[7; 8];
 const SHORT: &[u32] = &[7; 7];
 
-/// The host passes the first decision to the later decode. For both decode and encode,
-/// worker 0 identifies the binding's own profile, 1 the long canary and 2 the optional
-/// short canary. Each canary takes all requests its binding would decide itself.
 fn epds_by_size(both: bool) -> (PolicySpec, StageRegistry) {
     let mut document = fewest(DecodePick::AfterPrefill);
     document.generation = 1;
@@ -92,8 +84,6 @@ fn an_encode_request_is_placed_under_the_canary_of_the_binding_it_takes() {
     }
 }
 
-/// An allowed name overrides both pair sides at both calls and bypasses even a 100% canary.
-/// The binding's own encode profile places the item.
 #[test]
 fn a_named_encode_request_beside_a_match_is_not_its_bindings_canarys() {
     let (mut document, catalog) = epds_by_size(true);

@@ -1,5 +1,3 @@
-//! Short-lived policy checks, controller refusals, and flag conversions.
-
 mod parity;
 
 use std::{
@@ -35,14 +33,10 @@ const PRINTED: &str = "printed.yaml";
 const APPLIED_LOG: &str = "policy spec applied";
 const CONTROLLER_POLL: Duration = Duration::from_millis(25);
 
-/// The programs a document run may invoke.
 #[derive(Debug, Clone)]
 pub struct Programs {
-    /// The gateway binary (`smg`).
     pub gateway: PathBuf,
-    /// The controller binary (`smg-grand-central`), used when a case checks controller refusals.
     pub controller: Option<PathBuf>,
-    /// The mock worker binary (`mock-worker`), used when a flag case checks decision parity.
     pub mock_worker: Option<PathBuf>,
 }
 
@@ -219,8 +213,7 @@ fn load(names: &[String]) -> Result<BTreeMap<String, Case>> {
     Ok(cases)
 }
 
-/// Runs the named cases, or all, in `out` or else a new private folder, whose handle
-/// it returns. Each case creates its files anew, so `out` must be new or empty.
+/// Each case creates its files anew, so `out` must be new or empty.
 pub async fn run(
     gateway: &Path,
     names: &[String],
@@ -235,7 +228,6 @@ pub async fn run(
     run_with(&programs, names, out, jobs).await
 }
 
-/// Like [`run`], with explicit paths for the controller and mock worker binaries.
 pub async fn run_with(
     programs: &Programs,
     names: &[String],

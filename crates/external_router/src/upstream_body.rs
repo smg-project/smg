@@ -1,11 +1,3 @@
-//! An upstream's error body on its way to the client: read whole within a
-//! bound, the provider's account identifiers removed, the provider's words in
-//! the log.
-//!
-//! [`answer_error`] (or [`read_error`] where the answer is built later, then
-//! [`error_response`]) is the one answer every relay gives a provider's
-//! refusal: the chat relay, the realtime REST relay, the WebRTC setup.
-
 use axum::{
     body::Body,
     http::{header::CONTENT_TYPE, HeaderValue, StatusCode},
@@ -19,21 +11,17 @@ use crate::error;
 /// The most of an upstream error body that is read before it is answered.
 pub const MAX_ERROR_RESPONSE_SIZE: usize = 1024 * 1024;
 
-/// What a caller reads where an upstream error body past the bound would
-/// have stood.
 pub(crate) const ERROR_BODY_TOO_LARGE: &str = "Upstream error response too large";
 
-/// Result of reading a response body with size limit
+/// Result of reading a response body with size limit.
 pub enum ReadBodyResult {
     Ok(String),
     TooLarge,
     Error(String),
 }
 
-/// Read a response body incrementally with a size limit.
-///
-/// Bounds buffering at `max_size` (a DoS guard), including a body without content-length,
-/// e.g. chunked transfer encoding.
+/// Bounds buffering at `max_size`, including a body without content-length, e.g. chunked transfer
+/// encoding.
 pub async fn read_response_body_limited(
     response: reqwest::Response,
     max_size: usize,
@@ -65,10 +53,6 @@ pub async fn read_response_body_limited(
     }
 }
 
-/// An upstream's error body as the text a relay builds its own message
-/// around: the body within [`MAX_ERROR_RESPONSE_SIZE`] with the provider's
-/// account identifiers removed, [`ERROR_BODY_TOO_LARGE`] for a body past the
-/// bound, and nothing for a body that cannot be read.
 #[cfg(feature = "openai")]
 pub(crate) async fn error_body_text(resp: reqwest::Response) -> String {
     match read_response_body_limited(resp, MAX_ERROR_RESPONSE_SIZE).await {
@@ -78,28 +62,23 @@ pub(crate) async fn error_body_text(resp: reqwest::Response) -> String {
     }
 }
 
-/// An upstream's error answer once read: its status, its content type, and
-/// its body with the provider's account identifiers removed, or the reason
-/// there is none to show.
+/// An upstream's error answer once read: its status, its content type, and its body with the
+/// provider's account identifiers removed, or the reason there is none to show.
 #[derive(Debug)]
 pub struct UpstreamError {
-    /// The provider's verdict, kept on the answer.
     pub status: StatusCode,
     content_type: Option<HeaderValue>,
     body: Result<String, Unread>,
 }
 
-/// Why an error body is not shown: past the bound, or the read failed.
 #[derive(Debug, Clone, Copy)]
 enum Unread {
     TooLarge,
     Failed,
 }
 
-/// Read an upstream's error answer: the body whole within
-/// [`MAX_ERROR_RESPONSE_SIZE`]. The provider's own words go to the log at
-/// warn; the copy kept for the client loses the provider's account
-/// identifiers ([`error::sanitize_error_body`]).
+/// Read an upstream's error answer, its body cleaned for the client, or none when the body passes
+/// [`MAX_ERROR_RESPONSE_SIZE`] or cannot be read.
 pub async fn read_error(resp: reqwest::Response, model: &str) -> UpstreamError {
     let status = resp.status();
     let content_type = resp.headers().get(CONTENT_TYPE).cloned();
@@ -139,11 +118,7 @@ pub async fn read_error(resp: reqwest::Response, model: &str) -> UpstreamError {
     }
 }
 
-/// The client's answer for a read upstream error: the sanitized body under
-/// the upstream's status and content type; the gateway's own envelope under
-/// the upstream's status, and none of the body, when it was past the bound
-/// or could not be read. The status is the provider's verdict and the retry
-/// layer reads it: a 500 would be retried.
+/// The status is the provider's verdict and the retry layer reads it: a 500 would be retried.
 pub fn error_response(error: UpstreamError) -> Response {
     match error.body {
         Ok(body) => {
@@ -165,8 +140,7 @@ pub fn error_response(error: UpstreamError) -> Response {
     }
 }
 
-/// [`read_error`] and [`error_response`] in one step, for a relay with
-/// nothing to do in between.
+/// [`read_error`] and [`error_response`] in one step, for a relay with nothing to do in between.
 pub async fn answer_error(resp: reqwest::Response, model: &str) -> Response {
     error_response(read_error(resp, model).await)
 }

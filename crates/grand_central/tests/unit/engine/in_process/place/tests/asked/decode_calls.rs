@@ -1,8 +1,3 @@
-//! When both request and spec defer decode and the session supports it, the first pick
-//! can lease just the prefill. Sending the chosen decode books it. A decode call reserves
-//! the turn between halves. Giving up the side leaves the original worker in place,
-//! but sending it reports no decode dispatch and the host cannot ask again.
-
 use super::*;
 use crate::document::spec::Bounds;
 
@@ -56,7 +51,6 @@ async fn a_pair_states_its_later_decode_and_books_it_at_its_send() {
     assert!(!sent.decode_later, "protocol 1 may predate the word");
 }
 
-/// With `by_size`, key by binding. The first takes prompts of at least eight tokens.
 fn rings_later(by_size: bool) -> InProcess {
     let ring = "consistent_hashing";
     let mut document = PolicySpec::pair_presets(ring, ring).expect("presets");
@@ -76,7 +70,6 @@ fn rings_later(by_size: bool) -> InProcess {
     InProcess::new(applied.expect("the document validates"))
 }
 
-/// Here a named decode prevents deferral with prompt-size matching but allows it with model alone.
 #[tokio::test(start_paused = true)]
 async fn a_pair_that_names_its_decode_beside_a_request_match_states_no_later_decode() {
     let headers = [(target::TARGET, "1")];
@@ -119,7 +112,6 @@ fn encoding_later() -> InProcess {
     engine_of(&document)
 }
 
-/// Items that restrict decode to image workers require both sides in the first ask.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_states_its_later_decode_as_its_pair_does() {
     let mut peer = Peer::speaking(2, 2);
@@ -205,7 +197,6 @@ fn released_decode(reason: Reason) -> Frame {
     })
 }
 
-/// A target must match the sent prefill as well as name a ready decode.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_decode_call_takes_the_first_decode_that_holds() {
     fn crosses_threads<T: Send>(value: T) -> T {
@@ -259,7 +250,6 @@ async fn a_pairs_decode_call_takes_the_first_decode_that_holds() {
     assert!(silent(&mut peer));
 }
 
-/// The decode call reuses the three lists and keeps the encoder from the first answer.
 #[tokio::test(start_paused = true)]
 async fn an_encode_requests_decode_call_states_no_item() {
     let mut peer = Peer::speaking(2, 2);
@@ -314,7 +304,6 @@ async fn an_encode_requests_decode_call_states_no_item() {
     assert!(silent(&mut peer));
 }
 
-/// Beyond `WALKED`, indexed lookups must still respect partner classes and encoder handoff.
 #[tokio::test(start_paused = true)]
 async fn an_answers_workers_are_found_in_lists_too_long_to_walk() {
     const LONG: usize = WALKED + 3;
@@ -384,7 +373,6 @@ async fn an_answers_workers_are_found_in_lists_too_long_to_walk() {
     assert_eq!(placement.profile, "controller");
 }
 
-/// Busy and shed restore the choice. Losing the reply or finding no valid target gives up the side.
 #[tokio::test(start_paused = true)]
 async fn a_decode_call_that_takes_no_decode_leaves_the_first_decisions() {
     let shed = proto::Shed {
@@ -457,7 +445,6 @@ async fn a_decode_call_that_takes_no_decode_leaves_the_first_decisions() {
             assert_eq!((sent.side, sent.target_index), (side, 0), "{at}");
         }
         assert!(silent(&mut peer), "{at}");
-        // The controller's decode is sent: no request is placed without it.
         let mut page = String::new();
         host.engine.render_series(&mut page);
         let family = "smg_policy_placed_without_controller_total";
@@ -465,10 +452,8 @@ async fn a_decode_call_that_takes_no_decode_leaves_the_first_decisions() {
     }
 }
 
-/// Check turn, then expiry, then targets. Out of turn, even a late pick fails commit.
 #[tokio::test(start_paused = true)]
 async fn a_decode_calls_pick_held_past_its_deadline_is_given_up() {
-    // Sending the first decode during the wait puts the call out of turn.
     let rounds = [(true, false), (false, false), (true, true)];
     for (at, (holds, sent_between)) in rounds.into_iter().enumerate() {
         let mut peer = Peer::speaking(2, 2);
@@ -510,7 +495,6 @@ async fn a_decode_calls_pick_held_past_its_deadline_is_given_up() {
     }
 }
 
-/// Zero wait, no session at the start or protocol 1 leaves the decode chosen. Session loss differs.
 #[tokio::test(start_paused = true)]
 async fn a_decode_call_that_does_not_leave_keeps_the_decode_chosen() {
     let mut peer = Peer::speaking(2, 2);
@@ -579,7 +563,6 @@ async fn a_decode_call_that_does_not_leave_keeps_the_decode_chosen() {
     assert_eq!(placement.decode_placed(asked, &request), Err(refused));
 }
 
-/// Check protocol under the queue lock for any `decode_of` frame. The receiving session can change.
 #[tokio::test(start_paused = true)]
 async fn a_session_that_takes_over_ahead_of_the_wait_is_sent_no_decode_call() {
     use crate::service::client::{DecisionUnavailable as Unavailable, Error};
@@ -616,7 +599,6 @@ async fn a_session_that_takes_over_ahead_of_the_wait_is_sent_no_decode_call() {
     );
 }
 
-/// A session ending before queueing costs the turn too. A lost reply might have carried a lease.
 #[tokio::test(start_paused = true)]
 async fn a_session_that_ends_under_a_decode_call_gives_the_side_up() {
     let mut peer = Peer::speaking(2, 2);
@@ -632,7 +614,6 @@ async fn a_session_that_ends_under_a_decode_call_gives_the_side_up() {
     assert!(!placement.decode_chosen(), "the side is given up");
 }
 
-/// Rejecting another placement's answer gives up the originating side and leaves the other intact.
 #[tokio::test(start_paused = true)]
 async fn a_decode_calls_answer_is_refused_by_another_placement() {
     let mut peer = Peer::speaking(3, 2);
@@ -666,7 +647,6 @@ async fn a_decode_calls_answer_is_refused_by_another_placement() {
     assert!(silent(&mut peer));
 }
 
-/// The prefill has been sent. The chosen decode carries `stated`.
 async fn answers_of<'a>(
     pair: &'a PairHost,
     peer: &mut Peer,
@@ -677,7 +657,6 @@ async fn answers_of<'a>(
     PlacedPair::by_engine(placement, stated).expect("a pair's two answers")
 }
 
-/// Only a chosen, unsent decode may invoke the callback.
 #[tokio::test(start_paused = true)]
 async fn an_answers_first_door_opens_for_a_decode_owed_a_call_alone() {
     fn unasked(answer: &Placed) -> bool {
@@ -710,7 +689,6 @@ async fn an_answers_first_door_opens_for_a_decode_owed_a_call_alone() {
     assert!(answers.decode.keeps_side() && unasked(&answers.decode));
 }
 
-/// The call keeps its turn across the wait but must release the side lock before awaiting.
 #[tokio::test(start_paused = true)]
 async fn an_answers_first_door_holds_no_lock_across_the_wait() {
     let mut peer = Peer::speaking(2, 2);
@@ -735,7 +713,6 @@ async fn an_answers_first_door_holds_no_lock_across_the_wait() {
     );
 }
 
-/// If the worker changes here, the guard, side and request facts must follow it.
 #[tokio::test(start_paused = true)]
 async fn an_answers_second_door_places_between_the_halves_and_moves_the_answer() {
     let stated = Stated::of_limit(Some(7));
@@ -781,7 +758,6 @@ async fn an_answers_second_door_places_between_the_halves_and_moves_the_answer()
     }
 }
 
-/// If a send takes the side during the wait, dropping the unused callback releases the pick.
 #[tokio::test(start_paused = true)]
 async fn an_answers_second_door_behind_a_send_releases_what_was_issued() {
     let mut peer = Peer::speaking(2, 2);
@@ -813,7 +789,6 @@ async fn an_answers_second_door_behind_a_send_releases_what_was_issued() {
     assert!(silent(&mut peer));
 }
 
-/// A pick after prefill ends or decode is sent during the wait gets the local out-of-turn refusal.
 #[tokio::test(start_paused = true)]
 async fn a_decode_calls_answer_that_cannot_be_taken_is_given_back() {
     let mut peer = Peer::speaking(2, 2);
@@ -822,7 +797,6 @@ async fn a_decode_calls_answer_that_cannot_be_taken_is_given_back() {
     let (host, request) = (&pair.host, again(&pair));
     let mut placement = chosen(&pair, &mut peer, &request).await;
     let ask = placement.decode_asked(&host.objects, &request, WAIT);
-    // Both sides' leases are no answer of a decode call.
     let told = pairs_of(&[pair.rows(0)]);
     let (_, asked) = host.answered(&mut peer, ask, told, None).await;
     let late = released_decode(Reason::LateDecision);
@@ -870,7 +844,6 @@ async fn a_decode_calls_answer_that_cannot_be_taken_is_given_back() {
     );
 }
 
-/// Only the decode side can ask again. Taking a decode frees the prefill end before dispatch.
 #[tokio::test(start_paused = true)]
 async fn a_pairs_decode_side_asks_its_decode_in_two_halves() {
     fn crosses_threads<T: Send>(value: T) -> T {
@@ -932,7 +905,6 @@ async fn a_pairs_decode_side_asks_its_decode_in_two_halves() {
     assert_eq!(report(&mut peer).await, given_back);
 }
 
-/// Only a pick returned in turn carries `GivenUp`. An out-of-turn refusal already names its cause.
 #[tokio::test(start_paused = true)]
 async fn every_other_answer_of_a_decode_call_says_no_word() {
     let busy = || Answer::Busy(proto::Busy::default());
@@ -942,7 +914,6 @@ async fn every_other_answer_of_a_decode_call_says_no_word() {
             ..proto::Decision::default()
         })
     };
-    // Check the chosen state separately because several paths return `NoWorkers`.
     let roads = [
         ("a decode taken", Ok(()), false),
         ("no frame left", Err(Unplaced::NoWorkers), true),
@@ -1001,7 +972,6 @@ async fn every_other_answer_of_a_decode_call_says_no_word() {
     }
 }
 
-/// Without a second call, the prefill end waits until the send books the chosen decode.
 #[tokio::test(start_paused = true)]
 async fn the_sides_of_a_later_decode_hold_the_prefills_end_for_the_decodes_send() {
     let mut peer = Peer::speaking(1, 2);
@@ -1046,7 +1016,6 @@ async fn the_sides_of_a_later_decode_hold_the_prefills_end_for_the_decodes_send(
     assert!(silent(&mut peer));
 }
 
-/// After giving up decode, its silent send still releases a pending prefill end.
 #[tokio::test(start_paused = true)]
 async fn a_side_its_call_gave_up_holds_its_prefills_end_to_its_send_alone() {
     for sent_first in [false, true] {

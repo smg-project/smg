@@ -21,8 +21,6 @@ use crate::{
     observability::logging::test_support::{test_subscriber, ResponseLines},
 };
 
-/// A permit that records its release and refuses the first frame when
-/// told to.
 struct TestPermit {
     released: Arc<Mutex<bool>>,
     lets_first_frame_pass: bool,
@@ -40,9 +38,6 @@ impl Drop for TestPermit {
     }
 }
 
-/// The server's edge over `/stream`, which hands out `body` once as an
-/// SSE response with a permit: the admission and keep-alive layers inside,
-/// the request span and the metrics layer outside, in the server's order.
 fn app(body: Body, permit: TestPermit, tracker: Arc<InFlightRequestTracker>) -> Router {
     let slot = Arc::new(Mutex::new(Some((body, permit))));
     Router::new()
@@ -107,8 +102,6 @@ async fn every_duty_ends_with_the_body() {
     assert_eq!(response.status(), StatusCode::OK);
     let mut body = response.into_body();
 
-    // The handler has answered, the body is open: in flight, the permit
-    // held, the access log at its response line.
     assert_eq!(tracker.len(), 1);
     assert!(!*released.lock().expect("released"));
     tx.send(Ok(Bytes::from_static(b"data: x\n\n")))
@@ -122,7 +115,6 @@ async fn every_duty_ends_with_the_body() {
     assert_eq!(tracker.len(), 1);
     assert!(!*released.lock().expect("released"));
 
-    // Silence: the keep-alive comment comes through the one wrapper.
     let next = tokio::time::timeout(Duration::from_secs(16), body.frame())
         .await
         .expect("a keep-alive within the interval")
@@ -133,7 +125,6 @@ async fn every_duty_ends_with_the_body() {
         Some(&b": ping\n\n"[..])
     );
 
-    // The end of the stream: everything goes, the response is complete.
     drop(tx);
     assert!(body.frame().await.is_none());
     assert_eq!(tracker.len(), 0);
@@ -216,9 +207,6 @@ async fn an_already_complete_body_is_finished_at_the_edge() {
     drop(response);
 }
 
-/// A stack with no metrics layer outside takes no duties: the span ends
-/// with the response head, without a client-close line for a stream
-/// nobody cut.
 #[tokio::test]
 async fn duties_nobody_took_keep_the_access_log_quiet() {
     let sink = ResponseLines::default();
@@ -252,10 +240,6 @@ async fn duties_nobody_took_keep_the_access_log_quiet() {
     drop(body);
 }
 
-/// The producer's word and the duties share the response's one cell,
-/// whichever reached the response first: the duties come out at the
-/// edge with the word's cell, and the word the body tells is the word
-/// the edge reads.
 #[test]
 fn the_producers_word_and_the_duties_share_one_cell() {
     for duty_first in [true, false] {
@@ -278,8 +262,6 @@ fn the_producers_word_and_the_duties_share_one_cell() {
     }
 }
 
-/// A response whose producer gave no word hands the edge its duties
-/// alone: nothing to read at the body's end.
 #[test]
 fn a_response_without_a_producers_word_hands_the_edge_no_cell() {
     let mut response = Response::new(Body::empty());

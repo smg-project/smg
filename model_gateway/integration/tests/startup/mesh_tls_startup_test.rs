@@ -1,6 +1,3 @@
-//! Separate processes exercise each gateway's own rustls provider setup. The provider is
-//! process-wide and the test binary installs none. `/health` can answer even if the mesh fails.
-//! The worker replication tests use a plain mesh because replication is independent of TLS.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
 use std::{
@@ -26,22 +23,18 @@ use crate::{
 };
 
 const IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
-/// Per connect, read or write so a stalled peer fails the probe.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 const MESH_TIMEOUT: Duration = Duration::from_secs(30);
 const SPAWN_ATTEMPTS: usize = 3;
-/// Allow for the 3 s broadcast timeout per peer and for the peer to log `Leaving`.
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mesh {
-    /// The listener requires a peer certificate from the mesh CA.
     Mtls,
     Plain,
 }
 
-/// Drop tries to stop and reap the process even if an assertion fails.
 struct Gateway {
     name: &'static str,
     child: Child,
@@ -68,10 +61,7 @@ impl Gateway {
             || (log.contains("Mesh server failed") && connect(self.mesh_port).is_ok())
     }
 
-    /// After `/health`, look for an mTLS handshake with `probe` or a plain TCP connection.
-    /// A mesh failure may surface about a second after the listener task starts.
-    /// `Some` explains a failed health check. Even on `None`, callers must check
-    /// `lost_a_port` and verify the mesh because the mesh wait can fail or time out.
+    /// `None` is not success: callers check `lost_a_port` and the mesh, whose wait may fail.
     fn start_up(
         &mut self,
         certs: &TestCertificates,
@@ -111,7 +101,6 @@ impl Drop for Gateway {
     }
 }
 
-/// Pass HTTP, mesh and metrics ports in that order. `peers` lists mesh ports in join order.
 /// Skip the drain settle time so the peer can observe API removals within `MESH_TIMEOUT`.
 fn spawn_gateway(
     name: &'static str,
@@ -165,8 +154,6 @@ fn spawn_gateway(
     }
 }
 
-/// Supply unserved ports in `peers_before_a` to test joining A through a later entry.
-/// If either gateway appears to have lost a port, retry both within `SPAWN_ATTEMPTS` picks.
 fn spawn_pair(
     certs: &TestCertificates,
     probe: &(PathBuf, PathBuf),
@@ -233,7 +220,6 @@ fn http_get(port: u16, path: &str) -> Option<String> {
     http_request(port, "GET", path, None)
 }
 
-/// Supply JSON if sending a body. The raw response includes headers. I/O errors yield `None`.
 fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<String> {
     let mut stream = connect(port).ok()?;
     let body = body.unwrap_or_default();
@@ -264,7 +250,6 @@ struct ListedWorker {
     healthy: bool,
 }
 
-/// Treat `None` as a failed read. A wait may retry, but only a readable list can prove removal.
 fn workers_on(gateway: &Gateway) -> Option<Vec<ListedWorker>> {
     let response = http_get(gateway.http_port, "/workers")?;
     if !response.starts_with("HTTP/1.1 200") {
@@ -295,7 +280,6 @@ fn lists_no_worker_at(gateway: &Gateway, url: &str) -> bool {
     workers_on(gateway).is_some_and(|workers| workers.iter().all(|worker| worker.url != url))
 }
 
-/// A dedicated runtime lets the worker outlive both gateways in these synchronous tests.
 struct MockHttpWorker {
     runtime: tokio::runtime::Runtime,
     worker: MockWorker,
@@ -303,8 +287,8 @@ struct MockHttpWorker {
 }
 
 impl MockHttpWorker {
-    /// Binding picks a port. Hold `serial` here and release it before `spawn_pair`
-    /// because the lock is not reentrant.
+    /// Binding picks a port, so callers hold `serial` around this and release it before
+    /// `spawn_pair`, which takes it again: the lock is not reentrant.
     fn start() -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -342,7 +326,6 @@ fn healthy(gateway: &Gateway) -> bool {
     http_get(gateway.http_port, "/health").is_some_and(|r| r.starts_with("HTTP/1.1 200"))
 }
 
-/// Only the accepting end counts the sync stream in `router_mesh_peer_connections`.
 fn peer_connected(gateway: &Gateway, peer: &str) -> bool {
     let label = format!("peer=\"{peer}\"");
     http_get(gateway.metrics_port, "/metrics").is_some_and(|metrics| {
@@ -354,8 +337,6 @@ fn peer_connected(gateway: &Gateway, peer: &str) -> bool {
     })
 }
 
-/// The accepting end waits for the first nonempty peer ID before counting the stream.
-/// Neither end may leave an empty peer label. `None` means the metrics read failed.
 fn nameless_peer_series(gateway: &Gateway) -> Option<Vec<String>> {
     let metrics = http_get(gateway.metrics_port, "/metrics")?;
     Some(
@@ -369,7 +350,6 @@ fn nameless_peer_series(gateway: &Gateway) -> Option<Vec<String>> {
     )
 }
 
-/// The gateway logs status changes, so the last transition gives its last reported view.
 fn status_on(gateway: &Gateway, member: &str) -> Option<String> {
     let log = gateway.log();
     let prefix = format!("Member {member} is ");
@@ -405,9 +385,7 @@ fn resume(gateway: &Gateway) {
 
 #[derive(Debug)]
 enum Handshake {
-    /// TLS version and ALPN selection, if any.
     Accepted(String),
-    /// OpenSSL's reason for the listener's TLS alert.
     Refused(String),
 }
 
@@ -421,8 +399,6 @@ fn alert_reason(error: &openssl::ssl::Error) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Trust the mesh CA and present `identity` when supplied. Only a TLS alert counts as
-/// refusal. Setup errors, stalls and closes without a verdict return `Err`.
 fn mesh_handshake(
     port: u16,
     certs: &TestCertificates,
@@ -553,7 +529,6 @@ fn mesh_with_mtls_forms_between_two_gateway_processes() {
         );
     }
 
-    // Either peer can prove formation, but both must answer to rule out empty peer labels.
     for gateway in [&a, &b] {
         let nameless = nameless_peer_series(gateway);
         assert!(
@@ -572,7 +547,6 @@ fn mesh_with_mtls_forms_between_two_gateway_processes() {
     }
 }
 
-/// On SIGTERM the gateway tries to send `Leaving` to live peers before it stops accepting.
 #[test]
 fn a_stopping_gateway_leaves_the_mesh() {
     let certs = TestCertificates::generate().expect("test certificates");
@@ -646,7 +620,6 @@ fn a_worker_registered_on_one_gateway_is_served_through_the_other() {
         logs(&[&a, &b])
     );
 
-    // The import is the only worker B has: a completion through B is its.
     let request =
         r#"{"model":"mock-model","messages":[{"role":"user","content":"hello"}],"max_tokens":8}"#;
     let mut answer = None;
@@ -678,7 +651,6 @@ fn a_worker_registered_on_one_gateway_is_served_through_the_other() {
     );
 }
 
-/// If A registers a new ID on restart, it must tombstone its old key when B sends it back.
 #[test]
 fn an_owner_back_from_a_crash_tombstones_the_keys_of_its_earlier_life_so_its_peer_follows_its_removal(
 ) {
@@ -719,7 +691,6 @@ fn an_owner_back_from_a_crash_tombstones_the_keys_of_its_earlier_life_so_its_pee
     // an unchanged member `Suspected` then `Down`, making the test depend on recovery.
     pause(&b);
     let a = {
-        // Keep other launches in this binary off A's ports until it rebinds them.
         let _serial = serial();
         drop(a);
         let mut a = spawn_gateway("nodea", &certs, ports, &[], Mesh::Plain, &[&engine.url]);
@@ -733,9 +704,8 @@ fn an_owner_back_from_a_crash_tombstones_the_keys_of_its_earlier_life_so_its_pee
         );
         a
     };
-    // A has no peer URL. Keep B paused until A registers so B cannot return the old key first.
-    // If the key arrives first, the startup upsert keeps the old ID. See the `worker_sync` test
-    // `a_key_back_before_the_new_life_registers_its_endpoint_is_claimed_under_its_id`.
+    // Keep B paused until A registers so B cannot return the old key first; if the key arrives
+    // first, the startup upsert keeps the old ID.
     let mut second_id = None;
     assert!(
         wait_until(STARTUP_TIMEOUT, || {
@@ -754,7 +724,6 @@ fn an_owner_back_from_a_crash_tombstones_the_keys_of_its_earlier_life_so_its_pee
     );
     resume(&b);
 
-    // B must rebind its import to the new ID so A's later removal reaches it.
     assert!(
         wait_until(MESH_TIMEOUT, || healthy_worker_id(&b, &engine.url)
             .as_deref()
@@ -788,7 +757,6 @@ fn an_owner_back_from_a_crash_tombstones_the_keys_of_its_earlier_life_so_its_pee
     );
 }
 
-/// Mesh TLS flags check file metadata. Preparation must reject bad material before HTTP binds.
 #[test]
 fn unusable_mesh_tls_material_refuses_the_start() {
     let _serial = serial();
@@ -807,7 +775,6 @@ fn unusable_mesh_tls_material_refuses_the_start() {
             [ca.clone(), path(&garbage), path(&key)],
         ),
         ("key-is-the-certificate", [ca, path(&cert), path(&cert)]),
-        // The client certificate verifier needs a CA certificate.
         (
             "ca-without-a-certificate",
             [path(&empty_ca), path(&cert), path(&key)],
@@ -874,13 +841,11 @@ fn unusable_mesh_tls_material_refuses_the_start() {
     }
 }
 
-/// Without a live peer, try join URLs in turn with per-entry backoff. One live entry suffices.
 #[test]
 fn a_gateway_joins_through_its_second_peer_url_when_the_first_is_dead() {
     let certs = TestCertificates::generate().expect("test certificates");
     let probe = certs.node_identity("probe").expect("probe identity");
-    // Reserve under `serial` to avoid taking another launch's port. Keep it bound without
-    // listening so even our gateways cannot reuse it.
+    // Keep it held so even our gateways cannot reuse it.
     let dead = {
         let _serial = serial();
         RefusedAddress::reserve()
@@ -897,7 +862,6 @@ fn a_gateway_joins_through_its_second_peer_url_when_the_first_is_dead() {
     );
 }
 
-/// With mesh enabled, every `--mesh-peer-urls` entry must parse as a socket address.
 #[test]
 fn a_bad_entry_of_the_peer_urls_refuses_the_start_in_any_position() {
     let _serial = serial();

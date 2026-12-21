@@ -1,25 +1,5 @@
-//! The forced call: the arguments alone, the call named by the request.
-//!
-//! Under the JSON-schema constraint the gateway builds for a forced function (`tool_choice`
-//! naming one function takes that function's `parameters` as the schema), the output is the
-//! arguments value alone. The table ([`formats::forced`]) has one arguments state, which the
-//! output starts in, and no marker: this assembler sees every byte, and the stream's end closes
-//! the call. The variant [`Format::with_forced_call`](crate::Format::with_forced_call) makes of a
-//! model's table also enters the assembler after the thought and keeps the table's markers. A
-//! marker moves the reader only before the value's first byte; from that byte to the value's
-//! last, every marker is the value's text, one the table ignores included.
-//!
-//! The value reads through [`Arguments`]: the whitespace before it is dropped; its bytes are
-//! fragments, a JSON prefix until a `Malformed { InvalidArguments }` event of no bytes says where
-//! they stopped being one, and the model's own from there to the end of the stream. The value's
-//! first byte starts the call, named by the function the request forces ([`Declared::forced`])
-//! and with no source byte of its own. The call ends where the value is whole, or with the
-//! stream. Bytes after a whole value are not taken: the engine reports them as text after the
-//! object. Without a forced function (which the gateway never asks for) every byte comes back as
-//! `Malformed { NoForcedFunction }`.
-//!
-//! [`formats::forced`]: crate::formats::forced()
-//! [`Declared::forced`]: crate::Declared::forced
+//! The forced call: under the gateway's JSON-schema constraint the output is the arguments value
+//! alone, with no call marker; the value's end, or the stream's, closes the call.
 
 use crate::{
     event::{CallEnd, Event, Events, MalformedReason, Text},
@@ -36,11 +16,8 @@ pub struct Assembler {
     index: u32,
     id: String,
     arguments: Arguments,
-    /// `ToolCallStart` was pushed.
     started: bool,
-    /// `ToolCallEnd` was pushed.
     ended: bool,
-    /// No function was forced: every byte is reported.
     unnamed: bool,
 }
 
@@ -96,8 +73,8 @@ impl Assembler {
         taken
     }
 
-    /// The stream ended: a value still open ends with what arrived, whole when a number or a
-    /// word the bytes end on completes it.
+    /// The stream ended: a value still open ends with what arrived, whole when a number or a word
+    /// the bytes end on completes it.
     pub fn finish(mut self, out: &mut Events) {
         if self.started && !self.ended {
             self.arguments.finish(out);
@@ -115,7 +92,6 @@ impl Assembler {
     }
 }
 
-/// Bytes with no forced function to name a call for them: reported, not read.
 fn unnamed(bytes: &str, out: &mut Events) {
     out.push(Event::Malformed {
         text: Text::uncounted(bytes.to_owned()),
@@ -128,9 +104,8 @@ impl crate::engine::CallAssembler for Assembler {
         self.feed(text, declared, out)
     }
 
-    /// A terminal with a row out of the state leaves it only before the value's first byte (a
-    /// table that reads a thought first has the thought's opener there). Once the value began,
-    /// every terminal is its text, as a JSON string may hold any, or text after it.
+    /// A terminal leaves the state only before the value's first byte; once the value began, every
+    /// terminal is its text, as a JSON string may hold any, or text after it.
     fn closes(&mut self, _terminal: &str) -> bool {
         !self.started && !self.unnamed
     }
@@ -141,10 +116,8 @@ impl crate::engine::CallAssembler for Assembler {
         self.started && !self.ended
     }
 
-    /// The call has no delimiter, so the output's end is its end where the value is whole there:
-    /// a number or a literal the bytes end on. A literal is whole at a cut too, since no byte
-    /// continues it; a number is whole only at the model's own stop, since a cut may have taken
-    /// its next digit. A value the end finds unfinished is a call left open.
+    /// A literal is whole at a cut since no byte continues it; a number is whole only at the
+    /// model's own stop, since a cut may have taken its next digit.
     fn ends_with_the_output(&self, cut: bool, _declared: &Declared) -> bool {
         self.started
             && !self.ended
@@ -153,8 +126,6 @@ impl crate::engine::CallAssembler for Assembler {
     }
 
     fn close(self: Box<Self>, _terminal: &str, out: &mut Events) -> bool {
-        // No terminal closes the call; the end of the stream does. A terminal that leaves the
-        // state before the value began (see `closes`) finds nothing to end.
         (*self).finish(out);
         false
     }

@@ -1,7 +1,3 @@
-//! Tokenize and detokenize share the model routes' public error envelope. A failed tokenizer
-//! lookup returns `404 model_not_found`. Management routes use the same control plane envelope
-//! as worker routes (`{"error", "code"}`).
-
 use std::sync::Arc;
 
 use axum::{
@@ -32,8 +28,6 @@ use crate::{
     workflow::{note_tokenizer_removed, Job, TokenizerConfigRequest},
 };
 
-/// Try the supplied name or ID before resolving aliases as serving routes do. Only an empty
-/// model or `UNKNOWN_MODEL_ID` can fall back to the first available tokenizer.
 fn get_tokenizer(
     workers: &WorkerRegistry,
     registry: &TokenizerRegistry,
@@ -78,9 +72,7 @@ fn get_tokenizer(
     }
 }
 
-// Tokenize and detokenize share the same placement rule. Apply one `InPlaceBudget` per batch.
-
-/// Handle POST /v1/tokenize
+/// Handle POST /v1/tokenize.
 pub async fn tokenize(context: &Arc<AppContext>, request: TokenizeRequest) -> Response {
     debug!("Tokenize request for model: {}", request.model);
 
@@ -147,7 +139,7 @@ pub async fn tokenize(context: &Arc<AppContext>, request: TokenizeRequest) -> Re
     .into_response()
 }
 
-/// Handle POST /v1/detokenize
+/// Handle POST /v1/detokenize.
 pub async fn detokenize(context: &Arc<AppContext>, request: DetokenizeRequest) -> Response {
     debug!("Detokenize request for model: {}", request.model);
 
@@ -199,8 +191,6 @@ pub async fn detokenize(context: &Arc<AppContext>, request: DetokenizeRequest) -
 
     Json(DetokenizeResponse { text }).into_response()
 }
-
-// Info, status and removal try loaded tokenizers by ID, then by name for compatibility.
 
 /// Handle POST /v1/tokenizers - async version using job queue
 pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerRequest) -> Response {
@@ -284,7 +274,7 @@ pub async fn add_tokenizer(context: &Arc<AppContext>, request: AddTokenizerReque
     }
 }
 
-/// Handle GET /v1/tokenizers
+/// Handle GET /v1/tokenizers.
 pub async fn list_tokenizers(registry: &Arc<TokenizerRegistry>) -> Response {
     debug!("List tokenizers request");
 
@@ -302,7 +292,7 @@ pub async fn list_tokenizers(registry: &Arc<TokenizerRegistry>) -> Response {
     Json(ListTokenizersResponse { tokenizers }).into_response()
 }
 
-/// Handle DELETE /v1/tokenizers/{tokenizer_id}
+/// Handle DELETE /v1/tokenizers/{tokenizer_id}.
 pub async fn remove_tokenizer(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
     let removed = context
         .tokenizer_registry
@@ -343,7 +333,7 @@ fn tokenizer_not_found(tokenizer_id: &str) -> Response {
     )
 }
 
-/// Handle GET /v1/tokenizers/{tokenizer_id}
+/// Handle GET /v1/tokenizers/{tokenizer_id}.
 pub async fn get_tokenizer_info(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
     debug!("Get tokenizer info for '{}'", tokenizer_id);
 
@@ -366,7 +356,7 @@ pub async fn get_tokenizer_info(context: &Arc<AppContext>, tokenizer_id: &str) -
     }
 }
 
-/// Handle GET /v1/tokenizers/{tokenizer_id}/status
+/// Handle GET /v1/tokenizers/{tokenizer_id}/status.
 pub async fn get_tokenizer_status(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
     debug!("Get tokenizer status for '{}'", tokenizer_id);
 

@@ -1,8 +1,3 @@
-//! A single request counts as a send from dispatch to a picked target until completion or release.
-//! A dispatch naming no such target marks the lease dispatched but reports no send. Neither release
-//! nor completion may subtract another request's send on that worker, even when completion
-//! carries the lease's own target.
-
 use super::*;
 use crate::service::controller::hello_pages::{
     release_held, release_unlisted,
@@ -46,7 +41,6 @@ fn a_send_leaves_the_load_limit_at_its_leases_end() {
     assert_eq!(swept(store), (vec![0.0], 0), "the upkeep reads the end");
 }
 
-/// Completion and upkeep suffice here without an intervening report.
 #[test]
 fn a_held_request_passes_at_the_end_of_the_request_ahead() {
     let bed = holding();
@@ -65,7 +59,6 @@ fn a_held_request_passes_at_the_end_of_the_request_ahead() {
     assert!(turned.pick().is_some(), "its turn came: {turned:?}");
 }
 
-/// Dropping a gateway past its grace expires its leases. No completion follows those releases.
 #[test]
 fn a_gateway_that_is_let_go_ends_the_sends_of_its_dispatched_leases() {
     let bed = holding();
@@ -80,7 +73,6 @@ fn a_gateway_that_is_let_go_ends_the_sends_of_its_dispatched_leases() {
     assert_eq!(swept(store), (vec![0.0], 0), "and both sends the line");
 }
 
-/// A load limit books the request until its dispatch, so the counts take no single at its issue.
 #[test]
 fn a_single_under_a_load_limit_is_counted_at_its_dispatch_and_not_at_its_issue() {
     let bed = holding();
@@ -100,8 +92,6 @@ fn a_single_under_a_load_limit_is_counted_at_its_dispatch_and_not_at_its_issue()
     assert_eq!(swept(store), (vec![1.0], 0), "sent at its dispatch");
 }
 
-/// A report-only load limit still sets `ends_sends()`, so counting a single at its issue would
-/// leave an un-ended credit behind a release that a later `sent.requests` limit inherits as live.
 #[test]
 fn a_report_only_load_limit_counts_a_single_at_its_dispatch_and_leaves_no_credit_behind_a_release()
 {
@@ -156,8 +146,6 @@ fn a_report_only_load_limit_counts_a_single_at_its_dispatch_and_leaves_no_credit
     );
 }
 
-/// A rate-limit-only admission states no load limit (`!ends_sends()`), so singles stay counted at
-/// their issue and a dispatch to target 0 adds nothing.
 #[test]
 fn a_rate_limit_only_admission_still_counts_a_single_at_its_issue() {
     let mut document = PolicySpec::preset("least_load").expect("a preset");
@@ -200,7 +188,6 @@ fn a_rate_limit_only_admission_still_counts_a_single_at_its_issue() {
     assert_eq!(sent_on(lease.booked), 1, "dispatch adds nothing");
 }
 
-/// Reloading to a first load limit between decision and filing defers single counting to dispatch.
 #[test]
 fn a_superseded_single_decided_before_a_load_limit_reload_defers_counting_to_dispatch() {
     let mut first = PolicySpec::preset("least_load").expect("a preset");
@@ -307,7 +294,6 @@ fn a_superseded_single_decided_before_a_load_limit_reload_defers_counting_to_dis
     );
 }
 
-/// A superseded single under a timed count (`sent_ttl_ms`) also defers counting behind a reload.
 #[test]
 fn a_superseded_single_behind_a_timed_load_limit_reload_leaves_no_issue_credit() {
     let mut first = PolicySpec::preset("least_load").expect("a preset");
@@ -358,7 +344,6 @@ fn a_superseded_single_behind_a_timed_load_limit_reload_leaves_no_issue_credit()
     );
 }
 
-/// A `single_issued` call that races past `ends_from`'s sweep records its send born ended.
 #[test]
 fn a_late_single_issued_call_behind_a_load_limit_sweep_records_born_ended() {
     let mut first = PolicySpec::preset("least_load").expect("a preset");
@@ -368,7 +353,6 @@ fn a_late_single_issued_call_behind_a_load_limit_sweep_records_born_ended() {
     let (store, objects) = (&bed.0, &bed.1);
     let hand = open(store, GATEWAY);
 
-    // Seed one worker's credit row ahead of the reload; keep a second worker's row absent.
     let seeded = filed(&bed, 1, 1)
         .expect("the store files the lease")
         .expect("a pick");
@@ -504,7 +488,6 @@ fn an_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
     assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
 }
 
-/// The controller releases dispatched single leases missing from the current `Hello` pages.
 #[test]
 fn a_hello_that_lists_no_such_lease_ends_its_send() {
     let bed = holding();
@@ -543,7 +526,6 @@ fn an_end_under_a_gateways_own_id_moves_no_load_limit() {
     assert_eq!(swept(store), (vec![1.0], 0), "and its send on the line");
 }
 
-/// `OTHER` queues behind both of `GATEWAY`'s tickets.
 fn behind_two_held(bed: &Bed, hand: &Hand) -> ([u64; 2], u64) {
     in_flight(bed, hand, 1);
     in_flight(bed, hand, 2);
@@ -574,7 +556,6 @@ fn a_gateway_that_starts_again_leaves_no_ticket_ahead_of_anothers() {
     assert_eq!(booked_on(store), (vec![1.0], 1), "one part on the pick");
 }
 
-/// A replaced session must stop cleanup because its successor may hold those leases and tickets.
 #[test]
 fn a_replaced_sessions_hello_drops_no_ticket() {
     let bed = holding();
@@ -592,4 +573,97 @@ fn a_replaced_sessions_hello_drops_no_ticket() {
         again(5, OTHER, theirs),
     ];
     assert_eq!(waits, [own[0], own[1], theirs], "each ticket waits on");
+}
+
+/// An empty `Hello` drops the ticket as `client` ahead of `Expired`; a future fix turns this.
+#[test]
+fn a_wait_that_ran_out_reads_client_where_the_hello_ahead_of_its_release_holds_nothing() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    in_flight(&bed, &hand, 1);
+    in_flight(&bed, &hand, 2);
+    let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+
+    release_held(store, &hand, || false);
+    let expired = proto::Released {
+        what: Some(What::Ticket(ticket)),
+        reason: Reason::Expired.into(),
+        side: proto::Side::Unspecified.into(),
+    };
+    lifecycle::released(store, &hand, &expired).expect("the frame reads");
+    let counted = ["waited", "client"].map(|end| ended_as(store, end));
+    assert_eq!(counted, [0, 1], "(waited, client)");
+}
+
+#[test]
+fn a_ticket_filed_under_an_unbooked_dispatches_late_mark_has_its_turn_behind_that_dispatch() {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 1;
+    let limits = serde_json::json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ]
+    });
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(holding_with(document, limits, StageRegistry::builtin()))
+        .expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed: &'static Bed = Box::leak(Box::new((store, objects)));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+
+    let first = filed(bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("first pick");
+    assert!(
+        store.get(GATEWAY, first.id).expect("filed").picked.booked(),
+        "first request is booked"
+    );
+
+    let mut unheld_frame = frame_of(2, None);
+    unheld_frame.facts.as_mut().expect("facts").priority = 0;
+    let unheld_req = Checked::new(unheld_frame).expect("frame");
+    let now = Instant::now();
+    let taken = taken_at(&unheld_req, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let unbooked = store
+        .deciding(|world| {
+            let (decision, booked) =
+                decide(store, world, objects, &taken, &mut frames, &loads, &own).expect("decides");
+            issue(store, world, objects, &taken, 1, &decision, booked)
+        })
+        .expect("files")
+        .expect("pick");
+    assert!(
+        !store
+            .get(GATEWAY, unbooked.id)
+            .expect("filed")
+            .picked
+            .booked(),
+        "unheld band lease booked nothing"
+    );
+
+    let ticket = late_mark(bed, 0, move || {
+        match asked(bed, (3, GATEWAY), None, false) {
+            Decision::Queue(queue) => Some(queue.ticket),
+            _ => None,
+        }
+    });
+    let frame = a_dispatched(unbooked.id.0);
+    lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+
+    let ticket = ticket.take().expect("the mark stood: request 3 was held");
+    assert_eq!(
+        put_out::turned(store, GATEWAY),
+        [ticket],
+        "the ticket has its turn behind the unbooked dispatch"
+    );
+    let placed = asked(bed, (3, GATEWAY), Some(ticket), false);
+    assert!(placed.pick().is_some(), "its turn came: {placed:?}");
 }

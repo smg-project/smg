@@ -1,5 +1,3 @@
-//! The measurement for the Numbers table.
-
 use std::sync::Arc;
 
 use smg_grand_central::engine::{Constraints, PoolFacts, Scratch};
@@ -27,11 +25,6 @@ fn cpu_ticks() -> u64 {
     thread_ticks_outside_and_inside_the_kernel().map_or(0, |(outside, inside)| outside + inside)
 }
 
-/// A measurement for the Numbers table, not a check: run in release with
-/// `--ignored measure --nocapture`. RSS per kept instance over 64 warmed
-/// threads (their stacks included), and the CPU of one deciding thread over
-/// 200,000 decisions at 64 candidates, read from the thread's own clock
-/// ticks.
 #[test]
 #[ignore = "a measurement for the Numbers table; run in release with --nocapture"]
 #[expect(
@@ -86,7 +79,6 @@ fn measure_rss_per_kept_instance_and_cpu_per_decision() {
         let wall = started.elapsed();
         let cpu_ms = (cpu_ticks() - ticks0) * 10;
         let per_decision_us = wall.as_secs_f64() * 1e6 / decisions as f64;
-        // CPU per decision times 10,000 per second, as a share of one core.
         let core_share = cpu_ms as f64 / decisions as f64 * 10_000.0 / 1_000.0 * 100.0;
         println!(
             "{name}: {decisions} decisions at 64 candidates: wall {per_decision_us:.2} us each, CPU {cpu_ms} ms in all = {core_share:.2}% of a core at 10,000 decisions/s"
@@ -98,7 +90,6 @@ fn measure_rss_per_kept_instance_and_cpu_per_decision() {
             stats.fuel_used as f64 / (wall.as_secs_f64() * 1e6)
         );
     }
-    // The epoch ticker with no call in flight: its CPU over two idle seconds.
     let idle = std::time::Duration::from_secs(2);
     let ticks0 = ticker_cpu_ticks();
     std::thread::sleep(idle);
@@ -110,8 +101,7 @@ fn measure_rss_per_kept_instance_and_cpu_per_decision() {
     );
 }
 
-/// The CPU ticks (user and system, at 100 per second) of the runtime's epoch
-/// ticker thread, from `/proc`.
+/// The CPU ticks (user and system, at 100 per second) of the runtime's epoch ticker thread.
 fn ticker_cpu_ticks() -> u64 {
     let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
         return 0;

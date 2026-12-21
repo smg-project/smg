@@ -1,18 +1,11 @@
-//! ZAYA1: the turn of Qwen 3.5 between call markers of its own. The thought stands between
-//! `<think>` and `</think>`, and each tool call is written in the tags `<function=NAME>` and
-//! `<parameter=KEY>`, each value on a line of its own, as
-//! [`qwen3()`](crate::formats::qwen3()) reads them under the tagged syntax; where Qwen writes
-//! `<tool_call>` and `</tool_call>` around a call, the family writes `<zyphra_tool_call>` and
-//! `</zyphra_tool_call>`, and Qwen's own markers are text to it.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! ZAYA1: Qwen 3.5's tagged calls between `<zyphra_tool_call>` and `</zyphra_tool_call>`; Qwen's
+//! own `<tool_call>` markers are text to it.
 
 use crate::{
     format::{CallSyntax, Format},
     tagged::{Placement, Spelling},
 };
 
-/// The ZAYA1 table.
 pub fn zaya() -> Format {
     super::qwen3::under_call_markers(
         "zaya",
@@ -61,14 +54,10 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// The turn as the template writes it, whole and at every cut in two: the thought, then the
-    /// call between the family's own markers, with its name and its arguments; the same call
-    /// between Qwen's markers is no call to this table.
     #[test]
     fn a_call_stands_between_the_familys_own_markers() {
         const BODY: &str =
             "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n";
-        // The output, then its thought and the number of its calls.
         let rows = [
             (
                 format!(

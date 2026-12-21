@@ -1,8 +1,3 @@
-//! Abort-safe reservation lifecycle: [`SharedReservationHandle`] is held
-//! by whoever owns a reservation, and [`ReservationAttachment`] rides in a
-//! streaming response's body (see `routers::common::stream::GuardedStream`) so an
-//! aborted/disconnected stream still releases it.
-
 use std::sync::{
     atomic::{AtomicU8, Ordering},
     Arc,
@@ -21,11 +16,8 @@ enum ReservationState {
     Abandoned = 3,
 }
 
-/// Shared handle to an in-flight reservation. Only the first of
-/// [`Self::settle_success`], [`Self::close_reserved_only`], or
-/// `Self::abandon_if_open` takes effect; later calls are no-ops, which
-/// makes `Drop`-triggered `abandon_if_open` safe even after an explicit
-/// settle/close.
+/// Only the first of settle_success, close_reserved_only or abandon_if_open takes effect; later
+/// calls are no-ops, so a Drop-triggered abandon after an explicit close is safe.
 pub struct SharedReservationHandle {
     state: AtomicU8,
     backend: Backend,
@@ -61,8 +53,8 @@ impl SharedReservationHandle {
         }
     }
 
-    /// Close without settlement (success-with-no-usage, or terminal
-    /// failure after admission) — keeps the reserved-input debit.
+    /// Close without settlement (success-with-no-usage, or terminal failure after admission) —
+    /// keeps the reserved-input debit.
     pub async fn close_reserved_only(&self) {
         if self.try_transition(ReservationState::Closed) {
             self.backend
@@ -71,9 +63,8 @@ impl SharedReservationHandle {
         }
     }
 
-    /// Abandon on drop/cancel/disconnect before an explicit close — keeps
-    /// the debit rather than refunding it (already-admitted budget
-    /// shouldn't be silently returned).
+    /// Abandon keeps the reserved debit rather than refunding it; already-admitted budget is not
+    /// returned.
     fn abandon_if_open(self: &Arc<Self>) {
         if self.try_transition(ReservationState::Abandoned) {
             let backend = self.backend.clone();
@@ -89,9 +80,8 @@ impl SharedReservationHandle {
     }
 }
 
-/// RAII guard: held by a streaming response's body (`routers::common::stream::GuardedStream`)
-/// so an aborted/disconnected stream still abandons an open reservation
-/// instead of leaking it as permanently reserved.
+/// Held by a streaming response's body so an aborted or disconnected stream still abandons an open
+/// reservation instead of leaking it.
 pub struct ReservationAttachment {
     handle: Arc<SharedReservationHandle>,
 }

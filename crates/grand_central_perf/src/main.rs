@@ -238,7 +238,6 @@ fn prepare_run(cmd: &RunCmd) -> Result<(Settings, Gates)> {
     memory_readable(Path::new("/proc/self/status"))?;
     let (counters, counters_note) = choose(cmd.counters, cmd.cores.as_deref())?;
     let gates = report::gates_of(cmd.gates.as_deref())?;
-    // A run that names no repeats takes its gate file's.
     let repeats = match cmd.repeats {
         Some(repeats) => usize::try_from(repeats).unwrap_or(usize::MAX),
         None => gates.repeats,
@@ -347,10 +346,7 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Run(cmd) => {
             let (settings, gates) = prepare_run(&cmd)?;
             let bars = cmd.bars.as_deref().map_or_else(Bars::builtin, Bars::load)?;
-            let growth = cmd
-                .growth
-                .as_deref()
-                .map_or_else(Growth::builtin, Growth::load)?;
+            let growth = Growth::load_for_run(cmd.growth.as_deref(), &settings.head.table)?;
             run_cells_loaded(&settings, &gates, &bars, &growth)
         }
         Cmd::Report(cmd) => run_report(&cmd),

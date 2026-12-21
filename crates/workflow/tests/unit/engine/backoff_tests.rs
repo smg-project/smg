@@ -1,7 +1,3 @@
-//! The exponential retry delays: a base of 100 ms and a cap of one second
-//! give intervals that grow by half up to the cap, and each delay lies within
-//! half of its interval either way.
-
 use std::ops::RangeInclusive;
 
 use rand::{rngs::StdRng, RngExt, SeedableRng};
@@ -21,7 +17,6 @@ impl WorkflowData for Data {
 const BASE: Duration = Duration::from_millis(100);
 const MAX: Duration = Duration::from_secs(1);
 
-/// The interval of each attempt: times 1.5 until it reaches the cap.
 const INTERVALS_NANOS: [u64; 8] = [
     100_000_000,
     150_000_000,

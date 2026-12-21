@@ -1,9 +1,3 @@
-//! Messages API endpoint pipeline stages
-//!
-//! These stages handle Messages API-specific preprocessing, request building,
-//! and response processing. Each stage is wired into a dedicated Messages
-//! pipeline.
-
 mod preparation;
 mod request_building;
 mod response_processing;

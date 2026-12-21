@@ -1,8 +1,4 @@
-//! A decode request of the SGLang wire's prepared-input road, recorded in
-//! front of a decode worker and replayed by a second one with no engine
-//! behind it: the line of the call is the one its replay looks up. A test
-//! binary of its own: the recorded answers stand in the store of the
-//! process, and the engine of this case answers before any is loaded.
+//! A test binary of its own: the recorded answers stand in the store of the process.
 
 use std::{sync::Arc, time::Duration};
 
@@ -19,8 +15,6 @@ use smg_grpc_client::{
 };
 use tokio::net::TcpListener;
 
-/// Serve `cfg` as a gRPC worker of the SGLang wire on a free port: its
-/// client and the port.
 async fn start(cfg: Config) -> anyhow::Result<(SglangSchedulerClient, u16)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -42,7 +36,6 @@ async fn start(cfg: Config) -> anyhow::Result<(SglangSchedulerClient, u16)> {
     Ok((client, port))
 }
 
-/// Drive `request` on `worker` to its end: the output ids it answers.
 async fn answered(
     worker: &SglangSchedulerClient,
     request: sg::GenerateRequest,
@@ -61,11 +54,6 @@ async fn answered(
     Ok(ids)
 }
 
-/// A gateway sends the decode side of the prepared-input road a request with
-/// its control, its input ids cleared and the layout its prefill side
-/// exported. A recorder in front of a decode worker files the call under the
-/// prompt ids of that layout, so a decode worker that replays the record
-/// file finds the line and answers what the engine did.
 #[tokio::test]
 async fn a_recorded_prepared_decode_replays_with_no_engine_behind_it() -> anyhow::Result<()> {
     let dir = tempfile::tempdir().context("temp dir")?;

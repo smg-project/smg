@@ -1,7 +1,3 @@
-//! With all rows kept, `passthrough` and `random` use the same seed stream in the same order as
-//! the whole pass. A pick of two then scores the same pair on both paths. At `DRAW_FROM` rows
-//! and above, the draw breaks ties later in the stream and can redraw past refusals, while the
-//! pass samples survivors. Below that size the first refusal ends the draw of two.
 //! For 26,000 picks over 13 equal rows, 220 is about five standard deviations (mean 2,000, σ ≈ 43).
 use super::*;
 
@@ -40,7 +36,6 @@ fn a_draw_hands_out_only_rows_the_whole_pass_keeps() {
             for (fleet, refused) in REFUSED.into_iter().enumerate() {
                 let pool = pool_of(rows, refused);
                 for seed in 0..40u64 {
-                    // The soft filter applies to drawn rows too.
                     let tried = [pool[(seed as usize * 7) % pool.len()].id];
                     let facts = RequestFacts {
                         tried: if seed % 3 == 0 { &tried } else { &[] },
@@ -72,16 +67,12 @@ fn a_draw_hands_out_only_rows_the_whole_pass_keeps() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
     Drew,
-    /// A draw was asked and a refused or tried row sent it to the pass.
     GaveUp,
     ReadWhole,
-    /// Every row the hard filters keep was overloaded or stalled: the pick lifted this veto.
     Lifted(LiftedVeto),
-    /// No row a hard filter keeps: the decision is the whole pass's shed.
     Shed,
 }
 
-/// Count a fallback only if the probe draws with every row ready and the tried list cleared.
 fn held_against_the_whole_pass(
     name: &str,
     engine: &Engine,
@@ -168,8 +159,6 @@ fn held_against_the_whole_pass(
     }
 }
 
-/// With no ready row, lift only overload if any row passes the other vetoes, else liveness
-/// too. Return `None` if no row passes the hard filters.
 fn lifted_tier(pool: &[Candidate]) -> Option<(LiftedVeto, Vec<u32>)> {
     let rows = |keeps: fn(Health) -> bool| -> Vec<u32> {
         pool.iter()
@@ -213,7 +202,6 @@ fn a_decision_gave_up_a_draw_only_where_one_was_asked() {
         ..Health::default()
     };
     type Fleet = fn(u32) -> Health;
-    // A preset, its rows, their health, the rows tried, the request's seed, the outcome.
     type Case = (&'static str, u32, Fleet, &'static [u32], u64, Held);
     let draw_from = DRAW_FROM as u32;
     let cases: [Case; 13] = [
@@ -228,7 +216,6 @@ fn a_decision_gave_up_a_draw_only_where_one_was_asked() {
             Held::ReadWhole,
         ),
         ("power_of_two", draw_from, ready, &[], 3, Held::Drew),
-        // A rotation does not draw for a retry.
         ("round_robin", draw_from, ready, &[0], 3, Held::ReadWhole),
         // Every draw of this seed lands on a tried row.
         ("random", draw_from, ready, &[2, 4, 6], 1819, Held::GaveUp),
@@ -300,7 +287,6 @@ fn a_pool_under_the_draws_size_is_read_whole() {
     }
 }
 
-/// The lower floor for on-demand records requires every profile in the spec to draw two.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_pick_of_two_draws_over_a_small_pool_before_its_records_are_written() {
@@ -330,7 +316,6 @@ fn a_pick_of_two_draws_over_a_small_pool_before_its_records_are_written() {
     let (mut same, mut gave_up) = (0u32, 0u32);
     for name in PAIRS {
         let engine = preset(name);
-        // Below `DRAW_FROM`, prewritten rows force a whole pass for these pickers.
         let both = |facts: &RequestFacts<'_>, pool: &[Candidate]| {
             let want = drawn(&engine, facts, pool);
             let draw = engine.drawn_for(facts, &shared, pool.len());
@@ -407,7 +392,6 @@ fn a_pick_of_two_draws_over_a_small_pool_before_its_records_are_written() {
 
 #[test]
 fn a_profile_with_a_stage_that_is_not_row_wise_never_draws() {
-    /// Like plugin filters, `Whole` does not opt into row-wise evaluation.
     #[derive(Debug)]
     struct Whole;
     impl Filter for Whole {
@@ -419,7 +403,6 @@ fn a_profile_with_a_stage_that_is_not_row_wise_never_draws() {
             true
         }
     }
-    // Like a plugin scorer, `Handed` does not opt into scoring a drawn subset.
     let engine = Engine::new(
         vec![Profile {
             name: "two".into(),
@@ -438,7 +421,6 @@ fn a_profile_with_a_stage_that_is_not_row_wise_never_draws() {
     let trace = *drawn(&engine, &request(1), &pool).trace();
     assert!(!trace.drew_first());
     assert_eq!(trace.survivors.get(), Some(64));
-    // `least_load` compares every survivor.
     let trace = *drawn(&preset("least_load"), &request(1), &pool).trace();
     assert!(!trace.drew_first());
     let engine = Engine::new(
@@ -471,7 +453,6 @@ fn two_by_requests() -> Engine {
     Engine::new(vec![profile], vec![single_binding()], 1, Needs::default())
 }
 
-/// `least-requests` normalizes row counts over the two rows left after the pass narrows.
 #[test]
 fn a_pick_of_two_over_least_requests_draws_the_whole_passs_two_rows() {
     let engine = two_by_requests();
@@ -644,7 +625,6 @@ fn a_picker_that_reads_no_score_draws_beside_least_requests_as_the_pass_picks() 
     }
 }
 
-/// `prefix_hash` alone uses `least-requests` (unsampled `best`). No preset uses `fewest-sessions`.
 #[test]
 fn every_preset_draws_first_or_not_as_listed() {
     const DRAWS: [(&str, bool); 11] = [
@@ -673,7 +653,6 @@ fn every_preset_draws_first_or_not_as_listed() {
     assert_eq!(said, DRAWS);
 }
 
-/// Beyond twice the sample size, scoring just drawn and named rows can miss the overall minimum.
 #[test]
 fn a_sampled_best_draws_under_the_least_requests_stage() {
     let engine = Engine::new(
@@ -732,7 +711,6 @@ fn a_sampled_best_draws_under_the_least_requests_stage() {
 
 #[test]
 fn the_drawing_pickers_keep_their_law_over_the_rows_the_pass_keeps() {
-    // With loads tied, each survivor should lead equally often under either picker.
     let pool: Vec<Candidate> = pool_of(16, |i| [3, 7, 11].contains(&i))
         .into_iter()
         .map(|c| Candidate { in_flight: 0, ..c })
@@ -778,7 +756,6 @@ fn the_drawing_pickers_keep_their_law_over_the_rows_the_pass_keeps() {
 
 #[test]
 fn an_encode_item_never_draws() {
-    // The full pass enforces encoder compatibility even for a picker that can draw.
     let engine = PolicySpec::epd_presets("passthrough", "least_load", "least_load")
         .expect("the presets")
         .validate()
@@ -808,8 +785,6 @@ fn a_drawn_decision_replays_from_its_seed_and_a_widened_one_too() {
         }
     }
 }
-
-// ---- a draw the rows a host named join
 
 fn holding(row: u32, overlap_blocks: u32) -> crate::engine::AffinityHolder {
     crate::engine::AffinityHolder {
@@ -856,9 +831,6 @@ fn sampled_under(bindings: Vec<Binding>) -> Engine {
     )
 }
 
-// ---- a scorer that weighs every holder
-
-/// Records the last rows scored so tests can check which holders reached the scorer.
 #[derive(Debug)]
 struct Weighs {
     every: bool,
@@ -926,7 +898,6 @@ fn weighing(
     (engine, handed)
 }
 
-/// If either list exceeds the sample, weighing every holder costs less per holder on the full pass.
 #[test]
 fn a_scorer_that_weighs_every_holder_is_handed_each_one_on_either_road() {
     let sampled = || -> Box<dyn Picker> { Box::new(pickers::SampledBest::new(4)) };
@@ -972,7 +943,6 @@ fn a_scorer_that_weighs_every_holder_is_handed_each_one_on_either_road() {
     }
 }
 
-/// Without a sample, a plugin that sees rows rules out naming rows even to weigh every holder.
 #[test]
 fn the_cap_of_the_rows_named_is_said_in_one_order() {
     #[derive(Debug)]
@@ -1017,7 +987,6 @@ fn the_cap_of_the_rows_named_is_said_in_one_order() {
     assert_eq!(read(&capped), (4, 4));
 }
 
-/// Only sampled `best` joins named rows here. `random` needs a full pass to weigh every holder.
 #[test]
 fn a_scorer_that_weighs_every_holder_draws_under_no_picker_the_rows_named_do_not_join() {
     let pool = pool_of(64, |_| false);
@@ -1039,7 +1008,6 @@ fn a_scorer_that_weighs_every_holder_draws_under_no_picker_the_rows_named_do_not
     }
 }
 
-/// At temperature 1, the shallow group's weight is 8 or 9 times exp(-1) against 8 for deep matches.
 #[test]
 fn under_a_temperature_a_sampled_decision_weighs_every_holder_on_either_road() {
     use crate::document::spec::{ScoreSpec, ScoreStage};
@@ -1090,7 +1058,6 @@ fn under_a_temperature_a_sampled_decision_weighs_every_holder_on_either_road() {
     }
 }
 
-/// The prediction (3 of 16 blocks) falls short without an accounting TTL, which counts any share.
 #[test]
 fn under_an_accounting_time_a_sampled_decision_leads_as_the_whole_pass_does() {
     use crate::document::spec::{ScoreSpec, ScoreStage};
@@ -1137,7 +1104,6 @@ fn under_an_accounting_time_a_sampled_decision_leads_as_the_whole_pass_does() {
     }
 }
 
-/// The engine sets the draw's mean. A host value could override the rows' mean on a whole pass.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "beside an empty column and no mean in flight")]
@@ -1156,7 +1122,6 @@ fn a_mean_in_flight_a_host_wrote_stops_a_debug_build() {
     panic!("a mean the host wrote answered {decision:?}");
 }
 
-/// Refusals spend sample attempts without using `DRAW_BOUND`. An empty sample falls back.
 #[test]
 fn a_sampled_draw_stands_under_a_filter_that_refuses_half_of_the_pool() {
     let engine = preset("cache_aware");
@@ -1173,7 +1138,6 @@ fn a_sampled_draw_stands_under_a_filter_that_refuses_half_of_the_pool() {
     assert!(got.pick().is_none());
 }
 
-/// Compare score bits even in untouched slots, which must keep their sentinel values.
 fn best_bits<const K: usize>(
     read: impl Fn(&[f32], &mut [(usize, f32); K]) -> usize,
     scores: &[f32],
@@ -1203,7 +1167,6 @@ fn a_row_at_a_time<const K: usize>(scores: &[f32], top: &mut [(usize, f32); K]) 
     kept.len()
 }
 
-/// Five slots cover ranked push alongside the trace's `TRACE_TOP`.
 #[test]
 fn the_pass_keeps_the_rows_a_read_of_one_row_at_a_time_keeps() {
     fn held<const K: usize>(scores: &[f32]) {
@@ -1216,6 +1179,7 @@ fn the_pass_keeps_the_rows_a_read_of_one_row_at_a_time_keeps() {
     fn held_at_every_count(scores: &[f32]) {
         held::<1>(scores);
         held::<TRACE_TOP>(scores);
+        // Five is `MAX_TARGETS + 1`, the slots of the ranked draw's `best_five`.
         held::<5>(scores);
     }
     let values = [
@@ -1244,7 +1208,6 @@ fn the_pass_keeps_the_rows_a_read_of_one_row_at_a_time_keeps() {
         } else {
             round % 41
         };
-        // Three values encourage long ties. Other lists can draw NaN only on even rounds.
         let among = if round % 3 == 0 {
             3
         } else {
@@ -1269,7 +1232,6 @@ fn the_pass_keeps_the_rows_a_read_of_one_row_at_a_time_keeps() {
     }
 }
 
-/// Check keys even below `KEYED_FROM` for ordered scores. NaNs require the pass.
 #[test]
 fn the_best_scores_of_a_draw_are_the_best_scores_of_a_pass() {
     fn held<const K: usize>(scores: &[f32]) {
@@ -1298,7 +1260,6 @@ fn the_best_scores_of_a_draw_are_the_best_scores_of_a_pass() {
         f32::INFINITY,
         f32::NAN,
     ];
-    // Negative scores exercise the key's inversion of every bit.
     let under = [
         -0.0f32,
         -1.0e-40,
@@ -1329,7 +1290,6 @@ fn the_best_scores_of_a_draw_are_the_best_scores_of_a_pass() {
     }
 }
 
-/// At the largest encodable length, the last row's key has zero place bits set.
 #[test]
 fn a_list_past_the_keys_places_is_read_as_the_pass_reads_it() {
     let last = 1usize << PLACE_BITS;
@@ -1366,7 +1326,6 @@ fn a_draws_trace_names_its_best_rows_as_a_passes_trace_does() {
     );
 }
 
-/// Exceeding twice the sample size does not waive the `DRAW_FROM` minimum.
 #[test]
 fn a_sample_under_eight_draws_from_sixteen_rows_on() {
     let engine = two_samples();

@@ -36,8 +36,6 @@ fn label_of(spec: &AppliedSpec, name: &str) -> &'static str {
     of(spec, &mut ProfileCollapses::default())[position_of(spec, name)]
 }
 
-/// Engines share each interned name within a process. Missing positions and decisions before
-/// profile selection get the empty label.
 #[test]
 fn a_profiles_label_is_read_by_its_position_in_the_document() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -58,8 +56,6 @@ fn a_profiles_label_is_read_by_its_position_in_the_document() {
     assert_eq!(none, ("", ""));
 }
 
-/// For a nonempty model id, a `preset:model` profile placing that model's single requests
-/// uses the preset's own string across models without taking a slot in the bounded profile table.
 #[test]
 fn a_labelled_models_profile_bears_its_policy() {
     let ((), interned) = with_profile_cap(16, || {
@@ -107,7 +103,6 @@ fn a_name_that_begins_with_no_preset_bears_its_name() {
     assert_eq!(label_of(&spec, "mine:m-a"), "mine:m-a");
 }
 
-/// The label belongs to the profile, so it also covers other models matched by the pattern.
 #[test]
 fn a_pattern_that_places_the_named_model_gives_its_policy_too() {
     let named = RoutingSettings::label_profile("least_load", "m-a");
@@ -122,7 +117,6 @@ fn a_pattern_that_places_the_named_model_gives_its_policy_too() {
     assert_eq!(label_of(&spec, &named), "least_load");
 }
 
-/// Settings never generate a labelled profile for an empty id, even if a binding matches it.
 #[test]
 fn a_name_that_ends_at_its_colon_bears_its_name() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -137,8 +131,6 @@ fn a_name_that_ends_at_its_colon_bears_its_name() {
     assert_eq!(label_of(&spec, "least_load:"), "least_load:");
 }
 
-/// Reloading specs with ever-new custom profile names keeps the profile intern table bounded,
-/// reuses entries when admitted names return, and leaves presets uncounted.
 #[test]
 fn reloading_distinct_profile_names_keeps_interned_names_bounded() {
     let spec_named = |name: &str, generation: u64| {
@@ -164,13 +156,11 @@ fn reloading_distinct_profile_names_keeps_interned_names_bounded() {
             };
             assert_eq!(engine.loaded().label_at(0), expected);
         }
-        // Returning admitted name reuses its interned allocation even at capacity.
         engine
             .apply(spec_named("reload_profile_1", 66))
             .expect("return admitted name");
         let returned = engine.loaded().label_at(0);
         assert!(ptr::eq(first, returned), "returning name reuses its entry");
-        // Built-in presets stay distinct even when the custom table is full.
         engine
             .apply(spec_named("cache_aware", 67))
             .expect("restore preset");
@@ -182,8 +172,6 @@ fn reloading_distinct_profile_names_keeps_interned_names_bounded() {
     );
 }
 
-/// Loading a spec with an override-enabled binding and multiple collapsing custom profiles
-/// emits one aggregated warning for the load instead of repeating warnings per override variant.
 #[test]
 fn override_variants_emit_one_aggregated_collapse_warning() {
     use crate::{

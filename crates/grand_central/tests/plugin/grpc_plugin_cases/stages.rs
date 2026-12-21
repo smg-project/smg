@@ -1,6 +1,3 @@
-//! What each binding asks, and the answer's validity rules: a decline and an
-//! invalid answer.
-
 #[cfg(feature = "wasm")]
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,7 +103,6 @@ fn a_scorer_alone_is_asked_for_scores_alone() {
     assert_eq!(plugin.stats().answered, 1);
 }
 
-// The best scores of the four rows are 1/2 and 1/3, followed by 1/4.
 const SCORES_WITH_BAND: Behaviour = Behaviour::ScoreBand(210);
 const BAND_ROUNDS: u64 = 64;
 
@@ -169,9 +165,6 @@ fn a_picker_alone_is_asked_at_the_pick_with_the_combined_scores() {
     let engine = single_engine(profile(&plugin, PICK));
     let mut candidates = pool(4);
     candidates[0].health.healthy = false;
-    // The scripted picker takes the surviving row with the LOWEST combined
-    // score: the most loaded healthy row, which the built-in picker (the
-    // highest score) would not choose.
     assert_eq!(lead(&decide(&engine, &candidates, 1)), Some(101));
     let seen = served.seen();
     assert_eq!(seen.frames.len(), 1);
@@ -219,8 +212,6 @@ fn a_pick_the_native_filters_dropped_since_the_open_is_no_fault() {
     served.behave(Behaviour::PickFirst);
     let runtime = runtime();
     let plugin = load(&runtime, &served, "early-picker");
-    // Asked at the open over the whole view (the scorer is bound): the
-    // plugin cannot know what the built-in filter drops meanwhile.
     let engine = single_engine(profile(&plugin, SCORE | PICK));
     let mut candidates = pool(4);
     candidates[0].health.healthy = false;
@@ -261,9 +252,6 @@ fn a_plugin_is_asked_for_the_stages_it_implements_alone() {
     assert_eq!(idle.frames(), 0, "nothing to ask: no frame");
 }
 
-/// A stage the profile binds and the plugin's ack leaves out takes its
-/// fallback on every decision, and no counter moves for it: the host says
-/// so once a bound set, which is what names the mismatch.
 #[test]
 fn a_stage_bound_and_not_implemented_says_so_once() {
     said();
@@ -284,8 +272,6 @@ fn a_stage_bound_and_not_implemented_says_so_once() {
         said_once[0]
     );
 
-    // An ack that implements no stage loads (the plugin may observe alone)
-    // and is named the same way.
     let idle = TestPlugin::serve();
     idle.script(|s| s.implements = 0);
     let plugin = load(&runtime, &idle, "observes-alone");
@@ -367,9 +353,6 @@ fn a_pair_asks_both_sides_at_once_on_one_stream() {
     );
 }
 
-/// The decision is the breaker's unit in this kind too. A plugin that
-/// answers outside the contract on both sides of a pair fails the decision
-/// once: both frames left at the opens, the second answer is not read.
 #[test]
 fn an_invalid_answer_fails_its_decision_once_on_a_pair() {
     let served = TestPlugin::serve();
@@ -391,16 +374,11 @@ fn an_invalid_answer_fails_its_decision_once_on_a_pair() {
         (1, 0),
         "one failure a decision: the other side's answer was not read"
     );
-    // The next such decision is the threshold's second failure.
     decide_pair(&plugin, &facts(10));
     let stats = plugin.stats();
     assert_eq!((stats.invalid, stats.breaker_opens), (2, 1));
 }
 
-/// A plugin asked for the pick alone on both sides of a pair, whose first
-/// pick is a row its frame showed as dropped: the decision is failed once
-/// and the other side's pick sends no frame, as an open after the failure
-/// sends none.
 #[test]
 fn a_pick_only_frame_is_not_sent_once_the_plugin_failed_its_decision() {
     let served = TestPlugin::serve();
@@ -421,7 +399,6 @@ fn a_pick_only_frame_is_not_sent_once_the_plugin_failed_its_decision() {
     for (i, c) in decodes.iter_mut().enumerate() {
         c.id = WorkerId(200 + i as u64);
     }
-    // A row the built-in filter drops on each side: each frame names it.
     prefills[0].health.healthy = false;
     decodes[0].health.healthy = false;
     let mut pool_facts = PoolFacts::default();
@@ -441,7 +418,6 @@ fn a_pick_only_frame_is_not_sent_once_the_plugin_failed_its_decision() {
     assert!(decision.pick().is_some(), "the fallbacks placed the pair");
     let stats = plugin.stats();
     assert_eq!((stats.invalid, stats.answered), (1, 0), "{stats:?}");
-    // A second frame, were it sent, is answered into nothing.
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(
         (served.frames(), plugin.stats().late_answers),
@@ -450,14 +426,6 @@ fn a_pick_only_frame_is_not_sent_once_the_plugin_failed_its_decision() {
     );
 }
 
-/// One decision over both kinds: a WebAssembly plugin filters and a remote
-/// plugin scores on both sides of a pair, their runtimes built over the same
-/// open decisions. The decision is seeded once and has one remainder: each
-/// remote frame carries what the WebAssembly plugin's constructors left of
-/// the budget by its open, less than the budget and less again on the second
-/// side. And the decision is one unit to each plugin: the WebAssembly filter
-/// traps and the remote scores are not numbers, one failure each, however
-/// many sides opened them.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_pair_decision_over_both_kinds_is_one_decision_to_every_plugin() {
@@ -535,8 +503,6 @@ fn a_pair_decision_over_both_kinds_is_one_decision_to_every_plugin() {
     );
 }
 
-/// A frame budget gone on arrival is one budget hit a decision, on a pair
-/// as on a single placement: the second side falls back without a count.
 #[test]
 fn a_gone_budget_fails_its_decision_once_on_a_pair() {
     let served = TestPlugin::serve();
@@ -561,9 +527,6 @@ fn a_gone_budget_fails_its_decision_once_on_a_pair() {
     assert_eq!(served.frames(), 0, "no frame left the host");
 }
 
-/// An opening is otherwise silent (the stages take their fallback): in
-/// this kind too it writes one line, with the plugin's own name, the rule
-/// and the cool-down.
 #[test]
 fn an_opening_writes_one_line_under_the_plugins_name() {
     said();
@@ -749,9 +712,6 @@ fn the_counters_an_answer_carries_are_added_by_declared_id() {
     );
 }
 
-/// An answer holds no more increments than the plugin declared counters:
-/// a longer list is outside the contract, one fault, and none of it is
-/// added.
 #[test]
 fn more_increments_than_declared_counters_is_one_fault() {
     let served = TestPlugin::serve();
@@ -770,12 +730,9 @@ fn more_increments_than_declared_counters_is_one_fault() {
     );
 }
 
-/// An answer is bounded in bytes by what its row lets it hold: a message
-/// past that ends the stream before it is decoded.
 #[test]
 fn an_answer_past_the_message_bound_ends_its_stream() {
     let served = TestPlugin::serve();
-    // Hundreds of kilobytes of increments under a row of 128 candidates.
     served.script(|s| s.counters = vec![(1, 1); 50_000]);
     let runtime = runtime();
     let plugin = load(&runtime, &served, "flooding");

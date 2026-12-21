@@ -1,5 +1,3 @@
-//! Ascending position cursors for standing-veto full passes.
-
 use std::cmp::Ordering;
 
 #[cfg(test)]
@@ -12,12 +10,8 @@ pub(crate) fn take_cursor_steps() -> usize {
     CURSOR_STEPS.with(|c| c.replace(0))
 }
 
-/// Cursor over a sorted, ascending slice of row positions: amortized O(1) per
-/// step across a dense pass and O(log gap) per jump via exponential bracketing.
-///
-/// Callers must pass positions in non-decreasing order; querying a position
-/// behind an earlier one silently answers `false` in release builds and panics
-/// in debug builds.
+/// Callers must pass positions in non-decreasing order; a position behind an earlier one answers
+/// `false` in release builds and panics in debug builds.
 pub(crate) struct AscendingMask<'a> {
     sorted: &'a [u32],
     #[cfg(debug_assertions)]
@@ -45,8 +39,6 @@ impl<'a> AscendingMask<'a> {
             );
             self.last = position;
         }
-        // A dense 0..n pass advances at most once per query; handle the 0- and
-        // 1-step cases inline without a loop counter.
         let Some((&head, tail)) = self.sorted.split_first() else {
             return false;
         };
@@ -75,8 +67,6 @@ impl<'a> AscendingMask<'a> {
         if len == 0 {
             return false;
         }
-        // Exponentially bracket the target so binary search runs over O(gap)
-        // entries instead of the entire remaining suffix on strided passes.
         let mut lo = 0usize;
         let mut step = 1usize;
         let hi = loop {

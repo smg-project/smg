@@ -1,19 +1,5 @@
-//! Tables spelled from public response templates, read as Hugging Face's parser reads the same
-//! outputs. A response template is the `response_template` a checkpoint's `tokenizer_config.json`
-//! declares, or one of transformers' own; each table here spells one with the rows a template
-//! needs: a framing state for the text outside every field, turn anchors, a start row, trimmed
-//! stays, and the stop tokens that are terminals. The calls are spelled where a call
-//! syntax the crate has reads the template's (Gemma's, the JSON object, a call given as data whose
-//! header names the tool), and left out where none does yet.
-//!
-//! Each case is a prompt, an output and the finish, with the message Hugging Face's parser gives
-//! for them: `parse_response(output, template, prefix=prompt)` from transformers 5.18.0, the
-//! output without the stop token's text, which the stop decoder hides (where the stop text would
-//! change the message, the case says so). Every case replays whole, at every two-way split,
-//! character by character and on thirty seeded plans, and the message the chat adapter folds from
-//! the events is the recorded one at every cut: the reasoning, the content, and each call's name
-//! and arguments as JSON values. The cases where the table reads an output on purpose otherwise
-//! are listed with what it gives and why.
+//! Tables spelled from public response templates, each case replayed against the message Hugging
+//! Face's parser gives for the same output.
 
 #[expect(
     dead_code,
@@ -36,28 +22,22 @@ use symphony::{
     Bound, CallSyntax, Declared, Emits, Engine, EngineFinish, Format, Grammar, Parser, Tag,
 };
 
-/// One output and the message it reads as.
 struct Case {
     prompt: &'static str,
     output: &'static str,
     finish: EngineFinish,
     reasoning: Option<&'static str>,
     content: Option<&'static str>,
-    /// Each call's name and its arguments as JSON.
     calls: &'static [(&'static str, &'static str)],
 }
 
-/// Python `regex`'s `\w` and `\s`, as bellwether's shape patterns record them
-/// (`patterns/classes.json` of the tree `BELLWETHER_FIXTURES` names): the classes a template's
-/// `\w` and `\s` hold, which whoever lowers a template resolves into ranges. None, with the
-/// reason printed, when the tree or the patterns are not there: the tables spelled with them are
-/// not built, and their tests pass with the notice.
+/// None, with the reason printed, when the patterns tree is missing; the tables built with these
+/// classes are then skipped and their tests pass.
 fn classes() -> Option<(Class, Class)> {
     let patterns = common::patterns()?;
     Some((python_word(&patterns), python_space(&patterns)))
 }
 
-/// Python `regex`'s `\w`, as `classes.json` under `patterns` records it.
 #[expect(
     clippy::panic,
     clippy::expect_used,
@@ -81,14 +61,8 @@ fn python_word(patterns: &Path) -> Class {
     Class::new(ranges, false)
 }
 
-/// transformers v5.18.0's `tests/utils/test_chat_parsing.py` (`gpt_oss_template`): Harmony's
-/// messages, the analysis channel a thought and the final channel the answer, each closed by
-/// `<|end|>`, nothing kept outside them, the turn after `<|start|>assistant`. A call's open,
-/// `<\|channel\|>commentary to=functions\.(?P<name>\w+).*?<\|message\|>`, is the terminal
-/// `<|channel|>commentary to=functions.` and a header that names the tool; its arguments are one
-/// JSON value; its close, `<|call|>`, is a stop token, so the stream's stop closes it. The stop
-/// tokens are `<|return|>`, `<|endoftext|>` and `<|call|>` (the `generation_config.json` of
-/// `openai/gpt-oss-20b`).
+/// `<|call|>` closes a call and is a stop token, so the stream's stop closes it; the stop tokens
+/// are those of `openai/gpt-oss-20b`'s `generation_config.json`.
 fn gpt_oss(word: &Class) -> Format {
     let shape = shape::intern(CallShape {
         header: Pattern(
@@ -142,13 +116,9 @@ fn gpt_oss(word: &Class) -> Format {
         .stop_tokens(["<|return|>", "<|endoftext|>", "<|call|>"])
 }
 
-/// The response template of `google/gemma-4-31B-it` (its `tokenizer_config.json`), as
-/// transformers v5.18.0's tests write it (`gemma4_template`): a turn after `<|turn>model\n` or
-/// after `<tool_response|>`, a thought, the calls in Gemma's spelling, and the content outside
-/// them, stripped. The content closes at `<turn|>`, `<|tool_response>` or `<eos>`, and all three
-/// are the stop tokens (its `generation_config.json`): the first and the last have no row, and
-/// `<|tool_response>`, which a stream that does not stop on it carries, is a row back into the
-/// content that drops the marker.
+/// The stop tokens are those of `google/gemma-4-31B-it`; `<turn|>` and `<eos>` are no terminals
+/// here, and a stream that does not stop on `<|tool_response>` carries it, so a row back into the
+/// content drops the marker.
 fn gemma4() -> Format {
     Format::new("gemma 4 template")
         .terminal("think_open", "<|channel>thought\n")
@@ -172,10 +142,6 @@ fn gemma4() -> Format {
         .stop_tokens(["<eos>", "<turn|>", "<|tool_response>"])
 }
 
-/// transformers v5.18.0's `tests/utils/test_chat_parsing.py` (`ernie_template`): the turn after
-/// `Assistant:`, the thought opened by `(?:^|<think>\s*)`, so a turn that starts with text starts
-/// in it, the answer between `<response>\n` and `\n?</response>`, a call between `<tool_call>` and
-/// `</tool_call>` as one JSON object, and nothing kept outside them. `</s>` is the stop token.
 fn ernie() -> Format {
     Format::new("ernie test template")
         .terminal("think_open", "<think>")
@@ -203,13 +169,8 @@ fn ernie() -> Format {
         .stop_tokens(["</s>"])
 }
 
-/// transformers v5.18.0's `tests/utils/test_chat_parsing.py` (`inkling_template`): the turn after
-/// `<|message_model|>`, each message a thought, an answer or a call after its own marker (an
-/// author's name and other text before the marker are outside), all of them closed by
-/// `<|end_message|>`, and nothing kept outside them. The thoughts and the answers repeat, joined
-/// with `""` and not stripped: no trim row. `<|end_message|>` ends a message
-/// inside the turn; the stop token, `<|content_model_end_sampling|>` (the `config.json` of
-/// `thinkingmachines/Inkling`), ends the turn and is not a terminal here.
+/// `<|end_message|>` ends a message inside the turn; the stop token
+/// `<|content_model_end_sampling|>` ends the turn and is not a terminal here.
 fn inkling() -> Format {
     Format::new("inkling test template")
         .terminal("thought", "<|content_thinking|>")
@@ -246,7 +207,6 @@ fn none_of(chars: &str) -> Class {
     Class::new(chars.chars().map(|c| (c, c)), true)
 }
 
-/// Python `regex`'s `\s`, as `classes.json` under `patterns` records it.
 #[expect(
     clippy::panic,
     clippy::expect_used,
@@ -270,16 +230,6 @@ fn python_space(patterns: &Path) -> Class {
     Class::new(ranges, false)
 }
 
-/// The response template of `meta-models/Muse-Glimmer-30B` (its `tokenizer_config.json`): the turn
-/// after `<|start|>assistant`, a thought addressed to the model itself, an answer addressed to the
-/// user, both stripped, and nothing kept outside them. A call's open,
-/// `<atem:invoke\b[^>]*?\bname="(?P<name>[^"]+)">`, is the terminal `<atem:invoke` and a header
-/// that skips other attributes and names the tool; its close is `</atem:invoke>`; its parameters
-/// are tags read as `finditer` reads `<atem:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>`,
-/// then the value up to `</atem:parameter>`. The template reads a value as JSON where it is JSON
-/// and as text otherwise, which the values here read the same as the crate's own reading does.
-/// `<|end_of_text|>` and `<|eot|>` are the stop tokens (its `generation_config.json`); `<|eom|>`
-/// ends a message inside the turn, and the model goes on after it.
 fn muse(word: &Class) -> Format {
     let any = Class::any();
     let shape = shape::intern(CallShape {
@@ -352,15 +302,6 @@ fn muse(word: &Class) -> Format {
         .stop_tokens(["<|end_of_text|>", "<|eot|>"])
 }
 
-/// transformers v5.18.0's `transformers serve` template for Qwen 3.5 (`qwen3_5` in
-/// `src/transformers/cli/serving/utils.py`): the turn after `<|im_start|>assistant\n`, a thought
-/// between `<think>` and `</think>`, and the content outside them, stripped, which the stop ends.
-/// A call's open, `\s*<tool_call>\s*<function=(?P<name>[^>\n]+)>`, is the terminal `<tool_call>`
-/// after the content's whitespace and a header that names the tool; its close,
-/// `</function>\s*</tool_call>`, is the trailer `</function>\s*` and the terminal `</tool_call>`;
-/// its parameters are tags read as `finditer` reads `<parameter=(?P<key>[^>\n]+)>\s*`, then the
-/// value up to `\s*</parameter>`, each value the text, typed by the request's tools.
-/// `<|im_end|>` and `<|endoftext|>` are the stop tokens.
 fn serve_qwen3_5(word: &Class, space: &Class) -> Format {
     let name = none_of(">\n");
     let shape = shape::intern(CallShape {
@@ -427,8 +368,6 @@ fn serve_qwen3_5(word: &Class, space: &Class) -> Format {
         .stop_tokens(["<|im_end|>", "<|endoftext|>"])
 }
 
-/// The tools the Qwen 3.5 cases' requests declare: one weather tool, its city a string and its
-/// days an integer.
 fn weather() -> Declared {
     Declared::of(&[Tool {
         tool_type: "function".to_string(),
@@ -445,12 +384,8 @@ fn weather() -> Declared {
     }])
 }
 
-/// The gpt-oss test template's cases. With the stop token's text fed, as transformers feeds it,
-/// the answers of the first two would keep `<|return|>` (and the second its edge before it): the
-/// stop decoder hides it here. The calls end at `<|call|>`, which the stream's stop stands for:
-/// after a thought, right after the marker, with words before `<|message|>` that the header
-/// skips, after an answer with spaces around the arguments, and a marker that names no tool
-/// (its header needs a word right after it), which opens no call.
+/// The stop decoder hides `<|return|>`, which transformers' parser would keep in the first two
+/// answers; calls end at `<|call|>`, which the stream's stop stands for.
 const GPT_OSS: &[Case] = &[
     Case {
         prompt: "<|start|>user<|message|>Weather in Paris?<|end|><|start|>assistant",
@@ -549,9 +484,6 @@ const GPT_OSS: &[Case] = &[
     },
 ];
 
-/// The Gemma 4 template's cases: a thought and a call, edges, a turn after a tool's response and
-/// after a later turn, an answer before a call, a call written inside a thought (the thought's
-/// text, as the template reads it), a thought the prompt opened, and Python's whitespace.
 const GEMMA4: &[Case] = &[
     Case {
         prompt: "<|turn>user\nWeather?<turn|>\n<|turn>model\n",
@@ -625,10 +557,6 @@ const GEMMA4: &[Case] = &[
     },
 ];
 
-/// The ERNIE test template's cases: transformers' tests' outputs without their stop text (a
-/// thought then a call, a thought then an answer, `<think>` at the turn's first byte), an answer
-/// or a close at the first byte, a prompt that writes the first byte, and a thought after an
-/// answer.
 const ERNIE: &[Case] = &[
     Case {
         prompt: "User: Weather?\nAssistant:",
@@ -697,9 +625,6 @@ const ERNIE: &[Case] = &[
     },
 ];
 
-/// The Inkling test template's cases: transformers' multi-message test without the stop token's
-/// text, answers with spaces at their edges, thoughts joined with an answer after them, and text
-/// outside the messages.
 const INKLING: &[Case] = &[
     Case {
         prompt: "<|message_system|><|content_text|>Be brief.<|end_message|><|message_model|>",
@@ -741,10 +666,6 @@ const INKLING: &[Case] = &[
     },
 ];
 
-/// The Muse Glimmer template's cases: a thought then an answer, text outside the messages, and a
-/// thought alone; then calls: after a thought, with attributes beside the names and text between
-/// the parameters, an invoke without a name (no call: text outside the messages), two calls the
-/// second without parameters, and a parameter tag whose name runs on, which no parameter begins.
 const MUSE: &[Case] = &[
     Case {
         prompt: "<|start|>user<|message|>Weather?<|eot|><|start|>assistant",
@@ -823,12 +744,6 @@ const MUSE: &[Case] = &[
     },
 ];
 
-/// The Qwen 3.5 serve template's cases, the requests declaring the weather tool: a thought, an
-/// answer and a call; two calls; a `</tool_call>` without `</function>` before it, which is the
-/// call's text, so the call closes at the later one; a call marker with no function after it,
-/// which is the answer's text; text between parameters and spaces around a value; a name with a
-/// space; a key written twice (the last value stands); a value that never ends before the call
-/// closes; and a thought the prompt opened, with an empty value and a value on two lines.
 const SERVE_QWEN3_5: &[Case] = &[
     Case {
         prompt: "<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n",
@@ -918,13 +833,10 @@ const SERVE_QWEN3_5: &[Case] = &[
     },
 ];
 
-/// Replays `case` through `format` at every chunking, and checks that the message is the
-/// recorded one at each and that the events account for the output's bytes.
 fn check(name: &str, format: &Format, case: &Case) {
     check_declared(name, format, case, &Declared::default());
 }
 
-/// [`check`] for a request whose tools are `declared`.
 #[expect(
     clippy::panic,
     clippy::expect_used,
@@ -1035,9 +947,8 @@ fn qwen3_5_serve_template_reads_as_hugging_face_reads_it() {
 
 #[test]
 fn a_field_written_twice_reads_as_both_stays() {
-    // The content's own close between two stays, in a stream that does not stop on it: Hugging
-    // Face's parser keeps the last stay ("there"); a stream has sent the first by then, so the
-    // table reads both, each trimmed.
+    // Hugging Face's parser keeps the last stay ("there") when the content's own close sits between
+    // two stays; a stream has sent the first by then, so the table reads both, trimmed.
     check(
         "gemma 4",
         &gemma4(),
@@ -1054,7 +965,6 @@ fn a_field_written_twice_reads_as_both_stays() {
 
 #[test]
 fn every_table_here_is_valid_and_names_its_stop_tokens() {
-    // The tables spelled without the recorded classes are checked whatever the tree holds.
     for (format, stops) in [
         (gemma4(), &["<|tool_response>"][..]),
         (ernie(), &[][..]),
@@ -1065,7 +975,6 @@ fn every_table_here_is_valid_and_names_its_stop_tokens() {
             assert!(format.is_stop_token(stop), "{}: {stop}", format.name());
         }
     }
-    // A terminal that ends a message inside the turn is not a stop token.
     assert!(!gemma4().is_stop_token("<turn|>"));
     assert!(!inkling().is_stop_token("<|end_message|>"));
     let Some((word, space)) = classes() else {
@@ -1081,15 +990,11 @@ fn every_table_here_is_valid_and_names_its_stop_tokens() {
             assert!(format.is_stop_token(stop), "{}: {stop}", format.name());
         }
     }
-    // A stop token that is not a terminal is not kept.
     assert!(gpt_oss(&word).is_stop_token("<|call|>"));
     assert!(!gpt_oss(&word).is_stop_token("<|return|>"));
     assert!(!muse(&word).is_stop_token("<|eom|>"));
 }
 
-// The structural tags of the shaped calls above, written from their chat templates' layouts.
-
-/// A text of the layout, from its literals and places.
 fn written(segments: impl IntoIterator<Item = Segment>) -> Written {
     Written(segments.into_iter().collect())
 }
@@ -1098,15 +1003,6 @@ fn piece(text: &str) -> Segment {
     Segment::Lit(text.into())
 }
 
-/// How the chat template of `meta-models/Muse-Glimmer-30B` (revision `a4e59da52a7b`, its
-/// `chat_template.jinja`) writes a turn, as transformers 5.18.0's `apply_chat_template` rendered
-/// the probe conversation ([`probe_tools`]): a call is a message to the tool, ` to=NAME`
-/// and `<|message|>`, with `<atem:function_calls>` on a line of its own, which the response
-/// template reads as text outside every field; the invoke's one attribute is the name; a
-/// parameter a line, its value between the tags; between two calls the block's close, `<|eom|>`
-/// and the next message's start; after the last, the block's close, then `<|eot|>`, a stop token.
-/// The thought and the answer are messages to the model itself and to the user, with a space
-/// before the recipient; the answer ends at `<|eot|>`.
 fn muse_layout() -> Layout {
     Layout {
         call: CallLayout {
@@ -1147,12 +1043,6 @@ fn muse_layout() -> Layout {
     }
 }
 
-/// How the chat template of `Qwen/Qwen3.5-9B` (revision `c20223623576`, its `chat_template.jinja`)
-/// writes a turn, as transformers 5.18.0's `apply_chat_template` rendered the probe conversation:
-/// `<tool_call>`, the function's tag and each parameter's tag, value and close on lines of their
-/// own, `True` and `None` as Python writes them, lists and objects as JSON, a newline between two
-/// calls, nothing after the last but `<|im_end|>`, a stop token; the thought's close followed by
-/// a blank line.
 fn serve_qwen3_5_layout() -> Layout {
     Layout {
         call: CallLayout {
@@ -1192,8 +1082,6 @@ fn serve_qwen3_5_layout() -> Layout {
     }
 }
 
-/// The probe conversation's tools: `fn_alpha`, a required parameter of each JSON type (`z` a
-/// nullable string), and `fn_beta`, one string.
 fn probe_tools() -> Vec<Tool> {
     let tool = |name: &str, parameters: Value| Tool {
         tool_type: "function".to_string(),
@@ -1233,9 +1121,6 @@ fn probe_tools() -> Vec<Tool> {
     ]
 }
 
-/// The probe's calls: `fn_alpha` with a value of each type, then `fn_beta`, as the tables here
-/// read them. The nullable `z` reads as null from the word the template writes for it (`null` in
-/// Muse Glimmer's calls, `None` in Qwen 3.5's), since its schema admits null.
 fn probe_calls(both: bool) -> Value {
     let alpha = json!({"name": "fn_alpha", "arguments": {
         "s": "sigma", "i": 42, "n": 2.5, "b": true, "a": [1, 2], "o": {"m": "mu"}, "z": null,
@@ -1248,8 +1133,6 @@ fn probe_calls(both: bool) -> Value {
     }
 }
 
-/// What Muse Glimmer's chat template rendered after the generation prompt (`<|start|>assistant`)
-/// for the probe's two calls, its first call alone and a JSON answer, each up to `<|eot|>`.
 const MUSE_CALLS: &str = " to=fn_alpha<|message|><atem:function_calls>\n<atem:invoke \
      name=\"fn_alpha\">\n<atem:parameter name=\"s\">sigma</atem:parameter>\n<atem:parameter \
      name=\"i\">42</atem:parameter>\n<atem:parameter name=\"n\">2.5</atem:parameter>\n\
@@ -1266,12 +1149,8 @@ const MUSE_ONE_CALL: &str = " to=fn_alpha<|message|><atem:function_calls>\n<atem
      2]</atem:parameter>\n<atem:parameter name=\"o\">{\"m\": \"mu\"}</atem:parameter>\n\
      <atem:parameter name=\"z\">null</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
 const MUSE_ANSWER: &str = " to=user<|message|>{\"probe\": 1}";
-/// The generation prompt's end for Muse Glimmer.
 const MUSE_PROMPT: &str = "<|start|>user<|message|>Call the probe tools.<|eot|><|start|>assistant";
 
-/// What Qwen 3.5's chat template rendered for the probe's two calls and a JSON answer, each up to
-/// `<|im_end|>`: after its default generation prompt, which opens the thought, and after the one
-/// with thinking turned off, which opens and closes it.
 const QWEN3_5_CALLS_THINKING: &str = "\n</think>\n\n<tool_call>\n<function=fn_alpha>\n\
      <parameter=s>\nsigma\n</parameter>\n<parameter=i>\n42\n</parameter>\n<parameter=n>\n2.5\n\
      </parameter>\n<parameter=b>\nTrue\n</parameter>\n<parameter=a>\n[1, 2]\n</parameter>\n\
@@ -1284,7 +1163,6 @@ const QWEN3_5_PROMPT_THINKING: &str =
 const QWEN3_5_PROMPT: &str = "<|im_start|>user\nCall the probe tools.<|im_end|>\n\
      <|im_start|>assistant\n<think>\n\n</think>\n\n";
 
-/// The message `output` reads as under `format` after `prompt`, typed by the probe's tools.
 #[expect(
     clippy::expect_used,
     reason = "an output that does not parse fails the test that reads it"
@@ -1320,9 +1198,6 @@ fn read_probe(format: &Format, prompt: &str, output: &str) -> Value {
     })
 }
 
-/// Where `grammar`, matched in `text` from `at`, can end, as an engine reads a structural tag: a
-/// JSON schema's leaf takes one JSON value of the type it names, free text holds no trigger, and
-/// a tag list's free text and tags follow the engines' `at_least_one` and `stop_after_first`.
 fn ends(grammar: &Grammar, text: &str, at: usize) -> Vec<usize> {
     let mut found: Vec<usize> = match grammar {
         Grammar::ConstString(literal) | Grammar::Token(literal) => text[at..]
@@ -1383,7 +1258,6 @@ fn ends(grammar: &Grammar, text: &str, at: usize) -> Vec<usize> {
     found
 }
 
-/// Where free text from `at` can end: before any of `excludes` is whole in it.
 fn free(text: &str, at: usize, excludes: &[String]) -> Vec<usize> {
     let mut found = vec![at];
     for (offset, c) in text[at..].char_indices() {
@@ -1399,8 +1273,6 @@ fn free(text: &str, at: usize, excludes: &[String]) -> Vec<usize> {
     found
 }
 
-/// Where a JSON value from `at` can end: each place up to which the text is one JSON value of the
-/// type `schema` names (any value for a schema without one), with no space at its edges.
 fn json_ends(schema: &Value, text: &str, at: usize) -> Vec<usize> {
     let fits = |value: &Value| match schema.get("type").and_then(Value::as_str) {
         Some("integer") => value.is_i64() || value.is_u64(),
@@ -1468,7 +1340,6 @@ fn triggered(
             .collect()
     };
     let mut found: Vec<usize> = Vec::new();
-    // (where free text may start, whether a tag was written)
     let mut frontier: Vec<(usize, bool)> = if at_least_one {
         tags_from(at).into_iter().map(|end| (end, true)).collect()
     } else {
@@ -1497,15 +1368,10 @@ fn triggered(
     found
 }
 
-/// Whether `grammar` takes all of `text`.
 fn accepts(grammar: &Grammar, text: &str) -> bool {
     ends(grammar, text, 0).contains(&text.len())
 }
 
-/// The registry's tagged table, by the acceptor above: the tag of a required call takes one call
-/// and two calls, with one newline between them, two or none, and no other text after a call,
-/// wherever the prompt and the engine leave the model, after what the thought owes there; a tag
-/// of one call takes one and no second.
 #[test]
 fn a_required_tag_takes_its_calls_and_no_text_after_them() {
     const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
@@ -1532,9 +1398,6 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
         GrammarStart::FirstToken,
     ] {
         for (reasoning_open, thought_closed) in [(false, false), (true, false), (false, true)] {
-            // What the thought owes before the calls: its text and close where the engine starts
-            // the grammar inside it, the template's two newlines after a close the prompt did not
-            // write, nothing where the prompt wrote them itself.
             let before = match (reasoning_open, thought_closed, start) {
                 (true, _, GrammarStart::FirstToken) => "\nNo tool fits.\n</think>\n\n",
                 (true, ..) | (false, false, GrammarStart::AfterReasoning) => "\n\n",
@@ -1600,9 +1463,6 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
                 !accepts(&one, &format!("{before}{CALL}{CALL}")),
                 "{what}: a second call"
             );
-            // Where the start is unnamed the grammar may begin inside the open thought, or
-            // behind its close: a close the model writes is followed by the call at once, and
-            // prose with no close before the call is taken as before.
             if reasoning_open && matches!(start, GrammarStart::Unknown | GrammarStart::Either) {
                 let thought = "\nNo tool fits.\n</think>\n\n";
                 assert!(
@@ -1622,12 +1482,6 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
     }
 }
 
-/// One call of `get_weather` for each registry table whose layout says what its template writes
-/// between two calls and whose tag is built from its markers (the tags of Kimi K2 and Muse Spark
-/// are written from the layout), the Qwen3 tables and the block tables below aside: the table's
-/// name, that text, and the call as the acceptor above reads its tag. That is the call as the
-/// tag writes it but for `glm` and `iquest`, whose tags write the arguments in the `glm_xml`
-/// style where the acceptor reads a schema's leaf as one JSON value.
 const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     (
         "qwen2.5",
@@ -1688,10 +1542,6 @@ const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The same for each such table whose template writes the calls of a turn in one block: the
-/// table's name, the text between two calls, and the block's opening, one call and the block's
-/// close. The text between two calls is written inside the block, and two blocks stand back to
-/// back.
 const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
     (
         "deepseek_v3.1",
@@ -1740,12 +1590,6 @@ const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
     ),
 ];
 
-/// Each of those tables, by the acceptor above: its layout says the text of the list between two
-/// calls, and the tag of a required turn that may hold several calls takes one call, two with
-/// that text between them, and no words after a call. A block table's tag takes the two calls
-/// in one block, two blocks back to back, and no words after a block. Where the tag of one call
-/// takes the thought's close (`</think>`) before its block, this tag takes it before the first
-/// block; no tag takes it behind a call.
 #[test]
 fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_after_a_call() {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
@@ -1761,7 +1605,6 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
     }))
     .expect("a tool")];
     let mut wrong = Vec::new();
-    // A table with no block is a row whose call nothing opens or closes.
     let rows = ONE_CALL_OF
         .iter()
         .map(|&(name, between, call)| (name, between, ["", call, ""]))
@@ -1789,11 +1632,8 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
                 },
             )
             .unwrap_or_else(|| panic!("{name}: no tag"));
-        // What stands between two tags: the layout's text, which a block holds inside itself.
         let apart = if open.is_empty() { between } else { "" };
         let one = format!("{open}{call}{close}");
-        // Whether the thought's close may stand before a block of this table: read from the tag
-        // of one call, which holds one tag a way into the block.
         let closed_first = !open.is_empty()
             && format
                 .grammar_for(
@@ -1834,11 +1674,6 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Each block table, by the acceptor above, on a prompt that left the thought open and for an
-/// engine that runs the grammar from the first token: the lead of the tag takes the thought and
-/// its close (`</think>`), and the block a request owes opens behind it at once. The close stands
-/// once: the tag of such a turn takes it no second time before the block, whether the turn may
-/// hold several calls or one.
 #[test]
 fn a_first_token_tag_takes_the_thoughts_close_once_before_its_block() {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
@@ -1875,8 +1710,6 @@ fn a_first_token_tag_takes_the_thoughts_close_once_before_its_block() {
                     },
                 )
                 .unwrap_or_else(|| panic!("{name}: no tag"));
-            // The texts here spell the close as `</think>`: a table whose lead does not take it
-            // (hy4 closes its thought by its own marker) is left out.
             if !accepts(&tag, &format!("I think.</think>{one}")) {
                 continue;
             }
@@ -1901,8 +1734,6 @@ fn a_first_token_tag_takes_the_thoughts_close_once_before_its_block() {
             }
         }
     }
-    // A table the skip above drops fails here by its name: each table whose lead takes that
-    // close stands twice, for several calls and for one.
     let twice = ["deepseek_v3.1", "deepseek_v3", "hy_v3"].map(|name| [name, name]);
     assert_eq!(led, twice.concat(), "the tables whose lead takes </think>");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -1916,7 +1747,6 @@ fn every_layout_here_fits_its_table() {
     let (muse, qwen) = (muse(&word), serve_qwen3_5(&word, &space));
     assert_eq!(muse_layout().check(&muse), Ok(()));
     assert_eq!(serve_qwen3_5_layout().check(&qwen), Ok(()));
-    // Recorded with the chat template, read back through the table: the probe's calls.
     assert_eq!(
         read_probe(&muse, MUSE_PROMPT, MUSE_CALLS),
         json!({"reasoning": null, "content": null, "calls": probe_calls(true)})
@@ -1929,7 +1759,6 @@ fn every_layout_here_fits_its_table() {
         read_probe(&qwen, QWEN3_5_PROMPT_THINKING, QWEN3_5_CALLS_THINKING),
         json!({"reasoning": null, "content": null, "calls": probe_calls(true)})
     );
-    // The JSON answers read back as that answer and no call.
     let answer = json!({"reasoning": null, "content": "{\"probe\": 1}", "calls": []});
     assert_eq!(read_probe(&muse, MUSE_PROMPT, MUSE_ANSWER), answer);
     assert_eq!(
@@ -1938,9 +1767,6 @@ fn every_layout_here_fits_its_table() {
     );
 }
 
-/// The tags of `format` for the probe's tools: a forced call, a named function (one call, at
-/// least one), one call at most, and a JSON answer; with `reasoning_open` as the prompt leaves it.
-/// Each passes the rule the engines' structural-tag parsers hold a tag to (`Grammar::check`).
 #[expect(
     clippy::expect_used,
     reason = "a table with no tag for a mode fails the test that asks for it"
@@ -1969,15 +1795,9 @@ fn modes(format: &Format, reasoning_open: bool) -> [Grammar; 4] {
     grammars
 }
 
-/// Inside a value written as text, the tagged tables' tag takes none of the tags the table reads
-/// in a call: a value that goes on over the next parameter's tag is refused where that tag would
-/// stand. The opener ends the value at its word, whatever follows it, while a bare less-than sign
-/// remains part of the value.
 #[test]
 fn a_tagged_value_stops_before_the_next_parameters_opening_word() {
     const CLOSED: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
-    // The first value is not closed before the next parameter's tag; it is closed late, and the
-    // required member comes once more.
     const RUN_ON: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon\n<parameter=days>\n3\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
     const MISSPELLED_SIGN: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon\n<parameter>days>\n3\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
     const SPLIT_OPENER: &str = "<tool_call>\n<function=forecast>\n<parameter=location>\nLondon <parameters>\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
@@ -2069,8 +1889,6 @@ fn muse_glimmers_tags_take_what_its_chat_template_writes() {
         "no call owed: the answer is free text"
     );
     assert!(accepts(&answer, MUSE_ANSWER));
-    // One forced call starts with the lead the template writes for the tool, and the invoke's
-    // marker triggers the call.
     let payload = named.payload();
     assert_eq!(
         payload["format"]["elements"][0],
@@ -2082,8 +1900,6 @@ fn muse_glimmers_tags_take_what_its_chat_template_writes() {
     let call = &payload["format"]["elements"][1];
     assert_eq!(call["triggers"], json!(["<atem:invoke"]));
     assert_eq!(call["tags"][1]["begin"], "<atem:invoke name=\"fn_beta\">\n");
-    // A forced call that allows more: each call is a message of its own, after its lead, with
-    // what the template writes between two messages and after the last.
     let payload = required.payload();
     let calls = &payload["format"]["elements"][0];
     assert_eq!(
@@ -2102,8 +1918,6 @@ fn muse_glimmers_tags_take_what_its_chat_template_writes() {
         payload["format"]["elements"][1],
         json!({"type": "const_string", "value": "\n</atem:function_calls>"})
     );
-    // Near misses: an unknown tool, a missing required key, a call without its lead or without
-    // its close.
     for miss in [
         MUSE_ONE_CALL.replace("fn_alpha", "fn_gamma"),
         MUSE_ONE_CALL.replace("<atem:parameter name=\"s\">sigma</atem:parameter>\n", ""),
@@ -2123,7 +1937,6 @@ fn qwen3_5s_tags_take_what_its_chat_template_writes() {
         return;
     };
     let format = serve_qwen3_5(&word, &space).with_layout(serve_qwen3_5_layout());
-    // The default prompt leaves the thought open: the tag follows a prefix, never a refusal.
     assert!(format.reasoning_open(QWEN3_5_PROMPT_THINKING));
     assert!(!format.reasoning_open(QWEN3_5_PROMPT));
     let [required, named, one, answer] = modes(&format, true);
@@ -2136,16 +1949,8 @@ fn qwen3_5s_tags_take_what_its_chat_template_writes() {
     assert!(accepts(&named, one_call));
     assert!(!accepts(&named, QWEN3_5_CALLS_THINKING), "one call");
     assert!(accepts(&one, one_call));
-    // With no call owed, the thought is the tag's own free text: no prefix whose end could split
-    // the call's marker, so a second call cannot pass as text.
     assert_eq!(one.payload()["format"]["type"], "triggered_tags");
     assert!(!accepts(&one, QWEN3_5_CALLS_THINKING), "one call");
-    // With the thought open and no word from the engine on where its grammar starts, the answer
-    // is the schema alone, applied where the engine starts it: an engine that gates the grammar
-    // behind its reasoning parser applies it after the model's own close. One that starts at the
-    // first token is told so and gets the thought, closed by its own marker, before the schema;
-    // the template's blank line after the close is the whitespace the engine's JSON grammar
-    // admits before a value, which this walker reads with no space at the value's edges.
     assert!(accepts(&answer, "{\"probe\": 1}"));
     assert!(
         !accepts(&answer, QWEN3_5_ANSWER_THINKING),
@@ -2166,7 +1971,6 @@ fn qwen3_5s_tags_take_what_its_chat_template_writes() {
     );
     let thought = format!("Probe thought.{QWEN3_5_CALLS_THINKING}");
     assert!(accepts(&required, &thought), "the thought before its close");
-    // With thinking off, the prompt closed the thought: the calls start at once.
     let [required, named, _, answer] = modes(&format, false);
     let calls = QWEN3_5_CALLS_THINKING.trim_start_matches("\n</think>\n\n");
     assert!(accepts(&required, calls));
@@ -2202,12 +2006,6 @@ fn qwen3_5s_tags_take_what_its_chat_template_writes() {
 
 #[test]
 fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
-    // The registry's Qwen 3.5 table writes the same calls by hand: the same begin and end for
-    // every tool, and each parameter's tag, close and newline. The values
-    // differ where the hand-written tag allows a spelling the chat template does not write: a
-    // newline on either side of a value that is not text, which the template always writes, and
-    // JSON's `true` beside Python's words. The hand-written tag also ends string text at the opener
-    // of a call and at a parameter opening word, where the template-generated tag does not.
     let Some((word, space)) = classes() else {
         return;
     };
@@ -2224,9 +2022,6 @@ fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
     .grammar(&tools, true, false)
     .expect("a tag")
     .payload();
-    // A call owed and more allowed: neither tag takes free text. The template's lists its calls
-    // with the newline between two; the hand-written one repeats them, and also takes calls back
-    // to back, two newlines between two, and the newline before the turn ends.
     let newline = json!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
     let (shaped, tagged) = (&shaped["format"], &tagged["format"]["content"]["elements"]);
     assert_eq!(shaped["separator"], "\n");
@@ -2240,9 +2035,6 @@ fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
     }
     let parameter = |tag: &Value, at: usize| tag["content"]["elements"][at].clone();
     let alpha = (&shaped[0], &tagged[0]);
-    // `s`, a string: the tag, the text, the close and the newline, alike but for the text's
-    // markers, which leave out the opener of a call and the parameter opening word, both of which
-    // the hand-written tag excludes.
     assert_eq!(
         parameter(alpha.0, 0),
         json!({"type": "sequence", "elements": [
@@ -2251,14 +2043,11 @@ fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
             {"type": "const_string", "value": "\n</parameter>\n"},
         ]})
     );
-    // `i`, an integer: the template's newlines, where the hand-written tag allows them.
     assert_eq!(
         parameter(alpha.0, 1)["elements"][1],
         parameter(alpha.1, 1)["elements"][4]
     );
     assert_eq!(parameter(alpha.1, 1)["elements"][3], newline);
-    // `b`, a boolean: Python's words, as the template writes them; the hand-written tag takes
-    // JSON's too.
     assert_eq!(
         parameter(alpha.0, 3)["elements"][1],
         json!({"type": "or", "elements": [
@@ -2272,15 +2061,11 @@ fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
     );
 }
 
-/// The bytes the gateway's Harmony pipeline holds a forced call to, before the arguments.
 const HARMONY_FORCED: &str =
     "<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>";
 
-/// The opener of the message after a thought.
 const HARMONY_NEXT: &str = "<|start|>assistant";
 
-/// The tag the registry's gpt-oss table gives a request for two tools, `get_weather` and
-/// `lookup`.
 #[expect(
     clippy::expect_used,
     reason = "a table with no tag for a request fails the test that asks for it"
@@ -2309,10 +2094,6 @@ fn harmony_tag(format: &Format, options: Options) -> Grammar {
     format.grammar_for(&tools, options).expect("a tag")
 }
 
-/// The registry's gpt-oss table, by the acceptor above: a forced call is held to the bytes the
-/// gateway's Harmony pipeline holds it to. Behind the prompt the tag takes the commentary header,
-/// the recipient and the constraint, then the arguments, and nothing after them: the turn's stop
-/// closes the call. Behind a thought the next message's opener stands before the same bytes.
 #[test]
 fn a_forced_call_is_held_to_the_bytes_the_harmony_pipeline_holds_it_to() {
     let format = symphony::formats::gpt_oss();
@@ -2332,25 +2113,17 @@ fn a_forced_call_is_held_to_the_bytes_the_harmony_pipeline_holds_it_to() {
     let behind_the_prompt = forced(&format, false, false);
     assert!(accepts(&behind_the_prompt, &call));
     for miss in [
-        // The stop is the engine's to write, and a turn holds one call.
         format!("{call}<|call|>"),
         format!("{call}{call}"),
-        // The prompt wrote the opener; no text stands before the header.
         format!("{HARMONY_NEXT}{call}"),
         format!("Sure.{call}"),
-        // The chat template's spelling, a space before the constraint, is not the pipeline's.
         call.replace("get_weather<|constrain|>", "get_weather <|constrain|>"),
-        // A tool the request does not declare, and an answer where a call is owed.
         call.replace("get_weather", "get_time"),
         "<|channel|>final<|message|>It is sunny.".to_string(),
     ] {
         assert!(!accepts(&behind_the_prompt, &miss), "{miss:?}");
     }
-    // A request that asks for one call (a named function) gets the same tag: the stop closes
-    // the call, so a turn holds one whatever the request allows.
     assert_eq!(forced(&format, false, true), behind_the_prompt);
-    // Behind a thought the prompt left open: the thought, its close and the next message's
-    // opener, then the same bytes; the close is the engine's where it has read it.
     let open = forced(&format, true, false);
     assert!(accepts(
         &open,
@@ -2363,8 +2136,6 @@ fn a_forced_call_is_held_to_the_bytes_the_harmony_pipeline_holds_it_to() {
         !accepts(&open, &format!("Thinking.<|end|>{call}")),
         "no opener behind the close"
     );
-    // Behind a thought the tags write first: its opener, its text, its close and the next
-    // message's opener, then the same bytes.
     let first = forced(&format.thinks_first(), false, false);
     let thought = format!("<|channel|>analysis<|message|>Thinking.<|end|>{HARMONY_NEXT}");
     assert!(accepts(&first, &format!("{thought}{call}")));
@@ -2378,12 +2149,6 @@ fn a_forced_call_is_held_to_the_bytes_the_harmony_pipeline_holds_it_to() {
     );
 }
 
-/// Every call tag the registry's gpt-oss table gives, by what the request owes and where the
-/// prompt and the engine leave the model: the same header and arguments behind what stands
-/// before them there, for either tool, no tool the request does not declare and nothing after the
-/// arguments. With no call owed the tag waits for the recipient, so any text may stand before
-/// the call and an answer with no call is taken; the pipeline sends no tag for such a request.
-/// Without the layout the table gave no tag for any of these requests.
 #[test]
 fn every_call_tag_is_the_same_header_behind_where_the_model_stands() {
     let format = symphony::formats::gpt_oss();
@@ -2392,8 +2157,6 @@ fn every_call_tag_is_the_same_header_behind_where_the_model_stands() {
         "<|channel|>commentary to=functions.lookup<|constrain|>json<|message|>{\"q\": \"x\"}";
     let undeclared = call.replace("get_weather", "get_time");
     let answer = "<|channel|>final<|message|>It is sunny.";
-    // What may stand before a call: nothing; the next message's opener; a thought, its close
-    // and the opener; a thought whose close the engine has read, and the opener.
     let leads = [
         String::new(),
         HARMONY_NEXT.to_string(),
@@ -2416,19 +2179,13 @@ fn every_call_tag_is_the_same_header_behind_where_the_model_stands() {
             };
             let owed = options.at_least_one;
             let taken = match (options.reasoning_open, start) {
-                // The engine starts inside the open thought: the thought to its close first.
                 (true, GrammarStart::FirstToken) => [false, false, true, false],
-                // The engine starts behind a thought's close: the next message's opener.
                 (true, GrammarStart::AfterReasoning) => [false, true, false, false],
                 (false, GrammarStart::AfterReasoning) if !options.thought_closed => {
                     [false, true, false, false]
                 }
-                // The engine does not say where it starts inside the open thought: the thought
-                // with its close or without it, then the opener.
                 (true, _) if owed => [false, true, true, true],
-                // Behind the prompt: the header at once.
                 _ if owed => [true, false, false, false],
-                // A tag whose trigger waits for the recipient.
                 _ => [true; 4],
             };
             let tag = harmony_tag(&format, options);

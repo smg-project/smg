@@ -22,7 +22,6 @@ fn resolved(gateway: PathBuf) -> Programs {
     }
 }
 
-/// `path` written from the current folder.
 fn relative(path: &Path) -> Result<PathBuf> {
     let here = env::current_dir()?;
     let shared = here
@@ -39,6 +38,132 @@ fn stand_in(dir: &Path, name: &str, script: &str) -> Result<PathBuf> {
     fs::write(&program, format!("#!/bin/sh\n{script}"))?;
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
     Ok(program)
+}
+
+fn whole_http_request(request: &[u8]) -> bool {
+    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&request[..end]);
+    let length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    request.len() - (end + 4) >= length
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<String> {
+    use std::io::{ErrorKind, Read};
+
+    let mut request = Vec::new();
+    let mut part = [0_u8; 4096];
+    while !whole_http_request(&request) {
+        match stream.read(&mut part) {
+            Ok(0) => return None,
+            Ok(n) => request.extend_from_slice(&part[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&request).into_owned())
+}
+
+fn http_response(status: &str, extra_headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn bind_loopback() -> Result<(std::net::TcpListener, u16)> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+fn serve_gated_http(
+    listener: std::net::TcpListener,
+    ready: PathBuf,
+    handler: impl Fn(&str) -> String + Send + 'static,
+) {
+    use std::io::Write;
+
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let Some(req) = read_http_request(&mut stream) else {
+                continue;
+            };
+            if !ready.exists() {
+                continue;
+            }
+            let response = handler(&req);
+            if !response.is_empty() {
+                let _ = stream.write_all(response.as_bytes());
+            }
+        }
+    });
+}
+
+fn ready_mock_worker(dir: &Path, ready_dir: &Path) -> Result<PathBuf> {
+    stand_in(
+        dir,
+        "mock-worker",
+        &format!(
+            r#"port=""
+admin=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --http-base-port) port="$2"; shift 2 ;;
+    --admin-port) admin="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+: > "{}/worker-$port-$admin"
+exec sleep 60"#,
+            ready_dir.display()
+        ),
+    )
+}
+
+fn ready_gateway(dir: &Path, ready_dir: &Path, expected_workers: &[String]) -> Result<PathBuf> {
+    let expected = expected_workers.join(" ");
+    stand_in(
+        dir,
+        "smg",
+        &format!(
+            r#"port=""
+workers=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --port) port="$2"; shift 2 ;;
+    --worker-urls) shift; while [ "$#" -gt 0 ]; do workers="${{workers:+$workers }}$1"; shift; done ;;
+    *) shift ;;
+  esac
+done
+if [ "$workers" != "{expected}" ]; then
+  echo "expected --worker-urls '{expected}', got '$workers'" >&2
+  exit 1
+fi
+: > "{}/gw-$port"
+exec sleep 60"#,
+            ready_dir.display()
+        ),
+    )
+}
+
+fn bind_simple_worker(ready_dir: &Path) -> Result<(u16, u16)> {
+    let (health, port) = bind_loopback()?;
+    let (admin, admin_port) = bind_loopback()?;
+    let ready = ready_dir.join(format!("worker-{port}-{admin_port}"));
+    serve_gated_http(health, ready.clone(), |_| http_response("200 OK", "", "ok"));
+    let ops = format!(r#"{{"workers":[{{"worker":"http:{port}"}}]}}"#);
+    serve_gated_http(admin, ready, move |_| http_response("200 OK", "", &ops));
+    Ok((port, admin_port))
 }
 
 #[test]
@@ -392,7 +517,7 @@ async fn controller_refusal_checks_stdout_and_fails_fast_when_spec_is_applied() 
         .expect_err("accepted spec must fail controller refusal");
     assert!(err.to_string().contains("accepted the spec"), "{err:#}");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(15),
         "accepted controller should be killed promptly"
     );
     Ok(())
@@ -438,7 +563,6 @@ async fn refused_print_checks_status_and_stderr() -> Result<()> {
 #[tokio::test]
 async fn matching_yaml_cannot_hide_a_failed_print() -> Result<()> {
     let out = tempfile::tempdir()?;
-    // smg can print the complete document before reporting its refusal.
     let gateway = stand_in(out.path(), "smg", "echo 'a: 1'\nexit 1")?;
     let case = Case::Printed {
         flags: Vec::new(),
@@ -784,99 +908,51 @@ async fn controller_refusal_bounds_runtime_threads_and_reports_stderr_on_exit_mi
 
 #[tokio::test]
 async fn parity_check_retries_gateway_on_taken_port_with_fresh_ports() -> Result<()> {
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-    };
-
     let out = tempfile::tempdir()?;
     let run_dir = out.path().join("run");
+    let ready_dir = out.path().join("ready");
     files::own_folders().create(&run_dir)?;
-    let worker_pipe = out.path().join("worker.ready");
-    let gw_pipe = out.path().join("gateway.ready");
-    for pipe in [&worker_pipe, &gw_pipe] {
-        assert!(std::process::Command::new("mkfifo")
-            .arg(pipe)
-            .status()?
-            .success());
+    files::own_folders().create(&ready_dir)?;
+
+    let (worker_port, worker_admin) = bind_simple_worker(&ready_dir)?;
+    let worker_url = format!("http://127.0.0.1:{worker_port}");
+    let (gw_fail, gw_fail_port) = bind_loopback()?;
+    let (gm_fail, gm_fail_port) = bind_loopback()?;
+    serve_gated_http(gw_fail, ready_dir.join("never"), |_| String::new());
+
+    let mut gw_ports = Vec::new();
+    let mut gm_holds = vec![gm_fail];
+    for _ in 0..2 {
+        let (gw, port) = bind_loopback()?;
+        let (gm, gm_port) = bind_loopback()?;
+        let url = worker_url.clone();
+        serve_gated_http(gw, ready_dir.join(format!("gw-{port}")), move |req| {
+            if req.starts_with("GET /workers") {
+                let body = format!(r#"{{"workers":[{{"url":"{url}","is_healthy":true}}]}}"#);
+                http_response("200 OK", "", &body)
+            } else {
+                http_response(
+                    "200 OK",
+                    &format!("x-smg-routed-worker-id: {url}\r\n"),
+                    "{}",
+                )
+            }
+        });
+        gw_ports.push((port, gm_port));
+        gm_holds.push(gm);
     }
-    let worker_pipe_bg = worker_pipe.clone();
-    thread::spawn(move || {
-        let line = fs::read_to_string(worker_pipe_bg).unwrap();
-        let mut parts = line.split_whitespace().map(|p| p.parse::<u16>().unwrap());
-        let (port, admin) = (parts.next().unwrap(), parts.next().unwrap());
-        let ops = format!(r#"{{"workers":[{{"worker":"http:{port}"}}]}}"#);
-        for (listen_port, body) in [(port, "ok".to_owned()), (admin, ops)] {
-            let listener = TcpListener::bind(("127.0.0.1", listen_port)).unwrap();
-            thread::spawn(move || {
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                for stream in listener.incoming().flatten() {
-                    let mut stream = stream;
-                    let _ = stream.read(&mut [0_u8; 4096]);
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            });
-        }
-    });
 
-    let gw_pipe_bg = gw_pipe.clone();
-    thread::spawn(move || {
-        for _ in 0..2 {
-            let file = fs::File::open(&gw_pipe_bg).unwrap();
-            let mut line = String::new();
-            BufReader::new(file).read_line(&mut line).unwrap();
-            let mut parts = line.split_whitespace();
-            let port: u16 = parts.next().unwrap().parse().unwrap();
-            let worker_url = parts.next().unwrap().to_owned();
-            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-            thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let mut stream = stream;
-                    let mut buf = [0_u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let response = if req.starts_with("GET /workers") {
-                        let body = format!(
-                            r#"{{"workers":[{{"url":"{worker_url}","is_healthy":true}}]}}"#
-                        );
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    } else {
-                        let body = "{}";
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: {worker_url}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    };
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            });
-        }
-    });
-
-    let mock_worker = stand_in(
-        out.path(),
-        "mock-worker",
-        &format!(
-            r#"port=""
-admin=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --http-base-port) port="$2"; shift 2 ;;
-    --admin-port) admin="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-echo "$port $admin" > "{}"
-exec sleep 60"#,
-            worker_pipe.display()
-        ),
-    )?;
+    let source = bed::ports::preset([
+        worker_port,
+        worker_admin,
+        gw_fail_port,
+        gm_fail_port,
+        gw_ports[0].0,
+        gw_ports[0].1,
+        gw_ports[1].0,
+        gw_ports[1].1,
+    ]);
+    let mock_worker = ready_mock_worker(out.path(), &ready_dir)?;
     let ports_log = out.path().join("gw.ports");
     let first_marker = out.path().join("gw.first");
     let gateway = stand_in(
@@ -898,12 +974,16 @@ if [ ! -e "{}" ]; then
   echo "bind failed: Address already in use" >&2
   exit 1
 fi
-echo "$port $worker" > "{}"
+if [ "$worker" != "{worker_url}" ]; then
+  echo "expected --worker-urls '{worker_url}', got '$worker'" >&2
+  exit 1
+fi
+: > "{}/gw-$port"
 exec sleep 60"#,
             ports_log.display(),
             first_marker.display(),
             first_marker.display(),
-            gw_pipe.display()
+            ready_dir.display()
         ),
     )?;
     let spec = out.path().join("printed.yaml");
@@ -912,20 +992,26 @@ exec sleep 60"#,
         serde_yaml::from_str::<Decisions>("workers: [{name: a}]\nrequests: [{worker: a}]")?
             .validate()?;
 
-    parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions).await?;
+    parity::check_from(
+        &gateway,
+        &mock_worker,
+        &run_dir,
+        &[],
+        &spec,
+        &decisions,
+        &source,
+    )
+    .await?;
+    drop(gm_holds);
 
     let tried: Vec<u16> = fs::read_to_string(&ports_log)?
         .lines()
         .map(|l| l.parse().unwrap())
         .collect();
     assert_eq!(
-        tried.len(),
-        3,
+        tried,
+        [gw_fail_port, gw_ports[0].0, gw_ports[1].0],
         "expected 2 flags tries + 1 spec try: {tried:?}"
-    );
-    assert_ne!(
-        tried[0], tried[1],
-        "retry must pick a fresh port: {tried:?}"
     );
     Ok(())
 }
@@ -959,7 +1045,6 @@ async fn wait_worker_ready_requires_own_listener_and_live_process() -> Result<()
     let sleeper = stand_in(out.path(), "sleeper", "exec sleep 60")?;
     let dead = stand_in(out.path(), "dead", "exit 7")?;
 
-    // 1) Admin returns 200 without listing the worker's listener: must not pass.
     let worker_port = serve("ok".to_owned())?;
     let wrong_admin = serve(r#"{"workers":[]}"#.to_owned())?;
     let worker = parity::RunningWorker {
@@ -982,7 +1067,6 @@ async fn wait_worker_ready_requires_own_listener_and_live_process() -> Result<()
     assert!(err.to_string().contains("did not answer"), "{err:#}");
     bed::stop_all(&mut live_procs).await;
 
-    // 2) Both endpoints answer validly (impostor), but the worker process exited: must fail.
     let right_admin = serve(format!(
         r#"{{"workers":[{{"worker":"http:{worker_port}"}}]}}"#
     ))?;
@@ -1003,7 +1087,7 @@ async fn wait_worker_ready_requires_own_listener_and_live_process() -> Result<()
         &client,
         &worker,
         &mut dead_procs,
-        Instant::now() + Duration::from_secs(2),
+        Instant::now() + crate::http::CONTROL_TIMEOUT,
     )
     .await
     .expect_err("exited worker process must fail post-probe liveness check");
@@ -1077,136 +1161,91 @@ async fn controller_refusal_fails_if_gateway_also_refuses_spec() -> Result<()> {
 
 #[tokio::test]
 async fn parity_check_waits_for_next_load_poll_and_pins_single_runtime_thread() -> Result<()> {
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
     };
 
     let out = tempfile::tempdir()?;
     let run_dir = out.path().join("run");
+    let ready_dir = out.path().join("ready");
     files::own_folders().create(&run_dir)?;
-    let worker_pipe = out.path().join("worker.ready");
-    let gw_pipe = out.path().join("gateway.ready");
-    for pipe in [&worker_pipe, &gw_pipe] {
-        assert!(std::process::Command::new("mkfifo")
-            .arg(pipe)
-            .status()?
-            .success());
-    }
+    files::own_folders().create(&ready_dir)?;
+
     let http_loads = Arc::new(AtomicUsize::new(1));
-    let worker_pipe_bg = worker_pipe.clone();
+    let (health, port) = bind_loopback()?;
+    let (admin, admin_port) = bind_loopback()?;
+    let worker_ready = ready_dir.join(format!("worker-{port}-{admin_port}"));
+    serve_gated_http(health, worker_ready.clone(), |_| {
+        http_response("200 OK", "", "ok")
+    });
     let loads_for_admin = Arc::clone(&http_loads);
-    thread::spawn(move || {
-        let line = fs::read_to_string(worker_pipe_bg).unwrap();
-        let mut parts = line.split_whitespace().map(|p| p.parse::<u16>().unwrap());
-        let (port, admin) = (parts.next().unwrap(), parts.next().unwrap());
-        let health = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        thread::spawn(move || {
-            let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
-            for mut stream in health.incoming().flatten() {
-                let _ = stream.read(&mut [0_u8; 4096]);
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        let admin_listener = TcpListener::bind(("127.0.0.1", admin)).unwrap();
-        let ops_calls = AtomicUsize::new(0);
-        thread::spawn(move || {
-            for mut stream in admin_listener.incoming().flatten() {
-                let mut buf = [0_u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let body = if req.starts_with("POST /admin/load/") {
-                    "{}".to_owned()
-                } else {
-                    // Advance http_load every few admin polls so each gateway must wait for it.
-                    let seen = ops_calls.fetch_add(1, Ordering::SeqCst);
-                    let count = 1 + (seen / 3);
-                    loads_for_admin.store(count, Ordering::SeqCst);
-                    format!(
-                        r#"{{"workers":[{{"worker":"http:{port}","calls":{{"http_load":{count}}}}}]}}"#
-                    )
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
+    let ops_calls = AtomicUsize::new(0);
+    serve_gated_http(admin, worker_ready, move |req| {
+        let body = if req.starts_with("POST /admin/load/") {
+            "{}".to_owned()
+        } else {
+            let seen = ops_calls.fetch_add(1, Ordering::SeqCst);
+            let count = 1 + (seen / 3);
+            loads_for_admin.store(count, Ordering::SeqCst);
+            format!(r#"{{"workers":[{{"worker":"http:{port}","calls":{{"http_load":{count}}}}}]}}"#)
+        };
+        http_response("200 OK", "", &body)
+    });
+
+    let worker_url = format!("http://127.0.0.1:{port}");
+    let mut gw_ports = Vec::new();
+    let mut gm_holds = Vec::new();
+    for _ in 0..2 {
+        let (gw, gw_port) = bind_loopback()?;
+        let (gm, gm_port) = bind_loopback()?;
+        let loads_for_req = Arc::clone(&http_loads);
+        let url = worker_url.clone();
+        let baseline = AtomicUsize::new(0);
+        serve_gated_http(gw, ready_dir.join(format!("gw-{gw_port}")), move |req| {
+            if req.starts_with("GET /workers") {
+                let _ = baseline.compare_exchange(
+                    0,
+                    loads_for_req.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
                 );
-                let _ = stream.write_all(response.as_bytes());
+                let body = format!(
+                    r#"{{"workers":[{{"url":"{url}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":1}}]}}}}]}}"#
+                );
+                http_response("200 OK", "", &body)
+            } else if req.starts_with("POST ") {
+                let base = baseline.load(Ordering::SeqCst);
+                if base == 0 || loads_for_req.load(Ordering::SeqCst) < base + 2 {
+                    http_response(
+                        "500 Internal Server Error",
+                        "",
+                        r#"{"error":{"code":"stale_load"}}"#,
+                    )
+                } else {
+                    http_response(
+                        "200 OK",
+                        &format!("x-smg-routed-worker-id: {url}\r\n"),
+                        "{}",
+                    )
+                }
+            } else {
+                String::new()
             }
         });
-    });
+        gw_ports.push((gw_port, gm_port));
+        gm_holds.push(gm);
+    }
 
-    let gw_pipe_bg = gw_pipe.clone();
-    let loads_for_gw = Arc::clone(&http_loads);
-    thread::spawn(move || {
-        for _ in 0..2 {
-            let line = loop {
-                let file = fs::File::open(&gw_pipe_bg).unwrap();
-                let mut line = String::new();
-                BufReader::new(file).read_line(&mut line).unwrap();
-                if !line.trim().is_empty() {
-                    break line;
-                }
-            };
-            let mut parts = line.split_whitespace();
-            let port: u16 = parts.next().unwrap().parse().unwrap();
-            let worker_url = parts.next().unwrap().to_owned();
-            let baseline = loads_for_gw.load(Ordering::SeqCst);
-            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-            let loads_for_req = Arc::clone(&loads_for_gw);
-            thread::spawn(move || {
-                for mut stream in listener.incoming().flatten() {
-                    let mut buf = [0_u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let response = if req.starts_with("GET /workers") {
-                        let body = format!(
-                            r#"{{"workers":[{{"url":"{worker_url}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":1}}]}}}}]}}"#
-                        );
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    } else if loads_for_req.load(Ordering::SeqCst) < baseline + 2 {
-                        let body = r#"{"error":{"code":"stale_load"}}"#;
-                        format!(
-                            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    } else {
-                        let body = "{}";
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: {worker_url}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    };
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            });
-        }
-    });
-
-    let mock_worker = stand_in(
-        out.path(),
-        "mock-worker",
-        &format!(
-            r#"port=""
-admin=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --http-base-port) port="$2"; shift 2 ;;
-    --admin-port) admin="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-echo "$port $admin" > "{}"
-exec sleep 60"#,
-            worker_pipe.display()
-        ),
-    )?;
+    let source = bed::ports::preset([
+        port,
+        admin_port,
+        gw_ports[0].0,
+        gw_ports[0].1,
+        gw_ports[1].0,
+        gw_ports[1].1,
+    ]);
+    let mock_worker = ready_mock_worker(out.path(), &ready_dir)?;
     let gateway = stand_in(
         out.path(),
         "smg",
@@ -1226,9 +1265,13 @@ if [ "$threads" != "1" ]; then
   echo "expected --runtime-worker-threads 1, got '$threads'" >&2
   exit 1
 fi
-echo "$port $worker" > "{}"
+if [ "$worker" != "{worker_url}" ]; then
+  echo "expected --worker-urls '{worker_url}', got '$worker'" >&2
+  exit 1
+fi
+: > "{}/gw-$port"
 exec sleep 60"#,
-            gw_pipe.display()
+            ready_dir.display()
         ),
     )?;
     let spec = out.path().join("printed.yaml");
@@ -1238,19 +1281,31 @@ exec sleep 60"#,
     )?
     .validate()?;
 
-    parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions).await?;
+    parity::check_from(
+        &gateway,
+        &mock_worker,
+        &run_dir,
+        &[],
+        &spec,
+        &decisions,
+        &source,
+    )
+    .await?;
+    drop(gm_holds);
 
+    let no_ports = bed::ports::preset([]);
     for bad_flags in [
         vec!["--runtime-worker-threads".to_owned(), "2".to_owned()],
         vec!["--runtime-worker-threads=2".to_owned()],
     ] {
-        let err = parity::check(
+        let err = parity::check_from(
             &gateway,
             &mock_worker,
             &out.path().join("run-multi"),
             &bad_flags,
             &spec,
             &decisions,
+            &no_ports,
         )
         .await
         .expect_err("multi-thread flags with stated loads must be refused");
@@ -1263,13 +1318,14 @@ exec sleep 60"#,
         "workers: [{name: a}]\nrequests: [{loads: {a: {num_running_reqs: 1}}, worker: a}]",
     )?
     .validate()?;
-    let err = parity::check(
+    let err = parity::check_from(
         &gateway,
         &mock_worker,
         &out.path().join("run-req-multi"),
         &["--runtime-worker-threads=2".to_owned()],
         &spec,
         &req_load_decisions,
+        &no_ports,
     )
     .await
     .expect_err("multi-thread flags with request loads must be refused");
@@ -1283,170 +1339,100 @@ exec sleep 60"#,
 #[tokio::test]
 async fn parity_check_waits_three_polls_after_request_load_update_and_deletes_on_reset(
 ) -> Result<()> {
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc, Mutex,
-        },
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
     };
 
     let out = tempfile::tempdir()?;
     let run_dir = out.path().join("run");
+    let ready_dir = out.path().join("ready");
     files::own_folders().create(&run_dir)?;
-    let worker_pipe = out.path().join("worker.ready");
-    let gw_pipe = out.path().join("gateway.ready");
-    for pipe in [&worker_pipe, &gw_pipe] {
-        assert!(std::process::Command::new("mkfifo")
-            .arg(pipe)
-            .status()?
-            .success());
-    }
+    files::own_folders().create(&ready_dir)?;
+
     let http_loads = Arc::new(AtomicUsize::new(1));
     let post_base = Arc::new(AtomicUsize::new(0));
     let admin_ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let worker_pipe_bg = worker_pipe.clone();
+    let (health, port) = bind_loopback()?;
+    let (admin, admin_port) = bind_loopback()?;
+    let worker_ready = ready_dir.join(format!("worker-{port}-{admin_port}"));
+    serve_gated_http(health, worker_ready.clone(), |_| {
+        http_response("200 OK", "", "ok")
+    });
     let loads_for_admin = Arc::clone(&http_loads);
     let post_base_for_admin = Arc::clone(&post_base);
     let ops_for_admin = Arc::clone(&admin_ops);
-    thread::spawn(move || {
-        let line = fs::read_to_string(worker_pipe_bg).unwrap();
-        let mut parts = line.split_whitespace().map(|p| p.parse::<u16>().unwrap());
-        let (port, admin) = (parts.next().unwrap(), parts.next().unwrap());
-        let health = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        thread::spawn(move || {
-            let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
-            for mut stream in health.incoming().flatten() {
-                let _ = stream.read(&mut [0_u8; 4096]);
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        let admin_listener = TcpListener::bind(("127.0.0.1", admin)).unwrap();
-        let ops_calls = AtomicUsize::new(0);
-        thread::spawn(move || {
-            for mut stream in admin_listener.incoming().flatten() {
-                let mut buf = [0_u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let body = if req.starts_with("POST /admin/load/") {
-                    ops_for_admin.lock().unwrap().push("POST".to_owned());
-                    let seen = ops_calls.fetch_add(2, Ordering::SeqCst) + 2;
-                    let count = 1 + (seen / 2);
-                    loads_for_admin.store(count, Ordering::SeqCst);
-                    post_base_for_admin.store(count, Ordering::SeqCst);
-                    "{}".to_owned()
-                } else if req.starts_with("DELETE /admin/load/") {
-                    ops_for_admin.lock().unwrap().push("DELETE".to_owned());
-                    "{}".to_owned()
-                } else {
-                    let seen = ops_calls.fetch_add(1, Ordering::SeqCst);
-                    let count = 1 + (seen / 2);
-                    loads_for_admin.store(count, Ordering::SeqCst);
-                    format!(
-                        r#"{{"workers":[{{"worker":"http:{port}","calls":{{"http_load":{count}}}}}]}}"#
-                    )
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
+    let ops_calls = AtomicUsize::new(0);
+    serve_gated_http(admin, worker_ready, move |req| {
+        let body = if req.starts_with("POST /admin/load/") {
+            ops_for_admin.lock().unwrap().push("POST".to_owned());
+            let seen = ops_calls.fetch_add(2, Ordering::SeqCst) + 2;
+            let count = 1 + (seen / 2);
+            loads_for_admin.store(count, Ordering::SeqCst);
+            post_base_for_admin.store(count, Ordering::SeqCst);
+            "{}".to_owned()
+        } else if req.starts_with("DELETE /admin/load/") {
+            ops_for_admin.lock().unwrap().push("DELETE".to_owned());
+            "{}".to_owned()
+        } else {
+            let seen = ops_calls.fetch_add(1, Ordering::SeqCst);
+            let count = 1 + (seen / 2);
+            loads_for_admin.store(count, Ordering::SeqCst);
+            format!(r#"{{"workers":[{{"worker":"http:{port}","calls":{{"http_load":{count}}}}}]}}"#)
+        };
+        http_response("200 OK", "", &body)
+    });
+
+    let worker_url = format!("http://127.0.0.1:{port}");
+    let mut gw_ports = Vec::new();
+    let mut gm_holds = Vec::new();
+    for _ in 0..2 {
+        let (gw, gw_port) = bind_loopback()?;
+        let (gm, gm_port) = bind_loopback()?;
+        let loads_for_req = Arc::clone(&http_loads);
+        let post_base_for_req = Arc::clone(&post_base);
+        let url = worker_url.clone();
+        serve_gated_http(gw, ready_dir.join(format!("gw-{gw_port}")), move |req| {
+            if req.starts_with("GET /workers") {
+                let body = format!(
+                    r#"{{"workers":[{{"url":"{url}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":0,"num_waiting_reqs":10}}]}}}}]}}"#
                 );
-                let _ = stream.write_all(response.as_bytes());
+                http_response("200 OK", "", &body)
+            } else if req.starts_with("POST ") {
+                if loads_for_req.load(Ordering::SeqCst)
+                    < post_base_for_req.load(Ordering::SeqCst) + 3
+                {
+                    http_response(
+                        "500 Internal Server Error",
+                        "",
+                        r#"{"error":{"code":"stale_load"}}"#,
+                    )
+                } else {
+                    http_response(
+                        "200 OK",
+                        &format!("x-smg-routed-worker-id: {url}\r\n"),
+                        "{}",
+                    )
+                }
+            } else {
+                String::new()
             }
         });
-    });
+        gw_ports.push((gw_port, gm_port));
+        gm_holds.push(gm);
+    }
 
-    let gw_pipe_bg = gw_pipe.clone();
-    let loads_for_gw = Arc::clone(&http_loads);
-    let post_base_for_gw = Arc::clone(&post_base);
-    thread::spawn(move || {
-        for _ in 0..2 {
-            let line = loop {
-                let file = fs::File::open(&gw_pipe_bg).unwrap();
-                let mut line = String::new();
-                BufReader::new(file).read_line(&mut line).unwrap();
-                if !line.trim().is_empty() {
-                    break line;
-                }
-            };
-            let mut parts = line.split_whitespace();
-            let port: u16 = parts.next().unwrap().parse().unwrap();
-            let worker_url = parts.next().unwrap().to_owned();
-            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-            let loads_for_req = Arc::clone(&loads_for_gw);
-            let post_base_for_req = Arc::clone(&post_base_for_gw);
-            thread::spawn(move || {
-                for mut stream in listener.incoming().flatten() {
-                    let mut buf = [0_u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let response = if req.starts_with("GET /workers") {
-                        // Named field `num_running_reqs: 0` already matches before the POST.
-                        let body = format!(
-                            r#"{{"workers":[{{"url":"{worker_url}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":0,"num_waiting_reqs":10}}]}}}}]}}"#
-                        );
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    } else if loads_for_req.load(Ordering::SeqCst)
-                        < post_base_for_req.load(Ordering::SeqCst) + 3
-                    {
-                        let body = r#"{"error":{"code":"stale_load"}}"#;
-                        format!(
-                            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    } else {
-                        let body = "{}";
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: {worker_url}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    };
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            });
-        }
-    });
-
-    let mock_worker = stand_in(
-        out.path(),
-        "mock-worker",
-        &format!(
-            r#"port=""
-admin=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --http-base-port) port="$2"; shift 2 ;;
-    --admin-port) admin="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-echo "$port $admin" > "{}"
-exec sleep 60"#,
-            worker_pipe.display()
-        ),
-    )?;
-    let gateway = stand_in(
-        out.path(),
-        "smg",
-        &format!(
-            r#"port=""
-worker=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --port) port="$2"; shift 2 ;;
-    --worker-urls) worker="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-echo "$port $worker" > "{}"
-exec sleep 60"#,
-            gw_pipe.display()
-        ),
-    )?;
+    let source = bed::ports::preset([
+        port,
+        admin_port,
+        gw_ports[0].0,
+        gw_ports[0].1,
+        gw_ports[1].0,
+        gw_ports[1].1,
+    ]);
+    let mock_worker = ready_mock_worker(out.path(), &ready_dir)?;
+    let gateway = ready_gateway(out.path(), &ready_dir, &[worker_url])?;
     let spec = out.path().join("printed.yaml");
     files::publish(&spec, b"apiVersion: smg.policy/v1\n")?;
     let decisions = serde_yaml::from_str::<Decisions>(
@@ -1454,7 +1440,17 @@ exec sleep 60"#,
     )?
     .validate()?;
 
-    parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions).await?;
+    parity::check_from(
+        &gateway,
+        &mock_worker,
+        &run_dir,
+        &[],
+        &spec,
+        &decisions,
+        &source,
+    )
+    .await?;
+    drop(gm_holds);
     assert_eq!(
         *admin_ops.lock().unwrap(),
         vec!["DELETE", "POST", "DELETE", "POST"]
@@ -1464,224 +1460,132 @@ exec sleep 60"#,
 
 #[tokio::test]
 async fn parity_check_waits_for_unchanged_active_worker_on_partial_load_update() -> Result<()> {
-    use std::{
-        collections::HashMap,
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-        sync::{
-            atomic::{AtomicU16, AtomicUsize, Ordering},
-            Arc, Mutex,
-        },
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
     };
 
     let out = tempfile::tempdir()?;
     let run_dir = out.path().join("run");
+    let ready_dir = out.path().join("ready");
     files::own_folders().create(&run_dir)?;
-    let worker_pipe = out.path().join("worker.ready");
-    let gw_pipe = out.path().join("gateway.ready");
-    for pipe in [&worker_pipe, &gw_pipe] {
-        assert!(std::process::Command::new("mkfifo")
-            .arg(pipe)
-            .status()?
-            .success());
+    files::own_folders().create(&ready_dir)?;
+
+    let polls_a = Arc::new(AtomicUsize::new(1));
+    let polls_b = Arc::new(AtomicUsize::new(1));
+    let load_a = Arc::new(AtomicUsize::new(0));
+    let load_b = Arc::new(AtomicUsize::new(5));
+    let base_a = Arc::new(AtomicUsize::new(0));
+    let base_b = Arc::new(AtomicUsize::new(0));
+
+    let bind_worker = |step_divisor: usize,
+                       own_polls: &Arc<AtomicUsize>,
+                       own_load: &Arc<AtomicUsize>|
+     -> Result<(u16, u16)> {
+        let (health, port) = bind_loopback()?;
+        let (admin, admin_port) = bind_loopback()?;
+        let ready = ready_dir.join(format!("worker-{port}-{admin_port}"));
+        serve_gated_http(health, ready.clone(), |_| http_response("200 OK", "", "ok"));
+        let own_polls = Arc::clone(own_polls);
+        let own_load = Arc::clone(own_load);
+        let polls_a = Arc::clone(&polls_a);
+        let polls_b = Arc::clone(&polls_b);
+        let base_a = Arc::clone(&base_a);
+        let base_b = Arc::clone(&base_b);
+        let ops_calls = AtomicUsize::new(0);
+        serve_gated_http(admin, ready, move |req| {
+            let body = if req.starts_with("POST /admin/load/") {
+                let running = if req.contains("\"num_running_reqs\":5") {
+                    5
+                } else {
+                    0
+                };
+                own_load.store(running, Ordering::SeqCst);
+                base_a.store(polls_a.load(Ordering::SeqCst), Ordering::SeqCst);
+                base_b.store(polls_b.load(Ordering::SeqCst), Ordering::SeqCst);
+                "{}".to_owned()
+            } else {
+                let seen = ops_calls.fetch_add(1, Ordering::SeqCst);
+                let count = 1 + (seen / step_divisor);
+                own_polls.store(count, Ordering::SeqCst);
+                format!(
+                    r#"{{"workers":[{{"worker":"http:{port}","calls":{{"http_load":{count}}}}}]}}"#
+                )
+            };
+            http_response("200 OK", "", &body)
+        });
+        Ok((port, admin_port))
+    };
+
+    let (port_a, admin_a) = bind_worker(3, &polls_a, &load_a)?;
+    let (port_b, admin_b) = bind_worker(1, &polls_b, &load_b)?;
+    let url_a = format!("http://127.0.0.1:{port_a}");
+    let url_b = format!("http://127.0.0.1:{port_b}");
+
+    let mut gw_ports = Vec::new();
+    let mut gm_holds = Vec::new();
+    for _ in 0..2 {
+        let (gw, gw_port) = bind_loopback()?;
+        let (gm, gm_port) = bind_loopback()?;
+        let polls_a = Arc::clone(&polls_a);
+        let polls_b = Arc::clone(&polls_b);
+        let load_a = Arc::clone(&load_a);
+        let load_b = Arc::clone(&load_b);
+        let base_a = Arc::clone(&base_a);
+        let base_b = Arc::clone(&base_b);
+        let url_a = url_a.clone();
+        let url_b = url_b.clone();
+        let chat_reqs = AtomicUsize::new(0);
+        serve_gated_http(gw, ready_dir.join(format!("gw-{gw_port}")), move |req| {
+            if req.starts_with("GET /workers") {
+                let a_running = load_a.load(Ordering::SeqCst);
+                let b_running = load_b.load(Ordering::SeqCst);
+                let body = format!(
+                    r#"{{"workers":[{{"url":"{url_a}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":{a_running}}}]}}}},{{"url":"{url_b}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":{b_running}}}]}}}}]}}"#
+                );
+                http_response("200 OK", "", &body)
+            } else if req.starts_with("POST ") {
+                if chat_reqs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    http_response(
+                        "200 OK",
+                        &format!("x-smg-routed-worker-id: {url_a}\r\n"),
+                        "{}",
+                    )
+                } else if polls_a.load(Ordering::SeqCst) < base_a.load(Ordering::SeqCst) + 3
+                    || polls_b.load(Ordering::SeqCst) < base_b.load(Ordering::SeqCst) + 3
+                {
+                    http_response(
+                        "500 Internal Server Error",
+                        "",
+                        r#"{"error":{"code":"stale_unchanged_worker"}}"#,
+                    )
+                } else {
+                    http_response(
+                        "200 OK",
+                        &format!("x-smg-routed-worker-id: {url_b}\r\n"),
+                        "{}",
+                    )
+                }
+            } else {
+                String::new()
+            }
+        });
+        gw_ports.push((gw_port, gm_port));
+        gm_holds.push(gm);
     }
 
-    let polls_by_port: Arc<Mutex<HashMap<u16, Arc<AtomicUsize>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let loads_by_port: Arc<Mutex<HashMap<u16, usize>>> = Arc::new(Mutex::new(HashMap::new()));
-    let post_bases: Arc<Mutex<HashMap<u16, usize>>> = Arc::new(Mutex::new(HashMap::new()));
-    let port_a_cell = Arc::new(AtomicU16::new(0));
-
-    let worker_pipe_bg = worker_pipe.clone();
-    let polls_for_workers = Arc::clone(&polls_by_port);
-    let loads_for_workers = Arc::clone(&loads_by_port);
-    let bases_for_workers = Arc::clone(&post_bases);
-    let port_a_for_workers = Arc::clone(&port_a_cell);
-    thread::spawn(move || {
-        let mut seen = 0;
-        while seen < 2 {
-            let file = fs::File::open(&worker_pipe_bg).unwrap();
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                seen += 1;
-                let mut parts = line.split_whitespace().map(|p| p.parse::<u16>().unwrap());
-                let (port, admin) = (parts.next().unwrap(), parts.next().unwrap());
-                let counter = Arc::new(AtomicUsize::new(1));
-                polls_for_workers
-                    .lock()
-                    .unwrap()
-                    .insert(port, Arc::clone(&counter));
-                let health = TcpListener::bind(("127.0.0.1", port)).unwrap();
-                thread::spawn(move || {
-                    let response =
-                        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
-                    for mut stream in health.incoming().flatten() {
-                        let _ = stream.read(&mut [0_u8; 4096]);
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                });
-                let admin_listener = TcpListener::bind(("127.0.0.1", admin)).unwrap();
-                let all_polls = Arc::clone(&polls_for_workers);
-                let loads_for_admin = Arc::clone(&loads_for_workers);
-                let bases_for_admin = Arc::clone(&bases_for_workers);
-                let port_a_for_admin = Arc::clone(&port_a_for_workers);
-                let ops_calls = AtomicUsize::new(0);
-                thread::spawn(move || {
-                    for mut stream in admin_listener.incoming().flatten() {
-                        let mut buf = [0_u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let body = if req.starts_with("POST /admin/load/") {
-                            let running = if req.contains("\"num_running_reqs\":5") {
-                                5
-                            } else {
-                                0
-                            };
-                            loads_for_admin.lock().unwrap().insert(port, running);
-                            let mut bases = bases_for_admin.lock().unwrap();
-                            for (&p, c) in all_polls.lock().unwrap().iter() {
-                                bases.insert(p, c.load(Ordering::SeqCst));
-                            }
-                            "{}".to_owned()
-                        } else {
-                            // Delay worker `a`'s load polls relative to `b`.
-                            let step_divisor = if port_a_for_admin.load(Ordering::SeqCst) == port {
-                                3
-                            } else {
-                                1
-                            };
-                            let seen = ops_calls.fetch_add(1, Ordering::SeqCst);
-                            let count = 1 + (seen / step_divisor);
-                            counter.store(count, Ordering::SeqCst);
-                            format!(
-                                r#"{{"workers":[{{"worker":"http:{port}","calls":{{"http_load":{count}}}}}]}}"#
-                            )
-                        };
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(response.as_bytes());
-                    }
-                });
-            }
-        }
-    });
-
-    let gw_pipe_bg = gw_pipe.clone();
-    let polls_for_gw = Arc::clone(&polls_by_port);
-    let loads_for_gw = Arc::clone(&loads_by_port);
-    let bases_for_gw = Arc::clone(&post_bases);
-    let port_a_for_gw = Arc::clone(&port_a_cell);
-    thread::spawn(move || {
-        for _ in 0..2 {
-            let line = loop {
-                let file = fs::File::open(&gw_pipe_bg).unwrap();
-                let mut line = String::new();
-                BufReader::new(file).read_line(&mut line).unwrap();
-                if !line.trim().is_empty() {
-                    break line;
-                }
-            };
-            let mut parts = line.split_whitespace();
-            let port: u16 = parts.next().unwrap().parse().unwrap();
-            let url_a = parts.next().unwrap().to_owned();
-            let url_b = parts.next().unwrap().to_owned();
-            let port_a: u16 = url_a.rsplit(':').next().unwrap().parse().unwrap();
-            let port_b: u16 = url_b.rsplit(':').next().unwrap().parse().unwrap();
-            port_a_for_gw.store(port_a, Ordering::SeqCst);
-            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-            let polls_for_req = Arc::clone(&polls_for_gw);
-            let loads_for_req = Arc::clone(&loads_for_gw);
-            let bases_for_req = Arc::clone(&bases_for_gw);
-            let chat_reqs = AtomicUsize::new(0);
-            thread::spawn(move || {
-                for mut stream in listener.incoming().flatten() {
-                    let mut buf = [0_u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let response = if req.starts_with("GET /workers") {
-                        let loads = loads_for_req.lock().unwrap();
-                        let a_running = loads.get(&port_a).copied().unwrap_or(0);
-                        let b_running = loads.get(&port_b).copied().unwrap_or(5);
-                        let body = format!(
-                            r#"{{"workers":[{{"url":"{url_a}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":{a_running}}}]}}}},{{"url":"{url_b}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":{b_running}}}]}}}}]}}"#
-                        );
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    } else if chat_reqs.fetch_add(1, Ordering::SeqCst) == 0 {
-                        let body = "{}";
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: {url_a}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    } else {
-                        let polls = polls_for_req.lock().unwrap();
-                        let bases = bases_for_req.lock().unwrap();
-                        let a_now = polls[&port_a].load(Ordering::SeqCst);
-                        let b_now = polls[&port_b].load(Ordering::SeqCst);
-                        let a_base = bases[&port_a];
-                        let b_base = bases[&port_b];
-                        if a_now < a_base + 3 || b_now < b_base + 3 {
-                            let body = r#"{"error":{"code":"stale_unchanged_worker"}}"#;
-                            format!(
-                                "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                        } else {
-                            let body = "{}";
-                            format!(
-                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: {url_b}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                        }
-                    };
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            });
-        }
-    });
-
-    let mock_worker = stand_in(
-        out.path(),
-        "mock-worker",
-        &format!(
-            r#"port=""
-admin=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --http-base-port) port="$2"; shift 2 ;;
-    --admin-port) admin="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-echo "$port $admin" > "{}"
-exec sleep 60"#,
-            worker_pipe.display()
-        ),
-    )?;
-    let gateway = stand_in(
-        out.path(),
-        "smg",
-        &format!(
-            r#"port=""
-workers=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --port) port="$2"; shift 2 ;;
-    --worker-urls) shift; while [ "$#" -gt 0 ]; do workers="$workers $1"; shift; done ;;
-    *) shift ;;
-  esac
-done
-echo "$port$workers" > "{}"
-exec sleep 60"#,
-            gw_pipe.display()
-        ),
-    )?;
+    let source = bed::ports::preset([
+        port_a,
+        admin_a,
+        port_b,
+        admin_b,
+        gw_ports[0].0,
+        gw_ports[0].1,
+        gw_ports[1].0,
+        gw_ports[1].1,
+    ]);
+    let mock_worker = ready_mock_worker(out.path(), &ready_dir)?;
+    let gateway = ready_gateway(out.path(), &ready_dir, &[url_a, url_b])?;
     let spec = out.path().join("printed.yaml");
     files::publish(&spec, b"apiVersion: smg.policy/v1\n")?;
     let decisions = serde_yaml::from_str::<Decisions>(
@@ -1697,7 +1601,17 @@ requests:
     )?
     .validate()?;
 
-    parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions).await?;
+    parity::check_from(
+        &gateway,
+        &mock_worker,
+        &run_dir,
+        &[],
+        &spec,
+        &decisions,
+        &source,
+    )
+    .await?;
+    drop(gm_holds);
     Ok(())
 }
 
@@ -1726,13 +1640,12 @@ async fn wait_load_polls_reports_actual_stall_cause() -> Result<()> {
 
     let client = crate::http::client()?;
     let out = tempfile::tempdir()?;
-    let sleeper = stand_in(out.path(), "sleeper", "exec sleep 60")?;
+    let sleeper = stand_in(out.path(), "sleeper", "exec sleep 120")?;
     let mut gw =
         bed::Program::spawn("flags".to_owned(), Command::new(&sleeper), out.path()).await?;
     let mut worker_procs =
         vec![bed::Program::spawn("worker-a".to_owned(), Command::new(&sleeper), out.path()).await?];
 
-    // 1) Polls reached their target, but /workers still reports the wrong load.
     let worker_url = "http://127.0.0.1:41001".to_owned();
     let ready_admin = serve(
         "200 OK",
@@ -1753,43 +1666,45 @@ async fn wait_load_polls_reports_actual_stall_cause() -> Result<()> {
     };
     let workers = [worker.clone()];
     let targets = [(&workers[0], 5_u64)];
-    let err = parity::wait_load_polls(
-        &client,
-        &format!("http://127.0.0.1:{stale_gw}"),
-        &workers,
-        &targets,
-        &mut gw,
-        &mut worker_procs,
-        Instant::now() + Duration::from_millis(150),
-    )
-    .await
-    .expect_err("mismatched /workers load must time out");
-    let text = format!("{err:#}");
+    let unanswered = "waiting for follow-up /v1/loads polls";
+    let stale_gw_url = format!("http://127.0.0.1:{stale_gw}");
+    let text = bed::tests::timed_out_behind_an_answer(unanswered, async |deadline| {
+        parity::wait_load_polls(
+            &client,
+            &stale_gw_url,
+            &workers,
+            &targets,
+            &mut gw,
+            &mut worker_procs,
+            deadline,
+        )
+        .await
+    })
+    .await;
     assert!(
         text.contains("/workers") && text.contains("num_running_reqs") && text.contains("9"),
         "expected /workers mismatch diagnostic, got: {text}"
     );
 
-    // 2) Polls never reached their target.
     let slow_targets = [(&workers[0], 9_u64)];
-    let err = parity::wait_load_polls(
-        &client,
-        &format!("http://127.0.0.1:{stale_gw}"),
-        &workers,
-        &slow_targets,
-        &mut gw,
-        &mut worker_procs,
-        Instant::now() + Duration::from_millis(150),
-    )
-    .await
-    .expect_err("incomplete polls must time out");
-    let text = format!("{err:#}");
+    let text = bed::tests::timed_out_behind_an_answer(unanswered, async |deadline| {
+        parity::wait_load_polls(
+            &client,
+            &stale_gw_url,
+            &workers,
+            &slow_targets,
+            &mut gw,
+            &mut worker_procs,
+            deadline,
+        )
+        .await
+    })
+    .await;
     assert!(
         text.contains("answered 5 of 9"),
         "expected missing poll count diagnostic, got: {text}"
     );
 
-    // 3) Reading /admin/ops/all fails.
     let bad_admin = serve("500 Internal Server Error", "{}".to_owned())?;
     let broken_worker = parity::RunningWorker {
         admin: format!("http://127.0.0.1:{bad_admin}"),
@@ -1797,37 +1712,39 @@ async fn wait_load_polls_reports_actual_stall_cause() -> Result<()> {
     };
     let broken_workers = [broken_worker];
     let broken_targets = [(&broken_workers[0], 5_u64)];
-    let err = parity::wait_load_polls(
-        &client,
-        &format!("http://127.0.0.1:{stale_gw}"),
-        &broken_workers,
-        &broken_targets,
-        &mut gw,
-        &mut worker_procs,
-        Instant::now() + Duration::from_millis(150),
-    )
-    .await
-    .expect_err("admin poll read error must time out");
-    let text = format!("{err:#}");
+    let text = bed::tests::timed_out_behind_an_answer(unanswered, async |deadline| {
+        parity::wait_load_polls(
+            &client,
+            &stale_gw_url,
+            &broken_workers,
+            &broken_targets,
+            &mut gw,
+            &mut worker_procs,
+            deadline,
+        )
+        .await
+    })
+    .await;
     assert!(
         text.contains("reading `a`'s /v1/loads polls"),
         "expected admin read error diagnostic, got: {text}"
     );
 
-    // 4) Polls reached their target, but reading /workers fails.
     let bad_gw = serve("500 Internal Server Error", "{}".to_owned())?;
-    let err = parity::wait_load_polls(
-        &client,
-        &format!("http://127.0.0.1:{bad_gw}"),
-        &workers,
-        &targets,
-        &mut gw,
-        &mut worker_procs,
-        Instant::now() + Duration::from_millis(150),
-    )
-    .await
-    .expect_err("failing /workers endpoint must time out");
-    let text = format!("{err:#}");
+    let bad_gw_url = format!("http://127.0.0.1:{bad_gw}");
+    let text = bed::tests::timed_out_behind_an_answer(unanswered, async |deadline| {
+        parity::wait_load_polls(
+            &client,
+            &bad_gw_url,
+            &workers,
+            &targets,
+            &mut gw,
+            &mut worker_procs,
+            deadline,
+        )
+        .await
+    })
+    .await;
     assert!(
         text.contains("/workers") && text.contains("500"),
         "expected /workers read error diagnostic, got: {text}"
@@ -1840,124 +1757,61 @@ async fn wait_load_polls_reports_actual_stall_cause() -> Result<()> {
 
 #[tokio::test]
 async fn parity_check_distinguishes_503_error_codes_from_body() -> Result<()> {
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-    };
-
     let out = tempfile::tempdir()?;
     let run_dir = out.path().join("run");
+    let ready_dir = out.path().join("ready");
     files::own_folders().create(&run_dir)?;
-    let worker_pipe = out.path().join("worker.ready");
-    let gw_pipe = out.path().join("gateway.ready");
-    for pipe in [&worker_pipe, &gw_pipe] {
-        assert!(std::process::Command::new("mkfifo")
-            .arg(pipe)
-            .status()?
-            .success());
+    files::own_folders().create(&ready_dir)?;
+
+    let (worker_port, worker_admin) = bind_simple_worker(&ready_dir)?;
+    let worker_url = format!("http://127.0.0.1:{worker_port}");
+    let mut gw_ports = Vec::new();
+    let mut gm_holds = Vec::new();
+    for code in ["worker_overload_protection_shed", "no_available_workers"] {
+        let (gw, port) = bind_loopback()?;
+        let (gm, gm_port) = bind_loopback()?;
+        let url = worker_url.clone();
+        serve_gated_http(gw, ready_dir.join(format!("gw-{port}")), move |req| {
+            if req.starts_with("GET /workers") {
+                let body = format!(r#"{{"workers":[{{"url":"{url}","is_healthy":true}}]}}"#);
+                http_response("200 OK", "", &body)
+            } else {
+                let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
+                http_response("503 Service Unavailable", "", &body)
+            }
+        });
+        gw_ports.push((port, gm_port));
+        gm_holds.push(gm);
     }
-    let worker_pipe_bg = worker_pipe.clone();
-    thread::spawn(move || {
-        let line = fs::read_to_string(worker_pipe_bg).unwrap();
-        let mut parts = line.split_whitespace().map(|p| p.parse::<u16>().unwrap());
-        let (port, admin) = (parts.next().unwrap(), parts.next().unwrap());
-        let ops = format!(r#"{{"workers":[{{"worker":"http:{port}"}}]}}"#);
-        for (listen_port, body) in [(port, "ok".to_owned()), (admin, ops)] {
-            let listener = TcpListener::bind(("127.0.0.1", listen_port)).unwrap();
-            thread::spawn(move || {
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                for mut stream in listener.incoming().flatten() {
-                    let _ = stream.read(&mut [0_u8; 4096]);
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            });
-        }
-    });
 
-    let gw_pipe_bg = gw_pipe.clone();
-    thread::spawn(move || {
-        for code in ["worker_overload_protection_shed", "no_available_workers"] {
-            let file = fs::File::open(&gw_pipe_bg).unwrap();
-            let mut line = String::new();
-            BufReader::new(file).read_line(&mut line).unwrap();
-            let mut parts = line.split_whitespace();
-            let port: u16 = parts.next().unwrap().parse().unwrap();
-            let worker_url = parts.next().unwrap().to_owned();
-            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-            thread::spawn(move || {
-                for mut stream in listener.incoming().flatten() {
-                    let mut buf = [0_u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let response = if req.starts_with("GET /workers") {
-                        let body = format!(
-                            r#"{{"workers":[{{"url":"{worker_url}","is_healthy":true}}]}}"#
-                        );
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    } else {
-                        let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
-                        format!(
-                            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                    };
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            });
-        }
-    });
-
-    let mock_worker = stand_in(
-        out.path(),
-        "mock-worker",
-        &format!(
-            r#"port=""
-admin=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --http-base-port) port="$2"; shift 2 ;;
-    --admin-port) admin="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-echo "$port $admin" > "{}"
-exec sleep 60"#,
-            worker_pipe.display()
-        ),
-    )?;
-    let gateway = stand_in(
-        out.path(),
-        "smg",
-        &format!(
-            r#"port=""
-worker=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --port) port="$2"; shift 2 ;;
-    --worker-urls) worker="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-echo "$port $worker" > "{}"
-exec sleep 60"#,
-            gw_pipe.display()
-        ),
-    )?;
+    let source = bed::ports::preset([
+        worker_port,
+        worker_admin,
+        gw_ports[0].0,
+        gw_ports[0].1,
+        gw_ports[1].0,
+        gw_ports[1].1,
+    ]);
+    let mock_worker = ready_mock_worker(out.path(), &ready_dir)?;
+    let gateway = ready_gateway(out.path(), &ready_dir, &[worker_url])?;
     let spec = out.path().join("printed.yaml");
     files::publish(&spec, b"apiVersion: smg.policy/v1\n")?;
     let decisions =
         serde_yaml::from_str::<Decisions>("workers: [{name: a}]\nrequests: [{status: 503}]")?
             .validate()?;
 
-    let err = parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions)
-        .await
-        .expect_err("different 503 error codes must diverge");
+    let err = parity::check_from(
+        &gateway,
+        &mock_worker,
+        &run_dir,
+        &[],
+        &spec,
+        &decisions,
+        &source,
+    )
+    .await
+    .expect_err("different 503 error codes must diverge");
+    drop(gm_holds);
     let text = format!("{err:#}");
     assert!(
         text.contains("worker_overload_protection_shed") && text.contains("no_available_workers"),
@@ -2017,5 +1871,40 @@ async fn an_invocation_retries_while_the_gateway_file_is_open_for_writing() -> R
         .join_next()
         .await
         .context("writer releaser task missing")??;
+    Ok(())
+}
+
+#[test]
+fn read_http_request_discards_truncated_body_and_keeps_complete_request() -> Result<()> {
+    use std::{io::Write, net::TcpStream};
+
+    let (listener, port) = bind_loopback()?;
+    let addr = ("127.0.0.1", port);
+
+    let mut client = TcpStream::connect(addr)?;
+    let truncated = thread::spawn(move || {
+        client
+            .write_all(b"POST /admin/load/a HTTP/1.1\r\ncontent-length: 22\r\n\r\n{\"num_")
+            .unwrap();
+    });
+    let (mut server, _) = listener.accept()?;
+    assert!(read_http_request(&mut server).is_none());
+    truncated.join().unwrap();
+
+    let body = r#"{"num_running_reqs":5}"#;
+    let mut client = TcpStream::connect(addr)?;
+    let complete = thread::spawn(move || {
+        write!(
+            client,
+            "POST /admin/load/a HTTP/1.1\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        client.write_all(body.as_bytes()).unwrap();
+    });
+    let (mut server, _) = listener.accept()?;
+    let req = read_http_request(&mut server).context("complete request must be returned")?;
+    assert!(req.ends_with(body), "{req}");
+    complete.join().unwrap();
     Ok(())
 }

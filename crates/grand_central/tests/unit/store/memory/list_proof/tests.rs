@@ -1,6 +1,3 @@
-//! The first take sets the list's proof state. The first opening after that take starts the
-//! timeout only if the list is still unproven.
-
 use std::time::{Duration, Instant};
 
 use super::UNPROVEN_FOR;
@@ -57,7 +54,6 @@ fn a_store_that_took_no_lead_holds_no_watch_and_its_first_take_still_starts_the_
     assert!(store.list_unproven(now));
 }
 
-/// Each reader checks the bound without waiting for a task to clear the word.
 #[test]
 fn a_first_take_over_no_row_starts_the_list_unproven_until_the_bound_from_its_opening() {
     let store = MemoryStore::new();
@@ -69,11 +65,9 @@ fn a_first_take_over_no_row_starts_the_list_unproven_until_the_bound_from_its_op
     assert!(store.list_unproven(taken));
     assert!(store.list_unproven(last));
     assert_eq!(read(&store, opened + UNPROVEN_FOR), [false; 3]);
-    // Reading at the bound leaves the word intact for earlier timestamps.
     assert!(store.list_unproven(last));
 }
 
-/// This lead writes no rows before opening. Opening preserves a held watch or explicit proof.
 #[test]
 fn a_take_whose_lead_has_not_opened_bears_the_word_with_no_bound() {
     let store = MemoryStore::new();
@@ -96,7 +90,6 @@ fn a_take_whose_lead_has_not_opened_bears_the_word_with_no_bound() {
     assert!(!proven.list_owes_a_look());
 }
 
-/// A standby inherits its leader's rows as they stand, even pending ones.
 #[test]
 fn a_take_over_a_row_leaves_the_list_proven() {
     let standby = MemoryStore::new();
@@ -110,7 +103,6 @@ fn a_take_over_a_row_leaves_the_list_proven() {
     assert_eq!(read(&standby, taken), [false; 3]);
 }
 
-/// Taking the lead again proves nothing, even after local registration, and cannot undo proof.
 #[test]
 fn a_later_take_and_a_later_opening_keep_the_word_and_its_first_bound() {
     let store = MemoryStore::new();
@@ -132,7 +124,6 @@ fn a_later_take_and_a_later_opening_keep_the_word_and_its_first_bound() {
     assert_eq!(read(&store, opened + 3 * SECOND), [false; 3]);
 }
 
-/// The feed ignores the clock when deciding whether to look, so it can detect expiry.
 #[test]
 fn an_unproven_word_owes_a_look_until_one_turns_it_and_past_its_bound_too() {
     let store = MemoryStore::new();
@@ -152,8 +143,6 @@ fn an_unproven_word_owes_a_look_until_one_turns_it_and_past_its_bound_too() {
     assert!(!standby.list_owes_a_look());
 }
 
-/// The first watch held for an unproven list pauses decisions until proof or the original bound,
-/// even if the watch ends. The store counts no streams.
 #[test]
 fn the_first_held_watch_turns_the_word_and_the_leader_decides_nothing_until_it_is_proven() {
     let store = MemoryStore::new();
@@ -171,7 +160,6 @@ fn the_first_held_watch_turns_the_word_and_the_leader_decides_nothing_until_it_i
     assert_eq!(read(&store, last), [false; 3]);
 }
 
-/// An unchanged epoch rules out both row and status writes since the proof.
 #[test]
 fn the_rows_read_proven_where_one_stands_and_none_is_pending() {
     let store = MemoryStore::new();
@@ -207,7 +195,6 @@ fn an_unsynced_take_leaves_existing_rows_unproven_and_unprovable_before_opening(
     assert_eq!(read(&standby, opened + UNPROVEN_FOR - MICRO), [true; 3]);
     assert_eq!(read(&standby, opened + UNPROVEN_FOR), [false; 3]);
 
-    // An unsynced takeover after a proven lead turns the list unproven again.
     standby.list_proven();
     assert_eq!(read(&standby, opened), [false; 3]);
     standby.lead_taken(4, false);
@@ -229,7 +216,6 @@ fn stale_proof_or_bound_cannot_overwrite_a_new_unsynced_takeover() {
     store.lead_opened(first_open);
     let first_epoch = store.list_proof().expect("first lead is dated");
 
-    // A concurrent unsynced takeover resets the word and bumps list_epoch.
     store.lead_taken(4, false);
     assert!(!store.list_proven_at(first_epoch));
     assert!(!store.list_bound_passed(first_open + UNPROVEN_FOR));

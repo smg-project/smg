@@ -1,5 +1,3 @@
-//! `/v1/completions` keeps `CompletionRequest` in context without a `GenerateRequest` conversion.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -31,8 +29,6 @@ impl PipelineStage for CompletionPreparationStage {
         let tokenizer =
             utils::resolve_tokenizer(ctx, "CompletionPreparationStage::execute").map_err(|e| *e)?;
 
-        // For prompt IDs, `logit_bias` keys and `stop_token_ids`, defer the embedding bound
-        // lookup to `first_unknown_token_id` (unknown ID or no tokenizer vocabulary).
         let worker_registry = &ctx.components.worker_registry;
         let model_id = ctx.input.model_id.as_str();
         let embedding_rows = || reported_embedding_rows(worker_registry, model_id);
@@ -102,8 +98,7 @@ impl PipelineStage for CompletionPreparationStage {
     }
 }
 
-/// Send completion text as written, without adding special tokens. The encoder borrows
-/// the single copy made for each prompt.
+/// Send completion text as written, without adding special tokens.
 async fn encode_prompts(
     tokenizer: &Arc<dyn Tokenizer>,
     prompts: &[String],
@@ -130,7 +125,6 @@ async fn encode_prompts(
         .collect())
 }
 
-/// Format `prompt` or `prompt[b]` only on rejection.
 #[derive(Clone, Copy)]
 enum PromptField {
     Whole,
@@ -146,11 +140,8 @@ impl std::fmt::Display for PromptField {
     }
 }
 
-/// Check lists before decoding and stop at the first rejection. Use the same embedding bound
-/// as `/generate` uses for `input_ids` to prevent out-of-range indexing on headless engines.
-/// Send IDs unchanged. For `echo` and text routing, keep special tokens as the engines do,
-/// but omit engine-only IDs from the text (see [`decodable_ids`]). [`utils::decode_ids_blocking`]
-/// decodes the batch in one pass, using the pool above the same size limit as text prompts.
+/// Use the same embedding bound as `/generate` uses for `input_ids` to prevent out-of-range
+/// indexing on headless engines.
 async fn token_prompts(
     tokenizer: &Arc<dyn Tokenizer>,
     batches: &[Vec<u32>],

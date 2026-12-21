@@ -1,4 +1,3 @@
-//! hf-tok: the adapter of the `tokenizers` crate, read directly through its default pipeline.
 #![allow(clippy::expect_used)]
 
 #[path = "../../cells.rs"]
@@ -99,7 +98,6 @@ impl Tok for Hf {
     }
 }
 
-/// `tokenizer.json` of the directory (or `--file <name>`); the crate reads no `tokenizer_config.json`.
 fn factory(dir: &Path, flags: &HashMap<String, String>) -> Result<Box<dyn Tok>, String> {
     let file = match flags.get("file") {
         Some(f) => dir.join(f),

@@ -1,25 +1,5 @@
 //! `GET /policy/explain/{request_id}`: the newest routing decision Grand Central kept of one
-//! request, in the JSON the Grand Central crate writes a kept decision in. The gateway adds each
-//! worker's address and writes no other field.
-//!
-//! The engine keeps a sample of its picks and sheds where the policy spec sets `explain.sample`. A
-//! kept decision stands under the id its route stated as the request's own: the id in the body,
-//! where the route reads the body and hands that id on. Where the route stated none, it stands
-//! under the gateway's own id, the one the response's `x-request-id` header shows. Under a policy
-//! spec that keeps a sample, the gateway restates that id on the request (`middleware::request_id`)
-//! and the engine reads it from there. A request that states no id and whose route hands its
-//! placement no headers keeps no decision. An id with no record is answered 404 with the reason, in
-//! the control plane's error envelope.
-//!
-//! A decision kept under the gateway's own id may be one its route let go: a request forwarded
-//! unread and handed back to the buffered path behind its pick is placed again, and where its
-//! body states an id, the second decision stands under that id.
-//!
-//! Under a controller (`--grand-central-address`) the ring holds only the decisions of this
-//! gateway's own engine. A request the controller placed leaves no record here; the controller
-//! keeps its sample and its own `Explain` call reads it. The 404 then says so and ends with the
-//! name this gateway states to its controller: the `gateway_id` that call takes beside the
-//! request's ID.
+//! request; under a controller only this gateway's own engine's decisions are here.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -35,28 +15,21 @@ use smg_worker::identity::basic::Worker;
 use super::AppState;
 use crate::admin::{json::refusal, params::AdminPath};
 
-/// The gateway does not run Grand Central: the classic policies place its requests and keep no
-/// decision.
 const OFF: (&str, &str) = (
     "GRAND_CENTRAL_OFF",
     "Grand Central is off: no routing decision is kept",
 );
 
-/// The engine runs under a policy spec that keeps no decision.
 const NO_SAMPLE: (&str, &str) = (
     "EXPLAIN_SAMPLE_OFF",
     "The policy spec keeps no sample: it sets no explain.sample",
 );
 
-/// The engine keeps a sample and no record answers the id: the request was not in the sample,
-/// stated another id or none, or its record has left the ring.
 const NOT_KEPT: (&str, &str) = (
     "DECISION_NOT_KEPT",
     "No decision of that request id is in the ring",
 );
 
-/// [`NOT_KEPT`] under a controller (`--grand-central-address`): the same code and one sentence
-/// more. The handler ends the reason with the name this gateway states to its controller.
 const NOT_KEPT_HERE: (&str, &str) = (
     NOT_KEPT.0,
     "No decision of that request id is in the ring. This gateway is under a Grand Central \
@@ -68,8 +41,6 @@ fn not_found((code, reason): (&str, &str)) -> Response {
     refusal(StatusCode::NOT_FOUND, code, reason.to_string())
 }
 
-/// Each worker by the id the engine knows it by, with its `Worker::redacted_url`: a credential
-/// in a registered URL is not in it.
 fn addresses(workers: &[Arc<dyn Worker>]) -> HashMap<WorkerId, &str> {
     workers
         .iter()
@@ -77,17 +48,8 @@ fn addresses(workers: &[Arc<dyn Worker>]) -> HashMap<WorkerId, &str> {
         .collect()
 }
 
-/// 200 with the kept decision of the request the id names, or 404 with one of three reasons
-/// ([`OFF`], [`NO_SAMPLE`], [`NOT_KEPT`]; under a controller the third is [`NOT_KEPT_HERE`]).
-/// This handler refuses no id for its form: an id the path extractor read is looked up as given.
-///
-/// The body is `DecisionRecord::json` under the engine of the policy spec in force. Workers are
-/// written with their [`addresses`], read once from the registry; a worker that has left the
-/// registry since is written with its id and no address.
-///
-/// An id is no secret and no proof of who asked: a client may state any text as its request's
-/// id, in the body or in a request-id header the gateway reads. Of the records kept under one
-/// text, the newest is read.
+/// An id is no secret and no proof of who asked: a client may state any text as its request's id,
+/// and of the records kept under one text the newest is read.
 pub(super) async fn get(
     State(state): State<Arc<AppState>>,
     AdminPath(request_id): AdminPath<String>,

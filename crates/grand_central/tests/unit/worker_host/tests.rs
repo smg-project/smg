@@ -1,5 +1,3 @@
-//! The worker host's test helpers that the stock controller's cases read.
-
 use super::KvTables;
 pub(crate) use super::{
     found::tests::{processing, PREPARED},
@@ -13,9 +11,6 @@ pub(crate) use super::{
     },
 };
 
-/// Writes `size` as `model`'s block size of record in `tables`, as a
-/// registration writes it. With no size it drops the size of record, as the
-/// end of the model's last events subscription does.
 pub(crate) fn block_size_of_record(tables: &KvTables, model: &str, size: Option<u32>) {
     match size {
         Some(size) => tables.set_block_size(model, size),

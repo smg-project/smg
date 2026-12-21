@@ -15,12 +15,9 @@ use crate::{
 
 const HEAD_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The result of one capacity-aware Prefill worker selection attempt.
-///
-/// The callback passed to [`PrefillAdmission::admit`] must first return [`Self::Unavailable`]
-/// when no healthy, model-matching worker exists. It must then return [`Self::AtCapacity`]
-/// without running its routing policy when no remaining candidate has capacity: a policy such
-/// as cache-aware routing commits routing state in its selection method.
+/// The [`PrefillAdmission::admit`] callback must return `Unavailable` when no healthy,
+/// model-matching worker exists, then `AtCapacity` without running its policy: a policy such as
+/// cache-aware routing commits state when selecting.
 pub enum PrefillAdmissionAttempt<T> {
     Selected(PrefillSelection<T>),
     AtCapacity,
@@ -28,10 +25,6 @@ pub enum PrefillAdmissionAttempt<T> {
 }
 
 /// A selected worker and the caller-owned value associated with it.
-///
-/// Callers cannot construct this type directly: use [`PrefillSelectionContext::select`], so the
-/// capacity check and selection stay under the admission lock.
-/// stay under the admission lock.
 pub struct PrefillSelection<T> {
     worker: Arc<dyn Worker>,
     value: T,
@@ -45,15 +38,13 @@ pub struct PrefillSelectionContext<'a> {
 }
 
 impl PrefillSelectionContext<'_> {
-    /// Whether this Router can start another Prefill request on `worker`. `false` for a new
-    /// request when an older request is queued: the caller can still detect `Unavailable`, but
-    /// cannot run its policy or bypass the queue.
+    /// `false` for a new request while an older one is queued, so the callback can still detect
+    /// `Unavailable` but cannot run its policy or bypass the queue.
     pub fn has_capacity(&self, worker: &Arc<dyn Worker>) -> bool {
         self.selection_allowed && worker.load() < self.max_inflight_requests_per_worker
     }
 
-    /// Commit a worker selected from candidates for which
-    /// [`Self::has_capacity`] returned `true`.
+    /// Commit a worker selected from candidates for which [`Self::has_capacity`] returned `true`.
     pub fn select<T>(&self, worker: Arc<dyn Worker>, value: T) -> PrefillAdmissionAttempt<T> {
         if self.has_capacity(&worker) {
             PrefillAdmissionAttempt::Selected(PrefillSelection { worker, value })
@@ -70,7 +61,7 @@ pub enum PrefillAdmissionRejection {
     Unavailable,
 }
 
-/// A successful Prefill admission.
+/// A successful Prefill admission: the caller's selected value and the slot reserved for it.
 #[must_use = "dropping the result releases the Prefill reservation"]
 pub struct AdmittedPrefill<T> {
     pub selected: T,
@@ -78,9 +69,6 @@ pub struct AdmittedPrefill<T> {
 }
 
 /// One Router-local Prefill slot on a specific worker.
-///
-/// Dropping this value releases both the admission count and the worker load,
-/// then wakes the head of the Router-wide FIFO queue.
 #[must_use = "the reservation must be held until the Prefill phase ends"]
 pub struct PrefillReservation {
     inner: Arc<PrefillAdmissionInner>,
@@ -101,35 +89,17 @@ impl Drop for PrefillReservation {
     }
 }
 
-/// The Prefill load one client request holds from its selection to its prefill's send: the one
-/// form of that load which is not sent. The worker is counted from the selection on, under the
-/// route's own key; Grand Central is told nothing yet.
-///
-/// `sent` is the only way to the load held through the Prefill phase ([`PrefillLoadGuard`]); a
-/// route says the send where it hands the prefill's request to its client. This load has no
-/// replica: a request that goes out as several says its send once, ahead of them. A route that
-/// sends no prefill drops it: the worker is counted no more, and what the answer left with the
-/// load is let go, which Grand Central hears as a release.
+/// The Prefill load one client request holds from its selection until its prefill is sent, when
+/// `sent` turns it into a [`PrefillLoadGuard`].
 #[must_use = "the load is sent where the prefill goes out, or dropped where it never does"]
 pub struct PrefillAhead {
     /// The worker's count and, with admission, its slot. Released first.
     load: PrefillLoadGuard,
-    /// What the prefill's answer owes its send ([`Placed::unsent`]).
-    /// `None` of an answer the classic policies gave.
     unsent: Option<Unsent>,
-    /// The count owed where the gateway placed the pair in its controller's stead
-    /// ([`CountAtSend`]), for the first leg that goes out; beside `unsent`, so a classic answer
-    /// that owes it reads as classic.
     count: CountAtSend,
 }
 
 impl PrefillAhead {
-    /// The prefill's request goes out now: the load as the request holds it through its Prefill
-    /// phase. An answer of the classic policies hands its load on as it stands, by the one test of
-    /// what the answer left. For an answer of Grand Central the engine hears the dispatch, the
-    /// load's guard keeps the engine's side to the load's release, and from here on it counts the
-    /// worker under the routing value the engine names ([`Unsent::sent`]). The count the request
-    /// owes comes beside the load, for the prefill's send to make.
     #[inline]
     pub(crate) fn sent(mut self) -> (PrefillLoadGuard, CountAtSend) {
         if let Some(unsent) = self.unsent {
@@ -138,42 +108,28 @@ impl PrefillAhead {
         (self.load, self.count)
     }
 
-    /// The count, taken out for a leg that goes out ahead of the prefill,
-    /// or in its stead: the request's encoders, or a decode sent with no
-    /// prefill.
     #[inline]
     pub(crate) fn take_count(&mut self) -> CountAtSend {
         std::mem::take(&mut self.count)
     }
 
-    /// A share of the count, for legs that go out beside the prefill: the
-    /// first of them or of the prefill to go out makes it.
     #[inline]
     pub(crate) fn share_count(&mut self) -> CountAtSend {
         self.count.share()
     }
 
-    /// Asks `refusal` ahead of this load's send, where that send says anything: an answer of Grand
-    /// Central tells the engine the dispatch there ([`Self::sent`]). For a request that goes out as
-    /// several, where what refuses one of the several refuses the send: refused here, the request
-    /// drops this load as it was acquired, which the engine hears as a release. A classic answer's
-    /// send says nothing, so it asks nothing here, and the several make their own refusals behind
-    /// it. The load is asked where it lies, by reference: handed through an answer ahead of its
-    /// send, it is carried to another place on a classic answer's path too.
     #[inline]
     pub(crate) fn ahead_of_its_send<E>(
         &self,
         refusal: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
-        if self.unsent.is_some() {
+        if self.unsent.as_ref().is_some_and(Unsent::owes_send) {
             refusal()
         } else {
             Ok(())
         }
     }
 
-    /// A load of the classic policies' answer, for a case that needs one
-    /// not yet sent.
     #[cfg(test)]
     pub(crate) fn classic(load: PrefillLoadGuard) -> Self {
         Self {
@@ -184,12 +140,7 @@ impl PrefillAhead {
     }
 }
 
-/// The Prefill load held for one client request, from its prefill's send on
-/// (`PrefillAhead::sent`).
-///
-/// With admission enabled this is a queue reservation bounded by the per-worker limit. With
-/// admission disabled the load is still tracked, but not bounded. Batch sub-requests share one
-/// reservation and take one unit of unbounded load each.
+/// The Prefill load held for one client request, from its prefill's send on (`PrefillAhead::sent`).
 pub enum PrefillLoadGuard {
     Admission {
         _reservation: Arc<PrefillReservation>,
@@ -200,11 +151,6 @@ pub enum PrefillLoadGuard {
 }
 
 impl PrefillLoadGuard {
-    /// This load, sent for an answer of Grand Central: its guard is handed to what the answer left
-    /// ([`Unsent::sent`]) and keeps the engine's side from here on, so the load's release is the
-    /// end of the prefill's side. With admission that guard is the reservation's own, made under
-    /// the admission lock, and this handle is the reservation's one: a load that is not sent has no
-    /// replica. Out of line: the load of a classic answer never comes here.
     #[inline(never)]
     fn sent_by(self, unsent: Unsent) -> Self {
         match self {
@@ -224,15 +170,6 @@ impl PrefillLoadGuard {
         }
     }
 
-    /// The handle on the end of the prefill this load counts ([`RequestEnd::of`]), asked of the
-    /// worker guard the load holds: its own, or its reservation's. A pair route tells the prefill's
-    /// end through it where it records the prefill's status, and keeps no handle past this load:
-    /// the prefill's end waits for none.
-    ///
-    /// A replica asks the same side. It shares the reservation, or it is a guard of its own that
-    /// keeps the first one's handle ([`Self::replicate`]). A later report writes over an earlier
-    /// one, but no good answer over a failure. A load whose guard is gone holds no side and answers
-    /// the empty handle.
     #[inline]
     pub(crate) fn end(&self) -> RequestEnd {
         match self {
@@ -244,30 +181,22 @@ impl PrefillLoadGuard {
         }
     }
 
-    /// Acquire another guard for the same request.
-    ///
-    /// This is explicit instead of `Clone` because the unbounded variant
-    /// increments externally visible worker load.
+    /// Not `Clone`: the unbounded variant increments externally visible worker load.
     #[inline]
     pub(crate) fn replicate(&self) -> Self {
         match self {
             Self::Admission { _reservation } => Self::Admission {
                 _reservation: Arc::clone(_reservation),
             },
-            // A guard that keeps nothing is replicated as it stands: a load
-            // the classic policies placed pays the one test of that word.
             Self::Unbounded { _guard } if _guard.kept().is_none() => Self::Unbounded {
                 _guard: _guard.replicate(),
             },
-            // The replica keeps the handle of the guard it is made of: a
-            // child that holds it tells the request's one prefill side.
             Self::Unbounded { _guard } => Self::Unbounded {
                 _guard: RequestEnd::kept_by_replica_of(_guard),
             },
         }
     }
 
-    /// One guard per backend sub-request of the same client request.
     pub(crate) fn replicate_to(self, count: usize) -> Vec<Self> {
         let mut guards: Vec<Self> = (1..count).map(|_| self.replicate()).collect();
         guards.push(self);
@@ -275,8 +204,8 @@ impl PrefillLoadGuard {
     }
 }
 
-/// A candidate-selection error that can also mean "every eligible Prefill
-/// worker is at its limit", which makes the request wait instead of fail.
+/// A candidate-selection error that can also mean "every eligible Prefill worker is at its limit",
+/// which makes the request wait instead of fail.
 pub trait PrefillCandidateError {
     fn is_at_capacity(&self) -> bool;
 }
@@ -289,19 +218,10 @@ impl<E: PrefillCandidateError + ?Sized> PrefillCandidateError for Box<E> {
 
 /// Why `acquire_prefill` could not reserve Prefill capacity.
 pub enum PrefillAcquireError<E> {
-    /// Candidate selection found no worker to wait for. With admission
-    /// enabled this is the verdict of the last attempt at the queue head.
     Candidate(E),
-    /// The request could not be queued or waited too long.
     Rejected(PrefillAdmissionRejection),
 }
 
-/// The load of a prefill selected with admission disabled, held ahead of
-/// its send: what [`acquire_prefill`] does with what its selection answered
-/// there. The worker `prefill_of` names is counted under `routing_key` by a
-/// plain guard, with no test of the answer, and what `hand_on` says the
-/// answer owes its send goes with that load. The decision bench's pair
-/// route calls this too, so it makes the calls a pair route makes.
 #[inline]
 pub(crate) fn hold_unbounded<C, A>(
     candidate: C,
@@ -310,36 +230,21 @@ pub(crate) fn hold_unbounded<C, A>(
     hand_on: impl FnOnce(C) -> (A, Option<Unsent>, CountAtSend),
 ) -> (A, PrefillAhead) {
     let prefill = Arc::clone(prefill_of(&candidate).worker());
-    let load = PrefillLoadGuard::Unbounded {
-        _guard: WorkerLoadGuard::with_key(prefill, routing_key),
+    let (handed_on, mut unsent, count) = hand_on(candidate);
+    let _guard = match &mut unsent {
+        Some(unsent) => unsent.ahead(prefill, routing_key),
+        None => WorkerLoadGuard::with_key(prefill, routing_key),
     };
-    let (handed_on, unsent, count) = hand_on(candidate);
     let ahead = PrefillAhead {
-        load,
+        load: PrefillLoadGuard::Unbounded { _guard },
         unsent,
         count,
     };
     (handed_on, ahead)
 }
 
-/// Select a Prefill worker for one client request and hold its load ahead of the prefill's send.
-///
-/// With admission enabled the selection runs at the head of the FIFO queue and under the
-/// admission lock, so `select` must filter candidates with
-/// [`PrefillSelectionContext::has_capacity`] before it invokes a stateful routing policy. With
-/// admission disabled `select` receives `None` and runs once.
-///
-/// `prefill_of` names the prefill of what `select` answers, as the placement answers a worker
-/// ([`Placed`]). The load held is a plain guard of that worker under `routing_key`, made with no
-/// test of the answer: here with admission disabled, and by the admission itself behind the
-/// selection with it enabled ([`PrefillAdmission::admit`] holds the answer as a value it does
-/// not read). So the worker counts the request under the route's key up to the prefill's send,
-/// even where Grand Central names a routing value of its own.
-///
-/// `hand_on` takes what `select` answered as the route keeps it: the prefill's worker goes on
-/// behind its load, and what its answer owes its send ([`Placed::unsent`]) goes with the load
-/// ([`PrefillAhead`]). The route says the send where it sends the prefill
-/// ([`PrefillAhead::sent`]).
+/// With admission enabled `select` runs under the admission lock and must filter with
+/// [`PrefillSelectionContext::has_capacity`] before invoking a stateful routing policy.
 pub(crate) async fn acquire_prefill<C, A, E, S, P, H>(
     admission: Option<&PrefillAdmission>,
     routing_key: Option<&str>,
@@ -358,8 +263,6 @@ where
         return Ok(hold_unbounded(candidate, routing_key, prefill_of, hand_on));
     };
 
-    // The selection verdict is kept so an unavailable fleet answers with the
-    // role's own reason (a shed, a missing role) rather than a generic one.
     let mut verdict = None;
     let admitted = admission
         .admit(routing_key, |capacity| match select(Some(capacity)) {
@@ -396,11 +299,6 @@ where
 }
 
 /// Router-local, strict FIFO admission for the Prefill phase of PD requests.
-///
-/// Waiting requests do not hold a worker. Only the queue head receives a capacity-positive view
-/// and can select a worker. The callback runs while the admission lock is held, so candidate
-/// filtering, a stateful routing-policy call, and reservation are serialized with every other
-/// Prefill admission in this Router process.
 #[derive(Clone)]
 pub struct PrefillAdmission {
     inner: Arc<PrefillAdmissionInner>,
@@ -461,14 +359,8 @@ impl PrefillAdmission {
         }
     }
 
-    /// Admit one client request and select its Prefill worker.
-    ///
-    /// The callback may run more than once while a request waits. On each run it must refresh the
-    /// worker set and health state. It must filter candidates with
-    /// [`PrefillSelectionContext::has_capacity`] before it invokes a stateful routing policy, then
-    /// return the result through [`PrefillSelectionContext::select`]. When an older request is
-    /// already queued, the callback runs only to detect `Unavailable`; capacity is hidden so the
-    /// new request cannot invoke its policy or bypass the queue.
+    /// The callback may run more than once and must refresh the worker set and health state on each
+    /// run.
     pub async fn admit<T, F>(
         &self,
         routing_key: Option<&str>,
@@ -529,10 +421,8 @@ impl PrefillAdmission {
                     return Err(PrefillAdmissionRejection::QueueTimeout);
                 }
                 () = waiter.notify.notified() => {}
-                // Open circuit breakers become HalfOpen on their next state
-                // check and do not emit a registry event. Poll only the queue
-                // head so that recovery can make progress without waking the
-                // rest of the FIFO queue.
+                // Open circuit breakers become HalfOpen on their next state check and emit no
+                // registry event, so the queue head polls.
                 () = &mut recheck, if is_head => {}
             }
 
@@ -579,8 +469,8 @@ impl PrefillAdmission {
         }
     }
 
-    /// Wake the queue head after worker registration, removal, replacement, or
-    /// health state changes can affect its selection result.
+    /// Wakes the queue head to select again; call it after a worker registration, removal,
+    /// replacement or health change.
     pub fn notify_capacity_changed(&self) {
         if let Some(waiter) = self.inner.head_waiter() {
             waiter.notify.notify_one();
@@ -719,7 +609,6 @@ impl Drop for QueueTicket {
     }
 }
 
-/// Admission helpers for tests elsewhere in the crate.
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/prefill_admission/test_support.rs"]
 pub(crate) mod test_support;

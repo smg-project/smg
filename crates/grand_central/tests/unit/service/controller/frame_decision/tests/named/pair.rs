@@ -1,12 +1,3 @@
-//! The cases of a pair's frame whose request names its worker by a number
-//! (`DecideRequest.named_worker`): its ask
-//! [`decide_pair`](crate::service::controller::frame_decision::decide_pair) as a deciding thread
-//! asks it, under the stock pair documents and what a case edits of one.
-//!
-//! A case may name the case of the one call that holds the same rule in a host's own process:
-//! `N` is one of `engine/in_process/place/tests/pair/named.rs`, `D` one of its
-//! `named/decode_alone.rs`.
-
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -39,15 +30,10 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// The preset whose profile is the plain hash ring: the one a side reads the number under.
 const RING: &str = "consistent_hashing";
 
-/// A preset whose profile takes turns: a side under it reads no number.
 const TURNS: &str = "round_robin";
 
-/// A store under the stock pair of the presets `prefill` and `decode` as generation 1, with the
-/// stages of `catalog` and what `edit` changes of the document. It mints leases under term 1 and
-/// holds no member yet. A side that is the hash ring sets the view's target source.
 fn pair_store_in(
     catalog: &StageRegistry,
     (prefill, decode): (&str, &str),
@@ -64,38 +50,29 @@ fn pair_store_in(
     store
 }
 
-/// [`pair_store_in`] with this build's own stages and the document as its
-/// presets make it.
 fn pair_store(prefill: &str, decode: &str) -> Arc<MemoryStore> {
     pair_store_in(&StageRegistry::builtin(), (prefill, decode), |_| {})
 }
 
-/// The stock pair of two hash rings: both sides read the number.
 fn rings() -> Arc<MemoryStore> {
     pair_store(RING, RING)
 }
 
-/// Takes the target source out of the view's block in `document`.
 fn without_target(document: &mut PolicySpec) {
     let block = document.view.routing_key.as_mut();
     let block = block.expect("the ring's block of sources");
     block.sources.retain(|source| !source.target);
 }
 
-/// Gives `document`'s view the stock ring pair's target source, behind that pair's routing key's
-/// header: a pair none of whose sides is the ring then stands under a view that names a target.
 fn with_target(document: &mut PolicySpec) {
     let rings = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
     let block = rings.view.routing_key.clone();
     let mut block = block.expect("the ring's block of sources");
-    // The routing key's header and, last, the target source.
     block.sources.drain(1..block.sources.len() - 1);
     assert!(block.sources.last().is_some_and(|source| source.target));
     document.view.routing_key = Some(block);
 }
 
-/// The ready members `names` on `role`'s side, written through `objects`,
-/// each beside its name: one `only` alone dials where it names a gateway.
 fn side<const N: usize>(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -105,9 +82,6 @@ fn side<const N: usize>(
     names.map(|(name, only)| (name, side_member(store, objects, name, role, only)))
 }
 
-/// A fleet every gateway dials: the prefills `p0`.. and the decodes `d0`.., each side in the
-/// order of the list the worker objects lend for it, the order a number counts in, with the
-/// holder of those objects.
 fn fleet<const P: usize, const D: usize>(
     store: &Arc<MemoryStore>,
     prefills: [&'static str; P],
@@ -131,8 +105,6 @@ fn fleet<const P: usize, const D: usize>(
     (objects, ahead, behind)
 }
 
-/// The pair each number reaches over two sides that pair whole: the
-/// number, then the prefill and the decode at that place of each side.
 fn numbered<'a>(
     ahead: &'a [WorkerId],
     behind: &'a [WorkerId],
@@ -140,8 +112,6 @@ fn numbered<'a>(
     (0..).zip(ahead.iter().copied().zip(behind.iter().copied()))
 }
 
-/// The `n`th pair's frame at its prefill, with its request's worker named
-/// by `number` where the case names one.
 fn pair_frame(n: u8, number: Option<u32>) -> proto::DecideRequest {
     let frame = at_prefill(n, WireModes::NONE, None);
     match number {
@@ -150,13 +120,11 @@ fn pair_frame(n: u8, number: Option<u32>) -> proto::DecideRequest {
     }
 }
 
-/// The prefill and the decode a decision names first, or the shed it answers.
 fn reached(answer: &Decision) -> Result<(WorkerId, WorkerId), Option<(ShedReason, &'static str)>> {
     let first = pairs_of(answer).first().copied();
     first.ok_or_else(|| shed_of(answer))
 }
 
-/// Says whether the worker object of the member `name` is over its thresholds.
 fn overload(objects: &Objects<Members>, name: &str, over: bool) {
     let object = objects
         .registry()
@@ -164,8 +132,6 @@ fn overload(objects: &Objects<Members>, name: &str, over: bool) {
     object.expect("its object").set_overloaded(over);
 }
 
-/// The pair's decision of `frame` as [`GATEWAY`]'s at `now`, with what the
-/// leases of its pick take of the frame.
 fn booked_pair(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -181,8 +147,6 @@ fn booked_pair(
     decided.expect("the engine decides")
 }
 
-/// A frame that names its worker is answered the workers at that number on each side, ahead of
-/// its session key. `N`: `a_pair_that_names_its_worker_goes_to_that_worker_on_each_side`.
 #[test]
 fn a_pairs_frame_that_names_its_worker_is_answered_that_worker_on_each_side() {
     let store = rings();
@@ -214,8 +178,6 @@ fn a_pairs_frame_that_names_its_worker_is_answered_that_worker_on_each_side() {
     }
 }
 
-/// A number reaching no worker on a side sheds the pair under `target-worker`; no other pair is
-/// asked of the engine. `N`: `a_number_that_reaches_no_pair_is_shed_under_its_own_name`.
 #[test]
 fn a_number_that_reaches_no_worker_on_a_side_sheds_the_pair_under_target_worker() {
     let store = rings();
@@ -240,9 +202,6 @@ fn a_number_that_reaches_no_worker_on_a_side_sheds_the_pair_under_target_worker(
     }
 }
 
-/// A side's numbers count the workers the asking gateway can be sent to, by that side's own reach,
-/// vetoes and worker objects. `N`: `the_numbers_count_the_workers_that_can_be_sent_to` and
-/// `a_place_its_host_masks_takes_no_number`.
 #[test]
 fn each_sides_number_counts_the_workers_its_gateway_can_be_sent_to() {
     let store = rings();
@@ -271,7 +230,6 @@ fn each_sides_number_counts_the_workers_its_gateway_can_be_sent_to() {
         assert_eq!(at(OTHER, number, now), Ok(pair), "theirs, {number}");
     }
 
-    // A veto on the first decode it dials moves the decodes' count, not the prefills'.
     store.gateway_veto(GATEWAY, ours_behind[0], Some(now + Duration::from_secs(60)));
     assert_eq!(at(GATEWAY, 0, now), Ok((ours_ahead[0], ours_behind[1])));
     assert_eq!(at(GATEWAY, 1, now), Ok((ours_ahead[1], ours_behind[2])));
@@ -284,7 +242,6 @@ fn each_sides_number_counts_the_workers_its_gateway_can_be_sent_to() {
     let ended = now + Duration::from_secs(61);
     assert_eq!(at(GATEWAY, 0, ended), Ok((ours_ahead[0], ours_behind[0])));
 
-    // A decode over its thresholds beside two that are not.
     let (name, _) = decodes
         .iter()
         .find(|(_, id)| *id == ours_behind[1])
@@ -295,8 +252,6 @@ fn each_sides_number_counts_the_workers_its_gateway_can_be_sent_to() {
     overload(&objects, name, false);
     assert_eq!(at(GATEWAY, 1, ended), Ok((ours_ahead[1], ours_behind[1])));
 
-    // A veto on the first prefill it dials moves the prefills' count, not the decodes'; the number
-    // past the two prefills left sheds the pair on the prefills' side.
     let until = ended + Duration::from_secs(60);
     store.gateway_veto(GATEWAY, ours_ahead[0], Some(until));
     assert_eq!(at(GATEWAY, 0, ended), Ok((ours_ahead[1], ours_behind[0])));
@@ -307,8 +262,6 @@ fn each_sides_number_counts_the_workers_its_gateway_can_be_sent_to() {
     assert_eq!(side_of(&past), Some(PairSide::Prefill), "a prefill's veto");
 }
 
-/// Where no prefill is counted the pair leaves its hold and is decided as one that names no worker.
-/// `N`: `where_no_prefill_is_counted_the_pair_leaves_its_hold`.
 #[test]
 fn where_no_prefill_is_counted_the_pair_leaves_its_hold() {
     let store = rings();
@@ -335,8 +288,6 @@ fn where_no_prefill_is_counted_the_pair_leaves_its_hold() {
     }
 }
 
-/// A filter that keeps every worker and tells, of each request it is
-/// asked for, whether that request states a session key.
 #[derive(Debug)]
 struct SeesKey(Arc<Mutex<Vec<bool>>>);
 
@@ -353,8 +304,6 @@ impl Filter for SeesKey {
     }
 }
 
-/// A pair that leaves its hold is decided with its frame's keys, unlike a single request's frame.
-/// `N`, keeping its routing value there: `where_no_prefill_is_counted_the_pair_leaves_its_hold`.
 #[test]
 fn a_pair_that_leaves_its_hold_is_decided_with_its_keys() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -372,7 +321,6 @@ fn a_pair_that_leaves_its_hold_is_decided_with_its_keys() {
     for name in ["p0", "p1"] {
         overload(&objects, name, true);
     }
-    // Whether each request asked of the filter, in `frame`'s one decision, stated a session key.
     let asks = |frame: proto::DecideRequest| {
         seen.lock().clear();
         let answer = served_pair(&store, &objects, frame, GATEWAY, now);
@@ -395,8 +343,6 @@ fn a_pair_that_leaves_its_hold_is_decided_with_its_keys() {
     }
 }
 
-/// Where no decode can be sent to, a binding that steers such a pool reads the prefill's number
-/// alone. `N`: `a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone`.
 #[test]
 fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
     let store = rings();
@@ -436,8 +382,6 @@ fn a_decode_pool_all_over_its_thresholds_keeps_the_prefills_number_alone() {
     }
 }
 
-/// A side reads the number where its profile is the plain hash ring.
-/// `N`: `a_side_is_held_where_its_profile_is_the_plain_ring`.
 #[test]
 fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     let now = Instant::now();
@@ -455,7 +399,6 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     assert_eq!(prefills, BTreeSet::from([ahead[1]]), "the prefill is held");
     assert_eq!(decodes.len(), 3, "the decodes take their turns");
 
-    // The ring pair's target source over two sides that take their turns.
     let builtin = StageRegistry::builtin();
     let turning = (TURNS, TURNS);
     for number in [1, u32::MAX] {
@@ -471,7 +414,6 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
         );
     }
 
-    // Two rings under a block that names no target source.
     let rings = pair_store_in(&builtin, (RING, RING), without_target);
     let (objects, ..) = fleet(&rings, ["p0", "p1", "p2"], ["d0", "d1", "d2"]);
     for key in 1..=6_u64 {
@@ -487,16 +429,13 @@ fn a_side_is_held_where_its_profile_is_the_plain_ring() {
     }
 }
 
-/// A frame that names its worker and states a hard demand is answered workers that meet it, under
-/// each of four stock pairs: two rings, a ring on one side alone, and no ring.
 #[test]
 fn a_named_pairs_frame_is_answered_workers_that_meet_its_demand_whichever_sides_read_the_number() {
     use super::super::demanding;
 
     let now = Instant::now();
-    // The names of the prefill and the decode one frame is answered under a stock pair, where it
-    // names its worker by `number`. No case tells either of the count's two skips: a side its
-    // demand does not hold, and a pair that reads the number on neither side.
+    // No case tells either of the count's two skips: a side its demand does not hold, and a pair
+    // that reads the number on neither side.
     let answered = |presets: (&str, &str), number: u32, demands: proto::Demands| {
         let store = pair_store(presets.0, presets.1);
         let objects = holder(&store);
@@ -526,8 +465,6 @@ fn a_named_pairs_frame_is_answered_workers_that_meet_its_demand_whichever_sides_
         let decode = answered(presets, 0, way).map(|(_, decode)| decode);
         assert_eq!(decode, Ok("d0"), "{presets:?}");
         assert_eq!(answered(presets, 0, both), Ok(("p1", "d0")), "{presets:?}");
-        // One prefill and one decode meet both demands: the number 1 is
-        // past them on a side that reads it.
         let past = if presets == (TURNS, TURNS) {
             Ok(("p1", "d0"))
         } else {
@@ -537,8 +474,6 @@ fn a_named_pairs_frame_is_answered_workers_that_meet_its_demand_whichever_sides_
     }
 }
 
-/// A pair that reads the number on neither side leaves it unread under a demand, as under none:
-/// the frame is decided as one that names no worker.
 #[test]
 fn a_pair_that_reads_no_number_leaves_it_unread_under_a_demand() {
     use super::super::{demanding, stating_member};
@@ -597,16 +532,11 @@ fn a_pair_that_reads_no_number_leaves_it_unread_under_a_demand() {
     }
 }
 
-/// The sides that read a frame's number are those whose profile is the plain hash ring, under a
-/// view that names a target source.
 #[test]
 fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_target() {
     use super::super::PAIRED;
 
     let builtin = StageRegistry::builtin();
-    // The sides a frame of the paired model reads its number on under a spec. One binding takes the
-    // model whole, so no binding is found by the frame's own facts: the find is not asked, and no
-    // list of the frame is read for it.
     let sides_of = |spec: &AppliedSpec| {
         let frame = Checked::new(pair_frame(1, Some(1))).expect("a frame the record holds");
         assert_eq!(frame.model(), PAIRED);
@@ -614,8 +544,6 @@ fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_ta
         assert_eq!(taken, None, "the model's own lookup answers");
         sides
     };
-    // The sides read under the stock pair of two presets: as the presets make its document, or with
-    // the target source taken out of its block.
     let read = |(prefill, decode): (&str, &str), stock: bool| {
         let presets = PolicySpec::pair_presets(prefill, decode);
         let mut document = presets.expect("presets of this build");
@@ -632,8 +560,6 @@ fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_ta
     let unsourced = read((RING, RING), false);
     assert_eq!(unsourced, [false, false]);
 
-    // The spec two presets that take turns are applied as, under an edit. Under `with_target` the
-    // spec as applied names a target source, and neither side reads the number still.
     let turning = |edit: fn(&mut PolicySpec)| {
         let presets = PolicySpec::pair_presets(TURNS, TURNS);
         let mut document = presets.expect("presets of this build");
@@ -646,11 +572,6 @@ fn the_sides_that_read_a_number_are_the_plain_rings_of_a_binding_that_names_a_ta
     assert_eq!(sides_of(&sourced), [false, false]);
 }
 
-/// Where only the decode's side is the plain hash ring, the number counts among the decodes the
-/// gateway can be sent to, behind the prefill its profile picks. `D`:
-/// `a_decode_named_alone_is_counted_behind_the_prefill_its_profile_picks`,
-/// `a_number_past_the_picks_partners_sheds_the_pair_behind_that_pick` and
-/// `the_decodes_number_counts_the_decodes_that_can_be_sent_to`.
 #[test]
 fn a_decode_named_alone_is_counted_behind_the_prefill_the_decision_picks() {
     let store = pair_store(TURNS, RING);
@@ -698,9 +619,6 @@ fn a_decode_named_alone_is_counted_behind_the_prefill_the_decision_picks() {
     assert_eq!(turns(2), Err(MISSED), "two decodes are left");
 }
 
-/// Where no decode can be sent to, or no prefill opens the pair, the decode's number is not read.
-/// `D`: `where_no_decode_can_be_sent_to_the_decodes_number_is_not_read` and
-/// `where_no_prefill_opens_the_pair_the_decodes_number_is_not_read`.
 #[test]
 fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     let store = pair_store(TURNS, RING);
@@ -714,8 +632,6 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     };
     let numbers = [0, 1, 9, u32::MAX].map(Some);
 
-    // No decode can be sent to: the decode of the unnamed frame, and the
-    // prefills take their turns.
     for name in ["d0", "d1"] {
         overload(&objects, name, true);
     }
@@ -727,7 +643,6 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
         overload(&objects, name, false);
     }
 
-    // No prefill opens the pair: the prefills take their turns.
     for name in ["p0", "p1"] {
         overload(&objects, name, true);
     }
@@ -737,8 +652,6 @@ fn where_no_prefill_opens_the_pair_the_decodes_number_is_not_read() {
     }
 }
 
-/// Under a binding that steers, a prefill over its thresholds alone opens the pair where its
-/// profile places. `D`: `a_prefill_over_its_thresholds_opens_the_pair_under_a_profile_that_weighs`.
 #[test]
 fn a_prefill_over_its_thresholds_opens_the_pair_under_a_profile_that_weighs() {
     let store = pair_store("cache_aware", RING);
@@ -759,10 +672,6 @@ fn a_prefill_over_its_thresholds_opens_the_pair_under_a_profile_that_weighs() {
     }
 }
 
-/// A worker the number reaches, but a filter of its side's profile refuses, sheds the pair under
-/// `target-worker`. `N`: `a_number_that_reaches_no_pair_is_shed_under_its_own_name` (the route's
-/// rule refuses the pair as the pick) and
-/// `a_pair_shed_under_its_named_worker_names_the_side_it_was_missed_on` (the side).
 #[test]
 fn a_named_pair_its_decision_refuses_is_shed_under_target_worker() {
     let refused = Arc::new(Mutex::new(None));
@@ -805,9 +714,6 @@ fn a_named_pair_its_decision_refuses_is_shed_under_target_worker() {
     }
 }
 
-/// The ready members of `role`'s side, each beside its name. `names` says what each states for a
-/// request's hard demands: its name, its runtime and its way to decide a constraint. Its last part
-/// is the one gateway that dials it, where one alone does.
 fn stating<const N: usize>(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -828,14 +734,11 @@ fn stating<const N: usize>(
     })
 }
 
-/// `order` but the worker `out`: a side's workers that a demand keeps, in
-/// the order a number counts in.
 fn but(order: &[WorkerId], out: WorkerId) -> Vec<WorkerId> {
     order.iter().copied().filter(|&id| id != out).collect()
 }
 
-/// The side a shed names, of an answer that is one. The answer's message has no field for it, so it
-/// stays in this process.
+/// The side a shed names is kept in this process, because the answer's message has no field for it.
 fn side_of(answer: &Decision) -> Option<PairSide> {
     match answer {
         Decision::Shed(shed) => shed.side,
@@ -843,8 +746,6 @@ fn side_of(answer: &Decision) -> Option<PairSide> {
     }
 }
 
-/// The numbers count among the workers that meet the frame's hard demands, each side by its role's
-/// part. `N`: `the_numbers_count_among_the_workers_that_meet_the_requests_demands`.
 #[test]
 fn the_numbers_count_among_the_workers_that_meet_the_frames_demands() {
     use super::super::demanding;
@@ -866,8 +767,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_frames_demands() {
         ("d3", 2, 0, theirs),
     ];
     let decodes = stating(&store, &objects, Role::Decode, decodes);
-    // Each side's workers the asking gateway dials, in the order a number
-    // counts in.
     let ahead = list_order(&objects, Role::Prefill, &prefills);
     let ahead = but(&ahead, prefills[3].1);
     let behind = list_order(&objects, Role::Decode, &decodes);
@@ -882,7 +781,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_frames_demands() {
         assert_eq!(asked(number, none), Ok(pair), "no demand, {number}");
     }
 
-    // A pinned pair's wire: two workers a side state its runtime.
     let wire = proto::Demands { runtime: 2, ..none };
     let (on_ahead, on_behind) = (but(&ahead, prefills[0].1), but(&behind, decodes[0].1));
     for (number, pair) in numbered(&on_ahead, &on_behind) {
@@ -894,8 +792,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_frames_demands() {
     assert_eq!(asked(0, other), Ok(lone), "the other runtime's one");
     assert_eq!(asked(1, other), Err(MISSED));
 
-    // The prefills are not held to the way: all three are counted, and the
-    // one decode that states it is the reached prefill's one partner.
     let decided = proto::Demands {
         decoding: 3,
         ..none
@@ -904,8 +800,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_frames_demands() {
     assert_eq!(asked(0, decided), Ok(one), "any prefill, the one decode");
     assert_eq!(asked(1, decided), Err(MISSED), "one decode");
 
-    // No decode states the way 4: there is no partner to count a prefill
-    // by, and the pair is shed as one that names no worker is.
     let unmet = proto::Demands {
         decoding: 4,
         ..none
@@ -914,9 +808,6 @@ fn the_numbers_count_among_the_workers_that_meet_the_frames_demands() {
     assert_eq!(asked(0, unmet), Err(shed));
 }
 
-/// The classes read a row's runtime name as the worker crate reads it: two spellings of one runtime
-/// are one known runtime. `N`, which is handed its classes where the holder derives them from the
-/// rows' names: `first_partners_are_counted_alone_while_one_can_be_sent_to`.
 #[test]
 fn the_numbers_count_two_spellings_of_one_runtime_as_one_known_runtime() {
     use smg_worker::worker::RuntimeType;
@@ -944,8 +835,6 @@ fn the_numbers_count_two_spellings_of_one_runtime_as_one_known_runtime() {
     assert_eq!(asked(1), Err(MISSED));
 }
 
-/// A completion's bound is the decodes' to meet: their count passes over a decode whose window is
-/// under it, and a prefill is held to no part of it (`Demands::held_by`).
 #[test]
 fn a_decode_under_a_completions_bound_takes_no_number() {
     use super::super::{demanding, stating_member};
@@ -988,8 +877,6 @@ fn a_decode_under_a_completions_bound_takes_no_number() {
         }
         let one = Ok((ahead[0], decodes[wide].1));
         assert_eq!(asked(0, long), one, "decode {wide} is wide");
-        // The number 1 is one of the prefills' two and past the decodes'
-        // one: the shed names the decodes' side.
         let past = demanding(pair_frame(1, Some(1)), long);
         let past = served_pair(&store, &objects, past, GATEWAY, now);
         assert_eq!(shed_of(&past), MISSED, "one decode is counted");
@@ -997,8 +884,6 @@ fn a_decode_under_a_completions_bound_takes_no_number() {
     }
 }
 
-/// A demand the decodes are held to leaves a prefill out of the prefills' count where none of its
-/// partners meets it, though the decodes' side reads no number.
 #[test]
 fn a_prefill_none_of_whose_partners_meets_a_demand_takes_no_number() {
     use super::super::{demanding, pair::paired_member};
@@ -1018,8 +903,8 @@ fn a_prefill_none_of_whose_partners_meets_a_demand_takes_no_number() {
         let store = pair_store(RING, TURNS);
         let objects = holder(&store);
         // The lone prefill and the first decode offer one KV transport, the other three workers
-        // another. No worker states a protocol, so a decode that offers another transport than a
-        // prefill's is no partner of it under the stock pair's pairing.
+        // another. No worker states a protocol, so a decode with a different transport is no
+        // partner under the stock pair's pairing.
         let member = |name: &'static str, role, transport: &str, (window, decoding)| {
             let stated = DemandFacts {
                 window,
@@ -1061,8 +946,6 @@ fn a_prefill_none_of_whose_partners_meets_a_demand_takes_no_number() {
     }
 }
 
-/// Where only the decodes' side reads the number, its count passes over a decode that fails a
-/// demand it is held to. `D`: `a_decode_named_alone_takes_no_number_behind_a_mask_or_a_demand`.
 #[test]
 fn a_decode_named_alone_takes_no_number_behind_a_demand() {
     use super::super::{demanding, together};
@@ -1075,8 +958,6 @@ fn a_decode_named_alone_takes_no_number_behind_a_demand() {
     let decodes = stating(&store, &objects, Role::Decode, decodes);
     let behind = list_order(&objects, Role::Decode, &decodes);
     let now = Instant::now();
-    // The prefills and the decodes that sixteen frames are answered, or
-    // the one shed each of them was.
     let turns = |number: u32, demands: proto::Demands| {
         let named = together((1..=16).map(|n| {
             let frame = keyed(pair_frame(n, Some(number)), u64::from(n));
@@ -1099,8 +980,6 @@ fn a_decode_named_alone_takes_no_number_behind_a_demand() {
     }
     assert_eq!(turns(2, wire), Err(MISSED), "two decodes meet the demand");
 
-    // Both decodes on the runtime 2 are over their thresholds, and the
-    // first of them holds a lease: the binding's rule takes the other.
     for (name, _) in &decodes[1..] {
         overload(&objects, name, true);
     }
@@ -1117,8 +996,6 @@ fn a_decode_named_alone_takes_no_number_behind_a_demand() {
     }
 }
 
-/// A prefill that fails what a prefill is held to opens no pair; where no other can, the decodes'
-/// number is not read. `D`: `a_prefill_behind_a_mask_or_a_demand_opens_no_pair`.
 #[test]
 fn a_prefill_that_fails_a_demand_opens_no_pair_for_the_decodes_number() {
     use super::super::{demanding, pair::paired_member};
@@ -1130,15 +1007,13 @@ fn a_prefill_that_fails_a_demand_opens_no_pair_for_the_decodes_number() {
         ..proto::Demands::default()
     };
     let unmet = Some((ShedReason::NoEndpoints, "wires"));
-    // The runtime the second prefill states, then two flags: it is over
-    // its thresholds, and the second decode is over its own.
     let fleets = [(1, [false; 2]), (2, [true, false]), (2, [true; 2])];
     for (second, over) in fleets {
         let store = pair_store(TURNS, RING);
         let objects = holder(&store);
         // The first prefill and the first decode offer one KV transport, the other two workers
-        // another. No worker states a protocol, so a decode that offers another transport than a
-        // prefill's is no partner of it under the stock pair's pairing.
+        // another. No worker states a protocol, so a decode with a different transport is no
+        // partner under the stock pair's pairing.
         let member = |name: &str, role, transport: &str, runtime| {
             let stated = DemandFacts {
                 runtime,
@@ -1171,8 +1046,6 @@ fn a_prefill_that_fails_a_demand_opens_no_pair_for_the_decodes_number() {
     }
 }
 
-/// Each side's count judges five demands that both sides are held to: a worker that fails one takes
-/// no number of a frame that states it.
 #[test]
 fn each_sides_number_passes_over_a_worker_that_fails_a_demand_both_sides_are_held_to() {
     use proto::demands::References;
@@ -1203,9 +1076,6 @@ fn each_sides_number_passes_over_a_worker_that_fails_a_demand_both_sides_are_hel
     let plain = facts(false, false, 0);
     let (own, callers) = (facts(true, false, 0), facts(true, true, 0));
     let (narrow, wide) = (facts(false, false, 16), facts(false, false, 64));
-    // A demand, then what a worker states for hard demands that meets it
-    // and what one states that fails it (`DemandFacts`). Whether a worker
-    // takes images stands outside those facts, on its registration.
     let any = by(References::Any);
     let (caller, worker) = (by(References::Caller), by(References::Worker));
     let parts = [
@@ -1248,8 +1118,6 @@ fn each_sides_number_passes_over_a_worker_that_fails_a_demand_both_sides_are_hel
             }
             let one = Ok((prefills[takes.0].1, decodes[takes.1].1));
             assert_eq!(asked(0, demands), one, "{part}: {takes:?} meet it");
-            // The number 1 is past the one prefill counted: the shed names
-            // the prefills' side.
             let past = demanding(pair_frame(1, Some(1)), demands);
             let past = served_pair(&store, &objects, past, GATEWAY, now);
             assert_eq!(shed_of(&past), MISSED, "{part}: one is counted");

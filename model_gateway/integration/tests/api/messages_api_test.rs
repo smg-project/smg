@@ -1,7 +1,3 @@
-//! Integration tests for the Anthropic Messages API (`/v1/messages`)
-//! against the HTTP backend, which proxies to sglang's native
-//! `/v1/messages` endpoint.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -111,7 +107,6 @@ async fn test_v1_messages_proxy_streaming() {
         .unwrap();
     let text = std::str::from_utf8(&body).expect("utf8");
 
-    // Wire format: `event: <type>\ndata: <json>\n\n`
     let event_types: Vec<&str> = text
         .lines()
         .filter_map(|l| l.strip_prefix("event: "))
@@ -157,9 +152,6 @@ async fn test_v1_messages_proxy_propagates_upstream_error() {
     ctx.shutdown().await;
 }
 
-/// A request without `anthropic-version` is served (this gateway's own SDK
-/// clients send none); a malformed version is refused before anything is
-/// routed, on every backend that takes the buffered path.
 #[tokio::test]
 async fn test_v1_messages_takes_a_missing_anthropic_version_and_refuses_a_malformed_one() {
     let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -202,10 +194,6 @@ async fn test_v1_messages_takes_a_missing_anthropic_version_and_refuses_a_malfor
     ctx.shutdown().await;
 }
 
-/// A `top_p` of 0.0 or a `top_k` of 0 is refused with a 400 in the Messages
-/// error envelope that names the bound, before anything is routed: the
-/// engines' wires cannot tell either zero from a field the client left out.
-/// A request inside the bounds (`top_p: 1.0, top_k: 1`) is served.
 #[tokio::test]
 async fn test_v1_messages_refuses_a_nucleus_of_nothing_and_a_top_k_of_zero_before_routing() {
     let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -267,9 +255,6 @@ async fn test_v1_messages_refuses_a_nucleus_of_nothing_and_a_top_k_of_zero_befor
     ctx.shutdown().await;
 }
 
-/// A `tool_use` block whose `input` is not an object is refused with a 400
-/// in the Messages error envelope naming the block, before anything is
-/// routed; the same history with an object `input` is served.
 #[tokio::test]
 async fn test_v1_messages_refuses_a_tool_use_input_that_is_not_an_object_before_routing() {
     let ctx = AppTestContext::new(vec![MockWorkerConfig {

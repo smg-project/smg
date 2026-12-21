@@ -1,20 +1,10 @@
-//! Synthetic agent conversations for the `prefix_cache` bench: a system
-//! prompt every conversation shares, a task of its own, then steps of one
-//! short assistant message and one large tool result, as a tool-using agent
-//! sends them. The text comes from a seed alone, so a seed and a byte target
-//! give every run the same conversation.
-
-/// One message of a conversation: its role and its text.
 pub(super) struct Message {
     pub(super) role: &'static str,
     pub(super) text: String,
 }
 
-/// Bytes of the system prompt (the tool schemas), the same in every conversation.
 const SYSTEM_BYTES: usize = 8 << 10;
-/// Bytes of the task that opens a conversation.
 const TASK_BYTES: usize = 4 << 10;
-/// The smallest and the largest tool result, in bytes.
 const RESULT_BYTES: (usize, usize) = (8 << 10, 64 << 10);
 
 const SYLLABLES: &[&str] = &[
@@ -48,7 +38,6 @@ impl Rng {
         self.next() % bound
     }
 
-    /// A pseudo-word of two to four syllables.
     fn word(&mut self) -> String {
         let mut word = String::new();
         for _ in 0..2 + self.below(3) {
@@ -58,8 +47,6 @@ impl Rng {
     }
 }
 
-/// About `bytes` bytes of what tools return: JSON records, source lines, log
-/// lines and plain sentences, with names and numbers drawn from `rng`.
 fn records(rng: &mut Rng, bytes: usize) -> String {
     let mut text = String::with_capacity(bytes + 160);
     while text.len() < bytes {
@@ -103,10 +90,6 @@ fn records(rng: &mut Rng, bytes: usize) -> String {
     text
 }
 
-/// A conversation of at least `total_bytes` bytes of message text: the shared
-/// system prompt, the task of `seed`, then steps of an assistant message (a
-/// tool call) and a tool message (its result, 8 to 64 KiB) until the target
-/// is reached; never fewer than three steps.
 pub(super) fn conversation(seed: u64, total_bytes: usize) -> Vec<Message> {
     let mut shared = Rng::new(0x00A1_1CE5);
     let mut rng = Rng::new(seed.wrapping_add(1));

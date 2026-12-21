@@ -1,9 +1,5 @@
-//! Generic streaming L7 HTTP/1.1 & HTTP/2 reverse proxy for Gateway API
-//! `kind: Service` backends and HTTP passthrough routes.
-//!
-//! Request and response bodies are streamed verbatim without JSON parsing,
-//! supporting arbitrary binary payloads, chunked transfers, Server-Sent Events
-//! (SSE), and bidirectional HTTP trailers (such as gRPC `grpc-status`).
+//! Generic streaming L7 HTTP/1.1 and HTTP/2 reverse proxy for Gateway API `kind: Service` backends
+//! and HTTP passthrough routes.
 
 use std::{
     borrow::Cow,
@@ -53,12 +49,8 @@ use url::Url;
 
 use crate::{routers::error::attach_gateway_error_code, server::install_crypto_provider};
 
-/// Maximum number of distinct physical origins retained in a
-/// [`ServiceProxyClient`] connection pool before least-recently-used eviction.
 const MAX_CACHED_ORIGINS: usize = 1024;
 
-/// Default cap on idle HTTP/1.1 keep-alive connections retained per physical
-/// origin when [`ServiceProxyConfig::pool_max_idle_per_host`] is `None`.
 const DEFAULT_MAX_IDLE_PER_HOST: usize = 32;
 
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
@@ -68,12 +60,8 @@ const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 
-/// Static RFC 9110 hop-by-hop headers stripped unconditionally on every proxy hop.
-///
-/// Note: `TE` is handled separately on requests per RFC 9110 §7.6.1 / RFC 9113
-/// §8.2.2 (`TE: trailers` is preserved, all other codings are stripped), and
-/// `Trailer` (singular) is an end-to-end header per RFC 9110 §6.5 required for
-/// HTTP/1.1 chunked trailers so it is preserved unless listed in `Connection`.
+/// `TE` is handled separately on requests per RFC 9110 §7.6.1, and `Trailer` (singular) is
+/// end-to-end per RFC 9110 §6.5, so it is preserved unless listed in `Connection`.
 const HOP_BY_HOP_HEADERS: [HeaderName; 8] = [
     CONNECTION,
     KEEP_ALIVE,
@@ -85,24 +73,16 @@ const HOP_BY_HOP_HEADERS: [HeaderName; 8] = [
     UPGRADE,
 ];
 
-/// Transport scheme of the downstream gateway listener that accepted the client
-/// connection.
-///
-/// Origin-form HTTP/1.1 requests (`GET /path HTTP/1.1`) carry no URI scheme
-/// even when the gateway terminated TLS, and absolute-form requests carry a
-/// client-supplied scheme. Always pass the listener's trusted transport scheme
-/// so `X-Forwarded-Proto` reflects how the client actually connected.
+/// Origin-form requests carry no scheme even behind TLS, so pass the listener's trusted scheme so
+/// `X-Forwarded-Proto` reflects how the client actually connected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ListenerScheme {
-    /// Plaintext HTTP listener.
     #[default]
     Http,
-    /// TLS-terminating HTTPS listener.
     Https,
 }
 
 impl ListenerScheme {
-    /// Returns `"http"` or `"https"`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Http => "http",
@@ -112,15 +92,10 @@ impl ListenerScheme {
 }
 
 /// Header add/set/remove mutations matching Gateway API `HTTPHeaderFilter`.
-///
-/// Applied in deterministic order: `set`, then `add`, then `remove`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeaderMutations {
-    /// Replace any existing header values for each `(name, value)`.
     pub set: Vec<(HeaderName, HeaderValue)>,
-    /// Append `(name, value)` without clearing existing values.
     pub add: Vec<(HeaderName, HeaderValue)>,
-    /// Remove all occurrences of each header name.
     pub remove: Vec<HeaderName>,
 }
 
@@ -142,33 +117,17 @@ impl HeaderMutations {
 /// Configuration for [`ServiceProxy`] and [`ServiceProxyClient`].
 #[derive(Clone, Debug)]
 pub struct ServiceProxyConfig {
-    /// Fallback total request timeout (for establishing the connection and
-    /// receiving upstream response headers) when [`ProxyTarget::timeout`] is
-    /// `None`.
     pub default_timeout: Option<Duration>,
-    /// Connect timeout bounding TCP connect, TLS handshake, and HTTP/1.1 or
-    /// HTTP/2 handshake when dialing upstream targets.
     pub connect_timeout: Duration,
-    /// Optional idle keep-alive timeout for pooled upstream connections.
     pub pool_idle_timeout: Option<Duration>,
-    /// Optional maximum idle HTTP/1.1 keep-alive connections retained per
-    /// physical upstream origin. `None` uses a default of 32; `Some(0)`
-    /// disables connection reuse entirely (including HTTP/2 multiplexing).
+    /// `None` uses a default of 32; `Some(0)` disables connection reuse entirely, including HTTP/2
+    /// multiplexing.
     pub pool_max_idle_per_host: Option<usize>,
-    /// Whether incoming `X-Forwarded-Proto` and `X-Forwarded-Host` headers are
-    /// trusted from an upstream load balancer or proxy.
-    ///
-    /// Defaults to `false` (edge mode): client-supplied `X-Forwarded-Proto` and
-    /// `X-Forwarded-Host` headers are overwritten from [`ProxyTarget::listener_scheme`]
-    /// and the incoming request's host/authority so clients cannot spoof them.
+    /// When `false`, client-supplied `X-Forwarded-Proto` and `X-Forwarded-Host` are overwritten so
+    /// clients cannot spoof them.
     pub trust_forwarded_headers: bool,
-    /// Whether to fall back to bundled Mozilla WebPKI root certificates when
-    /// loading the host's native CA store fails (for example, in a minimal
-    /// container with no system CA bundle installed).
-    ///
-    /// Defaults to `false` (fail closed): client construction returns an error
-    /// instead of silently replacing an unreadable configured CA bundle
-    /// (`SSL_CERT_FILE` / `SSL_CERT_DIR`) with public WebPKI roots.
+    /// Defaults to `false`: construction fails instead of silently replacing an unreadable
+    /// configured CA bundle with public WebPKI roots.
     pub fallback_to_webpki_roots: bool,
 }
 
@@ -188,35 +147,22 @@ impl Default for ServiceProxyConfig {
 /// Physical upstream target and per-route forwarding options.
 #[derive(Clone, Debug)]
 pub struct ProxyTarget {
-    /// Physical target URL to dial (IPv4, bracketed IPv6, or FQDN).
-    ///
-    /// When the URL carries only the root path `"/"` and no query string, the
-    /// incoming request's raw encoded path and query are preserved verbatim
-    /// without WHATWG dot-segment normalization. When it carries an explicit
-    /// path (or query), those take precedence while still inheriting the
-    /// incoming query if `upstream_url` has none.
+    /// A root path `"/"` with no query preserves the incoming raw path and query without
+    /// dot-segment normalization; an explicit path or query takes precedence, and an explicit
+    /// path with no query still carries the incoming query.
     pub upstream_url: Url,
-    /// Trusted transport scheme of the downstream listener that accepted the
-    /// client connection.
     pub listener_scheme: ListenerScheme,
-    /// Optional logical `Host` header sent to the upstream while still dialing
-    /// `upstream_url`'s physical address.
     pub host_override: Option<String>,
-    /// Mutations applied to forwarded request headers.
     pub request_headers: HeaderMutations,
-    /// Mutations applied to upstream response headers.
     pub response_headers: HeaderMutations,
-    /// Optional per-request timeout overriding [`ServiceProxyConfig::default_timeout`].
-    ///
-    /// `Some(Duration::ZERO)` explicitly disables the timeout (matching Gateway
-    /// API `HTTPRoute` `timeouts` where `0s` means no timeout), even when
+    /// `Some(Duration::ZERO)` disables the timeout (Gateway API `0s`), even when
     /// [`ServiceProxyConfig::default_timeout`] is set.
     pub timeout: Option<Duration>,
 }
 
 impl ProxyTarget {
-    /// Creates a target with default (no-op) header mutations, HTTP listener
-    /// scheme, and no overrides.
+    /// Creates a target with default (no-op) header mutations, HTTP listener scheme, and no
+    /// overrides.
     pub fn new(upstream_url: Url) -> Self {
         Self {
             upstream_url,
@@ -508,8 +454,7 @@ impl PoolState {
             last_used: now,
         });
         origin.known_h1 = false;
-        // Preserve an already-cached live HTTP/2 sender rather than overwriting it
-        // if two fallback dials complete concurrently.
+        // Keep an already-cached live HTTP/2 sender if two fallback dials complete concurrently.
         let keep_existing = origin
             .h2
             .as_ref()
@@ -624,9 +569,6 @@ impl H1Release {
     }
 }
 
-/// Response body wrapper for HTTP/1.1 keep-alive connections that returns the
-/// underlying `SendRequest` to the physical-origin pool once the response body
-/// (including any chunked trailers) finishes cleanly.
 struct H1PooledBody {
     inner: Incoming,
     release: Option<H1Release>,
@@ -680,17 +622,6 @@ struct PreparedTargets {
 }
 
 /// Reusable hyper HTTP/1.1 & HTTP/2 client for [`ServiceProxy`].
-///
-/// Drives `hyper::client::conn::{http1, http2}` directly over `hyper-rustls`:
-/// - Never follows HTTP redirects (3xx responses are always returned verbatim).
-/// - Forwards `http::Uri` raw encoded paths without WHATWG normalization.
-/// - Pools connections strictly by physical origin `(scheme, host[:port])` so
-///   varying client `Host` values share a bounded pool per backend pod while
-///   each request carries its own HTTP/2 `:authority` or HTTP/1.1 `Host`.
-/// - Preserves bidirectional HTTP body frames including trailers.
-/// - Always applies `connect_timeout` (across TCP + TLS + HTTP handshake),
-///   `pool_idle_timeout`, and `pool_max_idle_per_host` from
-///   [`ServiceProxyConfig`].
 #[derive(Clone)]
 pub struct ServiceProxyClient {
     connector: HttpsConnector<HttpConnector>,
@@ -715,33 +646,22 @@ impl fmt::Debug for ServiceProxyClient {
 }
 
 impl ServiceProxyClient {
-    /// Builds a default HTTP/1.1 + HTTPS (HTTP/1.1 & HTTP/2 via ALPN) client
+    /// Builds a client for plaintext HTTP/1.1 and for HTTPS, where ALPN picks HTTP/1.1 or HTTP/2,
     /// honoring `config`.
-    ///
-    /// Fails closed if loading native root CA certificates fails, unless
-    /// [`ServiceProxyConfig::fallback_to_webpki_roots`] is explicitly enabled.
     pub fn new(config: &ServiceProxyConfig) -> io::Result<Self> {
         let connector = build_default_connector(config)?;
         Ok(build_proxy_client(config, connector, false, true))
     }
 
-    /// Builds an HTTP/2 prior-knowledge (`h2c` / `h2`) client honoring `config`,
-    /// suitable for cleartext HTTP/2 and gRPC upstream services.
-    ///
-    /// Fails closed if loading native root CA certificates fails, unless
-    /// [`ServiceProxyConfig::fallback_to_webpki_roots`] is explicitly enabled.
+    /// Builds an HTTP/2 prior-knowledge (`h2c` / `h2`) client honoring `config`, suitable for
+    /// cleartext HTTP/2 and gRPC upstream services.
     pub fn http2_prior_knowledge(config: &ServiceProxyConfig) -> io::Result<Self> {
         let connector = build_default_connector(config)?;
         Ok(build_proxy_client(config, connector, true, true))
     }
 
-    /// Builds a client with a per-backend rustls [`ClientConfig`] (for example,
-    /// from Gateway API `BackendTLSPolicy` or mTLS) and an optional fixed TLS
-    /// `ServerName` (verified via [`FixedServerNameResolver`] even when dialing
-    /// a physical pod IP).
-    ///
-    /// The client is HTTPS-only: `http://` targets fail closed with a 502
-    /// rather than being dialed in plaintext.
+    /// The client is HTTPS-only: `http://` targets fail closed with a 502 rather than being dialed
+    /// in plaintext.
     pub fn with_tls_config(
         config: &ServiceProxyConfig,
         tls_config: Arc<ClientConfig>,
@@ -771,12 +691,9 @@ impl ServiceProxyClient {
             }
         };
 
-        // Coalesce concurrent cold dials that may negotiate HTTP/2 (`h2c` or
-        // HTTPS ALPN with `h2` offered) so a burst of concurrent requests shares
-        // one connection. Waiters re-enter coordination if the active dialer is
-        // cancelled or if the freshly pooled H2 sender closes before send, and
-        // receive real dial errors directly without paying a second
-        // `connect_timeout`.
+        // Coalesce concurrent cold dials that may negotiate HTTP/2 so a burst shares one
+        // connection; waiters re-enter coordination if the dialer is cancelled or the pooled H2
+        // sender closes.
         let connect_deadline = Instant::now() + self.connect_timeout;
         let coalesce_h2 =
             self.http2_only || (self.can_negotiate_h2 && targets.physical_key.scheme == "https");
@@ -819,9 +736,6 @@ impl ServiceProxyClient {
                                     Ok(resp) => return Ok(resp),
                                     Err(unsent) => req = unsent,
                                 }
-                                // Pooled H2 sender became unusable before we
-                                // could send; loop back into coordination so
-                                // only one caller redials.
                             }
                             Some(DialOutcome::H1) => break (None, waited),
                             Some(DialOutcome::Failed {
@@ -845,9 +759,6 @@ impl ServiceProxyClient {
             }
         };
 
-        // Dial a fresh TCP/TLS + HTTP/1.1 or HTTP/2 connection bounded by
-        // `connect_timeout` (and by this caller's remaining connect budget if
-        // it waited on an earlier dialer).
         let dial_res = if waited {
             let remaining = connect_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1082,11 +993,7 @@ pub struct ServiceProxy {
 }
 
 impl ServiceProxy {
-    /// Builds a [`ServiceProxy`] using the default hyper/rustls client configured
-    /// from `config`.
-    ///
-    /// Fails closed if loading native root CA certificates fails, unless
-    /// [`ServiceProxyConfig::fallback_to_webpki_roots`] is explicitly enabled.
+    /// Builds a [`ServiceProxy`] using the default hyper/rustls client configured from `config`.
     pub fn new(config: ServiceProxyConfig) -> io::Result<Self> {
         let client = ServiceProxyClient::new(&config)?;
         Ok(Self { client, config })
@@ -1097,8 +1004,8 @@ impl ServiceProxy {
         Self { client, config }
     }
 
-    /// Builds a [`ServiceProxy`] configured with a custom rustls [`ClientConfig`]
-    /// and optional fixed TLS [`ServerName`].
+    /// Builds a [`ServiceProxy`] configured with a custom rustls [`ClientConfig`] and optional
+    /// fixed TLS [`ServerName`].
     pub fn with_tls_config(
         config: ServiceProxyConfig,
         tls_config: Arc<ClientConfig>,
@@ -1108,8 +1015,8 @@ impl ServiceProxy {
         Self { client, config }
     }
 
-    /// Builds a reusable per-backend TLS [`ServiceProxyClient`] inheriting this
-    /// proxy's connect timeout and connection-pool settings.
+    /// Builds a reusable per-backend TLS [`ServiceProxyClient`] inheriting this proxy's connect
+    /// timeout and connection-pool settings.
     pub fn build_tls_client(
         &self,
         tls_config: Arc<ClientConfig>,
@@ -1118,13 +1025,14 @@ impl ServiceProxy {
         ServiceProxyClient::with_tls_config(&self.config, tls_config, server_name)
     }
 
-    /// Forwards `req` verbatim to `target` using this proxy's default client.
+    /// Forwards `req` to `target` with this proxy's default client; a failure comes back as an
+    /// error response.
     pub async fn forward(&self, req: Request<Body>, target: &ProxyTarget) -> Response<Body> {
         self.forward_with_client(&self.client, req, target).await
     }
 
-    /// Forwards `req` verbatim to `target` using an explicit [`ServiceProxyClient`]
-    /// (for example, a per-backend TLS/mTLS or HTTP/2 prior-knowledge client).
+    /// Forwards `req` to `target` with `client`, such as a per-backend TLS or HTTP/2
+    /// prior-knowledge client; a failure comes back as an error response.
     pub async fn forward_with_client(
         &self,
         client: &ServiceProxyClient,
@@ -1454,9 +1362,8 @@ fn resolve_logical_authority(
             warn!("multiple Host headers in request");
             return Err(bad_host_response("multiple Host headers"));
         }
-        // RFC 9112 §3.2 permits an empty `Host:` header on authority-less
-        // requests; treat a client-sent empty `Host:` as absent and fall back
-        // to the physical target authority.
+        // RFC 9112 §3.2 permits an empty `Host:` on authority-less requests; treat it as absent and
+        // fall back to the physical target authority.
         if first.is_empty() && !host_set_by_route_filter {
             return Ok(physical_authority.to_owned());
         }
@@ -1515,9 +1422,6 @@ fn build_origin_form_uri(base: &Url, incoming: &Uri) -> Option<Uri> {
         .ok()
 }
 
-/// Validates `base` as an HTTP(S) URL with a host and builds an [`Uri`] combining
-/// `base`'s scheme/authority with `incoming`'s raw encoded path and query without
-/// WHATWG dot-segment normalization.
 #[cfg(test)]
 pub(crate) fn build_upstream_uri(base: &Url, incoming: &Uri) -> Option<Uri> {
     build_upstream_uri_with_authority(base, incoming, None)
@@ -1571,11 +1475,6 @@ fn collect_connection_tokens(headers: &HeaderMap) -> Vec<HeaderName> {
     connection_tokens
 }
 
-/// Filters request headers in place for proxying (zero `HeaderMap` or
-/// `HeaderValue` cloning): removes static hop-by-hop headers and any headers
-/// nominated in `Connection`, strips `Content-Length` if `Transfer-Encoding` is
-/// also present (RFC 9112 §6.3), and preserves `TE: trailers` while stripping
-/// all other `TE` tokens (RFC 9110 §7.6.1).
 pub(crate) fn strip_request_hop_by_hop_headers_in_place(headers: &mut HeaderMap) {
     let connection_tokens = collect_connection_tokens(headers);
     let framed_by_transfer_coding = headers.contains_key(TRANSFER_ENCODING);
@@ -1606,7 +1505,6 @@ pub(crate) fn strip_request_hop_by_hop_headers_in_place(headers: &mut HeaderMap)
     }
 }
 
-/// Filters request headers for proxying, returning a sanitized copy.
 #[cfg(test)]
 pub(crate) fn strip_request_hop_by_hop_headers(headers: &HeaderMap) -> HeaderMap {
     let mut filtered = headers.clone();
@@ -1614,12 +1512,8 @@ pub(crate) fn strip_request_hop_by_hop_headers(headers: &HeaderMap) -> HeaderMap
     filtered
 }
 
-/// Filters upstream response headers in place for proxying (zero `HeaderMap` or
-/// `HeaderValue` cloning): removes static hop-by-hop headers (including `TE`),
-/// headers nominated in `Connection`, `Content-Length` whenever
-/// `Transfer-Encoding` was also present (RFC 9112 §6.3 smuggling guard), and
-/// SMG's internal `X-SMG-Error-Code` marker so upstream backends cannot spoof
-/// gateway error codes.
+/// Besides hop-by-hop headers, removes SMG's internal `X-SMG-Error-Code` marker so upstream
+/// backends cannot spoof gateway error codes.
 pub(crate) fn strip_response_hop_by_hop_headers_in_place(headers: &mut HeaderMap) {
     let connection_tokens = collect_connection_tokens(headers);
     let framed_by_transfer_coding = headers.contains_key(TRANSFER_ENCODING);
@@ -1644,7 +1538,6 @@ pub(crate) fn strip_response_hop_by_hop_headers_in_place(headers: &mut HeaderMap
     }
 }
 
-/// Filters upstream response headers for proxying, returning a sanitized copy.
 #[cfg(test)]
 pub(crate) fn strip_response_hop_by_hop_headers(headers: &HeaderMap) -> HeaderMap {
     let mut filtered = headers.clone();
@@ -1711,9 +1604,6 @@ fn apply_forwarded_headers(
     }
 }
 
-/// Resolves the upstream timeout: a per-target `Some(Duration::ZERO)` disables
-/// it, any other per-target value wins, and otherwise the config default
-/// applies (where zero also means no timeout).
 pub(crate) fn effective_timeout(
     target: Option<Duration>,
     default: Option<Duration>,

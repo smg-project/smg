@@ -1,32 +1,16 @@
-//! HuggingFace preprocessor_config.json parsing.
-//!
-//! This module parses the `preprocessor_config.json` files from HuggingFace model
-//! repositories, providing the configuration needed for image preprocessing.
-
 use std::collections::HashMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Struct to represent patch_size as dict {"height": x, "width": y}
+/// A `patch_size` given as `{"height": H, "width": W}`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PatchSize {
     pub height: Option<u32>,
     pub width: Option<u32>,
 }
 
-/// Custom deserializer for `size`, which HuggingFace checkpoints write either
-/// as a mapping or as a bare `[height, width]` pair.
-///
-/// The mapping forms (`{"height": H, "width": W}`, `{"shortest_edge": S}`, and
-/// any other scalar keys such as `longest_edge`) pass through untouched. A
-/// two-element sequence — as MiniMax-M3 writes it, `"size": [672, 672]` — is
-/// normalized to `{"height": H, "width": W}` so every existing accessor keeps
-/// working. Without this the whole config fails to deserialize with
-/// "invalid type: sequence, expected a map".
-///
-/// One bare whole number (`"size": 224`, the older spelling some checkpoints
-/// still hold) is the shortest edge, exactly as the one-element sequence
-/// `[224]` is. A float, a negative number and a string stay an error.
+/// A `[height, width]` pair becomes `{"height": H, "width": W}`, and a bare whole number is the
+/// shortest edge; a float, a negative number and a string stay an error.
 fn deserialize_size<'de, D>(deserializer: D) -> Result<Option<HashMap<String, u32>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -51,8 +35,6 @@ where
                 ("height".to_string(), *height),
                 ("width".to_string(), *width),
             ]))),
-            // A single value is the shortest-edge spelling; anything else is
-            // not a size we can interpret.
             [edge] => Ok(Some(HashMap::from([("shortest_edge".to_string(), *edge)]))),
             other => Err(serde::de::Error::invalid_length(
                 other.len(),
@@ -62,10 +44,7 @@ where
     }
 }
 
-/// Custom deserializer for `crop_size`: a mapping passes through untouched, and
-/// one bare whole number (`"crop_size": 224`) is the square of that side, as
-/// the reference image processors read it. A float, a negative number and a
-/// string stay an error.
+/// A bare whole number is the square of that side, as the reference image processors read it.
 fn deserialize_crop_size<'de, D>(deserializer: D) -> Result<Option<HashMap<String, u32>>, D::Error>
 where
     D: Deserializer<'de>,
@@ -88,9 +67,6 @@ where
     )
 }
 
-/// Custom deserializer for patch_size that handles both integer and dict formats.
-/// - Integer format: `"patch_size": 16` -> PatchSize { height: 16, width: 16 }
-/// - Dict format: `"patch_size": {"height": 16, "width": 16}` -> PatchSize { height: 16, width: 16 }
 fn deserialize_patch_size<'de, D>(deserializer: D) -> Result<Option<PatchSize>, D::Error>
 where
     D: Deserializer<'de>,
@@ -168,49 +144,36 @@ where
     deserializer.deserialize_any(PatchSizeVisitor)
 }
 
-/// HuggingFace preprocessor_config.json structure.
-///
-/// This struct captures the common fields across different vision model processors.
-/// Model-specific fields are accessed via the flexible `extra` field.
+/// HuggingFace `preprocessor_config.json`: the fields common to vision processors.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PreProcessorConfig {
-    /// Processor class name (e.g., "CLIPImageProcessor", "Qwen2VLImageProcessor")
     #[serde(default)]
     pub image_processor_type: Option<String>,
 
-    /// Whether to convert to RGB
     #[serde(default)]
     pub do_convert_rgb: Option<bool>,
 
-    /// Whether to normalize with mean/std
     #[serde(default)]
     pub do_normalize: Option<bool>,
 
-    /// Whether to pad images
     #[serde(default)]
     pub do_pad: Option<bool>,
 
-    /// Whether to rescale pixel values (typically by 1/255)
     #[serde(default)]
     pub do_rescale: Option<bool>,
 
-    /// Whether to resize images
     #[serde(default)]
     pub do_resize: Option<bool>,
 
-    /// Whether to center crop after resizing
     #[serde(default)]
     pub do_center_crop: Option<bool>,
 
-    /// Per-channel normalization mean
     #[serde(default, alias = "norm_mean")]
     pub image_mean: Option<Vec<f64>>,
 
-    /// Per-channel normalization std
     #[serde(default, alias = "norm_std")]
     pub image_std: Option<Vec<f64>>,
 
-    /// Rescale factor (typically 1/255 = 0.00392156862745098)
     #[serde(default)]
     pub rescale_factor: Option<f64>,
 
@@ -218,112 +181,76 @@ pub struct PreProcessorConfig {
     #[serde(default, alias = "resample")]
     pub resampling: Option<usize>,
 
-    /// Target size for resizing
-    /// Can be {"height": H, "width": W}, {"shortest_edge": S}, [H, W], or one
-    /// bare whole number S (the shortest edge)
     #[serde(default, deserialize_with = "deserialize_size")]
     pub size: Option<HashMap<String, u32>>,
 
-    /// Target size for center cropping: {"height": H, "width": W}, or one bare
-    /// whole number (the square of that side)
     #[serde(default, deserialize_with = "deserialize_crop_size")]
     pub crop_size: Option<HashMap<String, u32>>,
 
-    // =====================
-    // Model-specific fields
-    // =====================
-    /// Vision encoder patch size (typically 14 or 16)
-    /// Can be an integer or a dict {"height": x, "width": y}
     #[serde(default, deserialize_with = "deserialize_patch_size")]
     pub patch_size: Option<PatchSize>,
 
-    /// Qwen-VL: merge size for token reduction
     #[serde(default)]
     pub merge_size: Option<usize>,
 
-    /// Qwen-VL: minimum total pixels
     #[serde(default)]
     pub min_pixels: Option<usize>,
 
-    /// Qwen-VL: maximum total pixels
     #[serde(default)]
     pub max_pixels: Option<usize>,
 
-    /// Qwen-VL: temporal patch size for video
     #[serde(default)]
     pub temporal_patch_size: Option<usize>,
 
-    /// Phi3-Vision: number of image crops
     #[serde(default)]
     pub num_crops: Option<usize>,
 
-    /// The crop budget of an upstream Phi4-Vision config. No processor of this
-    /// crate applies it; Inkling2 refuses a config that sets it.
+    /// No processor of this crate applies it; Inkling2 refuses a config that sets it.
     #[serde(default)]
     pub dynamic_hd: Option<usize>,
 
-    /// LLaMA-Vision: maximum image tiles
     #[serde(default)]
     pub max_image_tiles: Option<usize>,
 
-    /// Fixed number of image tokens (some model configs use this HF field name).
     #[serde(default)]
     pub num_img_tokens: Option<usize>,
 
-    // =====================
-    // Special tokens
-    // =====================
-    /// Image start token
     #[serde(default)]
     pub im_start_token: Option<String>,
 
-    /// Image end token
     #[serde(default)]
     pub im_end_token: Option<String>,
 
-    /// Slice start token (for multi-crop)
     #[serde(default)]
     pub slice_start_token: Option<String>,
 
-    /// Slice end token
     #[serde(default)]
     pub slice_end_token: Option<String>,
 
-    /// Vision start token (alternative naming)
     #[serde(default)]
     pub vision_start_token: Option<String>,
 
-    /// Vision end token
     #[serde(default)]
     pub vision_end_token: Option<String>,
 
-    /// Catch-all for model-specific fields not explicitly defined
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 impl PreProcessorConfig {
-    /// Parse from JSON string.
-    ///
-    /// Handles both standard HuggingFace format (top-level fields) and Kimi-K2.5's
-    /// nested format where values are under `media_proc_cfg`.
+    /// Parse from a JSON string; see [`from_value`](Self::from_value).
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let raw: serde_json::Value = serde_json::from_str(json)?;
         Self::from_value(raw)
     }
 
-    /// Parse from JSON value.
-    ///
-    /// Handles both standard HuggingFace format (top-level fields) and Kimi-K2.5's
-    /// nested format where values are under `media_proc_cfg`.
+    /// Also reads Kimi-K2.5's nested format, with values under `media_proc_cfg`.
     pub fn from_value(value: serde_json::Value) -> Result<Self, serde_json::Error> {
         let mut config: Self = serde_json::from_value(value.clone())?;
         Self::apply_nested_media_cfg(&mut config, &value);
         Ok(config)
     }
 
-    /// Extract values from nested `media_proc_cfg` (used by Kimi-K2.5 and
-    /// similar models) when top-level fields are missing.
     fn apply_nested_media_cfg(config: &mut Self, raw: &serde_json::Value) {
         let Some(media_cfg) = raw.get("media_proc_cfg") else {
             return;
@@ -352,8 +279,6 @@ impl PreProcessorConfig {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize);
         }
-        // Also extract Kimi-specific limits and the K3 transparency settings
-        // into the extra map so processors can read them via get_extra()
         for key in [
             "in_patch_limit",
             "patch_limit_on_one_side",
@@ -368,9 +293,6 @@ impl PreProcessorConfig {
         }
     }
 
-    /// Get patch size as a simple usize.
-    ///
-    /// Returns the height value from PatchSize if available, falling back to provided default.
     pub(crate) fn get_patch_size(&self, default: usize) -> usize {
         self.patch_size
             .as_ref()
@@ -379,7 +301,6 @@ impl PreProcessorConfig {
             .unwrap_or(default)
     }
 
-    /// Whether the declared processor type is image-only rather than video-capable.
     pub(crate) fn is_image_only_processor_type(&self) -> bool {
         self.image_processor_type
             .as_deref()
@@ -389,7 +310,6 @@ impl PreProcessorConfig {
             })
     }
 
-    /// Get image mean as fixed array, with fallback to CLIP defaults.
     pub(crate) fn get_image_mean(&self) -> [f64; 3] {
         self.image_mean
             .as_ref()
@@ -403,7 +323,6 @@ impl PreProcessorConfig {
             .unwrap_or(Self::CLIP_MEAN)
     }
 
-    /// Get image std as fixed array, with fallback to CLIP defaults.
     pub(crate) fn get_image_std(&self) -> [f64; 3] {
         self.image_std
             .as_ref()
@@ -417,13 +336,8 @@ impl PreProcessorConfig {
             .unwrap_or(Self::CLIP_STD)
     }
 
-    /// Get target size from various config formats.
-    ///
-    /// Handles both `{"height": H, "width": W}` and `{"shortest_edge": S}` formats.
-    /// Returns (height, width).
     pub(crate) fn get_target_size(&self) -> Option<(u32, u32)> {
         self.size.as_ref().map(|s| {
-            // Try explicit height/width first
             let h = s
                 .get("height")
                 .or_else(|| s.get("shortest_edge"))
@@ -438,9 +352,8 @@ impl PreProcessorConfig {
         })
     }
 
-    /// The (height, width) of a `size` that spells both and no shortest edge:
-    /// the exact size the reference's CLIP-style resize gives the image, the
-    /// aspect not kept. A side of zero is no size to resize to.
+    /// The (height, width) of a `size` that spells both and no shortest edge: the exact size the
+    /// reference's CLIP-style resize gives the image, aspect not kept. A zero side is no size.
     pub(crate) fn get_exact_size(&self) -> Option<(u32, u32)> {
         let size = self.size.as_ref()?;
         if size.contains_key("shortest_edge") {
@@ -450,8 +363,6 @@ impl PreProcessorConfig {
         (height > 0 && width > 0).then_some((height, width))
     }
 
-    /// Get a scalar value from the `size` map, such as `shortest_edge` or
-    /// `longest_edge`.
     pub(crate) fn get_size_value(&self, key: &str) -> Option<usize> {
         self.size
             .as_ref()
@@ -467,9 +378,6 @@ impl PreProcessorConfig {
         self.get_size_value("longest_edge")
     }
 
-    /// Get crop size.
-    ///
-    /// Returns (height, width).
     pub(crate) fn get_crop_size(&self) -> Option<(u32, u32)> {
         self.crop_size.as_ref().map(|s| {
             let h = s.get("height").copied().unwrap_or(224);
@@ -478,27 +386,20 @@ impl PreProcessorConfig {
         })
     }
 
-    /// Get rescale factor with default.
     pub(crate) fn get_rescale_factor(&self) -> f64 {
         self.rescale_factor.unwrap_or(1.0 / 255.0)
     }
 
-    /// Get a typed extra field.
+    /// The unknown config field `key` read as a `T`; `None` when it is missing or not a `T`.
     pub fn get_extra<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         self.extra
             .get(key)
             .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
 
-    /// A `usize` extra key, read strictly: `None` when the key is absent, the value when it is a
-    /// non-negative integer (an integral JSON float such as `2.0` included, for toolchains that
-    /// serialize integers as floats), else the value that could not be read, for the caller to
-    /// name in its error. The two forms are not interchangeable at the top: an integer is taken
-    /// as far as `u64` reaches, a float only up to `u32::MAX` (the rule the two processors
-    /// applied before it lived here). [`get_extra`](Self::get_extra) cannot serve here: it
-    /// swallows a type mismatch into `None`, and a silent default would change an alignment
-    /// factor or the token geometry, so the gateway's placeholder count would disagree with the
-    /// serving engine's with no trace.
+    /// An integral JSON float such as `2.0` is accepted, a float only up to `u32::MAX`; an
+    /// unreadable value is returned for the caller's error, since a silent default would break
+    /// placeholder counts.
     pub(crate) fn extra_usize(&self, key: &str) -> Result<Option<usize>, &serde_json::Value> {
         let Some(value) = self.extra.get(key) else {
             return Ok(None);
@@ -514,7 +415,6 @@ impl PreProcessorConfig {
         Err(value)
     }
 
-    // Common default values
     pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
     pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 }
@@ -615,12 +515,10 @@ mod tests {
 
     #[test]
     fn test_parse_size_formats() {
-        // Height/width format
         let json1 = r#"{"size": {"height": 336, "width": 336}}"#;
         let config1 = PreProcessorConfig::from_json(json1).unwrap();
         assert_eq!(config1.get_target_size(), Some((336, 336)));
 
-        // Shortest edge format
         let json2 = r#"{"size": {"shortest_edge": 224}}"#;
         let config2 = PreProcessorConfig::from_json(json2).unwrap();
         assert_eq!(config2.get_target_size(), Some((224, 224)));
@@ -630,7 +528,6 @@ mod tests {
     fn test_defaults() {
         let config = PreProcessorConfig::default();
 
-        // Should use CLIP defaults when not specified
         let mean = config.get_image_mean();
         assert!((mean[0] - PreProcessorConfig::CLIP_MEAN[0]).abs() < 1e-6);
     }
@@ -729,7 +626,6 @@ mod tests {
 
         let config = PreProcessorConfig::from_json(json).unwrap();
 
-        // image_mean/std should be extracted from media_proc_cfg
         let mean = config.get_image_mean();
         assert!((mean[0] - 0.5).abs() < 1e-6);
         assert!((mean[1] - 0.5).abs() < 1e-6);

@@ -58,7 +58,6 @@ fn test_collect_ages() {
 
     let ages = tracker.collect_ages();
     assert_eq!(ages.len(), 3);
-    // Ages should be approximately 0, 45, 100 (order may vary due to DashMap)
     let mut sorted_ages = ages.clone();
     sorted_ages.sort_unstable();
     assert!(sorted_ages[0] <= 1); // ~0s
@@ -106,10 +105,6 @@ fn test_unique_ids() {
     );
 }
 
-/// What two releases that interleave their loads and sets leave behind:
-/// the gauge above the count, set through the recorder as the edge sets
-/// it. One tick of the sampler reads the count and sets the gauge from
-/// it.
 #[test]
 fn a_sampler_tick_sets_the_active_gauge_from_the_count_after_a_stale_set() {
     let tracker = InFlightRequestTracker::new();
@@ -133,7 +128,6 @@ fn test_draining_flag() {
     assert!(!tracker.is_draining());
     tracker.begin_drain();
     assert!(tracker.is_draining());
-    // Idempotent
     tracker.begin_drain();
     assert!(tracker.is_draining());
 }
@@ -163,7 +157,6 @@ async fn test_wait_for_drain_completes_when_guards_drop() {
     let drain_handle =
         tokio::spawn(async move { tracker_clone.wait_for_drain(Duration::from_secs(5)).await });
 
-    // Give the drain task a moment to start waiting
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     drop(guard1);

@@ -1,14 +1,5 @@
-//! A caller lends a ring. Repeated `make` calls on the same `Made` reuse the positions.
-//! For the sources here, placement must agree with the gateway policies.
-//! `consistent_hashing` tries the routing key's text before the client address. Without
-//! either there is no position. A spec without a ring stage never queries the lender.
-//! `prefix_hash` uses a routing header's value as the sole head. Neither a client address
-//! nor a request id replaces the prompt. Try reached boundaries deepest first until an owner
-//! meets the load bound. A prompt reaching none supplies one head up to the configured depth.
-
 use super::*;
 
-/// All workers here are idle, so the owner also qualifies under bounded load.
 #[test]
 fn a_request_that_lends_its_ring_goes_where_that_rings_walk_reaches() {
     lent_ring_places(hosted(preset("consistent_hashing")));
@@ -134,7 +125,6 @@ fn a_requests_key_is_asked_of_the_lent_ring_once() {
     assert_eq!(ring.1.load(atomic::Ordering::Relaxed), 1);
 }
 
-/// Without head support, `prefix_hash` uses its own ring and never asks for a key position.
 #[test]
 fn a_lender_that_places_no_head_lends_no_ring_under_the_prefix_form() {
     let tokens: Vec<u32> = (0..64).collect();
@@ -257,7 +247,6 @@ fn a_request_under_the_prefix_form_states_where_its_heads_stand() {
     assert_eq!(stated(None, None, &client), [0_u64; 0]);
 }
 
-/// With no other reader, lent positions save hashing. The stage's own ring needs block hashes.
 #[test]
 fn a_request_a_lent_ring_places_is_made_with_no_block_hashed() {
     let list = pool(8);
@@ -303,7 +292,6 @@ fn a_request_a_lent_ring_places_is_made_with_no_block_hashed() {
     }
 }
 
-/// Hash count, prompt size (tokens, characters, bytes, blocks) and lent ring position count.
 pub(super) fn stated_of(
     engine: &'static InProcess,
     request: &PlaceRequest<'_>,
@@ -342,7 +330,7 @@ impl Scorer for ReadsHashes {
 
 type Change<'a> = &'a dyn Fn(&mut PolicySpec);
 
-/// Keep block hashes whenever a shadow is named, since it may need its own ring.
+/// Naming any shadow keeps block hashes, whatever the shadow reads.
 #[test]
 fn a_document_with_another_reader_hashes_a_request_a_lent_ring_places() {
     use crate::document::spec::{PrefixAffinityParams, ScoreSpec, WarmupSliceParams};
@@ -407,7 +395,6 @@ fn a_document_with_another_reader_hashes_a_request_a_lent_ring_places() {
     }
 }
 
-/// Here an id can still supply the session key when the routing header is absent.
 #[test]
 fn a_value_the_requests_own_id_handed_leads_no_prompt_under_the_prefix_form() {
     let engine = hosted(prefixed_by_id(&[64, 256], None));
@@ -457,7 +444,6 @@ fn a_value_the_requests_own_id_handed_leads_no_prompt_under_the_prefix_form() {
     assert_ne!(heads[0], at(Head::Text("conv-1")), "two places");
 }
 
-/// The eight deepest heads share an overloaded owner. The ninth wins despite two lighter workers.
 #[test]
 fn a_prompt_that_reaches_nine_boundaries_is_tried_at_the_ninth() {
     let boundaries: Vec<u32> = (1..=10).map(|at| 16 * at).collect();
@@ -509,7 +495,6 @@ fn a_prompt_that_reaches_nine_boundaries_is_tried_at_the_ninth() {
     assert_eq!(places, [160, 144, 128, 112, 96, 80, 64, 48, 32, 16]);
 }
 
-/// At the ninth head the final count is unknown. Reserve the rule's maximum to avoid doubling.
 #[test]
 fn a_list_of_many_heads_is_made_once_at_its_rules_size() {
     let boundaries: Vec<u32> = (1..=20).map(|at| 16 * at).collect();
@@ -561,7 +546,6 @@ impl Scorer for CountsAsks {
     }
 }
 
-/// Request construction and placement must reuse the generation's `needs` and `places_by_heads`.
 #[test]
 fn a_stage_is_asked_how_it_places_where_its_generation_is_built() {
     let asks = Arc::new(AtomicU32::new(0));
@@ -609,7 +593,6 @@ fn a_stage_is_asked_how_it_places_where_its_generation_is_built() {
     assert_eq!(asked, built, "no decision asks the stage");
 }
 
-/// One `None` invalidates the list even on a second `make`. A declined key skips the prompt.
 #[test]
 fn a_lender_that_declines_a_head_is_asked_nothing_more() {
     let engine = hosted(prefixed(&[16, 32, 48]));
@@ -645,7 +628,6 @@ fn a_lender_that_declines_a_head_is_asked_nothing_more() {
     }
 }
 
-/// Either side can use the ring. Mixed forms or depths need separate lists (`pair::ring_words`).
 #[test]
 fn a_pairs_request_is_lent_the_ring_a_side_of_it_places_by() {
     let list = pool(2);
@@ -681,7 +663,6 @@ fn a_pairs_request_is_lent_the_ring_a_side_of_it_places_by() {
     assert_eq!(stated(pair(prefixed, plain), &ring), lent);
     let none = (false, Vec::new());
     assert_eq!(stated(pair(plain, plain), &Unasked), none);
-    // Prefill queries cover both profiles. Decode queries cover just decode.
     let depths = |document: PolicySpec| {
         let engine = engine_of(&document);
         let spec = engine.standing_spec();
@@ -694,7 +675,6 @@ fn a_pairs_request_is_lent_the_ring_a_side_of_it_places_by() {
     assert_eq!(depths(pair(ringed, prefixed)), [None, Some(256)]);
 }
 
-/// `epd` uses the same prefill and decode query rules as `pd-pair`.
 #[test]
 fn an_epd_models_prefill_is_answered_for_its_decode_profile_on_a_lent_ring() {
     let epd = |prefill: &str, decode: &str| {
@@ -725,15 +705,12 @@ fn a_block_size_named_beside_a_prefix_ring_moves_no_place_on_a_lent_ring() {
     places_hold_beside(&StageRegistry::builtin(), &[8, 32, 64]);
 }
 
-/// With `lending_rings`, blocks can exceed the 256-token depth or fail to divide it evenly.
 #[test]
 fn a_host_that_lends_its_ring_places_alike_beside_any_block_size() {
     let lending = StageRegistry::builtin().lending_rings();
     places_hold_beside(&lending, &[8, 32, 64, 48, 100, 512]);
 }
 
-/// Lent heads contain no blocks. The other policy's block size must preserve single and paired
-/// placements relative to 16-token blocks. Build and validate with the same registry.
 fn places_hold_beside(stages: &StageRegistry, sizes: &[usize]) {
     use crate::document::{ModeSettings, PolicySettings, RoutingSettings};
 

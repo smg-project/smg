@@ -1,5 +1,3 @@
-//! External worker creation step.
-
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -24,7 +22,6 @@ use crate::{
     workflow::data::{require_app_context, WorkerWorkflowData},
 };
 
-/// Normalize URL for external APIs (ensure https://).
 fn normalize_external_url(url: &str) -> String {
     if url.starts_with("http://") || url.starts_with("https://") {
         url.to_string()
@@ -33,8 +30,6 @@ fn normalize_external_url(url: &str) -> String {
     }
 }
 
-/// What the external worker is built from, once the step has resolved it from
-/// the request and the router's settings.
 struct ExternalWorkerParts<'a> {
     /// The endpoint, normalized to `https://`.
     url: &'a str,
@@ -54,9 +49,6 @@ struct ExternalWorkerParts<'a> {
     health_endpoint: &'a str,
 }
 
-/// The one worker for an external endpoint: with its models when there are
-/// any, else a wildcard worker. The builder sets the initial status: Pending
-/// if health-checked, Ready if not.
 fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     // No cards is the wildcard worker: the builder reads an empty list so.
     let mut builder = BasicWorkerBuilder::new(parts.url)
@@ -85,7 +77,7 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     builder.build()
 }
 
-/// Step 2: Create a worker object for the external endpoint.
+/// Creates one worker for an external endpoint, a wildcard worker when no models were discovered.
 pub struct CreateExternalWorkersStep;
 
 #[async_trait]
@@ -102,7 +94,6 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
         let app_context = require_app_context(context.data.host.as_ref())?;
         let model_cards = &context.data.model_cards;
 
-        // Build configs from router settings — resolve per-worker resilience
         let base_retry = app_context.router_config.effective_retry_config();
         let base_cb = {
             let cfg = app_context.router_config.effective_circuit_breaker_config();
@@ -122,8 +113,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             &config.resilience,
         );
 
-        // TLS negotiates the HTTP version via ALPN; only an explicit
-        // `http_pool.http2` pins it.
+        // TLS negotiates the HTTP version via ALPN; only an explicit `http_pool.http2` pins it.
         let http2 = config.http_pool.http2.unwrap_or(false);
         let http_client = app_context
             .worker_client_cache
@@ -137,9 +127,8 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
         let (health_config, health_endpoint) = {
             let base = app_context.router_config.health_check.to_protocol_config();
             let mut merged = config.health.apply_to(&base);
-            // External workers (OpenAI, Anthropic, etc.) should not be health-checked
-            // by default — they are third-party APIs that don't expose a /health endpoint.
-            // Only apply the default if the user hasn't explicitly overridden it.
+            // External workers are third-party APIs without a /health endpoint, so health checks
+            // are off unless the user explicitly overrides it.
             if config.health.disable_health_check.is_none() {
                 merged.disable_health_check = true;
             }
@@ -149,10 +138,8 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             )
         };
 
-        // Build labels from config
         let labels: HashMap<String, String> = config.labels.clone();
 
-        // Normalize URL (ensure https:// for external APIs)
         let normalized_url = normalize_external_url(&config.url);
 
         if model_cards.is_empty() {
@@ -199,7 +186,6 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
 
         let workers = vec![worker];
 
-        // Store results in workflow data
         context.data.workers = Some(WorkerList::from_workers(&workers));
         context.data.actual_workers = Some(workers);
         context.data.final_labels = labels;

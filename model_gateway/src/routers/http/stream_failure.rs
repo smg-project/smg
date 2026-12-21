@@ -1,6 +1,5 @@
-//! Once a successful HTTP head goes out, a body error cannot change the status.
-//! As in gRPC, a typed SSE error event lets the transfer close cleanly. Cut non-SSE
-//! transfers short so clients can distinguish a partial document from a complete one.
+//! Once a successful HTTP head goes out, a body error cannot change the status, so SSE gets a typed
+//! error event and non-SSE transfers are cut short.
 
 use std::{error::Error as _, fmt::Write as _, sync::Arc};
 
@@ -30,13 +29,10 @@ pub(crate) fn mark_head_success_recorded(response: &mut Response) {
     response.extensions_mut().insert(HeadSuccessRecorded);
 }
 
-/// If [`HeadSuccessRecorded`] is present, skip recording the head even if sampling is deferred.
 pub(crate) fn head_success_recorded(response: &Response) -> bool {
     response.extensions().get::<HeadSuccessRecorded>().is_some()
 }
 
-/// Count upstream body errors against the worker as for a failed dispatch.
-/// A timeout counts as 504 and other errors as 502.
 pub(crate) struct UpstreamCut {
     status: StatusCode,
     cause: String,
@@ -62,9 +58,7 @@ impl UpstreamCut {
     }
 }
 
-/// Client-facing transport errors in both HTTP routers include the sources, outermost
-/// first, since the cause may be buried in the chain. Strip reqwest's URL suffix from
-/// the outer error to keep the worker address out of the response.
+/// Strip reqwest's URL suffix from the outer error to keep the worker address out of the response.
 pub(crate) fn cause(error: &reqwest::Error) -> String {
     let mut text = error.to_string();
     if let Some(url) = error.url() {
@@ -85,7 +79,6 @@ pub(crate) fn cause(error: &reqwest::Error) -> String {
     text
 }
 
-/// The relay keeps the worker and its metric labels for failures after the head.
 pub(crate) struct RelaySource {
     model: String,
     route: &'static str,
@@ -95,7 +88,6 @@ pub(crate) struct RelaySource {
 }
 
 impl RelaySource {
-    /// Defaults to the regular worker and backend labels.
     pub(crate) fn new(model: &str, route: &'static str, worker: Arc<dyn Worker>) -> Self {
         Self::with_labels(
             model,
@@ -106,7 +98,6 @@ impl RelaySource {
         )
     }
 
-    /// Charge a decode stream's cut to its decode worker under the PD backend.
     pub(crate) fn decode_side(model: &str, route: &'static str, worker: Arc<dyn Worker>) -> Self {
         Self::with_labels(
             model,
@@ -137,15 +128,12 @@ impl RelaySource {
         self.worker.as_ref()
     }
 
-    /// The route the response answers: its API shapes the answer's usage.
     pub(crate) fn route(&self) -> &'static str {
         self.route
     }
 
-    /// Count a cut after a successful head under the same `error_type` for worker and router.
-    /// The relay can outlive the attempt, so record the breaker outcome outside its ledger.
-    /// A retry on the same worker can therefore count both a failed head and a later cut.
-    /// The request span supplies the request ID for the warning.
+    /// The relay can outlive the attempt, so a retry on the same worker can count both a failed
+    /// head and a later cut.
     pub(crate) fn account(&self, cut: &UpstreamCut, bytes_relayed: u64) {
         let error_type = error_type_from_status(cut.status);
         let reason = error_reason_from_status(cut.status);
@@ -177,10 +165,8 @@ impl RelaySource {
         );
     }
 
-    /// Use the gRPC path's SSE error types for worker failures.
-    /// - Messages uses `api_error` in an `error` event. Its protocol has no `[DONE]`.
-    /// - OpenAI-style routes (Chat Completions, Completions, generate, Responses) use
-    ///   `stream_error` then `[DONE]`. Only the request's own timeout gets the unary 504 code.
+    /// The Messages protocol has no `[DONE]`; only the request's own timeout gets the unary 504
+    /// code.
     pub(crate) fn error_event(&self, cut: &UpstreamCut) -> Bytes {
         let message = format!("Stream error: {}", cut.cause);
         if self.route == MESSAGES_ROUTE {
@@ -217,7 +203,6 @@ impl RelaySource {
     }
 }
 
-/// Treat an empty tail as the start of the stream, already on a frame boundary.
 pub(crate) fn on_frame_boundary(tail: &[u8]) -> bool {
     tail.is_empty() || tail.ends_with(b"\n\n") || tail.ends_with(b"\r\n\r\n")
 }
@@ -230,7 +215,6 @@ pub(crate) struct SentTail {
 }
 
 impl SentTail {
-    /// The bytes, oldest first, for [`on_frame_boundary`].
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.len]
     }

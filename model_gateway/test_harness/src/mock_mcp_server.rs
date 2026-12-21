@@ -512,7 +512,6 @@ mod tests {
                 assert!(tools.iter().any(|t| t.name == "brave_local_search"));
             }
 
-            // Shutdown by dropping the client
             drop(client);
         }
 

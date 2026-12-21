@@ -28,7 +28,6 @@ use crate::{
     worker::{self, Told},
 };
 
-/// What a case waits for a probe's verdict or a load read.
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// A controller bound with the made-up protocol's connector, which polls a
@@ -39,9 +38,6 @@ async fn dialing_with_lines() -> Result<Controller, Error> {
     Controller::bind_dialing(configuration, StageRegistry::builtin(), Arc::new(Lines)).await
 }
 
-/// The row of the worker at `key`, written with no verdict behind it, as a
-/// registration call states one. The worker is probed every quarter
-/// second. `None` where the store took no write.
 fn pending(
     holder: &Objects<Members>,
     store: &MemoryStore,
@@ -65,8 +61,6 @@ fn pending(
     Some(holder.upsert(store, stated, Registrant::Control)?.id())
 }
 
-/// What `read` answers, waited for at most [`PATIENCE`]: past it the case
-/// fails on `what`.
 async fn until<T>(what: &str, mut read: impl FnMut() -> Option<T>) -> T {
     let started = Instant::now();
     loop {
@@ -121,10 +115,6 @@ async fn a_controller_probes_a_worker_and_reads_its_load_through_a_hosts_client(
     assert_eq!(told.asked_no_word(), 0, "a line of another protocol");
 }
 
-/// A worker that says it cannot serve yet stays out: its row is not ready
-/// while its probes fail, however often the client asks. Once the worker
-/// answers `ok` its row is ready, and once it stops the row leaves again.
-/// Each verdict is the client's answer, in the worker crate's own type.
 #[tokio::test]
 async fn a_worker_its_hosts_client_finds_unable_to_serve_is_not_ready_until_it_can() {
     let told = Told::of("m", 0, 0);

@@ -1,12 +1,8 @@
-//! The `smg:policy` types interface as data: every record, flags, enum and
-//! variant in the committed order with its documentation, rendered back into
-//! the WIT text by `render_types`. The records are tied to the
-//! engine's Rust types by the probes in `probes`: a struct that gains,
-//! loses, renames or retypes a field fails to compile or fails the WIT test.
+//! The `smg:policy` types interface as data, in the committed order, rendered back into WIT text by
+//! `render_types`.
 
 use super::{Field, Item};
 
-/// The interface, item by item.
 pub(crate) const TYPES: &[Item] = &[
     Item::Flags {
         name: "health",

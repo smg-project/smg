@@ -28,8 +28,6 @@ fn series(gauge: &'static str, label: &'static str, value: &str) -> Series {
     }
 }
 
-/// A spec whose one admission holds a request where no worker has fewer
-/// than `limit` in flight.
 fn gated(limit: u64, mode: &str) -> Value {
     json!({
         "admissions": { "gate": {
@@ -58,6 +56,21 @@ fn a_hold_gauge_of_one_at_rest_is_one_finding() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].starts_with("nothing held at rest: `smg_policy_admission_held`"));
     assert!(findings[0].contains("reads 1"), "{findings:?}");
+}
+
+#[test]
+fn series_matches_dp_rank_suffix_on_worker_label_only() {
+    let page = [
+        sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001@2")], 0.0),
+        sample(HELD, &[("admission", "gate@2")], 0.0),
+    ];
+    let shown = [
+        series(BOOKED, "worker", "grpc://127.0.0.1:7001"),
+        series(HELD, "admission", "gate"),
+    ];
+    let findings = nothing_held(&page, &shown);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("admission `gate`"), "{findings:?}");
 }
 
 #[test]
@@ -96,8 +109,6 @@ fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
             .into(),
         ..Seen::default()
     };
-    // The worker and its count at rest. `a` did not count the script's own
-    // request to it, a cache flush; `c` was sent none.
     let cases = [
         ("a", 0, false),
         ("a", 1, true),
@@ -132,13 +143,10 @@ async fn a_replaced_worker_is_booked_only_after_serving_under_its_new_registrati
         own_before_replace: [("a".to_string(), 1)].into(),
         ..Seen::default()
     };
-    // 3 before replace + 1 direct send after replace = 4 total, 0 gateway requests since replace.
     assert!(!placed_since_registration(&seen, &bed.workers[0], 3));
     assert!(!placed_since_registration(&seen, &bed.workers[0], 4));
     assert!(placed_since_registration(&seen, &bed.workers[0], 5));
 
-    // Gateway traffic before the replace and none after, with no direct sends:
-    // removal retired that series, so `at_rest` owes no booking row until the gateway places again.
     let reqs = Arc::new(AtomicU64::new(0));
     let admin_reqs = Arc::clone(&reqs);
     let admin = serving(
@@ -160,7 +168,6 @@ async fn a_replaced_worker_is_booked_only_after_serving_under_its_new_registrati
     assert!(placed_since_registration(&gateway_only, &bed.workers[0], 3));
 
     let client = http::client().unwrap();
-    // Pre-replace count is 2 (`prior_received` = 2), post-replace admin count is 0.
     bed.workers[0].set_prior_received_for_test(2);
     let before = at_rest(&gateway_only, &bed, &client).await.unwrap();
     assert!(before.booked.is_empty(), "{:?}", before.booked);
@@ -267,7 +274,6 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
     let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
     let deadline = Notify::new();
     let mut reads = 0;
-    // The second read passes the deadline, then answers a clean page.
     let read = || {
         reads += 1;
         let late = reads > 1;
@@ -323,7 +329,6 @@ expect:
     assert_eq!(sent.get("g1"), Some(&3));
     assert_eq!(sent.get("g2"), Some(&3));
 
-    // `g1` booked worker `a`, `g2` booked worker `b`; both answered their own sends.
     let read = AtRest {
         booked: vec![
             series(BOOKED, "worker", "http://127.0.0.1:1"),
@@ -358,7 +363,6 @@ expect:
         Vec::<String>::new()
     );
 
-    // A count short on `g2` and a held ticket on `lead` each produce a finding named by program.
     let mut broken = read;
     broken.gateways[1].1[2].value = 2.0;
     broken.controller.as_mut().unwrap().1[0].value = 1.0;
@@ -373,7 +377,6 @@ expect:
         "{findings:?}"
     );
 
-    // A missing series on `lead` uses neutral wording rather than naming a gateway.
     broken.gateways[1].1[2].value = 3.0;
     broken.controller.as_mut().unwrap().1.clear();
     assert_eq!(
@@ -463,14 +466,13 @@ fn pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale() {
     ];
     assert!(credits_at_rest(&credits, &zero_page).is_empty());
 
-    // Zero counted workers (stale reports) intentionally renders use_ratio = 1.
+    // Zero counted workers intentionally renders use_ratio = 1.
     let stale_page = [
         sample(LOAD_LIMIT_USE, &labels, 1.0),
         sample(LOAD_LIMIT_WORKERS, &labels, 0.0),
     ];
     assert!(credits_at_rest(&credits, &stale_page).is_empty());
 
-    // Missing worker count beside a use_ratio row cannot be verified and fails.
     let missing_workers = [sample(LOAD_LIMIT_USE, &labels, 0.0)];
     let findings = credits_at_rest(&credits, &missing_workers);
     assert_eq!(findings.len(), 1, "{findings:?}");
@@ -544,7 +546,6 @@ fn timed_answer(worker: Option<&str>, sent_ms: u64, ended_ms: u64) -> script::An
     }
 }
 
-/// `count` answers of the worker `a`, one sent every 10 ms from `from_ms` on, each 10 ms long.
 fn burst(from_ms: u64, count: u64) -> Vec<script::Answer> {
     (0..count)
         .map(|at| timed_answer(Some("a"), from_ms + at * 10, from_ms + at * 10 + 10))
@@ -633,7 +634,6 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
     let fill = |text: &str, _: u32| text.to_string();
     let window = Duration::from_millis(500);
 
-    // Gateway takes share 0.5 -> budget 5.
     let ok_page = rl_rows("ten", "0", 5.0);
     assert!(rate_limit::check(
         &cell,
@@ -659,7 +659,6 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("passed 6"), "{findings:?}");
 
-    // Missing attribution series fails.
     let missing = rate_limit::check(
         &cell,
         &spec,
@@ -675,7 +674,6 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
         "{missing:?}"
     );
 
-    // Under a controller, the controller ignores `share` (budget 10).
     let gw_zero = rl_rows("ten", "0", 0.0);
     let ctl_ok = rl_rows("ten", "0", 10.0);
     assert!(rate_limit::check(
@@ -729,7 +727,6 @@ fn policy_rate_limit_burst_inside_long_run_trips_sliding_window() {
     let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
     page.extend(rl_rows("burst", "0", 4.0));
     let fill = |text: &str, _: u32| text.to_string();
-    // Over 5 s the whole-run metric allows 7, so 4 passes it; 3 routed in 50 ms breaks burst_s = 2.
     let over_burst = Seen {
         answers: BTreeMap::from([
             ("first".to_string(), vec![timed_answer(Some("a"), 0, 20)]),
@@ -759,7 +756,6 @@ fn policy_rate_limit_burst_inside_long_run_trips_sliding_window() {
         "{findings:?}"
     );
 
-    // Refusing the third keeps every window within 2.
     let ok_burst = Seen {
         answers: BTreeMap::from([
             ("first".to_string(), vec![timed_answer(Some("a"), 0, 20)]),
@@ -813,7 +809,6 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
     let fill = |text: &str, _: u32| text.to_string();
     let window = Duration::from_millis(100);
 
-    // Two per tenant across two tenants passes when tenant headers are trusted.
     let ok = Seen {
         answers: BTreeMap::from([
             (
@@ -845,7 +840,6 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
     )
     .is_empty());
 
-    // Without `--trust-tenant-header`, all four share the loopback IP counter and trip both checks.
     let findings = rate_limit::check(
         &untrusted,
         &spec,
@@ -857,7 +851,10 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
     );
     assert_eq!(findings.len(), 2, "{findings:?}");
     assert!(findings[0].contains("passed 4"), "{findings:?}");
-    assert!(findings[1].contains("tenant `ip`"), "{findings:?}");
+    assert!(
+        findings[1].contains("tenant `ip:127.0.0.1`"),
+        "{findings:?}"
+    );
 
     // Three routed for `red` trips the per-tenant window.
     let red_over = Seen {
@@ -886,7 +883,6 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("tenant `header:red`"), "{findings:?}");
 
-    // Requests passed uncounted (`no-tenant > 0`) skip the per-tenant window check.
     let uncounted_page = [
         sample("smg_policy_hosts", &[], 0.0),
         sample(
@@ -929,6 +925,89 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
     .is_empty());
 }
 
+/// What the rate limit rule finds under the one limit `limit` of an admission, where each caller
+/// of `routed` routed its count of requests within 100 ms. A caller sends its name as its tenant
+/// header, which the gateway trusts where `trusts` says so.
+fn found_under(limit: Value, trusts: bool, routed: &[(&str, u64)]) -> Vec<String> {
+    let spec = json!({
+        "admissions": { "rpm": { "rate_limits": [limit] } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "rpm" }],
+    });
+    let (mut script, mut expect) = (String::new(), String::new());
+    for (name, count) in routed {
+        let header = format!("headers: {{ x-smg-tenant-id: {name} }}");
+        script += &format!("  - send: {{ as: {name}, count: {count}, {header} }}\n");
+        expect += &format!("  - answers: {{ of: {name}, status: 200 }}\n");
+    }
+    let gateway = if trusts {
+        "gateway: { args: [--trust-tenant-header] }"
+    } else {
+        ""
+    };
+    let cell = rate_cell(gateway, &script, &expect);
+    let answers = routed
+        .iter()
+        .map(|(name, count)| ((*name).to_string(), burst(0, *count)));
+    let seen = Seen {
+        answers: answers.collect(),
+        ..Seen::default()
+    };
+    let passed: u64 = routed.iter().map(|(_, count)| count).sum();
+    let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
+    page.extend(rl_rows("rpm", "0", passed as f64));
+    let fill = |text: &str, _: u32| text.to_string();
+    let window = Duration::from_millis(100);
+    rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &page)],
+        window,
+        None,
+        &fill,
+    )
+}
+
+#[test]
+fn a_named_tenant_is_held_to_its_own_requests_a_minute() {
+    let limit = json!({
+        "requests_per_minute": 2,
+        "mode": "enforce",
+        "tenants": { "header:red": { "requests_per_minute": 3 } },
+    });
+    let found =
+        |red: u64, blue: u64| found_under(limit.clone(), true, &[("red", red), ("blue", blue)]);
+
+    // `red` routes its own three a minute, and `blue` the limit's two.
+    assert_eq!(found(3, 2), Vec::<String>::new());
+    let over = found(4, 2);
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(over[0].contains("tenant `header:red`"), "{over:?}");
+    let over = found(3, 3);
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(over[0].contains("tenant `header:blue`"), "{over:?}");
+}
+
+/// The gateway keys a caller that states no trusted tenant by its address, the bed's loopback:
+/// an entry under that key gives the caller its own number.
+#[test]
+fn a_caller_with_no_trusted_tenant_is_held_by_the_gateways_key_for_its_address() {
+    let limit = json!({
+        "requests_per_minute": 2,
+        "mode": "enforce",
+        "tenants": { "ip:127.0.0.1": { "requests_per_minute": 5 } },
+    });
+    let found = |count: u64| found_under(limit.clone(), false, &[("red", count)]);
+
+    assert_eq!(found(3), Vec::<String>::new());
+    // Six are over its five: in its window, and on the limit's counter.
+    let over = found(6);
+    assert_eq!(over.len(), 2, "{over:?}");
+    let held = "routed 6 requests for tenant `ip:127.0.0.1`";
+    assert!(over[1].contains(held), "{over:?}");
+    assert!(over[1].ends_with("above the window limit of 5"), "{over:?}");
+}
+
 #[test]
 fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
     let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
@@ -956,7 +1035,6 @@ fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
         &[("result", "allowed")],
         4.0,
     )];
-    // Over 4 s the whole-run metric allows 7, but 4 routed in 50 ms breaks capacity 3.
     let findings = rate_limit::check(
         &cell,
         &spec,
@@ -973,7 +1051,6 @@ fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
         "{findings:?}"
     );
 
-    // Over 200 ms, allowed = 4 also trips the whole-run metric check.
     let over_metric = rate_limit::check(
         &cell,
         &spec,
@@ -986,7 +1063,6 @@ fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
     assert_eq!(over_metric.len(), 1, "{over_metric:?}");
     assert!(over_metric[0].contains("allowed 4"), "{over_metric:?}");
 
-    // Missing allowed row when traffic reached a worker fails under legacy admission.
     let missing = rate_limit::check(
         &cell,
         &spec,
@@ -1248,7 +1324,6 @@ fn two_gateways_rate_limits_and_rest_rules_check_each_gateway() {
     let rl_sample = |v: f64| rl_rows("ten", "0", v);
     let gw_sample = |v: f64| sample("smg_http_rate_limit_total", &[("result", "allowed")], v);
 
-    // Without a controller, each gateway gets its own share (2): 2 on g1 + 2 on g2 pass.
     let ok_seen = Seen {
         answers: BTreeMap::from([
             (
@@ -1284,7 +1359,6 @@ fn two_gateways_rate_limits_and_rest_rules_check_each_gateway() {
     )
     .is_empty());
 
-    // Excess on `g2` alone is caught and prefixed with `` `g2`: ``.
     let mut g2_over = rl_sample(3.0).to_vec();
     g2_over.push(gw_sample(f64::NAN));
     let g2_burst = Seen {
@@ -1322,7 +1396,6 @@ fn two_gateways_rate_limits_and_rest_rules_check_each_gateway() {
         "{findings:?}"
     );
 
-    // Under a controller (budget 4 across both gateways), 2 via g1 + 3 via g2 = 5 trips the shared window.
     let mut g1_ctl = rl_sample(0.0).to_vec();
     g1_ctl.push(gw_sample(2.0));
     let mut g2_ctl = rl_sample(0.0).to_vec();
@@ -1350,7 +1423,6 @@ fn two_gateways_rate_limits_and_rest_rules_check_each_gateway() {
         "{findings:?}"
     );
 
-    // At rest, a non-zero booking or dispatch credit on `g2` is prefixed with `` `g2`: ``.
     let credit_labels = [
         ("admission", "gate"),
         ("model", "m"),
@@ -1404,7 +1476,6 @@ async fn settle_after_waits_for_fresh_scheduler_sample_and_catches_leak() {
         Arc,
     };
 
-    // Before `ready`, the gauge holds a stale 0; once `ready` resolves, the fresh tick shows 1.
     let ticked = Arc::new(AtomicBool::new(false));
     let ticked_read = Arc::clone(&ticked);
     let ready_flag = Arc::clone(&ticked);
@@ -1442,7 +1513,6 @@ async fn settle_after_waits_for_fresh_scheduler_sample_and_catches_leak() {
         "{findings:?}"
     );
 
-    // A stale busy sample that clears after `ready` passes within the settle margin.
     let mut attempt = 0;
     let cleared = settle_after(
         ready(()),
@@ -1530,7 +1600,6 @@ fn controller_local_fallback_checks_gateway_windows_and_missing_gw_counter_block
     };
     let hosts = sample("smg_policy_hosts", &[], 0.0);
 
-    // Controller reported zero passed/uncounted while gateway placed all three locally in 50 ms.
     let ctl_zero = [
         rl("passed", 0.0),
         rl("no-tenant", 0.0),
@@ -1557,7 +1626,6 @@ fn controller_local_fallback_checks_gateway_windows_and_missing_gw_counter_block
         "{findings:?}"
     );
 
-    // Controller with uncounted passes does not blame gateway windows when gateway also passed.
     let ctl_uncounted = [
         rl("passed", 0.0),
         rl("no-tenant", 1.0),
@@ -1574,7 +1642,6 @@ fn controller_local_fallback_checks_gateway_windows_and_missing_gw_counter_block
     );
     assert!(findings.is_empty(), "{findings:?}");
 
-    // Missing gateway attribution counters report missing-series findings instead of silently skipping.
     let ctl_active = [
         rl("passed", 3.0),
         rl("no-tenant", 0.0),
@@ -1597,9 +1664,6 @@ fn controller_local_fallback_checks_gateway_windows_and_missing_gw_counter_block
     );
 }
 
-/// A restarted controller counts from nothing, so its page says nothing of
-/// the process before it. The script's own order says which answers a gateway
-/// decided alone: those of the sends between a `kill` and the `restart`.
 #[test]
 fn a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway() {
     let spec = json!({
@@ -1622,7 +1686,6 @@ fn a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway() {
     let fill = |text: &str, _: u32| text.to_string();
     let window = Duration::from_secs(5);
     let page = |passed: f64| rl_rows("ten", "0", passed);
-    // Six in 60 ms, each passed by a worker or refused.
     let six = |from: u64, passed: u64| -> Vec<script::Answer> {
         (0..6)
             .map(|at| {
@@ -1642,7 +1705,6 @@ fn a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway() {
         ..Seen::default()
     };
 
-    // The controller passed six via `g1` of its whole budget of ten, and `g2` passed one alone.
     let findings = rate_limit::check(
         &cell,
         &spec,
@@ -1654,8 +1716,6 @@ fn a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway() {
     );
     assert!(findings.is_empty(), "{findings:?}");
 
-    // Six that `g2` passed alone are over its half of ten, whatever its counter reads: its
-    // five, or nothing, where it placed the six and charged no budget.
     for counted in [5.0, 0.0] {
         let findings = rate_limit::check(
             &cell,
@@ -1676,9 +1736,6 @@ fn a_restarted_controllers_page_does_not_put_earlier_admissions_on_a_gateway() {
     }
 }
 
-/// Where no gateway passed a request, a controller decided every answer, and
-/// the script's order says which process of it: the one that ran when the
-/// answer's send did. Each process is held to a budget of its own.
 #[test]
 fn a_controllers_answers_are_held_on_the_process_that_ran_when_they_were_sent() {
     let spec = |shared: bool, per_minute: u64| {
@@ -1695,8 +1752,6 @@ fn a_controllers_answers_are_held_on_the_process_that_ran_when_they_were_sent() 
         "  - answers: { of: first, status: 200 }\n  - answers: { of: second, status: 200 }",
     );
     let fill = |text: &str, _: u32| text.to_string();
-    // What was routed of the eleven sent under each process. The pages: no gateway passed
-    // one, and the controller's last process passed `passed`.
     let check = |spec: &Value, first: u64, second: u64, passed: f64| {
         let seen = Seen {
             answers: BTreeMap::from([
@@ -1718,30 +1773,21 @@ fn a_controllers_answers_are_held_on_the_process_that_ran_when_they_were_sent() 
     let over = "rate limit: admission `ten` rate_limit `0` routed 11 requests in 0.110 s, above \
                 the window limit of 10";
 
-    // Eleven under the process that the restart ended are over its ten, though the page is
-    // the later process's and reads that one's ten alone.
     assert_eq!(check(&spec(true, 10), 11, 10, 10.0), [over]);
-    // Eleven under the later process are over its ten as well.
     assert_eq!(check(&spec(true, 10), 10, 11, 11.0), [over]);
-    // Ten under each are no excess: a restarted controller's counters start full.
     let within = check(&spec(true, 10), 10, 10, 10.0);
     assert!(within.is_empty(), "{within:?}");
 
     // A limit by tenant is held on answers only where a page says that every request was
     // counted. No page is left of the process that the restart ended: of three answers under
     // each process, over a limit of two, the later three alone are a finding.
-    let later = "rate limit: admission `ten` rate_limit `0` routed 3 requests for tenant `ip` in \
+    let later = "rate limit: admission `ten` rate_limit `0` routed 3 requests for tenant `ip:127.0.0.1` in \
                  0.030 s, above the window limit of 2";
     assert_eq!(check(&spec(false, 2), 3, 3, 2.0), [later]);
-    // Three under the ended process and two under the later one are no finding: the page that
-    // is left counted the later two, and says nothing of the three.
     let earlier = check(&spec(false, 2), 3, 2, 2.0);
     assert!(earlier.is_empty(), "{earlier:?}");
 }
 
-/// While the controller stands frozen a gateway decides by itself, as while
-/// it is killed: the answers sent then are held on the gateway, whatever ends
-/// the freeze and whatever the pages read.
 #[test]
 fn a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway() {
     let spec = json!({
@@ -1751,8 +1797,6 @@ fn a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway() {
         "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "two" }],
     });
     let fill = |text: &str, _: u32| text.to_string();
-    // The pages: the gateway passed `gateway` by itself, and the controller's last process
-    // passed `controller`.
     let check = |script: &str, sends: &[(&str, u64)], gateway: f64, controller: f64| {
         let expect: String = sends
             .iter()
@@ -1778,15 +1822,11 @@ fn a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway() {
     let over = "rate limit: admission `two` rate_limit `0` routed 3 requests in 0.030 s, above \
                 the window limit of 2";
 
-    // Three in 30 ms are over the gateway's two at once, and under its seven of five seconds.
     let restarted = "  - pause: lead\n  - send: { as: alone, count: 3 }\n  - restart: lead";
     let killed = "  - kill: lead\n  - send: { as: alone, count: 3 }\n  - restart: lead";
-    // A woken controller that then passes two of its own changes nothing of that.
     let woken = "  - pause: lead\n  - send: { as: alone, count: 3 }\n  - resume: lead\n  \
                  - send: { as: under, count: 2 }";
     let sends = [("alone", 3), ("under", 2)];
-    // Each holds where the gateway's page counts its three, and where the gateway placed them
-    // and its page counts none.
     for counted in [3.0, 0.0] {
         let held = [
             check(restarted, &sends[..1], counted, 0.0),
@@ -1796,14 +1836,10 @@ fn a_gateways_answers_under_a_frozen_controller_are_held_on_the_gateway() {
         assert_eq!(held, [[over]; 3], "the gateway counts {counted}");
     }
 
-    // Three sent while the controller ran, of which it passed two and the gateway one, are
-    // held on neither: no page says which answer was whose.
     let mixed = "  - send: { as: under, count: 3 }\n  - pause: lead\n  - resume: lead";
     let unknown = check(mixed, &[("under", 3)], 1.0, 2.0);
     assert!(unknown.is_empty(), "{unknown:?}");
 
-    // With no fault in the script and nothing counted on either page, three in 30 ms are held
-    // once: on the controller, and not on the gateway as well.
     let plain = "  - send: { as: under, count: 3 }";
     assert_eq!(check(plain, &[("under", 3)], 0.0, 0.0), [over]);
 }
@@ -1854,7 +1890,6 @@ fn per_tenant_passed_counter_is_bounded_even_when_shed_requests_have_no_worker()
         "{findings:?}"
     );
 
-    // Across two distinct tenants (including open sends), aggregate cap is 2 * 2 = 4.
     let two_tenant_cell = rate_cell(
         "gateway: { args: [--trust-tenant-header] }",
         "  - send: { as: red, count: 3, headers: { x-smg-tenant-id: red } }\n  - send: { as: blue, open: true, count: 2, headers: { x-smg-tenant-id: blue } }",
@@ -2211,7 +2246,6 @@ fn gateway_supplied_request_id_tenant_header_does_not_false_positive() {
         ]
     };
 
-    // Two open requests with distinct x-request-id values restate distinct x-smg-request-id tenants.
     let distinct_req_ids = rate_cell(
         "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
         "  - send: { as: a, open: true, count: 1, headers: { x-request-id: req-a } }\n  - send: { as: b, open: true, count: 1, headers: { x-request-id: req-b } }",
@@ -2228,7 +2262,6 @@ fn gateway_supplied_request_id_tenant_header_does_not_false_positive() {
     );
     assert!(findings.is_empty(), "{findings:?}");
 
-    // Without inbound request-id headers, the gateway generates distinct IDs per request.
     let generated_ids = rate_cell(
         "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
         "  - send: { as: a, open: true, count: 2 }",
@@ -2255,7 +2288,6 @@ fn gateway_supplied_request_id_tenant_header_does_not_false_positive() {
     );
     assert_eq!(over_generated.len(), 1, "{over_generated:?}");
 
-    // Two requests sharing the same valid x-request-id still share one tenant bucket.
     let same_req_id = rate_cell(
         "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
         "  - send: { as: a, open: true, count: 2, headers: { x-request-id: shared } }",
@@ -2401,7 +2433,6 @@ fn harness_default_request_id_headers_share_one_tenant_bucket() {
         assert!(findings[1].contains("routed 2 requests"), "{findings:?}");
     }
 
-    // A scripted `content-type: application/json` and an omitted one share the same tenant.
     let explicit_and_default = rate_cell(
         "gateway: { args: [--trust-tenant-header, --tenant-header-name, content-type] }",
         "  - send: { as: a, open: true, count: 1 }\n  - send: { as: b, open: true, count: 1, headers: { content-type: application/json } }",
@@ -2422,7 +2453,6 @@ fn harness_default_request_id_headers_share_one_tenant_bucket() {
         "{findings:?}"
     );
 
-    // Distinct body lengths under `--request-id-headers content-length` stay distinct tenants.
     let varying_len = rate_cell(
         "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id, --request-id-headers, content-length] }",
         "  - send: { as: a, open: true, count: 1, body: { model: mock-model, tag: x } }\n  - send: { as: b, open: true, count: 1, body: { model: mock-model, tag: longer } }",
@@ -2533,7 +2563,6 @@ fn http1_padded_request_id_header_normalizes_before_validation() {
         );
     }
 
-    // Internal spaces or tabs are still rejected by RequestIdLayer and replaced per request.
     let internal_ws = rate_cell(
         "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-request-id] }",
         "  - send: { as: a, open: true, count: 2, headers: { x-request-id: \"a b\" } }",
@@ -2685,7 +2714,6 @@ bindings:
         "two legal pre-edit admissions at 2 RPM followed by reduction to 1 RPM should pass: {findings:?}"
     );
 
-    // Two post-edit admissions under the lowered 1 RPM limit trip both delta and window checks.
     let fill = |text: &str, _: u32| text.to_string();
     let over_after_page = metrics::parse(concat!(
         "smg_policy_hosts 0\n",
@@ -2735,7 +2763,6 @@ bindings:
         "{findings:?}"
     );
 
-    // Pre-edit violation is still caught even when the edit raises the limit.
     let higher_spec = br#"
 apiVersion: smg.policy/v1
 profiles:
@@ -2798,7 +2825,6 @@ bindings:
         "{findings:?}"
     );
 
-    // A missing SpecEdit snapshot is reported as a finding rather than silently skipped.
     let missing_edit = rate_limit::check_loaded(
         &loaded,
         &Seen::default(),
@@ -2912,7 +2938,6 @@ bindings:
         "standalone gateway keeps startup request-id restatement after sampling is disabled: {findings:?}"
     );
 
-    // Two requests sharing the same inbound request ID after disabling sampling still trip 1 RPM.
     let same_id = Loaded {
         cell: rate_cell(
             "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
@@ -2969,8 +2994,6 @@ fn non_ascii_direct_tenant_header_falls_back_to_ip_without_hiding_request_id_pre
     let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
     page.extend(rl_rows("rpm", "0", 2.0));
 
-    // Default `content-type` wins request-ID selection; direct tenant header `blue\u{00a0}` fails
-    // `HeaderValue::to_str()` and falls back to IP, staying separate from `blue`.
     let distinct = rate_cell(
         "gateway: { args: [--trust-tenant-header, --request-id-headers, content-type, x-smg-tenant-id] }",
         "  - send: { as: ascii, count: 1, headers: { x-smg-tenant-id: blue } }\n  - send: { as: nbsp, count: 1, headers: { x-smg-tenant-id: \"blue\\u00a0\" } }",
@@ -2997,7 +3020,6 @@ fn non_ascii_direct_tenant_header_falls_back_to_ip_without_hiding_request_id_pre
         "non-ASCII tenant header falls back to IP and must not merge with ASCII `blue`: {findings:?}"
     );
 
-    // Non-ASCII direct tenant header and absent tenant header both fall back to `ip` and trip 1 RPM.
     let both_ip = rate_cell(
         "gateway: { args: [--trust-tenant-header] }",
         "  - send: { as: nbsp, count: 1, headers: { x-smg-tenant-id: \"blue\\u00a0\" } }\n  - send: { as: none, count: 1 }",
@@ -3024,7 +3046,10 @@ fn non_ascii_direct_tenant_header_falls_back_to_ip_without_hiding_request_id_pre
         findings[0].contains("passed 2") && findings[0].contains("at most 1 tenant(s)"),
         "{findings:?}"
     );
-    assert!(findings[1].contains("for tenant `ip`"), "{findings:?}");
+    assert!(
+        findings[1].contains("for tenant `ip:127.0.0.1`"),
+        "{findings:?}"
+    );
 
     // An unreadable request-ID header still counts as present and wins ID selection, leaving
     // `x-smg-tenant-id: blue team` untouched. Because `blue team` contains a space, it is valid as
@@ -3118,8 +3143,6 @@ bindings:
         page
     };
 
-    // One admission on each side of a picker-only edit 2 s apart violates 1 RPM in both counter
-    // and sliding-window checks.
     let edit_retained = script::SpecEdit {
         step_index: 1,
         before_page: page_of(1),
@@ -3157,7 +3180,6 @@ bindings:
         "{findings:?}"
     );
 
-    // Admissions >60 s apart across the same picker-only edit stay legal.
     let legal_seen = Seen {
         answers: BTreeMap::from([
             ("before".to_string(), vec![timed_answer(Some("a"), 0, 10)]),
@@ -3179,8 +3201,6 @@ bindings:
     );
     assert!(findings.is_empty(), "{findings:?}");
 
-    // A counter reset across a retained edit (`1 -> 0`) is caught even when each interval alone
-    // reports delta 1.
     let reset_seen = Seen {
         answers: BTreeMap::from([
             ("before".to_string(), vec![timed_answer(Some("a"), 0, 10)]),
@@ -3219,9 +3239,8 @@ bindings:
         "{findings:?}"
     );
 
-    // Changing from plain to by-kind (`output_tokens_per_minute`) legally starts fresh state in
-    // Grand Central (`Limit::succeed` checks `by` and `by_kind`), so 1 admission on each side with
-    // reset counter produces no finding.
+    // Changing from plain to by-kind legally starts fresh state in Grand Central, since
+    // `Limit::succeed` checks `by` and `by_kind`.
     let by_kind_spec = br#"
 apiVersion: smg.policy/v1
 profiles:
@@ -3256,7 +3275,6 @@ bindings:
         "by_kind slot change resets state legally: {findings:?}"
     );
 
-    // Per-tenant unchanged limit across an edit flags the same tenant while allowing distinct ones.
     let tenant_startup = br#"
 apiVersion: smg.policy/v1
 profiles:
@@ -3358,8 +3376,6 @@ fn implicit_harness_request_id_is_resolved_for_rate_limit_tenants() {
         page
     };
 
-    // 1. `--tenant-header-name x-request-id`: two requests without explicit IDs carry distinct
-    // harness-generated IDs in `seen.receipts.sent`, so both pass a 1 RPM per-tenant limit.
     let mut receipts = crate::receipts::Receipts::default();
     receipts.issue("a", 0, None, false, None, None);
     receipts.issue("a", 1, None, false, None, None);
@@ -3405,8 +3421,6 @@ fn implicit_harness_request_id_is_resolved_for_rate_limit_tenants() {
     assert_eq!(over.len(), 1, "{over:?}");
     assert!(over[0].contains("at most 2 tenant(s)"), "{over:?}");
 
-    // Matching an implicit `Sent.id` against another send's explicit `x-request-id` groups them
-    // into one tenant bucket in both counter and sliding-window checks.
     let mut colliding = crate::receipts::Receipts::default();
     let shared_id = colliding.issue("implicit", 0, None, false, None, None);
     colliding.issue("explicit", 0, None, false, Some(&shared_id), None);
@@ -3448,8 +3462,6 @@ fn implicit_harness_request_id_is_resolved_for_rate_limit_tenants() {
         "{findings:?}"
     );
 
-    // 2. `--tenant-header-name x-smg-request-id` with restatement: injected `x-request-id` wins
-    // over `x-correlation-id: shared`, so each request restates a distinct tenant.
     let restated = rate_cell(
         "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
         "  - send: { as: a, count: 2, headers: { x-correlation-id: shared } }",
@@ -3469,8 +3481,6 @@ fn implicit_harness_request_id_is_resolved_for_rate_limit_tenants() {
         "injected x-request-id wins over x-correlation-id: {findings:?}"
     );
 
-    // 3. `--request-id-headers x-request-id x-smg-tenant-id`: injected `x-request-id` wins
-    // selection, leaving `x-smg-tenant-id: blue team` intact so both share one tenant and trip 1 RPM.
     let direct_preserved = rate_cell(
         "gateway: { args: [--trust-tenant-header, --request-id-headers, x-request-id, x-smg-tenant-id] }",
         "  - send: { as: a, count: 2, headers: { x-smg-tenant-id: \"blue team\" } }",
@@ -3493,5 +3503,218 @@ fn implicit_harness_request_id_is_resolved_for_rate_limit_tenants() {
     assert!(
         findings[1].contains("for tenant `header:blue team`"),
         "{findings:?}"
+    );
+}
+
+#[test]
+fn all_pre_dispatch_open_send_does_not_require_legacy_rate_limit_allowed_row() {
+    let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
+    let cell = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let fill = |text: &str, _: u32| text.to_string();
+    let seen = Seen {
+        received: BTreeMap::from([("a".to_string(), 0)]),
+        open_admitted: BTreeMap::from([("oversize".to_string(), 0)]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+
+    let multi = rate_cell(
+        "gateways: [g1, g2]\ngateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, via: g1, open: true, count: 2, ends: [{ status: 413 }] }\n\
+         \x20 - send: { as: mixed, via: g2, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, of: g1, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let multi_seen = Seen {
+        received: BTreeMap::from([("a".to_string(), 1)]),
+        open_admitted: BTreeMap::from([("oversize".to_string(), 0), ("mixed".to_string(), 1)]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &multi,
+        &spec,
+        &multi_seen,
+        &[("g1", &[]), ("g2", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].starts_with("`g2`: rate limit:")
+            && findings[0].contains("shows no `smg_http_rate_limit_total`"),
+        "{findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn post_admission_pre_dispatch_open_send_still_requires_legacy_rate_limit_allowed_row() {
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
+    let client = http::client().unwrap();
+    let fill = |text: &str, _: u32| text.to_string();
+
+    let run_open = |cell: &Cell, reply_text: String| {
+        let client = client.clone();
+        let cell = cell.clone();
+        async move {
+            let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+            let admin = serving(|_| {
+                json!({
+                    "workers": [{ "worker": "http:7001", "requests": 0 }],
+                    "records": [],
+                    "next": 0
+                })
+            });
+            with_admin(&mut bed, "a", &admin, "http:7001");
+            *gateway_of(&mut bed) = writing(move |_| reply_text.clone());
+            *metrics_of(&mut bed) = writing(|_| {
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            });
+            script::run(&cell, &mut bed, &client).await.unwrap()
+        }
+    };
+
+    let admitted_refusal = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: bad_profile, open: true, count: 2, ends: [{ status: 400, code: unknown_policy_profile }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"400\" }, is: 2 }",
+    );
+    let body_400 = r#"{"error":{"code":"unknown_policy_profile"}}"#;
+    let reply_400 = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: unknown_policy_profile\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_400}",
+        body_400.len()
+    );
+    let seen_400 = run_open(&admitted_refusal, reply_400).await;
+    let findings = rate_limit::check(
+        &admitted_refusal,
+        &spec,
+        &seen_400,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("shows no `smg_http_rate_limit_total` allowed row"),
+        "{findings:?}"
+    );
+
+    let pre_admission_refusal = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let body_413 = r#"{"error":{"code":"request_body_too_large"}}"#;
+    let reply_413 = format!(
+        "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: request_body_too_large\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_413}",
+        body_413.len()
+    );
+    let seen_413 = run_open(&pre_admission_refusal, reply_413).await;
+    let findings = rate_limit::check(
+        &pre_admission_refusal,
+        &spec,
+        &seen_413,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[tokio::test]
+async fn malformed_at_rest_metrics_page_fails_gateway_and_controller_checks() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{bed_of, idle_admin, metrics_of, with_admin, with_controller, writing};
+
+    let http_page = |body: &'static str| {
+        writing(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+    };
+    let clean_gw = concat!(
+        "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n",
+        "smg_admission_inflight 0\n",
+        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n",
+    );
+    let cell = Loaded {
+        name: "rest/malformed".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(
+            "shows: Malformed at-rest metrics fail.\nworkers: [{ name: a }]\n\
+             script: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nprofiles: { default: { pick: round-robin } }\n\
+                     bindings: [{ match: { model: \"*\" }, profile: default }]\n"
+            .to_vec(),
+        specs: BTreeMap::new(),
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([("one".to_string(), vec![timed_answer(Some("a"), 10, 20)])]),
+        metrics: metrics::parse(clean_gw),
+        gateways: vec!["gateway".to_string()],
+        ..Seen::default()
+    };
+    let client = http::client().unwrap();
+
+    // Malformed gateway at-rest page must fail instead of dropping the nonzero gauge.
+    let mut gw_bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut gw_bed, "a", &idle_admin("http:7001", 1), "http:7001");
+    let bad_gw = "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+                  smg_admission_inflight 1 bad-ts\n\
+                  smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n";
+    *metrics_of(&mut gw_bed) = format!("{}/metrics", http_page(bad_gw));
+    let (gw_findings, _) = check_with_page(&cell, &seen, &gw_bed, &client).await;
+    assert!(
+        gw_findings
+            .iter()
+            .any(|f| f.contains("malformed metrics sample") && f.contains("GET http://")),
+        "{gw_findings:?}"
+    );
+
+    // Malformed controller at-rest page must also fail.
+    let mut ctl_bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut ctl_bed, "a", &idle_admin("http:7001", 1), "http:7001");
+    *metrics_of(&mut ctl_bed) = format!("{}/metrics", http_page(clean_gw));
+    with_controller(
+        &mut ctl_bed,
+        "lead",
+        "127.0.0.1:1",
+        &format!(
+            "{}/metrics",
+            http_page("smg_policy_admission_held 1 bad-ts\n")
+        ),
+    );
+    let (ctl_findings, _) = check_with_page(&cell, &seen, &ctl_bed, &client).await;
+    assert!(
+        ctl_findings
+            .iter()
+            .any(|f| f.contains("malformed metrics sample") && f.contains("GET http://")),
+        "{ctl_findings:?}"
     );
 }

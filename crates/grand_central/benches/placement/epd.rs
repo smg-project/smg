@@ -1,16 +1,3 @@
-//! The `epd` plan's encode half and the ring behind it, the groups that grew
-//! past the pull-request gate's budget in the `decision` bench (that file is
-//! the gate's; `.github/bench-gates/grand-central-engine.toml` runs it whole, three
-//! times a side). Ids: `engine/epd/<preset>/<items>/<n>` (the encode
-//! items of one request decided one by one over an encode pool of `n`, each
-//! by its own key, under the `epd` plan), `engine/ring/learn/<n>` (a
-//! ring learning `n` members in one merge, the cold start of a pool),
-//! `engine/ring/learn_one_at_a_time/<n>` (the same pool added one
-//! member at a time, the cost the one merge replaces) and
-//! `engine/ring/add_remove/<n>` (one member added to a ring of `n` and
-//! removed again). The view is built from the synthetic per-worker state of
-//! `common` the way a host reads its routing state; the decision runs with a
-//! fresh seed per iteration so the drawing pickers draw.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -37,8 +24,6 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// The encode pool as the host fills it: every encoder compatible with the
-/// chosen prefill side and taking images.
 fn build_encode_view(fleet: &[WorkerState], out: &mut Vec<Candidate>) {
     build_view(fleet, out);
     for row in out.iter_mut() {
@@ -48,10 +33,6 @@ fn build_encode_view(fleet: &[WorkerState], out: &mut Vec<Candidate>) {
     }
 }
 
-/// The encode items of one request decided one by one, each by its own
-/// content hash as the decision's key: the `epd` plan's encode half under
-/// the three encode presets. The ring's members are learned at the first
-/// decision, before the measurement.
 fn epd(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/epd");
     for preset in ["consistent_hashing", "least_load", "round_robin"] {
@@ -105,8 +86,6 @@ fn epd(c: &mut Criterion) {
     group.finish();
 }
 
-/// A membership change on the ring: one member added and removed again on a
-/// ring of `n` members (the rebuild cost a registration or a removal pays).
 fn ring(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/ring");
     for &n in &SIZES {

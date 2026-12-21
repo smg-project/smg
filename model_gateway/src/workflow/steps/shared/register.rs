@@ -1,5 +1,3 @@
-//! Unified worker registration step.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -28,11 +26,8 @@ use crate::{
 };
 
 /// Registers workers in the registry, singly or as a batch.
-///
-/// Expects the `workers` key in the context, holding `Vec<Arc<dyn Worker>>`.
 pub struct RegisterWorkersStep;
 
-/// The step's id in the registration DAGs.
 pub(crate) const REGISTER_WORKERS_STEP: &str = "register_workers";
 
 /// Whether the registry step of `state` completed: the workers are in the registry
@@ -44,10 +39,8 @@ pub fn registered_in<D: WorkflowData>(state: &WorkflowState<D>) -> bool {
         .is_some_and(|step| step.status == StepStatus::Succeeded)
 }
 
-/// The registration's workers that are the registry's entries under their URLs now, by id
-/// and revision: what a removal queued for this registration may take. A worker registered
-/// or replaced since is not among them. Read from the registry, not from the step state,
-/// which a cancellation written while the step ran may not record as succeeded.
+/// Read from the registry, not from the step state, which a cancellation written while the step ran
+/// may not record as succeeded.
 pub fn registered_entries<D: WorkerRegistrationData>(
     registry: &WorkerRegistry,
     state: &WorkflowState<D>,
@@ -73,10 +66,8 @@ fn step_failed(message: String) -> WorkflowError {
     }
 }
 
-/// Reject a batch before any of it is written.
-///
-/// A data-parallel spec expands to one worker per rank, so a rejection partway through
-/// could leave earlier ranks registered.
+/// A data-parallel spec expands to one worker per rank, so a rejection partway through could leave
+/// earlier ranks registered.
 fn check_batch(
     registry: &WorkerRegistry,
     workers: &[Arc<dyn Worker>],
@@ -125,10 +116,6 @@ fn check_batch(
             }
             Ok(())
         }
-        // One ID replaces one worker. `PUT` is refused up front for a rank worker. A plain
-        // worker whose engine now reports several ranks is the other spec that becomes several
-        // workers: the creation step refuses its `PUT` first (the ranks would stand beside
-        // the plain worker), and this check backs that up before any is written.
         WorkerRegistrationMode::ReplaceById { worker_id, .. } if workers.len() != 1 => {
             Err(step_failed(format!(
                 "Replacing worker {worker_id} needs exactly one worker, got {}",
@@ -148,8 +135,6 @@ fn register_worker(
         WorkerRegistrationMode::CreateOnly => registry
             .register(worker.clone())
             .ok_or_else(|| step_failed(format!("Worker {} already exists", worker.redacted_url()))),
-        // Over a worker whose removal is draining it, the new worker starts without that
-        // mark and is admitted as any new worker is.
         WorkerRegistrationMode::Upsert => Ok(registry.register_or_replace_clearing_drain(worker)),
         WorkerRegistrationMode::ReplaceById {
             worker_id,
@@ -157,8 +142,6 @@ fn register_worker(
         } => {
             let worker_id = WorkerId::from_string(worker_id.clone());
             let address = worker.redacted_url().to_string();
-            // Fails when the ID is gone or the worker moved on (a concurrent DELETE,
-            // DELETE + POST or second PUT), or when a removal is draining the worker.
             if registry.replace_claiming_local_unless_draining(
                 &worker_id,
                 worker,
@@ -176,9 +159,6 @@ fn register_worker(
     }
 }
 
-/// The models a registration of `workers` may move workers off: every model whose policy a
-/// worker it replaces at the same URL keeps ([`WorkerRegistry::policy_model_ids`]).
-/// Whether this node still serves each is asked once the registration is written.
 fn models_left(registry: &WorkerRegistry, workers: &[Arc<dyn Worker>]) -> HashSet<String> {
     workers
         .iter()
@@ -187,7 +167,6 @@ fn models_left(registry: &WorkerRegistry, workers: &[Arc<dyn Worker>]) -> HashSe
         .collect()
 }
 
-/// Write a batch to the registry, whole or not at all, then run [`after_write`].
 fn write_batch(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
@@ -213,18 +192,13 @@ fn write_batch(
                 worker.model_id(),
                 worker_id
             );
-            // A decode worker's running window is the PD admission bound; one that reports
-            // none leaves the gate off for it, which this announces.
-            pd_admission::announce_decode_window(worker.as_ref());
+            pd_admission::announce_decode_window(registry, worker);
             worker_ids.push(worker_id);
         }
         Ok(())
     })?;
 
     after_write(workers, symphony_table);
-
-    // No group notification is pushed: `smg_worker::load::monitor::WorkerMonitor::start_event_loop`
-    // reconciles groups on `WorkerEvent::Registered` and `WorkerEvent::Replaced`.
 
     debug!(
         "Registered {} workers with IDs: {:?}",
@@ -234,25 +208,18 @@ fn write_batch(
     Ok(())
 }
 
-/// What a registration does beside the registry's write, once every worker of the batch is
-/// in the registry: the parser series of `symphony_table` and the port probe.
 fn after_write(workers: &[Arc<dyn Worker>], symphony_table: Option<&'static str>) {
-    // Under Symphony the table's failure classes exist at zero from here, so a registration
-    // refused earlier leaves no series behind. `symphony_table` is `None` for an HTTP worker.
     if let Some(table) = symphony_table {
         telemetry::init_table_series(table);
     }
 
-    // The rendezvous port a disaggregated worker advertises is probed off the registration
-    // path once the worker is registered (DP ranks share the port), so a registration refused
-    // earlier is never reported as a registered worker with a dead port.
+    // The port is probed only once the worker is registered (DP ranks share the port), so a refused
+    // registration is never reported with a dead port.
     if let Some(worker) = workers.first() {
         bootstrap_probe::spawn_bootstrap_port_probe(worker.as_ref());
     }
 }
 
-/// A test's hold on the registry step, between the engine's cancel read and the step's
-/// registry write: the window a `DELETE`'s cancel lands in. Placed by URL, taken once.
 #[cfg(test)]
 #[path = "../../../../tests/unit/workflow/steps/shared/register/registration_hold.rs"]
 pub(crate) mod registration_hold;
@@ -267,7 +234,6 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             .get_actual_workers()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
 
-        // A test's hold on this step's window (`registration_hold`).
         #[cfg(test)]
         {
             if let Some(worker) = workers.first() {
@@ -288,8 +254,6 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             context.data.symphony_table(),
         )?;
 
-        // A replacement that moved a worker to another model, or lists a model fewer, drops
-        // the policy of each model this node no longer serves, as a removal would.
         for model_id in &left_models {
             if !app_context.worker_registry.serves_model_locally(model_id) {
                 app_context.policy_registry.on_model_unserved(model_id);

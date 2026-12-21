@@ -1,5 +1,3 @@
-//! Engine gauge mirroring against the scored load snapshot.
-
 use super::*;
 
 fn failed_poll(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>) {
@@ -36,7 +34,6 @@ fn assert_core_gauges(rendered: &str, url: &str, rank: i32, expected: [(&str, &s
     }
 }
 
-/// Issue #12693: expiring a report from scoring clears its engine gauges.
 #[tokio::test]
 async fn a_failed_poll_clears_engine_gauges_when_a_report_leaves_scoring() {
     let (registry, monitor) = build_monitor();
@@ -78,8 +75,6 @@ async fn a_failed_poll_clears_engine_gauges_when_a_report_leaves_scoring() {
     }
 }
 
-/// Kept busy reports hold their gauges until they age past `KEPT_REPORT_LIFE`,
-/// then clear every published rank and restore all published ranks on recovery.
 #[tokio::test]
 async fn kept_report_holds_gauges_until_expiry_and_partial_push_restores_all_ranks() {
     let (registry, monitor) = build_monitor();
@@ -94,7 +89,6 @@ async fn kept_report_holds_gauges_until_expiry_and_partial_push_restores_all_ran
         monitor.apply_pushed_load(&worker, 3, &PushedRecord::requests(1, 0), Instant::now());
         monitor.flush_pushed();
 
-        // First failure keeps the recent busy report in scoring.
         failed_poll(&monitor, &worker);
         assert!(monitor
             .load_snapshot()
@@ -114,7 +108,6 @@ async fn kept_report_holds_gauges_until_expiry_and_partial_push_restores_all_ran
     );
     assert!(running_series_of(&kept_rendered, 3).ends_with(" 1"));
 
-    // Aging past KEPT_REPORT_LIFE retires the report and clears both ranks.
     let expired_rendered = render_with_recorder(|| {
         monitor
             .load_state
@@ -139,7 +132,6 @@ async fn kept_report_holds_gauges_until_expiry_and_partial_push_restores_all_ran
         );
     }
 
-    // Recovery pushing only rank 0 republishes both ranks on file, so rank 3 restores too.
     let recovered_rendered = render_with_recorder(|| {
         monitor.apply_pushed_load(&worker, 0, &PushedRecord::requests(6, 0), Instant::now());
         monitor.flush_pushed();
@@ -148,7 +140,6 @@ async fn kept_report_holds_gauges_until_expiry_and_partial_push_restores_all_ran
     assert!(running_series_of(&recovered_rendered, 3).ends_with(" 1"));
 }
 
-/// An idle report leaves scoring and clears its gauges on the first failed poll.
 #[tokio::test]
 async fn an_idle_report_clears_engine_gauges_on_the_first_failed_poll() {
     let (registry, monitor) = build_monitor();
@@ -166,8 +157,6 @@ async fn an_idle_report_clears_engine_gauges_on_the_first_failed_poll() {
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// Repeated empty polls after unpublished pushes (including after a NotReady
-/// flap) never leave stale gauges behind.
 #[tokio::test]
 async fn empty_polls_clear_and_never_leak_unpublished_pushed_gauges() {
     let (registry, monitor) = build_monitor();
@@ -183,8 +172,6 @@ async fn empty_polls_clear_and_never_leak_unpublished_pushed_gauges() {
         monitor.flush_pushed();
         polled(&monitor, &worker, empty_of_two.clone());
 
-        // New push while Ready, updated while NotReady, then back to Ready
-        // before a repeat empty poll consumes it.
         monitor.apply_pushed_load(&worker, 1, &pushed(5), Instant::now());
         registry.transition_status(&id, WorkerStatus::NotReady);
         monitor.apply_pushed_load(&worker, 1, &pushed(6), Instant::now());
@@ -201,8 +188,6 @@ async fn empty_polls_clear_and_never_leak_unpublished_pushed_gauges() {
     );
 }
 
-/// Lag recovery resets scoring and clears gauges so a dead worker cannot stay
-/// frozen across subsequent failed polls; a healthy worker's next report restores them.
 #[tokio::test]
 async fn lag_recovery_clears_scoring_gauges_so_subsequent_failures_do_not_freeze() {
     let (registry, monitor) = build_monitor();
@@ -235,8 +220,6 @@ async fn lag_recovery_clears_scoring_gauges_so_subsequent_failures_do_not_freeze
     assert!(running_series(&restored).ends_with(" 3"), "{restored}");
 }
 
-/// Rank-pinned workers clear only the ranks they published and create no
-/// phantom series for peer ranks in `0..dp_size`.
 #[tokio::test]
 async fn rank_pinned_workers_clear_only_their_own_rank_without_peer_phantoms() {
     let (registry, monitor) = build_monitor();
@@ -276,8 +259,6 @@ async fn rank_pinned_workers_clear_only_their_own_rank_without_peer_phantoms() {
     }
 }
 
-/// A shrinking gateway rollup (with downstream `worker` annotations and duplicate
-/// ranks) clears dropped ranks immediately without creating unseen peer series.
 #[tokio::test]
 async fn a_shrinking_gateway_rollup_clears_dropped_ranks_and_handles_duplicates() {
     let (registry, monitor) = build_monitor();
@@ -364,8 +345,6 @@ async fn a_shrinking_gateway_rollup_clears_dropped_ranks_and_handles_duplicates(
     );
 }
 
-/// Replaced predecessor state (flushed or queued) neither shields a successor's
-/// expired gauges nor erases a flapping successor's live gauges on delayed eviction.
 #[tokio::test]
 async fn replacement_evictions_neither_shield_expired_nor_erase_flapping_successors() {
     for flush_old in [true, false] {
@@ -389,7 +368,6 @@ async fn replacement_evictions_neither_shield_expired_nor_erase_flapping_success
         );
     }
 
-    // Delayed eviction of `old` while `next` briefly flaps NotReady preserves `next`'s gauge.
     let (registry, monitor) = build_monitor();
     let old = ready_worker("http://w:1", "m");
     let id = registry.register(Arc::clone(&old)).expect("registered");
@@ -408,7 +386,6 @@ async fn replacement_evictions_neither_shield_expired_nor_erase_flapping_success
     });
     assert!(running_series(&survived).ends_with(" 9"), "{survived}");
 
-    // `next`'s own eviction still clears it.
     let cleared = render_with_recorder(|| {
         registry.transition_status(&id, WorkerStatus::NotReady);
         monitor.evict_worker_loads(&next);
@@ -417,8 +394,6 @@ async fn replacement_evictions_neither_shield_expired_nor_erase_flapping_success
     assert!(running_series(&cleared).ends_with(" -1"), "{cleared}");
 }
 
-/// A flapping successor whose push arrives before turning NotReady stays queued
-/// and publishes cleanly upon returning Ready, then clears on failure.
 #[tokio::test]
 async fn a_flapping_successor_push_stays_queued_and_clears_on_later_failure() {
     let (registry, monitor) = build_monitor();
@@ -444,9 +419,6 @@ async fn a_flapping_successor_push_stays_queued_and_clears_on_later_failure() {
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// A partial fallback poll that omits a quiet pushed rank clears the omitted rank
-/// from gauges while it is out of scoring, a sibling push leaves the excluded rank
-/// at `-1`, and a subsequent failure clears the remaining rank.
 #[tokio::test]
 async fn a_partial_fallback_poll_followed_by_failure_clears_every_rank() {
     let (registry, monitor) = build_monitor();
@@ -462,7 +434,6 @@ async fn a_partial_fallback_poll_followed_by_failure_clears_every_rank() {
         partial.dp_rank_count = 2;
         polled(&monitor, &worker, partial);
 
-        // A sibling push for rank 0 alone must not restore excluded rank 1.
         monitor.apply_pushed_load(&worker, 0, &pushed(2), Instant::now());
         monitor.flush_pushed();
     });
@@ -488,10 +459,6 @@ async fn a_partial_fallback_poll_followed_by_failure_clears_every_rank() {
     );
 }
 
-/// Removing a worker retires its series and removes its interned URL. Once upkeep
-/// forgets the retired address, lag recovery, `clear`, and delayed eviction must
-/// discard gauge tracking without recreating phantom `-1` series or re-interning
-/// the removed URL.
 #[tokio::test]
 async fn lag_recovery_and_clear_do_not_recreate_series_or_reintern_a_removed_worker() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -515,7 +482,6 @@ async fn lag_recovery_and_clear_do_not_recreate_series_or_reintern_a_removed_wor
     metrics::with_local_recorder(&recorder, || {
         let (registry, monitor) = build_monitor();
 
-        // 1. Lag recovery after removal + upkeep (lost Removed event).
         let url_recover = "http://removed-lag-recovery:8080";
         let worker = ready_worker(url_recover, "m");
         let id = registry.register(Arc::clone(&worker)).expect("registered");
@@ -553,7 +519,6 @@ async fn lag_recovery_and_clear_do_not_recreate_series_or_reintern_a_removed_wor
             "lag recovery re-interned removed worker URL"
         );
 
-        // 2. clear() after removal + upkeep.
         let url_clear = "http://removed-clear-all:8080";
         let worker = ready_worker(url_clear, "m");
         let id = registry.register(Arc::clone(&worker)).expect("registered");
@@ -574,7 +539,6 @@ async fn lag_recovery_and_clear_do_not_recreate_series_or_reintern_a_removed_wor
             "clear re-interned removed worker URL"
         );
 
-        // 3. Delayed eviction after removal must not re-intern the URL.
         let url_evict = "http://removed-evict:8080";
         let worker = ready_worker(url_evict, "m");
         let id = registry.register(Arc::clone(&worker)).expect("registered");
@@ -595,8 +559,6 @@ async fn lag_recovery_and_clear_do_not_recreate_series_or_reintern_a_removed_wor
     });
 }
 
-/// A retired answer delivered behind a failure keeps gauges when busy and recent,
-/// and clears prior gauges when idle.
 #[tokio::test]
 async fn retired_answers_mirror_scoring_for_busy_and_idle_reports() {
     let (registry, monitor) = build_monitor();
@@ -626,8 +588,6 @@ async fn retired_answers_mirror_scoring_for_busy_and_idle_reports() {
     );
 }
 
-/// Model set changes and optional capacity/PD fields diff precisely without
-/// creating phantom series for newly added models or unseen fields.
 #[tokio::test]
 async fn model_and_optional_field_changes_diff_without_phantom_series() {
     let (registry, monitor) = build_monitor();
@@ -657,7 +617,6 @@ async fn model_and_optional_field_changes_diff_without_phantom_series() {
         ..Default::default()
     });
 
-    // Replace with a worker serving ["a", "b"] on rank 0 only, without capacity or latency.
     let second = multi(&["a", "b"]);
     let mut narrow = answer_of(0, 9);
     narrow.loads[0].disagg_mode = Some("prefill".to_string());
@@ -715,8 +674,6 @@ async fn model_and_optional_field_changes_diff_without_phantom_series() {
     );
 }
 
-/// Annotated rollups aggregate gauges per rank and diff dropped capacity or PD
-/// series cleanly through `EngineGauges` without emitting phantom sentinels.
 #[tokio::test]
 async fn annotated_rollup_aggregates_and_diffs_capacity_and_pd_series() {
     use crate::metrics::handles;
@@ -856,7 +813,6 @@ async fn annotated_rollup_aggregates_and_diffs_capacity_and_pd_series() {
         );
     }
 
-    // Partial-only polls followed by an empty clear must never emit rank 0 capacity.
     let partial_then_empty = render_with_recorder(|| {
         let (registry, monitor) = build_monitor();
         let gw = ready_worker("http://w:1", "m");
@@ -885,7 +841,6 @@ async fn annotated_rollup_aggregates_and_diffs_capacity_and_pd_series() {
         "{partial_then_empty}"
     );
 
-    // Multi-model annotated rollup shares aggregation and clears capacity on all models.
     let multi_rendered = render_with_recorder(|| {
         let (registry, monitor) = build_monitor();
         let gw: Arc<dyn Worker> = Arc::new(
@@ -916,6 +871,112 @@ async fn annotated_rollup_aggregates_and_diffs_capacity_and_pd_series() {
             )
             .ends_with(" -1"),
             "model={model}:\n{multi_rendered}"
+        );
+    }
+}
+
+#[test]
+fn arbitrary_pd_roles_do_not_intern_through_the_load_monitor() {
+    use crate::metrics::{handles, writers::is_interned};
+
+    for keep in [false, true] {
+        let custom_roles: Vec<String> = (0..10)
+            .map(|i| format!("pd-monitor-overflow-{keep}-{i}"))
+            .collect();
+        let mut loads: Vec<SchedulerLoadSnapshot> = custom_roles
+            .iter()
+            .enumerate()
+            .map(|(i, mode)| SchedulerLoadSnapshot {
+                worker: Some(format!("http://sub-{i}:1")),
+                dp_rank: 0,
+                num_running_reqs: 1,
+                disagg_mode: Some(mode.clone()),
+                prefill_queue_reqs: Some((i + 1) as i32),
+                ..Default::default()
+            })
+            .collect();
+        loads.push(SchedulerLoadSnapshot {
+            worker: Some("http://sub-prefill:1".to_string()),
+            dp_rank: 0,
+            num_running_reqs: 1,
+            disagg_mode: Some("prefill".to_string()),
+            prefill_queue_reqs: Some(42),
+            ..Default::default()
+        });
+        let rollup = WorkerLoadResponse {
+            dp_rank_count: loads.len() as i32,
+            loads,
+            ..Default::default()
+        };
+
+        let mut cleared_rendered = String::new();
+        let rendered = render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let (registry, monitor) = build_monitor();
+            let gw = ready_worker("http://w:1", "m");
+            registry.register(Arc::clone(&gw)).unwrap();
+            polled(&monitor, &gw, rollup.clone());
+            polled(&monitor, &gw, rollup);
+            handles::force_on_this_thread(None);
+        });
+        for (i, role) in custom_roles.iter().enumerate() {
+            assert!(
+                !is_interned(role),
+                "keep={keep}: arbitrary PD role {role} leaked into STRING_INTERNER"
+            );
+            assert!(
+                series_with(
+                    &rendered,
+                    "smg_engine_pd_prefill_queue_reqs",
+                    &format!("role=\"{role}\"")
+                )
+                .ends_with(&format!(" {}", i + 1)),
+                "keep={keep} role={role}:\n{rendered}"
+            );
+        }
+        assert!(
+            series_with(
+                &rendered,
+                "smg_engine_pd_prefill_queue_reqs",
+                "role=\"prefill\""
+            )
+            .ends_with(" 42"),
+            "keep={keep}:\n{rendered}"
+        );
+
+        let clear_role = format!("pd-monitor-clear-{keep}");
+        let one = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                disagg_mode: Some(clear_role.clone()),
+                prefill_queue_reqs: Some(7),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cleared_rendered.push_str(&render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let (registry, monitor) = build_monitor();
+            let gw = ready_worker("http://w:1", "m");
+            registry.register(Arc::clone(&gw)).unwrap();
+            polled(&monitor, &gw, one);
+            polled(&monitor, &gw, WorkerLoadResponse::default());
+            handles::force_on_this_thread(None);
+        }));
+        assert!(
+            !is_interned(&clear_role),
+            "keep={keep}: cleared arbitrary PD role {clear_role} leaked into STRING_INTERNER"
+        );
+        assert!(
+            series_with(
+                &cleared_rendered,
+                "smg_engine_pd_prefill_queue_reqs",
+                &format!("role=\"{clear_role}\"")
+            )
+            .ends_with(" -1"),
+            "keep={keep}:\n{cleared_rendered}"
         );
     }
 }

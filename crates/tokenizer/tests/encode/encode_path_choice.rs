@@ -1,15 +1,3 @@
-//! The encode path each recorded fixture model takes, with the
-//! `tokenizers-v1` feature off and on, so that a change to the choice shows
-//! up as a changed row rather than as a slower or faster encode.
-//!
-//! Opt-in: `SMG_ENCODE_PATH_TOKENIZER_DIRS` lists `<slug>=<dir>` pairs
-//! (comma-separated; each dir what the gateway's `--tokenizer-path` takes,
-//! the recorded revision of the model). Every slug given must be a row of
-//! [`EXPECTED`], the fixture models (the bellwether recorded set) with the
-//! path each takes in either feature state; the test loads each through the
-//! crate's factory, reads the path and compares. Without the variable the
-//! test prints a notice and passes; the in-repo unit tests cover the choice
-//! on synthetic vocabularies.
 #![expect(clippy::print_stdout, reason = "the test reports what it compared")]
 
 use std::collections::BTreeMap;
@@ -18,9 +6,6 @@ use llm_tokenizer::{create_tokenizer, EncodePath, HuggingFaceTokenizer, Tiktoken
 
 const DIRS_ENV: &str = "SMG_ENCODE_PATH_TOKENIZER_DIRS";
 
-/// What a fixture model's encodes go through: a Hugging Face tokenizer's
-/// path, or, for a tiktoken vocabulary, whether the crate's direct encoder
-/// takes it (`native`) or the file's own encoder keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Expected {
     Hf(EncodePath),
@@ -29,7 +14,6 @@ enum Expected {
 
 use Expected::{Hf, Tiktoken};
 
-/// Slug, the path with the feature off, the path with the feature on.
 const EXPECTED: &[(&str, Expected, Expected)] = &[
     (
         "ai21-jamba2-3b",

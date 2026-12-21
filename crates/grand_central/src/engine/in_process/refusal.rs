@@ -1,11 +1,4 @@
-//! Prepare admission refusal blocks once when applying the spec. Writing a handle to
-//! [`PlaceRequest::refusal_block_kept`] needs no allocation.
-//!
-//! If lending a cell, supply an empty one per call and read it alongside the refusal.
-//! Local rate limit refusals, scheduler holds and full queues write it. Other answers
-//! leave it untouched. Controller responses supply no block here. If the controller
-//! gives no answer, a local ticket or shed at the admission cap uses the scheduler's
-//! block (see [`PlaceRequest::refusal_block`]).
+//! Prepare admission refusal blocks once when applying the spec.
 
 use std::{cell::Cell, sync::Arc};
 
@@ -13,13 +6,14 @@ use http::{HeaderName, HeaderValue, StatusCode};
 
 use super::{loaded::Loaded, request::PlaceRequest};
 use crate::{
-    document::spec::{Admission, AdmissionMode, AdmissionRateLimit, PolicySpec, RefusalSpec},
+    document::spec::{
+        Admission, AdmissionMode, AdmissionRateLimit, FilterSpec, PolicySpec, ProfileSpec,
+        RefusalSpec,
+    },
     engine::{decision::LimitAmount, framework::limits::AMOUNTS, view::RequestFacts},
 };
 
-/// Shared HTTP status and headers for a rate limit or scheduler refusal. The status
-/// defaults to 429 in either case. The refusal itself supplies any retry hint.
-/// Cloning this handle copies no headers.
+/// Shared HTTP status and headers for a rate limit or scheduler refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusalBlock(Arc<Stated>);
 
@@ -30,8 +24,6 @@ struct Stated {
 }
 
 impl RefusalBlock {
-    /// Validation checks any stated status and headers. For unchecked input, use
-    /// `unstated` for a status outside 400–599 and omit headers that fail to parse.
     fn of(stated: &RefusalSpec, unstated: u16) -> Self {
         let errors = RefusalSpec::LEAST_STATUS..=RefusalSpec::MOST_STATUS;
         let status = stated.status.filter(|status| errors.contains(status));
@@ -83,19 +75,22 @@ struct OfAdmission {
     scheduler: RefusalBlock,
 }
 
-/// Bindings naming the same admission share its blocks. Unstated blocks share the
-/// default for their kind.
 #[derive(Debug)]
 pub(crate) struct Refusals {
-    /// `None` where the binding names no admission.
     by_binding: Box<[Option<Arc<OfAdmission>>]>,
-    /// Only admissions named by a binding appear here.
     by_name: Box<[(Box<str>, Arc<OfAdmission>)]>,
-    /// Default when the binding names no admission or no enforced limit matches.
+    by_profile: Box<[RefusalBlock]>,
     limit: RefusalBlock,
     scheduler: RefusalBlock,
     /// Without custom blocks, skip binding resolution by facts and scheduler name searches.
     written: bool,
+}
+
+fn default_overload() -> RefusalBlock {
+    static DEFAULT: std::sync::OnceLock<RefusalBlock> = std::sync::OnceLock::new();
+    DEFAULT
+        .get_or_init(|| RefusalBlock::of(&RefusalSpec::default(), RefusalSpec::OVERLOAD_STATUS))
+        .clone()
 }
 
 impl Default for Refusals {
@@ -104,6 +99,7 @@ impl Default for Refusals {
         Self {
             by_binding: Box::default(),
             by_name: Box::default(),
+            by_profile: Box::default(),
             limit: RefusalBlock::of(&unwritten, RefusalSpec::RATE_LIMIT_STATUS),
             scheduler: RefusalBlock::of(&unwritten, RefusalSpec::SCHEDULER_STATUS),
             written: false,
@@ -154,13 +150,38 @@ impl Refusals {
         });
         let by_binding = by_binding.collect();
         let by_name = made.into_iter().map(|(name, blocks)| (name.into(), blocks));
+        fn overload_of(p: &ProfileSpec) -> Option<&RefusalSpec> {
+            p.filter.iter().find_map(|e| match e {
+                FilterSpec::Params(s) => s
+                    .overload_refusal()
+                    .filter(|r| r.status.is_some() || !r.headers.is_empty()),
+                _ => None,
+            })
+        }
+        let values = spec.profiles.values();
+        let by_profile = if values.clone().any(|p| overload_of(p).is_some()) {
+            let def = default_overload();
+            let block = |p| match overload_of(p) {
+                Some(s) => RefusalBlock::of(s, RefusalSpec::OVERLOAD_STATUS),
+                None => def.clone(),
+            };
+            values.map(block).collect()
+        } else {
+            Box::default()
+        };
         Self {
             by_binding,
             by_name: by_name.collect(),
+            by_profile,
             limit,
             scheduler,
             written: written.get(),
         }
+    }
+
+    fn of_profile(&self, profile: u16) -> RefusalBlock {
+        let block = self.by_profile.get(usize::from(profile));
+        block.cloned().unwrap_or_else(default_overload)
     }
 
     fn at(&self, binding: Option<u32>) -> Option<&OfAdmission> {
@@ -168,7 +189,6 @@ impl Refusals {
         named.as_deref()
     }
 
-    /// Use the scheduler default if no binding names this admission.
     fn of_named(&self, name: &str) -> RefusalBlock {
         if !self.written {
             return self.scheduler.clone();
@@ -180,10 +200,9 @@ impl Refusals {
         )
     }
 
-    /// A rate limit refusal may name an amount but identifies no specific limit.
-    /// Validation requires enforced limits in one admission to agree on status and
-    /// headers for a shared amount, so the first match suffices. Without an amount,
-    /// use a common block only if all enforced limits in that admission agree.
+    /// Validation requires enforced limits in one admission to agree on status and headers for a
+    /// shared amount, so the first match suffices; without an amount, a block serves only where
+    /// all agree.
     fn of_limit(&self, binding: Option<u32>, amount: Option<LimitAmount>) -> RefusalBlock {
         let limits = self.at(binding).map_or(&[][..], |blocks| &blocks.limits);
         let found = match amount {
@@ -197,8 +216,6 @@ impl Refusals {
     }
 }
 
-/// On a hold or full queue, the scheduler knows the admission by name and can
-/// record its block without resolving the binding.
 #[inline(always)]
 pub(super) fn told_scheduler(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, admission: &str) {
     if request.refusal_block_kept.is_some() {
@@ -214,8 +231,7 @@ fn scheduler_written_in(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, admissi
     }
 }
 
-/// Before making the request, use the facts that selected its binding under `own`
-/// to record the rate limit block.
+/// Call before making the request, with the facts that selected its binding under `own`.
 #[inline(always)]
 pub(super) fn told_by(
     own: Loaded<'_, '_>,
@@ -242,7 +258,6 @@ fn told_by_lent(
     written_in(own, request, binding.flatten(), amount);
 }
 
-/// For a made request, reuse the binding position that selected its limits.
 #[inline(always)]
 pub(super) fn told_at(
     own: Loaded<'_, '_>,
@@ -265,5 +280,35 @@ fn written_in(
 ) {
     if let Some(kept) = request.refusal_block_kept {
         kept.set(Some(own.document.spec.refusals().of_limit(binding, amount)));
+    }
+}
+
+thread_local! {
+    /// Read only after a local `Saturated` shed from `placed_under`, before any other call on this thread.
+    static SHED_BLOCK: Cell<Option<RefusalBlock>> = const { Cell::new(None) };
+}
+
+#[cold]
+pub(super) fn note_overload_block(own: Loaded<'_, '_>, profile: u16) {
+    SHED_BLOCK.set(Some(own.document.spec.refusals().of_profile(profile)));
+}
+
+#[cold]
+pub(super) fn restore_overload_block(block: Option<RefusalBlock>) {
+    if block.is_some() {
+        SHED_BLOCK.set(block);
+    }
+}
+
+#[cold]
+pub(super) fn take_overload_block() -> Option<RefusalBlock> {
+    SHED_BLOCK.take()
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn told_overload(kept: Option<&Cell<Option<RefusalBlock>>>) {
+    if let (Some(kept), Some(block)) = (kept, SHED_BLOCK.take()) {
+        kept.set(Some(block));
     }
 }

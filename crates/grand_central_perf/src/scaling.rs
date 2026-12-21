@@ -1,12 +1,3 @@
-//! How a decision's cost grows with its pool: for each cell, the instructions a candidate
-//! costs at 512 workers over the same at 64. A ratio over 1 is work that grows faster
-//! than the pool: a sort, a second pass, a structure that rehashes.
-//!
-//! A repeat gives one ratio, of its two figures, where both are counts above zero. A
-//! cell's ratio is the middle of the head's. Its spread is the largest repeat's ratio
-//! less the smallest: the head's repeats, and the base's too where both sides ran the
-//! same programs, so that it is the method's own noise.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -21,20 +12,25 @@ use gateway_perf::{
 };
 use serde::Deserialize;
 
-/// The pool sizes compared, the smaller first.
 pub(crate) const SIZES: [u32; 2] = [64, 512];
 
-/// The instruction counts of a cell, the first one a run has: a run counts instructions
-/// by one counter at most.
 const COUNTED: [&str; 2] = [
     "valgrind_instructions_per_decision",
     "user_instructions_per_decision",
 ];
 
-/// The name of a ratio in a result line.
 const NAME: &str = "instructions_a_candidate_512_over_64";
 
 pub const BUILTIN_GROWTH: &str = include_str!("../growth.toml");
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CellBound {
+    pub cell: String,
+    pub under: f64,
+    #[serde(default)]
+    pub note: String,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +49,8 @@ pub struct Growth {
     pub per_candidate_under: Option<f64>,
     #[serde(default)]
     pub full_pass: Vec<String>,
+    #[serde(default)]
+    pub bound: Vec<CellBound>,
     #[serde(default)]
     pub allow: Vec<Allow>,
 }
@@ -92,10 +90,23 @@ impl Growth {
                 bail!("full_pass: cell {cell:?} stands twice");
             }
         }
+        let mut seen_bound = BTreeSet::new();
+        for entry in &growth.bound {
+            if !is_cell_name(&entry.cell) {
+                bail!("bound: invalid cell name {:?}", entry.cell);
+            }
+            check_bound(&format!("bound {}", entry.cell), Some(entry.under))?;
+            if !seen_bound.insert(entry.cell.as_str()) {
+                bail!("bound: cell {:?} stands twice", entry.cell);
+            }
+        }
         let mut seen_allow: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
         for entry in &growth.allow {
             if !is_cell_name(&entry.cell) {
                 bail!("allow: invalid cell name {:?}", entry.cell);
+            }
+            if seen_bound.contains(entry.cell.as_str()) {
+                bail!("allow {}: cell also stands in `bound`", entry.cell);
             }
             if !is_issue_tag(&entry.issue) {
                 bail!(
@@ -126,7 +137,7 @@ impl Growth {
         if !growth.full_pass.is_empty() && growth.per_candidate_under.is_none() {
             bail!("full_pass needs `per_candidate_under`");
         }
-        if !growth.allow.is_empty() && !growth.is_enabled() {
+        if !growth.allow.is_empty() && growth.flat_under.or(growth.per_candidate_under).is_none() {
             bail!("allow needs `flat_under` or `per_candidate_under`");
         }
         Ok(growth)
@@ -142,8 +153,45 @@ impl Growth {
         Self::parse(&text).map_err(|err| anyhow!("{}: {err:#}", path.display()))
     }
 
+    pub fn load_for_run(path: Option<&Path>, head: &crate::table::Table) -> Result<Self> {
+        path.map_or_else(Self::builtin, |p| {
+            Self::load_checked(p, |c| head.cell(c).is_some())
+        })
+    }
+
+    fn check_bounds(&self, path: &Path, mut has: impl FnMut(&str) -> bool) -> Result<()> {
+        if let Some(entry) = self.bound.iter().find(|e| !has(&e.cell)) {
+            bail!("{}: bound: unknown cell {:?}", path.display(), entry.cell);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_checked(path: &Path, mut has: impl FnMut(&str) -> bool) -> Result<Self> {
+        let growth = Self::load(path)?;
+        growth.check_bounds(path, &mut has)?;
+        if let Some(cell) = growth.full_pass.iter().find(|c| !has(c)) {
+            bail!("{}: full_pass: unknown cell {cell:?}", path.display());
+        }
+        Ok(growth)
+    }
+
+    pub(crate) fn load_for_report(path: &Path, order: &[&str], run: &Results) -> Result<Self> {
+        let table = crate::table::Table::current()?;
+        let has = |c: &str| {
+            let seen = |r: &BTreeMap<String, f64>| r.keys().any(|k| k.split('/').next() == Some(c));
+            table.cell(c).is_some() || order.contains(&c) || run.pr.runs.iter().any(seen)
+        };
+        let growth = Self::load(path)?;
+        growth.check_bounds(path, has)?;
+        Ok(growth)
+    }
+
     pub fn is_enabled(&self) -> bool {
-        self.flat_under.is_some() || self.per_candidate_under.is_some()
+        self.flat_under.is_some() || self.per_candidate_under.is_some() || !self.bound.is_empty()
+    }
+
+    fn bound_for(&self, cell: &str) -> Option<&CellBound> {
+        self.bound.iter().find(|entry| entry.cell == cell)
     }
 
     fn allow_for(&self, cell: &str, metric: &str) -> Option<&Allow> {
@@ -265,7 +313,7 @@ pub fn growth_markdown(rows: &[GrowthRow]) -> String {
         format!("### Growth gate: {state}"),
         String::new(),
         format!(
-            "{large} workers against {small}: flat cells stay at most the flat bound; full-pass cells stay at most the per-candidate bound. A cell fails only where no repeat of the head is within its bound."
+            "{large} workers against {small}: flat cells stay at most their flat bound; full-pass cells stay at most their per-candidate bound (`[[bound]]` replaces the default of its kind). A cell fails only where no repeat of the head is within its bound."
         ),
     ];
     if !rows.is_empty() {
@@ -298,7 +346,6 @@ pub fn growth_markdown(rows: &[GrowthRow]) -> String {
     lines.join("\n") + "\n"
 }
 
-/// The largest of `values` less the smallest. Fewer than two values have no spread.
 pub fn width(values: &[f64]) -> Option<f64> {
     if values.len() < 2 {
         return None;
@@ -308,7 +355,6 @@ pub fn width(values: &[f64]) -> Option<f64> {
     Some(largest - smallest)
 }
 
-/// One cell's ratio, and the head's middle instructions a decision at each size.
 struct Ratio {
     cell: String,
     metric: &'static str,
@@ -319,7 +365,6 @@ struct Ratio {
     repeats: Vec<f64>,
 }
 
-/// The ratio of every cell of the head that has one, and why each other cell has none.
 pub struct Scaling {
     ratios: Vec<Ratio>,
     without: Vec<(String, String)>,
@@ -358,7 +403,6 @@ impl Scaling {
             .max_by(|one, other| one.value.total_cmp(&other.value))
     }
 
-    /// `scaling.md`: a row a cell, the largest ratio first.
     pub fn page(&self) -> String {
         let [small, large] = SIZES;
         let mut lines = vec![
@@ -411,7 +455,6 @@ impl Scaling {
         lines.join("\n") + "\n"
     }
 
-    /// The result lines: a cell's ratio each, then the largest, which names its cell.
     pub fn lines(&self) -> Vec<String> {
         let line = |name: String, ratio: &Ratio| {
             let mut line = format!(
@@ -442,13 +485,14 @@ impl Scaling {
         let mut rows = Vec::new();
         for ratio in &self.ratios {
             let full = growth.full_pass.iter().any(|name| name == &ratio.cell);
+            let custom = growth.bound_for(&ratio.cell).map(|entry| entry.under);
             let (kind, under, scale) = if full {
-                let Some(under) = growth.per_candidate_under else {
+                let Some(under) = custom.or(growth.per_candidate_under) else {
                     continue;
                 };
                 (GrowthKind::PerCandidate, under, 1.0)
             } else {
-                let Some(under) = growth.flat_under else {
+                let Some(under) = custom.or(growth.flat_under) else {
                     continue;
                 };
                 (GrowthKind::Flat, under, factor)
@@ -480,8 +524,6 @@ impl Scaling {
     }
 }
 
-/// Each repeat's two figures of `metric`, where the repeat has both and both are counts
-/// above zero: a failed count, of zero or less, would make the ratio infinite or zero.
 fn pairs(side: &SideResults, cell: &str, metric: &str) -> Vec<[f64; 2]> {
     let figure = |run: &BTreeMap<String, f64>, size: u32| {
         run.get(&format!("{cell}/{size}/{metric}")).copied()
@@ -524,8 +566,6 @@ fn ratio(results: &Results, cell: &str, both_sides: bool) -> Option<Ratio> {
     })
 }
 
-/// Why a cell has no ratio: the first size the head did not run it at, else the first
-/// it counted no instructions at.
 fn why_none(head: &SideResults, cell: &str) -> String {
     let ran = |size: u32| {
         let prefix = format!("{cell}/{size}/");

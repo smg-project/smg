@@ -1,7 +1,3 @@
-//! Shared replay for the two load sheets. A scripted engine backs one worker in the
-//! controller's object setup. Exercise the worker crate's monitor for both group polls
-//! and eviction when a worker leaves the ready set.
-
 use std::{
     collections::HashMap,
     future::Future,
@@ -45,14 +41,12 @@ const INTERVAL: Duration = Duration::from_millis(1);
 /// Keep periodic polls outside the scripted steps.
 const IDLE: Duration = Duration::from_secs(86_400);
 
-/// Lets the monitor's tasks run until each waits again.
 async fn settle() {
     for _ in 0..32 {
         tokio::task::yield_now().await;
     }
 }
 
-/// Runs a row's replay on a runtime of its own whose clock stands still.
 pub fn paused<T>(replay: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -64,11 +58,8 @@ pub fn paused<T>(replay: impl Future<Output = Result<T, String>>) -> Result<T, S
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Laid {
-    /// One object at the base address reporting width but no rank.
     Whole,
-    /// One object per rank, as in a multi-rank registration.
     Ranks,
-    /// One object, for the one rank of its engine the worker stands for.
     Rank(u16),
 }
 
@@ -167,8 +158,6 @@ pub struct Bed {
 }
 
 impl Bed {
-    /// The monitor is stopped until `Self::start`. Each row's own thresholds must reach
-    /// its object under any controller defaults, including none.
     pub fn new(
         ranks: u16,
         laid: Laid,
@@ -223,8 +212,7 @@ impl Bed {
         })
     }
 
-    /// Start before the first step. The initial group poll has no scripted answer and
-    /// leaves the empty monitor without a report.
+    /// The initial group poll has no scripted answer and leaves the empty monitor without a report.
     pub async fn start(&self) {
         self.monitor.start_event_loop();
         settle().await;
@@ -234,12 +222,10 @@ impl Bed {
         &self.monitor
     }
 
-    /// The worker's objects: one, or one a rank in rank order.
     pub fn workers(&self) -> &[Arc<dyn Worker>] {
         &self.workers
     }
 
-    /// Poll the group once at `now`. Script `None` to fail the call.
     pub async fn poll(&self, answer: Option<WorkerLoadResponse>, now: Instant) {
         *self.engine.answer.lock() = answer;
         let group = WorkerGroupKey {
@@ -250,8 +236,6 @@ impl Bed {
         poll_group_once_for_test(&self.monitor, &group, INTERVAL, now).await;
     }
 
-    /// Let the monitor observe the loss of readiness and drop the loads before restoring
-    /// readiness for the recorder's next poll.
     pub async fn evict(&self) -> Result<(), String> {
         self.status(ObjectStatus::NotReady)?;
         settle().await;
@@ -274,8 +258,6 @@ impl Bed {
         Ok(())
     }
 
-    /// A pushed record goes to the sole object for any rank. With multiple objects,
-    /// look up the rank's own object and return `None` if absent.
     pub fn pusher(&self, rank: u16) -> Option<&Arc<dyn Worker>> {
         match self.laid {
             Laid::Ranks if self.workers.len() > 1 => self.workers.get(usize::from(rank)),
@@ -283,7 +265,6 @@ impl Bed {
         }
     }
 
-    /// Verdicts follow object order.
     pub fn verdicts(&self) -> Vec<bool> {
         self.workers
             .iter()
