@@ -58,6 +58,16 @@ fn send_to(ll: &LeastLoad, row: &Candidate, at_micros: u64, tokens: u32) {
     ll.on_dispatched(&lease, &target_of(row), Side::Single, 0);
 }
 
+#[cfg(feature = "in-process")]
+fn kv_page(tokens: [u32; DECODE_PAGE]) -> Arc<[DecodeSlot; DECODE_PAGE]> {
+    Arc::new(tokens.map(DecodeSlot::with_active_tokens))
+}
+
+#[cfg(not(feature = "in-process"))]
+fn kv_page(tokens: [u32; DECODE_PAGE]) -> Arc<[u32; DECODE_PAGE]> {
+    Arc::new(tokens)
+}
+
 #[test]
 fn least_load_prices_work_over_drain_and_credits_a_dispatch_until_its_report() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
@@ -145,14 +155,12 @@ fn decode_prices_active_kv_after_credit_release() {
             |url| workers.iter().find(|w| w.url() == url).cloned(),
         );
         let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
-        assert!(live
-            .decode_kv(rr.engine(), workers.len(), "model")
-            .is_none());
+        assert!(live.decode_kv(rr.engine(), &records, "model").is_none());
         let mut rows = Vec::new();
         for contended in [true, false] {
             let _claim = contended.then(|| records.hold_conversion());
             let (pool, _) = records.write(&workers, &live, &mut rows);
-            let view = live.decode_kv(spec.engine(), workers.len(), "model");
+            let view = live.decode_kv(spec.engine(), &records, "model");
             let facts = RequestFacts {
                 decode_kv: view.as_ref(),
                 ..Default::default()
@@ -216,11 +224,11 @@ fn decode_work_rounds_once_above_f32_integer_precision() {
     ] {
         let ll = LeastLoad::new(0.15, mean, 2000.0);
         let view = DecodeKv {
-            pages: &[Arc::new([active; DECODE_PAGE])],
-            #[cfg(feature = "in-process")]
-            denom_pages: &[],
+            pages: &[kv_page([active; DECODE_PAGE])],
             covered: true,
             mean_active_tokens: 0,
+            #[cfg(feature = "in-process")]
+            pool_rows: 2,
         };
         let facts = RequestFacts {
             decode_kv: Some(&view),
@@ -280,12 +288,13 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
     page[0] = 450_000;
     page[1] = 600_000;
     page[2] = 0;
+    let page_arc = kv_page(page);
     let view = DecodeKv {
-        pages: &[Arc::new(page)],
-        #[cfg(feature = "in-process")]
-        denom_pages: &[],
+        pages: std::slice::from_ref(&page_arc),
         covered: true,
         mean_active_tokens: 150_000,
+        #[cfg(feature = "in-process")]
+        pool_rows: 2,
     };
     let facts = RequestFacts {
         decode_kv: Some(&view),
@@ -321,13 +330,22 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
     );
 
     // Drained decode worker beside reporting peers: 2 unaccounted (300k) < 600k < 5 unaccounted (750k).
+    let triple_view = DecodeKv {
+        #[cfg(feature = "in-process")]
+        pool_rows: 3,
+        ..view
+    };
+    let triple_facts = RequestFacts {
+        decode_kv: Some(&triple_view),
+        ..Default::default()
+    };
     let triple = [
         make_decode(0, 5, 3, Some(1)),
         make_decode(1, 4, 4, Some(2)),
         make_decode(2, 2, 0, Some(3)),
     ];
     let mut full_scores = [0.0f32; 3];
-    ll.score(&facts, &triple, &[0, 1, 2], &mut full_scores);
+    ll.score(&triple_facts, &triple, &[0, 1, 2], &mut full_scores);
     assert!(
         full_scores[2] > full_scores[1] && full_scores[1] > full_scores[0],
         "drained worker with 2 unaccounted (300k) < 4 reported (600k) < 3 reported + 2 unaccounted (750k): {full_scores:?}"
@@ -340,7 +358,7 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
     ];
     let mut front_scores = [0.0f32; 2];
     let (_, front) = ll.score_front(
-        &facts,
+        &triple_facts,
         &drained_heavy,
         &[0, 1, 2],
         &[0, 1],
@@ -365,11 +383,11 @@ fn decode_unaccounted_requests_price_at_pool_mean_and_absorb_pre_enqueue_transfe
         let mut active_page = [0u32; DECODE_PAGE];
         active_page[0] = active_tokens;
         let waiter_view = DecodeKv {
-            pages: &[Arc::new(active_page)],
-            #[cfg(feature = "in-process")]
-            denom_pages: &[],
+            pages: &[kv_page(active_page)],
             covered: true,
             mean_active_tokens: 10_000,
+            #[cfg(feature = "in-process")]
+            pool_rows: 1,
         };
         let waiter_facts = RequestFacts {
             decode_kv: Some(&waiter_view),
@@ -405,7 +423,7 @@ fn decode_kv_uses_fleet_aggregate_for_wildcard_placement() {
 
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},
-        engine::records::{DecisionClock, Live},
+        engine::records::{DecisionClock, Live, PoolRecords},
     };
 
     let clock = DecisionClock::new();
@@ -434,13 +452,18 @@ fn decode_kv_uses_fleet_aggregate_for_wildcard_placement() {
         |url| mixed.iter().find(|w| w.url() == url).cloned(),
     );
     let spec = AppliedSpec::validate(&PolicySpec::preset("least_load").unwrap()).unwrap();
+    let records = PoolRecords::new(&mixed, &spec, &clock);
     let live_mixed = Live::at(spec.engine(), &clock, now, Some(&mixed_loads), None);
     let wildcard_view = live_mixed
-        .decode_kv(spec.engine(), mixed.len(), UNKNOWN_MODEL_ID)
+        .decode_kv(spec.engine(), &records, UNKNOWN_MODEL_ID)
         .unwrap();
     assert_eq!(
         wildcard_view.mean_active_tokens, 150_000,
         "wildcard placement uses the fleet-wide aggregate instead of the first decoder's model"
+    );
+    assert_eq!(
+        wildcard_view.pool_rows, 2,
+        "wildcard fleet bucket matches the two-worker decode pool exactly"
     );
 }
 
@@ -462,12 +485,13 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
     page[1] = 800;
     page[2] = 450_000;
     page[3] = 300_000;
+    let page_arc = kv_page(page);
     let cold_view = DecodeKv {
-        pages: &[Arc::new(page)],
-        #[cfg(feature = "in-process")]
-        denom_pages: &[],
+        pages: std::slice::from_ref(&page_arc),
         covered: true,
         mean_active_tokens: 0,
+        #[cfg(feature = "in-process")]
+        pool_rows: 2,
     };
     let cold_facts = RequestFacts {
         decode_kv: Some(&cold_view),
@@ -486,11 +510,11 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
     );
 
     let short_view = DecodeKv {
-        pages: &[Arc::new(page)],
-        #[cfg(feature = "in-process")]
-        denom_pages: &[],
+        pages: std::slice::from_ref(&page_arc),
         covered: true,
         mean_active_tokens: 200,
+        #[cfg(feature = "in-process")]
+        pool_rows: 2,
     };
     let short_facts = RequestFacts {
         decode_kv: Some(&short_view),
@@ -508,11 +532,11 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
     );
 
     let uncovered = DecodeKv {
-        pages: &[Arc::new(page)],
-        #[cfg(feature = "in-process")]
-        denom_pages: &[],
+        pages: std::slice::from_ref(&page_arc),
         covered: false,
         mean_active_tokens: 150_000,
+        #[cfg(feature = "in-process")]
+        pool_rows: 3,
     };
     let uncovered_facts = RequestFacts {
         decode_kv: Some(&uncovered),
@@ -537,11 +561,11 @@ fn decode_unaccounted_requests_fall_back_on_cold_start_short_context_mixed_cover
     );
 
     let covered = DecodeKv {
-        pages: &[Arc::new(page)],
-        #[cfg(feature = "in-process")]
-        denom_pages: &[],
+        pages: std::slice::from_ref(&page_arc),
         covered: true,
         mean_active_tokens: 150_000,
+        #[cfg(feature = "in-process")]
+        pool_rows: 2,
     };
     let covered_facts = RequestFacts {
         decode_kv: Some(&covered),
@@ -1936,11 +1960,11 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
         let mut page = [0; 256];
         page[1] = 80_000;
         let view = DecodeKv {
-            pages: &[Arc::new(page)],
-            #[cfg(feature = "in-process")]
-            denom_pages: &[],
+            pages: &[kv_page(page)],
             covered: false,
             mean_active_tokens: 40_000,
+            #[cfg(feature = "in-process")]
+            pool_rows: 2,
         };
         let req_facts = RequestFacts {
             decode_kv: Some(&view),
@@ -2367,9 +2391,9 @@ fn scoped_walk_reprices_unaccounted_decoders_including_past_listed_limit() {
 
     let view = DecodeKv {
         pages: loads.decode_pages(),
-        denom_pages: loads.decode_denom_pages(),
         covered: true,
         mean_active_tokens: loads.decode_active_kv_mean("m"),
+        pool_rows: 0,
     };
     let facts = RequestFacts {
         now_micros: 30_000,
@@ -2497,9 +2521,9 @@ fn score_front_matches_score_with_scoped_decode_denominators() {
     ];
     let view = DecodeKv {
         pages: loads.decode_pages(),
-        denom_pages: loads.decode_denom_pages(),
         covered: true,
         mean_active_tokens: loads.decode_active_kv_mean("m"),
+        pool_rows: 0,
     };
     let facts = RequestFacts {
         now_micros: 30_000,
@@ -2520,9 +2544,21 @@ fn score_front_matches_score_with_scoped_decode_denominators() {
         "d0 (600k/4) must beat d1 (5 * 150k = 750k): {s_score:?}"
     );
 
-    // 2. Strict front [0, 1] of kept [0, 1, 2] with an unaccounted decoder falls back to Whole.
+    // 2. Strict front [0, 1] of kept [0, 1, 2] with an unaccounted decoder falls back to Whole
+    // when pool_rows != kept.len(), and stays on the fast path when pool_rows == kept.len().
     let (_, front_strict) = ll.score_front(&facts, &pool, &[0, 1, 2], &[0, 1], &mut s_front);
     assert_eq!(front_strict, ScoreFront::Whole);
+
+    let exact_view = DecodeKv {
+        pool_rows: 3,
+        ..view
+    };
+    let exact_facts = RequestFacts {
+        decode_kv: Some(&exact_view),
+        ..facts
+    };
+    let (_, front_exact) = ll.score_front(&exact_facts, &pool, &[0, 1, 2], &[0, 1], &mut s_front);
+    assert_eq!(front_exact, ScoreFront::Unsaid);
 
     // 3. Mixed 2-row pair (covered=false, one decoder missing decode_slot): exact parity.
     pool[1].decode_slot = None;
@@ -2539,4 +2575,164 @@ fn score_front_matches_score_with_scoped_decode_denominators() {
         ll.score_front(&mixed_facts, &pool, &[0, 1], &[0, 1], &mut s_front);
     assert_eq!(front_mixed, ScoreFront::Unsaid);
     assert_eq!((s_score, b_mixed_score), (s_front, b_mixed_front));
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::LoadSnapshot,
+        test_support::{no_health_check, BasicWorkerBuilder},
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType},
+    };
+
+    let make_worker = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .models(vec![ModelCard::new("m")])
+                .worker_type(WorkerType::Decode)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let make_report =
+        |running: i32, waiting: i32, wait_toks: i32, active: f64| WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: false,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: running,
+                num_waiting_reqs: waiting,
+                num_waiting_uncached_tokens: wait_toks,
+                max_total_num_tokens: 1_000_000,
+                token_usage: active,
+                active_token_usage: Some(active),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+    // d0: clean 40k/4, d1: 35k-token waiter with 2 in_flight and 35k active KV,
+    // d2: clean 50k/5, d3: off-list clean 100k/100 (excluded from kept).
+    let workers = [
+        make_worker("http://tr-d0:8000"),
+        make_worker("http://tr-d1:8000"),
+        make_worker("http://tr-d2:8000"),
+        make_worker("http://tr-d3:8000"),
+    ];
+    for _ in 0..4 {
+        workers[0].increment_load();
+    }
+    for _ in 0..2 {
+        workers[1].increment_load();
+    }
+    for _ in 0..5 {
+        workers[2].increment_load();
+    }
+    for _ in 0..100 {
+        workers[3].increment_load();
+    }
+    let loads = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (workers[0].url().to_owned(), make_report(4, 0, 0, 0.04)),
+            (
+                workers[1].url().to_owned(),
+                make_report(0, 1, 35_000, 0.035),
+            ),
+            (workers[2].url().to_owned(), make_report(5, 0, 0, 0.05)),
+            (workers[3].url().to_owned(), make_report(100, 0, 0, 0.10)),
+        ],
+        |url| workers.iter().find(|w| w.url() == url).cloned(),
+    );
+
+    let candidates = [
+        {
+            let mut c = candidate(0, 4);
+            c.role = Role::Decode;
+            c.decode_slot = loads.decode_report(workers[0].as_ref()).expect("d0").2;
+            c.load = Some(LoadRow {
+                running: 4,
+                active_kv_permille: 40,
+                ..LoadRow::default()
+            });
+            c
+        },
+        {
+            let mut c = candidate(1, 2);
+            c.role = Role::Decode;
+            c.decode_slot = loads.decode_report(workers[1].as_ref()).expect("d1").2;
+            c.load = Some(LoadRow {
+                running: 0,
+                queued: 1,
+                waiting_uncached_tokens: 35_000,
+                active_kv_permille: 35,
+                ..LoadRow::default()
+            });
+            c
+        },
+        {
+            let mut c = candidate(2, 5);
+            c.role = Role::Decode;
+            c.decode_slot = loads.decode_report(workers[2].as_ref()).expect("d2").2;
+            c.load = Some(LoadRow {
+                running: 5,
+                active_kv_permille: 50,
+                ..LoadRow::default()
+            });
+            c
+        },
+    ];
+
+    let view = DecodeKv {
+        pages: loads.decode_pages(),
+        covered: true,
+        mean_active_tokens: loads.decode_active_kv_mean("m"),
+        pool_rows: 0,
+    };
+    let facts = RequestFacts {
+        now_micros: 30_000,
+        decode_kv: Some(&view),
+        ..RequestFacts::default()
+    };
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+
+    // Scoped mean over d0 (40k/4) and d2 (50k/5) is 10,000; d1's 35k active KV is explained by its
+    // 35k waiting queue (excess_kv = 0), so its 1 unaccounted request adds 10k -> 45k total.
+    let mut scores = [0.0f32; 3];
+    ll.score(&facts, &candidates, &[0, 1, 2], &mut scores);
+    assert!(
+        scores[0] > scores[1] && scores[1] > scores[2],
+        "waiter (45k) must rank strictly between 40k/4 and 50k/5 peers: {scores:?}"
+    );
+
+    // Direct walk check: repriced wait must match wait_of(r, owed_row(..., Some((35k, 10k))), ...)
+    // to the bit.
+    let pass = ll.sent.reads_unlimited();
+    let sends = pass.rows();
+    let mut raw_waits = [0.0f32; 3];
+    let mut walked = Walked::default();
+    ll.walk::<true, true>(
+        &facts,
+        &candidates,
+        &[0, 1, 2],
+        &mut raw_waits,
+        |c| c.load.as_ref(),
+        &sends,
+        &mut walked,
+    );
+    let r1 = candidates[1].load.as_ref().expect("d1 load");
+    let expected_wait = ll.wait_of(
+        r1,
+        ll.owed_row(r1, 2, SentCredit::default(), 1024.0, Some((35_000, 10_000))),
+        ll.default_throughput,
+    );
+    assert_eq!(
+        raw_waits[1].to_bits(),
+        expected_wait.to_bits(),
+        "walk repricing must match wait_of(owed_row) to the bit"
+    );
 }

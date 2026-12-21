@@ -1144,20 +1144,73 @@ fn a_drawn_decode_pair_matches_the_whole_pass_with_off_list_reports_and_unaccoun
         );
     }
 
-    // When RefusedSet narrows the decode pool to two survivors (0 and 1), drawn and whole must
-    // still use the same pair-scoped active KV mean and both pick decoder 0 over decoder 1.
-    let only_two = Refusing {
-        prefills: &[],
-        decodes: &[2, 3, 4, 5, 6, 7],
+    // When an exact RefusedSet narrows the decode pool to two survivors (0 and 1), the accelerated
+    // drawn path (4 RECORDS_WRITTEN) and whole passes must use the same pair-scoped active KV mean
+    // and both pick decoder 0 over decoder 1.
+    use crate::engine::{records::RECORDS_WRITTEN, refused_places::RefusedSet};
+
+    #[derive(Debug)]
+    struct ExactTwoDecodes {
+        prefills: RefusedSet,
+        decodes: RefusedSet,
+    }
+    impl PairAdmission for ExactTwoDecodes {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, decode: usize) -> bool {
+            decode < 2
+        }
+        fn refused_places(&self) -> (Option<&dyn RefusedPlaces>, Option<&dyn RefusedPlaces>) {
+            (Some(&self.prefills), Some(&self.decodes))
+        }
+    }
+    let refused_decodes = RefusedSet::new(8);
+    for at in 2..8 {
+        refused_decodes.refuse(at);
+    }
+    let only_two = ExactTwoDecodes {
+        prefills: RefusedSet::new(8),
+        decodes: refused_decodes,
     };
     let expected_decode = worker_id(host.decodes[0].as_ref());
+    let run_at = |seed: u64, places: [Option<&[u32]>; 2], at: Instant| {
+        let [prefill, decode] = &host.lists;
+        let lists = PairLists {
+            prefill: prefill.lent(),
+            decode: decode.lent(),
+            classes: &classes,
+            admission: &only_two,
+            prefill_places: places[0],
+            decode_places: places[1],
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let mut request = Request {
+            id: b"",
+            facts: RequestFacts { seed, ..facts() },
+            constraints: Constraints::default(),
+        };
+        lists.decide(&host.engine, Some(&loads), at, &mut request, None)
+    };
     for seed in 0..32 {
+        let at = now + Duration::from_micros((seed + 1) * WINDOW_MICROS);
         for (label, places) in [
             ("drawn", [None, None]),
             ("whole_none", [Some(&every_prefill[..]), None]),
             ("whole_all", [None, Some(&every_decode[..])]),
         ] {
-            let decision = run(seed, places, &only_two);
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let decision = run_at(seed, places, at);
+            if label == "drawn" {
+                assert_eq!(
+                    RECORDS_WRITTEN.with(Cell::get),
+                    4,
+                    "seed {seed}: two-survivor RefusedSet must stay on accelerated drawn path"
+                );
+            }
             let picked = decision
                 .pick()
                 .expect("a pick")

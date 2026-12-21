@@ -10,6 +10,8 @@
 use std::sync::atomic::AtomicU64;
 
 use rustc_hash::FxHashMap;
+#[cfg(feature = "in-process")]
+use smg_worker::load::state::DecodeSlot;
 
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
@@ -1260,29 +1262,38 @@ pub(crate) const DECODE_PAGE: usize = 256;
 /// candidate is already joined to its report, including after narrowing.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeKv<'a> {
-    pub pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
-    /// Per-slot packed denominators aligned with `pages`. When non-empty, scorers accumulate
-    /// the active-KV mean directly over the compared candidates via `DecodeActiveKvMean`.
     #[cfg(feature = "in-process")]
-    pub denom_pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
+    pub pages: &'a [std::sync::Arc<[DecodeSlot; DECODE_PAGE]>],
+    #[cfg(not(feature = "in-process"))]
+    pub pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
     pub covered: bool,
     pub mean_active_tokens: u32,
+    /// Non-zero when `mean_active_tokens` matches the exact decode pool of this many rows.
+    /// Comparisons whose row count equals `pool_rows` use `mean_active_tokens` directly without
+    /// folding slot denominators.
+    #[cfg(feature = "in-process")]
+    pub pool_rows: u32,
 }
 
 impl DecodeKv<'_> {
+    #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn slot_tokens(&self, slot: std::num::NonZeroU32) -> Option<u32> {
+    pub(crate) fn slot(&self, slot: std::num::NonZeroU32) -> Option<DecodeSlot> {
         let i = (slot.get() - 1) as usize;
         Some(self.pages.get(i / DECODE_PAGE)?[i % DECODE_PAGE])
     }
 
-    #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn slot_denom(&self, slot: std::num::NonZeroU32) -> u32 {
-        let i = (slot.get() - 1) as usize;
-        self.denom_pages
-            .get(i / DECODE_PAGE)
-            .map_or(0, |page| page[i % DECODE_PAGE])
+    pub(crate) fn slot_tokens(&self, slot: std::num::NonZeroU32) -> Option<u32> {
+        #[cfg(feature = "in-process")]
+        {
+            self.slot(slot).map(DecodeSlot::active_tokens)
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            let i = (slot.get() - 1) as usize;
+            Some(self.pages.get(i / DECODE_PAGE)?[i % DECODE_PAGE])
+        }
     }
 }
 

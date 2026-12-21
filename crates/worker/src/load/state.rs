@@ -76,7 +76,7 @@ enum SampleState {
     AdmissionOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DecodeContribution {
     active_tokens: u32,
     reported_requests: u64,
@@ -84,11 +84,81 @@ struct DecodeContribution {
     clean: bool,
 }
 
-/// High bit of a `denom_pages` entry marks a clean sample (`reported > 0` with a known
+/// High bit of a slot's packed denominator marks a clean sample (`reported > 0` with a known
 /// `local_at_sample <= reported`); the low 31 bits hold the request denominator (`0` when idle,
 /// unscored, or retired).
 const DECODE_DENOM_CLEAN_BIT: u32 = 1 << 31;
 const DECODE_DENOM_MASK: u32 = !DECODE_DENOM_CLEAN_BIT;
+
+/// One decode worker's active KV tokens and packed request denominator in
+/// [`LoadSnapshot::decode_pages`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeSlot {
+    active_tokens: u32,
+    packed_denom: u32,
+}
+
+impl DecodeSlot {
+    /// Active KV tokens for this decode worker's slot.
+    #[inline]
+    pub const fn active_tokens(self) -> u32 {
+        self.active_tokens
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[inline]
+    pub const fn with_active_tokens(active_tokens: u32) -> Self {
+        Self {
+            active_tokens,
+            packed_denom: 0,
+        }
+    }
+
+    fn pack(active_tokens: u32, contrib: Option<DecodeContribution>) -> Self {
+        let packed_denom = match contrib {
+            Some(c) => {
+                let denom = if c.clean {
+                    c.reported_requests
+                } else {
+                    c.effective_requests
+                };
+                denom.min(u64::from(DECODE_DENOM_MASK)) as u32
+                    | if c.clean { DECODE_DENOM_CLEAN_BIT } else { 0 }
+            }
+            None => 0,
+        };
+        Self {
+            active_tokens,
+            packed_denom,
+        }
+    }
+
+    const fn free_next(next: u32) -> Self {
+        Self {
+            active_tokens: next,
+            packed_denom: 0,
+        }
+    }
+}
+
+/// Deterministic 64-bit membership tag for a decode worker URL, used to verify in O(1) whether a
+/// router's decode list matches a worker-owned model bucket in [`LoadSnapshot`].
+#[inline]
+pub const fn decode_member_tag(url: &str) -> u64 {
+    let bytes = url.as_bytes();
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
 
 /// Accumulator for mean active KV tokens per decode request across a subset of snapshot slots.
 /// Uses the same clean-sample preference and fallback as [`LoadSnapshot::decode_active_kv_mean`].
@@ -96,17 +166,16 @@ const DECODE_DENOM_MASK: u32 = !DECODE_DENOM_CLEAN_BIT;
 pub struct DecodeActiveKvMean(DecodeModelTotals);
 
 impl DecodeActiveKvMean {
-    /// Fold one decode slot's `active_tokens` from [`LoadSnapshot::decode_pages`] and packed
-    /// denominator from [`LoadSnapshot::decode_denom_pages`].
+    /// Fold one [`DecodeSlot`] read from [`LoadSnapshot::decode_pages`].
     #[inline]
-    pub fn record(&mut self, active_tokens: u32, packed_denom: u32) {
-        let denom = u64::from(packed_denom & DECODE_DENOM_MASK);
+    pub fn record_slot(&mut self, slot: DecodeSlot) {
+        let denom = u64::from(slot.packed_denom & DECODE_DENOM_MASK);
         if denom == 0 {
             return;
         }
-        let clean = (packed_denom & DECODE_DENOM_CLEAN_BIT) != 0;
+        let clean = (slot.packed_denom & DECODE_DENOM_CLEAN_BIT) != 0;
         self.0.add_contrib(DecodeContribution {
-            active_tokens,
+            active_tokens: slot.active_tokens,
             reported_requests: if clean { denom } else { 0 },
             effective_requests: denom,
             clean,
@@ -125,6 +194,7 @@ impl DecodeActiveKvMean {
 struct DecodeMeanSample {
     contrib: DecodeContribution,
     models: Arc<[Arc<str>]>,
+    member_tag: u64,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -177,28 +247,31 @@ impl Reading {
     ) {
         if worker.worker_type() == &WorkerType::Decode {
             if let Some(tokens) = self.load.decode_active_kv_tokens(&worker.metadata().spec) {
-                self.decode_slot = counts.insert(tokens);
-                if let Some(slot) = self.decode_slot {
-                    if self.scored() {
-                        let reported = u64::try_from(self.load.total_running_reqs().max(0))
-                            .unwrap_or(0)
-                            + u64::try_from(self.load.total_waiting_reqs().max(0)).unwrap_or(0);
-                        let (local, known_baseline) = match self.local_at_sample {
-                            Some(local) => (local as u64, true),
-                            None => (worker.load() as u64, false),
-                        };
-                        let effective = reported.max(local);
-                        if effective > 0 {
-                            let contrib = DecodeContribution {
-                                active_tokens: tokens,
-                                reported_requests: reported,
-                                effective_requests: effective,
-                                clean: known_baseline && reported > 0 && local <= reported,
-                            };
-                            counts.set_slot_denom(slot, contrib);
-                            self.decode_mean = Some(counts.add_mean(contrib, models));
-                        }
-                    }
+                let contrib = if self.scored() {
+                    let reported = u64::try_from(self.load.total_running_reqs().max(0))
+                        .unwrap_or(0)
+                        + u64::try_from(self.load.total_waiting_reqs().max(0)).unwrap_or(0);
+                    let (local, known_baseline) = match self.local_at_sample {
+                        Some(local) => (local as u64, true),
+                        None => (worker.load() as u64, false),
+                    };
+                    let effective = reported.max(local);
+                    (effective > 0).then_some(DecodeContribution {
+                        active_tokens: tokens,
+                        reported_requests: reported,
+                        effective_requests: effective,
+                        clean: known_baseline && reported > 0 && local <= reported,
+                    })
+                } else {
+                    None
+                };
+                self.decode_slot = counts.insert(DecodeSlot::pack(tokens, contrib));
+                if self.decode_slot.is_some() && self.scored() {
+                    self.decode_mean = Some(counts.add_mean(
+                        contrib.unwrap_or_default(),
+                        models,
+                        decode_member_tag(worker.url()),
+                    ));
                 }
             } else {
                 self.decode_slot = None;
@@ -354,21 +427,15 @@ struct DecodeModelTotals {
     all_active_tokens: u128,
     all_requests: u64,
     workers: u32,
+    member_xor: u64,
+    member_sum: u64,
 }
 
 impl DecodeModelTotals {
-    fn from_contrib(c: DecodeContribution) -> Self {
-        Self {
-            clean_active_tokens: if c.clean {
-                u128::from(c.active_tokens)
-            } else {
-                0
-            },
-            clean_requests: if c.clean { c.reported_requests } else { 0 },
-            all_active_tokens: u128::from(c.active_tokens),
-            all_requests: c.effective_requests,
-            workers: 1,
-        }
+    fn from_member(c: DecodeContribution, member_tag: u64) -> Self {
+        let mut totals = Self::default();
+        totals.add_member(c, member_tag);
+        totals
     }
 
     fn add_contrib(&mut self, c: DecodeContribution) {
@@ -378,10 +445,16 @@ impl DecodeModelTotals {
         }
         self.all_active_tokens += u128::from(c.active_tokens);
         self.all_requests += c.effective_requests;
-        self.workers += 1;
     }
 
-    fn sub_contrib(&mut self, c: DecodeContribution) {
+    fn add_member(&mut self, c: DecodeContribution, member_tag: u64) {
+        self.add_contrib(c);
+        self.workers += 1;
+        self.member_xor ^= member_tag;
+        self.member_sum = self.member_sum.wrapping_add(member_tag);
+    }
+
+    fn sub_member(&mut self, c: DecodeContribution, member_tag: u64) {
         if c.clean {
             self.clean_active_tokens = self
                 .clean_active_tokens
@@ -393,6 +466,12 @@ impl DecodeModelTotals {
             .saturating_sub(u128::from(c.active_tokens));
         self.all_requests = self.all_requests.saturating_sub(c.effective_requests);
         self.workers = self.workers.saturating_sub(1);
+        self.member_xor ^= member_tag;
+        self.member_sum = self.member_sum.wrapping_sub(member_tag);
+    }
+
+    fn matches_members(&self, count: u32, xor: u64, sum: u64) -> bool {
+        self.workers == count && self.member_xor == xor && self.member_sum == sum
     }
 
     /// Prefers clean workers (`local_at_sample <= reported`) so pre-enqueue transfers cannot skew
@@ -414,21 +493,27 @@ fn add_model_totals(
     by_model: &mut PersistentMap<DecodeModelTotals>,
     model: &str,
     contrib: DecodeContribution,
+    member_tag: u64,
 ) {
     if let Some(totals) = by_model.get_mut(model) {
-        totals.add_contrib(contrib);
+        totals.add_member(contrib, member_tag);
         return;
     }
-    by_model.upsert(model, DecodeModelTotals::from_contrib(contrib), |_| {});
+    by_model.upsert(
+        model,
+        DecodeModelTotals::from_member(contrib, member_tag),
+        |_| {},
+    );
 }
 
 fn sub_model_totals(
     by_model: &mut PersistentMap<DecodeModelTotals>,
     model: &str,
     contrib: DecodeContribution,
+    member_tag: u64,
 ) {
     let empty = if let Some(totals) = by_model.get_mut(model) {
-        totals.sub_contrib(contrib);
+        totals.sub_member(contrib, member_tag);
         totals.workers == 0
     } else {
         false
@@ -441,8 +526,7 @@ fn sub_model_totals(
 /// Vacant positions link to the next vacant position (zero ends the list).
 #[derive(Clone, Default)]
 struct DecodeCounts {
-    pages: Arc<Vec<Arc<[u32; 256]>>>,
-    denom_pages: Arc<Vec<Arc<[u32; 256]>>>,
+    pages: Arc<Vec<Arc<[DecodeSlot; 256]>>>,
     used: u32,
     free: Option<NonZeroU32>,
     unmeasured: usize,
@@ -451,49 +535,24 @@ struct DecodeCounts {
 }
 
 impl DecodeCounts {
-    fn cell(&mut self, slot: NonZeroU32) -> &mut u32 {
+    fn cell(&mut self, slot: NonZeroU32) -> &mut DecodeSlot {
         let i = (slot.get() - 1) as usize;
         let pages = Arc::make_mut(&mut self.pages);
         if i / 256 == pages.len() {
-            pages.push(Arc::new([0; 256]));
+            pages.push(Arc::new([DecodeSlot::default(); 256]));
         }
         &mut Arc::make_mut(&mut pages[i / 256])[i % 256]
     }
 
-    fn denom_cell(&mut self, slot: NonZeroU32) -> &mut u32 {
-        let i = (slot.get() - 1) as usize;
-        let pages = Arc::make_mut(&mut self.denom_pages);
-        if i / 256 == pages.len() {
-            pages.push(Arc::new([0; 256]));
-        }
-        &mut Arc::make_mut(&mut pages[i / 256])[i % 256]
-    }
-
-    fn set_slot_denom(&mut self, slot: NonZeroU32, contrib: DecodeContribution) {
-        let denom = if contrib.clean {
-            contrib.reported_requests
-        } else {
-            contrib.effective_requests
-        };
-        let packed = denom.min(u64::from(DECODE_DENOM_MASK)) as u32
-            | if contrib.clean {
-                DECODE_DENOM_CLEAN_BIT
-            } else {
-                0
-            };
-        *self.denom_cell(slot) = packed;
-    }
-
-    fn insert(&mut self, tokens: u32) -> Option<NonZeroU32> {
+    fn insert(&mut self, value: DecodeSlot) -> Option<NonZeroU32> {
         let slot = if let Some(slot) = self.free {
-            self.free = NonZeroU32::new(*self.cell(slot));
+            self.free = NonZeroU32::new(self.cell(slot).active_tokens);
             slot
         } else {
             self.used = self.used.checked_add(1)?;
             NonZeroU32::new(self.used)?
         };
-        *self.cell(slot) = tokens;
-        *self.denom_cell(slot) = 0;
+        *self.cell(slot) = value;
         Some(slot)
     }
 
@@ -501,18 +560,28 @@ impl DecodeCounts {
         &mut self,
         contrib: DecodeContribution,
         models: Arc<[Arc<str>]>,
+        member_tag: u64,
     ) -> DecodeMeanSample {
-        self.fleet.add_contrib(contrib);
+        self.fleet.add_member(contrib, member_tag);
         for model_id in models.iter() {
-            add_model_totals(&mut self.by_model, model_id, contrib);
+            add_model_totals(&mut self.by_model, model_id, contrib, member_tag);
         }
-        DecodeMeanSample { contrib, models }
+        DecodeMeanSample {
+            contrib,
+            models,
+            member_tag,
+        }
     }
 
     fn subtract_mean(&mut self, sample: &DecodeMeanSample) {
-        self.fleet.sub_contrib(sample.contrib);
+        self.fleet.sub_member(sample.contrib, sample.member_tag);
         for model_id in sample.models.iter() {
-            sub_model_totals(&mut self.by_model, model_id, sample.contrib);
+            sub_model_totals(
+                &mut self.by_model,
+                model_id,
+                sample.contrib,
+                sample.member_tag,
+            );
         }
     }
 
@@ -522,7 +591,7 @@ impl DecodeCounts {
             self.subtract_mean(&mean);
         }
         if let Some(slot) = sample.decode_slot {
-            *self.denom_cell(slot) = 0;
+            self.cell(slot).packed_denom = 0;
         }
     }
 
@@ -534,8 +603,7 @@ impl DecodeCounts {
             self.subtract_mean(mean);
         }
         if let Some(slot) = sample.decode_slot {
-            *self.denom_cell(slot) = 0;
-            *self.cell(slot) = self.free.map_or(0, NonZeroU32::get);
+            *self.cell(slot) = DecodeSlot::free_next(self.free.map_or(0, NonZeroU32::get));
             self.free = Some(slot);
         }
     }
@@ -723,15 +791,10 @@ impl LoadSnapshot {
     }
 
     /// Borrow the column once. Positions returned by [`Self::decode_report`]
-    /// are one-based offsets into this snapshot's pages.
-    pub fn decode_pages(&self) -> &[Arc<[u32; 256]>] {
+    /// are one-based offsets into this snapshot's pages; each [`DecodeSlot`] carries both active
+    /// KV tokens and the packed request denominator for [`DecodeActiveKvMean::record_slot`].
+    pub fn decode_pages(&self) -> &[Arc<[DecodeSlot; 256]>] {
         &self.counts.pages
-    }
-
-    /// Per-slot packed request denominators aligned with [`Self::decode_pages`], decoded via
-    /// [`DecodeActiveKvMean::record`].
-    pub fn decode_denom_pages(&self) -> &[Arc<[u32; 256]>] {
-        &self.counts.denom_pages
     }
 
     /// A sufficient condition for any subset to have comparable decoder
@@ -740,18 +803,37 @@ impl LoadSnapshot {
         self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
     }
 
+    fn decode_bucket(&self, model: &str) -> Option<&DecodeModelTotals> {
+        if model.is_empty() || model == UNKNOWN_MODEL_ID {
+            Some(&self.counts.fleet)
+        } else {
+            self.counts.by_model.get(model)
+        }
+    }
+
     /// Pool-wide mean active KV tokens per decode request for `model` (or across the whole decode
     /// fleet for wildcard placement), or `0` when none is active.
     pub fn decode_active_kv_mean(&self, model: &str) -> u32 {
-        let totals = if model.is_empty() || model == UNKNOWN_MODEL_ID {
-            &self.counts.fleet
-        } else {
-            let Some(totals) = self.counts.by_model.get(model) else {
-                return 0;
-            };
-            totals
-        };
-        totals.mean_active_tokens()
+        self.decode_bucket(model)
+            .map_or(0, DecodeModelTotals::mean_active_tokens)
+    }
+
+    /// O(1) lookup returning `(mean_active_tokens, exact_membership)` for `model`: `exact_membership`
+    /// is true when the bucket's scored decode members match `(member_count, member_xor, member_sum)`.
+    pub fn decode_active_kv_mean_for_pool(
+        &self,
+        model: &str,
+        member_count: u32,
+        member_xor: u64,
+        member_sum: u64,
+    ) -> (u32, bool) {
+        match self.decode_bucket(model) {
+            Some(totals) => (
+                totals.mean_active_tokens(),
+                totals.matches_members(member_count, member_xor, member_sum),
+            ),
+            None => (0, member_count == 0),
+        }
     }
 
     /// Mean active KV tokens per decode request across the given one-based `slots` in
@@ -761,14 +843,10 @@ impl LoadSnapshot {
         let mut mean = DecodeActiveKvMean::default();
         for slot in slots {
             let i = (slot.get() - 1) as usize;
-            let (page, offset) = (i / 256, i % 256);
-            let Some(packed) = self.counts.denom_pages.get(page).map(|p| p[offset]) else {
+            let Some(cell) = self.counts.pages.get(i / 256).map(|p| p[i % 256]) else {
                 continue;
             };
-            let Some(active_tokens) = self.counts.pages.get(page).map(|p| p[offset]) else {
-                continue;
-            };
-            mean.record(active_tokens, packed);
+            mean.record_slot(cell);
         }
         mean.mean_active_tokens()
     }
@@ -1385,8 +1463,10 @@ impl<G: Generation> LoadState<G> {
             if let Some(sample) = entry.sample.as_mut() {
                 if let Some(old_mean) = sample.decode_mean.take() {
                     let contrib = old_mean.contrib;
+                    let member_tag = old_mean.member_tag;
                     snapshot.counts.subtract_mean(&old_mean);
-                    sample.decode_mean = Some(snapshot.counts.add_mean(contrib, models));
+                    sample.decode_mean =
+                        Some(snapshot.counts.add_mean(contrib, models, member_tag));
                     if let Some(key) = key {
                         changed.record(key);
                     }
@@ -2191,13 +2271,13 @@ mod tests {
         let (new, after) = publish(0.25);
         assert_eq!(before, after);
         assert_eq!(before.get(), 1);
-        assert_eq!(old.decode_pages()[0][0], 96_000);
-        assert_eq!(new.decode_pages()[0][0], 32_000);
+        assert_eq!(old.decode_pages()[0][0].active_tokens(), 96_000);
+        assert_eq!(new.decode_pages()[0][0].active_tokens(), 32_000);
         let other = ready_worker(worker.url(), "m");
         assert!(old.decode_report(other.as_ref()).is_none());
         state.clear();
         assert!(state.snapshot().decode_pages().is_empty());
-        assert_eq!(new.decode_pages()[0][0], 32_000);
+        assert_eq!(new.decode_pages()[0][0].active_tokens(), 32_000);
     }
 
     #[test]
@@ -2250,7 +2330,10 @@ mod tests {
         for (worker, tokens) in workers.iter().zip(expected) {
             let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
             let idx = (slot.expect("pinned decode rank measured").get() - 1) as usize;
-            assert_eq!(snapshot.decode_pages()[idx / 256][idx % 256], tokens);
+            assert_eq!(
+                snapshot.decode_pages()[idx / 256][idx % 256].active_tokens(),
+                tokens
+            );
         }
 
         // A grouped DP decode worker in the same snapshot stays unmeasured.

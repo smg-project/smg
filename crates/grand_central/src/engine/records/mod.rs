@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::LoadSnapshot,
+    load::state::{decode_member_tag, LoadSnapshot},
     runtime::{published_word, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -181,20 +181,33 @@ impl<'a> Live<'a> {
     pub(crate) fn decode_kv(
         &self,
         engine: &Engine,
-        rows: usize,
+        decode_records: &PoolRecords,
         model: &str,
     ) -> Option<DecodeKv<'a>> {
         if !engine.needs_for_phase(Phase::Decode).loads {
             return None;
         }
-        reserve_decode_waits(rows);
+        reserve_decode_waits(decode_records.ids.len());
         let loads = self.loads?;
         let pages = loads.decode_pages();
-        (!pages.is_empty()).then(|| DecodeKv {
+        if pages.is_empty() {
+            return None;
+        }
+        let (mean_active_tokens, matches) = loads.decode_active_kv_mean_for_pool(
+            model,
+            decode_records.decode_member_count,
+            decode_records.decode_member_xor,
+            decode_records.decode_member_sum,
+        );
+        Some(DecodeKv {
             pages,
-            denom_pages: loads.decode_denom_pages(),
             covered: loads.all_decodes_measured(),
-            mean_active_tokens: loads.decode_active_kv_mean(model),
+            mean_active_tokens,
+            pool_rows: if matches {
+                decode_records.decode_member_count
+            } else {
+                0
+            },
         })
     }
 
@@ -646,6 +659,9 @@ pub struct PoolRecords {
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
+    decode_member_count: u32,
+    decode_member_xor: u64,
+    decode_member_sum: u64,
 }
 
 impl PoolRecords {
@@ -750,8 +766,19 @@ impl PoolRecords {
         let kinds = Kinds::of(fixed.len(), stated_at, |places| {
             RoundRobin::set_key(&fixed, places)
         });
+        let mut decode_member_xor = 0u64;
+        let mut decode_member_sum = 0u64;
+        for worker in workers {
+            let tag = decode_member_tag(worker.url());
+            decode_member_xor ^= tag;
+            decode_member_sum = decode_member_sum.wrapping_add(tag);
+        }
+        let decode_member_count = u32::try_from(workers.len()).unwrap_or(0);
         Self {
             states: states.unwrap_or_default(),
+            decode_member_count,
+            decode_member_xor,
+            decode_member_sum,
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
             fixed,

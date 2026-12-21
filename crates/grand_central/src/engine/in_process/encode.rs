@@ -534,7 +534,7 @@ impl EncodeLists<'_> {
                 }
                 None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
-            let view = decode_live.decode_kv(spec.engine(), decodes.len(), facts.model);
+            let view = decode_live.decode_kv(spec.engine(), decode_records, facts.model);
             let measured = view.as_ref().map(|kv| RequestFacts {
                 decode_kv: Some(kv),
                 ..*facts
