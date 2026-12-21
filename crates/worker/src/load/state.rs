@@ -861,9 +861,10 @@ impl<G: Generation> LoadState<G> {
         self.tx.borrow().clone()
     }
 
-    /// Only the current Ready registration may change a URL's load, checked under the writer lock;
-    /// mirror scored changes to the engine gauges once the watch lock is released. Returns the
-    /// rank rows of exact push replays it left unpublished.
+    /// Only the current registration may change a URL's load, and only while Ready unless it
+    /// withdraws its own sample, checked under the writer lock; mirror scored changes to the
+    /// engine gauges once the watch lock is released. Returns the rank rows of exact push replays
+    /// it left unpublished.
     pub(super) fn publish(&self, mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> usize {
         if outcomes.is_empty() {
             return 0;
@@ -904,7 +905,13 @@ impl<G: Generation> LoadState<G> {
         let publication = next_publication();
         let mut skipped = 0;
         for (worker, outcome) in outcomes {
-            if !self.is_current_incarnation(&worker) {
+            // The current registration withdraws its own sample even while not Ready: its queued
+            // eviction skips it once it is Ready again (`apply_pending_evictions`).
+            if !self.is_current_incarnation(&worker)
+                && !(matches!(outcome, LoadOutcome::Empty)
+                    && self.registry.is_current_handle(&worker)
+                    && snapshot.sample_for(&worker).is_some())
+            {
                 continue;
             }
             let url = worker.url();
@@ -2577,5 +2584,26 @@ mod tests {
         let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
         assert!(synthetic.changed().is_none());
         assert!(synthetic.changed_since(c1).is_none());
+    }
+
+    #[test]
+    fn empty_outcome_withdraws_temporarily_not_ready_current_handle() {
+        let (registry, state) = setup();
+        let worker = ready_worker("grpc://not-ready-state.invalid:50051", "m");
+        registry.register(Arc::clone(&worker)).expect("register");
+        state.publish(vec![(Arc::clone(&worker), load(5))]);
+        assert_eq!(waiting_of(&state.snapshot(), worker.url()), Some(5));
+
+        worker.set_status(WorkerStatus::NotReady);
+        state.enqueue_eviction(Arc::clone(&worker));
+        state.publish(vec![(Arc::clone(&worker), Empty)]);
+
+        worker.set_status(WorkerStatus::Ready);
+        state.apply_pending_evictions();
+        assert_eq!(
+            waiting_of(&state.snapshot(), worker.url()),
+            None,
+            "current handle must withdraw its own sample while NotReady"
+        );
     }
 }

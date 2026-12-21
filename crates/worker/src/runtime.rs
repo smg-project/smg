@@ -1330,6 +1330,7 @@ impl WorkerRuntime {
     /// record ([`Self::note_load_record`]).
     pub(crate) fn forget_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
+        self.engine_stalled.store(false, Ordering::Relaxed);
     }
 
     pub fn pushes_load_records(&self) -> bool {
@@ -2763,5 +2764,21 @@ mod tests {
         assert_eq!(runtime.pd_queue.lock().min_rooms, Some(usize::MAX));
         runtime.pd_dequeue(p);
         assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+    }
+
+    #[test]
+    fn forget_load_records_clears_engine_stalled() {
+        let runtime = WorkerRuntime::new("grpc://w:30002", WorkerStatus::Ready);
+        runtime.note_load_record();
+        runtime.note_engine_stall(true);
+        assert!(runtime.pushes_load_records());
+        assert!(runtime.engine_stalled());
+
+        runtime.forget_load_records();
+        assert!(!runtime.pushes_load_records());
+        assert!(
+            !runtime.engine_stalled(),
+            "forgetting load records must clear engine_stalled"
+        );
     }
 }

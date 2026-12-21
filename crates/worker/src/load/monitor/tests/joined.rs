@@ -1040,25 +1040,27 @@ async fn one_loop_of_the_run_asks_an_engine_for_all_its_ranks() {
             let (asker, group, workers) =
                 (Arc::clone(&monitor), groups[1].clone(), members.clone());
             *sink.on_decision.lock() = Some(Box::new(move || {
-                beside.lock().ask(&asker, &group, interval, now, &workers);
+                beside
+                    .lock()
+                    .ask(&asker, &group, interval, now, 0, &workers);
             }));
         }
         let mut first = OpenFetches::new(&monitor);
-        first.ask(&monitor, &groups[0], interval, now, &members);
+        first.ask(&monitor, &groups[0], interval, now, 0, &members);
         if restarted {
             monitor.stop_all_groups();
             *second.lock() = OpenFetches::new(&monitor);
         }
         let mut second = second.lock();
         if !inside {
-            second.ask(&monitor, &groups[1], interval, now, &members);
+            second.ask(&monitor, &groups[1], interval, now, 0, &members);
         }
         let case = format!("restarted={restarted}, inside={inside}");
         assert_eq!(first.claims.own.len(), 2, "{case}");
         assert_eq!(second.answers.len(), usize::from(restarted), "{case}");
         drop(first);
         if !restarted {
-            second.ask(&monitor, &groups[1], interval, now, &members);
+            second.ask(&monitor, &groups[1], interval, now, 0, &members);
         }
         assert_eq!(
             (second.answers.len(), second.claims.own.len()),
