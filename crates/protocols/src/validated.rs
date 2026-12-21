@@ -511,16 +511,59 @@ fn length_code(error: &ValidationError) -> String {
     }
 }
 
+#[cfg(feature = "axum")]
+#[derive(Clone, Copy)]
+struct JsonHeaderCheck {
+    has_content_encoding: bool,
+    plain_json: bool,
+}
+
+#[cfg(feature = "axum")]
+const SMALL_HEADER_SCAN_LIMIT: usize = 5;
+
 /// A strict subset of what axum's extractor accepts; anything else is left to that extractor.
 #[cfg(feature = "axum")]
-fn has_plain_json_content_type(req: &Request) -> bool {
-    let Some(value) = req.headers().get(CONTENT_TYPE) else {
-        return false;
-    };
+#[inline]
+fn is_plain_json_content_type(value: &HeaderValue) -> bool {
     if value.as_bytes() == b"application/json" {
         return true;
     }
     has_plain_json_content_type_slow(value)
+}
+
+#[cfg(feature = "axum")]
+#[inline]
+fn inspect_small_json_headers(headers: &axum::http::HeaderMap) -> JsonHeaderCheck {
+    let mut content_type: Option<&HeaderValue> = None;
+    let mut has_content_encoding = false;
+    for (name, value) in headers {
+        if name == CONTENT_TYPE {
+            if content_type.is_none() {
+                content_type = Some(value);
+            }
+        } else if name == CONTENT_ENCODING {
+            has_content_encoding = true;
+        }
+    }
+    JsonHeaderCheck {
+        has_content_encoding,
+        plain_json: content_type.is_some_and(is_plain_json_content_type),
+    }
+}
+
+#[cfg(all(feature = "axum", test))]
+fn has_plain_json_content_type(req: &Request) -> bool {
+    let headers = req.headers();
+    let keys = headers.keys_len();
+    if keys == 0 {
+        false
+    } else if keys <= SMALL_HEADER_SCAN_LIMIT && headers.len() <= SMALL_HEADER_SCAN_LIMIT {
+        inspect_small_json_headers(headers).plain_json
+    } else {
+        headers
+            .get(CONTENT_TYPE)
+            .is_some_and(is_plain_json_content_type)
+    }
 }
 
 #[cfg(feature = "axum")]
@@ -857,6 +900,19 @@ fn json_rejection(err: JsonRejection) -> Response {
 }
 
 #[cfg(feature = "axum")]
+#[inline(always)]
+fn gunzip_or_reject(req: Request) -> Result<Request, Response> {
+    gunzipped(req).map_err(|message| {
+        with_accept_encoding_identity(rejection(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "json_parse_error",
+            None,
+            message,
+        ))
+    })
+}
+
+#[cfg(feature = "axum")]
 impl<S, T> FromRequest<S> for ValidatedJson<T>
 where
     T: DeserializeOwned + Validate + Normalizable + Send + 'static,
@@ -873,19 +929,31 @@ where
         _state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
         async move {
-            if undecodable_content_encoding(&req).is_some() {
-                req = gunzipped(req).map_err(|message| {
-                    with_accept_encoding_identity(rejection(
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "json_parse_error",
-                        None,
-                        message,
-                    ))
-                })?;
-            }
+            let headers = req.headers();
+            let keys = headers.keys_len();
+            let plain_json = if keys == 0 {
+                false
+            } else if keys <= SMALL_HEADER_SCAN_LIMIT && headers.len() <= SMALL_HEADER_SCAN_LIMIT {
+                let check = inspect_small_json_headers(headers);
+                if check.has_content_encoding
+                    && undecodable_content_encoding_present(&req).is_some()
+                {
+                    req = gunzip_or_reject(req)?;
+                }
+                check.plain_json
+            } else {
+                if headers.contains_key(CONTENT_ENCODING)
+                    && undecodable_content_encoding_present(&req).is_some()
+                {
+                    req = gunzip_or_reject(req)?;
+                }
+                req.headers()
+                    .get(CONTENT_TYPE)
+                    .is_some_and(is_plain_json_content_type)
+            };
             // Parsed once directly; axum's extractor parses again only on failure, so the rejection
             // names the failing field's path.
-            if has_plain_json_content_type(&req) {
+            if plain_json {
                 let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
                     .await
                     .map_err(json_rejection)?;
@@ -1888,6 +1956,112 @@ mod tests {
         let (status, body) = extracted(bad_utf8).await.err().unwrap_or_default();
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.to_string().contains("Missing Content-Type"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn small_and_large_header_map_paths_match_content_type_and_encoding_parity() {
+        use std::io::Write;
+
+        use axum::http::header::HeaderName;
+        use flate2::{write::GzEncoder, Compression};
+
+        let good = r#"{"value":0.5,"name":"x"}"#;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(good.as_bytes()).expect("gzip write");
+        let gz = enc.finish().expect("gzip finish");
+
+        for extra_headers in [0, 3, 4, 5, 11, 63] {
+            let mut req = Request::builder().method("POST").uri("/");
+            for i in 0..extra_headers {
+                let name =
+                    HeaderName::from_bytes(format!("x-extra-{i}").as_bytes()).expect("header name");
+                req = req.header(name, "v");
+            }
+            let ok_req = req
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(good))
+                .unwrap_or_default();
+            assert!(extracted(ok_req).await.is_ok(), "extra={extra_headers}");
+
+            let mut dup_ok = Request::builder().method("POST").uri("/");
+            for i in 0..extra_headers {
+                let name =
+                    HeaderName::from_bytes(format!("x-extra-{i}").as_bytes()).expect("header name");
+                dup_ok = dup_ok.header(name, "v");
+            }
+            let dup_ok = dup_ok
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Body::from(good))
+                .unwrap_or_default();
+            assert!(
+                extracted(dup_ok).await.is_ok(),
+                "dup_ok extra={extra_headers}"
+            );
+
+            let mut dup_bad = Request::builder().method("POST").uri("/");
+            for i in 0..extra_headers {
+                let name =
+                    HeaderName::from_bytes(format!("x-extra-{i}").as_bytes()).expect("header name");
+                dup_bad = dup_bad.header(name, "v");
+            }
+            let dup_bad = dup_bad
+                .header(CONTENT_TYPE, "text/plain")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(good))
+                .unwrap_or_default();
+            let (status, _) = extracted(dup_bad).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "dup_bad extra={extra_headers}"
+            );
+
+            let mut gz_req = Request::builder().method("POST").uri("/");
+            for i in 0..extra_headers {
+                let name =
+                    HeaderName::from_bytes(format!("x-extra-{i}").as_bytes()).expect("header name");
+                gz_req = gz_req.header(name, "v");
+            }
+            let gz_req = gz_req
+                .header(CONTENT_TYPE, "Application/JSON; charset=\"utf-8\"")
+                .header(CONTENT_ENCODING, "gzip")
+                .body(Body::from(gz.clone()))
+                .unwrap_or_default();
+            assert!(
+                extracted(gz_req).await.is_ok(),
+                "gzip extra={extra_headers}"
+            );
+
+            let mut br_req = Request::builder().method("POST").uri("/");
+            for i in 0..extra_headers {
+                let name =
+                    HeaderName::from_bytes(format!("x-extra-{i}").as_bytes()).expect("header name");
+                br_req = br_req.header(name, "v");
+            }
+            let br_req = br_req
+                .header(CONTENT_TYPE, "text/plain")
+                .header(CONTENT_ENCODING, "identity")
+                .header(CONTENT_ENCODING, "br")
+                .body(Body::from(good))
+                .unwrap_or_default();
+            let (status, _) = extracted(br_req).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "br extra={extra_headers}"
+            );
+        }
+
+        let mut many_vals = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json");
+        for _ in 0..10 {
+            many_vals = many_vals.header("x-dup", "v");
+        }
+        let many_vals = many_vals.body(Body::from(good)).unwrap_or_default();
+        assert!(extracted(many_vals).await.is_ok());
     }
 
     /// `undecodable_content_encoding` returns `None` when absent, empty, or
