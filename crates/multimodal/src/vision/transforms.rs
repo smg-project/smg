@@ -14223,9 +14223,27 @@ mod tests {
         let kernels = ClipBicubic::pil(2, (32, 24), (16, 16)).expect("pil");
         let good = vec![9_u8; 32 * 24 * 3];
         let fresh = kernels.resize(32, 24, &good).expect("fresh");
+        let good2 = vec![42_u8; 32 * 24 * 3];
+        let fresh2 = kernels.resize(32, 24, &good2).expect("fresh2");
+
+        let mut empty = ClipResizeScratch::default();
+        assert!(
+            empty
+                .resize_slot(&kernels, 32, 24, &good, usize::MAX / 2)
+                .is_err(),
+            "empty scratch outer slot refusal must return Err"
+        );
+        assert!(empty.slots.is_empty());
+        assert_eq!(empty.slots.capacity(), 0);
+        assert!(empty.resize_slot(&kernels, 32, 24, &good, 0).unwrap());
+        assert_eq!(empty.slots.len(), 1);
+        assert_eq!(empty.slot(0), fresh.as_slice());
+
         let mut scratch = ClipResizeScratch::default();
         assert!(scratch.resize_slot(&kernels, 32, 24, &good, 0).unwrap());
         assert_eq!(scratch.slots.len(), 1);
+        let slot0_ptr = scratch.slot(0).as_ptr();
+        let slot0_cap = scratch.slots[0].capacity();
         assert!(
             scratch
                 .resize_slot(&kernels, 32, 24, &good, usize::MAX / 2)
@@ -14234,9 +14252,36 @@ mod tests {
         );
         assert_eq!(scratch.slots.len(), 1);
         assert_eq!(scratch.slot(0), fresh.as_slice());
+        assert_eq!(scratch.slot(0).as_ptr(), slot0_ptr);
+        assert_eq!(scratch.slots[0].capacity(), slot0_cap);
+        assert!(scratch.resize_slot(&kernels, 32, 24, &good2, 0).unwrap());
+        assert_eq!(scratch.slot(0), fresh2.as_slice());
+        assert_eq!(
+            scratch.slot(0).as_ptr(),
+            slot0_ptr,
+            "slot 0 must reuse its buffer after refusal"
+        );
+        assert_eq!(scratch.slots[0].capacity(), slot0_cap);
         assert!(scratch.resize_slot(&kernels, 32, 24, &good, 1).unwrap());
         assert_eq!(scratch.slots.len(), 2);
         assert_eq!(scratch.slot(1), fresh.as_slice());
+
+        let mut grown = ClipResizeScratch::default();
+        for idx in 0..5 {
+            assert!(grown.resize_slot(&kernels, 32, 24, &good, idx).unwrap());
+        }
+        let cap_at_5 = grown.slots.capacity();
+        assert!(
+            (6..10).contains(&cap_at_5),
+            "expected cap in [6, 10) at len=5, got {cap_at_5}"
+        );
+        assert!(grown.resize_slot(&kernels, 32, 24, &good, 5).unwrap());
+        assert_eq!(grown.slots.len(), 6);
+        assert_eq!(
+            grown.slots.capacity(),
+            cap_at_5,
+            "reserving delta (1) at len=5 must not over-reserve slot_idx (5)"
+        );
     }
 
     #[test]
