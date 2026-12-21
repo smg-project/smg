@@ -446,12 +446,17 @@ pub fn validate_top_p_value(top_p: f32) -> Result<(), validator::ValidationError
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_top_k_error() -> validator::ValidationError {
+    validator::ValidationError::new("top_k must be -1 (disabled) or at least 1")
+}
+
 /// Validates top_k: -1 (disabled) or >= 1 (special -1 case - can't use range validator)
+#[inline]
 pub fn validate_top_k_value(top_k: i32) -> Result<(), validator::ValidationError> {
     if top_k != -1 && top_k < 1 {
-        return Err(validator::ValidationError::new(
-            "top_k must be -1 (disabled) or at least 1",
-        ));
+        return Err(invalid_top_k_error());
     }
     Ok(())
 }

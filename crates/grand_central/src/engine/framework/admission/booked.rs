@@ -321,22 +321,41 @@ pub(crate) trait Booked: Copy {
 }
 
 impl LoadLimits {
-    /// Where `steady`, it says yes only of a worker no restate moved inside the reads: a restate
-    /// under way holds its sends in neither the tally nor what it states.
+    /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
+    /// restate to recheck on exit and retries if it already finished.
     fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
         (level, part): (usize, Part),
-        steady: bool,
+        rejudge: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if steady && turn & 1 != 0 || !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
             return false;
         }
+        if turn & 1 != 0 {
+            return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
+        }
+        let takes = self.takes_rules(load, pool, (level, part), turn);
+        let next = load.restating.load(SeqCst);
+        if next == turn {
+            return takes;
+        }
+        rejudge && self.takes_after_restate(load, pool, (level, part), next)
+    }
+
+    #[inline(always)]
+    fn takes_rules(
+        &self,
+        load: &WorkerLoad,
+        pool: usize,
+        (level, part): (usize, Part),
+        turn: u32,
+    ) -> bool {
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
-        let takes = rules.all(|(rule, stated)| {
+        rules.all(|(rule, stated)| {
             if rule.pool != pool || !rule.reads_sends() {
                 return true;
             }
@@ -349,8 +368,36 @@ impl LoadLimits {
             } else {
                 self.is_back(marks, held, added, 0.0)
             }
-        });
-        takes && (!steady || load.restating.load(SeqCst) == turn)
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn takes_after_restate(
+        &self,
+        load: &WorkerLoad,
+        pool: usize,
+        (level, part): (usize, Part),
+        mut turn: u32,
+    ) -> bool {
+        loop {
+            if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+                return false;
+            }
+            if turn & 1 != 0 {
+                if load.leave_to_restate(turn) {
+                    return false;
+                }
+                turn = load.restating.load(SeqCst);
+                continue;
+            }
+            let takes = self.takes_rules(load, pool, (level, part), turn);
+            let next = load.restating.load(SeqCst);
+            if next == turn {
+                return takes;
+            }
+            turn = next;
+        }
     }
 
     pub(super) fn counted(&self, pool: usize, part: Part) -> (i64, i64, i64) {
@@ -422,16 +469,16 @@ impl LoadLimits {
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), false))
+                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true))
     }
 
-    pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), steady: bool) -> bool {
+    pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
         let members = sizing.lock();
         let mut members = members.values().filter_map(Weak::upgrade);
-        members.any(|member| self.takes(&member, pool, asked, steady))
+        members.any(|member| self.takes(&member, pool, asked, rejudge))
     }
 }
 
@@ -1485,6 +1532,10 @@ impl Admitted {
         let guard = make_guard();
         let reopened = target.is_some_and(|worker| self.judge_in_flight(worker, None));
         (guard, None, reopened)
+    }
+
+    pub(crate) fn judge_in_flight_for(&self, worker: (WorkerId, u16)) -> bool {
+        self.judge_in_flight(worker, None)
     }
 
     /// Returns whether any stale-cross revalidation cleared an overload mark and owed a wake.

@@ -43,6 +43,20 @@ fn routing_refusals() -> Vec<(&'static str, RouterConfig)> {
                 ..RouterConfig::default()
             },
         ),
+        (
+            "grand_central_client_cert_path",
+            RouterConfig {
+                grand_central_client_cert_path: Some("client.pem".into()),
+                ..RouterConfig::default()
+            },
+        ),
+        (
+            "grand_central_client_key_path",
+            RouterConfig {
+                grand_central_client_key_path: Some("client.key".into()),
+                ..RouterConfig::default()
+            },
+        ),
     ]
 }
 

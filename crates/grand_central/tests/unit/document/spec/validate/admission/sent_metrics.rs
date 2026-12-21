@@ -103,21 +103,27 @@ fn a_load_limit_of_the_single_role_or_of_a_pairs_names_the_tokens_left_to_prefil
             );
         }
         #[cfg(feature = "controller")]
-        for (plan, role) in [
-            ("pd-pair", "prefill"),
-            ("pd-pair", "decode"),
-            ("epd", "prefill"),
-            ("epd", "decode"),
-        ] {
+        {
             let frames = StageRegistry::builtin()
                 .reading_no_share()
                 .stating_places_by_frames();
-            let refused = refused_in(paired(plan, role), &frames);
-            assert_eq!(
-                refused,
-                unknown(role),
-                "{plan}, {role} under a host of frames"
-            );
+            for (plan, role) in [
+                ("pd-pair", "prefill"),
+                ("pd-pair", "decode"),
+                ("epd", "prefill"),
+                ("epd", "decode"),
+            ] {
+                let taken = paired(plan, role).validate_in(&frames, &[]);
+                assert!(
+                    taken.is_ok(),
+                    "{plan}, {role} under a host of frames: {:?}",
+                    taken.err()
+                );
+            }
+            for plan in ["pd-pair", "epd"] {
+                let refused = refused_in(paired(plan, "encode"), &frames);
+                assert_eq!(refused, unknown("encode"), "{plan}, encode under frames");
+            }
         }
     }
 }
@@ -163,9 +169,12 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
         )
     };
 
-    assert!(unused("single").validate().is_ok());
+    for role in ["single", "prefill"] {
+        let taken = unused(role).validate();
+        assert!(taken.is_ok(), "unused {role}: {:?}", taken.err());
+    }
 
-    for role in ["prefill", "decode", "encode"] {
+    for role in ["decode", "encode"] {
         let path = format!("admissions.held.load_limits.{role}[0].metrics[0].name");
         assert_eq!(
             refused_field(&unused(role)),
@@ -238,6 +247,58 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
                 stock_refusal
             );
             assert!(unused("single").validate_in(&frames, &[]).is_ok());
+        }
+
+        let paired = doc(
+            json!({ "held": metric("prefill", 1.0) }),
+            json!([{
+                "plan": "pd-pair",
+                "profile": { "prefill": "plain", "decode": "plain" },
+                "admission": "held",
+            }]),
+        );
+        let prefill_refusal = SpecError::NotInBuild {
+            path: "admissions.held.load_limits.prefill[0].metrics[0].name".to_owned(),
+            what: IN_FLIGHT_WITHOUT_WORKER_LOAD,
+        };
+        assert_eq!(refused_in(&paired, &holds_only), prefill_refusal);
+        let taken = paired.validate_in(&counting, &[]);
+        assert!(taken.is_ok(), "a pair's prefill role: {:?}", taken.err());
+        let (path, _) = refused_field(&named_single("prefill", 1.0));
+        assert_eq!(path, "bindings[0].admission");
+
+        for order in ["first-fit", "best-fit"] {
+            for threshold in [None, Some(500)] {
+                let mut sized = paired.clone();
+                let queue = &mut sized
+                    .admissions
+                    .get_mut("held")
+                    .unwrap()
+                    .scheduler
+                    .as_mut()
+                    .unwrap()
+                    .queues[0];
+                queue.order = Some(serde_json::from_value(json!(order)).expect("order"));
+                queue.starvation_threshold_ms = threshold;
+                match sized
+                    .validate()
+                    .expect_err("prefill sent.in_flight refuses order")
+                {
+                    SpecError::BadField {
+                        path,
+                        value,
+                        reason,
+                    } => {
+                        assert_eq!(path, "admissions.held.scheduler.queues[0].order");
+                        assert_eq!(value, order);
+                        assert!(
+                            reason.contains("supported with `prefill` `sent.in_flight`"),
+                            "{order} ({threshold:?}): {reason}"
+                        );
+                    }
+                    other => panic!("expected BadField for {order} ({threshold:?}), got {other:?}"),
+                }
+            }
         }
     }
 }

@@ -480,7 +480,7 @@ fn reading_an_interactions_request_through_the_entry_check() {
 fn reading_a_decisions_request_through_the_entry_check() {
     entry_check_allocations::<DecisionsRequest>(
         "decisions",
-        6,
+        5,
         r#"{"model":"m","input":"The food was delicious and the waiter was friendly.","questions":[{"type":"predicate","instructions":"Is this review positive?"}]}"#,
     )
     .expect("the body is accepted");
@@ -491,7 +491,7 @@ fn reading_a_decisions_request_through_the_entry_check() {
 fn reading_a_system_one_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::systemone::SystemOneRequest>(
         "systemone",
-        8,
+        7,
         r#"{"model":"m","state":"The connection failed again after the update.","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}"#,
     )
     .expect("the body is accepted");
@@ -635,7 +635,7 @@ fn reading_structured_requests_through_the_entry_check() {
     ));
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
-    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 30);
+    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
     assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 98);
 }
 
@@ -719,10 +719,18 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         validated::ValidatedJson,
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ExpectShape {
+        Refusal,
+        Message,
+        SimpleSlice,
+    }
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime of one thread");
-    let run = |family: &str, body: Bytes, expect_ok: bool| -> (usize, usize) {
+    let run = |family: &str, body: Bytes, expected: ExpectShape| -> (usize, usize) {
+        let expect_ok = expected != ExpectShape::Refusal;
         let posted = || {
             Request::builder()
                 .method("POST")
@@ -743,14 +751,23 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         let (outcome, calls, bytes) = calls_and_bytes_during(|| read(request));
         match outcome {
             Ok(ValidatedJson(req)) => {
-                assert!(expect_ok, "{family} should refuse");
                 let ResponseInput::Items(items) = &req.input else {
                     panic!("expected ResponseInput::Items");
                 };
-                assert!(matches!(
-                    items.as_slice(),
-                    [ResponseInputOutputItem::Message { content, .. }] if content.len() == 128
-                ));
+                match expected {
+                    ExpectShape::Message => assert!(matches!(
+                        items.as_slice(),
+                        [ResponseInputOutputItem::Message { content, .. }] if content.len() == 128
+                    )),
+                    ExpectShape::SimpleSlice => assert!(matches!(
+                        items.as_slice(),
+                        [ResponseInputOutputItem::SimpleInputMessage {
+                            content: openai_protocol::responses::StringOrContentParts::Array(parts),
+                            ..
+                        }] if parts.len() == 128 && parts.capacity() == 128
+                    )),
+                    ExpectShape::Refusal => panic!("{family} should refuse"),
+                }
             }
             Err(resp) => {
                 assert!(!expect_ok, "{family} should accept");
@@ -768,6 +785,16 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
     let seq_body = Bytes::from(format!(
         r#"{{"model":"m","input":[{{"type":"message","id":"msg_1","role":"assistant","content":[{seq_parts}]}}]}}"#
     ));
+    let slice_parts: String = (0..128)
+        .map(|i| match i {
+            0 => r#"["input_text","part 0 payload text"]"#.to_string(),
+            _ => format!(r#"{{"type":"input_text","text":"part {i} payload text"}}"#),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let slice_body = Bytes::from(format!(
+        r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{slice_parts}]}}]}}"#
+    ));
     let refusal_tail: String = (0..127)
         .map(|i| format!(r#"{{"type":"input_text","text":"t{i}"}}"#))
         .collect::<Vec<_>>()
@@ -776,9 +803,19 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"unknown_part","text":"hi"}},{refusal_tail}]}}]}}"#
     ));
 
-    let (seq_calls, seq_bytes) = run("responses-parts-seq-128", seq_body, true);
-    let (refusal_calls, refusal_bytes) = run("responses-parts-refusal-128", refusal_body, false);
+    let (seq_calls, seq_bytes) = run("responses-parts-seq-128", seq_body, ExpectShape::Message);
+    let (slice_calls, slice_bytes) = run(
+        "responses-parts-slice-128",
+        slice_body,
+        ExpectShape::SimpleSlice,
+    );
+    let (refusal_calls, refusal_bytes) = run(
+        "responses-parts-refusal-128",
+        refusal_body,
+        ExpectShape::Refusal,
+    );
     assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 532);
+    assert_entry_check_pin("responses-parts-slice-128", slice_calls, slice_bytes, 909);
     assert_entry_check_pin(
         "responses-parts-refusal-128",
         refusal_calls,
@@ -793,8 +830,16 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
     let second_bad = Bytes::from(format!(
         r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"input_text","text":"ok"}}{zeros}]}}]}}"#
     ));
-    let (_, first_bad_bytes) = run("responses-parts-first-refusal-100k", first_bad, false);
-    let (_, second_bad_bytes) = run("responses-parts-second-refusal-100k", second_bad, false);
+    let (_, first_bad_bytes) = run(
+        "responses-parts-first-refusal-100k",
+        first_bad,
+        ExpectShape::Refusal,
+    );
+    let (_, second_bad_bytes) = run(
+        "responses-parts-second-refusal-100k",
+        second_bad,
+        ExpectShape::Refusal,
+    );
     let extra = second_bad_bytes.saturating_sub(first_bad_bytes);
     assert!(
         extra <= 1024 * 1024 + 4096,
@@ -1207,5 +1252,94 @@ fn deserializing_media_arc_strings_skips_the_temporary_box() {
     assert_eq!(
         src_url_calls, 3,
         "tagged Content buffer + url + ArcInner, no temporary Box"
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn nested_tag_last_documents_and_tool_results_allocate_linearly() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use bytes::Bytes;
+    use openai_protocol::{messages::CountMessageTokensRequest, validated::ValidatedJson};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime of one thread");
+    let count_calls = |body: Bytes| -> usize {
+        let posted = || {
+            Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .expect("the request builds")
+        };
+        let read = |request: Request<Body>| {
+            runtime
+                .block_on(ValidatedJson::<CountMessageTokensRequest>::from_request(
+                    request,
+                    &(),
+                ))
+                .expect("nested count_tokens request parses")
+        };
+        let _ = read(posted());
+        let request = posted();
+        let (_, calls, _) = calls_and_bytes_during(|| read(request));
+        calls
+    };
+
+    let wrap_seq_doc = |depth: usize| -> Bytes {
+        let mut block = r#"{"type":"text","text":"leaf"}"#.to_string();
+        for _ in 0..depth {
+            block = format!(r#"{{"source":["content",[{block}]],"type":"document"}}"#);
+        }
+        Bytes::from(format!(
+            r#"{{"model":"claude-3-5-sonnet","messages":[{{"role":"user","content":[{block}]}}]}}"#
+        ))
+    };
+    let (seq_4, seq_8, seq_16) = (
+        count_calls(wrap_seq_doc(4)),
+        count_calls(wrap_seq_doc(8)),
+        count_calls(wrap_seq_doc(16)),
+    );
+    eprintln!("nested sequence DocumentSource calls: d4={seq_4}, d8={seq_8}, d16={seq_16}");
+    assert!(
+        seq_16.saturating_sub(seq_8) <= 2 * seq_8.saturating_sub(seq_4) + 8,
+        "sequence DocumentSource buffering must grow linearly (d4={seq_4}, d8={seq_8}, d16={seq_16})"
+    );
+
+    let wrap_alt_tr_doc = |depth: usize| -> Bytes {
+        let mut block = r#"{"type":"text","text":"leaf"}"#.to_string();
+        for _ in 0..depth {
+            block = format!(
+                r#"{{"type":"tool_result","tool_use_id":"t","content":[{{"type":"document","source":{{"content":[{block}],"type":"content"}}}}]}}"#
+            );
+        }
+        Bytes::from(format!(
+            r#"{{"model":"claude-3-5-sonnet","messages":[{{"role":"user","content":[{block}]}}]}}"#
+        ))
+    };
+    let (alt_4, alt_8, alt_16) = (
+        count_calls(wrap_alt_tr_doc(4)),
+        count_calls(wrap_alt_tr_doc(8)),
+        count_calls(wrap_alt_tr_doc(16)),
+    );
+    eprintln!("alternating tool_result/document calls: d4={alt_4}, d8={alt_8}, d16={alt_16}");
+    assert!(
+        alt_16.saturating_sub(alt_8) <= 2 * alt_8.saturating_sub(alt_4) + 8,
+        "alternating tool_result/document buffering must grow linearly (d4={alt_4}, d8={alt_8}, d16={alt_16})"
+    );
+
+    let multi_turn_tag_first = Bytes::from_static(
+        br#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":[{"type":"text","text":"t1"}]},{"role":"assistant","content":[{"type":"text","text":"t2"}]},{"role":"user","content":[{"type":"text","text":"t3"}]},{"role":"assistant","content":[{"type":"text","text":"t4"}]}]}"#,
+    );
+    let multi_turn_tag_last = Bytes::from_static(
+        br#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":[{"text":"t1","type":"text"}]},{"role":"assistant","content":[{"text":"t2","type":"text"}]},{"role":"user","content":[{"text":"t3","type":"text"}]},{"role":"assistant","content":[{"text":"t4","type":"text"}]}]}"#,
+    );
+    let first_calls = count_calls(multi_turn_tag_first);
+    let last_calls = count_calls(multi_turn_tag_last);
+    eprintln!("multi-turn short Messages calls: tag_first={first_calls}, tag_last={last_calls}");
+    assert_eq!(
+        last_calls, first_calls,
+        "short type-last Messages blocks must stay in inline slots without heap scratch allocations"
     );
 }

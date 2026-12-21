@@ -525,22 +525,10 @@ impl CacheAwarePolicy {
     ) -> (Cow<'a, [u32]>, usize) {
         let page_size = self.config.block_size.max(1);
         if info.role == WorkerRole::Prefill {
-            if let Ok(Some(marked)) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
-                let mut marked = tokens.to_vec();
-                for (offset, marker) in prefix.iter() {
-                    marked
-                        .get_mut(*offset..*offset + marker.len())?
-                        .copy_from_slice(marker);
-                }
-                Some(marked)
+            if let Ok(Some((marked, marker_len))) = PREFILL_IMAGE_PREFIX.try_with(|prefix| {
+                keyed_prefill_tokens(info.cache_namespace, tokens, prefix, page_size)
             }) {
-                return match info.cache_namespace {
-                    Some(namespace) => (
-                        Cow::Owned(namespace.prefixed_tokens(&marked, page_size)),
-                        CacheNamespace::token_marker_len(page_size),
-                    ),
-                    None => (Cow::Owned(marked), 0),
-                };
+                return (Cow::Owned(marked), marker_len);
             }
         }
         CacheNamespace::keyed_tokens(info.cache_namespace, tokens, page_size)
@@ -1273,6 +1261,31 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
 }
 
 pub(crate) type PrefillImagePrefix = Arc<[(usize, [u32; 4])]>;
+
+pub(crate) fn keyed_prefill_tokens(
+    namespace: Option<CacheNamespace>,
+    tokens: &[u32],
+    prefix: &PrefillImagePrefix,
+    page_size: usize,
+) -> Option<(Vec<u32>, usize)> {
+    if prefix.is_empty() {
+        return None;
+    }
+    for (offset, marker) in prefix.iter() {
+        tokens.get(*offset..offset.checked_add(marker.len())?)?;
+    }
+    let (mut keyed, marker_len) = match namespace {
+        Some(namespace) => (
+            namespace.prefixed_tokens(tokens, page_size),
+            CacheNamespace::token_marker_len(page_size),
+        ),
+        None => (tokens.to_vec(), 0),
+    };
+    for (offset, marker) in prefix.iter() {
+        keyed[marker_len + *offset..marker_len + *offset + marker.len()].copy_from_slice(marker);
+    }
+    Some((keyed, marker_len))
+}
 
 tokio::task_local! {
     static PREFILL_IMAGE_PREFIX: PrefillImagePrefix;

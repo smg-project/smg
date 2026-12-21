@@ -41,6 +41,7 @@ use openai_protocol::{
 };
 use reqwest::multipart::{Form, Part};
 use smg_external_router::worker::ExternalWorker;
+use smg_grand_central::engine::RefusalBlock;
 #[cfg(feature = "gateway-api")]
 use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
@@ -1144,10 +1145,14 @@ impl Router {
         } else {
             model_id
         };
-        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+        let shed = miss.is_shed();
+        let miss = match (scope, pool.as_slice()) {
+            (Some(_), []) => placement::SingleMiss::UNSAID,
+            _ => miss,
+        };
         let shedding = self.worker_registry.overload_shed_enabled();
         let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
-            MissVerdict::AllOverloaded => return SelectionRefusal::AllOverloaded,
+            MissVerdict::AllOverloaded(block) => return SelectionRefusal::AllOverloaded(block),
             MissVerdict::Other(failure) => failure,
         };
         let answer = placement_response(model_id, scope, failure);
@@ -1168,9 +1173,11 @@ impl Router {
             SelectionRefusal::Ready(response) | SelectionRefusal::OfModel(response) => {
                 self.report_refusal(function, model, response)
             }
-            SelectionRefusal::AllOverloaded => {
-                self.report_refusal(function, model, overload::selection_shed(model))
-            }
+            SelectionRefusal::AllOverloaded(block) => self.report_refusal(
+                function,
+                model,
+                overload::selection_shed_with(model, block.as_ref()),
+            ),
         }
     }
 
@@ -1189,6 +1196,7 @@ impl Router {
                     rid_key: view.rid_key,
                     rid: view.request.rid(),
                     cache_namespace: view.cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter,
                     tried: &tried,
                     hold: None,
@@ -1821,7 +1829,7 @@ impl Router {
                         )),
                     ));
                 }
-            } else if pool_workers.is_empty() {
+            } else if pool_workers.is_empty() && hold.is_none_or(|h| h.stated().is_none()) {
                 return Err(self.no_transcription_pool(model_id));
             }
             Self::with_transcription_inputs(attempt, |inputs| {
@@ -1871,6 +1879,7 @@ impl Router {
                 rid_key: routing.rid_key.as_deref(),
                 rid: attempt.body.rid(),
                 cache_namespace: routing.cache_namespace,
+                prefill_image_prefix: None,
                 candidate_filter,
                 tried: &tried,
                 hold: None,
@@ -2661,8 +2670,8 @@ const STREAMED_SITE: &str = "Router::route_streaming_request";
 
 enum SelectionRefusal {
     Ready(Response),
-    /// Building the 503 counts a shed, so it waits until the body's model is known.
-    AllOverloaded,
+    /// Building the overload response counts a shed, so it waits until the body's model is known.
+    AllOverloaded(Option<RefusalBlock>),
     OfModel(Response),
 }
 
@@ -3260,7 +3269,7 @@ impl Router {
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                     break selected.map_err(|miss| {
-                        let shed = matches!(miss, placement::SingleMiss::Shed(_));
+                        let shed = miss.is_shed();
                         (waited || shed || miss.is_typed())
                             .then(|| self.selection_refusal(served, served, scope, miss))
                     });

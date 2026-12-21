@@ -514,11 +514,11 @@ At the scheduler's cap of tickets the next request is shed under `admission`.
 A request's priority picks its queue in `scheduler.queues` and plays no part in the order within it.
 Each queue's `size` and `timeout_ms` set its cap and longest wait.
 A queue at its `size` sheds the same way, while the other queues still take tickets.
-A queue's `reserved_share` keeps that share of each worker's ceiling free of the bands under the queue.
-For such a band a worker is overloaded at the band's own mark, while a request of the queue's bands is still placed.
+A queue's `limit_percent` is the percent of each worker's ceiling under which a request of its bands passes.
+What the queue leaves over that part stays free for the bands above, and no queue states more than the queue above it.
 
 A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band.
-No reserve holds such a ticket back: it is judged by each worker's whole ceiling.
+Such a ticket is judged by each worker's whole ceiling, whatever its queue's `limit_percent`.
 
 A queue that ages may also state `order`.
 Under `first-fit` the earliest ticket in the queue that fits one worker's remaining capacity goes where the queue's first one does not.
@@ -595,7 +595,7 @@ admissions:                          # at most 16
         - priority:                  # one whole number; unset = the top queue, one at most
           size:                      # required; the most tickets of the queue's bands
           timeout_ms:                # required; the longest that a ticket of the queue waits
-          reserved_share: 0          # the share of each worker's ceiling that the bands under the queue leave free
+          limit_percent: 100         # the percent of each worker's ceiling the queue's bands may fill
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
           can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
@@ -651,7 +651,7 @@ A scheduler holds requests for the limits that count sends.
 | `queues` | From 1 to 8 queues in any list order. The queue with the higher priority goes first. | Required |
 | `refusal` | The answer to a request that a full queue refuses or whose wait ran out: a `status`, and `headers` added as written. | Status 429, no header |
 
-A `refusal` block states how its place's refusal is answered, in a rate limit and in a scheduler alike:
+A `refusal` block states how its place's refusal is answered, in a rate limit, a scheduler, and the `has-capacity` filter alike:
 
 ```text
 refusal:
@@ -664,15 +664,16 @@ For a rate limit, the SMG gateway uses the block for the first amount that could
 A full queue uses the scheduler's block.
 The gateway keeps that block with the ticket in case the wait times out.
 A request put back after preemption has no block for its second wait.
+An overload refusal under `has-capacity` uses the refusing profile's block.
 
-The status defaults to 429 even when the block adds headers.
+The status defaults to 429 in a rate limit or scheduler and to 503 in `has-capacity`, even when the block adds headers.
 The status sets the JSON error type and leaves the code, message and retry hint unchanged.
-On bound admissions the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
-A controller rejects a spec that sets a block on a bound admission.
+On bound admissions and reached profiles the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
+A controller rejects a spec that sets a block on a bound admission or reached profile.
 
 The gateway declares support with [`StageRegistry::answering_refusal_blocks`](extending.md#what-a-host-says-on-its-catalog).
 It lends each placement an empty cell in `PlaceRequest::refusal_block_kept` and reads the block with `PlaceRequest::refusal_block`.
-For hosts without this support, the validator rejects the spec at the first block in a bound admission.
+For hosts without this support, the validator rejects the spec at the first block in a bound admission or reached profile.
 [The field reference](spec-field-reference.md#refusal) lists the block's bounds.
 
 A queue states what the scheduler keeps for the priorities it holds:
@@ -682,7 +683,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 | `priority` | The queue's priority, a signed 32-bit integer. The reader refuses a range here. | Unset: the top queue, holding every priority above the others (one queue at most) |
 | `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
-| `reserved_share` | The share of each worker's ceiling that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
+| `limit_percent` | The percent of each worker's ceiling under which those bands' requests pass, but for a starved ticket: a whole number, 1 to 100, at most that of the queue above. | `100` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower queue out. `true` only over a queue that writes a `preemptible` other than `never`. | `false` |
@@ -694,9 +695,9 @@ A queue states what the scheduler keeps for the priorities it holds:
 - A load limit of the `single` role takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
 
-- A load limit of the `prefill` or `decode` role takes the name in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
-  In the `decode` role it reads whole tokens: a decode worker prefills nothing.
-  Any other refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
+- A `prefill` or `decode` load limit also takes it when `pd-pair` and `epd` bindings alone name the admission, locally or at a controller.
+  In `decode` it reads whole tokens.
+  Any other role refuses it: [A request's size](admission.md#a-requests-size).
 
 - A spec whose load limit reads that name at a depth of 256 blocks or fewer gets one warning at its start, as a match by the estimate does.
 
@@ -741,14 +742,16 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under a controller a queue's `size` is the fleet's, as the scheduler's cap is.
   Where its controller gives no answer, a gateway bounds its own tickets by each queue's `size` too.
 
-- An example of a reserve: a worker's ceiling is 10, and the queue above a band reserves a share of 0.2.
-  For that band the worker is overloaded from a load of 8 on, and the last 2 stay free for the bands above.
+- An example of `limit_percent`: a worker's ceiling is 10, and the lower queue writes `limit_percent: 80`.
+  For that queue's bands the worker is overloaded from a load of 8 on, and the last 2 stay free for the bands above.
 
-- A band's mark on a worker is the worker's ceiling, less the `reserved_share` of every queue above the band.
-  A worker is overloaded for a band at that mark, and has capacity again at `reopen_at_percent` percent of it.
+- A band's mark on a worker is its queue's `limit_percent` of the worker's ceiling.
+  A worker is overloaded for a band at that mark, and reopens at `reopen_at_percent` percent of it.
+  Under `count-only` a request with no worker under its mark is placed and counted `would-hold`.
 
-- The `reserved_share` of a scheduler's queues sum under 1, so the lowest band keeps a part of every worker's ceiling.
-  Under `count-only` a request that finds no worker with capacity for its band is placed and counted `would-hold`.
+- No queue states a higher `limit_percent` than the queue above it: the same percent is taken.
+  A queue that leaves the word out states 100, so it is refused under a queue that states less.
+  The highest queue may state less than 100, and so may a scheduler's one queue.
 
 - An idle worker has capacity for every band.
   A request may pass on arrival even when its size exceeds its band's mark.
@@ -769,7 +772,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
 - A starved ticket uses each worker's whole ceiling.
-  It skips both the `reserved_share` of higher queues and the size check of `first-fit` or `best-fit`.
+  It skips both its queue's `limit_percent` and the size check of `first-fit` or `best-fit`.
 
 - A queue that states no threshold does not age.
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.
@@ -1290,7 +1293,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
 Only a host whose engine takes the estimate takes the field.
 The engine's placing calls take it, and their sum says so: `StageRegistry::asking_by_placing_calls`.
 An SMG gateway says that sum.
-The standalone controller takes the estimate too, of a `single` request alone.
+The standalone controller takes the estimate too, on a binding of any plan.
 Every other host refuses the field as not in this build.
 
 In a host's own process the field stands on a binding of any plan: `single`, `pd-pair` or `epd`.
@@ -1298,12 +1301,11 @@ In a host's own process the field stands on a binding of any plan: `single`, `pd
 There the field stands beside `override: allowed`.
 A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
 
-Under the standalone controller the field stands on a `single` binding alone.
+Under the standalone controller the field stands on `single`, `pd-pair` and `epd` bindings.
 No frame carries an estimate, so the controller takes one where it decides the frame.
-It reads the frame's block hashes in its own index of cache events, over its own list of the model's workers.
+It reads the frame's block hashes in its cache-event index over the model's workers (for pairs and `epd`, the prefill list).
 
-- The controller refuses the field on a `pd-pair` and on an `epd` binding, by the field's path.
-  No frame of a pair or of an encode request is estimated.
+- A pair's decode that is decided after its prefill takes no new estimate: it reuses the estimate stored from the pair's first call.
 
 - A frame is made where no estimate is taken.
   Its key, its places on a hash ring and the profile it names are read off the binding that its whole prompt finds.
@@ -1582,7 +1584,7 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 A binding under `pd-pair` or under `epd` can state any request field.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
 As under `single`, a tenant match needs a host that states tenants, and a priority match works under every catalog.
-`match.uncached_tokens` on such a binding needs a host whose engine takes a pair's estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
+`match.uncached_tokens` on such a binding needs a host whose engine takes an estimate, including the standalone service: [its rules](#the-estimated-uncached-tokens).
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -3176,7 +3178,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | Field | What is refused | Its shape |
 |---|---|---|
 | `match.tenant` | Any value, under a host that states no tenant. | An id listed in `tenants`. |
-| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate, and on a `pd-pair` or an `epd` binding under the standalone controller. | `min` and `max`. |
+| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate. | `min` and `max`. |
 | `labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Ids listed in `tenants`, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
@@ -3185,7 +3187,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. | A larger amount, or `count-only`. |
-| `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
+| `admissions.NAME.rate_limits[N].refusal`, `admissions.NAME.scheduler.refusal`, and `profiles.NAME.filter[N].has-capacity.refusal` | A block in an admission or profile that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
 | `tenants` | A `priority` or a `max_priority`: under a named id where the host states no tenant, and under any id in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 

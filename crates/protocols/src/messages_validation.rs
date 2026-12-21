@@ -29,8 +29,27 @@ pub(crate) fn validate(req: &CreateMessageRequest) -> Result<(), ValidationError
     if req.temperature.is_some() || req.top_p.is_some() || req.top_k.is_some() {
         validate_sampling(req)?;
     }
-    validate_message_contents(&req.messages)?;
-    validate_thread(req)?;
+    if matches!(req.thread, Some(MessageThread::Continue { .. })) {
+        validate_message_contents::<false>(&req.messages)?;
+        validate_thread_continue_fields(req)?;
+    } else {
+        match req.messages.as_slice() {
+            [only] if only.role == Role::User => {
+                if let InputContent::String(text) = &only.content {
+                    if is_blank(text) {
+                        return Err(empty_content_error(0, &Role::User));
+                    }
+                } else if let Some(start) = validate_message_contents::<true>(&req.messages)? {
+                    validate_tool_pairing(&req.messages, start, req.messages.len())?;
+                }
+            }
+            messages => {
+                if let Some(start) = validate_message_contents::<true>(messages)? {
+                    validate_tool_pairing(messages, start, messages.len())?;
+                }
+            }
+        }
+    }
     if let Some(sequences) = req.stop_sequences.as_deref() {
         if !sequences.is_empty() {
             validate_stop_sequences(sequences)?;
@@ -125,13 +144,6 @@ fn validate_sampling(req: &CreateMessageRequest) -> Result<(), ValidationError> 
 
 /// A `continue` request's tool pairing is judged on the conversation the gateway rebuilds, where an
 /// opening `tool_result` answers the stored answer's `tool_use`.
-fn validate_thread(req: &CreateMessageRequest) -> Result<(), ValidationError> {
-    if !matches!(req.thread, Some(MessageThread::Continue { .. })) {
-        return validate_tool_pairing(&req.messages);
-    }
-    validate_thread_continue_fields(req)
-}
-
 #[cold]
 #[inline(never)]
 fn validate_thread_continue_fields(req: &CreateMessageRequest) -> Result<(), ValidationError> {
@@ -246,13 +258,80 @@ fn prefill_trailing_whitespace_error() -> ValidationError {
     )
 }
 
-fn validate_message_contents(messages: &[InputMessage]) -> Result<(), ValidationError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairPhase {
+    Start,
+    Assistant,
+    AssistantMany,
+    UserUnanswered,
+    UserDone,
+    UserMany,
+}
+
+#[inline(never)]
+fn check_many_turn_pair(messages: &[InputMessage], start: usize, end: usize) -> bool {
+    validate_tool_pairing(messages, start, end).is_ok()
+}
+
+#[inline(never)]
+fn validate_message_contents<const CHECK_PAIRING: bool>(
+    messages: &[InputMessage],
+) -> Result<Option<usize>, ValidationError> {
     let last = messages.len().saturating_sub(1);
+    let mut phase = PairPhase::Start;
+    let mut turn_start = 0usize;
+    let mut pending_id: Option<&str> = None;
+    let mut slow_start = usize::MAX;
+
     for (index, message) in messages.iter().enumerate() {
         if message.role == Role::System {
             continue;
         }
-        let final_assistant = index == last && message.role == Role::Assistant;
+        let is_assistant = message.role == Role::Assistant;
+        if CHECK_PAIRING && slow_start == usize::MAX {
+            if is_assistant {
+                match phase {
+                    PairPhase::Start | PairPhase::UserDone => {
+                        phase = PairPhase::Assistant;
+                        turn_start = index;
+                        pending_id = None;
+                    }
+                    PairPhase::UserUnanswered => {
+                        if pending_id.is_some() {
+                            slow_start = turn_start;
+                        } else {
+                            phase = PairPhase::Assistant;
+                            turn_start = index;
+                        }
+                    }
+                    PairPhase::UserMany => {
+                        if check_many_turn_pair(messages, turn_start, index) {
+                            phase = PairPhase::Assistant;
+                            turn_start = index;
+                            pending_id = None;
+                        } else {
+                            slow_start = turn_start;
+                        }
+                    }
+                    PairPhase::Assistant | PairPhase::AssistantMany => {}
+                }
+            } else {
+                match phase {
+                    PairPhase::Start => {
+                        phase = PairPhase::UserUnanswered;
+                        turn_start = index;
+                    }
+                    PairPhase::Assistant => {
+                        phase = PairPhase::UserUnanswered;
+                    }
+                    PairPhase::AssistantMany => {
+                        phase = PairPhase::UserMany;
+                    }
+                    PairPhase::UserUnanswered | PairPhase::UserDone | PairPhase::UserMany => {}
+                }
+            }
+        }
+        let final_assistant = index == last && is_assistant;
         match &message.content {
             InputContent::String(text) => {
                 if is_blank(text) && !final_assistant {
@@ -277,10 +356,35 @@ fn validate_message_contents(messages: &[InputMessage]) -> Result<(), Validation
                         InputContentBlock::Text(text) if is_blank(&text.text) => {
                             return Err(empty_text_block_error(index));
                         }
-                        InputContentBlock::ToolUse(tool_use)
-                            if first_bad_tool_use.is_none() && !tool_use.input.is_object() =>
+                        InputContentBlock::ToolUse(tool_use) => {
+                            if first_bad_tool_use.is_none() && !tool_use.input.is_object() {
+                                first_bad_tool_use = Some((position, tool_use));
+                            }
+                            if CHECK_PAIRING
+                                && phase == PairPhase::Assistant
+                                && slow_start == usize::MAX
+                            {
+                                let id = tool_use.id.as_str();
+                                match pending_id {
+                                    None => pending_id = Some(id),
+                                    Some(first) if first == id => {}
+                                    Some(_) => phase = PairPhase::AssistantMany,
+                                }
+                            }
+                        }
+                        InputContentBlock::ToolResult(result)
+                            if CHECK_PAIRING
+                                && !is_assistant
+                                && phase != PairPhase::UserMany
+                                && slow_start == usize::MAX =>
                         {
-                            first_bad_tool_use = Some((position, tool_use));
+                            if phase == PairPhase::UserUnanswered
+                                && pending_id == Some(result.tool_use_id.as_str())
+                            {
+                                phase = PairPhase::UserDone;
+                            } else {
+                                slow_start = turn_start;
+                            }
                         }
                         _ => {}
                     }
@@ -300,7 +404,16 @@ fn validate_message_contents(messages: &[InputMessage]) -> Result<(), Validation
             }
         }
     }
-    Ok(())
+    if CHECK_PAIRING && slow_start == usize::MAX {
+        match phase {
+            PairPhase::AssistantMany | PairPhase::UserMany => slow_start = turn_start,
+            PairPhase::Assistant | PairPhase::UserUnanswered if pending_id.is_some() => {
+                slow_start = turn_start;
+            }
+            _ => {}
+        }
+    }
+    Ok((slow_start != usize::MAX).then_some(slow_start))
 }
 
 /// Non-system message roles that form conversation turns.
@@ -447,6 +560,34 @@ impl<'a> PendingToolUses<'a> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn unexpected_tool_use_id_error(index: usize, position: usize, id: &str) -> ValidationError {
+    invalid(
+        "unexpected_tool_use_id",
+        format!(
+            "messages.{index}.content.{position}: unexpected `tool_use_id` \
+             found in `tool_result` blocks: {id}. Each `tool_result` block \
+             must have a corresponding `tool_use` block in the previous \
+             message."
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn duplicate_tool_result_error(index: usize, position: usize, id: &str) -> ValidationError {
+    invalid(
+        "duplicate_tool_result",
+        format!(
+            "messages.{index}.content.{position}: `tool_result` blocks must \
+             each answer a different `tool_use_id`: {id} is answered twice."
+        ),
+    )
+}
+
+#[cold]
+#[inline(never)]
 fn unanswered_tool_uses<'a>(at: usize, ids: impl IntoIterator<Item = &'a str>) -> ValidationError {
     let mut joined = String::new();
     for (index, id) in ids.into_iter().enumerate() {
@@ -465,10 +606,16 @@ fn unanswered_tool_uses<'a>(at: usize, ids: impl IntoIterator<Item = &'a str>) -
     )
 }
 
-fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationError> {
+#[inline(never)]
+fn validate_tool_pairing(
+    messages: &[InputMessage],
+    start_pos: usize,
+    end_pos: usize,
+) -> Result<(), ValidationError> {
+    let slice = messages.get(..end_pos).unwrap_or(messages);
     let mut pending_turn: Option<(usize, &[InputMessage])> = None;
-    let mut pos = 0;
-    while let Some((role, start, turn)) = next_turn(messages, pos) {
+    let mut pos = start_pos;
+    while let Some((role, start, turn)) = next_turn(slice, pos) {
         pos = start + turn.len();
         match role {
             TurnRole::Assistant => {
@@ -496,24 +643,10 @@ fn validate_tool_pairing(messages: &[InputMessage]) -> Result<(), ValidationErro
                         count_pending_ids_read(1);
                         match pending.mark_answered(id) {
                             AnswerStatus::Unexpected => {
-                                return Err(invalid(
-                                    "unexpected_tool_use_id",
-                                    format!(
-                                        "messages.{index}.content.{position}: unexpected `tool_use_id` \
-                                         found in `tool_result` blocks: {id}. Each `tool_result` block \
-                                         must have a corresponding `tool_use` block in the previous \
-                                         message."
-                                    ),
-                                ));
+                                return Err(unexpected_tool_use_id_error(index, position, id));
                             }
                             AnswerStatus::Duplicate => {
-                                return Err(invalid(
-                                    "duplicate_tool_result",
-                                    format!(
-                                        "messages.{index}.content.{position}: `tool_result` blocks must \
-                                         each answer a different `tool_use_id`: {id} is answered twice."
-                                    ),
-                                ));
+                                return Err(duplicate_tool_result_error(index, position, id));
                             }
                             AnswerStatus::Answered => {}
                         }
@@ -1541,5 +1674,76 @@ mod tests {
         let mut ten_dup: Vec<Value> = (0..10).map(|i| tool(&format!("tool_{i}"))).collect();
         ten_dup[9] = tool("tool_3");
         assert!(rejection(json!({"tools": ten_dup})).contains("Tool names must be unique."));
+    }
+
+    #[test]
+    fn single_pass_pairing_preserves_precedence_turn_starts_and_multi_turn_tools() {
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": [tool_result("toolu_orphan")]},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "hi"}
+        ]}))
+        .contains("messages.1: assistant messages must have non-empty content"));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "thinking"},
+            {"role": "system", "content": "stay brief"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": "never mind"}
+        ]}))
+        .contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a."));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": "no result"},
+            {"role": "assistant", "content": []}
+        ]}))
+        .contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a."));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "system", "content": "trailing"}
+        ]}))
+        .contains("messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_a, toolu_b."));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a")]},
+            {"role": "user", "content": [tool_result("toolu_a")]}
+        ]}))
+        .contains("messages.3.content.0: `tool_result` blocks must each answer a different `tool_use_id`: toolu_a is answered twice."));
+
+        accepted(json!({"messages": [
+            {"role": "user", "content": "turn 0"},
+            {"role": "assistant", "content": [tool_use("t1"), tool_use("t2")]},
+            {"role": "user", "content": [tool_result("t2"), tool_result("t1")]},
+            {"role": "assistant", "content": [tool_use("t3")]},
+            {"role": "user", "content": [tool_result("t3")]},
+            {"role": "assistant", "content": [tool_use("t4"), tool_use("t5"), tool_use("t6")]},
+            {"role": "user", "content": [tool_result("t6"), tool_result("t4"), tool_result("t5")]},
+            {"role": "assistant", "content": "all done"}
+        ]}));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("t1"), tool_use("t2")]},
+            {"role": "user", "content": [tool_result("t1")]},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "next"}
+        ]}))
+        .contains("messages.3: assistant messages must have non-empty content"));
+
+        assert!(rejection(json!({"messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [tool_use("t1"), tool_use("t2")]},
+            {"role": "user", "content": [tool_result("t2"), tool_result("t1")]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": [tool_result("orphan")]}
+        ]}))
+        .contains("messages.4.content.0: unexpected `tool_use_id`"));
     }
 }

@@ -1389,24 +1389,74 @@ impl Engine {
     }
 }
 
+const MAX_SCHEDULE_LAG: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassWait {
+    SleepUntil(tokio::time::Instant),
+    Yield,
+}
+
+#[derive(Debug, Default)]
+struct PassSchedule {
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl PassSchedule {
+    fn reset(&mut self) {
+        self.deadline = None;
+    }
+
+    fn arm(&mut self, now: tokio::time::Instant) {
+        match self.deadline {
+            Some(prev) if now.saturating_duration_since(prev) <= MAX_SCHEDULE_LAG => {}
+            _ => self.deadline = Some(now),
+        }
+    }
+
+    fn next(&mut self, now: tokio::time::Instant, duration: Duration) -> PassWait {
+        let base = self.deadline.unwrap_or(now);
+        let target = base + duration;
+        if now < target {
+            self.deadline = Some(target);
+            return PassWait::SleepUntil(target);
+        }
+        let lag = now.saturating_duration_since(target);
+        let limit = duration.min(MAX_SCHEDULE_LAG);
+        self.deadline = Some(if lag > limit { now } else { target });
+        PassWait::Yield
+    }
+}
+
 async fn run(
     params: EngineParams,
     mut rx: mpsc::UnboundedReceiver<EngineMsg>,
     shared: Arc<EngineShared>,
 ) {
     let mut state = SchedulerState::new();
+    let mut schedule = PassSchedule::default();
     loop {
         if state.is_idle() {
             shared.publish(&state, state.snapshot(&params));
-            match rx.recv().await {
-                Some(msg) => handle_msg(&mut state, &shared, &params, msg),
-                None => return, // all handles dropped
-            }
+            let msg = match rx.try_recv() {
+                Ok(msg) => msg,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    schedule.reset();
+                    match rx.recv().await {
+                        Some(msg) => msg,
+                        None => return, // all handles dropped
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => return,
+            };
+            schedule.arm(tokio::time::Instant::now());
+            handle_msg(&mut state, &shared, &params, msg);
         }
         while let Ok(msg) = rx.try_recv() {
             handle_msg(&mut state, &shared, &params, msg);
         }
         while shared.faults.paused.load(Ordering::Relaxed) {
+            schedule.reset();
             tokio::select! {
                 () = shared.resume.notified() => {}
                 msg = rx.recv() => match msg {
@@ -1418,12 +1468,23 @@ async fn run(
 
         let cold_shape_ms = shared.faults.cold_shape_ms.load(Ordering::Relaxed);
         if let Some(hold) = state.cold_shape_hold(cold_shape_ms) {
+            schedule.reset();
             tokio::time::sleep(hold).await;
         }
 
-        let step = state.step(&params);
+        schedule.arm(tokio::time::Instant::now());
+        let mut step = state.step_pass(&params);
         if step.duration > Duration::ZERO {
-            tokio::time::sleep(step.duration).await;
+            match schedule.next(tokio::time::Instant::now(), step.duration) {
+                PassWait::SleepUntil(at) => tokio::time::sleep_until(at).await,
+                // Always yield when behind so a saturated loop never starves the runtime.
+                PassWait::Yield => tokio::task::yield_now().await,
+            }
+        } else {
+            if state.is_idle() {
+                schedule.reset();
+            }
+            tokio::task::yield_now().await;
         }
         // The pass's blocks reach the shared tier before its tokens reach the
         // streams, so nothing a finished stream sets off can miss them.
@@ -1491,6 +1552,10 @@ async fn run(
                 place: Place::InTurn,
             };
             release(&shared, item, release_at);
+        }
+        if let Some(sample) = step.prefill_sample {
+            let rate = state.record_prefill_sample(Instant::now(), sample);
+            step.snapshot.prefill_throughput = Some(rate);
         }
         shared.note_output();
         shared.in_flight.store(state.in_flight(), Ordering::Relaxed);
@@ -1867,6 +1932,7 @@ struct Step {
     cleared: bool,
     admitted: Vec<Admitted>,
     restored_tokens: u32,
+    prefill_sample: Option<f64>,
 }
 
 struct Completed {
@@ -2098,7 +2164,30 @@ impl SchedulerState {
         }
     }
 
+    /// `end` is the pass's real end: a pass longer than the ttl would otherwise expire as it
+    /// ended, and the previous sample is judged at that same end.
+    fn record_prefill_sample(&mut self, end: Instant, sample: f64) -> f64 {
+        let rate = match self.prefill_tp {
+            Some((at, prev)) if end.saturating_duration_since(at) <= PREFILL_RATE_TTL => {
+                ewma(prev, sample, 0.3)
+            }
+            _ => sample,
+        };
+        self.prefill_tp = Some((end, rate));
+        rate
+    }
+
+    #[cfg(test)]
     fn step(&mut self, p: &EngineParams) -> Step {
+        let mut step = self.step_pass(p);
+        if let Some(sample) = step.prefill_sample {
+            let rate = self.record_prefill_sample(Instant::now() + step.duration, sample);
+            step.snapshot.prefill_throughput = Some(rate);
+        }
+        step
+    }
+
+    fn step_pass(&mut self, p: &EngineParams) -> Step {
         let mut kv: Vec<common::KvCacheEvent> = Vec::new();
         let mut spans: Vec<(usize, Vec<u32>)> = Vec::new();
         let mut inserted: Vec<u64> = Vec::new();
@@ -2413,19 +2502,8 @@ impl SchedulerState {
             0.0
         };
         self.gen_tp_ewma = ewma(self.gen_tp_ewma, throughput_sample, 0.3);
-        // The sample is stamped at the pass's end, since a pass longer than the ttl would otherwise
-        // expire as it ended; the previous sample is judged at that same end.
-        if prefill_tokens > 0 && prefill_ms > 0.0 {
-            let sample = f64::from(prefill_tokens) / (prefill_ms / 1000.0);
-            let end = Instant::now() + duration;
-            let rate = match self.prefill_tp {
-                Some((at, prev)) if end.saturating_duration_since(at) <= PREFILL_RATE_TTL => {
-                    ewma(prev, sample, 0.3)
-                }
-                _ => sample,
-            };
-            self.prefill_tp = Some((end, rate));
-        }
+        let prefill_sample = (prefill_tokens > 0 && prefill_ms > 0.0)
+            .then(|| f64::from(prefill_tokens) / (prefill_ms / 1000.0));
 
         let batch = if kv.is_empty() {
             None
@@ -2461,6 +2539,7 @@ impl SchedulerState {
             cleared,
             admitted,
             restored_tokens,
+            prefill_sample,
         }
     }
 
@@ -6260,6 +6339,405 @@ mod tests {
         drain(&mut rx).await;
         engine.fault_cold_shape_ms(0);
         assert_eq!(engine.fault_status().cold_shape_ms, 0);
+    }
+
+    #[test]
+    fn pass_schedule_advances_deadlines_bounds_lag_and_restarts() {
+        let t0 = tokio::time::Instant::from_std(Instant::now());
+        let (ms, us, ns) = (
+            Duration::from_millis,
+            Duration::from_micros,
+            Duration::from_nanos,
+        );
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(10)), PassWait::SleepUntil(t0 + ms(10)));
+        assert_eq!(
+            s.next(t0 + ms(10), ms(6)),
+            PassWait::SleepUntil(t0 + ms(16))
+        );
+        assert_eq!(
+            s.next(t0 + ms(16), ms(6)),
+            PassWait::SleepUntil(t0 + ms(22))
+        );
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(
+            s.next(t0 + ms(2), ms(10)),
+            PassWait::SleepUntil(t0 + ms(10))
+        );
+        s.arm(t0 + ms(12));
+        assert_eq!(
+            s.next(t0 + ms(12), ms(6)),
+            PassWait::SleepUntil(t0 + ms(16))
+        );
+        s.arm(t0 + ms(21) + us(999));
+        assert_eq!(
+            s.next(t0 + ms(21) + us(999), ms(6)),
+            PassWait::SleepUntil(t0 + ms(22))
+        );
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0 + ms(6), ms(6)), PassWait::Yield);
+        assert_eq!(s.next(t0 + ms(7), ms(6)), PassWait::SleepUntil(t0 + ms(12)));
+        s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0 + ms(12), ms(6)), PassWait::Yield);
+        assert_eq!(
+            s.next(t0 + ms(12), ms(10)),
+            PassWait::SleepUntil(t0 + ms(16))
+        );
+        s = PassSchedule::default();
+        s.arm(t0);
+        let over = t0 + ms(12) + ns(1);
+        assert_eq!(s.next(over, ms(6)), PassWait::Yield);
+        assert_eq!(s.next(over, ms(6)), PassWait::SleepUntil(over + ms(6)));
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(10)), PassWait::SleepUntil(t0 + ms(10)));
+        let at_arm_cap = t0 + ms(10) + MAX_SCHEDULE_LAG;
+        s.arm(at_arm_cap);
+        assert_eq!(
+            s.next(at_arm_cap, ms(600)),
+            PassWait::SleepUntil(t0 + ms(610))
+        );
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(10)), PassWait::SleepUntil(t0 + ms(10)));
+        let past_arm_cap = at_arm_cap + ns(1);
+        s.arm(past_arm_cap);
+        assert_eq!(
+            s.next(past_arm_cap, ms(600)),
+            PassWait::SleepUntil(past_arm_cap + ms(600))
+        );
+
+        let at_cap = t0 + ms(200) + MAX_SCHEDULE_LAG;
+        let over_cap = at_cap + ns(1);
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(at_cap, ms(200)), PassWait::Yield);
+        assert_eq!(s.next(at_cap, ms(200)), PassWait::SleepUntil(t0 + ms(400)));
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(over_cap, ms(200)), PassWait::Yield);
+        assert_eq!(
+            s.next(over_cap, ms(6)),
+            PassWait::SleepUntil(over_cap + ms(6))
+        );
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(200)), PassWait::SleepUntil(t0 + ms(200)));
+        s.arm(over_cap);
+        assert_eq!(
+            s.next(over_cap, ms(2_000)),
+            PassWait::SleepUntil(over_cap + ms(2_000))
+        );
+
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, ms(10)), PassWait::SleepUntil(t0 + ms(10)));
+        s.reset();
+        let after = t0 + Duration::from_secs(5);
+        assert_eq!(s.next(after, ms(6)), PassWait::SleepUntil(after + ms(6)));
+        s.reset();
+        s.arm(after);
+        assert_eq!(
+            s.next(after + ms(1), ms(6)),
+            PassWait::SleepUntil(after + ms(6))
+        );
+
+        let zero_decode = EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 0.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        };
+        let mut state = SchedulerState::new();
+        let (request, _rx) = req("floor", vec![1; 16], 3);
+        state.enqueue(request, &zero_decode);
+        let _ = state.step(&zero_decode);
+        let floored = state.step(&zero_decode).duration;
+        assert_eq!(floored, ms(1), "zero-cost decode pass keeps its 1 ms floor");
+        let mut s = PassSchedule::default();
+        s.arm(t0);
+        assert_eq!(s.next(t0, floored), PassWait::SleepUntil(t0 + ms(1)));
+        // Delivery longer than the 1 ms pass still yields rather than re-sleeping a full 1 ms.
+        s.arm(t0 + us(2200));
+        assert_eq!(s.next(t0 + us(2500), floored), PassWait::Yield);
+        let reset_at = t0 + us(4100);
+        s.arm(t0 + us(3800));
+        assert_eq!(s.next(reset_at, floored), PassWait::Yield);
+        s.arm(reset_at);
+        assert_eq!(
+            s.next(reset_at, floored),
+            PassWait::SleepUntil(reset_at + ms(1))
+        );
+
+        let mut tp = SchedulerState::new();
+        let end1 = Instant::now();
+        assert_eq!(tp.record_prefill_sample(end1, 1_000.0), 1_000.0);
+        assert_eq!(tp.prefill_at(), Some(end1));
+        let end2 = end1 + PREFILL_RATE_TTL;
+        let averaged = tp.record_prefill_sample(end2, 2_000.0);
+        assert!((averaged - ewma(1_000.0, 2_000.0, 0.3)).abs() < 1e-6);
+        assert_eq!(tp.prefill_at(), Some(end2));
+        let end3 = end2 + PREFILL_RATE_TTL + ns(1);
+        assert_eq!(tp.record_prefill_sample(end3, 3_000.0), 3_000.0);
+        assert_eq!(tp.prefill_at(), Some(end3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_paces_by_deadline_under_late_wakes_and_caps_stall_catchup() {
+        async fn tok(rx: &mut mpsc::UnboundedReceiver<GenEvent>) {
+            assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        }
+        async fn done(rx: &mut mpsc::UnboundedReceiver<GenEvent>) {
+            assert!(matches!(rx.recv().await, Some(GenEvent::Done { .. })));
+        }
+        let ms = Duration::from_millis;
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        });
+
+        let t0 = tokio::time::Instant::now();
+        let (request, mut rx) = req("pace", vec![1; 16], 5);
+        engine.submit(request);
+        tokio::task::yield_now().await;
+        for (step_ms, want_ms) in [(13, 13), (12, 25), (11, 36)] {
+            tokio::time::advance(ms(step_ms)).await;
+            tok(&mut rx).await;
+            assert_eq!(t0.elapsed(), ms(want_ms));
+        }
+        tok(&mut rx).await;
+        assert_eq!(
+            t0.elapsed(),
+            ms(40),
+            "pass 4 lands on its modelled deadline instead of drifting to 46 ms"
+        );
+        tok(&mut rx).await;
+        done(&mut rx).await;
+        assert_eq!(t0.elapsed(), ms(50));
+
+        tokio::task::yield_now().await;
+        let t1 = tokio::time::Instant::now();
+        let (first, mut rx_a) = req("single-a", vec![2; 16], 1);
+        let (second, mut rx_b) = req("single-b", vec![3; 16], 1);
+        engine.submit(first);
+        tokio::task::yield_now().await;
+        engine.submit(second);
+        tokio::time::advance(ms(13)).await;
+        tok(&mut rx_a).await;
+        done(&mut rx_a).await;
+        tok(&mut rx_b).await;
+        done(&mut rx_b).await;
+        assert_eq!(
+            t1.elapsed(),
+            ms(20),
+            "a request already queued in rx stays in the same busy period"
+        );
+
+        tokio::task::yield_now().await;
+        let t2 = tokio::time::Instant::now();
+        let (stalled, mut rx_s) = req("stall", vec![4; 16], 6);
+        engine.submit(stalled);
+        tok(&mut rx_s).await;
+        assert_eq!(t2.elapsed(), ms(10));
+        tokio::time::advance(ms(20)).await;
+        tok(&mut rx_s).await;
+        assert!(
+            rx_s.try_recv().is_err(),
+            "late pass 3 yielded to the runtime before delivering token 3"
+        );
+        tok(&mut rx_s).await;
+        assert_eq!(t2.elapsed(), ms(30));
+        tok(&mut rx_s).await;
+        assert_eq!(t2.elapsed(), ms(40));
+        tokio::time::advance(ms(500)).await;
+        tok(&mut rx_s).await;
+        assert_eq!(t2.elapsed(), ms(540));
+        tok(&mut rx_s).await;
+        done(&mut rx_s).await;
+        assert_eq!(
+            t2.elapsed(),
+            ms(550),
+            "after a 500 ms stall, pass 6 waits a full 10 ms with no burst"
+        );
+
+        tokio::task::yield_now().await;
+        let t3 = tokio::time::Instant::now();
+        let (short, mut rx_short) = req("short-done", vec![5; 16], 1);
+        let (long, mut rx_long) = req("long-queued", vec![6; 960], 1);
+        engine.submit(short);
+        tokio::task::yield_now().await;
+        engine.submit(long);
+        tokio::time::advance(ms(510)).await;
+        tok(&mut rx_short).await;
+        done(&mut rx_short).await;
+        tok(&mut rx_long).await;
+        done(&mut rx_long).await;
+        assert_eq!(
+            t3.elapsed(),
+            ms(1_110),
+            "600 ms prefill waits its full duration instead of inheriting 500 ms of wake lateness"
+        );
+
+        tokio::task::yield_now().await;
+        let t4 = tokio::time::Instant::now();
+        let (dec, mut rx_dec) = req("mid-dec", vec![7; 16], 3);
+        let (big, mut rx_big) = req("mid-big", vec![8; 3_200], 1);
+        engine.submit(dec);
+        tok(&mut rx_dec).await;
+        assert_eq!(t4.elapsed(), ms(10));
+        engine.submit(big);
+        tokio::time::advance(ms(2_010)).await;
+        tok(&mut rx_dec).await;
+        assert_eq!(t4.elapsed(), ms(2_020));
+        tok(&mut rx_dec).await;
+        done(&mut rx_dec).await;
+        tok(&mut rx_big).await;
+        done(&mut rx_big).await;
+        assert_eq!(
+            t4.elapsed(),
+            ms(4_030),
+            "2000 ms prefill + 10 ms decode starts fresh after the 2 s stall"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_loop_restarts_schedule_after_idle_pause_and_cold_shape_hold() {
+        async fn tok(rx: &mut mpsc::UnboundedReceiver<GenEvent>) {
+            assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        }
+        async fn done(rx: &mut mpsc::UnboundedReceiver<GenEvent>) {
+            assert!(matches!(rx.recv().await, Some(GenEvent::Done { .. })));
+        }
+        let ms = Duration::from_millis;
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        });
+
+        let before_submit = Instant::now();
+        let (warmup, mut rx) = req("idle-a", vec![1; 16], 2);
+        engine.submit(warmup);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            engine.load().prefill_throughput,
+            None,
+            "prefill sample is not published before pass completion"
+        );
+        tok(&mut rx).await;
+        assert_eq!(
+            engine.load().prefill_throughput,
+            Some(1600.0),
+            "prefill sample is published on the prefill pass's own snapshot"
+        );
+        let prefill_at = engine
+            .shared
+            .snapshot
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .prefill_at
+            .expect("prefill sample stamped on completion");
+        assert!(
+            prefill_at >= before_submit && prefill_at <= Instant::now(),
+            "prefill_at is stamped at real pass completion, never in the future"
+        );
+        tok(&mut rx).await;
+        done(&mut rx).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(ms(5)).await;
+        let t_idle = tokio::time::Instant::now();
+        let (after_idle, mut rx) = req("idle-b", vec![2; 16], 2);
+        engine.submit(after_idle);
+        tok(&mut rx).await;
+        assert_eq!(
+            t_idle.elapsed(),
+            ms(10),
+            "even a 5 ms idle gap inside MAX_SCHEDULE_LAG is never caught up"
+        );
+        tok(&mut rx).await;
+        done(&mut rx).await;
+        assert_eq!(t_idle.elapsed(), ms(20));
+
+        tokio::task::yield_now().await;
+        let (empty, mut rx_empty) = req("empty-zero", Vec::new(), 0);
+        engine.submit(empty);
+        tokio::task::yield_now().await;
+        assert!(
+            rx_empty.try_recv().is_err(),
+            "a zero-duration pass still yields to the runtime before delivering"
+        );
+        done(&mut rx_empty).await;
+
+        tokio::task::yield_now().await;
+        let t_pause = tokio::time::Instant::now();
+        let (paused_req, mut rx) = req("pause", vec![3; 16], 5);
+        engine.submit(paused_req);
+        tok(&mut rx).await;
+        assert_eq!(t_pause.elapsed(), ms(10));
+        engine.pause();
+        tok(&mut rx).await;
+        assert_eq!(t_pause.elapsed(), ms(20));
+        tokio::task::yield_now().await;
+        tokio::time::advance(ms(5)).await;
+        assert!(rx.try_recv().is_err(), "no token delivered while paused");
+        engine.resume();
+        tok(&mut rx).await;
+        assert_eq!(
+            t_pause.elapsed(),
+            ms(35),
+            "a 5 ms pause inside MAX_SCHEDULE_LAG is never caught up"
+        );
+        engine.pause();
+        tok(&mut rx).await;
+        assert_eq!(t_pause.elapsed(), ms(45));
+        tokio::task::yield_now().await;
+        tokio::time::advance(ms(500)).await;
+        assert!(rx.try_recv().is_err(), "no token delivered while paused");
+        engine.resume();
+        tok(&mut rx).await;
+        done(&mut rx).await;
+        assert_eq!(t_pause.elapsed(), ms(555));
+
+        tokio::task::yield_now().await;
+        let t_cold = tokio::time::Instant::now();
+        let (base, mut rx_a) = req("cold-a", vec![4; 16], 4);
+        engine.submit(base);
+        tok(&mut rx_a).await;
+        assert_eq!(t_cold.elapsed(), ms(10));
+        engine.fault_cold_shape_ms(5);
+        let (longer, mut rx_b) = req("cold-b", vec![5; 32], 2);
+        engine.submit(longer);
+        tok(&mut rx_a).await;
+        assert_eq!(t_cold.elapsed(), ms(20));
+        tok(&mut rx_a).await;
+        tok(&mut rx_b).await;
+        assert_eq!(
+            t_cold.elapsed(),
+            ms(55),
+            "20 ms prior + 5 ms hold (inside MAX_SCHEDULE_LAG) + 20 ms prefill + 10 ms decode"
+        );
+        tok(&mut rx_a).await;
+        done(&mut rx_a).await;
+        tok(&mut rx_b).await;
+        done(&mut rx_b).await;
+        assert_eq!(t_cold.elapsed(), ms(65));
     }
 
     #[tokio::test]
