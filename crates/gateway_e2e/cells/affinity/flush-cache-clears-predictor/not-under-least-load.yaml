@@ -1,0 +1,11 @@
+# Least load without prefix affinity sends repeated prompts to idle `b` even before flushing.
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

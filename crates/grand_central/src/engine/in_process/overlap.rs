@@ -282,6 +282,36 @@ pub trait CacheIndexes: Send + Sync {
     }
 }
 
+#[derive(Default)]
+struct FlushEpochs {
+    epoch: AtomicU64,
+    by_worker: ArcSwapOption<FxHashMap<WorkerId, u64>>,
+    updating: Mutex<()>,
+}
+
+impl FlushEpochs {
+    #[cold]
+    #[inline(never)]
+    fn flushed_after(&self, worker: WorkerId, since: u64) -> bool {
+        let map = self.by_worker.load();
+        map.as_deref()
+            .is_some_and(|m| m.get(&worker).is_some_and(|&at| at > since))
+    }
+
+    /// The caller holds `updating` through the whole pass, so `forget`/`keep`/`forget_prefixes`
+    /// stay serial and a record's `flushed_at` never names a flush it has not taken; the map is
+    /// stored ahead of the epoch, which a reader checks first.
+    fn advance(&self, workers: &[WorkerId]) -> u64 {
+        let next = self.epoch.load(Ordering::Relaxed) + 1;
+        let prev = self.by_worker.load();
+        let mut map = prev.as_deref().cloned().unwrap_or_default();
+        map.extend(workers.iter().map(|&w| (w, next)));
+        self.by_worker.store(Some(Arc::new(map)));
+        self.epoch.store(next, Ordering::Release);
+        next
+    }
+}
+
 /// What the engine keeps for the affinity stages across decisions: the host's
 /// indexes of cache events, and its own record of sent prefixes per model.
 #[derive(Default)]
@@ -298,6 +328,7 @@ pub struct Affinity {
     left_past: AtomicU64,
     /// How many leaves were notified, each counted before its records' own counts.
     leaves: AtomicU64,
+    flushes: Arc<FlushEpochs>,
 }
 
 impl fmt::Debug for Affinity {
@@ -322,27 +353,56 @@ impl Affinity {
         self.indexes.get()?.block_size(model)
     }
 
-    /// How many leaves were notified ([`Self::forget`], [`Self::keep`]):
-    /// read before an answer [`decide_behind`] is handed.
-    pub(super) fn leaves(&self) -> u64 {
-        self.leaves.load(Ordering::Relaxed)
+    /// How many leaves and flushes were notified ([`Self::forget`], [`Self::keep`],
+    /// [`Self::forget_prefixes`]): read before an answer [`decide_behind`] is handed.
+    pub(super) fn leaves(&self) -> (u64, u64) {
+        (
+            self.leaves.load(Ordering::Acquire),
+            self.flushes.epoch.load(Ordering::Acquire),
+        )
+    }
+
+    /// `leaves` is read again after the flush map; see [`PrefixRecord::stands`].
+    #[inline(always)]
+    fn stands(&self, worker: WorkerId, (leaves, flush): (u64, u64)) -> bool {
+        self.leaves.load(Ordering::Acquire) == leaves
+            && (self.flushes.epoch.load(Ordering::Acquire) == flush
+                || (!self.flushes.flushed_after(worker, flush)
+                    && self.leaves.load(Ordering::Acquire) == leaves))
     }
 
     /// Makes every record forget `worker`: call when it leaves the pool, is replaced, or joins with
     /// no leave told before.
     pub fn forget(&self, worker: WorkerId) {
-        self.leaves.fetch_add(1, Ordering::Relaxed);
+        let _updating = self.flushes.updating.lock();
+        self.leaves.fetch_add(1, Ordering::Release);
         for record in self.records.lock().values() {
-            record.forget(worker);
+            record.forget_many(std::slice::from_ref(&worker), None);
+        }
+        self.flushes.by_worker.store(None);
+    }
+
+    /// Clears sent prefixes for each worker in `workers` after a cache flush without invalidating
+    /// queued writes of other workers.
+    pub fn forget_prefixes(&self, workers: &[WorkerId]) {
+        if workers.is_empty() {
+            return;
+        }
+        let _updating = self.flushes.updating.lock();
+        let epoch = self.flushes.advance(workers);
+        for record in self.records.lock().values() {
+            record.forget_many(workers, Some(epoch));
         }
     }
 
     pub(super) fn keep(&self, standing: &[WorkerId]) {
-        self.leaves.fetch_add(1, Ordering::Relaxed);
+        let _updating = self.flushes.updating.lock();
+        self.leaves.fetch_add(1, Ordering::Release);
         let standing: FxHashSet<WorkerId> = standing.iter().copied().collect();
         for record in self.records.lock().values() {
             record.keep(&standing);
         }
+        self.flushes.by_worker.store(None);
     }
 
     pub(super) fn unstated(&self, stated: impl Fn(&str) -> bool) -> Vec<(Box<str>, u64)> {
@@ -435,9 +495,13 @@ impl Affinity {
                 (record, None)
             } else {
                 let gone = records.remove(model);
+                if let Some(old) = &gone {
+                    old.left.fetch_add(1, Ordering::Release);
+                }
                 self.count_gone(gone.iter());
                 let left = self.left_past.load(Ordering::Relaxed);
-                let record = Arc::new(PrefixRecord::new(bound(size), left, boundaries));
+                let flushes = Arc::clone(&self.flushes);
+                let record = Arc::new(PrefixRecord::new(bound(size), left, flushes, boundaries));
                 records.insert(model.into(), Arc::clone(&record));
                 (record, gone)
             };
@@ -460,6 +524,8 @@ struct PrefixRecord {
     sizes: Mutex<Sizes>,
     sweeping: AtomicBool,
     left: AtomicU64,
+    flushed_at: AtomicU64,
+    flushes: Arc<FlushEpochs>,
     left_out: AtomicU64,
     taken: AtomicU64,
 }
@@ -550,6 +616,7 @@ struct RecordRead {
     whole: bool,
     fresh: bool,
     left: u64,
+    flush: u64,
     waits: bool,
     reader: Reader,
 }
@@ -585,7 +652,8 @@ impl PrefixRecord {
     const SLICE: usize = 16;
     const SWEEP: usize = 64;
 
-    fn new(bound: usize, left: u64, boundaries: Option<&[u32]>) -> Self {
+    fn new(bound: usize, left: u64, flushes: Arc<FlushEpochs>, boundaries: Option<&[u32]>) -> Self {
+        let flushed_at = flushes.epoch.load(Ordering::Acquire);
         Self {
             predictor: RwLock::new(PrefixPredictor::new(bound)),
             boundaries: boundaries.map(Into::into),
@@ -596,9 +664,21 @@ impl PrefixRecord {
             }),
             sweeping: AtomicBool::new(false),
             left: AtomicU64::new(left),
+            flushed_at: AtomicU64::new(flushed_at),
+            flushes,
             left_out: AtomicU64::new(0),
             taken: AtomicU64::new(0),
         }
+    }
+
+    /// `left` is read again after the flush map: `forget` and `keep` raise it before they clear
+    /// the map, so a read that sees the map cleared or refilled also sees the raise.
+    #[inline(always)]
+    fn stands(&self, target: WorkerId, (left, flush): (u64, u64)) -> bool {
+        self.left.load(Ordering::Relaxed) == left
+            && (self.flushed_at.load(Ordering::Acquire) == flush
+                || (!self.flushes.flushed_after(target, flush)
+                    && self.left.load(Ordering::Acquire) == left))
     }
 
     fn bound_to(&self, bound: usize) {
@@ -616,18 +696,25 @@ impl PrefixRecord {
         self.bound_to(bound(size));
     }
 
-    /// Counts the leave even where the record holds no place for `worker`, under the guard that
-    /// reads or clears the place, so no read pairs the new count with the old place.
-    fn forget(&self, worker: WorkerId) {
+    /// Marks the leave or flush epoch even where the record holds no place for any of `workers`,
+    /// under the guard that reads or clears the places, so no read pairs the new epoch with an old
+    /// place.
+    fn forget_many(&self, workers: &[WorkerId], flush: Option<u64>) {
+        let mark = || match flush {
+            Some(epoch) => self.flushed_at.fetch_max(epoch, Ordering::Release),
+            None => self.left.fetch_add(1, Ordering::Release),
+        };
         let held = self.predictor.read();
-        if !held.holds(worker) {
-            self.left.fetch_add(1, Ordering::Release);
+        if !workers.iter().any(|&worker| held.holds(worker)) {
+            mark();
             return;
         }
         drop(held);
         let mut predictor = self.predictor.write();
-        self.left.fetch_add(1, Ordering::Release);
-        predictor.forget(worker);
+        mark();
+        for &worker in workers {
+            predictor.forget(worker);
+        }
         self.sweeping.store(true, Ordering::Relaxed);
     }
 
@@ -639,8 +726,8 @@ impl PrefixRecord {
             .filter(|worker| !standing.contains(worker))
             .collect();
         drop(held);
-        for worker in gone {
-            self.forget(worker);
+        if !gone.is_empty() {
+            self.forget_many(&gone, None);
         }
     }
 
@@ -663,14 +750,14 @@ impl PrefixRecord {
     }
 
     /// A turn that meets the lock held returns the blocks written and the thread keeps the rest;
-    /// `None` where the request is whole or a leave came since the naming.
+    /// `None` where the request is whole or a leave or flush of `target` came since the naming.
     fn write<S: Stamp>(
         &self,
         keys: &[u64],
         done: usize,
         target: WorkerId,
         tick: u16,
-        left: u64,
+        epochs: (u64, u64),
         stamp: S,
     ) -> Option<usize> {
         if keys.is_empty() {
@@ -682,10 +769,10 @@ impl PrefixRecord {
             let Some(mut predictor) = self.predictor.try_write() else {
                 // A stale write returned here would be kept, taking the
                 // place of a write that can still succeed.
-                return (self.left.load(Ordering::Relaxed) == left).then_some(done);
+                return self.stands(target, epochs).then_some(done);
             };
             // Under the lock the count is current.
-            if self.left.load(Ordering::Relaxed) != left {
+            if !self.stands(target, epochs) {
                 return None;
             }
             match stamp.stated() {
@@ -1613,6 +1700,7 @@ impl Table {
                 whole: true,
                 fresh: false,
                 left: record.left.load(Ordering::Acquire),
+                flush: record.flushed_at.load(Ordering::Acquire),
                 waits: false,
                 reader,
             };
@@ -1658,6 +1746,7 @@ impl Table {
             // Acquire against the leaves' Release: a raise read here was
             // made behind the holder's own, which a hand-on's compare reads.
             left: record.left.load(Ordering::Acquire),
+            flush: record.flushed_at.load(Ordering::Acquire),
             waits: false,
             reader,
         };
@@ -2071,6 +2160,7 @@ struct WaitingWrite {
     done: usize,
     target: WorkerId,
     left: u64,
+    flush: u64,
     stamp: Option<u32>,
 }
 
@@ -2080,8 +2170,12 @@ impl WaitingWrite {
             .is_some_and(|stamp| now.wrapping_sub(stamp) <= within)
     }
 
+    fn stands(&self) -> bool {
+        self.record.stands(self.target, (self.left, self.flush))
+    }
+
     fn leave_out(&self) {
-        if self.record.left.load(Ordering::Relaxed) == self.left {
+        if self.stands() {
             self.record.left_out.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2113,7 +2207,7 @@ impl Waiting {
     ) -> impl Iterator<Item = &'w WaitingWrite> {
         self.writes
             .iter()
-            .filter(move |write| std::ptr::eq(&*write.record, record) && write.left == left)
+            .filter(move |w| std::ptr::eq(&*w.record, record) && w.left == left && w.stands())
     }
 
     #[inline(always)]
@@ -2122,20 +2216,28 @@ impl Waiting {
         record: &PrefixRecord,
         keys: &[u64],
         target: WorkerId,
-        left: u64,
+        epochs: (u64, u64),
     ) -> Option<usize> {
-        let found = self.writes.iter().enumerate().find(|(_, write)| {
+        let (mut i, mut found) = (0, None);
+        while i < self.writes.len() {
+            let write = &self.writes[i];
             let last = write.keys.last();
             let leads = last.is_some_and(|key| keys.get(write.keys.len() - 1) == Some(key));
-            leads && write.target == target && std::ptr::eq(&*write.record, record)
-        });
-        let (at, kept) = found?;
-        if kept.left != left && kept.left == record.left.load(Ordering::Relaxed) {
-            return None;
+            if !(leads && write.target == target && std::ptr::eq(&*write.record, record)) {
+                i += 1;
+                continue;
+            }
+            if !write.stands() {
+                self.spare.push(self.writes.remove(i).keys);
+                continue;
+            }
+            found.get_or_insert(i);
+            i += 1;
         }
+        let at = found.filter(|_| record.stands(target, epochs))?;
         let write = self.writes.remove(at);
         self.spare.push(write.keys);
-        (write.left == left).then_some(write.done)
+        Some(write.done)
     }
 
     fn keep(
@@ -2148,7 +2250,8 @@ impl Waiting {
         stamp: Option<u32>,
     ) {
         if self.writes.len() >= Self::MOST {
-            let oldest = self.writes.remove(0);
+            let evict = self.writes.iter().position(|w| !w.stands()).unwrap_or(0);
+            let oldest = self.writes.remove(evict);
             oldest.leave_out();
             self.spare.push(oldest.keys);
         }
@@ -2160,6 +2263,7 @@ impl Waiting {
             done,
             target,
             left: read.left,
+            flush: read.flush,
             stamp,
         });
     }
@@ -2167,10 +2271,10 @@ impl Waiting {
     fn write_on(&mut self, tick: u16) {
         while let Some(write) = self.writes.first_mut() {
             let (record, keys) = (&write.record, &write.keys);
-            let (from, target, left) = (write.done, write.target, write.left);
+            let (from, target, epochs) = (write.done, write.target, (write.left, write.flush));
             let done = match write.stamp {
-                Some(stamp) => record.write(keys, from, target, tick, left, Kept(stamp)),
-                None => record.write(keys, from, target, tick, left, ()),
+                Some(stamp) => record.write(keys, from, target, tick, epochs, Kept(stamp)),
+                None => record.write(keys, from, target, tick, epochs, ()),
             };
             if let Some(done) = done {
                 write.done = done;
@@ -2225,14 +2329,15 @@ fn write_behind<S: Stamp>(
     stamp: S,
 ) {
     let Buffers { keys, waiting, .. } = buffers;
-    let waited = waiting.take_leading(record, keys, target, read.left);
+    let epochs = (read.left, read.flush);
+    let waited = waiting.take_leading(record, keys, target, epochs);
     let named = if held && !read.waits {
         read.blocks as usize
     } else {
         0
     };
     let known = named.max(waited.unwrap_or(0));
-    let done = record.write(keys, known, target, read.tick, read.left, stamp);
+    let done = record.write(keys, known, target, read.tick, epochs, stamp);
     if let Some(done) = done.filter(|&done| done < keys.len()) {
         waiting.keep(record, keys, done, target, *read, stamp.stated());
     } else {
@@ -2550,9 +2655,10 @@ pub(super) fn decide_behind<'p, 'h>(
     sends_to: impl Fn(&Target) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     now: impl FnOnce() -> Instant,
-    leaves: u64,
+    leaves: (u64, u64),
     made: Decision,
 ) -> Decision {
+    let refused = Cell::new(false);
     decide_hashed::<Never>(
         affinity,
         pool,
@@ -2563,7 +2669,17 @@ pub(super) fn decide_behind<'p, 'h>(
         None,
         token_key,
         text_key,
-        |target| affinity.leaves() == leaves && sends_to(target),
+        |target| {
+            if refused.get()
+                || affinity.leaves.load(Ordering::Acquire) != leaves.0
+                || !sends_to(target)
+            {
+                return false;
+            }
+            let stands = affinity.stands(target.id, leaves);
+            refused.set(!stands);
+            stands
+        },
         hashed,
         &|_, _, _| None,
         now,

@@ -1073,7 +1073,7 @@ fn handed_on(
     maker: &(impl RequestMaker + ?Sized),
     late: Option<&Made<'_, '_>>,
     keyed: Decision,
-    leaves: u64,
+    leaves: (u64, u64),
     now: Instant,
 ) -> Decision {
     let spec = &own.document.spec;

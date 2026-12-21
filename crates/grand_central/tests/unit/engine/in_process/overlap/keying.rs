@@ -165,13 +165,19 @@ fn a_record_keyed_anew_counts_on_from_the_one_it_replaces() {
     let boundaries = [2 * BLOCK, 4 * BLOCK];
     let anew = affinity.record_of(MODEL, 8, 1, false, Some(&boundaries[..]));
     let leaves = anew.left.load(Ordering::Relaxed);
-    assert_eq!(leaves, 4, "past the three leaves of the record it replaces");
+    assert_eq!(
+        leaves, 5,
+        "past the three leaves and rekey raise of the record it replaces"
+    );
     assert_eq!(affinity.left_out(), 2, "what that record left out is kept");
     anew.left_out.store(1, Ordering::Relaxed);
     drop(anew);
     let moved = [BLOCK, 3 * BLOCK];
     let again = affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
     let leaves = again.left.load(Ordering::Relaxed);
-    assert_eq!(leaves, 5, "past the count of the record keyed at the first");
+    assert_eq!(
+        leaves, 7,
+        "past the count and rekey raise of the record keyed at the first"
+    );
     assert_eq!(affinity.left_out(), 3, "and what that record left out too");
 }
