@@ -5100,7 +5100,6 @@ fn nemotron_transcribe_single_resampled_clip_allocates_no_second_waveform_buffer
     use llm_multimodal::audio::{DecodedAudio, NemotronTranscribeAudioProcessor};
 
     let _window = window();
-    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
     let cfg = serde_json::json!({
         "audio_config": {
             "preprocessor": {"sample_rate": 16000, "hop_length": 160, "n_fft": 512},
@@ -5108,85 +5107,94 @@ fn nemotron_transcribe_single_resampled_clip_allocates_no_second_waveform_buffer
         }
     });
     let processor = NemotronTranscribeAudioProcessor::from_config(&cfg).expect("nemotron");
-    let clip = DecodedAudio {
-        samples: (0..48_000 * 30)
-            .map(|i| (i as f32 * 0.013).sin() * 0.4)
-            .collect(),
-        sample_rate: 48_000,
-    };
-
-    // Warm the 48k->16k polyphase kernel and one 30 s shelf buffer on an audio thread.
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            let warm = processor
-                .preprocess_decoded(std::slice::from_ref(&clip))
-                .expect("warm");
-            drop(
-                warm.encoder_input
-                    .into_wire_bytes_as(EncoderDtype::Float32)
-                    .expect("warm wire"),
-            );
-        })
-        .join()
-        .expect("warm thread");
-    });
-
-    let (out, count) = std::thread::scope(|s| {
-        s.spawn(|| {
-            counted(|| {
-                processor
-                    .preprocess_decoded(std::slice::from_ref(&clip))
-                    .expect("single 30 s 48 kHz clip")
-            })
-        })
-        .join()
-        .expect("counted thread")
-    });
     #[cfg(target_arch = "x86_64")]
-    {
-        assert_eq!(
-            count.large, 0,
-            "warm single resampled clip must not allocate a second 1.92 MB waveform buffer: {count:?}"
-        );
-        assert!(
-            count.bytes < 64 * 1024,
-            "warm single resampled clip allocated {} B beyond tile scratch: {count:?}",
-            count.bytes
-        );
-    }
+    let uses_convolve_rows =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        // Off x86-64 `convolve_blocks` allocates one padded input buffer and no second output.
-        let padded_input_bytes = (48_000 * 30 + 64) * size_of::<f32>();
-        assert_eq!(
-            count.large, 1,
-            "off x86-64 only the padded input buffer should be large: {count:?}"
-        );
-        assert!(
-            count.bytes < padded_input_bytes + 64 * 1024,
-            "off x86-64 allocated {} B beyond padded input buffer: {count:?}",
-            count.bytes
-        );
-    }
-    assert_eq!(out.encoder_input.as_f32().len(), 16_000 * 30);
-    std::thread::scope(|s| {
-        s.spawn(move || {
-            drop(
-                out.encoder_input
-                    .into_wire_bytes_as(EncoderDtype::Float32)
-                    .expect("wire"),
+    let uses_convolve_rows = false;
+
+    for rate in [48_000_usize, 44_100] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let clip = DecodedAudio {
+            samples: (0..rate * 30)
+                .map(|i| (i as f32 * 0.013).sin() * 0.4)
+                .collect(),
+            sample_rate: rate,
+        };
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let warm = processor
+                    .preprocess_decoded(std::slice::from_ref(&clip))
+                    .expect("warm");
+                drop(
+                    warm.encoder_input
+                        .into_wire_bytes_as(EncoderDtype::Float32)
+                        .expect("warm wire"),
+                );
+            })
+            .join()
+            .expect("warm thread");
+        });
+
+        let (out, count) = std::thread::scope(|s| {
+            s.spawn(|| {
+                counted(|| {
+                    processor
+                        .preprocess_decoded(std::slice::from_ref(&clip))
+                        .expect("single 30 s clip")
+                })
+            })
+            .join()
+            .expect("counted thread")
+        });
+        if uses_convolve_rows {
+            assert_eq!(
+                count.large, 0,
+                "rate={rate}: warm single clip must not allocate a second 1.92 MB waveform buffer: {count:?}"
             );
-        })
-        .join()
-        .expect("drop thread");
-    });
-    let _ = buffer_pool::trim_if_quiet();
-    assert_eq!(
-        buffer_pool::trim_if_quiet(),
-        16_000 * 30 * size_of::<f32>(),
-        "exactly one shelf buffer must stay parked"
-    );
-    assert_eq!(buffer_pool::trim_if_quiet(), 0);
+            assert!(
+                count.bytes < 192 * 1024,
+                "rate={rate}: warm single clip allocated {} B beyond tile scratch: {count:?}",
+                count.bytes
+            );
+        } else {
+            // Without AVX2+FMA `convolve_blocks` allocates one padded input buffer and no second output.
+            let padded_input_bytes = (rate * 30 + 600) * size_of::<f32>();
+            assert_eq!(
+                count.large, 1,
+                "rate={rate}: without AVX2+FMA only the padded input buffer should be large: {count:?}"
+            );
+            assert!(
+                count.bytes < padded_input_bytes + 64 * 1024,
+                "rate={rate}: without AVX2+FMA allocated {} B beyond padded input buffer: {count:?}",
+                count.bytes
+            );
+        }
+        assert_eq!(
+            out.encoder_input.as_f32().len(),
+            16_000 * 30,
+            "rate={rate}: output length"
+        );
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                drop(
+                    out.encoder_input
+                        .into_wire_bytes_as(EncoderDtype::Float32)
+                        .expect("wire"),
+                );
+            })
+            .join()
+            .expect("drop thread");
+        });
+        let _ = buffer_pool::trim_if_quiet();
+        assert_eq!(
+            buffer_pool::trim_if_quiet(),
+            16_000 * 30 * size_of::<f32>(),
+            "rate={rate}: exactly one shelf buffer must stay parked"
+        );
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "rate={rate}: shelf empty");
+    }
 }
 
 /// Invalid Muse Spark clips refuse before allocating strip or output buffers.

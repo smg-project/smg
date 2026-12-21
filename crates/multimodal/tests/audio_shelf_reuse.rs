@@ -254,63 +254,81 @@ fn nemotron_transcribe_cross_thread_poisoned_shelf_and_padded_batch_match_fresh(
 #[test]
 fn nemotron_transcribe_non_native_single_clip_reuses_shelf_over_200_requests() {
     let _guard = SHELF_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
-    clear_shelf();
-    let clip_48k = Arc::new(AudioClip::new(
-        Bytes::new(),
-        DecodedAudio {
-            samples: (0..48_000 * 30)
-                .map(|i| (i as f32 * 0.013).sin() * 0.4)
-                .collect(),
-            sample_rate: 48_000,
-        },
-        AudioSource::InlineBytes,
-        String::new(),
-    ));
-    let expected_len = 16_000 * 30;
-    let dirty_ptr = plant_poisoned_on_shelf(expected_len);
-    let mut first_bits: Option<Vec<u32>> = None;
-    for req in 0..200 {
-        let clip = Arc::clone(&clip_48k);
-        let (out, ptr) = std::thread::spawn(move || {
-            let proc = nemotron_processor();
-            let out = proc.preprocess(std::slice::from_ref(&clip)).unwrap();
-            let ptr = out.encoder_input.as_f32().as_slice().unwrap().as_ptr() as usize;
-            (out, ptr)
-        })
-        .join()
-        .unwrap();
-        assert_eq!(ptr, dirty_ptr, "req {req} must reuse single shelf buffer");
-        if req == 0 || req == 199 {
-            let bits: Vec<u32> = out
-                .encoder_input
-                .as_f32()
-                .iter()
-                .map(|v| v.to_bits())
-                .collect();
-            assert_eq!(bits.len(), expected_len);
-            assert!(bits.iter().all(|&b| !f32::from_bits(b).is_nan()));
-            if let Some(ref want) = first_bits {
-                assert_eq!(&bits, want, "req {req} output must match req 0 bit for bit");
-            } else {
-                first_bits = Some(bits);
+    for rate in [48_000_usize, 44_100] {
+        clear_shelf();
+        let clip_non_native = Arc::new(AudioClip::new(
+            Bytes::new(),
+            DecodedAudio {
+                samples: (0..rate * 30)
+                    .map(|i| (i as f32 * 0.013).sin() * 0.4)
+                    .collect(),
+                sample_rate: rate,
+            },
+            AudioSource::InlineBytes,
+            String::new(),
+        ));
+        let fresh_bits: Vec<u32> = nemotron_processor()
+            .preprocess(std::slice::from_ref(&clip_non_native))
+            .unwrap()
+            .encoder_input
+            .as_f32()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let expected_len = fresh_bits.len();
+        assert_eq!(expected_len, 16_000 * 30, "rate={rate} fresh length");
+        clear_shelf();
+
+        let shelf_cap = expected_len + 4_096;
+        let dirty_ptr = plant_poisoned_on_shelf(shelf_cap);
+        for req in 0..200 {
+            let clip = Arc::clone(&clip_non_native);
+            let (out, ptr) = std::thread::spawn(move || {
+                let proc = nemotron_processor();
+                let out = proc.preprocess(std::slice::from_ref(&clip)).unwrap();
+                let ptr = out.encoder_input.as_f32().as_slice().unwrap().as_ptr() as usize;
+                (out, ptr)
+            })
+            .join()
+            .unwrap();
+            assert_eq!(
+                ptr, dirty_ptr,
+                "rate={rate} req={req} must reuse single shelf buffer"
+            );
+            if req == 0 || req == 199 {
+                let bits: Vec<u32> = out
+                    .encoder_input
+                    .as_f32()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(bits.len(), expected_len, "rate={rate} req={req} length");
+                assert!(
+                    bits.iter().all(|&b| !f32::from_bits(b).is_nan()),
+                    "rate={rate} req={req} must contain no NaN"
+                );
+                assert_eq!(
+                    bits, fresh_bits,
+                    "rate={rate} req={req} must match fresh unpoisoned bits"
+                );
             }
+            std::thread::spawn(move || {
+                let wire = out
+                    .encoder_input
+                    .into_wire_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                drop(wire);
+            })
+            .join()
+            .unwrap();
         }
-        std::thread::spawn(move || {
-            let wire = out
-                .encoder_input
-                .into_wire_bytes_as(EncoderDtype::Float32)
-                .unwrap();
-            drop(wire);
-        })
-        .join()
-        .unwrap();
+        let _ = buffer_pool::trim_if_quiet();
+        let freed = buffer_pool::trim_if_quiet();
+        assert_eq!(
+            freed,
+            shelf_cap * size_of::<f32>(),
+            "rate={rate}: exactly one shelf buffer must remain after 200 wire-dropped requests"
+        );
+        clear_shelf();
     }
-    let _ = buffer_pool::trim_if_quiet();
-    let freed = buffer_pool::trim_if_quiet();
-    assert_eq!(
-        freed,
-        expected_len * size_of::<f32>(),
-        "exactly one shelf buffer must remain after 200 wire-dropped requests"
-    );
-    clear_shelf();
 }
