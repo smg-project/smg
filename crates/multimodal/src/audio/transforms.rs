@@ -1330,7 +1330,8 @@ fn i128x4_to_f64x4_cold(lo: [u64; 4], hi: [i64; 4]) -> [f64; 4] {
     std::array::from_fn(|i| i128_to_f64_exact((i128::from(hi[i]) << 64) | i128::from(lo[i])))
 }
 
-/// Recombines 4 independent outputs in `(p00, p01, p10, p11)` lanes to exact `(lo, hi)` vectors.
+/// Recombines 4 independent outputs in `(p00, p01, p10, p11)` lanes to exact `(lo, hi)` vectors
+/// using a 2-stage 32/32-bit carry chain (`lo32 <= 3 * (2^32 - 1)`, `hi32 <= 4 * (2^32 - 1) + 2`).
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -1342,28 +1343,24 @@ fn recombine_limbs_4_vec_avx2(acc: [__m256i; 4]) -> (__m256i, __m256i) {
     };
     const _: () = assert!(EXACT_TAP_BITS == 31 && EXACT_SAMPLE_BITS == 20);
     const BIAS_HI: i64 = 1_i64 + (1_i64 << 19) + (1_i64 << 30) + (1_i64 << 50);
-    let (sign, m31, m20, m13) = (s1(i64::MIN), s1(0x7fff_ffff), s1(0x000f_ffff), s1(0x1fff));
+    let (sign, m32) = (s1(i64::MIN), s1(0xffff_ffff));
     let (u00, u01) = (xor(acc[0], sign), xor(acc[1], sign));
     let (u10, u11) = (xor(acc[2], sign), xor(acc[3], sign));
-    let s0 = add64(and(u00, m31), shl::<20>(and(u01, s1(0x07ff))));
-    let s1v = add64(
-        add64(and(shr::<31>(u00), m20), and(shr::<11>(u01), m20)),
-        add64(and(u10, m20), shr::<31>(s0)),
+    let lo32 = add64(
+        add64(and(u00, m32), and(shl::<20>(u01), m32)),
+        and(shl::<31>(u10), m32),
     );
-    let s2 = add64(
-        add64(shr::<51>(u00), and(shr::<31>(u01), m13)),
+    let hi32 = add64(
         add64(
-            add64(and(shr::<20>(u10), m13), and(u11, m13)),
-            shr::<20>(s1v),
+            add64(shr::<32>(u00), and(shr::<12>(u01), m32)),
+            add64(and(shr::<1>(u10), m32), and(shl::<19>(u11), m32)),
         ),
+        shr::<32>(lo32),
     );
-    let lo_s = or(
-        and(s0, m31),
-        or(shl::<31>(and(s1v, m20)), shl::<51>(and(s2, m13))),
-    );
+    let lo_s = or(and(lo32, m32), shl::<32>(hi32));
     let hi_s = add64(
         add64(shr::<44>(u01), shr::<33>(u10)),
-        add64(shr::<13>(u11), shr::<13>(s2)),
+        add64(shr::<13>(u11), shr::<32>(hi32)),
     );
     (
         xor(lo_s, sign),
@@ -1413,7 +1410,7 @@ fn limbs_to_f64x4_avx2(p00: __m256i, p01: __m256i, p10: __m256i, p11: __m256i) -
 
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
-#[inline(never)]
+#[inline]
 fn limbs_to_f32x4_avx2(
     p00: __m256i,
     p01: __m256i,
@@ -3319,6 +3316,141 @@ mod tests {
                         "quad={idx} lane={lane} f32 x={want_i128:#x}"
                     );
                 }
+            }
+        }
+
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        #[test]
+        fn exact_limbs_two_stage_recombine_matches_scalar_edges_and_two_million_random() {
+            if !exact_limbs_supported() {
+                return;
+            }
+            #[multiversion::multiversion(targets("x86_64+avx2"))]
+            fn eval_batch(
+                p00: [i64; 4],
+                p01: [i64; 4],
+                p10: [i64; 4],
+                p11: [i64; 4],
+                sc: f64,
+            ) -> ([u64; 4], [i64; 4], [f32; 4]) {
+                multiversion::target::match_target! {
+                    "x86_64+avx2" => {
+                        let acc = [
+                            bytemuck::must_cast(p00),
+                            bytemuck::must_cast(p01),
+                            bytemuck::must_cast(p10),
+                            bytemuck::must_cast(p11),
+                        ];
+                        let (lo_v, hi_v) = super::super::recombine_limbs_4_vec_avx2(acc);
+                        let f32s =
+                            super::super::limbs_to_f32x4_avx2(acc[0], acc[1], acc[2], acc[3], sc);
+                        (bytemuck::must_cast(lo_v), bytemuck::must_cast(hi_v), f32s)
+                    },
+                    _ => {
+                        let _ = (p00, p01, p10, p11, sc);
+                        panic!("AVX2 checked above")
+                    }
+                }
+            }
+
+            let check_quad =
+                |tag: &str, p00: [i64; 4], p01: [i64; 4], p10: [i64; 4], p11: [i64; 4], sc: f64| {
+                    let (lo, hi, got_f32) = eval_batch(p00, p01, p10, p11, sc);
+                    for lane in 0..4 {
+                        let want = i128::from(p00[lane])
+                            + (i128::from(p01[lane]) << super::super::EXACT_SAMPLE_BITS)
+                            + (i128::from(p10[lane]) << super::super::EXACT_TAP_BITS)
+                            + (i128::from(p11[lane])
+                                << (super::super::EXACT_TAP_BITS
+                                    + super::super::EXACT_SAMPLE_BITS));
+                        let got = (i128::from(hi[lane]) << 64) | i128::from(lo[lane]);
+                        assert_eq!(got, want, "{tag} lane={lane} i128");
+                        let want_f32 = (super::super::i128_to_f64_exact(want) * sc) as f32;
+                        assert_eq!(
+                            got_f32[lane].to_bits(),
+                            want_f32.to_bits(),
+                            "{tag} lane={lane} f32 want={want:#x}"
+                        );
+                    }
+                };
+
+            let max_4096 = 4096_i64 * ((1_i64 << 31) - 1) * (1_i64 << 20);
+            let vals = [
+                0_i64,
+                1,
+                -1,
+                0xffff_ffff,
+                -0xffff_ffff,
+                1_i64 << 32,
+                -(1_i64 << 32),
+                max_4096 - 1,
+                max_4096,
+                -(max_4096 - 1),
+                -max_4096,
+                i64::MAX - 1,
+                i64::MAX,
+                i64::MIN + 1,
+                i64::MIN,
+            ];
+            for (i, &v0) in vals.iter().enumerate() {
+                let v1 = vals[(i + 3) % vals.len()];
+                let v2 = vals[(i + 7) % vals.len()];
+                let v3 = vals[(i + 11) % vals.len()];
+                check_quad(
+                    "edge_asymmetric",
+                    [v0, v1, v2, v3],
+                    [v1, v2, v3, v0],
+                    [v2, v3, v0, v1],
+                    [v3, v0, v1, v2],
+                    2f64.powi(-102),
+                );
+            }
+            // Explicit lo32->hi32 and hi32->hi64 carries, negative-to-positive borrows, and hi cold edges.
+            check_quad(
+                "carry_and_borrow",
+                [0xffff_ffff, -1, i64::MIN, 0x7fff_ffff_ffff_ffff],
+                [0x0fff, 0x0fff_ffff_ffff, -1, 0x0fff_ffff_ffff],
+                [1, -1, 1, -1],
+                [0, 1, 1, 0x1fff],
+                2f64.powi(-102),
+            );
+            for hi_step in -10_i64..=10 {
+                let p11 = hi_step << 13;
+                check_quad(
+                    "hi_fast_cold_sweep",
+                    [-1, 0, 1, (1_i64 << 62)],
+                    [0, -1, 1, 0x1000],
+                    [1, 0, -1, 1],
+                    [p11, p11 + 1, p11 - 1, p11 + (1 << 13)],
+                    2f64.powi(-66),
+                );
+            }
+
+            let mut rng = 0xd1b5_4a32_d192_ed03_u64;
+            let mut next_u64 = || -> u64 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            };
+            let sc = 2f64.powi(-102);
+            for batch in 0..500_000_usize {
+                let (mut p00, mut p01, mut p10, mut p11) =
+                    ([0_i64; 4], [0_i64; 4], [0_i64; 4], [0_i64; 4]);
+                for lane in 0..4 {
+                    if batch % 8 == 0 {
+                        p00[lane] = next_u64() as i64;
+                        p01[lane] = (next_u64() as i64) >> 40;
+                        p10[lane] = (next_u64() as i64) >> 50;
+                        p11[lane] = (((next_u64() % 13) as i64) - 6) << 13;
+                    } else {
+                        p00[lane] = next_u64() as i64;
+                        p01[lane] = next_u64() as i64;
+                        p10[lane] = next_u64() as i64;
+                        p11[lane] = next_u64() as i64;
+                    }
+                }
+                check_quad("random_2m", p00, p01, p10, p11, sc);
             }
         }
 
