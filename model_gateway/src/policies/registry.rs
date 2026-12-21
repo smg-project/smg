@@ -1380,6 +1380,9 @@ impl PolicyRegistry {
     }
 
     pub(crate) fn pair_needs_request_text(&self) -> bool {
+        if !self.classic {
+            return TextNeeds(self.pair_text_needs.load(Ordering::Acquire)).answer(false, false);
+        }
         self.get_prefill_policy().needs_request_text()
             || self.get_decode_policy().needs_request_text()
     }
@@ -4122,6 +4125,128 @@ mod tests {
             let reg = PolicyRegistry::new(settings);
             assert_eq!(reg.policy_name(), name);
             assert_eq!(reg.policy_name(), reg.get_default_policy().name());
+        }
+    }
+
+    #[test]
+    fn pair_needs_request_text_follows_pair_admissions_and_skips_plain_ones() {
+        use smg_grand_central::document::PolicySpec;
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let config = RouterConfig::default();
+        let stages = config.stage_table(None);
+        let check = |json: &str| {
+            let reg = PolicyRegistry::for_engine(
+                PolicyConfig::RoundRobin,
+                RoutingKeyOverrideConfig::default(),
+            );
+            let document: PolicySpec = serde_json::from_str(json).expect("a policy spec");
+            let spec = config
+                .hosted_policy(&document, &stages)
+                .expect("a valid policy spec");
+            engine_on(&reg, spec);
+            assert_eq!(reg.classic_made_or_asked(), 0);
+            (
+                reg.pair_needs_request_text(),
+                reg.any_policy_needs_request_text(None),
+            )
+        };
+
+        for (label, json, expected) in [
+            (
+                "prefill sent.uncached_tokens",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"prefill":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000}]}}},
+                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+                (true, true),
+            ),
+            (
+                "decode sent.uncached_tokens",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"decode":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000}]}}},
+                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+                (true, true),
+            ),
+            (
+                "smallest-first on sent.requests",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+                (true, true),
+            ),
+            (
+                "first-fit with sent.tokens",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"decode":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"first-fit"}]}}},
+                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+                (true, true),
+            ),
+            (
+                "first-fit request-only stays unsized",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"first-fit"}]}}},
+                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+                (false, false),
+            ),
+            (
+                "best-fit request-only stays unsized",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"best-fit"}]}}},
+                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+                (false, false),
+            ),
+            (
+                "fifo on sent.requests",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000,"order":"fifo"}]}}},
+                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+                (false, false),
+            ),
+            (
+                "quiet pair ahead of sized single",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                        {"match":{"model":"*"},"profile":"p","admission":"gate"}
+                    ]}"#,
+                (false, true),
+            ),
+        ] {
+            assert_eq!(check(json), expected, "{label}");
         }
     }
 }

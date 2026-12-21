@@ -389,7 +389,7 @@ impl Engine {
         for phase in PHASES {
             let mut needs = self.phase_needs[slot(phase)];
             let mut keyed = self.keyed[slot(phase)];
-            for (entry, asks) in self.bindings.iter().zip(&asked) {
+            for (at, (entry, asks)) in self.bindings.iter().zip(&asked).enumerate() {
                 let binding = &entry.binding;
                 if !binding.covers(phase) {
                     continue;
@@ -399,6 +399,12 @@ impl Engine {
                 };
                 let (own, marks) = self.place_reads(entry, index, phase);
                 needs = needs.or(own).or(asks.needs());
+                #[cfg(feature = "in-process")]
+                {
+                    needs.prompt_size |= self.admitted_sizes_prompt_at(at);
+                }
+                #[cfg(not(feature = "in-process"))]
+                let _ = at;
                 keyed |= binding.plan == Plan::Single
                     && (binding.sessions.is_some() || (own.ring && marks.owns()));
             }
@@ -423,8 +429,14 @@ impl Engine {
                         decode_rings[at] = Some(index);
                         reads_one = true;
                     }
+                    #[cfg(feature = "in-process")]
+                    let admitted_sizes = self.admitted_sizes_prompt_at(at);
                     let needs = &mut self.phase_needs[slot(side)];
                     *needs = needs.or(own).or(asks.needs());
+                    #[cfg(feature = "in-process")]
+                    {
+                        needs.prompt_size |= admitted_sizes;
+                    }
                 }
             }
         }

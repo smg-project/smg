@@ -3167,3 +3167,160 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
         restates
     );
 }
+
+#[test]
+fn admission_prompt_size_needs_propagate_to_bound_phases() {
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::view::Phase,
+        stages::StageRegistry,
+    };
+
+    let stages = StageRegistry::builtin().holding_requests();
+    let parse = |json: &str| {
+        let document: PolicySpec = serde_json::from_str(json).expect("a policy spec");
+        AppliedSpec::validate_in(&document, &stages, &[]).expect("a valid policy spec")
+    };
+    let sizes = |spec: &AppliedSpec| {
+        let engine = spec.engine();
+        (
+            spec.needs().prompt_size,
+            engine.needs_for_phase(Phase::Single).prompt_size,
+            engine.needs_for_phase(Phase::Prefill).prompt_size,
+            engine.needs_for_phase(Phase::Decode).prompt_size,
+        )
+    };
+
+    let pair_prefill_uncached = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"prefill":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_prefill_uncached),
+        (true, false, true, true),
+        "prefill sent.uncached_tokens needs prompt size on pair phases"
+    );
+
+    let pair_decode_uncached = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_decode_uncached),
+        (true, false, true, true),
+        "decode sent.uncached_tokens needs prompt size on pair phases"
+    );
+
+    let pair_rate_limit_tokens = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"rate_limits":[{"by":"admission","tokens_per_minute":1000,"mode":"enforce"}]}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_rate_limit_tokens),
+        (true, false, true, true),
+        "token rate limits need prompt size on pair phases"
+    );
+
+    for (order, metric, expected) in [
+        ("smallest-first", "sent.requests", (true, false, true, true)),
+        ("first-fit", "sent.tokens", (true, false, true, true)),
+        ("best-fit", "sent.tokens", (true, false, true, true)),
+        ("first-fit", "sent.requests", (false, false, false, false)),
+        ("best-fit", "sent.requests", (false, false, false, false)),
+    ] {
+        let pair_ordered = parse(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "admissions":{{"gate":{{"load_limits":{{"decode":[{{"limit":1,"metrics":[{{"name":"{metric}"}}]}}]}},
+                    "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                        "queues":[{{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"{order}"}}]}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
+        ));
+        assert_eq!(
+            sizes(&pair_ordered),
+            expected,
+            "{order} with {metric} on pd-pair"
+        );
+    }
+
+    let pair_matched_second = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_matched_second),
+        (true, false, true, true),
+        "request-matched binding ahead of an admitted pair binding keeps pair prompt_size"
+    );
+
+    let pair_fifo = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"order":"fifo"}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_fifo),
+        (false, false, false, false),
+        "fifo with sent.requests needs no prompt size"
+    );
+
+    let pair_count_only = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"count-only","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+    );
+    assert_eq!(
+        sizes(&pair_count_only),
+        (false, false, false, false),
+        "count-only scheduler queues hold nothing and need no prompt size"
+    );
+
+    let quiet_pair_over_sized_single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"profile":"p","admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&quiet_pair_over_sized_single),
+        (true, true, false, false),
+        "a single-only sized admission behind a catch-all pd-pair binding leaves pair phases unsized"
+    );
+}

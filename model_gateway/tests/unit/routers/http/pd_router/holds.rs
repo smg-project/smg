@@ -1,5 +1,6 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
+use openai_protocol::worker::WorkerStatus;
 use serde_json::json;
 
 use super::{
@@ -197,4 +198,601 @@ async fn the_ask_behind_a_held_pairs_turn_states_its_ticket() {
     assert_eq!(ended("turn"), 1, "the ask took the turn up");
     let left = ended("client") + ended("abandoned");
     assert_eq!(left, 0, "no turn was left on file");
+}
+
+type ChatGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+type ChatGates = Arc<std::sync::Mutex<HashMap<String, ChatGate>>>;
+
+pub(super) struct GatedChats {
+    pub(super) url: String,
+    order: Arc<std::sync::Mutex<Vec<String>>>,
+    gates: ChatGates,
+}
+
+impl GatedChats {
+    pub(super) async fn start(reply: &'static str) -> Self {
+        let reply: Value = serde_json::from_str(reply).expect("a JSON reply");
+        let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let gates: ChatGates = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let state = (Arc::clone(&order), Arc::clone(&gates), reply);
+        let chat = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let (order, gates, reply) = state.clone();
+            async move {
+                let text = body["messages"][0]["content"].as_str().unwrap_or("");
+                let tag = text.split(':').next().unwrap_or("").to_owned();
+                order
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(tag.clone());
+                let gate = gates
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&tag)
+                    .cloned();
+                if let Some((reached, release)) = gate {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+                axum::Json(reply)
+            }
+        });
+        let app = axum::Router::new()
+            .route(ChatCompletionRequest::ROUTE, chat)
+            .fallback(axum::routing::any(|| async { axum::Json(json!({})) }));
+        Self {
+            url: tests::spawn_stub(app).await,
+            order,
+            gates,
+        }
+    }
+
+    pub(super) fn hold(&self, tag: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tag.to_owned(), (Arc::clone(&reached), Arc::clone(&release)));
+        (reached, release)
+    }
+
+    pub(super) fn seen(&self) -> Vec<String> {
+        self.order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+pub(super) fn smallest_first_pair_spec() -> &'static str {
+    r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+            "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "queues":[{"size":10,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+        "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#
+}
+
+pub(super) fn fit_pair_spec(order: &str) -> String {
+    let rules = if order == "best-fit" {
+        r#"{"limit":10,"metrics":[{"name":"sent.tokens"}]}"#
+    } else {
+        r#"{"limit":2,"metrics":[{"name":"sent.requests"}]},{"limit":10,"metrics":[{"name":"sent.tokens"}]}"#
+    };
+    format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "admissions":{{"gate":{{"load_limits":{{"decode":[{rules}]}},
+                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                    "queues":[{{"size":10,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"{order}"}}]}}}}}},
+            "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
+    )
+}
+
+fn sent_uncached_pair_spec(role: &str) -> String {
+    format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin","sent_report_delay_ms":600000}}}},
+            "admissions":{{"gate":{{"load_limits":{{"{role}":[{{"limit":60,"metrics":[{{"name":"sent.uncached_tokens"}}]}}]}},
+                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                    "queues":[{{"size":4,"timeout_ms":60000}}]}}}}}},
+            "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}}]}}"#
+    )
+}
+
+pub(super) fn hash_prefix_affinity_pair_spec() -> &'static str {
+    r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"block_size":16,"boundaries":[16]},
+        "index":{"*":{"kind":"hash","ttl_s":300}},
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{
+            "cache_p":{"filter":["healthy"],"score":[{"prefix-affinity":{"weight":4.0}},"least-requests"],"pick":"best"},
+            "plain":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"cache_p","decode":"plain"}}]}"#
+}
+
+fn engine_pd_router(spec_json: &str, prefills: &[&str], decodes: &[&str]) -> PDRouter {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::{
+        config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+        routers::{
+            common::placement::hold::engine_under, grpc::backend_client::BasicWorkerBuilder,
+        },
+    };
+
+    let policies = Arc::new(PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    ));
+    let router = PDRouter {
+        policy_registry: policies,
+        ..create_test_pd_router()
+    };
+    let register = |url: &str, role: WorkerType| {
+        let worker = BasicWorkerBuilder::new(url.to_owned())
+            .worker_type(role)
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        router.worker_registry.register_or_replace(Arc::new(worker));
+    };
+    for &url in prefills {
+        register(url, WorkerType::Prefill);
+    }
+    for &url in decodes {
+        register(url, WorkerType::Decode);
+    }
+    let document: PolicySpec = serde_json::from_str(spec_json).expect("a policy spec");
+    let engine = engine_under(&router.worker_registry, &document);
+    router.policy_registry.set_engine(engine);
+    router
+}
+
+pub(super) fn tagged_prompt(
+    tag: &str,
+    tokens: usize,
+    via_header: bool,
+) -> (String, Option<HeaderMap>) {
+    if via_header {
+        let mut headers = HeaderMap::new();
+        let ids = (1..=tokens)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        headers.insert(
+            "x-smg-routing-tokens",
+            HeaderValue::from_str(&ids).expect("valid token header"),
+        );
+        (format!("{tag}:hi"), Some(headers))
+    } else {
+        let prefix = format!("{tag}:");
+        let pad = (tokens * 4).saturating_sub(prefix.len());
+        (format!("{prefix}{}", "a".repeat(pad)), None)
+    }
+}
+
+async fn send_chat(router: &PDRouter, content: String, headers: Option<HeaderMap>) -> Response {
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": content}],
+    }))
+    .expect("a chat request");
+    router
+        .route_chat(headers.as_ref(), &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
+        .await
+}
+
+async fn wait_held(router: &PDRouter, expected: u64) {
+    let waited = tokio::time::timeout(Duration::from_secs(5), async {
+        while counted(router, "held", "") < expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "timed out waiting for held >= {expected}; saw {}",
+        counted(router, "held", "")
+    );
+}
+
+#[tokio::test]
+async fn standalone_http_pair_smallest_first_orders_plain_text_and_routing_tokens() {
+    for (label, via_header) in [("plain-text", false), ("routing-tokens-header", true)] {
+        let (prefill, _) = spawn_recording_stub("{}").await;
+        let decode = GatedChats::start(r#"{"choices":[]}"#).await;
+        let (ahead_reached, ahead_release) = decode.hold("ahead");
+        let router = engine_pd_router(smallest_first_pair_spec(), &[&prefill], &[&decode.url]);
+
+        let (p_ahead, h_ahead) = tagged_prompt("ahead", 4, via_header);
+        let fut_ahead = send_chat(&router, p_ahead, h_ahead);
+        tokio::pin!(fut_ahead);
+        tokio::select! {
+            biased;
+            waited = tokio::time::timeout(Duration::from_secs(5), ahead_reached.notified()) => {
+                waited.expect("ahead reached decode");
+            }
+            res = &mut fut_ahead => panic!("ahead finished before release: {}", res.status()),
+        }
+
+        let (p_large, h_large) = tagged_prompt("large", 32, via_header);
+        let fut_large = send_chat(&router, p_large, h_large);
+        tokio::pin!(fut_large);
+        tokio::select! {
+            biased;
+            () = wait_held(&router, 1) => {}
+            res = &mut fut_ahead => panic!("ahead finished early: {}", res.status()),
+            res = &mut fut_large => panic!("large finished before ahead released: {}", res.status()),
+        }
+
+        let (p_small, h_small) = tagged_prompt("small", 4, via_header);
+        let fut_small = send_chat(&router, p_small, h_small);
+        tokio::pin!(fut_small);
+        tokio::select! {
+            biased;
+            () = wait_held(&router, 2) => {}
+            res = &mut fut_ahead => panic!("ahead finished early: {}", res.status()),
+            res = &mut fut_large => panic!("large finished early: {}", res.status()),
+            res = &mut fut_small => panic!("small finished early: {}", res.status()),
+        }
+
+        ahead_release.notify_one();
+        let (r_ahead, r_large, r_small) = tokio::join!(fut_ahead, fut_large, fut_small);
+        for res in [r_ahead, r_large, r_small] {
+            assert_eq!(res.status(), StatusCode::OK, "{label}");
+        }
+        assert_eq!(
+            decode.seen(),
+            vec!["ahead", "small", "large"],
+            "smallest-first must dispatch small before large ({label})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn standalone_http_pair_first_fit_and_best_fit_order_plain_text_and_routing_tokens() {
+    for (label, via_header) in [("plain-text", false), ("routing-tokens-header", true)] {
+        let (prefill, _) = spawn_recording_stub("{}").await;
+        let decode = GatedChats::start(r#"{"choices":[]}"#).await;
+        let (stays_reached, stays_release) = decode.hold("stays");
+        let (leaves_reached, leaves_release) = decode.hold("leaves");
+        let router = engine_pd_router(&fit_pair_spec("first-fit"), &[&prefill], &[&decode.url]);
+        assert_eq!(
+            send_chat(&router, "prime:hi".to_owned(), None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let (p_s, h_s) = tagged_prompt("stays", 5, via_header);
+        let fut_stays = send_chat(&router, p_s, h_s);
+        tokio::pin!(fut_stays);
+        tokio::select! {
+            biased;
+            waited = tokio::time::timeout(Duration::from_secs(5), stays_reached.notified()) => {
+                waited.expect("stays reached decode");
+            }
+            res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+        }
+
+        let (p_l, h_l) = tagged_prompt("leaves", 5, via_header);
+        let fut_leaves = send_chat(&router, p_l, h_l);
+        tokio::pin!(fut_leaves);
+        tokio::select! {
+            biased;
+            waited = tokio::time::timeout(Duration::from_secs(5), leaves_reached.notified()) => {
+                waited.expect("leaves reached decode");
+            }
+            res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+            res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+        }
+
+        let (p_big, h_big) = tagged_prompt("too_big", 8, via_header);
+        let fut_big = send_chat(&router, p_big, h_big);
+        tokio::pin!(fut_big);
+        tokio::select! {
+            biased;
+            () = wait_held(&router, 1) => {}
+            res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+            res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+            res = &mut fut_big => panic!("too_big finished before release: {}", res.status()),
+        }
+
+        let (p_fits, h_fits) = tagged_prompt("fits", 4, via_header);
+        let fut_fits = send_chat(&router, p_fits, h_fits);
+        tokio::pin!(fut_fits);
+        tokio::select! {
+            biased;
+            () = wait_held(&router, 2) => {}
+            res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+            res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+            res = &mut fut_big => panic!("too_big finished early: {}", res.status()),
+            res = &mut fut_fits => panic!("fits finished early: {}", res.status()),
+        }
+
+        leaves_release.notify_one();
+        let (mut r_leaves, mut r_fits, mut r_big) = (None, None, None);
+        while r_leaves.is_none() || r_fits.is_none() {
+            tokio::select! {
+                res = &mut fut_leaves, if r_leaves.is_none() => r_leaves = Some(res),
+                res = &mut fut_fits, if r_fits.is_none() => r_fits = Some(res),
+                res = &mut fut_big, if r_big.is_none() => r_big = Some(res),
+                res = &mut fut_stays => panic!("stays finished before release: {}", res.status()),
+            }
+        }
+        stays_release.notify_one();
+        let r_stays = fut_stays.await;
+        let r_big = match r_big {
+            Some(res) => res,
+            None => fut_big.await,
+        };
+        for res in [
+            r_stays,
+            r_leaves.expect("leaves"),
+            r_fits.expect("fits"),
+            r_big,
+        ] {
+            assert_eq!(res.status(), StatusCode::OK, "{label}");
+        }
+        assert_eq!(
+            decode.seen(),
+            vec!["prime", "stays", "leaves", "fits", "too_big"],
+            "first-fit must admit fits before oversized too_big ({label})"
+        );
+    }
+
+    for (label, via_header) in [("plain-text", false), ("routing-tokens-header", true)] {
+        let (prefill, _) = spawn_recording_stub("{}").await;
+        let decode = GatedChats::start(r#"{"choices":[]}"#).await;
+        let (stays_reached, stays_release) = decode.hold("stays");
+        let (leaves_reached, leaves_release) = decode.hold("leaves");
+        let router = engine_pd_router(&fit_pair_spec("best-fit"), &[&prefill], &[&decode.url]);
+        assert_eq!(
+            send_chat(&router, "prime:hi".to_owned(), None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let (p_s, h_s) = tagged_prompt("stays", 5, via_header);
+        let fut_stays = send_chat(&router, p_s, h_s);
+        tokio::pin!(fut_stays);
+        tokio::select! {
+            biased;
+            waited = tokio::time::timeout(Duration::from_secs(5), stays_reached.notified()) => {
+                waited.expect("stays reached decode");
+            }
+            res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+        }
+
+        let (p_l, h_l) = tagged_prompt("leaves", 5, via_header);
+        let fut_leaves = send_chat(&router, p_l, h_l);
+        tokio::pin!(fut_leaves);
+        tokio::select! {
+            biased;
+            waited = tokio::time::timeout(Duration::from_secs(5), leaves_reached.notified()) => {
+                waited.expect("leaves reached decode");
+            }
+            res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+            res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+        }
+
+        let (p_small, h_small) = tagged_prompt("small", 2, via_header);
+        let fut_small = send_chat(&router, p_small, h_small);
+        tokio::pin!(fut_small);
+        tokio::select! {
+            biased;
+            () = wait_held(&router, 1) => {}
+            res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+            res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+            res = &mut fut_small => panic!("small finished early: {}", res.status()),
+        }
+
+        let (p_snug, h_snug) = tagged_prompt("snug", 5, via_header);
+        let fut_snug = send_chat(&router, p_snug, h_snug);
+        tokio::pin!(fut_snug);
+        tokio::select! {
+            biased;
+            () = wait_held(&router, 2) => {}
+            res = &mut fut_stays => panic!("stays finished early: {}", res.status()),
+            res = &mut fut_leaves => panic!("leaves finished early: {}", res.status()),
+            res = &mut fut_small => panic!("small finished early: {}", res.status()),
+            res = &mut fut_snug => panic!("snug finished early: {}", res.status()),
+        }
+
+        leaves_release.notify_one();
+        let (mut r_leaves, mut r_snug, mut r_small) = (None, None, None);
+        while r_leaves.is_none() || r_snug.is_none() || r_small.is_none() {
+            tokio::select! {
+                res = &mut fut_leaves, if r_leaves.is_none() => r_leaves = Some(res),
+                res = &mut fut_snug, if r_snug.is_none() => r_snug = Some(res),
+                res = &mut fut_small, if r_small.is_none() => r_small = Some(res),
+                res = &mut fut_stays => panic!("stays finished before release: {}", res.status()),
+            }
+        }
+        stays_release.notify_one();
+        let r_stays = fut_stays.await;
+        for res in [
+            r_stays,
+            r_leaves.expect("leaves"),
+            r_snug.expect("snug"),
+            r_small.expect("small"),
+        ] {
+            assert_eq!(res.status(), StatusCode::OK, "{label}");
+        }
+        assert_eq!(
+            decode.seen(),
+            vec!["prime", "stays", "leaves", "snug", "small"],
+            "best-fit must admit snug before small ({label})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn standalone_http_pair_sent_uncached_tokens_holds_on_prefill_and_decode() {
+    for role in ["prefill", "decode"] {
+        let prefill = GatedChats::start("{}").await;
+        let decode = GatedChats::start(r#"{"choices":[]}"#).await;
+        let gated = if role == "prefill" { &prefill } else { &decode };
+        let (first_reached, first_release) = gated.hold("first");
+        let router = engine_pd_router(
+            &sent_uncached_pair_spec(role),
+            &[&prefill.url],
+            &[&decode.url],
+        );
+
+        let (p1, _) = tagged_prompt("first", 65, false);
+        let fut1 = send_chat(&router, p1, None);
+        tokio::pin!(fut1);
+        tokio::select! {
+            biased;
+            waited = tokio::time::timeout(Duration::from_secs(5), first_reached.notified()) => {
+                waited.expect("first reached gated worker");
+            }
+            res = &mut fut1 => panic!("first finished before release: {}", res.status()),
+        }
+
+        let (p2, _) = tagged_prompt("second", 65, false);
+        let fut2 = send_chat(&router, p2, None);
+        tokio::pin!(fut2);
+        let held = tokio::select! {
+            biased;
+            () = tokio::time::sleep(Duration::from_millis(200)) => true,
+            res = &mut fut1 => panic!("first finished early: {}", res.status()),
+            res = &mut fut2 => panic!(
+                "second must be held under sent.uncached_tokens on {role}, got {}",
+                res.status()
+            ),
+        };
+        assert!(held);
+        assert_eq!(counted(&router, "held", ""), 1, "role={role}");
+        assert_eq!(gated.seen(), vec!["first"], "role={role}");
+
+        first_release.notify_one();
+        let (r1, r2) = tokio::join!(fut1, fut2);
+        assert_eq!(r1.status(), StatusCode::OK, "role={role}");
+        assert_eq!(r2.status(), StatusCode::OK, "role={role}");
+        assert_eq!(gated.seen(), vec!["first", "second"], "role={role}");
+    }
+}
+
+#[tokio::test]
+async fn standalone_http_pair_prefix_affinity_hash_index_honors_routing_tokens() {
+    let (p1_url, p1_seen) = spawn_recording_stub("{}").await;
+    let (p2_url, p2_seen) = spawn_recording_stub("{}").await;
+    let (d1_url, _) = spawn_recording_stub(r#"{"choices":[]}"#).await;
+    let router = engine_pd_router(
+        hash_prefix_affinity_pair_spec(),
+        &[&p1_url, &p2_url],
+        &[&d1_url],
+    );
+    tokio::task::yield_now().await;
+    let p1 = router
+        .worker_registry
+        .get_by_url(&p1_url)
+        .expect("p1 registered");
+    let p2 = router
+        .worker_registry
+        .get_by_url(&p2_url)
+        .expect("p2 registered");
+
+    p2.increment_load();
+    p2.increment_load();
+    let (prompt, headers) = tagged_prompt("prefix", 16, true);
+    let first = send_chat(&router, prompt.clone(), headers.clone()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        (seen_by(&p1_seen), seen_by(&p2_seen)),
+        (1, 0),
+        "initial request lands on idle p1"
+    );
+
+    p2.decrement_load();
+    p2.decrement_load();
+    p1.increment_load();
+    p1.increment_load();
+
+    let mut other_headers = HeaderMap::new();
+    other_headers.insert(
+        "x-smg-routing-tokens",
+        HeaderValue::from_static("101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116"),
+    );
+    let miss = send_chat(&router, "other:hi".to_owned(), Some(other_headers)).await;
+    assert_eq!(miss.status(), StatusCode::OK);
+    assert_eq!(
+        (seen_by(&p1_seen), seen_by(&p2_seen)),
+        (1, 1),
+        "unmatched tokens steer to idle p2"
+    );
+
+    for _ in 0..4 {
+        let repeat = send_chat(&router, prompt.clone(), headers.clone()).await;
+        assert_eq!(repeat.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        (seen_by(&p1_seen), seen_by(&p2_seen)),
+        (5, 1),
+        "hash-indexed prefix-affinity must route repeated x-smg-routing-tokens back to p1"
+    );
+}
+
+#[tokio::test]
+async fn standalone_http_count_tokens_honors_routing_tokens_header() {
+    let spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"block_size":16,"boundaries":[16]},
+        "index":{"*":{"kind":"hash","ttl_s":300}},
+        "profiles":{
+            "cache_p":{"filter":["healthy"],"score":[{"prefix-affinity":{"weight":4.0}},"least-requests"],"pick":"best"}
+        },
+        "bindings":[{"match":{"model":"*"},"profile":"cache_p"}]}"#;
+
+    let (p1_url, p1_seen) = spawn_recording_stub(r#"{"input_tokens":16}"#).await;
+    let (p2_url, p2_seen) = spawn_recording_stub(r#"{"input_tokens":16}"#).await;
+    let router = engine_pd_router(spec, &[&p1_url, &p2_url], &[DECODE]);
+    tokio::task::yield_now().await;
+    let p1 = router
+        .worker_registry
+        .get_by_url(&p1_url)
+        .expect("p1 registered");
+    let p2 = router
+        .worker_registry
+        .get_by_url(&p2_url)
+        .expect("p2 registered");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body = || -> CountMessageTokensRequest {
+        serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .expect("a count request")
+    };
+    let (_, headers) = tagged_prompt("count", 16, true);
+
+    p2.increment_load();
+    let res = router
+        .route_messages_count_tokens(headers.as_ref(), &tenant, body(), UNKNOWN_MODEL_ID)
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!((seen_by(&p1_seen), seen_by(&p2_seen)), (1, 0));
+
+    p2.decrement_load();
+    p1.increment_load();
+    p1.increment_load();
+    for _ in 0..3 {
+        let res = router
+            .route_messages_count_tokens(headers.as_ref(), &tenant, body(), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        (seen_by(&p1_seen), seen_by(&p2_seen)),
+        (4, 0),
+        "count_tokens must pass x-smg-routing-tokens so hash-indexed prefix-affinity hits p1"
+    );
 }

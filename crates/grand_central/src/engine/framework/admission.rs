@@ -28,7 +28,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -2432,13 +2432,20 @@ impl Admitted {
     }
 
     pub(crate) fn needs(&self) -> (bool, bool) {
-        let mut rules = self.admissions.iter().flat_map(|a| a.rules.iter());
-        let sizes = rules.any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
+        let sizes = self.admissions.iter().any(Admission::sizes_prompt);
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
         (
             self.has_load_limits(),
             sizes || limits.any(Limit::counts_tokens),
         )
+    }
+
+    pub(crate) fn sizes_prompt_at(&self, at: u32) -> bool {
+        let admission = self
+            .of_binding(at)
+            .and_then(|place| self.admissions.get(place))
+            .is_some_and(Admission::sizes_prompt);
+        admission || self.trues_at(at)
     }
 
     #[cfg(feature = "follower")]
@@ -3446,6 +3453,15 @@ impl Kept {
     }
 }
 
+impl Admission {
+    fn sizes_prompt(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.terms.sizes_sends() || rule.left.is_some())
+            || (self.hold.enforce && self.hold.entries.by_size())
+    }
+}
+
 impl Engine {
     pub(crate) fn admit(&mut self, admitted: Admitted) {
         if admitted.has_load_limits() {
@@ -3454,8 +3470,27 @@ impl Engine {
         if admitted.puts_out() {
             self.seat_flags |= PUTS_OUT;
         }
+        for phase in PHASES {
+            for (at, entry) in self.bindings.iter().enumerate() {
+                if !entry.covers(phase) {
+                    continue;
+                }
+                if u32::try_from(at).is_ok_and(|at| admitted.sizes_prompt_at(at)) {
+                    self.phase_needs[slot(phase)].prompt_size = true;
+                }
+                if entry.binding.model == "*" {
+                    break;
+                }
+            }
+        }
         self.admitted = Some(Arc::new(admitted));
         self.count_sends();
+    }
+
+    pub(super) fn admitted_sizes_prompt_at(&self, at: usize) -> bool {
+        self.admitted
+            .as_ref()
+            .is_some_and(|on| u32::try_from(at).is_ok_and(|at| on.sizes_prompt_at(at)))
     }
 
     #[cfg(feature = "controller")]
