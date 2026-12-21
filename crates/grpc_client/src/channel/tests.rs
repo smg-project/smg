@@ -2347,13 +2347,12 @@ async fn kv_event_sibling_post_headers_drop_fails_over_to_primary_when_primary_i
     let status = tonic::Status::from_error(err);
     assert!(is_transport_failure(&status));
     assert_eq!(
-        status
-            .metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("failover"),
+        status.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_FAILOVER
+        ))
     );
-    assert_eq!(main.shared.kv.prefer_primary.load(Ordering::Acquire), 1);
+    assert!(main.shared.kv.prefer_primary.load(Ordering::Acquire));
 
     let failover_resp = subscribe_rpc(&main, "/kv/StreamRetry")
         .await
@@ -2492,10 +2491,10 @@ async fn kv_event_sibling_retires_unresponsive_primary_within_liveness_budget() 
         .expect_err("probe 1 retires unresponsive primary");
     assert!(is_keep_alive_timeout(&p1));
     assert_eq!(
-        p1.metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("retired"),
+        p1.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
     );
 
     let gen_err = gen_fut
@@ -2512,10 +2511,10 @@ async fn kv_event_sibling_retires_unresponsive_primary_within_liveness_budget() 
         .await
         .expect_err("probe 2 redial against refused endpoint fails with retired tag");
     assert_eq!(
-        p2.metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("retired"),
+        p2.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
     );
     let elapsed = started.elapsed();
     assert!(
@@ -2523,7 +2522,7 @@ async fn kv_event_sibling_retires_unresponsive_primary_within_liveness_budget() 
         "unresponsive primary must be retired within the 15s stale budget, took {elapsed:?}"
     );
     assert!(
-        primary.shared.kv.prefer_primary.load(Ordering::Acquire) >= 1,
+        primary.shared.kv.prefer_primary.load(Ordering::Acquire),
         "retiring unrecoverable primary must route next subscribe to primary"
     );
 
@@ -2623,10 +2622,10 @@ async fn kv_event_sibling_heals_transient_primary_stall_without_dropping_sibling
         .await
         .expect_err("probe 1 retires stalled conn1");
     assert_eq!(
-        p1.metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("retired"),
+        p1.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
     );
     let gen_err = gen_fut
         .await
@@ -2641,7 +2640,7 @@ async fn kv_event_sibling_heals_transient_primary_stall_without_dropping_sibling
     let conn2 = primary.shared.live().expect("primary healed on conn2");
     assert!(!Arc::ptr_eq(&conn1.end, &conn2.end));
     assert!(sibling.shared.live_ready().is_some());
-    assert_eq!(primary.shared.kv.prefer_primary.load(Ordering::Acquire), 0);
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
     let resp = call(
         &mut primary,
         request("/svc/Generate", tonic::body::Body::empty()),
@@ -2696,13 +2695,16 @@ async fn sibling_post_head_error_preserves_status_and_strips_spoofed_metadata() 
                     let resp = http::Response::builder()
                         .status(200)
                         .header("content-type", "application/grpc")
-                        .header("x-smg-kv-channel", "retired")
+                        .header(super::KV_HDR, super::KV_RETIRED)
                         .body(())
                         .expect("headers");
                     let mut send = respond.send_response(resp, false).expect("send headers");
                     let mut trailers = http::HeaderMap::new();
                     trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
-                    trailers.insert("x-smg-kv-channel", http::HeaderValue::from_static("failover"));
+                    trailers.insert(
+                        super::KV_HDR,
+                        http::HeaderValue::from_static(super::KV_FAILOVER),
+                    );
                     let _ = send.send_trailers(trailers);
                 }
             }
@@ -2749,11 +2751,11 @@ async fn sibling_post_head_error_preserves_status_and_strips_spoofed_metadata() 
     )
     .await
     .expect("spoof response");
-    assert!(spoofed.headers().get("x-smg-kv-channel").is_none());
+    assert!(spoofed.headers().get(super::KV_HDR).is_none());
     let collected = spoofed.into_body().collect().await.expect("collect");
     assert!(collected
         .trailers()
-        .and_then(|t| t.get("x-smg-kv-channel"))
+        .and_then(|t| t.get(super::KV_HDR))
         .is_none());
 
     let mut body = subscribe_rpc(&primary, "/kv/Stream")
@@ -2772,13 +2774,12 @@ async fn sibling_post_head_error_preserves_status_and_strips_spoofed_metadata() 
     assert_eq!(status.code(), tonic::Code::ResourceExhausted);
     assert!(is_transport_failure(&status));
     assert_eq!(
-        status
-            .metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("failover"),
+        status.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_FAILOVER
+        ))
     );
-    assert_eq!(primary.shared.kv.prefer_primary.load(Ordering::Acquire), 1);
+    assert!(primary.shared.kv.prefer_primary.load(Ordering::Acquire));
 
     let (s2_client, s2_server) = tokio::io::duplex(64 * 1024);
     let (drop_s2_tx, drop_s2_rx) = oneshot::channel::<()>();
@@ -2802,7 +2803,11 @@ async fn sibling_post_head_error_preserves_status_and_strips_spoofed_metadata() 
         drop(send);
         drop(conn);
     });
-    primary.shared.kv.prefer_primary.store(0, Ordering::Release);
+    primary
+        .shared
+        .kv
+        .prefer_primary
+        .store(false, Ordering::Release);
     *primary.shared.live.lock().unwrap() = None;
     attach_duplex(
         &sibling,
@@ -2824,8 +2829,8 @@ async fn sibling_post_head_error_preserves_status_and_strips_spoofed_metadata() 
         .expect_err("double failure returns transport error");
     let status2 = tonic::Status::from_error(err2);
     assert!(is_transport_failure(&status2));
-    assert!(status2.metadata().get("x-smg-kv-channel").is_none());
-    assert_eq!(primary.shared.kv.prefer_primary.load(Ordering::Acquire), 0);
+    assert!(status2.metadata().get(super::KV_HDR).is_none());
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
 
     let _ = stop_p_tx.send(());
     drop(body);
@@ -2913,14 +2918,14 @@ async fn primary_probe_ignores_remote_refused_stream_during_quiet_prefill() {
         .expect_err("REFUSED_STREAM surfaces error");
     assert_eq!(err.code(), tonic::Code::Unavailable);
     assert!(
-        err.metadata().get("x-smg-kv-channel").is_none(),
+        err.metadata().get(super::KV_HDR).is_none(),
         "remote REFUSED_STREAM must not retire primary: {err:?}"
     );
     assert!(Arc::ptr_eq(
         &primary.shared.live().expect("conn1 stays live").end,
         &conn1_end,
     ));
-    assert_eq!(primary.shared.kv.prefer_primary.load(Ordering::Acquire), 0);
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
 
     let _ = finish_gen_tx.send(());
     let resp = gen_fut.await.expect("quiet prefill completes on conn1");
@@ -3020,12 +3025,12 @@ async fn redial_probe_preserves_replacement_with_progress_and_newer_generation()
         .await
         .expect("probe task")
         .expect_err("stalled probe 2 times out");
-    assert!(err.metadata().get("x-smg-kv-channel").is_none());
+    assert!(err.metadata().get(super::KV_HDR).is_none());
     assert!(Arc::ptr_eq(
         &primary.shared.live().expect("conn2 not retired").end,
         &conn2.end,
     ));
-    assert_eq!(primary.shared.kv.prefer_primary.load(Ordering::Acquire), 0);
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
 
     // Subcase B: probe 2 stalled on conn2 must not retire a newer conn3 published meanwhile.
     let (c3_client, c3_server) = tokio::io::duplex(64 * 1024);
@@ -3085,7 +3090,7 @@ async fn redial_probe_preserves_replacement_with_progress_and_newer_generation()
         .await
         .expect("probe2 task")
         .expect_err("probe2 times out");
-    assert!(err2.metadata().get("x-smg-kv-channel").is_none());
+    assert!(err2.metadata().get(super::KV_HDR).is_none());
     assert!(Arc::ptr_eq(
         &primary2.shared.live().expect("conn3 stays live").end,
         &conn3_end,
@@ -3125,8 +3130,11 @@ async fn probe_headers_do_not_count_as_external_rx_progress() {
             .header("content-type", "application/grpc")
             .body(())
             .expect("headers");
-        let _send = respond.send_response(resp, false).expect("send headers");
+        let mut send = respond.send_response(resp, false).expect("send headers");
+        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 9, 1, 2]), false)
+            .expect("send partial probe data frame");
         let _ = conn.accept().await;
+        drop(send);
     });
 
     #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
@@ -3168,10 +3176,10 @@ async fn probe_headers_do_not_count_as_external_rx_progress() {
         .await
         .expect_err("probe stalled after headers still retires conn1");
     assert_eq!(
-        err.metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("retired"),
+        err.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
     );
     assert_eq!(conn1_end.rx_seq.load(Ordering::Acquire), before);
     assert!(primary.shared.live().is_none());
@@ -3259,13 +3267,13 @@ async fn concurrent_redial_between_probes_keeps_healthy_conn2_and_retires_blackh
         .await
         .expect_err("probe 1 retires blackholed conn1");
     assert_eq!(
-        r1.metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("retired"),
+        r1.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
     );
     assert!(primary.shared.live().is_none());
-    assert_eq!(primary.shared.kv.prefer_primary.load(Ordering::Acquire), 0);
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
 
     let conn2_end = attach_duplex(&primary, p2_c, STREAM_WINDOW, CONNECTION_WINDOW).await;
     let p_clone = primary.clone();
@@ -3286,14 +3294,14 @@ async fn concurrent_redial_between_probes_keeps_healthy_conn2_and_retires_blackh
         .expect("probe 2 task")
         .expect_err("slow probe 2 times out");
     assert!(
-        r2.metadata().get("x-smg-kv-channel").is_none(),
+        r2.metadata().get(super::KV_HDR).is_none(),
         "healthy streaming conn2 must not be retired: {r2:?}"
     );
     assert!(Arc::ptr_eq(
         &primary.shared.live().expect("conn2 remains live").end,
         &conn2_end,
     ));
-    assert_eq!(primary.shared.kv.prefer_primary.load(Ordering::Acquire), 0);
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
 
     // Case 2: concurrent RPC repopulates blackholed conn2 between Probe 1 and Probe 2.
     let (b1_c, b1_s) = tokio::io::duplex(64 * 1024);
@@ -3320,12 +3328,12 @@ async fn concurrent_redial_between_probes_keeps_healthy_conn2_and_retires_blackh
         .await
         .expect_err("probe 1 retires conn1");
     assert_eq!(
-        e1.metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("retired"),
+        e1.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
     );
-    assert_eq!(primary2.shared.kv.prefer_primary.load(Ordering::Acquire), 0);
+    assert!(!primary2.shared.kv.prefer_primary.load(Ordering::Acquire));
 
     attach_duplex(&primary2, b2_c, STREAM_WINDOW, CONNECTION_WINDOW).await;
     let mut gen_ch = primary2.clone();
@@ -3339,15 +3347,14 @@ async fn concurrent_redial_between_probes_keeps_healthy_conn2_and_retires_blackh
         .await
         .expect_err("probe 2 retires blackholed conn2");
     assert_eq!(
-        e2.metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("retired"),
+        e2.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
     );
     assert!(primary2.shared.live().is_none());
-    assert_eq!(
+    assert!(
         primary2.shared.kv.prefer_primary.load(Ordering::Acquire),
-        1,
         "2nd consecutive retired probe must set prefer_primary even when s.live was repopulated"
     );
     let gen_err = gen_fut
@@ -3402,11 +3409,390 @@ async fn primary_fallback_probe_does_not_retire_on_slow_get_model_info() {
         &primary.shared.live().expect("conn1 stays live").end,
         &conn1_end,
     ));
-    assert_eq!(primary.shared.kv.prefer_primary.load(Ordering::Acquire), 0);
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
 
     drop(sibling);
     drop(primary);
     peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn primary_probe_does_not_retire_when_queued_behind_max_concurrent_streams() {
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (gen_seen_tx, gen_seen_rx) = oneshot::channel::<()>();
+    let (finish_gen_tx, finish_gen_rx) = oneshot::channel::<()>();
+    let (probe_seen_tx, probe_seen_rx) = oneshot::channel::<()>();
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only MAX_CONCURRENT_STREAMS=1 peer"
+    )]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .handshake::<_, Bytes>(p_server)
+            .await
+            .expect("primary h2");
+        let Some(Ok((gen_req, mut gen_respond))) = conn.accept().await else {
+            return;
+        };
+        assert_eq!(gen_req.uri().path(), "/svc/Generate");
+        let _ = gen_seen_tx.send(());
+        tokio::select! {
+            _ = finish_gen_rx => {}
+            extra = conn.accept() => panic!("MAX_CONCURRENT_STREAMS=1 must block probe while prefill is open, got {extra:?}"),
+        }
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "0")
+            .body(())
+            .expect("gen ok");
+        let _ = gen_respond.send_response(resp, true);
+        let mut held = Vec::new();
+        let mut probe_seen_tx = Some(probe_seen_tx);
+        while let Some(Ok((req, respond))) = conn.accept().await {
+            if req.uri().path() == "/kv/ProbeAfter" {
+                if let Some(tx) = probe_seen_tx.take() {
+                    let _ = tx.send(());
+                }
+                held.push(respond);
+            }
+        }
+        drop(held);
+    });
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+
+    let primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    let conn1_end = attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+
+    let mut gen_ch = primary.clone();
+    let body = || tonic::body::Body::new(OneFrame(Some(Bytes::from_static(&[0, 0, 0, 0, 0]))));
+    #[expect(clippy::disallowed_methods, reason = "test-only quiet prefill")]
+    let gen_task =
+        tokio::spawn(async move { call(&mut gen_ch, request("/svc/Generate", body())).await });
+    gen_seen_rx
+        .await
+        .expect("quiet prefill occupies sole stream slot");
+
+    let ch = primary.clone();
+    let queued = primary
+        .shared
+        .probe(tonic::Request::new(()), move |req| async move {
+            let mut ch = ch;
+            let (_, ext, ()) = req.into_parts();
+            let mut http_req = request("/kv/ProbeQueued", body());
+            *http_req.extensions_mut() = ext;
+            let _ = call(&mut ch, http_req)
+                .await
+                .map_err(tonic::Status::from_error)?;
+            Ok(())
+        })
+        .await
+        .expect_err("queued probe times out without retiring occupied conn1");
+    assert!(queued.metadata().get(super::KV_HDR).is_none());
+    assert!(Arc::ptr_eq(
+        &primary.shared.live().expect("conn1 stays live").end,
+        &conn1_end,
+    ));
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let _ = finish_gen_tx.send(());
+    let gen_resp = gen_task
+        .await
+        .expect("gen task")
+        .expect("quiet prefill completes undisturbed");
+    assert_eq!(gen_resp.status(), http::StatusCode::OK);
+
+    let p_clone = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only dispatched probe")]
+    let dispatched = tokio::spawn(async move { probe_rpc(&p_clone, "/kv/ProbeAfter").await });
+    probe_seen_rx
+        .await
+        .expect("probe dispatched once slot opens");
+    let retired = dispatched
+        .await
+        .expect("probe task")
+        .expect_err("unanswered dispatched probe retires conn1");
+    assert_eq!(
+        retired.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    assert!(primary.shared.live().is_none());
+
+    drop(_sib);
+    drop(sibling);
+    drop(primary);
+    primary_peer.abort();
+    sibling_peer.abort();
+}
+
+#[tokio::test]
+async fn primary_probe_does_not_retire_on_graceful_remote_goaway() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (first_seen_tx, first_seen_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only GOAWAY peer")]
+    tokio::spawn({
+        let connections = Arc::clone(&connections);
+        async move {
+            let mut first_seen_tx = Some(first_seen_tx);
+            while let Ok((socket, _)) = listener.accept().await {
+                let goaway_on_second = connections.fetch_add(1, Ordering::SeqCst) == 0;
+                let mut seen_tx = if goaway_on_second {
+                    first_seen_tx.take()
+                } else {
+                    None
+                };
+                #[expect(clippy::disallowed_methods, reason = "test-only GOAWAY conn")]
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = tokio::io::split(socket);
+                    let mut preface = [0u8; 24];
+                    reader
+                        .read_exact(&mut preface)
+                        .await
+                        .expect("client preface");
+                    write_frame(&mut writer, 0x4, 0, 0, &[]).await;
+                    let mut opened: Vec<u32> = Vec::new();
+                    while let Some((kind, flags, id, payload)) = read_frame(&mut reader).await {
+                        match kind {
+                            0x4 if flags & 0x1 == 0 => {
+                                write_frame(&mut writer, 0x4, 0x1, 0, &[]).await;
+                            }
+                            0x6 if flags & 0x1 == 0 => {
+                                write_frame(&mut writer, 0x6, 0x1, 0, &payload).await;
+                            }
+                            0x1 => {
+                                opened.push(id);
+                                if goaway_on_second && opened.len() == 1 {
+                                    if let Some(tx) = seen_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    continue;
+                                }
+                                if goaway_on_second && opened.len() == 2 {
+                                    let mut goaway = opened[0].to_be_bytes().to_vec();
+                                    goaway.extend_from_slice(&0u32.to_be_bytes());
+                                    write_frame(&mut writer, 0x7, 0, 0, &goaway).await;
+                                    write_frame(
+                                        &mut writer,
+                                        0x1,
+                                        0x5,
+                                        opened[0],
+                                        &trailers_only_ok(),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                write_frame(&mut writer, 0x1, 0x5, id, &trailers_only_ok()).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        }
+    });
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+
+    let mut primary = super::connect_channel(&url).await.expect("connect primary");
+    let sibling = primary.kv_event_sibling();
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+
+    let mut gen_ch = primary.clone();
+    let body = || tonic::body::Body::new(OneFrame(Some(Bytes::from_static(&[0, 0, 0, 0, 0]))));
+    let gen_fut = call(&mut gen_ch, request("/svc/Generate", body()));
+    let probe_fut = async {
+        first_seen_rx.await.expect("first stream opened on peer");
+        probe_rpc(&primary, "/kv/Probe").await
+    };
+    let (gen_res, probe_res) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(gen_fut, probe_fut),
+    )
+    .await
+    .expect("both finish on graceful GOAWAY");
+    let gen_ok = gen_res.expect("accepted stream below GOAWAY last_stream_id finishes");
+    assert_eq!(
+        gen_ok.headers().get("grpc-status").map(|v| v.as_bytes()),
+        Some(&b"0"[..]),
+    );
+    let probe_err = probe_res.expect_err("probe above last_stream_id fails with GOAWAY");
+    assert!(probe_err.metadata().get(super::KV_HDR).is_none());
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let third = tokio::time::timeout(
+        Duration::from_secs(10),
+        call(&mut primary, request("/svc/Next", body())),
+    )
+    .await
+    .expect("redial after GOAWAY")
+    .expect("fresh conn2 succeeds");
+    assert_eq!(third.status(), http::StatusCode::OK);
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+    drop(_sib);
+    drop(sibling);
+    drop(primary);
+    sibling_peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefer_primary_persists_across_refused_and_cancelled_primary_subscribes() {
+    let refused = testing::refused_endpoint();
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let sib_subs = Arc::new(AtomicUsize::new(0));
+    let sib_subs_srv = Arc::clone(&sib_subs);
+
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let mut held = Vec::new();
+        while let Some(Ok((_req, mut respond))) = conn.accept().await {
+            sib_subs_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("headers");
+            held.push(respond.send_response(resp, false).expect("headers"));
+        }
+    });
+
+    let primary = Channel::unconnected(&refused.url, Duration::from_secs(1)).expect("primary");
+    let sibling = primary.kv_event_sibling();
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Initial")
+        .await
+        .expect("initial");
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 1);
+
+    for _ in 0..2 {
+        let e = probe_rpc(&primary, "/kv/Probe").await.expect_err("retired");
+        assert_eq!(
+            e.metadata().get(super::KV_HDR),
+            Some(&tonic::metadata::MetadataValue::from_static(
+                super::KV_RETIRED
+            ))
+        );
+    }
+    assert!(primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    assert!(subscribe_rpc(&primary, "/kv/Refused").await.is_err());
+    assert!(
+        primary.shared.kv.prefer_primary.load(Ordering::Acquire),
+        "refused primary retry must retain prefer_primary"
+    );
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 1);
+
+    let gate = primary.shared.dial_gate.lock().await;
+    {
+        let mut cancelled = Box::pin(subscribe_rpc(&primary, "/kv/Cancelled"));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+    }
+    drop(gate);
+    assert!(
+        primary.shared.kv.prefer_primary.load(Ordering::Acquire),
+        "cancelled primary retry must retain prefer_primary"
+    );
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 1);
+
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let pri_subs = Arc::new(AtomicUsize::new(0));
+    let pri_subs_srv = Arc::clone(&pri_subs);
+    #[expect(clippy::disallowed_methods, reason = "test-only recovered primary")]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server).await.expect("primary h2");
+        let mut held = Vec::new();
+        while let Some(Ok((_req, mut respond))) = conn.accept().await {
+            pri_subs_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("headers");
+            held.push(respond.send_response(resp, false).expect("headers"));
+        }
+    });
+    attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+
+    let _ok = subscribe_rpc(&primary, "/kv/PrimaryOk")
+        .await
+        .expect("recovered primary subscribe succeeds");
+    assert_eq!(pri_subs.load(Ordering::SeqCst), 1);
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 1);
+    assert!(
+        !primary.shared.kv.prefer_primary.load(Ordering::Acquire),
+        "verified primary subscribe clears prefer_primary"
+    );
+
+    let _back = subscribe_rpc(&primary, "/kv/BackToSib")
+        .await
+        .expect("subsequent subscribe uses sibling again");
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 2);
+
+    drop(_sib);
+    drop(_ok);
+    drop(_back);
+    drop(sibling);
+    drop(primary);
+    sibling_peer.abort();
+    primary_peer.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -3500,7 +3886,7 @@ async fn concurrent_probes_do_not_clear_rx_progress() {
         .expect("probe A task")
         .expect_err("probe A times out at t=4s");
     assert!(
-        err_a.metadata().get("x-smg-kv-channel").is_none(),
+        err_a.metadata().get(super::KV_HDR).is_none(),
         "concurrent probe B must not clear probe A's observed rx_seq progress: {err_a:?}"
     );
     assert!(Arc::ptr_eq(
@@ -3513,11 +3899,10 @@ async fn concurrent_probes_do_not_clear_rx_progress() {
         .expect("probe B task")
         .expect_err("probe B sees no rx during its own 4s window and retires conn1 at t=5s");
     assert_eq!(
-        err_b
-            .metadata()
-            .get("x-smg-kv-channel")
-            .and_then(|v| v.to_str().ok()),
-        Some("retired"),
+        err_b.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
     );
     assert!(primary.shared.live().is_none());
 

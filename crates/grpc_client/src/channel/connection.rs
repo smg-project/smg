@@ -113,13 +113,14 @@ impl End {
         let _ = count.then(|| self.rx_seq.fetch_add(1, Ordering::Release));
     }
 
-    pub(super) fn rx(&self) -> u64 {
-        self.rx_seq.load(Ordering::Acquire)
-    }
-
     pub(super) fn retire(&self) {
         self.keep_alive_timed_out.store(true, Ordering::Release);
         self.retire.notify_one();
+    }
+
+    pub(super) fn remote_graceful(e: &h2::Error) -> bool {
+        e.is_remote()
+            && (e.is_reset() || (e.is_go_away() && e.reason() == Some(h2::Reason::NO_ERROR)))
     }
     /// The error a call reports for `error`, an h2 fault on this connection.
     /// A fault with a frame reason (a GOAWAY, a stream reset, a protocol
@@ -131,7 +132,7 @@ impl End {
     /// connection, at the keep-alive timeout, it is `UNAVAILABLE`
     /// "keep-alive timed out", the answer tonic gave that case.
     pub(super) fn failure(&self, error: h2::Error) -> BoxError {
-        self.note_rx(error.is_reset() && error.is_remote());
+        self.note_rx(Self::remote_graceful(&error));
         if error.reason().is_some() {
             return Box::new(error);
         }
