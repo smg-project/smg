@@ -302,8 +302,7 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         }
     };
     let plain = |queue: &&AdmissionQueue| {
-        queue.reserved_share == 0.0
-            && queue.starvation_threshold_ms.is_none()
+        queue.starvation_threshold_ms.is_none()
             && queue.order.unwrap_or_default() == QueueOrder::Fifo
             && queue.size == Some(queue_size)
             && !queue.can_preempt
@@ -318,11 +317,16 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         starvation_threshold_ms: queue.starvation_threshold_ms.unwrap_or(0),
         queue_size: queue.size.unwrap_or(0),
         queue_order: queue.order.unwrap_or_default(),
-        reserved_share: queue.reserved_share,
+        limit_percent: queue.limit_percent,
     };
     let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
     let entries = BandEntries::of(queues.iter().filter(gives_entry).map(entry));
-    let entries = entries.over(queues.iter().map(|queue| bands_of(queues, queue).1));
+    let ceilings = queues
+        .iter()
+        .map(|queue| (bands_of(queues, queue), queue.limit_percent));
+    let entries = entries
+        .over(queues.iter().map(|queue| bands_of(queues, queue).1))
+        .lowering(ceilings);
     let rights = queues.iter().filter(gives_entry);
     let rights = rights.map(|queue| (queue.can_preempt && enforce, reach(queue)));
     let hold = Hold {

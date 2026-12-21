@@ -16,8 +16,9 @@ use std::{
 
 use arc_swap::ArcSwapOption;
 use kv_index::{
-    chain_prefix_hash, hash_token_head, live_holders_in, record_in, ChainIndex, ContentHash,
-    GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
+    chain_prefix_hash, hash_token_head, live_holders_in, record_in, salt::content_hash_with_seed,
+    ChainIndex, ContentHash, GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree,
+    Tree as StringTree,
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -31,10 +32,10 @@ use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
-        decision_engine::{DecideOutcome, TextKey, TokenKey},
+        decision_engine::{DecideOutcome, RequestMaker, TextKey, TokenKey},
         framework::{undecided, NamedBy},
         lease_events,
-        prompt_hashes::PromptHashes,
+        prompt_hashes::{HashSeeds, PromptHashes},
         selection::{
             state_holders_slow, state_miss_or_slow, state_tree_slow, NamedDepth, TableMeta,
         },
@@ -319,6 +320,48 @@ impl ToldBlockSizes {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AffinityEpochs {
+    leaves: u64,
+    flush: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordEpochs {
+    left: u64,
+    flush: u64,
+}
+
+#[derive(Default)]
+struct FlushEpochs {
+    epoch: AtomicU64,
+    by_worker: ArcSwapOption<FxHashMap<WorkerId, u64>>,
+    updating: Mutex<()>,
+}
+
+impl FlushEpochs {
+    #[cold]
+    #[inline(never)]
+    fn flushed_after(&self, worker: WorkerId, since: u64) -> bool {
+        let map = self.by_worker.load();
+        map.as_deref()
+            .is_some_and(|m| m.get(&worker).is_some_and(|&at| at > since))
+    }
+
+    /// The caller holds `updating` through the whole pass, so `forget`/`keep`/`forget_prefixes`
+    /// stay serial and a record's `flushed_at` never names a flush it has not taken; the map is
+    /// stored ahead of the epoch, which a reader checks first.
+    fn advance(&self, workers: &[WorkerId]) -> u64 {
+        let next = self.epoch.load(Ordering::Relaxed) + 1;
+        let prev = self.by_worker.load();
+        let mut map = prev.as_deref().cloned().unwrap_or_default();
+        map.extend(workers.iter().map(|&w| (w, next)));
+        self.by_worker.store(Some(Arc::new(map)));
+        self.epoch.store(next, Ordering::Release);
+        next
+    }
+}
+
 /// What the engine keeps for the affinity stages across decisions: the host's
 /// indexes of cache events, and its own record of sent prefixes per model.
 #[derive(Default)]
@@ -339,6 +382,7 @@ pub struct Affinity {
     left_past: AtomicU64,
     /// How many leaves were notified, each counted before its records' own counts.
     leaves: AtomicU64,
+    flushes: Arc<FlushEpochs>,
 }
 
 impl fmt::Debug for Affinity {
@@ -421,27 +465,56 @@ impl Affinity {
         self.local_block_size(model)
     }
 
-    /// How many leaves were notified ([`Self::forget`], [`Self::keep`]):
-    /// read before an answer [`decide_behind`] is handed.
-    pub(super) fn leaves(&self) -> u64 {
-        self.leaves.load(Ordering::Relaxed)
+    /// How many leaves and flushes were notified ([`Self::forget`], [`Self::keep`],
+    /// [`Self::forget_prefixes`]): read before an answer [`decide_behind`] is handed.
+    pub(super) fn epochs(&self) -> AffinityEpochs {
+        AffinityEpochs {
+            leaves: self.leaves.load(Ordering::Acquire),
+            flush: self.flushes.epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// `leaves` is read again after the flush map; see [`PrefixRecord::stands`].
+    #[inline(always)]
+    fn stands(&self, worker: WorkerId, epochs: AffinityEpochs) -> bool {
+        self.leaves.load(Ordering::Acquire) == epochs.leaves
+            && (self.flushes.epoch.load(Ordering::Acquire) == epochs.flush
+                || (!self.flushes.flushed_after(worker, epochs.flush)
+                    && self.leaves.load(Ordering::Acquire) == epochs.leaves))
     }
 
     /// Makes every record forget `worker`: call when it leaves the pool, is replaced, or joins with
     /// no leave told before.
     pub fn forget(&self, worker: WorkerId) {
-        self.leaves.fetch_add(1, Ordering::Relaxed);
+        let _updating = self.flushes.updating.lock();
+        self.leaves.fetch_add(1, Ordering::Release);
         for record in self.records.lock().values() {
-            record.forget(worker);
+            record.forget_many(std::slice::from_ref(&worker), None);
+        }
+        self.flushes.by_worker.store(None);
+    }
+
+    /// Clears sent prefixes for each worker in `workers` after a cache flush without invalidating
+    /// queued writes of other workers.
+    pub fn forget_prefixes(&self, workers: &[WorkerId]) {
+        if workers.is_empty() {
+            return;
+        }
+        let _updating = self.flushes.updating.lock();
+        let epoch = self.flushes.advance(workers);
+        for record in self.records.lock().values() {
+            record.forget_many(workers, Some(epoch));
         }
     }
 
     pub(super) fn keep(&self, standing: &[WorkerId]) {
-        self.leaves.fetch_add(1, Ordering::Relaxed);
+        let _updating = self.flushes.updating.lock();
+        self.leaves.fetch_add(1, Ordering::Release);
         let standing: FxHashSet<WorkerId> = standing.iter().copied().collect();
         for record in self.records.lock().values() {
             record.keep(&standing);
         }
+        self.flushes.by_worker.store(None);
     }
 
     pub(super) fn unstated(&self, stated: impl Fn(&str) -> bool) -> Vec<(Box<str>, u64)> {
@@ -518,25 +591,41 @@ impl Affinity {
         max_size: u64,
         size: u32,
         behind: bool,
+        generation: u64,
         boundaries: Option<&[u32]>,
-    ) -> Arc<PrefixRecord> {
+    ) -> Option<Arc<PrefixRecord>> {
         let bound = |size: u32| {
             let bound = (max_size / u64::from(size.max(1))).max(1);
             usize::try_from(bound).unwrap_or(usize::MAX)
         };
         let (record, gone) = {
             let mut records = self.records.lock();
-            let kept = records
-                .get(model)
-                .filter(|record| record.boundaries.as_deref() == boundaries)
-                .map(Arc::clone);
+            let kept = match records.get(model) {
+                Some(kept) if generation < kept.generation.load(Ordering::Relaxed) => return None,
+                Some(kept) if kept.boundaries.as_deref() == boundaries => {
+                    kept.generation.store(generation, Ordering::Relaxed);
+                    Some(Arc::clone(kept))
+                }
+                _ => None,
+            };
             let (record, gone) = if let Some(record) = kept {
                 (record, None)
             } else {
                 let gone = records.remove(model);
+                if let Some(old) = &gone {
+                    old.retired.store(true, Ordering::Release);
+                    old.left.fetch_add(1, Ordering::Release);
+                }
                 self.count_gone(gone.iter());
                 let left = self.left_past.load(Ordering::Relaxed);
-                let record = Arc::new(PrefixRecord::new(bound(size), left, boundaries));
+                let flushes = Arc::clone(&self.flushes);
+                let record = Arc::new(PrefixRecord::new(
+                    bound(size),
+                    left,
+                    generation,
+                    flushes,
+                    boundaries,
+                ));
                 records.insert(model.into(), Arc::clone(&record));
                 (record, gone)
             };
@@ -548,7 +637,7 @@ impl Affinity {
         // Outside the map's mutex: the old record's drop, and the write lock a changed bound takes.
         drop(gone);
         record.hold(size, behind, bound);
-        record
+        Some(record)
     }
 }
 
@@ -558,9 +647,13 @@ struct PrefixRecord {
     bound: AtomicUsize,
     sizes: Mutex<Sizes>,
     sweeping: AtomicBool,
+    retired: AtomicBool,
     left: AtomicU64,
+    flushed_at: AtomicU64,
+    flushes: Arc<FlushEpochs>,
     left_out: AtomicU64,
     taken: AtomicU64,
+    generation: AtomicU64,
 }
 
 /// `ALONE` (`u32::MAX`) reads sent prefixes only; `EVENTS` (0) also reads cache events untimed; any
@@ -648,7 +741,7 @@ struct RecordRead {
     depth: u32,
     whole: bool,
     fresh: bool,
-    left: u64,
+    epochs: RecordEpochs,
     waits: bool,
     reader: Reader,
 }
@@ -684,7 +777,14 @@ impl PrefixRecord {
     const SLICE: usize = 16;
     const SWEEP: usize = 64;
 
-    fn new(bound: usize, left: u64, boundaries: Option<&[u32]>) -> Self {
+    fn new(
+        bound: usize,
+        left: u64,
+        generation: u64,
+        flushes: Arc<FlushEpochs>,
+        boundaries: Option<&[u32]>,
+    ) -> Self {
+        let flushed_at = flushes.epoch.load(Ordering::Acquire);
         Self {
             predictor: RwLock::new(PrefixPredictor::new(bound)),
             boundaries: boundaries.map(Into::into),
@@ -694,10 +794,37 @@ impl PrefixRecord {
                 shared: false,
             }),
             sweeping: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             left: AtomicU64::new(left),
+            flushed_at: AtomicU64::new(flushed_at),
+            flushes,
             left_out: AtomicU64::new(0),
             taken: AtomicU64::new(0),
+            generation: AtomicU64::new(generation),
         }
+    }
+
+    #[inline(always)]
+    fn retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    fn epochs(&self) -> RecordEpochs {
+        RecordEpochs {
+            left: self.left.load(Ordering::Acquire),
+            flush: self.flushed_at.load(Ordering::Acquire),
+        }
+    }
+
+    /// `left` is read again after the flush map: `forget` and `keep` raise it before they clear
+    /// the map, so a read that sees the map cleared or refilled also sees the raise.
+    #[inline(always)]
+    fn stands(&self, target: WorkerId, epochs: RecordEpochs) -> bool {
+        !self.retired()
+            && self.left.load(Ordering::Relaxed) == epochs.left
+            && (self.flushed_at.load(Ordering::Acquire) == epochs.flush
+                || (!self.flushes.flushed_after(target, epochs.flush)
+                    && self.left.load(Ordering::Acquire) == epochs.left))
     }
 
     fn bound_to(&self, bound: usize) {
@@ -715,18 +842,25 @@ impl PrefixRecord {
         self.bound_to(bound(size));
     }
 
-    /// Counts the leave even where the record holds no place for `worker`, under the guard that
-    /// reads or clears the place, so no read pairs the new count with the old place.
-    fn forget(&self, worker: WorkerId) {
+    /// Marks the leave or flush epoch even where the record holds no place for any of `workers`,
+    /// under the guard that reads or clears the places, so no read pairs the new epoch with an old
+    /// place.
+    fn forget_many(&self, workers: &[WorkerId], flush: Option<u64>) {
+        let mark = || match flush {
+            Some(epoch) => self.flushed_at.fetch_max(epoch, Ordering::Release),
+            None => self.left.fetch_add(1, Ordering::Release),
+        };
         let held = self.predictor.read();
-        if !held.holds(worker) {
-            self.left.fetch_add(1, Ordering::Release);
+        if !workers.iter().any(|&worker| held.holds(worker)) {
+            mark();
             return;
         }
         drop(held);
         let mut predictor = self.predictor.write();
-        self.left.fetch_add(1, Ordering::Release);
-        predictor.forget(worker);
+        mark();
+        for &worker in workers {
+            predictor.forget(worker);
+        }
         self.sweeping.store(true, Ordering::Relaxed);
     }
 
@@ -738,8 +872,8 @@ impl PrefixRecord {
             .filter(|worker| !standing.contains(worker))
             .collect();
         drop(held);
-        for worker in gone {
-            self.forget(worker);
+        if !gone.is_empty() {
+            self.forget_many(&gone, None);
         }
     }
 
@@ -762,14 +896,14 @@ impl PrefixRecord {
     }
 
     /// A turn that meets the lock held returns the blocks written and the thread keeps the rest;
-    /// `None` where the request is whole or a leave came since the naming.
+    /// `None` where the request is whole or a leave or flush of `target` came since the naming.
     fn write<S: Stamp>(
         &self,
         keys: &[u64],
         done: usize,
         target: WorkerId,
         tick: u16,
-        left: u64,
+        epochs: RecordEpochs,
         stamp: S,
     ) -> Option<usize> {
         if keys.is_empty() {
@@ -781,10 +915,10 @@ impl PrefixRecord {
             let Some(mut predictor) = self.predictor.try_write() else {
                 // A stale write returned here would be kept, taking the
                 // place of a write that can still succeed.
-                return (self.left.load(Ordering::Relaxed) == left).then_some(done);
+                return self.stands(target, epochs).then_some(done);
             };
             // Under the lock the count is current.
-            if self.left.load(Ordering::Relaxed) != left {
+            if !self.stands(target, epochs) {
                 return None;
             }
             match stamp.stated() {
@@ -1123,14 +1257,14 @@ impl Table {
             let size = size.unwrap_or_else(|| spec.block_size()).max(1);
             let behind = named != registered;
             let boundaries: Option<Box<[u32]>> = hash.then(|| spec.boundaries().into());
-            let record = affinity.record_of(
+            table.record = affinity.record_of(
                 named,
                 settings.max_size,
                 size,
                 behind,
+                spec.generation(),
                 boundaries.as_deref(),
             );
-            table.record = Some(record);
             // An accounting time is read only under a tree index whose model index holds a block:
             // the classic policy books a dispatch only there.
             let timed = !hash && table.holds;
@@ -1140,7 +1274,7 @@ impl Table {
                 table.side_reader = Reader::of(alone, within, timed);
                 table.side_lent = !hash;
             }
-            table.names = boundaries.is_some() || table.reader.timed();
+            table.names = table.record.is_some() && (boundaries.is_some() || table.reader.timed());
             table.boundaries = boundaries;
             let whole = !LATER && cap == 0 && !hash;
             table.column_lent = whole && engine.reads_sent_for(model, phase);
@@ -1198,11 +1332,12 @@ impl Table {
         let pred_only = table.reader.alone();
         let index_active = table.holds && !table.tree_alone && !pred_only;
         let index_only = index_active && (table.decides || table.reader.timed());
+        let no_record = record.is_none() || table.placed.is_some();
         table.selection = TableMeta::new(
             engine.profile_affinity_mask(),
             engine.selection_thresholds(),
             table.block,
-            (table.record.is_none(), index_active, index_only, pred_only),
+            (no_record, index_active, index_only, pred_only),
         );
         table
     }
@@ -1222,6 +1357,17 @@ impl Table {
         };
         index.holds_a_block() == self.holds
             && (!self.holds || index.numbers_reused() == self.reused)
+    }
+
+    #[inline(always)]
+    fn live_record(&self) -> Option<&Arc<PrefixRecord>> {
+        self.record.as_ref().filter(|record| !record.retired())
+    }
+
+    fn stands_by_record(&self) -> bool {
+        self.record
+            .as_deref()
+            .is_none_or(|record| !record.retired())
     }
 
     fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u32 {
@@ -1476,7 +1622,7 @@ impl Table {
         let cap = self.cap;
         let mut draw = Draw::new(facts.seed ^ HOLDERS_STREAM);
         let hashed = !facts.block_hashes.is_empty();
-        let record = self.record.as_deref().filter(|_| {
+        let record = self.live_record().map(Arc::as_ref).filter(|_| {
             self.named_by_record()
                 && hashed
                 && (self.boundaries.is_some() || facts.hash_kind == HashKind::Token)
@@ -1704,14 +1850,14 @@ impl Table {
         self.fold_keys(keys, facts);
         let tick = tick_of(facts.now_micros);
         deepest.clear();
-        if keys.is_empty() {
+        if keys.is_empty() || record.retired() {
             let read = RecordRead {
                 tick,
                 blocks: 0,
                 depth: 0,
                 whole: true,
                 fresh: false,
-                left: record.left.load(Ordering::Acquire),
+                epochs: record.epochs(),
                 waits: false,
                 reader,
             };
@@ -1748,6 +1894,11 @@ impl Table {
             // if stamped at this instant.
             fresh = fresh && found.stamped_within(at, 0);
         }
+        if record.retired() {
+            deepest.clear();
+            blocks = 0;
+            fresh = false;
+        }
         let read = RecordRead {
             tick,
             blocks,
@@ -1756,7 +1907,7 @@ impl Table {
             fresh,
             // Acquire against the leaves' Release: a raise read here was
             // made behind the holder's own, which a hand-on's compare reads.
-            left: record.left.load(Ordering::Acquire),
+            epochs: record.epochs(),
             waits: false,
             reader,
         };
@@ -1773,7 +1924,7 @@ impl Table {
     ) -> (u32, RecordRead) {
         let (_, mut read) = self.read_record(record, facts, reader, keys, deepest);
         let timed = Self::timed(facts.hash_kind, reader);
-        for write in waiting.standing(record, read.left) {
+        for write in waiting.standing(record, read.epochs.left) {
             let behind = timed && !write.stamped_within(stamp_of(facts.now_micros), reader.0);
             let word = if behind { Reader::EVENTS } else { reader };
             let spoken = self.spoken_row(write.target, facts.hash_kind, word);
@@ -1917,10 +2068,50 @@ impl Table {
 
     fn side_walks<'p>(
         &self,
-        entry: &mut Entry<'p, impl FnOnce(usize) -> Option<TokenKey<'p>>>,
+        entry: &mut Entry<'p, impl SideKeys<'p>>,
     ) -> Option<(&Self, &TokenTree)> {
         let sent = self.side_tree()?;
         entry.names(sent.page_size()).then_some((self, sent))
+    }
+
+    fn prefill_key<'p>(
+        &self,
+        facts: &RequestFacts<'_>,
+        keys: &impl SideKeys<'p>,
+    ) -> Option<(TokenKey<'p>, u64)> {
+        if facts.hash_kind != HashKind::Token
+            || self.record.is_none()
+            || !self.recorded(facts.hash_kind, self.side_reader, None)
+        {
+            return None;
+        }
+        let key = keys.prefill_token_key(facts.block_size_or(self.block).max(1) as usize)?;
+        Some((key, keys.event_seed()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prefill_hashes(
+        &self,
+        (key, seed): &(TokenKey<'_>, u64),
+        facts: &RequestFacts<'_>,
+    ) -> Vec<u64> {
+        let tokens = (key.page_tokens == 0).then(|| key.tokens.get(key.marker..));
+        let Some(Some(tokens)) = tokens else {
+            return Vec::new();
+        };
+        let block = facts.block_size_or(self.block) as usize;
+        let end = tokens
+            .len()
+            .min(facts.block_hashes.len().saturating_mul(block));
+        let chunk = block.min(end);
+        if chunk == 0 {
+            return Vec::new();
+        }
+        tokens[..end]
+            .chunks_exact(chunk)
+            .map(|p| content_hash_with_seed(p, *seed).0)
+            .collect()
     }
 
     fn column_tree(&self) -> Option<&TokenTree> {
@@ -1942,11 +2133,13 @@ impl Table {
     fn fill(
         &self,
         facts: &RequestFacts<'_>,
-        reader: Reader,
+        pred: Option<&[u64]>,
+        side: bool,
         buffers: &mut Buffers,
         column: &mut Column,
         rows: usize,
     ) -> Option<PrefixRead> {
+        let reader = if side { self.side_reader } else { self.reader };
         let Buffers {
             kept,
             keys,
@@ -1980,9 +2173,14 @@ impl Table {
                 }
             }
         }
+        if pred.is_some_and(<[u64]>::is_empty) {
+            return None;
+        }
         let speaks = self.recorded(facts.hash_kind, reader, None);
-        let record = self.record.as_deref().filter(|_| speaks)?;
-        let (blocks, read) = self.read_written(record, facts, reader, (keys, deepest), waiting);
+        let record = self.live_record().filter(|_| speaks)?;
+        let (blocks, read) = with_hashes(facts, pred, |f| {
+            self.read_written(record, f, reader, (keys, deepest), waiting)
+        });
         for &id in deepest.iter() {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
                 continue;
@@ -2169,7 +2367,7 @@ struct WaitingWrite {
     keys: Vec<u64>,
     done: usize,
     target: WorkerId,
-    left: u64,
+    epochs: RecordEpochs,
     stamp: Option<u32>,
 }
 
@@ -2179,8 +2377,12 @@ impl WaitingWrite {
             .is_some_and(|stamp| now.wrapping_sub(stamp) <= within)
     }
 
+    fn stands(&self) -> bool {
+        self.record.stands(self.target, self.epochs)
+    }
+
     fn leave_out(&self) {
-        if self.record.left.load(Ordering::Relaxed) == self.left {
+        if self.stands() {
             self.record.left_out.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2210,9 +2412,9 @@ impl Waiting {
         record: &'w PrefixRecord,
         left: u64,
     ) -> impl Iterator<Item = &'w WaitingWrite> {
-        self.writes
-            .iter()
-            .filter(move |write| std::ptr::eq(&*write.record, record) && write.left == left)
+        self.writes.iter().filter(move |w| {
+            std::ptr::eq(&*w.record, record) && w.epochs.left == left && w.stands()
+        })
     }
 
     #[inline(always)]
@@ -2221,20 +2423,28 @@ impl Waiting {
         record: &PrefixRecord,
         keys: &[u64],
         target: WorkerId,
-        left: u64,
+        epochs: RecordEpochs,
     ) -> Option<usize> {
-        let found = self.writes.iter().enumerate().find(|(_, write)| {
+        let (mut i, mut found) = (0, None);
+        while i < self.writes.len() {
+            let write = &self.writes[i];
             let last = write.keys.last();
             let leads = last.is_some_and(|key| keys.get(write.keys.len() - 1) == Some(key));
-            leads && write.target == target && std::ptr::eq(&*write.record, record)
-        });
-        let (at, kept) = found?;
-        if kept.left != left && kept.left == record.left.load(Ordering::Relaxed) {
-            return None;
+            if !(leads && write.target == target && std::ptr::eq(&*write.record, record)) {
+                i += 1;
+                continue;
+            }
+            if !write.stands() {
+                self.spare.push(self.writes.remove(i).keys);
+                continue;
+            }
+            found.get_or_insert(i);
+            i += 1;
         }
+        let at = found.filter(|_| record.stands(target, epochs))?;
         let write = self.writes.remove(at);
         self.spare.push(write.keys);
-        (write.left == left).then_some(write.done)
+        Some(write.done)
     }
 
     fn keep(
@@ -2247,7 +2457,8 @@ impl Waiting {
         stamp: Option<u32>,
     ) {
         if self.writes.len() >= Self::MOST {
-            let oldest = self.writes.remove(0);
+            let evict = self.writes.iter().position(|w| !w.stands()).unwrap_or(0);
+            let oldest = self.writes.remove(evict);
             oldest.leave_out();
             self.spare.push(oldest.keys);
         }
@@ -2258,7 +2469,7 @@ impl Waiting {
             keys: kept,
             done,
             target,
-            left: read.left,
+            epochs: read.epochs,
             stamp,
         });
     }
@@ -2266,10 +2477,10 @@ impl Waiting {
     fn write_on(&mut self, tick: u16) {
         while let Some(write) = self.writes.first_mut() {
             let (record, keys) = (&write.record, &write.keys);
-            let (from, target, left) = (write.done, write.target, write.left);
+            let (from, target, epochs) = (write.done, write.target, write.epochs);
             let done = match write.stamp {
-                Some(stamp) => record.write(keys, from, target, tick, left, Kept(stamp)),
-                None => record.write(keys, from, target, tick, left, ()),
+                Some(stamp) => record.write(keys, from, target, tick, epochs, Kept(stamp)),
+                None => record.write(keys, from, target, tick, epochs, ()),
             };
             if let Some(done) = done {
                 write.done = done;
@@ -2324,14 +2535,14 @@ fn write_behind<S: Stamp>(
     stamp: S,
 ) {
     let Buffers { keys, waiting, .. } = buffers;
-    let waited = waiting.take_leading(record, keys, target, read.left);
+    let waited = waiting.take_leading(record, keys, target, read.epochs);
     let named = if held && !read.waits {
         read.blocks as usize
     } else {
         0
     };
     let known = named.max(waited.unwrap_or(0));
-    let done = record.write(keys, known, target, read.tick, read.left, stamp);
+    let done = record.write(keys, known, target, read.tick, read.epochs, stamp);
     if let Some(done) = done.filter(|&done| done < keys.len()) {
         waiting.keep(record, keys, done, target, *read, stamp.stated());
     } else {
@@ -2649,9 +2860,10 @@ pub(super) fn decide_behind<'p, 'h>(
     sends_to: impl Fn(&Target) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     now: impl FnOnce() -> Instant,
-    leaves: u64,
+    epochs: AffinityEpochs,
     made: Decision,
 ) -> Decision {
+    let refused = Cell::new(false);
     decide_hashed::<Never>(
         affinity,
         pool,
@@ -2662,7 +2874,17 @@ pub(super) fn decide_behind<'p, 'h>(
         None,
         token_key,
         text_key,
-        |target| affinity.leaves() == leaves && sends_to(target),
+        |target| {
+            if refused.get()
+                || affinity.leaves.load(Ordering::Acquire) != epochs.leaves
+                || !sends_to(target)
+            {
+                return false;
+            }
+            let stands = affinity.stands(target.id, epochs);
+            refused.set(!stands);
+            stands
+        },
         hashed,
         &|_, _, _| None,
         now,
@@ -2719,7 +2941,7 @@ fn column(
     };
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
-            table.fill(facts, table.side_reader, buffers, column, workers.len())
+            table.fill(facts, None, true, buffers, column, workers.len())
         })
     })
 }
@@ -2731,15 +2953,54 @@ pub(super) struct SideList<'a> {
     pub(super) ids: &'a [WorkerId],
 }
 
+pub(super) trait SideKeys<'p>: Sized {
+    fn token_key(self, page: usize) -> Option<TokenKey<'p>>;
+
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'p>> {
+        let _ = page;
+        None
+    }
+
+    fn event_seed(&self) -> u64 {
+        HashSeeds::PLAIN.event
+    }
+}
+
+impl<'p, F: FnOnce(usize) -> Option<TokenKey<'p>>> SideKeys<'p> for F {
+    #[inline(always)]
+    fn token_key(self, page: usize) -> Option<TokenKey<'p>> {
+        self(page)
+    }
+}
+
+pub(super) struct MakerKeys<'m, M: RequestMaker + ?Sized>(pub(super) &'m M);
+
+impl<'m, M: RequestMaker + ?Sized> SideKeys<'m> for MakerKeys<'m, M> {
+    #[inline(always)]
+    fn token_key(self, page: usize) -> Option<TokenKey<'m>> {
+        self.0.token_key(page)
+    }
+
+    #[inline(always)]
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'m>> {
+        self.0.prefill_token_key(page)
+    }
+
+    #[inline(always)]
+    fn event_seed(&self) -> u64 {
+        self.0.event_seed()
+    }
+}
+
 struct Entry<'p, T> {
     ask: Option<T>,
     named: Option<(usize, TokenKey<'p>)>,
 }
 
-impl<'p, T: FnOnce(usize) -> Option<TokenKey<'p>>> Entry<'p, T> {
+impl<'p, T: SideKeys<'p>> Entry<'p, T> {
     fn names(&mut self, page: usize) -> bool {
         if let Some(ask) = self.ask.take() {
-            self.named = ask(page).map(|key| (page, key));
+            self.named = ask.token_key(page).map(|key| (page, key));
         }
         self.named.as_ref().is_some_and(|(of, _)| *of == page)
     }
@@ -2801,7 +3062,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
     scratch: &mut S,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
@@ -2820,9 +3081,26 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     };
     let mut hashed = Some(hashed);
     let mut in_tables = |prefill_table: Option<&Table>, decode_table: Option<&Table>| {
-        let prefill_walks = prefill_table.and_then(|table| table.side_walks(&mut entry));
+        let prefill_own = prefill_table.and_then(|table| {
+            let sent = table.side_tree()?;
+            let key = entry.ask.as_ref()?.prefill_token_key(sent.page_size())?;
+            Some(((table, sent), key))
+        });
+        let prefill_shared = if prefill_own.is_none() {
+            prefill_table.and_then(|table| table.side_walks(&mut entry))
+        } else {
+            None
+        };
+        let prefill_key = prefill_table
+            .filter(|_| prefill_own.is_none() && prefill_shared.is_none())
+            .zip(entry.ask.as_ref())
+            .and_then(|(table, ask)| table.prefill_key(facts, ask));
         let decode_walks = decode_table.and_then(|table| table.side_walks(&mut entry));
         let key = entry.named.as_ref().map(|(_, key)| key);
+        let prefill_walks = match (&prefill_own, prefill_shared.zip(key)) {
+            (Some((side, own)), _) => Some((*side, own)),
+            (None, shared) => shared,
+        };
         let prefill_unwalked = prefill_table.filter(|_| prefill_walks.is_none());
         let decode_unwalked = decode_table.filter(|_| decode_walks.is_none());
         let unlisted = facts.block_hashes.is_empty()
@@ -2833,13 +3111,16 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         } else {
             facts
         };
-        let fill = |table: Option<&Table>, list: Option<SideList<'_>>, column: &mut Column| {
-            let rows = list?.workers.len();
-            let table = table?;
-            with_buffers(|buffers| table.fill(listed, table.side_reader, buffers, column, rows))
+        let prefill_hashes = prefill_unwalked
+            .zip(prefill_key.as_ref())
+            .map(|(table, key)| table.prefill_hashes(key, listed));
+        let prefill_pred = prefill_hashes.as_deref();
+        let fill = |table: Option<&Table>, list: Option<SideList<'_>>, col: &mut Column, pred| {
+            let (rows, table) = (list?.workers.len(), table?);
+            with_buffers(|b| table.fill(listed, pred, true, b, col, rows))
         };
-        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column);
-        let decode_read = fill(decode_unwalked, decode_list, decode_column);
+        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column, prefill_pred);
+        let decode_read = fill(decode_unwalked, decode_list, decode_column, None);
         let sent = OnceCell::new();
         let sent_for = |decision: &Decision, side| {
             let told = lease_events::stages_hear(decision, side);
@@ -2864,7 +3145,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         };
         let mut decided = None;
         walk_side(
-            prefill_walks.zip(key),
+            prefill_walks,
             prefill_workers,
             facts,
             prefill_column,
@@ -2886,7 +3167,9 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         let decision = decided.unwrap_or_else(|| decide_over(prefills, decodes));
         if let (Some(read), Some(list)) = (prefill_read, prefill_list) {
             if let Some(sent) = sent_for(&decision, Side::Prefill) {
-                record_by_column(list.pool, Phase::Prefill, listed, read, prefills, sent.id);
+                with_hashes(listed, prefill_pred, |f| {
+                    record_by_column(list.pool, Phase::Prefill, f, read, prefills, sent.id);
+                });
             }
         }
         if let (Some(read), Some(list)) = (decode_read, decode_list) {
@@ -2929,7 +3212,7 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
     clippy::too_many_arguments,
     reason = "what is kept, the request's facts, the two lists and their columns, the decision's scratch, the target its caller takes, the decision, what its caller turns in it and its room"
 )]
-pub(super) fn decide_by_columns<'a, S>(
+pub(super) fn decide_by_columns<'a, 'p, S>(
     affinity: &Affinity,
     spec: &AppliedSpec,
     facts: &RequestFacts<'_>,
@@ -2937,6 +3220,7 @@ pub(super) fn decide_by_columns<'a, S>(
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
     scratch: &mut S,
+    token_key: impl SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
     turn: impl FnOnce(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
@@ -2950,8 +3234,21 @@ pub(super) fn decide_by_columns<'a, S>(
     let [prefill_column, decode_column] = columns;
     prefill_column.rest();
     decode_column.rest();
+    let mut prefill_hashes = None;
     let prefill_read = match &prefill {
-        Some(list) if reads(Phase::Prefill) => fill(list(), Phase::Prefill, prefill_column),
+        Some(list) if reads(Phase::Prefill) => {
+            let list = list();
+            in_table((affinity, spec, facts), Some(list), Phase::Prefill, |t| {
+                let table = t?;
+                prefill_hashes = table
+                    .prefill_key(facts, &token_key)
+                    .map(|key| table.prefill_hashes(&key, facts));
+                let pred = prefill_hashes.as_deref();
+                with_buffers(|b| {
+                    table.fill(facts, pred, true, b, prefill_column, list.workers.len())
+                })
+            })
+        }
         _ => None,
     };
     let decode_read = if reads(Phase::Decode) {
@@ -2974,7 +3271,9 @@ pub(super) fn decide_by_columns<'a, S>(
     };
     if let (Some(read), Some(list)) = (prefill_read, &prefill) {
         let (pool, id) = (list().pool, sent.id);
-        record_by_column(pool, Phase::Prefill, facts, read, prefill_column, id);
+        with_hashes(facts, prefill_hashes.as_deref(), |f| {
+            record_by_column(pool, Phase::Prefill, f, read, prefill_column, id);
+        });
     }
     if let (Some(read), Some(pair)) = (decode_read, sent.pair) {
         let (pool, id) = (decode().pool, pair.decode_id);
@@ -3057,6 +3356,20 @@ pub(super) fn told_target(decision: &Decision) -> Option<&Target> {
     decision.pick()?.targets.first()
 }
 
+fn with_hashes<'a, R>(
+    facts: &RequestFacts<'a>,
+    hashes: Option<&'a [u64]>,
+    f: impl FnOnce(&RequestFacts<'a>) -> R,
+) -> R {
+    match hashes {
+        Some(block_hashes) => f(&RequestFacts {
+            block_hashes,
+            ..*facts
+        }),
+        None => f(facts),
+    }
+}
+
 fn record_by_column(
     pool: &PoolAffinity,
     phase: Phase,
@@ -3129,7 +3442,8 @@ impl PoolAffinity {
         let table = standing.as_deref();
         if let Some(table) = table.filter(|table| table.is_of(asked.model, asked.phase)) {
             let stands = asked.now.saturating_sub(table.read_at) < TABLE_STANDS_MICROS
-                && table.stands_by_index();
+                && table.stands_by_index()
+                && table.stands_by_record();
             // One decision reads a new table; meanwhile the others use the current one.
             if stands || self.reading.swap(true, Ordering::AcqRel) {
                 return with(table);
@@ -3225,7 +3539,7 @@ impl Table {
         column: &[AffinityFacts],
         id: WorkerId,
     ) {
-        let (Some(record), Some(row)) = (self.record.as_ref(), self.row_by_id(id)) else {
+        let (Some(record), Some(row)) = (self.live_record(), self.row_by_id(id)) else {
             return;
         };
         let held = || {
@@ -3391,7 +3705,7 @@ impl Table {
             );
             self.state_named(&mut decision, buffers, facts);
         }
-        let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
+        let (Some(read), Some(record)) = (read, self.live_record()) else {
             return decision;
         };
         let (kind, reader) = (facts.hash_kind, read.reader);
@@ -3669,7 +3983,7 @@ impl Table {
         decide: impl FnOnce(&mut RequestFacts<'_>) -> Decision,
     ) -> Decision {
         let mut column = mem::take(&mut buffers.column);
-        let read = self.fill(facts, self.reader, buffers, &mut column, self.column.len());
+        let read = self.fill(facts, None, false, buffers, &mut column, self.column.len());
         let mut decision = decide(&mut RequestFacts {
             affinity: column.rows(),
             ..*facts
@@ -3683,7 +3997,7 @@ impl Table {
             );
         }
         buffers.column = column;
-        let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
+        let (Some(read), Some(record)) = (read, self.live_record()) else {
             return decision;
         };
         let (kind, reader) = (facts.hash_kind, read.read.reader);

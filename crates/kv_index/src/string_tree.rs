@@ -400,7 +400,8 @@ impl Node {
     }
 }
 
-/// Checks whether `node`'s live `parent_ptr` still equals `parent`.
+/// A split moves a child below a new prefix node, so a walker holding a pre-split child checks
+/// this on a tenant miss to retry from the previous parent rather than stopping early.
 #[inline]
 fn node_parent_is(node: &NodeRef, parent: &NodeRef) -> bool {
     node.parent_ptr.load(Ordering::Acquire) == Arc::as_ptr(parent) as usize
@@ -2483,12 +2484,9 @@ impl Tree {
         }
     }
 
-    fn prune_tenant(node: &NodeRef, tenant: &TenantId) -> bool {
-        if node.tenant_last_access_time.remove(tenant).is_none() {
-            return false;
-        }
-        node.children.retain(|_, c| !Self::prune_tenant(c, tenant));
-        node.is_empty()
+    fn snap(e: &NodeRef) -> (NodeRef, NodeHead) {
+        let text = NodeText::new(e.text.as_str());
+        (Arc::clone(e), (text, e.tenant_last_access_time.clone()))
     }
 
     /// Deep clone a subtree, setting parent pointers correctly.
@@ -2498,7 +2496,7 @@ impl Tree {
     }
 
     /// Deep clone a subtree whose root carries `text`, refreshing descendant tenants present on
-    /// `node` and pruning any concurrently evicted from both `node` and the child.
+    /// `node` and recapturing any child edge replaced or evicted since capture.
     fn clone_subtree_as(node: &NodeRef, text: NodeText, parent: Option<&NodeRef>) -> NodeRef {
         Self::clone_head(node, (text, node.tenant_last_access_time.clone()), parent)
     }
@@ -2515,26 +2513,29 @@ impl Tree {
         });
 
         let map = &new_node.tenant_last_access_time;
-        for (k, child, head) in Vec::from_iter(node.children.iter().map(|e| {
-            let text = NodeText::new(e.text.as_str());
-            let tenants = e.tenant_last_access_time.clone();
-            (*e.key(), Arc::clone(&e), (text, tenants))
-        })) {
-            let c = Self::clone_head(&child, head, Some(&new_node));
-            let had_tenants = !c.tenant_last_access_time.is_empty();
-            c.tenant_last_access_time.retain(|t, _| {
-                if !map.contains_key(t) {
-                    if let Some(ts) = node.tenant_last_access_time.get(t) {
-                        map.insert(TenantKey::clone(t), *ts);
-                    } else if !child.tenant_last_access_time.contains_key(t) {
-                        c.children.retain(|_, ch| !Self::prune_tenant(ch, t));
-                        return false;
+        let edges = node.children.iter();
+        for (k, mut edge) in Vec::from_iter(edges.map(|e| (*e.key(), Some(Self::snap(&e))))) {
+            while let Some((child, head)) = edge.take() {
+                let c = Self::clone_head(&child, head, Some(&new_node));
+                let next = c.tenant_last_access_time.iter().find_map(|t| {
+                    if map.contains_key(t.key()) {
+                        return None;
                     }
-                }
-                true
-            });
-            if !(had_tenants && c.is_empty()) {
-                new_node.children.insert(k, c);
+                    if let Some(ts) = node.tenant_last_access_time.get(t.key()) {
+                        map.insert(TenantKey::clone(t.key()), *ts);
+                        return None;
+                    }
+                    let cur = node.children.get(&k);
+                    let live = cur.as_deref();
+                    let same = live.filter(|e| {
+                        Arc::ptr_eq(e, &child) && e.tenant_last_access_time.contains_key(t.key())
+                    });
+                    same.map_or_else(|| Some(live.map(Self::snap)), |_| None)
+                });
+                edge = next.unwrap_or_else(|| {
+                    new_node.children.insert(k, c);
+                    None
+                });
             }
         }
 

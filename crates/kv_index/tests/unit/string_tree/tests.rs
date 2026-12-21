@@ -4730,8 +4730,11 @@ fn clone_subtree_prunes_evicted_descendant_tenants() {
     );
     assert_eq!(local2_s.children.len(), 2);
     let local2_y = Arc::clone(local2_s.children.get(&'y').unwrap().value());
-    assert_eq!(local2_y.children.len(), 1);
     assert!(local2_y.children.contains_key(&'1'));
+    assert!(local2_y
+        .children
+        .get(&'2')
+        .is_none_or(|n| n.tenant_last_access_time.is_empty()));
     assert_eq!(
         local2.get_tenant_char_count(),
         local2.get_used_size_per_tenant()
@@ -4796,6 +4799,7 @@ fn clone_subtree_prunes_evicted_descendant_tenants() {
     assert!(!local3.root.tenant_last_access_time.contains_key("B"));
     assert_eq!(local3.prefix_match_tenant(&first_key, "B"), "");
     assert_eq!(local3.prefix_match_tenant(&second_key, "A"), second_key);
+    assert_eq!(local3.root.children.get(&cat_ch).unwrap().children.len(), 1);
     assert_eq!(
         local3.get_tenant_char_count(),
         local3.get_used_size_per_tenant()
@@ -4866,4 +4870,163 @@ fn prefix_match_tenant_retries_stale_child_after_split_and_evict() {
         });
         assert!(res == "ab" || res == "abcd", "unexpected match: {res:?}");
     }
+}
+
+#[test]
+fn snapshot_preserves_live_descendant_after_targeted_eviction() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let tree = Tree::new();
+    tree.insert_text("a", "A");
+    tree.insert_text("ab", "B");
+    tree.insert_text("abc", "B");
+    tree.evict_by_tenant(&tenant("B"), 2 * (1 + NODE_WEIGHT));
+
+    let a = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let b = Arc::clone(a.children.get(&'b').unwrap().value());
+    let c = Arc::clone(b.children.get(&'c').unwrap().value());
+    assert!(!a.tenant_last_access_time.contains_key("B"));
+    assert!(b.tenant_last_access_time.contains_key("B"));
+    assert!(c.tenant_last_access_time.contains_key("B"));
+    assert_eq!(tree.tenant_char_size(&tenant("B")), 2 * (1 + NODE_WEIGHT));
+
+    let done = AtomicBool::new(false);
+    let snap = thread::scope(|scope| {
+        let c_guard = c.last_tenant.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            tree.snapshot()
+        });
+        while Arc::strong_count(&c) < 3 && !done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        assert!(!done.load(Ordering::Acquire));
+        drop(b.children.entry('c'));
+        tree.evict_by_tenant(&tenant("B"), 1 + NODE_WEIGHT);
+        assert!(!b.tenant_last_access_time.contains_key("B"));
+        assert!(c.tenant_last_access_time.contains_key("B"));
+        drop(c_guard);
+        handle.join().unwrap()
+    });
+
+    let restored = Tree::from_snapshot(&snap);
+    let matched = restored.match_prefix_with_counts("abc");
+    assert_eq!(matched.matched_char_count, 3);
+    assert_eq!(matched.tenant.as_ref(), "B");
+    assert_eq!(restored.tenant_char_size(&tenant("B")), 1 + NODE_WEIGHT);
+    assert_eq!(
+        restored.get_tenant_char_count(),
+        restored.get_used_size_per_tenant()
+    );
+    let rb = Arc::clone(
+        restored
+            .root
+            .children
+            .get(&'a')
+            .unwrap()
+            .children
+            .get(&'b')
+            .unwrap()
+            .value(),
+    );
+    assert!(rb.tenant_last_access_time.is_empty());
+    assert!(rb
+        .children
+        .get(&'c')
+        .unwrap()
+        .tenant_last_access_time
+        .contains_key("B"));
+}
+
+#[test]
+fn snapshot_recaptures_split_prefix_when_reparented_suffix_evicted() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let probe = Tree::new();
+    probe.insert_text("a1", "t_blk");
+    probe.insert_text("zbcd", "T");
+    let order: Vec<char> = probe.root.children.iter().map(|e| *e.key()).collect();
+    assert_eq!(order.len(), 2);
+    let (blk_ch, tgt_ch) = (order[0], order[1]);
+    let blk_key = format!("{blk_ch}1");
+    let abcd_key = format!("{tgt_ch}bcd");
+    let ab_key = format!("{tgt_ch}b");
+
+    let init = TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t_blk".to_string(), u64::MAX)],
+                child_count: 2,
+            },
+            SnapshotNode {
+                edge: blk_key,
+                tenants: vec![("t_blk".to_string(), u64::MAX)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: abcd_key.clone(),
+                tenants: vec![("T".to_string(), 0)],
+                child_count: 0,
+            },
+        ],
+    };
+    let tree = Tree::from_snapshot(&init);
+    assert!(!tree.root.tenant_last_access_time.contains_key("T"));
+    let blk = Arc::clone(tree.root.children.get(&blk_ch).unwrap().value());
+    let abcd = Arc::clone(tree.root.children.get(&tgt_ch).unwrap().value());
+
+    let done = AtomicBool::new(false);
+    let snap = thread::scope(|scope| {
+        let blk_guard = blk.last_tenant.write();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            tree.snapshot()
+        });
+        while Arc::strong_count(&abcd) < 3 && !done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        assert!(!done.load(Ordering::Acquire));
+        drop(tree.root.children.entry(tgt_ch));
+        tree.insert_text(&ab_key, "other");
+        let total = tree.total_char_size();
+        tree.evict_tenant_by_size(total - 1);
+        assert!(abcd.tenant_last_access_time.is_empty());
+        assert_eq!(abcd.text.as_str(), "cd");
+        assert!(tree
+            .root
+            .children
+            .get(&tgt_ch)
+            .unwrap()
+            .tenant_last_access_time
+            .contains_key("T"));
+        assert!(!tree.root.tenant_last_access_time.contains_key("T"));
+        drop(blk_guard);
+        handle.join().unwrap()
+    });
+
+    let restored = Tree::from_snapshot(&snap);
+    assert_eq!(restored.prefix_match_tenant(&ab_key, "T"), ab_key);
+    assert_eq!(restored.prefix_match_tenant(&ab_key, "other"), ab_key);
+    assert_eq!(
+        restored
+            .match_prefix_with_counts(&abcd_key)
+            .matched_char_count,
+        2
+    );
+    assert_eq!(restored.tenant_char_size(&tenant("T")), 2 + NODE_WEIGHT);
+    assert_eq!(
+        restored.get_tenant_char_count(),
+        restored.get_used_size_per_tenant()
+    );
 }
