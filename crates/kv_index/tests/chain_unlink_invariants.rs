@@ -2,10 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use kv_index::{
-    compute_content_hash, request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndex,
-    ContentHash, SequenceHash, StoredBlock,
-};
+use kv_index::{ApplyError, ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock};
 
 mod common;
 use common::{blocks_of, content};
@@ -437,20 +434,6 @@ fn unlinking_past_half_of_a_child_table_compacts_tombstones() {
     );
 }
 
-fn chain_blocks(stream: u32, len: usize) -> Vec<StoredBlock> {
-    let contents: Vec<ContentHash> = (0..len)
-        .map(|position| compute_content_hash(&[stream, position as u32]))
-        .collect();
-    contents
-        .iter()
-        .zip(request_prefix_hashes(&contents))
-        .map(|(&content_hash, seq_hash)| StoredBlock {
-            seq_hash,
-            content_hash,
-        })
-        .collect()
-}
-
 struct ReincarnatedSuffix {
     index: ChainIndex,
     worker: u32,
@@ -466,7 +449,7 @@ fn reincarnated_suffix_fixture() -> Result<ReincarnatedSuffix, Box<dyn std::erro
     let worker = index.intern_worker("w")?;
     let mut map = ChainBlockMap::default();
 
-    let original = chain_blocks(1, 4);
+    let original = blocks_of(&chain_contents(1, 4));
     index.apply_stored(worker, &original, None, &mut map)?;
 
     // Twin engine hashes share the tail's content so `map` retains an entry into the prefix even
@@ -495,10 +478,14 @@ fn reincarnated_suffix_fixture() -> Result<ReincarnatedSuffix, Box<dyn std::erro
     assert_eq!(index.stats().runs_live, 1);
     assert_eq!(index.stats().runs_free, 1);
 
-    let unrelated = chain_blocks(2, 3);
+    let unrelated = blocks_of(&chain_contents(2, 3));
     index.apply_stored(worker, &unrelated, None, &mut map)?;
     assert_eq!(index.stats().runs_free, 0);
     assert_eq!(index.stats().runs_live, 2);
+    assert!(
+        map.contains_key(twins[0].seq_hash),
+        "stale twin hash must remain in `map` after suffix reincarnation"
+    );
 
     Ok(ReincarnatedSuffix {
         index,
@@ -518,7 +505,7 @@ fn stale_forwarded_store_is_rejected_after_suffix_reincarnation() {
         stale_twin,
         unrelated,
     } = reincarnated_suffix_fixture().unwrap();
-    let child = chain_blocks(3, 1)[0];
+    let child = blocks_of(&chain_contents(3, 1))[0];
 
     let result = index.apply_stored(worker, &[child], Some(stale_twin), &mut map);
     assert!(
@@ -571,7 +558,7 @@ fn medium_append_grows_run_without_hitting_chunk_cap() {
     let index = ChainIndex::new();
     let worker = index.intern_worker("w").unwrap();
     let mut map = ChainBlockMap::default();
-    let blocks = chain_blocks(4, 1_900);
+    let blocks = blocks_of(&chain_contents(4, 1_900));
 
     index
         .apply_stored(worker, &blocks[..900], None, &mut map)
@@ -595,7 +582,7 @@ fn split_at_exact_partial_cutoff_leaves_no_zombie_partials() {
     let w0 = index.intern_worker("w0").unwrap();
     let w1 = index.intern_worker("w1").unwrap();
     let (mut map0, mut map1) = (ChainBlockMap::default(), ChainBlockMap::default());
-    let blocks = chain_blocks(5, 8);
+    let blocks = blocks_of(&chain_contents(5, 8));
 
     index.apply_stored(w0, &blocks, None, &mut map0).unwrap();
     index
@@ -638,7 +625,7 @@ fn split_at_exact_partial_cutoff_leaves_no_zombie_partials() {
 #[test]
 fn ascending_prefix_staircase_splits_at_median_cutoff() {
     let index = ChainIndex::with_max_workers(128);
-    let blocks = chain_blocks(6, 64);
+    let blocks = blocks_of(&chain_contents(6, 64));
     let workers: Vec<u32> = (0..64)
         .map(|i| index.intern_worker(&format!("w{i}")).unwrap())
         .collect();
@@ -651,18 +638,21 @@ fn ascending_prefix_staircase_splits_at_median_cutoff() {
         index
             .apply_stored(workers[step], &blocks[..=step], None, &mut maps[step])
             .unwrap();
+        if step == 16 {
+            let after_first_split = index.stats();
+            assert_eq!(after_first_split.splits_by_prefix_holders, 1);
+            assert_eq!(
+                after_first_split.max_partials, 8,
+                "first split at 17 partials must divide evenly 8/8 at the median cutoff"
+            );
+        }
     }
 
     let stats = index.stats();
-    assert!(
-        (2..=8).contains(&stats.runs_live),
-        "ascending 64-worker staircase should split into at most 8 live runs, got {}",
-        stats.runs_live
-    );
-    assert!(
-        (1..=8).contains(&stats.splits_by_prefix_holders),
-        "median splitting should need at most 8 prefix-holder splits, got {}",
-        stats.splits_by_prefix_holders
+    assert_eq!(
+        (stats.splits_by_prefix_holders, stats.runs_live),
+        (6, 7),
+        "64-worker ascending staircase must produce exactly 6 median splits and 7 live runs"
     );
 
     let query: Vec<_> = blocks.iter().map(|b| b.content_hash).collect();
@@ -678,7 +668,7 @@ fn contiguous_full_run_removal_coalesces_without_allocating_partials() {
     let index = ChainIndex::new();
     let worker = index.intern_worker("w").unwrap();
     let mut map = ChainBlockMap::default();
-    let blocks = chain_blocks(7, 4);
+    let blocks = blocks_of(&chain_contents(7, 4));
 
     index.apply_stored(worker, &blocks, None, &mut map).unwrap();
     let before = index.stats().arena_bytes;
