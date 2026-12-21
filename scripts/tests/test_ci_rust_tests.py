@@ -748,6 +748,86 @@ class RunModeTests(unittest.TestCase):
             self.assertFalse(any(" --doc " in f" {c} " for c in gc_calls), gc_calls)
 
 
+class LintModeTests(unittest.TestCase):
+    """`lint default-build` checks `smg-grand-central` under the gateway's feature set."""
+
+    @staticmethod
+    def _feature_closure(manifest: dict, seeds: list[str]) -> set[str]:
+        features = manifest.get("features", {})
+        todo = list(seeds)
+        on: set[str] = set()
+        while todo:
+            feature = todo.pop()
+            if feature in on:
+                continue
+            on.add(feature)
+            todo.extend(
+                name
+                for name in features.get(feature, [])
+                if not name.startswith("dep:") and "/" not in name
+            )
+        return on
+
+    def _run_lint_default_build(self) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            calls = Path(tmp) / "calls"
+            calls.write_text("")
+            stub = stubs / "cargo"
+            stub.write_text(
+                '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$CARGO_STUB_CALLS"\nexit 0\n'
+            )
+            stub.chmod(0o755)
+            done = subprocess.run(
+                ["bash", str(SCRIPT), "lint", "default-build"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={
+                    "PATH": f"{stubs}:/usr/bin:/bin",
+                    "CARGO_STUB_CALLS": str(calls),
+                },
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return calls.read_text().splitlines()
+
+    def test_default_build_lints_grand_central_under_the_gateways_feature_set(self):
+        root = tomllib.loads((REPO / "Cargo.toml").read_text())
+        ws_dep = root["workspace"]["dependencies"]["smg-grand-central"]
+        gw_dep = tomllib.loads((REPO / "model_gateway/Cargo.toml").read_text())["dependencies"][
+            "smg-grand-central"
+        ]
+        gc_manifest = tomllib.loads((REPO / "crates/grand_central/Cargo.toml").read_text())
+
+        use_defaults = gw_dep.get("default-features", ws_dep.get("default-features", True))
+        self.assertFalse(use_defaults, "gateway disables smg-grand-central default features")
+        gw_seeds = list(ws_dep.get("features", [])) + list(gw_dep.get("features", []))
+        gw_closure = self._feature_closure(gc_manifest, gw_seeds)
+        self.assertNotIn("controller", gw_closure)
+
+        calls = self._run_lint_default_build()
+        operator_call = (
+            "clippy -p smg-grand-central --no-default-features"
+            " --features operator --all-targets -- -D warnings"
+        )
+        self.assertIn(operator_call, calls)
+        pattern = (
+            r"clippy -p smg-grand-central --no-default-features"
+            r" --features (\S+) --all-targets -- -D warnings"
+        )
+        matched = []
+        for call in calls:
+            m = re.fullmatch(pattern, call)
+            if m and self._feature_closure(gc_manifest, m.group(1).split(",")) == gw_closure:
+                matched.append(call)
+        self.assertTrue(
+            matched,
+            "lint default-build does not clippy smg-grand-central with --all-targets under the "
+            f"gateway's feature set ({sorted(gw_closure)}); calls: {calls}",
+        )
+
+
 class SetupRustParallelismTests(unittest.TestCase):
     """`setup-rust` caps Cargo parallelism using cgroup limits as well as host RAM."""
 
