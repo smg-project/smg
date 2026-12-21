@@ -15,18 +15,15 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     };
     let under = |plan: &str, profiles: &str, sessions: &str| built(plan, profiles, sessions).err();
     let pair = r#"{"prefill":"q","decode":"q"}"#;
-    let uncapped = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
+    let uncapped = r#"{"inflight_cap":65535}"#;
     let counted = |sessions: &str| {
         built("pd-pair", pair, sessions).map(|built| built.needs().session_in_flight)
     };
     assert_eq!(counted(uncapped), Ok(false));
-    for capped in [
-        r#"{"sticky_header":"x-session-id"}"#,
-        r#"{"sticky_header":"x-session-id","inflight_cap":4}"#,
-    ] {
+    for capped in ["{}", r#"{"inflight_cap":4}"#] {
         assert_eq!(counted(capped), Ok(true), "{capped}");
     }
-    let untold = r#"{"sticky_header":"x-session-id","inflight_cap":65535,"rule_placed":"untold"}"#;
+    let untold = r#"{"inflight_cap":65535,"rule_placed":"untold"}"#;
     assert_eq!(under("pd-pair", pair, untold), None);
     let some = StageRegistry::builtin();
     let on_file = |sessions: &str| {
@@ -36,16 +33,16 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     };
     assert_eq!(on_file(uncapped), None, "a rule that tells its stages");
     assert_eq!(on_file(untold), None, "a rule that keeps what it places");
-    let untold_cap = r#"{"sticky_header":"x-session-id","inflight_cap":4,"rule_placed":"untold"}"#;
+    let untold_cap = r#"{"inflight_cap":4,"rule_placed":"untold"}"#;
     assert_eq!(under("pd-pair", pair, untold_cap), None);
     assert_eq!(on_file(untold_cap), None, "it keeps under a cap");
-    for rule in [uncapped, untold, r#"{"sticky_header":"x-session-id"}"#] {
+    for rule in [uncapped, untold, "{}"] {
         let single = spec_with_rule(r#""profile":"q""#, rule);
         assert_eq!(single.validate().err(), None, "{rule}");
         assert_eq!(single.validate_in(&some, &[]).err(), None, "{rule}");
     }
     let epd = r#"{"encode":"q","prefill":"q","decode":"q"}"#;
-    let capped = r#"{"sticky_header":"x-session-id"}"#;
+    let capped = "{}";
     for rule in [uncapped, untold, capped] {
         assert_eq!(under("epd", epd, rule), None, "{rule}");
     }
@@ -95,8 +92,9 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
 #[test]
 fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     let bound = |binding: &str, sides: &str| {
+        let fields = sides.strip_prefix(',').unwrap_or(sides);
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"sessions":{{"sticky":{{"sticky_header":"x-session-id"{sides}}}}},"bindings":[{{{binding},"sessions":"sticky"}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"],"routing_key":{{"sources":[{{"header":"x-session-id"}}]}}}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"sessions":{{"sticky":{{{fields}}}}},"bindings":[{{{binding},"sessions":"sticky"}}]}}"#
         ))
     };
     let pair = |prefill: &str, decode: &str| {
@@ -203,7 +201,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         assert_eq!(refused.as_ref(), Some(&by_path), "{sides}");
     }
     let second = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"]},"profiles":{"q":{"pick":"random"}},"sessions":{"sticky":{"sticky_header":"x-session-id","sides":["prefill"]}},"bindings":[{"match":{"model":"other"},"profile":"q"},{"profile":"q","sessions":"sticky"}]}"#,
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"],"routing_key":{"sources":[{"header":"x-session-id"}]}},"profiles":{"q":{"pick":"random"}},"sessions":{"sticky":{"sides":["prefill"]}},"bindings":[{"match":{"model":"other"},"profile":"q"},{"profile":"q","sessions":"sticky"}]}"#,
     );
     let by_name = SpecError::BadSessions {
         index: 1,

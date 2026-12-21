@@ -53,7 +53,7 @@ mod worker_load_tests;
 
 pub use ::kv_index::PrefixMatchResult;
 pub use bucket::BucketPolicy;
-pub(crate) use cache_aware::{with_prefill_image_prefix, PrefillImagePrefix};
+pub(crate) use cache_aware::{keyed_prefill_tokens, with_prefill_image_prefix, PrefillImagePrefix};
 pub use cache_aware::{CacheAwarePolicy, TreeHandle, TreeKind};
 pub use cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN};
 pub use consistent_hashing::ConsistentHashingPolicy;

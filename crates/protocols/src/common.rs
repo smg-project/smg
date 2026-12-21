@@ -1571,7 +1571,7 @@ pub struct StreamOptions {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ToolCallDelta {
     pub index: u32,
     pub id: Option<String>,
@@ -1581,7 +1581,7 @@ pub struct ToolCallDelta {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct FunctionCallDelta {
     pub name: Option<String>,
     pub arguments: Option<String>,
@@ -2102,7 +2102,7 @@ impl Function {
     }
 }
 
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, schemars::JsonSchema)]
 pub struct ToolCall {
     pub id: String,
     #[serde(rename = "type")]
@@ -2265,7 +2265,7 @@ impl schemars::JsonSchema for FunctionCall {
     }
 }
 
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, schemars::JsonSchema)]
 pub struct FunctionCallResponse {
     pub name: String,
     /// The call's arguments as JSON text, the shape the API documents and a
@@ -2917,19 +2917,157 @@ pub struct TopLogProb {
     pub bytes: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ErrorResponse {
     pub error: ErrorDetail,
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ErrorDetail {
     pub message: String,
     #[serde(rename = "type")]
     pub error_type: String,
     pub param: Option<String>,
     pub code: Option<String>,
+}
+
+// Single-caller `const SLOT` wrappers give each hot `SerializeStruct::serialize_field`
+// call its own monomorphization so LLVM inlines field framing without changing Serde events.
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+struct SomeSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SomeSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(self.0)
+    }
+}
+
+impl Serialize for ErrorResponse {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { error } = self;
+        let mut s = serializer.serialize_struct("ErrorResponse", 1)?;
+        s.serialize_field("error", error)?;
+        s.end()
+    }
+}
+
+impl Serialize for ErrorDetail {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            message,
+            error_type,
+            param,
+            code,
+        } = self;
+        let len = 2 + usize::from(param.is_some()) + usize::from(code.is_some());
+        let mut s = serializer.serialize_struct("ErrorDetail", len)?;
+        s.serialize_field("message", &SerSlot::<0, _>(message))?;
+        s.serialize_field("type", &SerSlot::<1, _>(error_type))?;
+        if let Some(p) = param {
+            s.serialize_field("param", &SomeSlot::<2, _>(p))?;
+        } else {
+            s.skip_field("param")?;
+        }
+        if let Some(c) = code {
+            s.serialize_field("code", &SomeSlot::<3, _>(c))?;
+        } else {
+            s.skip_field("code")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for ToolCall {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            tool_type,
+            function,
+        } = self;
+        let mut s = serializer.serialize_struct("ToolCall", 3)?;
+        s.serialize_field("id", &SerSlot::<4, _>(id))?;
+        s.serialize_field("type", &SerSlot::<5, _>(tool_type))?;
+        s.serialize_field("function", function)?;
+        s.end()
+    }
+}
+
+impl Serialize for FunctionCallResponse {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { name, arguments } = self;
+        let mut s = serializer.serialize_struct("FunctionCallResponse", 2)?;
+        s.serialize_field("name", &SerSlot::<6, _>(name))?;
+        s.serialize_field("arguments", &SerSlot::<7, _>(arguments))?;
+        s.end()
+    }
+}
+
+impl Serialize for ToolCallDelta {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            index,
+            id,
+            tool_type,
+            function,
+        } = self;
+        let len = 1
+            + usize::from(id.is_some())
+            + usize::from(tool_type.is_some())
+            + usize::from(function.is_some());
+        let mut s = serializer.serialize_struct("ToolCallDelta", len)?;
+        s.serialize_field("index", &SerSlot::<8, _>(index))?;
+        if let Some(id) = id {
+            s.serialize_field("id", &SomeSlot::<9, _>(id))?;
+        } else {
+            s.skip_field("id")?;
+        }
+        if let Some(tool_type) = tool_type {
+            s.serialize_field("type", &SomeSlot::<10, _>(tool_type))?;
+        } else {
+            s.skip_field("type")?;
+        }
+        if let Some(function) = function {
+            s.serialize_field("function", &SomeSlot::<11, _>(function))?;
+        } else {
+            s.skip_field("function")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for FunctionCallDelta {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { name, arguments } = self;
+        let len = usize::from(name.is_some()) + usize::from(arguments.is_some());
+        let mut s = serializer.serialize_struct("FunctionCallDelta", len)?;
+        if let Some(name) = name {
+            s.serialize_field("name", &SomeSlot::<12, _>(name))?;
+        } else {
+            s.skip_field("name")?;
+        }
+        if let Some(arguments) = arguments {
+            s.serialize_field("arguments", &SomeSlot::<13, _>(arguments))?;
+        } else {
+            s.skip_field("arguments")?;
+        }
+        s.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]

@@ -28,7 +28,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -857,7 +857,7 @@ impl LoadLimits {
         self.local_pools == 0
     }
 
-    fn enforced_queue_pools(&self) -> u8 {
+    pub(crate) fn enforced_queue_pools(&self) -> u8 {
         if self.hears_no_report() && !self.needs_reports_to_hold() {
             self.local_pools
         } else {
@@ -2192,9 +2192,10 @@ struct Admission {
 
 impl Admission {
     fn sizes_prompts(&self) -> bool {
-        self.rules.iter().any(|rule| {
-            rule.terms.sizes_sends() || rule.left.is_some() || rule.request_terms.sizes_prompt()
-        })
+        (self.hold.enforce && self.hold.entries.by_size())
+            || self.rules.iter().any(|rule| {
+                rule.terms.sizes_sends() || rule.left.is_some() || rule.request_terms.sizes_prompt()
+            })
     }
 }
 
@@ -2538,19 +2539,15 @@ impl Admitted {
 
     pub(crate) fn needs(&self) -> (bool, bool) {
         let sizes = self.admissions.iter().any(Admission::sizes_prompts);
-        let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
-        (
-            self.has_load_limits(),
-            sizes || limits.any(Limit::counts_tokens),
-        )
+        (self.has_load_limits(), sizes || self.trues)
     }
 
     pub(crate) fn sizes_prompts_at(&self, at: u32) -> bool {
-        let load_sized = self
+        let load = self
             .of_binding(at)
             .and_then(|admission| self.admissions.get(admission))
             .is_some_and(Admission::sizes_prompts);
-        load_sized || self.trues_at(at)
+        load || self.trues_at(at)
     }
 
     #[cfg(feature = "follower")]
@@ -3560,25 +3557,29 @@ impl Kept {
 
 impl Engine {
     pub(crate) fn admit(&mut self, admitted: Admitted) {
-        let (loads, sizes) = admitted.needs();
-        self.needs.loads |= loads;
-        self.needs.prompt_size |= sizes;
-        for (at, entry) in self.bindings.iter().enumerate() {
-            let Ok(at) = u32::try_from(at) else { break };
-            if !admitted.sizes_prompts_at(at) {
-                continue;
-            }
-            for phase in super::PHASES {
-                if entry.binding.covers(phase) {
-                    self.phase_needs[super::slot(phase)].prompt_size = true;
-                }
-            }
-        }
         if admitted.has_load_limits() {
             self.seat_flags |= ADMISSIONS;
         }
         if admitted.puts_out() {
             self.seat_flags |= PUTS_OUT;
+        }
+        let (loads, sizes) = admitted.needs();
+        self.needs.loads |= loads;
+        self.needs.prompt_size |= sizes;
+        if sizes {
+            for phase in PHASES {
+                for (at, entry) in (0_u32..).zip(&self.bindings) {
+                    if !entry.covers(phase) {
+                        continue;
+                    }
+                    if admitted.sizes_prompts_at(at) {
+                        self.phase_needs[slot(phase)].prompt_size = true;
+                    }
+                    if entry.binding.model == "*" && !self.asks_at(at) {
+                        break;
+                    }
+                }
+            }
         }
         self.admitted = Some(Arc::new(admitted));
         self.count_sends();
