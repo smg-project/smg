@@ -276,9 +276,13 @@ impl PoolRoutingSummary {
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
         let summary = Self::new_empty(runtimes.len());
+        if runtimes.is_empty() {
+            return summary;
+        }
+        let weak = Arc::downgrade(&summary);
         let mut initial = [0usize; 4];
         for rt in runtimes {
-            if let Some(state) = rt.attach_routing_summary(&summary) {
+            if let Some(state) = rt.attach_routing_summary(&summary, &weak) {
                 initial[state as usize] += 1;
             }
         }
@@ -286,26 +290,108 @@ impl PoolRoutingSummary {
         summary
     }
 
+    #[inline]
+    fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
+        let object: &dyn Any = &**worker;
+        object.downcast_ref::<BasicWorker>()
+    }
+
+    fn attach_basic_workers(workers: &[&BasicWorker]) -> Arc<Self> {
+        let summary = Self::new_empty(workers.len());
+        let weak = Arc::downgrade(&summary);
+        let mut initial = [0usize; 4];
+        for &basic in workers {
+            let runtime = basic.runtime.load();
+            if let Some(state) = runtime.attach_routing_summary(&summary, &weak) {
+                initial[state as usize] += 1;
+            }
+        }
+        summary.finish_initial(initial);
+        summary
+    }
+
+    fn from_workers_stack<const CAP: usize>(
+        first: &BasicWorker,
+        workers: &[Arc<dyn Worker>],
+    ) -> Option<Arc<Self>> {
+        let mut basics = [first; CAP];
+        for (slot, worker) in basics[1..workers.len()].iter_mut().zip(&workers[1..]) {
+            *slot = Self::basic_of(worker)?;
+        }
+        Some(Self::attach_basic_workers(&basics[..workers.len()]))
+    }
+
     /// Returns `None` for empty lists or lists containing any custom `Worker`; while a runtime's
     /// summaries lock is held, `try_snapshot` returns `None` until the holder unlocks.
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
-        fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
-            let object: &dyn Any = &**worker;
-            object.downcast_ref::<BasicWorker>()
+        let first = Self::basic_of(workers.first()?)?;
+        if workers.len() <= 64 {
+            return Self::from_workers_stack::<64>(first, workers);
         }
-        if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
+        if workers.len() <= 512 {
+            return Self::from_workers_stack::<512>(first, workers);
+        }
+        if !workers[1..].iter().all(|w| Self::basic_of(w).is_some()) {
             return None;
         }
         let summary = Self::new_empty(workers.len());
+        let weak = Arc::downgrade(&summary);
         let mut initial = [0usize; 4];
         for worker in workers {
-            let runtime = basic_of(worker)?.runtime.load();
-            if let Some(state) = runtime.attach_routing_summary(&summary) {
+            let runtime = Self::basic_of(worker)?.runtime.load();
+            if let Some(state) = runtime.attach_routing_summary(&summary, &weak) {
                 initial[state as usize] += 1;
             }
         }
         summary.finish_initial(initial);
         Some(summary)
+    }
+
+    fn by_worker_type_stack<const N: usize, const CAP: usize>(
+        workers: &[Arc<dyn Worker>],
+        part_of: impl Fn(WorkerType) -> usize,
+    ) -> [Option<Arc<Self>>; N] {
+        let mut counts = [0usize; N];
+        let mut has_custom = [false; N];
+        let mut basics: [Option<&BasicWorker>; CAP] = [None; CAP];
+        let mut part_idx = [0u8; CAP];
+        for (i, worker) in workers.iter().enumerate() {
+            let part = part_of(*worker.worker_type());
+            if part >= N {
+                continue;
+            }
+            if let Some(basic) = Self::basic_of(worker) {
+                counts[part] += 1;
+                basics[i] = Some(basic);
+                part_idx[i] = part as u8;
+            } else {
+                has_custom[part] = true;
+            }
+        }
+        let summaries: [Option<Arc<Self>>; N] = std::array::from_fn(|p| {
+            (!has_custom[p] && counts[p] > 0).then(|| Self::new_empty(counts[p]))
+        });
+        let weaks: [Option<Weak<Self>>; N] =
+            std::array::from_fn(|p| summaries[p].as_ref().map(Arc::downgrade));
+        let mut initial = [[0usize; 4]; N];
+        for i in 0..workers.len() {
+            let Some(basic) = basics[i] else {
+                continue;
+            };
+            let p = part_idx[i] as usize;
+            if let (Some(summary), Some(weak)) = (&summaries[p], &weaks[p]) {
+                let runtime = basic.runtime.load();
+                if let Some(state) = runtime.attach_routing_summary(summary, weak) {
+                    initial[p][state as usize] += 1;
+                }
+            }
+        }
+        for (summary, init) in summaries.iter().zip(initial) {
+            if let Some(summary) = summary {
+                summary.finish_initial(init);
+            }
+        }
+        summaries
     }
 
     /// [`Self::from_workers`] of each of the `N` parts that `part_of` puts a worker's type in. A
@@ -314,13 +400,34 @@ impl PoolRoutingSummary {
         workers: &[Arc<dyn Worker>],
         part_of: impl Fn(WorkerType) -> usize,
     ) -> [Option<Arc<Self>>; N] {
-        let mut parts: [Vec<Arc<dyn Worker>>; N] = std::array::from_fn(|_| Vec::new());
-        for worker in workers {
-            if let Some(part) = parts.get_mut(part_of(*worker.worker_type())) {
-                part.push(Arc::clone(worker));
+        if N == 0 || workers.is_empty() {
+            return [const { None }; N];
+        }
+        if N <= usize::from(u8::MAX) {
+            if workers.len() <= 64 {
+                return Self::by_worker_type_stack::<N, 64>(workers, part_of);
+            }
+            if workers.len() <= 512 {
+                return Self::by_worker_type_stack::<N, 512>(workers, part_of);
             }
         }
-        parts.map(|part| Self::from_workers(&part))
+        let mut parts: [Vec<&BasicWorker>; N] = std::array::from_fn(|_| Vec::new());
+        let mut has_custom = [false; N];
+        for worker in workers {
+            let part = part_of(*worker.worker_type());
+            if part >= N || has_custom[part] {
+                continue;
+            }
+            if let Some(basic) = Self::basic_of(worker) {
+                parts[part].push(basic);
+            } else {
+                has_custom[part] = true;
+                parts[part].clear();
+            }
+        }
+        std::array::from_fn(|p| {
+            (!has_custom[p] && !parts[p].is_empty()).then(|| Self::attach_basic_workers(&parts[p]))
+        })
     }
 
     /// Number of pool members tracked by this summary.
@@ -409,53 +516,57 @@ struct RoutingSummaries {
 }
 
 impl RoutingSummaries {
-    fn push(&mut self, summary: &Arc<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
-        let ptr = Arc::as_ptr(summary);
-        let mut free = None;
+    #[inline]
+    fn push(&mut self, weak: &Weak<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
+        let mut free = usize::MAX;
         for (i, slot) in self.inline.iter_mut().enumerate() {
             match slot {
-                Some((w, wt)) if std::ptr::eq(w.as_ptr(), ptr) => {
-                    *wt += 1;
-                    return None;
+                Some((w, wt)) => {
+                    if Weak::ptr_eq(w, weak) {
+                        *wt += 1;
+                        return None;
+                    }
+                    if free == usize::MAX && w.strong_count() == 0 {
+                        free = i;
+                    }
                 }
-                Some((w, _)) if free.is_none() && w.strong_count() == 0 => free = Some(i),
-                None if free.is_none() => free = Some(i),
-                _ => {}
+                None => {
+                    if free == usize::MAX {
+                        free = i;
+                    }
+                }
             }
         }
-        if !self.overflow.is_empty() {
-            return self.push_with_overflow(summary, free);
-        }
-        let entry = (Arc::downgrade(summary), 1);
-        if let Some(i) = free {
-            return self.inline[i].replace(entry).map(|(old, _)| old);
-        }
-        self.overflow.push(entry);
-        None
+        let free = (free != usize::MAX).then_some(free);
+        let Some(i) = free.filter(|_| self.overflow.is_empty()) else {
+            return self.push_with_overflow(weak, free);
+        };
+        self.inline[i]
+            .replace((weak.clone(), 1))
+            .map(|(old, _)| old)
     }
 
     #[cold]
     #[inline(never)]
     fn push_with_overflow(
         &mut self,
-        summary: &Arc<PoolRoutingSummary>,
+        weak: &Weak<PoolRoutingSummary>,
         free: Option<usize>,
     ) -> Option<Weak<PoolRoutingSummary>> {
-        let ptr = Arc::as_ptr(summary);
         let replaced = if let Some((_, wt)) = self
             .overflow
             .iter_mut()
-            .find(|(w, _)| std::ptr::eq(w.as_ptr(), ptr))
+            .find(|(w, _)| Weak::ptr_eq(w, weak))
         {
             *wt += 1;
             None
         } else if let Some(i) = free {
             self.inline[i]
-                .replace((Arc::downgrade(summary), 1))
+                .replace((weak.clone(), 1))
                 .map(|(old, _)| old)
         } else {
             self.overflow.retain(|(w, _)| w.strong_count() > 0);
-            self.overflow.push((Arc::downgrade(summary), 1));
+            self.overflow.push((weak.clone(), 1));
             return None;
         };
         if free.is_some() {
@@ -1189,7 +1300,7 @@ impl WorkerRuntime {
         let state = classify_published_state(self.published_state.load(Ordering::Relaxed));
         loop {
             if let Some(summary) = node.observer.upgrade() {
-                let _ = summaries.push(&summary);
+                let _ = summaries.push(&node.observer);
                 summary.counts[state as usize].fetch_add(1, Ordering::AcqRel);
                 summary.complete_init_step();
             }
@@ -1220,26 +1331,30 @@ impl WorkerRuntime {
     fn attach_routing_summary(
         &self,
         summary: &Arc<PoolRoutingSummary>,
+        weak: &Weak<PoolRoutingSummary>,
     ) -> Option<PublishedRouting> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
-            let replaced = guard.push(summary);
+            let replaced = guard.push(weak);
             let code = self.published_state.load(Ordering::Relaxed);
             self.unlock_and_drain(guard);
             drop(replaced);
             return Some(classify_published_state(code));
         }
-        self.attach_routing_summary_deferred(summary);
+        self.attach_routing_summary_deferred(summary, weak);
         None
     }
 
     #[cold]
     #[inline(never)]
-    fn attach_routing_summary_deferred(&self, summary: &Arc<PoolRoutingSummary>) {
+    fn attach_routing_summary_deferred(
+        &self,
+        summary: &Arc<PoolRoutingSummary>,
+        weak: &Weak<PoolRoutingSummary>,
+    ) {
         summary.pending_init.fetch_add(1, Ordering::Relaxed);
-        let observer = Arc::downgrade(summary);
         self.pending_summaries.rcu(|head| {
             Some(Arc::new(PendingSummary {
-                observer: observer.clone(),
+                observer: weak.clone(),
                 next: head.as_ref().cloned(),
             }))
         });

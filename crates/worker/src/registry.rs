@@ -180,6 +180,20 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         None
     }
 
+    /// Build the fleet value from `sole` when every registered worker belongs to one indexed model.
+    /// Return `None` to fall back to [`Self::of_fleet`] / [`Self::of`]; runs under the fleet
+    /// publication guard: take no blocking lock and call nothing of the registry.
+    fn of_single_model_fleet(
+        sole: &Arc<Self>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Arc<Self>>
+    where
+        Self: Sized,
+    {
+        let _ = (sole, aliases);
+        None
+    }
+
     /// Build a replacement for [`WorkerRegistry::publish_again`] over unchanged members and cards.
     /// Called under the same guard rules as [`Self::of`].
     ///
@@ -300,6 +314,8 @@ struct FleetUpdate {
     batch: Option<ThreadId>,
     changed: bool,
     cards_changed: bool,
+    index_skewed: bool,
+    cards_in_flight: usize,
     shown: FxHashSet<String>,
     events: Vec<MonitorEvent>,
     held_aliases: Vec<String>,
@@ -312,6 +328,10 @@ impl FleetUpdate {
     fn batching_here(&self) -> bool {
         self.batch.is_some_and(|id| id == current().id())
     }
+
+    fn defer_alias(&self, alias: &str) -> bool {
+        self.batch.is_some() || self.held_aliases.iter().any(|held| held == alias)
+    }
 }
 
 struct MembershipBatch<'a, G: Generation>(&'a WorkerRegistry<G>);
@@ -320,7 +340,7 @@ impl<G: Generation> Drop for MembershipBatch<'_, G> {
     fn drop(&mut self) {
         let mut update = self.0.global_routing_update.lock();
         update.batch = None;
-        if update.changed {
+        if update.changed && !std::thread::panicking() {
             self.0.publish_global(update);
         }
     }
@@ -1701,6 +1721,7 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         let (left, mut update) =
             self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
+        let was_skewed = std::mem::replace(&mut update.index_skewed, true);
         self.note_entering(&mut update, new_worker.as_ref(), left.is_some());
 
         Metrics::worker_replaced(old_worker.url(), Arc::downgrade(&old_worker));
@@ -1760,6 +1781,7 @@ impl<G: Generation> WorkerRegistry<G> {
         for (alias, canonical_id) in added_claims {
             self.activate_model_alias(&mut update, &alias, &canonical_id, true);
         }
+        update.index_skewed = was_skewed;
         self.membership_changed(update, left.is_some());
 
         self.warn_on_sampling_defaults_divergence_for_worker(&new_worker);
@@ -2112,6 +2134,17 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.models() == models {
             return false;
         }
+        struct CardRefreshGuard<'a, G: Generation>(&'a WorkerRegistry<G>, bool);
+        impl<G: Generation> Drop for CardRefreshGuard<'_, G> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let mut update = self.0.global_routing_update.lock();
+                    update.cards_in_flight = update.cards_in_flight.saturating_sub(1);
+                    update.index_skewed = true;
+                }
+            }
+        }
+        let mut refresh_guard = CardRefreshGuard(self, false);
         let empty = {
             let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
@@ -2122,7 +2155,9 @@ impl<G: Generation> WorkerRegistry<G> {
             let mut publication = self.global_routing_update.lock();
             worker.set_models(models);
             publication.cards_changed = true;
+            publication.cards_in_flight += 1;
             drop(publication);
+            refresh_guard.1 = true;
             worker
                 .is_overloaded()
                 .then(|| self.update_overload_counts(&mut edge, worker, true))
@@ -2141,7 +2176,10 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
         drop(previous);
-        self.publish_global(self.global_routing_update.lock());
+        let mut update = self.global_routing_update.lock();
+        update.cards_in_flight = update.cards_in_flight.saturating_sub(1);
+        refresh_guard.1 = false;
+        self.publish_global(update);
         true
     }
 
@@ -2284,6 +2322,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             });
         if let Some(worker) = removed {
+            let was_skewed = std::mem::replace(&mut update.index_skewed, true);
             #[cfg(test)]
             self.pause_at_hook(|h| &mut h.after_worker_leave);
             // Retire the URL's series while the URL still maps to this id, so a same-URL
@@ -2311,6 +2350,7 @@ impl<G: Generation> WorkerRegistry<G> {
             for (alias, canonical_id) in update.alias_claims.remove_worker(worker_id) {
                 self.reconcile_alias_after_release(&mut update, &alias, &canonical_id);
             }
+            update.index_skewed = was_skewed;
             self.membership_changed(update, false);
             if let Some(mut type_workers) = self.type_workers.get_mut(worker.worker_type()) {
                 type_workers.remove(worker_id);
@@ -2512,11 +2552,14 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Record origin before the worker becomes visible: a visible worker with no origin would be
         // treated as mesh-imported.
+        self.clear_skew_if_empty(&mut update);
+        let was_skewed = std::mem::replace(&mut update.index_skewed, true);
         self.worker_origins.insert(worker_id.clone(), origin);
         // Before the worker is visible: a reader that takes it from a snapshot keeps the handles it
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        update.changed = true;
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.after_worker_insert);
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
@@ -2542,6 +2585,7 @@ impl<G: Generation> WorkerRegistry<G> {
         for (alias, canonical_id) in added_claims {
             self.activate_model_alias(&mut update, &alias, &canonical_id, true);
         }
+        update.index_skewed = was_skewed;
         self.membership_changed(update, left.is_some());
         self.warn_on_sampling_defaults_divergence_for_worker(&worker);
 
@@ -2711,7 +2755,13 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             None
         };
-        write()
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)) {
+            Ok(out) => out,
+            Err(payload) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(_batch)));
+                std::panic::resume_unwind(payload);
+            }
+        }
     }
 
     fn note_entering(&self, update: &mut FleetUpdate, worker: &dyn Worker, will_publish: bool) {
@@ -2755,8 +2805,39 @@ impl<G: Generation> WorkerRegistry<G> {
         drop(previous);
     }
 
+    fn sole_model_generation(&self, update: &FleetUpdate, member_count: usize) -> Option<Arc<G>> {
+        if update.index_skewed
+            || update.cards_in_flight > 0
+            || member_count == 0
+            || update.shown.len() != 1
+        {
+            return None;
+        }
+        let model_id = update.shown.iter().next()?;
+        let sole = Arc::clone(&*self.model_index.get(model_id)?);
+        (sole.members().len() == member_count).then_some(sole)
+    }
+
+    fn clear_skew_if_empty(&self, update: &mut FleetUpdate) {
+        if update.index_skewed
+            && update.cards_in_flight == 0
+            && self.workers.is_empty()
+            && self.model_index.is_empty()
+        {
+            update.index_skewed = false;
+        }
+    }
+
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
-        let members = if update.changed {
+        self.clear_skew_if_empty(&mut update);
+        // `shown` is not recomputed here: it may keep a model no worker shows any more but never
+        // misses one, since every join adds to it and a card write sets `cards_changed`.
+        let sole = (update.changed && !update.cards_changed)
+            .then(|| self.sole_model_generation(&update, self.workers.len()))
+            .flatten();
+        let members = if let Some(sole) = &sole {
+            Arc::clone(sole.members())
+        } else if update.changed {
             self.workers
                 .iter()
                 .map(|entry| Arc::clone(entry.value()))
@@ -2764,16 +2845,23 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             Arc::clone(self.global_routing_snapshot.load().members())
         };
-        update.shown = models_shown_by(&members);
+        let sole = sole.or_else(|| {
+            update.shown = models_shown_by(&members);
+            self.sole_model_generation(&update, members.len())
+                .filter(|sole| update.changed || Arc::ptr_eq(sole.members(), &members))
+        });
         let models = update.shown.len();
         // Raised before the swap and lowered after, so a reader that loads the fleet and then
         // `model_count` is never told fewer models than the fleet shows.
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
-        let next = match G::of_fleet(&members, || self.active_aliases(&update)) {
-            Some(generation) => generation,
-            None => G::of(members),
-        };
-        let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        let aliases = || self.active_aliases(&update);
+        let next = sole
+            .as_ref()
+            .and_then(|sole| G::of_single_model_fleet(sole, aliases))
+            .unwrap_or_else(|| {
+                Arc::new(G::of_fleet(&members, aliases).unwrap_or_else(|| G::of(members)))
+            });
+        let previous = self.global_routing_snapshot.swap(next);
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(&mut update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
@@ -2963,7 +3051,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             Entry::Occupied(mut entry) => {
                 if entry.get().self_hosted != self_hosted {
-                    if defer_if_batching && self_hosted && update.batch.is_some() {
+                    if defer_if_batching && self_hosted && update.defer_alias(alias) {
                         update.held_aliases.push(alias.to_owned());
                     } else {
                         self.unpublished_body_edit.store(true, Ordering::SeqCst);
@@ -2972,7 +3060,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
             Entry::Vacant(entry) => {
-                if defer_if_batching && update.batch.is_some() {
+                if defer_if_batching && update.defer_alias(alias) {
                     update.held_aliases.push(alias.to_owned());
                     return;
                 }
@@ -3034,7 +3122,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     next_canonical_id,
                     "Handing model alias to another model that declares it"
                 );
-                let hold_promotion = self_hosted && update.batch.is_some();
+                let hold_promotion = self_hosted && update.defer_alias(alias);
                 self.unpublished_body_edit.store(true, Ordering::SeqCst);
                 entry.insert(ResolvedAlias {
                     canonical_id: Arc::from(next_canonical_id),
@@ -3652,11 +3740,14 @@ mod overload_edge {
             Option<Arc<dyn Worker>>,
             parking_lot::MutexGuard<'_, FleetUpdate>,
         ) {
-            let update = self.global_routing_update.lock();
+            let mut update = self.global_routing_update.lock();
             let left = match &entering {
                 Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
+            if entering.is_some() || left.is_some() {
+                update.changed = true;
+            }
             (left, update)
         }
     }

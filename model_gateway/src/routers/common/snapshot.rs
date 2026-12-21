@@ -294,6 +294,15 @@ impl Generation for ModelWorkerSnapshot {
         Some(fleet)
     }
 
+    fn of_single_model_fleet(
+        sole: &Arc<Self>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Arc<Self>> {
+        let mut fleet = Self::from_routing(Arc::clone(&sole.routing));
+        fleet.served_models = Some(Arc::new(ServedModels::of(sole.members(), &aliases())));
+        Some(Arc::new(fleet))
+    }
+
     fn again(&self) -> Self {
         Self::from_routing(Arc::clone(&self.routing))
     }

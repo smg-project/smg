@@ -77,7 +77,7 @@ impl Admitted {
         self.staffed_into(
             load_limits,
             pool,
-            listed,
+            (listed.0, None, listed.1, listed.2),
             loads,
             (clock, now),
             &mut deferred,
@@ -3185,4 +3185,66 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
             .load(Relaxed),
         restates
     );
+}
+
+#[test]
+fn sweep_restores_current_ready_worker_in_insertion_order() {
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    for trial in 0..32u64 {
+        let mut admitted = Admitted::new(1);
+        admitted.admit(
+            "batch",
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [0],
+        );
+        let load_limits = admitted.load_limits(0, MODEL).expect("admission on");
+        let url = format!("http://restore-order-{trial}:8000");
+        let id = [WorkerId(trial + 1)];
+        let current = ready_worker(&url, MODEL);
+        let delayed_a = ready_worker(&url, MODEL);
+        delayed_a.set_status(WorkerStatus::NotReady);
+        let delayed_b = ready_worker(&url, MODEL);
+        delayed_b.set_status(WorkerStatus::NotReady);
+
+        let current_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&current)]);
+        let delayed_list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&delayed_a)]);
+        let delayed_list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&delayed_b)]);
+
+        admitted.staffed(
+            &load_limits,
+            0,
+            (&current_list, &id, None),
+            None,
+            &clock,
+            now,
+        );
+        admitted.staffed(
+            &load_limits,
+            0,
+            (&delayed_list_a, &id, None),
+            None,
+            &clock,
+            now,
+        );
+        admitted.staffed(
+            &load_limits,
+            0,
+            (&delayed_list_b, &id, None),
+            None,
+            &clock,
+            now,
+        );
+        drop(delayed_list_b);
+        admitted.swept(&clock, now);
+
+        let held = &admitted.kept.lock().workers[&(id[0], 0)];
+        assert!(
+            held.holds(&current),
+            "trial {trial}: sweep must restore the earlier-staffed current ready worker, not a retired not-ready list"
+        );
+        drop((current_list, delayed_list_a));
+    }
 }

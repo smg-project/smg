@@ -18,7 +18,7 @@ use std::{
 use smg_worker::{
     connection::engine::NoConnector,
     identity::{
-        basic::{ConnectionMode, RuntimeType, Worker},
+        basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
         builder::BasicWorkerBuilder,
     },
     model_card::ModelCard,
@@ -315,6 +315,177 @@ fn measure_swap_published_state_inline_for_valgrind() {
 
     eprintln!(
         "valgrind_transition_1m rounds={rounds} allocs_per_transition={:.4}",
+        total_calls as f64 / rounds as f64
+    );
+}
+
+fn role_index(worker_type: WorkerType) -> usize {
+    match worker_type {
+        WorkerType::Regular => 0,
+        WorkerType::Prefill => 1,
+        WorkerType::Decode => 2,
+        WorkerType::Encode => 3,
+    }
+}
+
+#[test]
+fn by_worker_type_allocates_only_summaries_with_no_scratch_vecs() {
+    let workers: Vec<Arc<dyn Worker>> = (0..64)
+        .map(|i| {
+            let wt = if i < 40 {
+                WorkerType::Regular
+            } else if i < 56 {
+                WorkerType::Prefill
+            } else {
+                WorkerType::Decode
+            };
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::<NoConnector>::new(format!("grpc://bt-alloc-{i}:8000"))
+                    .worker_type(wt)
+                    .model(ModelCard::new("m"))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        })
+        .collect();
+
+    let (summaries, allocs) =
+        calls_of(|| PoolRoutingSummary::by_worker_type::<4>(&workers, role_index));
+    assert_eq!(summaries[0].as_ref().map(|s| s.len()), Some(40));
+    assert_eq!(summaries[1].as_ref().map(|s| s.len()), Some(16));
+    assert_eq!(summaries[2].as_ref().map(|s| s.len()), Some(8));
+    assert!(summaries[3].is_none());
+    assert_eq!(
+        allocs, 3,
+        "by_worker_type should allocate only one Arc<PoolRoutingSummary> per non-empty part"
+    );
+}
+
+#[test]
+fn single_model_fleet_shares_summary_and_keeps_one_observer_per_worker() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let w1 = build_worker("grpc://smf-1:8000", vec![ModelCard::new("m0")]);
+    let w2 = build_worker("grpc://smf-2:8000", vec![ModelCard::new("m0")]);
+    registry.register(Arc::clone(&w1)).expect("register w1");
+    registry.register(Arc::clone(&w2)).expect("register w2");
+
+    let model = registry.model_generation("m0").expect("model m0");
+    let fleet = registry.global_generation();
+    let model_sum = model
+        .pool_summary(RoutingPool::GrpcPipelineRegular)
+        .expect("model summary");
+    let fleet_sum = fleet
+        .pool_summary(RoutingPool::GrpcPipelineRegular)
+        .expect("fleet summary");
+    assert!(
+        Arc::ptr_eq(model_sum, fleet_sum),
+        "single-model fleet must share the model generation's routing summary"
+    );
+    for worker in [&w1, &w2] {
+        let rt = worker.runtime_state().expect("runtime");
+        let (prev, allocs) = calls_of(|| rt.swap_published_state(OVERLOADED_CODE));
+        assert_eq!(prev, AVAILABLE_CODE);
+        assert_eq!(allocs, 0);
+        assert!(!fleet_sum.all_available());
+        let (prev, allocs) = calls_of(|| rt.swap_published_state(AVAILABLE_CODE));
+        assert_eq!(prev, OVERLOADED_CODE);
+        assert_eq!(allocs, 0);
+        assert!(fleet_sum.all_available());
+    }
+}
+
+#[test]
+#[ignore = "valgrind instruction-count driver"]
+fn measure_by_worker_type_for_valgrind() {
+    let size = env_positive_usize("SMG_WORKERS", 512).expect("valid SMG_WORKERS");
+    let rounds = env_positive_usize("SMG_ROUNDS", 1_000).expect("valid SMG_ROUNDS");
+
+    let workers: Vec<Arc<dyn Worker>> = (0..size)
+        .map(|i| {
+            build_worker(
+                &format!("grpc://10.0.0.2:{}", 20_000 + i),
+                vec![ModelCard::new("m")],
+            )
+        })
+        .collect();
+    let _standing = PoolRoutingSummary::by_worker_type::<4>(&workers, role_index);
+    let mut prev = PoolRoutingSummary::by_worker_type::<4>(&workers, role_index);
+
+    for _ in 0..16 {
+        let next = PoolRoutingSummary::by_worker_type::<4>(&workers, role_index);
+        drop(black_box(prev));
+        prev = next;
+    }
+
+    let before_calls = CALLS.with(Cell::get);
+    for _ in 0..rounds {
+        let next = PoolRoutingSummary::by_worker_type::<4>(black_box(&workers), role_index);
+        drop(black_box(prev));
+        prev = next;
+    }
+    let total_calls = CALLS.with(Cell::get) - before_calls;
+    drop(black_box(prev));
+
+    eprintln!(
+        "valgrind_by_worker_type workers={size} rounds={rounds} allocs_per_build={:.2}",
+        total_calls as f64 / rounds as f64
+    );
+}
+
+#[inline(never)]
+fn run_single_model_write_rounds(
+    registry: &WorkerRegistry<RoutingSnapshot>,
+    measured: &mut Vec<Arc<dyn Worker>>,
+    retired: &mut Vec<Arc<dyn Worker>>,
+) -> Result<(), &'static str> {
+    for worker in measured.drain(..) {
+        let id = registry.register(worker).ok_or("join")?;
+        let _ = black_box(registry.global_generation());
+        retired.push(registry.remove(&id).ok_or("leave")?);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "valgrind instruction-count driver"]
+fn measure_single_model_membership_write_for_valgrind() {
+    let size = env_positive_usize("SMG_WORKERS", 512).expect("valid SMG_WORKERS");
+    let rounds = env_positive_usize("SMG_ROUNDS", 100).expect("valid SMG_ROUNDS");
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    for i in 0..size.saturating_sub(1) {
+        let w = build_worker(
+            &format!("grpc://10.0.0.3:{}", 20_000 + i),
+            vec![ModelCard::new("m")],
+        );
+        registry.register(w).expect("register standing worker");
+    }
+    let warm: Vec<_> = (0..4)
+        .map(|_| build_worker("grpc://10.0.0.3:40000", vec![ModelCard::new("m")]))
+        .collect();
+    let mut measured: Vec<_> = (0..rounds)
+        .map(|_| build_worker("grpc://10.0.0.3:40000", vec![ModelCard::new("m")]))
+        .collect();
+
+    for worker in warm {
+        let id = registry.register(worker).expect("warm join");
+        registry.remove(&id).expect("warm leave");
+    }
+
+    let mut retired = Vec::with_capacity(rounds);
+    let before_calls = CALLS.with(Cell::get);
+    run_single_model_write_rounds(&registry, &mut measured, &mut retired)
+        .expect("measured membership write rounds");
+    let total_calls = CALLS.with(Cell::get) - before_calls;
+    drop(black_box(measured));
+    drop(black_box(retired));
+
+    eprintln!(
+        "valgrind_single_model_write workers={size} rounds={rounds} allocs_per_pair={:.2}",
         total_calls as f64 / rounds as f64
     );
 }

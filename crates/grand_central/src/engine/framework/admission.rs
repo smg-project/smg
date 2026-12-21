@@ -1964,9 +1964,16 @@ impl Held {
 }
 
 type Workers = Arc<[Arc<dyn Worker>]>;
+type Live = Option<Weak<()>>;
+pub(crate) type Staff<'a> = (&'a Workers, Live, &'a [WorkerId], Option<&'a [u32]>);
 
-/// Weak pool list with original positions and keys for the included workers.
-type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
+/// Weak pool list, included worker positions/keys, and optional publication-lifetime token.
+/// When the token is set, expiry follows it too so shared slices prune retired publications.
+type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>, Live);
+
+fn listed_alive((list, _, live): &Listed) -> bool {
+    list.strong_count() != 0 && live.as_ref().is_none_or(|token| token.strong_count() != 0)
+}
 
 #[derive(Debug)]
 struct Known {
@@ -2600,7 +2607,7 @@ impl Admitted {
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
+        (workers, live, ids, cut): Staff<'_>,
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
@@ -2658,8 +2665,9 @@ impl Admitted {
         self.list(keys.iter().map(|(_, (id, _))| *id));
         let listed = Arc::downgrade(workers);
         let standing = &mut known.lists[pool];
-        if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
-            standing.push((listed, keys));
+        let same = |(l, _, t): &Listed| t.is_none() && l.ptr_eq(&listed);
+        if !keys.is_empty() || live.is_some() || !standing.iter().any(same) {
+            standing.push((listed, keys, live));
         }
         self.restated(&mut kept, Update::Join(loads), Some(deferred), clock, now)
     }
@@ -2843,11 +2851,11 @@ impl Admitted {
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
-                let listed = every.any(|(list, _)| list.strong_count() != 0);
+                let listed = every.any(listed_alive);
                 let unasked = !listed && known.load_limits.never_listed();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
-                    lists.retain(|(list, _)| list.strong_count() != 0);
-                    let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
+                    lists.retain(listed_alive);
+                    let keys = lists.iter().flat_map(|(_, keys, _)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
@@ -2860,7 +2868,7 @@ impl Admitted {
             };
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
-                .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
+                .filter_map(|e| Some((listed_alive(e).then(|| e.0.upgrade())??, &e.1)))
                 .collect();
             let objects = alive.iter().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);
