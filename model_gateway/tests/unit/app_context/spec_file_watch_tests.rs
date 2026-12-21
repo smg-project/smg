@@ -40,7 +40,7 @@ const READS_THE_TENANT_HEADER: &str = "apiVersion: smg.policy/v1\nview:\n  heade
 
 const KEEPS_A_SAMPLE: &str = "apiVersion: smg.policy/v1\nexplain:\n  sample: 1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n";
 
-const ISSUES_A_SESSION_ID: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {sticky_header: x-talk, issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
+const ISSUES_A_SESSION_ID: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n  routing_key:\n    sources:\n      - header: x-talk\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
 
 struct SpecFile {
     dir: tempfile::TempDir,

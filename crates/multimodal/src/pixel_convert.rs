@@ -214,6 +214,14 @@ impl WireWriter {
     }
 
     #[inline(always)]
+    pub(crate) fn pad_half(&self) -> [[u8; 2]; 3] {
+        match self {
+            Self::Half { tables, .. } => [0, 1, 2].map(|c| tables[c][0].to_le_bytes()),
+            Self::Single { .. } => [[0; 2]; 3],
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
         debug_assert_eq!(dst.len(), src.len() * self.element_size());
         match self {
@@ -790,6 +798,18 @@ impl F32PatchFormula {
             return ok.then_some(formula);
         }
         None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn pad(&self) -> [[u8; 4]; 3] {
+        self.pad
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn pad(&self) -> [[u8; 4]; 3] {
+        match *self {}
     }
 
     #[cfg(target_arch = "x86_64")]
