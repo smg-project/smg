@@ -727,9 +727,13 @@ fn score_into_never_duplicates_worker_during_partial_clear_and_restore() {
     });
 
     ready.wait();
+    const MIN_ROUNDS: usize = 4_000;
+    const MAX_ROUNDS: usize = 64_000;
+    const MAX_WAIT_YIELDS: usize = 10_000;
     let mut round = 0usize;
     while !reader.is_finished()
-        && (round < 4_000
+        && round < MAX_ROUNDS
+        && (round < MIN_ROUNDS
             || reads.load(Ordering::Acquire) < 64
             || !saw_restored.load(Ordering::Acquire))
     {
@@ -741,8 +745,13 @@ fn score_into_never_duplicates_worker_during_partial_clear_and_restore() {
         round += 1;
         if round.is_multiple_of(64) {
             let target = reads.load(Ordering::Acquire) + 2;
-            while !reader.is_finished() && reads.load(Ordering::Acquire) < target {
+            let mut yields = 0usize;
+            while !reader.is_finished()
+                && reads.load(Ordering::Acquire) < target
+                && yields < MAX_WAIT_YIELDS
+            {
                 std::thread::yield_now();
+                yields += 1;
             }
         }
     }

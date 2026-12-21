@@ -49,6 +49,8 @@ fn prefixes_to<T: Copy>(p: &mut Vec<SequenceHash>, h: &[T], f: impl Fn(T) -> Con
     }
 }
 
+// Once `kept` fills it holds only holders > `cut`, `bits` every holder at `cut`, and
+// `kept.len() + count >= cap`; deeper fills drop old ties and `finish` only draws from `bits`.
 #[derive(Default)]
 struct TopCap {
     cut: u32,
@@ -57,11 +59,10 @@ struct TopCap {
 }
 
 impl TopCap {
-    fn add(&mut self, w: u32) -> bool {
+    fn add(&mut self, w: u32) {
         let (slot, bit) = (&mut self.bits[w as usize / 64], 1u64 << (w % 64));
         self.count += u32::from(*slot & bit == 0);
         *slot |= bit;
-        false
     }
 
     fn push(&mut self, kept: &mut Vec<(u32, u32)>, cap: usize, w: u32, d: u32) {
@@ -73,9 +74,11 @@ impl TopCap {
         }
         kept.push((w, d));
         if kept.len() == cap {
-            self.cut = kept.iter().map(|&(_, depth)| depth).min().unwrap_or(0);
-            (self.count, self.bits) = (0, [0; MAX_WORDS]);
-            kept.retain(|&(id, depth)| depth != self.cut || self.add(id));
+            let cut = kept.iter().map(|&(_, depth)| depth).min().unwrap_or(0);
+            (self.cut, self.count, self.bits) = (cut, 0, [0; MAX_WORDS]);
+            for (id, _) in kept.extract_if(.., |&mut (_, depth)| depth == cut) {
+                self.add(id);
+            }
         }
     }
 
