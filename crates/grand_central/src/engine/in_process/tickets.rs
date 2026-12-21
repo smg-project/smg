@@ -2974,6 +2974,8 @@ impl Tickets {
     /// removes nothing, and the caller asks again under the document in force. [`Waited::Gone`] if
     /// it no longer waits: its turn came first, or it left.
     pub(crate) fn waited(&self, id: u64, rooms: &impl Rooms, now: Instant) -> Waited {
+        #[cfg(test)]
+        tests::run_at_the_file();
         let (hint, deferred) = {
             let mut file = self.file.lock();
             if rooms.number() < file.under {
@@ -3389,13 +3391,19 @@ impl InProcess {
                 }
                 Wait::Late => match self.waited(id) {
                     Some(retry_after_secs) => Turn::Waited { retry_after_secs },
-                    // Its turn came as its timeout ran out.
-                    None if waiter.read() == Some(Wait::Now) => {
-                        waiter.take();
-                        Turn::Now
-                    }
-                    None => Turn::Waited {
-                        retry_after_secs: waiter.hint(),
+                    None => match waiter.read() {
+                        // Its turn came or the file closed as its timeout ran out.
+                        Some(Wait::Now) => {
+                            waiter.take();
+                            Turn::Now
+                        }
+                        Some(Wait::Closed { retry_after_secs }) => {
+                            self.given_up(id);
+                            Turn::Closed { retry_after_secs }
+                        }
+                        None | Some(Wait::Late) => Turn::Waited {
+                            retry_after_secs: waiter.hint(),
+                        },
                     },
                 },
             }

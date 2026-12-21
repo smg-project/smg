@@ -661,3 +661,73 @@ fn draining_oversized_rings_rejects_tombstoned_spare() {
         "oversized drained rings must not be cached in spare_held"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn close_between_waited_attempts_returns_closed_and_removes_ticket() {
+    let spec_with_retry = |generation: u64, retry_after: u16| {
+        let val = json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": generation,
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "admissions": {
+                "batch": {
+                    "share": 1.0,
+                    "load_limits": {
+                        "single": [{ "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }], "limit": 1.0 }]
+                    },
+                    "scheduler": {
+                        "mode": "enforce",
+                        "retry_after_s": { "min": retry_after, "max": retry_after },
+                        "queues": [{ "size": 4, "timeout_ms": 1000 }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "plan": "single", "profile": "p", "admission": "batch" }]
+        });
+        let spec: PolicySpec = serde_json::from_value(val).expect("valid policy spec");
+        AppliedSpec::validate_in(&spec, &cat(), &[]).expect("valid applied spec")
+    };
+
+    let engine = leaked_engine(spec_with_retry(1, 2));
+    let worker = ready_worker("http://w0:8000");
+    let list =
+        PublishedList::with_facts(Arc::from([Arc::clone(&worker)]), |_| FixedFacts::default());
+    let req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    let mut active = engine.place(&req).expect("first placed");
+    active.sent(Side::Single);
+    let probe = match engine.place(&req) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected first Held, got {other:?}"),
+    };
+    let held_ticket = match engine.place(&req) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected second Held, got {other:?}"),
+    };
+    let held_id = held_ticket.id;
+    let reloaded = spec_with_retry(2, 9);
+
+    at_the_file(move || {
+        engine.apply(reloaded).expect("reload applies");
+        assert_eq!(
+            engine.tickets.file.lock().tickets[&held_id].stands,
+            Stands::Waiting,
+            "second waiter stays waiting across reload"
+        );
+        at_the_file(move || engine.close_admission());
+    });
+
+    let turn = engine.turn(held_ticket).await;
+    assert_eq!(
+        turn,
+        Turn::Closed {
+            retry_after_secs: 9
+        },
+        "close between waited retry attempts must return Turn::Closed with stored hint"
+    );
+    assert!(
+        engine.tickets.waiter(held_id).is_none(),
+        "closed ticket must be removed from file.tickets instead of waiting for sweep"
+    );
+    engine.give_up(probe, ReleaseReason::Abandoned);
+    active.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+}
