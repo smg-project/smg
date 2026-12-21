@@ -357,7 +357,7 @@ impl LoadLimits {
     }
 
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
-        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.members(self);
+        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.members();
         let mut whole = f64::INFINITY;
         let mut best = None;
         for member in members.iter() {
@@ -424,7 +424,7 @@ impl LoadLimits {
             return true;
         };
         sizing
-            .members(self)
+            .members()
             .iter()
             .any(|member| self.takes(member, pool, asked, steady))
     }

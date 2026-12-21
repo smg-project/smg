@@ -640,7 +640,7 @@ impl LoadLimits {
             queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
                 let slot = &mut pools[rule.pool].sizing;
-                slot.get_or_insert_with(|| Sizing::of(&hold));
+                slot.get_or_insert_with(Sizing::new);
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
@@ -831,12 +831,7 @@ impl LoadLimits {
     }
 
     fn share_among(&self, among: u64) {
-        if self.share.swap(among, SeqCst) != among {
-            self.pools
-                .iter()
-                .filter_map(|p| p.sizing.as_deref())
-                .for_each(Sizing::invalidate_share);
-        }
+        self.share.store(among, Relaxed);
         if among != Hold::FOLLOWS.to_bits() {
             self.latch.fetch_and(!BEFORE_COUNT, SeqCst);
         }
@@ -1816,11 +1811,7 @@ impl Held {
                 cleared |= since.rejudged();
             }
             if let Some(sizing) = load_limits.sizing(pool) {
-                sizing.refresh_slot(since.sizing_slot);
-                if try_live && load.load_panicked.load(SeqCst) {
-                    cleared |= since.rejudged();
-                    sizing.refresh_slot(since.sizing_slot);
-                }
+                sizing.refresh_slot(since.sizing_slot, load);
             }
             if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0

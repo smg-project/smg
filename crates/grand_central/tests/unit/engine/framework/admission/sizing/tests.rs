@@ -4,8 +4,8 @@ use std::sync::{
 };
 
 use super::{
-    super::{Hold, LoadLimits, Tally, WorkerLoad, UNCOUNTED, UNREPORTED},
-    Sizing, NO_SLOT,
+    super::{LoadLimits, Tally, WorkerLoad, UNCOUNTED, UNREPORTED},
+    DirtyPage, Sizing, NO_SLOT, PAGE_SLOTS,
 };
 use crate::engine::view::WorkerId;
 
@@ -28,32 +28,49 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
     })
 }
 
-fn snapshot_dirty(sizing: &Sizing) -> Vec<u32> {
-    let summary = sizing.dirty.summary.load(SeqCst);
-    let mut slots = Vec::new();
-    for (word, bits) in sizing.dirty.words.iter().enumerate() {
+fn snapshot_page(page: &DirtyPage, base: usize, slots: &mut Vec<u32>) -> bool {
+    let summary = page.summary.load(SeqCst);
+    let mut any = false;
+    for (word, bits) in page.words.iter().enumerate() {
         let mut mask = bits.load(SeqCst);
         if mask != 0 {
+            any = true;
             assert_ne!(
                 summary & (1_u64 << word),
                 0,
-                "non-zero dirty word {word} must have its summary bit set"
+                "non-zero dirty word {word} at base {base} must have its summary bit set"
             );
         }
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
-            slots.push(u32::try_from((word << 6) + bit).expect("inline slot fits u32"));
+            slots.push(u32::try_from(base + (word << 6) + bit).expect("slot fits u32"));
             mask &= mask - 1;
         }
     }
-    let overflow = sizing.dirty.overflow.lock();
-    if !overflow.is_empty() {
+    any
+}
+
+fn snapshot_overflow(sizing: &Sizing, slots: &mut Vec<u32>) -> bool {
+    let overflow = sizing.dirty.overflow.load();
+    let mut any = false;
+    if let Some(pages) = overflow.as_deref() {
+        for (i, page) in pages.iter().enumerate() {
+            any |= snapshot_page(page, (i + 1) * PAGE_SLOTS, slots);
+        }
+    }
+    if any {
         assert!(
             sizing.dirty.overflowed.load(SeqCst),
-            "non-empty overflow set must have overflowed flag set"
+            "non-empty overflow page must have overflowed flag set"
         );
     }
-    slots.extend(overflow.iter().copied());
+    any
+}
+
+fn snapshot_dirty(sizing: &Sizing) -> Vec<u32> {
+    let mut slots = Vec::new();
+    snapshot_page(&sizing.dirty.inline, 0, &mut slots);
+    snapshot_overflow(sizing, &mut slots);
     slots.sort_unstable();
     slots
 }
@@ -65,7 +82,8 @@ pub(crate) fn dirty_slots(limits: &LoadLimits, pool: usize) -> Vec<u32> {
 
 pub(crate) fn overflow_slots(limits: &LoadLimits, pool: usize) -> Vec<u32> {
     let sizing = limits.sizing(pool).expect("sized pool");
-    let mut slots: Vec<u32> = sizing.dirty.overflow.lock().iter().copied().collect();
+    let mut slots = Vec::new();
+    snapshot_overflow(sizing, &mut slots);
     slots.sort_unstable();
     slots
 }
@@ -94,17 +112,23 @@ pub(crate) fn free_len(limits: &LoadLimits, pool: usize) -> usize {
         .len()
 }
 
-pub(crate) fn cached_share(limits: &LoadLimits, pool: usize) -> u64 {
-    limits.sizing(pool).expect("sized pool").inner.lock().share
-}
-
 pub(crate) fn refresh_slot(limits: &LoadLimits, pool: usize, slot: u32) {
-    limits.sizing(pool).expect("sized pool").refresh_slot(slot);
+    let sizing = limits.sizing(pool).expect("sized pool");
+    let load = sizing
+        .inner
+        .lock()
+        .members
+        .get(slot as usize)
+        .and_then(Option::as_ref)
+        .map(|(load, _)| Arc::clone(load));
+    if let Some(load) = load {
+        sizing.refresh_slot(slot, &load);
+    }
 }
 
 #[test]
 fn register_recycles_freed_slots_and_guards_double_and_stale_unregister() {
-    let sizing = Sizing::of(&Hold::NONE);
+    let sizing = Sizing::new();
     let a = stub_load(1);
     let b = stub_load(2);
     let c = stub_load(3);
@@ -148,7 +172,7 @@ fn register_recycles_freed_slots_and_guards_double_and_stale_unregister() {
     );
 
     sizing.mark_dirty(NO_SLOT);
-    sizing.refresh_slot(NO_SLOT);
+    sizing.refresh_slot(NO_SLOT, &c);
     sizing.unregister(NO_SLOT, &c);
     assert_eq!(snapshot_dirty(&sizing), vec![0]);
 
@@ -160,25 +184,34 @@ fn register_recycles_freed_slots_and_guards_double_and_stale_unregister() {
 }
 
 #[test]
-fn dirty_bitmask_splits_inline_and_overflow_slots_and_clears_individually() {
-    let sizing = Sizing::of(&Hold::NONE);
-    let total = 4105_usize;
+fn dirty_bitmask_splits_inline_and_overflow_pages_and_clears_individually() {
+    let sizing = Sizing::new();
+    let total = 8200_usize;
     let loads: Vec<_> = (0..total).map(|i| stub_load(i as u64)).collect();
-    for (i, load) in loads.iter().enumerate() {
+    for (i, load) in loads.iter().enumerate().take(4105) {
         assert_eq!(
             sizing.register(load, i % 2 == 1),
             u32::try_from(i).expect("slot fits u32")
         );
     }
+    assert_eq!(
+        sizing
+            .dirty
+            .overflow
+            .load()
+            .as_deref()
+            .map_or(0, |p| p.len()),
+        1,
+        "registration past 4096 pre-allocates the first overflow page"
+    );
 
-    for slot in [0_u32, 63, 64, 4095] {
+    for slot in [0_u32, 63, 64, 4095, 64] {
         sizing.mark_dirty(slot);
     }
     assert!(!sizing.dirty.overflowed.load(SeqCst));
-    assert!(sizing.dirty.overflow.lock().is_empty());
     assert_eq!(snapshot_dirty(&sizing), vec![0, 63, 64, 4095]);
 
-    for slot in [4096_u32, 4100, 4104] {
+    for slot in [4096_u32, 4100, 4104, 4096] {
         sizing.mark_dirty(slot);
     }
     assert!(sizing.dirty.overflowed.load(SeqCst));
@@ -187,27 +220,58 @@ fn dirty_bitmask_splits_inline_and_overflow_slots_and_clears_individually() {
         vec![0, 63, 64, 4095, 4096, 4100, 4104]
     );
 
-    sizing.refresh_slot(63);
-    sizing.refresh_slot(4100);
-    assert_eq!(snapshot_dirty(&sizing), vec![0, 64, 4095, 4096, 4104]);
+    for (i, load) in loads.iter().enumerate().skip(4105) {
+        assert_eq!(
+            sizing.register(load, i % 2 == 1),
+            u32::try_from(i).expect("slot fits u32")
+        );
+    }
+    assert_eq!(
+        sizing
+            .dirty
+            .overflow
+            .load()
+            .as_deref()
+            .map_or(0, |p| p.len()),
+        2,
+        "registration past 8192 pre-allocates the second overflow page"
+    );
+    assert_eq!(
+        snapshot_dirty(&sizing),
+        vec![0, 63, 64, 4095, 4096, 4100, 4104],
+        "growing overflow page slice preserves dirty bits on existing pages"
+    );
+
+    for slot in [8192_u32, 8199] {
+        sizing.mark_dirty(slot);
+    }
+    assert_eq!(
+        snapshot_dirty(&sizing),
+        vec![0, 63, 64, 4095, 4096, 4100, 4104, 8192, 8199]
+    );
+
+    sizing.refresh_slot(63, &loads[63]);
+    sizing.refresh_slot(4100, &loads[4100]);
+    sizing.refresh_slot(8192, &loads[8192]);
+    assert_eq!(snapshot_dirty(&sizing), vec![0, 64, 4095, 4096, 4104, 8199]);
 
     let mut drained = Vec::new();
     sizing.dirty.drain(|slot| drained.push(slot));
     drained.sort_unstable();
-    assert_eq!(drained, vec![0, 64, 4095, 4096, 4104]);
+    assert_eq!(drained, vec![0, 64, 4095, 4096, 4104, 8199]);
     assert!(snapshot_dirty(&sizing).is_empty());
-    assert_eq!(sizing.dirty.summary.load(SeqCst), 0);
+    assert_eq!(sizing.dirty.inline.summary.load(SeqCst), 0);
     assert!(!sizing.dirty.overflowed.load(SeqCst));
 
     sizing.mark_dirty(4102);
     sizing.unregister(4102, &loads[4102]);
-    assert!(sizing.dirty.overflow.lock().is_empty());
+    assert!(snapshot_dirty(&sizing).is_empty());
     assert_eq!(sizing.register(&loads[4102], false), 4102);
 }
 
 #[test]
 fn odd_restating_preserves_dirty_bit_and_requests_rejudge() {
-    let sizing = Sizing::of(&Hold::NONE);
+    let sizing = Sizing::new();
     let inline = stub_load(1);
     let overflow_loads: Vec<_> = (0..4097).map(|i| stub_load(i + 2)).collect();
     let s0 = sizing.register(&inline, false);
@@ -223,20 +287,26 @@ fn odd_restating_preserves_dirty_bit_and_requests_rejudge() {
     sizing.mark_dirty(s0);
     sizing.mark_dirty(overflow_slot);
 
-    sizing.refresh_slot(s0);
-    sizing.refresh_slot(overflow_slot);
+    {
+        let _inner = sizing.inner.lock();
+        sizing.refresh_slot(s0, &inline);
+        sizing.refresh_slot(overflow_slot, &overflow_loads[4096]);
+    }
     assert!(inline.rejudge.load(SeqCst));
     assert!(overflow_loads[4096].rejudge.load(SeqCst));
     assert_eq!(
         snapshot_dirty(&sizing),
         vec![0, 4097],
-        "odd restating must re-mark both inline and overflow slots dirty"
+        "odd restating must re-mark both inline and overflow slots dirty without locking inner"
     );
 
     inline.restating.store(2, SeqCst);
     overflow_loads[4096].restating.store(4, SeqCst);
-    sizing.refresh_slot(s0);
-    sizing.refresh_slot(overflow_slot);
+    {
+        let _inner = sizing.inner.lock();
+        sizing.refresh_slot(s0, &inline);
+        sizing.refresh_slot(overflow_slot, &overflow_loads[4096]);
+    }
     assert!(
         snapshot_dirty(&sizing).is_empty(),
         "even restating must clear dirty bits"

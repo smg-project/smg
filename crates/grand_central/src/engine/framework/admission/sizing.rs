@@ -1,55 +1,46 @@
-//! Dense recycled-slot member list and lock-free dirty bitmask for sized queue admissions.
+//! Dense recycled-slot member list and lock-free paged dirty bitmask for sized queue admissions.
 
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
     Arc,
 };
 
+use arc_swap::ArcSwapOption;
 use parking_lot::{Mutex, MutexGuard};
-use rustc_hash::FxHashSet;
 
-use super::{Hold, LoadLimits, WorkerLoad};
+use super::WorkerLoad;
 
 pub(super) const NO_SLOT: u32 = u32::MAX;
+const PAGE_SLOTS: usize = 4096;
 
 #[derive(Debug)]
-struct Dirty {
+struct DirtyPage {
     summary: AtomicU64,
     words: [AtomicU64; 64],
-    overflowed: AtomicBool,
-    overflow: Mutex<FxHashSet<u32>>,
 }
 
-impl Dirty {
-    #[inline(always)]
-    fn mark(&self, slot: u32) {
-        let idx = slot as usize;
-        if idx >= 4096 {
-            self.mark_overflow(slot);
-            return;
+impl DirtyPage {
+    fn new() -> Self {
+        Self {
+            summary: AtomicU64::new(0),
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
         }
-        let (word, bit, word_bit) = (idx >> 6, 1_u64 << (idx & 63), 1_u64 << (idx >> 6));
-        self.words[word].fetch_or(bit, SeqCst);
+    }
+    #[inline(always)]
+    fn mark(&self, offset: usize) {
+        let (word, bit, word_bit) = (offset >> 6, 1_u64 << (offset & 63), 1_u64 << (offset >> 6));
+        // Publish word bit before summary; drain swaps summary before words.
+        if self.words[word].load(SeqCst) & bit == 0 {
+            self.words[word].fetch_or(bit, SeqCst);
+        }
         if self.summary.load(SeqCst) & word_bit == 0 {
             self.summary.fetch_or(word_bit, SeqCst);
         }
     }
-    #[cold]
-    fn mark_overflow(&self, slot: u32) {
-        if slot != NO_SLOT {
-            self.overflow.lock().insert(slot);
-            self.overflowed.store(true, SeqCst);
-        }
+    fn clear(&self, offset: usize) {
+        self.words[offset >> 6].fetch_and(!(1_u64 << (offset & 63)), SeqCst);
     }
-    fn clear(&self, slot: u32) {
-        let idx = slot as usize;
-        if idx < 4096 {
-            self.words[idx >> 6].fetch_and(!(1_u64 << (idx & 63)), SeqCst);
-        } else if slot != NO_SLOT {
-            self.overflow.lock().remove(&slot);
-        }
-    }
-    fn drain(&self, mut visit: impl FnMut(usize)) {
+    fn drain(&self, base: usize, visit: &mut impl FnMut(usize)) {
         if self.summary.load(SeqCst) != 0 {
             let mut summary = self.summary.swap(0, SeqCst);
             while summary != 0 {
@@ -57,14 +48,93 @@ impl Dirty {
                 summary &= summary - 1;
                 let mut bits = self.words[word].swap(0, SeqCst);
                 while bits != 0 {
-                    visit((word << 6) + bits.trailing_zeros() as usize);
+                    visit(base + (word << 6) + bits.trailing_zeros() as usize);
                     bits &= bits - 1;
                 }
             }
         }
+    }
+}
+
+#[derive(Debug)]
+struct Dirty {
+    inline: DirtyPage,
+    overflowed: AtomicBool,
+    overflow: ArcSwapOption<Box<[Arc<DirtyPage>]>>,
+}
+
+impl Dirty {
+    fn new() -> Self {
+        Self {
+            inline: DirtyPage::new(),
+            overflowed: AtomicBool::new(false),
+            overflow: ArcSwapOption::empty(),
+        }
+    }
+    fn ensure_slot(&self, slot: u32) {
+        let idx = slot as usize;
+        if idx < PAGE_SLOTS || slot == NO_SLOT {
+            return;
+        }
+        let need = idx / PAGE_SLOTS;
+        let cur = self.overflow.load();
+        if cur.as_deref().is_some_and(|pages| pages.len() >= need) {
+            return;
+        }
+        let mut pages = Vec::with_capacity(need);
+        if let Some(existing) = cur.as_deref() {
+            pages.extend(existing.iter().cloned());
+        }
+        pages.resize_with(need, || Arc::new(DirtyPage::new()));
+        self.overflow
+            .store(Some(Arc::new(pages.into_boxed_slice())));
+    }
+    #[inline(always)]
+    fn mark(&self, slot: u32) {
+        let idx = slot as usize;
+        if idx < PAGE_SLOTS {
+            self.inline.mark(idx);
+        } else {
+            self.mark_overflow(slot);
+        }
+    }
+    #[cold]
+    fn mark_overflow(&self, slot: u32) {
+        if slot == NO_SLOT {
+            return;
+        }
+        let idx = slot as usize;
+        let page_idx = (idx / PAGE_SLOTS) - 1;
+        let overflow = self.overflow.load();
+        if let Some(page) = overflow.as_deref().and_then(|pages| pages.get(page_idx)) {
+            // Publish page bits before overflowed; drain swaps overflowed before visiting pages.
+            page.mark(idx % PAGE_SLOTS);
+            if !self.overflowed.load(SeqCst) {
+                self.overflowed.store(true, SeqCst);
+            }
+        }
+    }
+    fn clear(&self, slot: u32) {
+        let idx = slot as usize;
+        if idx < PAGE_SLOTS {
+            self.inline.clear(idx);
+        } else if slot != NO_SLOT {
+            let page_idx = (idx / PAGE_SLOTS) - 1;
+            let overflow = self.overflow.load();
+            if let Some(page) = overflow.as_deref().and_then(|pages| pages.get(page_idx)) {
+                page.clear(idx % PAGE_SLOTS);
+            }
+        }
+    }
+    fn drain(&self, mut visit: impl FnMut(usize)) {
+        self.inline.drain(0, &mut visit);
         if self.overflowed.load(SeqCst) && self.overflowed.swap(false, SeqCst) {
-            let slots: Vec<u32> = self.overflow.lock().drain().collect();
-            slots.into_iter().for_each(|slot| visit(slot as usize));
+            let overflow = self.overflow.load();
+            if let Some(pages) = overflow.as_deref() {
+                for (i, page) in pages.iter().enumerate() {
+                    page.drain((i + 1) * PAGE_SLOTS, &mut visit);
+                }
+            }
         }
     }
 }
@@ -73,7 +143,6 @@ impl Dirty {
 struct Inner {
     members: Vec<Option<(Arc<WorkerLoad>, bool)>>,
     free: Vec<u32>,
-    share: u64,
 }
 
 pub(super) struct Members<'a> {
@@ -86,7 +155,7 @@ impl Members<'_> {
     }
 }
 
-/// Dense recycled-slot member list with a 4,096-slot inline dirty bitmask and overflow set.
+/// Dense recycled-slot member list with a lock-free paged dirty bitmask.
 #[derive(Debug)]
 pub(super) struct Sizing {
     dirty: Dirty,
@@ -94,18 +163,11 @@ pub(super) struct Sizing {
 }
 
 impl Sizing {
-    pub(super) fn of(hold: &Hold) -> Box<Self> {
-        let dirty = Dirty {
-            summary: 0.into(),
-            words: std::array::from_fn(|_| 0.into()),
-            overflowed: false.into(),
-            overflow: Mutex::default(),
-        };
-        let inner = Mutex::new(Inner {
-            share: hold.share.to_bits(),
-            ..Inner::default()
-        });
-        Box::new(Self { dirty, inner })
+    pub(super) fn new() -> Box<Self> {
+        Box::new(Self {
+            dirty: Dirty::new(),
+            inner: Mutex::new(Inner::default()),
+        })
     }
     pub(super) fn register(&self, load: &Arc<WorkerLoad>, unobservable: bool) -> u32 {
         let mut g = self.inner.lock();
@@ -116,6 +178,7 @@ impl Sizing {
         }
         let slot = u32::try_from(g.members.len()).unwrap_or(NO_SLOT);
         if slot != NO_SLOT {
+            self.dirty.ensure_slot(slot);
             g.members.push(entry);
         }
         slot
@@ -129,47 +192,37 @@ impl Sizing {
             g.free.push(slot);
         }
     }
+    /// Callers must mark after writing load or mark state so [`Self::drain_dirty`] observes it.
     #[inline(always)]
     pub(super) fn mark_dirty(&self, slot: u32) {
         self.dirty.mark(slot);
     }
-    pub(super) fn invalidate_share(&self) {
-        self.inner.lock().share = u64::MAX;
-    }
-    pub(super) fn refresh_slot(&self, slot: u32) {
+    pub(super) fn refresh_slot(&self, slot: u32, load: &WorkerLoad) {
         if slot != NO_SLOT {
-            let g = self.inner.lock();
             self.dirty.clear(slot);
-            self.refresh(&g, slot as usize);
+            self.refresh_load(slot, load);
         }
     }
-    fn refresh(&self, g: &Inner, slot: usize) {
-        let Some((load, _)) = g.members.get(slot).and_then(Option::as_ref) else {
-            return;
-        };
+    fn refresh_load(&self, slot: u32, load: &WorkerLoad) {
         let turn = load.restating.load(SeqCst);
         if turn & 1 != 0 {
+            // Store rejudge before re-reading restating so the turn's end sees it.
             load.rejudge.store(true, SeqCst);
             if load.restating.load(SeqCst) == turn {
-                self.dirty.mark(u32::try_from(slot).unwrap_or(NO_SLOT));
+                self.dirty.mark(slot);
             }
         }
     }
-    fn drain_dirty(&self, lim: &LoadLimits, g: &mut Inner) {
-        let (len, share) = (g.members.len(), lim.share.load(SeqCst));
-        let all = std::mem::replace(&mut g.share, share) != share;
+    fn drain_dirty(&self, g: &Inner) {
         self.dirty.drain(|slot| {
-            if !all && slot < len {
-                self.refresh(g, slot);
+            if let Some((load, _)) = g.members.get(slot).and_then(Option::as_ref) {
+                self.refresh_load(u32::try_from(slot).unwrap_or(NO_SLOT), load);
             }
         });
-        if all {
-            (0..len).for_each(|slot| self.refresh(g, slot));
-        }
     }
-    pub(super) fn members(&self, lim: &LoadLimits) -> Members<'_> {
-        let mut guard = self.inner.lock();
-        self.drain_dirty(lim, &mut guard);
+    pub(super) fn members(&self) -> Members<'_> {
+        let guard = self.inner.lock();
+        self.drain_dirty(&guard);
         Members { guard }
     }
 }

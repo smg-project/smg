@@ -8,8 +8,9 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
-        Arc,
+        mpsc, Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -742,6 +743,70 @@ fn a_concurrent_recovery_during_payload_drop_does_not_suppress_the_next_warning(
         1,
         "next failure episode still warns after recovery during payload drop: {second_log}"
     );
+}
+
+#[test]
+fn sized_measure_and_fits_recover_without_deadlock_on_payload_drop() {
+    struct RecoverOnDrop {
+        room: Arc<Room>,
+        at: Instant,
+        armed: Arc<AtomicBool>,
+    }
+    impl Drop for RecoverOnDrop {
+        fn drop(&mut self) {
+            self.armed.store(false, SeqCst);
+            self.room.admitted.swept(&self.room.clock, self.at);
+        }
+    }
+
+    let room = Arc::new(room_holding(
+        measure::sizing(COUNT_ONLY),
+        |_| vec![live(0, 10.0)],
+        1,
+    ));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let room_for_thread = Arc::clone(&room);
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let armed = Arc::new(AtomicBool::new(true));
+        let step_at = Arc::new(AtomicUsize::new(1));
+        let armed_cb = Arc::clone(&armed);
+        let step_cb = Arc::clone(&step_at);
+        let room_cb = Arc::clone(&room_for_thread);
+        let _hook = on_worker_load(move |_| {
+            if !armed_cb.load(SeqCst) {
+                return;
+            }
+            let secs = u64::try_from(step_cb.fetch_add(1, SeqCst)).unwrap_or(1);
+            panic_any(RecoverOnDrop {
+                room: Arc::clone(&room_cb),
+                at: start + Duration::from_secs(secs),
+                armed: Arc::clone(&armed_cb),
+            });
+        });
+
+        let _ = room_for_thread.load_limits.measure(0);
+        assert!(
+            !room_for_thread.overloaded(0),
+            "reentrant sweep during sized measure() must recover"
+        );
+        assert_eq!(room_for_thread.load_limits.measure(0).room, 10.0);
+
+        armed.store(true, SeqCst);
+        let _ = room_for_thread.load_limits.fits(Part::default(), FIRST);
+        assert!(
+            !room_for_thread.overloaded(0),
+            "reentrant sweep during sized fits() must recover"
+        );
+        assert!(room_for_thread.load_limits.fits(Part::default(), FIRST));
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "sized measure()/fits() deadlocked on reentrant sweep during panic payload drop"
+    );
+    handle.join().expect("recovery thread completed");
 }
 
 #[test]

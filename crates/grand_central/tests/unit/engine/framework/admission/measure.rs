@@ -653,7 +653,7 @@ fn sizing_odd_restating_preserves_dirty_bit_until_restate_finishes() {
 }
 
 #[test]
-fn sizing_share_among_invalidates_cached_share_across_round_trip() {
+fn sizing_share_round_trip_keeps_live_room_and_fit() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let tally_rule = Arc::clone(&tally);
     let hold = Hold {
@@ -676,18 +676,9 @@ fn sizing_share_among_invalidates_cached_share_across_round_trip() {
     room.admitted.turn(|| 2, &room.clock, now);
     restated(&room);
     assert_eq!(room.load_limits.measure(0).room, 100.0);
-    assert_eq!(
-        sizing_tests::cached_share(&room.load_limits, 0),
-        2.0_f64.to_bits()
-    );
 
     let send_at = Instant::now();
     room.admitted.turn(|| 1, &room.clock, send_at);
-    assert_eq!(
-        sizing_tests::cached_share(&room.load_limits, 0),
-        u64::MAX,
-        "share_among must invalidate cached share"
-    );
     let lease = Lease {
         issued_micros: room.clock.micros(send_at),
         tokens: 30,
@@ -706,23 +697,50 @@ fn sizing_share_among_invalidates_cached_share_across_round_trip() {
         (of(30), None),
     ));
     room.admitted.swept(&room.clock, send_at);
-    assert_eq!(
-        sizing_tests::cached_share(&room.load_limits, 0),
-        u64::MAX,
-        "restate must leave share invalidated until drain_dirty runs"
-    );
 
     room.admitted.turn(|| 2, &room.clock, send_at);
-    assert_eq!(sizing_tests::cached_share(&room.load_limits, 0), u64::MAX);
     assert!(
         !room.load_limits.fits(of(101), FIRST),
         "101 tokens must not fit after 2->1->2 share round trip with 30 tokens sent"
     );
-    assert_eq!(
-        sizing_tests::cached_share(&room.load_limits, 0),
-        2.0_f64.to_bits()
-    );
     assert_eq!(room.load_limits.measure(0).room, 70.0);
+}
+
+#[test]
+fn sizing_share_change_does_not_traverse_clean_slots_on_ticket_lookup() {
+    let room = room_holding(
+        Hold {
+            enforce: true,
+            share: Hold::FOLLOWS,
+            ..sizing(COUNT_ONLY)
+        },
+        |_| vec![load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, None)],
+        2,
+    );
+    let now = Instant::now();
+    room.admitted.turn(|| 2, &room.clock, now);
+    restated(&room);
+    assert_eq!(room.load_limits.measure(0).room, 100.0);
+    assert!(sizing_tests::dirty_slots(&room.load_limits, 0).is_empty());
+
+    let member1 = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[1], 0))
+        .expect("worker 1");
+    member1.load.restating.store(1, SeqCst);
+    member1.load.rejudge.store(false, SeqCst);
+
+    room.admitted.turn(|| 1, &room.clock, now);
+    assert!(
+        room.load_limits.fits(of(10), FIRST),
+        "first worker fits without scanning clean slot 1"
+    );
+    assert!(
+        !member1.load.rejudge.load(SeqCst)
+            && sizing_tests::dirty_slots(&room.load_limits, 0).is_empty(),
+        "share change must not trigger a full-pool traversal of clean slots on fits()"
+    );
+    member1.load.restating.store(2, SeqCst);
 }
 
 #[test]
