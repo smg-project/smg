@@ -5,7 +5,9 @@ use crate::{
     engine::{
         decision::Target,
         framework::{ScoreFront, Scorer, TieBand},
-        view::{Candidate, DecodeKv, LoadRow, RequestFacts, Role, WorkerId, DECODE_PAGE},
+        view::{
+            Candidate, DecodeKv, LoadRow, OverlapKind, RequestFacts, Role, WorkerId, DECODE_PAGE,
+        },
     },
     policies::standard_filters,
     stages::{
@@ -182,6 +184,39 @@ impl LeastLoad {
             + r.running as f32 * running_mean
     }
 
+    #[cold]
+    #[inline(never)]
+    fn owed_placeholder(
+        &self,
+        c: &Candidate,
+        r: &LoadRow,
+        in_flight: u32,
+        sends: &impl ReportedSends,
+        running_mean: f32,
+    ) -> f32 {
+        let (sent, ov_tok, ov_uns) = sends.reported_split(c, r);
+        let m = u64::from(self.mean_prefill_tokens);
+        let unacct = u64::from(in_flight)
+            .saturating_sub(u64::from(r.running) + u64::from(r.queued) + u64::from(sent.requests));
+        let ph = u64::from(r.placeholder_waiting_uncached_tokens);
+        let rep = u64::from(r.waiting_uncached_tokens).saturating_sub(ph);
+        let rep = if rep > 0 {
+            rep
+        } else {
+            u64::from(r.queued) * m
+        };
+        let (uw, ow) = (unacct * m, ov_tok + u64::from(ov_uns) * m);
+        let post = sent.tokens.saturating_sub(ov_tok)
+            + u64::from(sent.unsized_requests.saturating_sub(ov_uns)) * m;
+        let base = match r.overlap_kind {
+            OverlapKind::Placeholder => rep + ph.max(uw + ow),
+            OverlapKind::Reported => ph.max(uw) + rep.max(ow),
+            OverlapKind::Both => (rep + ph).max(uw + ow),
+            OverlapKind::None => rep + ph + uw + ow,
+        };
+        (base + post) as f32 + r.running as f32 * running_mean
+    }
+
     #[inline(always)]
     fn wait_of(&self, r: &LoadRow, owed: f32, drain: f32) -> f32 {
         let k = r.active_kv().clamp(0.0, KV_PRESSURE_CLAMP);
@@ -292,7 +327,7 @@ impl LeastLoad {
     /// The token-work a reporting row owes: its report's queued and running
     /// work plus the credit of the sends since that report.
     #[inline(always)]
-    fn owed_of(
+    fn owed_of<const P: bool>(
         &self,
         facts: &RequestFacts<'_>,
         c: &Candidate,
@@ -301,6 +336,9 @@ impl LeastLoad {
         kv: Option<&DecodeKv<'_>>,
     ) -> f32 {
         let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        if P && r.overlap_kind != OverlapKind::None {
+            return self.owed_placeholder(c, r, facts.in_flight(c), sends, running_mean);
+        }
         self.owed_row(
             r,
             facts.in_flight(c),
@@ -325,7 +363,7 @@ impl LeastLoad {
         clippy::too_many_arguments,
         reason = "the walk writes what it met in place, and its answer is the one word more"
     )]
-    fn walk<const SUMS: bool, const KV: bool>(
+    fn walk<const SUMS: bool, const KV: bool, const P: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
@@ -356,7 +394,11 @@ impl LeastLoad {
                     let price = |active| {
                         self.owed_row(report, facts.in_flight(c), sent, running_mean, active)
                     };
-                    let owed = price(Self::decode_tokens(c, kv));
+                    let owed = if P && report.overlap_kind != OverlapKind::None {
+                        self.owed_placeholder(c, report, facts.in_flight(c), sends, running_mean)
+                    } else {
+                        price(Self::decode_tokens(c, kv))
+                    };
                     if mixed && kv.is_some() && c.role == Role::Decode {
                         let waits = fallback.get_or_insert_with(|| COUNT_WAITS.take());
                         if c.decode_slot.is_none() {
@@ -428,7 +470,7 @@ impl LeastLoad {
     /// Must match [`Self::walk`], its mean-rate fallback ([`Walked::mean`]), [`normalize_costs`]
     /// and [`band_of`] to the bit.
     #[inline(always)]
-    fn reported_pair(
+    fn reported_pair<const P: bool>(
         &self,
         facts: &RequestFacts<'_>,
         (c0, c1): (&Candidate, &Candidate),
@@ -451,13 +493,45 @@ impl LeastLoad {
         let kv = facts
             .decode_kv
             .filter(|_| c0.decode_comparable() && c1.decode_comparable());
-        let owed = |c, r| self.owed_of(facts, c, r, sends, kv);
+        let owed = |c, r| self.owed_of::<P>(facts, c, r, sends, kv);
         Self::normalize_pair(
             self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
             self.wait_of(r1, owed(c1, r1), drain(c1, s1, s0)),
             o0,
             o1,
         )
+    }
+
+    #[inline(always)]
+    fn pair_on(
+        &self,
+        facts: &RequestFacts<'_>,
+        pair: (&Candidate, &Candidate),
+        rows: (&LoadRow, &LoadRow),
+        sends: &impl ReportedSends,
+        out: (&mut f32, &mut f32),
+    ) -> TieBand {
+        if facts.no_placeholder_waiting {
+            self.reported_pair::<false>(facts, pair, rows, sends, out)
+        } else {
+            self.reported_pair::<true>(facts, pair, rows, sends, out)
+        }
+    }
+
+    #[inline(always)]
+    fn walk_sends<const W: bool>(
+        &self,
+        (f, cs, rs, out): (&RequestFacts<'_>, &[Candidate], &[u32], &mut [f32]),
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+        s: &impl ReportedSends,
+        w: &mut Walked,
+    ) {
+        match (f.decode_kv.is_some(), !f.no_placeholder_waiting) {
+            (false, false) => self.walk::<W, false, false>(f, cs, rs, out, load, s, w),
+            (false, true) => self.walk::<W, false, true>(f, cs, rs, out, load, s, w),
+            (true, false) => self.walk::<W, true, false>(f, cs, rs, out, load, s, w),
+            (true, true) => self.walk::<W, true, true>(f, cs, rs, out, load, s, w),
+        }
     }
 
     #[inline(always)]
@@ -474,19 +548,11 @@ impl LeastLoad {
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
-            if facts.decode_kv.is_some() {
-                self.walk::<WHOLE, true>(facts, candidates, rows, out, load, &sends, &mut walked);
-            } else {
-                self.walk::<WHOLE, false>(facts, candidates, rows, out, load, &sends, &mut walked);
-            }
+            self.walk_sends::<WHOLE>((facts, candidates, rows, out), load, &sends, &mut walked);
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
-            if facts.decode_kv.is_some() {
-                self.walk::<WHOLE, true>(facts, candidates, rows, out, load, &sends, &mut walked);
-            } else {
-                self.walk::<WHOLE, false>(facts, candidates, rows, out, load, &sends, &mut walked);
-            }
+            self.walk_sends::<WHOLE>((facts, candidates, rows, out), load, &sends, &mut walked);
         }
         let mean_of = || {
             if WHOLE {
@@ -646,11 +712,11 @@ impl ReadsLoad for LeastLoad {
                     return if self.sent.limited() {
                         let pass = self.sent.pass(facts);
                         let sends = pass.rows();
-                        self.reported_pair(facts, pair, (r0, r1), &sends, (o0, o1))
+                        self.pair_on(facts, pair, (r0, r1), &sends, (o0, o1))
                     } else {
                         let pass = self.sent.reads_unlimited();
                         let sends = pass.rows();
-                        self.reported_pair(facts, pair, (r0, r1), &sends, (o0, o1))
+                        self.pair_on(facts, pair, (r0, r1), &sends, (o0, o1))
                     };
                 }
                 _ => {}
@@ -686,6 +752,9 @@ impl ReadsLoad for LeastLoad {
     }
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/policies/least_load/placeholder.rs"]
+mod placeholder;
 #[cfg(test)]
 #[path = "../../tests/unit/policies/least_load/tests.rs"]
 mod tests;

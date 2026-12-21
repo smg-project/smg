@@ -2182,6 +2182,7 @@ impl Loaded<'_, '_> {
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
+        facts.no_placeholder_waiting = live.no_placeholder_waiting();
         let drawn = rows >= 2
             && !records.has_ranks()
             && records.stands(workers, smg_worker::runtime::published_word());
@@ -2215,6 +2216,7 @@ impl Loaded<'_, '_> {
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .turning(&members.rotation.0);
         facts.now_micros = live.now_micros();
+        facts.no_placeholder_waiting = live.no_placeholder_waiting();
         let workers = members.workers();
         super::records::pick_drawn_ruled(engine, records, profile, workers, &live, facts, takes)
     }

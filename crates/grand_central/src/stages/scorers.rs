@@ -14,7 +14,7 @@ use crate::{
         lifecycle::Lifecycle,
     },
     tracking::{
-        dispatch_credit::DispatchCredit,
+        dispatch_credit::{DispatchCredit, DispatchCreditPass},
         lease::{EventKind, EventSet, Lease, Membership, Side},
         rank_credit::{Credits, DispatchCounts, HeldCredit, RankCredit, RankRows, SendSize},
     },
@@ -540,6 +540,37 @@ impl LeastCost {
         self.terms.add_sent(sum, sent);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn collect_with_sends(
+        &self,
+        (f, cs, kept): (&RequestFacts<'_>, &[Candidate], &[u32]),
+        costs: &mut Vec<RowCost>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow>,
+        sends: &DispatchCreditPass<'_>,
+    ) -> (CostBounds, bool) {
+        let (mut b, mut p) = (CostBounds::EMPTY, false);
+        for &i in kept {
+            let r = &cs[i as usize];
+            let (rl, inf) = (load(r), f.in_flight(r));
+            let mut c = if self.terms.resident_tokens == 0.0 {
+                self.cost_of::<false, true, true>(rl, inf)
+            } else {
+                self.cost_of::<true, true, true>(rl, inf)
+            };
+            if let RowCost::Sum(s) = &mut c {
+                let sent = sends.counts(r);
+                self.terms.add_sent(s, sent);
+                self.terms.deduct_overlap(s, sent.tokens, r, rl, sends);
+                b.include(*s);
+            } else {
+                p = true;
+            }
+            costs.push(c);
+        }
+        (b, p)
+    }
+
     #[inline(always)]
     fn incomplete(&self, sum: f64, in_flight: impl FnOnce() -> u32) -> RowCost {
         self.request_cost.map_or(RowCost::Sum(sum), |price| {
@@ -775,6 +806,11 @@ impl ReadsLoad for LeastCostWithDispatches {
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         with_costs(|costs| {
+            if !facts.no_placeholder_waiting && self.cost.terms.reconciles_placeholders() {
+                let (c, s) = (&self.cost, self.sent.pass(facts));
+                let (b, p) = c.collect_with_sends((facts, candidates, kept), costs, load, &s);
+                return c.price_and_score(out, costs, b, p);
+            }
             let (_, pending) = self
                 .cost
                 .collect_costs(facts, candidates, kept, costs, load);
@@ -864,12 +900,15 @@ impl ReadsLoad for LeastCostSignals {
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         with_costs(|costs| {
-            let (_, mut pending) = self
-                .cost
-                .collect_costs(facts, candidates, kept, costs, load);
+            let (sends, c) = (self.sent.as_ref().map(|s| s.pass(facts)), &self.cost);
+            let merged = !facts.no_placeholder_waiting && c.terms.reconciles_placeholders();
+            let (_, mut pending) = match sends.as_ref().filter(|_| merged) {
+                Some(s) => c.collect_with_sends((facts, candidates, kept), costs, load, s),
+                None => c.collect_costs(facts, candidates, kept, costs, load),
+            };
             // The sends close the fields' sum and the signals close the sends': `signal.` sorts
             // behind every other name.
-            let sends = self.sent.as_ref().map(|sent| sent.pass(facts));
+            let sends = (!merged).then_some(sends).flatten();
             let signals = SignalSums::new(facts, &self.signals);
             let mut bounds = CostBounds::EMPTY;
             for (&i, cost) in kept.iter().zip(costs.iter_mut()) {

@@ -321,6 +321,12 @@ impl<'a> Live<'a> {
         self.now_micros
     }
 
+    #[inline(always)]
+    pub(crate) fn no_placeholder_waiting(&self) -> bool {
+        self.loads
+            .is_some_and(|loads| !loads.has_placeholder_waiting())
+    }
+
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);
@@ -520,8 +526,13 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let (row, oldest) = sampled_row(report, role, sampled_at, report.source.into());
-    (row, clock.micros(oldest))
+    let (mut row, oldest, ov) = sampled_row(report, role, sampled_at, report.source.into());
+    let at = clock.micros(oldest);
+    if let Some(t) = ov {
+        let d = clock.micros(t).saturating_sub(at);
+        row.overlap_window_micros = u32::try_from(d).unwrap_or(u32::MAX);
+    }
+    (row, at)
 }
 
 fn write_signals(

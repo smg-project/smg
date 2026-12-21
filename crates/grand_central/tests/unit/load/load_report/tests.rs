@@ -104,6 +104,7 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
             id,
             at: None,
             excluded: false,
+            placeholder: false,
         });
         assert_eq!(samples[1..], expected);
         let storage = samples.as_ptr();
@@ -769,4 +770,113 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     );
     assert_eq!(full_peer.complete_queue_tokens(), Some(0));
     assert_eq!(full_scores, [0.0, 0.5]);
+}
+
+#[test]
+fn placeholder_ranks_do_not_pin_or_advance_reported_grouped_cutoff() {
+    let now = Instant::now() + Duration::from_secs(10);
+    let ago = |ms| now - Duration::from_millis(ms);
+
+    let aged_mixed = report(vec![
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_waiting_reqs: 1,
+            num_waiting_uncached_tokens: 4_000,
+            sampled_at: Some(now),
+            ..Default::default()
+        },
+        SchedulerLoadSnapshot {
+            dp_rank: 1,
+            is_placeholder: true,
+            num_waiting_uncached_tokens: 1_000,
+            sampled_at: Some(ago(2_000)),
+            ..Default::default()
+        },
+    ]);
+    let (row, cutoff, overlap) =
+        sampled_row(&aged_mixed, Role::Single, ago(2_000), SignalSource::Events);
+    assert_eq!(
+        cutoff,
+        ago(2_000),
+        "oldest rank stays the release cutoff so uncovered placeholder sends are kept"
+    );
+    assert_eq!(overlap, Some(now));
+    assert_eq!(row.overlap_kind, OverlapKind::Both);
+    assert_eq!(row.waiting_uncached_tokens, 5_000);
+    assert_eq!(
+        load_row(
+            &aged_mixed,
+            Role::Single,
+            now,
+            ago(2_000),
+            SignalSource::Events
+        )
+        .report_age_ms,
+        2_000
+    );
+
+    let fresh_mixed = report(vec![
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_waiting_reqs: 1,
+            num_waiting_uncached_tokens: 2_000,
+            sampled_at: Some(ago(500)),
+            ..Default::default()
+        },
+        SchedulerLoadSnapshot {
+            dp_rank: 1,
+            is_placeholder: true,
+            num_waiting_uncached_tokens: 4_000,
+            sampled_at: Some(now),
+            ..Default::default()
+        },
+    ]);
+    let (row, cutoff, overlap) = sampled_row(&fresh_mixed, Role::Single, now, SignalSource::Events);
+    assert_eq!(
+        cutoff,
+        ago(500),
+        "fresh placeholder must not advance release cutoff"
+    );
+    assert_eq!(overlap, Some(now));
+    assert_eq!(row.overlap_kind, OverlapKind::Placeholder);
+    assert_eq!(row.waiting_uncached_tokens, 6_000);
+
+    let all_placeholders = report(vec![
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            is_placeholder: true,
+            num_waiting_uncached_tokens: 1_000,
+            sampled_at: Some(ago(2_000)),
+            ..Default::default()
+        },
+        SchedulerLoadSnapshot {
+            dp_rank: 1,
+            is_placeholder: true,
+            num_waiting_uncached_tokens: 4_000,
+            sampled_at: Some(now),
+            ..Default::default()
+        },
+    ]);
+    let (row, cutoff, overlap) =
+        sampled_row(&all_placeholders, Role::Single, now, SignalSource::Events);
+    assert_eq!(
+        cutoff,
+        ago(2_000),
+        "all-placeholder group uses oldest placeholder"
+    );
+    assert_eq!(overlap, Some(ago(2_000)));
+    assert_eq!(row.overlap_kind, OverlapKind::Placeholder);
+    assert_eq!(row.waiting_uncached_tokens, 5_000);
+
+    let mut both_reported = aged_mixed;
+    both_reported.loads[1].is_placeholder = false;
+    let (row, cutoff, overlap) =
+        sampled_row(&both_reported, Role::Single, now, SignalSource::Events);
+    assert_eq!(
+        cutoff,
+        ago(2_000),
+        "two reported ranks still use oldest reported rank"
+    );
+    assert_eq!(overlap, None);
+    assert_eq!(row.overlap_kind, OverlapKind::None);
 }

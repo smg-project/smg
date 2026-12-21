@@ -354,6 +354,7 @@ impl EncodeLists<'_> {
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref());
         request.facts.now_micros = live.now_micros();
+        request.facts.no_placeholder_waiting = live.no_placeholder_waiting();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
         let [prefill_cx, decode_cx] = pair.sides_of(cx);

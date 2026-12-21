@@ -1,7 +1,7 @@
 use super::{layout::*, *};
 use crate::{
     document::spec::MAX_BLOCK_HASHES,
-    engine::view::{AffinityHolder, AffinityRows, Header, MediaCounts, WorkerId},
+    engine::view::{AffinityHolder, AffinityRows, Header, MediaCounts, OverlapKind, WorkerId},
     plugins::shared::config::HeaderSet,
     tracking::lease::LeaseId,
 };
@@ -26,6 +26,9 @@ fn candidate_row() -> Candidate {
             running: 8,
             queued: 9,
             waiting_uncached_tokens: 10,
+            placeholder_waiting_uncached_tokens: 0,
+            overlap_window_micros: 0,
+            overlap_kind: OverlapKind::None,
             kv_usage_permille: 11,
             active_kv_permille: 12,
             live_rate: 13,
@@ -519,6 +522,7 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         session_key_from_rid: false,
         held_tokens: 6,
         decode_kv: None,
+        no_placeholder_waiting: false,
     };
     let exposure = Exposure {
         tenant: Reveal::Plain,

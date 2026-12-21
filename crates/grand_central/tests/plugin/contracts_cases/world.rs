@@ -18,7 +18,13 @@ fn wit_mirrors() -> Vec<WitMirror> {
         WitMirror {
             record: "load",
             crate_record: load_row_record(),
-            host_only: &["resident_counted", "queue_complete"],
+            host_only: &[
+                "resident_counted",
+                "queue_complete",
+                "placeholder_waiting_uncached_tokens",
+                "overlap_window_micros",
+                "overlap_kind",
+            ],
             before: &[],
             beside: &[],
         },
@@ -61,6 +67,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "session_key_from_rid",
                 "held_tokens",
                 "decode_kv",
+                "no_placeholder_waiting",
             ],
             before: &[],
             beside: &[],

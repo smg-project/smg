@@ -84,6 +84,7 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
+    placeholder_waiting: bool,
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
     unmeasured_decode: bool,
@@ -96,12 +97,17 @@ impl Reading {
             && load
                 .current_ranks()
                 .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
+        let placeholder_waiting = load.current_ranks().any(|r| r.is_placeholder)
+            && load.current_ranks().any(|r| {
+                r.num_waiting_uncached_tokens > 0 || (!r.is_placeholder && r.num_waiting_reqs > 0)
+            });
         Self {
             load,
             sampled_at,
             local_at_sample: None,
             state,
             busy,
+            placeholder_waiting,
             replayed: false,
             decode_slot: None,
             unmeasured_decode: false,
@@ -190,6 +196,12 @@ impl LoadEntry {
 
     fn is_scored(&self) -> bool {
         self.sample.as_ref().is_some_and(Reading::scored)
+    }
+
+    fn has_placeholder_waiting(&self) -> bool {
+        self.sample
+            .as_ref()
+            .is_some_and(|s| s.scored() && s.placeholder_waiting)
     }
 }
 
@@ -398,6 +410,7 @@ impl<'a> Iterator for ChangedKeysIter<'a> {
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
     counts: DecodeCounts,
+    placeholder_waiting: usize,
     stream: u64,
     sequence: u64,
     delta_len: u8,
@@ -467,6 +480,12 @@ impl LoadSnapshot {
     /// reports. Retired reports awaiting eviction can only make this conservative.
     pub fn all_decodes_measured(&self) -> bool {
         self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
+    }
+
+    /// Whether any scored report mixes a placeholder rank with waiting queue work.
+    #[inline]
+    pub fn has_placeholder_waiting(&self) -> bool {
+        self.placeholder_waiting > 0
     }
 
     /// `worker`'s live or retained report for scoring, with its sample instant and its one-based
@@ -633,6 +652,7 @@ impl LoadSnapshot {
         let published_at = Instant::now();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
+        let mut placeholder_waiting = 0usize;
         let entries = loads
             .into_iter()
             .map(|(url, load)| {
@@ -653,12 +673,14 @@ impl LoadSnapshot {
                     publication,
                     sample: Some(sample),
                 };
+                placeholder_waiting += usize::from(entry.has_placeholder_waiting());
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
         Arc::new(Self {
             entries,
             counts,
+            placeholder_waiting,
             ..Self::default()
         })
     }
@@ -719,6 +741,7 @@ impl TestFeed {
                     Reading::new(Arc::clone(&idle), now, SampleState::Starting),
                 )
             });
+        let mut placeholder_waiting = 0usize;
         let entries = reported
             .chain(starting)
             .map(|(url, sample)| {
@@ -727,11 +750,13 @@ impl TestFeed {
                     publication,
                     sample: Some(sample),
                 };
+                placeholder_waiting += usize::from(entry.has_placeholder_waiting());
                 (Arc::<str>::from(url), entry)
             })
             .collect();
         self.0.send_replace(Arc::new(LoadSnapshot {
             entries,
+            placeholder_waiting,
             ..LoadSnapshot::default()
         }));
     }
@@ -750,6 +775,7 @@ impl TestFeed {
             .collect();
         let published_at = Instant::now();
         let publication = next_publication();
+        let mut placeholder_waiting = 0usize;
         let entries = loads
             .iter()
             .map(|(url, load)| {
@@ -764,11 +790,13 @@ impl TestFeed {
                     publication,
                     sample: Some(sample),
                 };
+                placeholder_waiting += usize::from(entry.has_placeholder_waiting());
                 (Arc::<str>::from(url.as_str()), entry)
             })
             .collect();
         self.0.send_replace(Arc::new(LoadSnapshot {
             entries,
+            placeholder_waiting,
             ..LoadSnapshot::default()
         }));
     }
@@ -953,9 +981,12 @@ impl<G: Generation> LoadState<G> {
                             .is_some_and(|s| s.retained_state(Some(now)).is_some())
                         {
                             let was_scored = old.is_scored();
+                            let was_ph = old.has_placeholder_waiting();
                             let key = snapshot.entries.key(url);
                             if let Some(slot) = snapshot.entries.get_mut(url) {
                                 if slot.sample.as_mut().is_some_and(|s| s.retain(Some(now))) {
+                                    snapshot.placeholder_waiting -=
+                                        usize::from(was_ph && !slot.has_placeholder_waiting());
                                     if let Some(key) = key {
                                         if was_scored && !slot.is_scored() {
                                             touched.push(Arc::clone(&key));
@@ -969,6 +1000,8 @@ impl<G: Generation> LoadState<G> {
                         let was_scored = old.is_scored();
                         if let Some(key) = snapshot.entries.key(url) {
                             snapshot.counts.remove(old);
+                            snapshot.placeholder_waiting -=
+                                usize::from(old.has_placeholder_waiting());
                             snapshot.entries.remove(url);
                             if was_scored {
                                 touched.push(Arc::clone(&key));
@@ -985,11 +1018,14 @@ impl<G: Generation> LoadState<G> {
                 publication,
                 sample,
             };
+            let now_placeholder = entry.has_placeholder_waiting();
             let mut was_scored = false;
             snapshot.entries.upsert(url, entry, |old| {
                 snapshot.counts.remove(old);
+                snapshot.placeholder_waiting -= usize::from(old.has_placeholder_waiting());
                 was_scored = old.is_scored();
             });
+            snapshot.placeholder_waiting += usize::from(now_placeholder);
             if let Some(key) = snapshot.entries.key(url) {
                 if now_scored || was_scored {
                     touched.push(Arc::clone(&key));
@@ -1036,9 +1072,11 @@ impl<G: Generation> LoadState<G> {
                     continue;
                 }
                 let was_scored = entry.is_scored();
+                let was_placeholder = entry.has_placeholder_waiting();
                 if let Some(key) = snapshot.entries.key(url) {
                     snapshot.counts.remove(entry);
                     if snapshot.entries.remove(url) {
+                        snapshot.placeholder_waiting -= usize::from(was_placeholder);
                         if was_scored {
                             cleared.push(Arc::clone(&key));
                         }
@@ -1066,7 +1104,10 @@ impl<G: Generation> LoadState<G> {
                     .is_some_and(|w| self.is_current_incarnation(&w));
                 if current {
                     let was_scored = entry.is_scored();
+                    let was_ph = entry.has_placeholder_waiting();
                     if entry.sample.as_mut().is_some_and(|s| s.retain(None)) {
+                        snapshot.placeholder_waiting -=
+                            usize::from(was_ph && !entry.has_placeholder_waiting());
                         if was_scored && !entry.is_scored() {
                             touched.push(Arc::clone(key));
                         }
@@ -1074,6 +1115,7 @@ impl<G: Generation> LoadState<G> {
                     }
                 } else {
                     snapshot.counts.remove(entry);
+                    snapshot.placeholder_waiting -= usize::from(entry.has_placeholder_waiting());
                     if entry.is_scored() {
                         touched.push(Arc::clone(key));
                     }
@@ -1097,6 +1139,7 @@ impl<G: Generation> LoadState<G> {
             if !snapshot.entries.is_empty() {
                 snapshot.entries = PersistentMap::default();
                 snapshot.counts = DecodeCounts::default();
+                snapshot.placeholder_waiting = 0;
                 changed.record_all();
             }
         });
@@ -2200,14 +2243,28 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        state.publish(vec![(Arc::clone(&worker), load(1))]);
+        let placeholder = LoadOutcome::report(Arc::new(WorkerLoadResponse {
+            loads: vec![SchedulerLoadSnapshot {
+                is_placeholder: true,
+                num_waiting_uncached_tokens: 4_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        state.publish(vec![(Arc::clone(&worker), placeholder)]);
+        assert!(state.snapshot().has_placeholder_waiting());
         state.enqueue_eviction(Arc::clone(&worker));
 
         state.clear();
 
         let before = state.publish_count();
         state.apply_pending_evictions();
-        assert!(state.snapshot().is_empty());
+        let snap = state.snapshot();
+        assert!(snap.is_empty());
+        assert!(
+            !snap.has_placeholder_waiting(),
+            "clear must reset placeholder_waiting counter"
+        );
         assert_eq!(state.publish_count(), before);
     }
 

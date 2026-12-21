@@ -601,6 +601,42 @@ impl RankCredit {
     }
 
     #[inline(always)]
+    pub(crate) fn split_through(&self, rel: u64, ov: u64) -> (SentCredit, u64, u64, u32) {
+        let total = self.sent_through(rel);
+        if total.requests == 0 || !self.reaches(ov) {
+            return (total, 0, 0, 0);
+        }
+        self.split_slow(rel, ov)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn split_slow(&self, release: u64, overlap: u64) -> (SentCredit, u64, u64, u32) {
+        let mut lanes = self.lock_lanes();
+        if self.release_from.load(Ordering::Acquire) <= release {
+            self.released_through().fetch_max(release, Ordering::SeqCst);
+            self.release_held(&mut lanes, release);
+        }
+        let (mut tok, mut est, mut uns) = (0u64, 0u64, 0u32);
+        if self.folded.load(Ordering::Relaxed) != 0 {
+            let g = *self.folds.lock();
+            for f in [g.first, g.second] {
+                if f.stands() && f.newest_micros <= overlap {
+                    (tok, est) = (tok + f.tokens, est + f.estimates);
+                    uns += u32::from(f.unsized_sends);
+                }
+            }
+        }
+        for lane in &lanes {
+            for &(_, s) in lane.0.iter().take_while(|&&(at, _)| at <= overlap) {
+                (tok, est) = (tok + u64::from(s.tokens()), est + u64::from(s.estimate()));
+                uns += u32::from(s.is_unsized());
+            }
+        }
+        (self.sent_behind(&self.held_word()), tok, est, uns)
+    }
+
+    #[inline(always)]
     pub(crate) fn credited_through(&self, through_micros: u64) -> (SentCredit, u64) {
         if self.reaches(through_micros) {
             self.release_through(through_micros);

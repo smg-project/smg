@@ -1,4 +1,7 @@
-use crate::{engine::view::LoadRow, tracking::rank_credit::DispatchCounts};
+use crate::{
+    engine::view::{Candidate, LoadRow},
+    tracking::{dispatch_credit::DispatchCreditPass, rank_credit::DispatchCounts},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CostTerm {
@@ -114,6 +117,29 @@ impl Coefficients {
     pub(crate) fn add_sent(&self, sum: &mut f64, sent: DispatchCounts) {
         *sum += f64::from(sent.requests) * self.sent_requests;
         *sum += sent.tokens as f64 * self.sent_tokens;
+    }
+
+    #[inline(always)]
+    pub(crate) fn reconciles_placeholders(&self) -> bool {
+        self.waiting_uncached_tokens > 0.0 && self.sent_tokens > 0.0
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn deduct_overlap(
+        &self,
+        sum: &mut f64,
+        sent: u64,
+        row: &Candidate,
+        load: Option<&LoadRow>,
+        sends: &DispatchCreditPass<'_>,
+    ) {
+        if let Some(r) = load.filter(|_| self.reconciles_placeholders() && sent > 0) {
+            if r.overlap_waiting_tokens() > 0 {
+                let ov = sends.overlap_tokens(row, r).min(sent);
+                let b = f64::from(r.overlap_waiting_tokens()) * self.waiting_uncached_tokens;
+                *sum -= (ov as f64 * self.sent_tokens).min(b);
+            }
+        }
     }
 
     /// A missing named value ends the sum under `over_least` and adds nothing otherwise.

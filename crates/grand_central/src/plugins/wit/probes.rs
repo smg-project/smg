@@ -11,8 +11,9 @@ use crate::{
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, AffinityRows, Candidate, DecodeKv, Engines, HashKind, Header, Health,
-            Identity, LoadRow, MediaCounts, ModelFingerprint, OverloadRegime, Phase, PoolFacts,
-            RequestFacts, Role, Session, SignalSource, WireModes, WorkerId, ZoneCapacity,
+            Identity, LoadRow, MediaCounts, ModelFingerprint, OverlapKind, OverloadRegime, Phase,
+            PoolFacts, RequestFacts, Role, Session, SignalSource, WireModes, WorkerId,
+            ZoneCapacity,
         },
     },
     policies::consistent_hashing::LentRing,
@@ -66,6 +67,7 @@ wit! {
     SessionVerdict => "host-only",
     DecodeVerdict => "host-only",
     DecodePlacing => "host-only",
+    OverlapKind => "host-only",
     ModelFingerprint => "host-only",
     Option<std::num::NonZeroU32> => "host-only",
     Option<&DecodeKv<'_>> => "host-only",
@@ -154,8 +156,9 @@ pub(crate) fn all() -> Vec<Probe> {
         probe!("load", before [], LoadRow {
             running, queued, waiting_uncached_tokens, kv_usage_permille, active_kv_permille,
             live_rate, resident_tokens, resident_counted, report_age_ms, source, max_running,
-            queue_complete,
-        } host [resident_counted, queue_complete], &load),
+            queue_complete, placeholder_waiting_uncached_tokens, overlap_window_micros,
+            overlap_kind,
+        } host [resident_counted, queue_complete, placeholder_waiting_uncached_tokens, overlap_window_micros, overlap_kind], &load),
         probe!("candidate", before [],
             Candidate {
                 position, id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector,
@@ -180,11 +183,13 @@ pub(crate) fn all() -> Vec<Probe> {
             session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
             decode_ring_positions, session_key_from_rid, held_tokens, decode_kv,
+            no_placeholder_waiting,
         } host [
             prompt_chars, prompt_bytes, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv,
+            no_placeholder_waiting
         ],
         &request),
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),

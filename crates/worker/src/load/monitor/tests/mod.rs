@@ -1,5 +1,6 @@
 mod gauges;
 mod joined;
+mod placeholder;
 mod prom_scrape;
 mod worker_load_manager;
 

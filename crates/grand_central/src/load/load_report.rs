@@ -8,7 +8,7 @@ use smg_worker::worker::{NamedValue, WorkerLoadResponse};
 
 use crate::{
     document::spec::AcrossRanks,
-    engine::view::{permille, LoadRow, Role, SignalSource},
+    engine::view::{permille, LoadRow, OverlapKind, Role, SignalSource},
     load::signals::SignalColumn,
 };
 
@@ -33,9 +33,13 @@ pub fn load_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> LoadRow {
-    let (mut row, oldest) = sampled_row(report, role, sampled_at, source);
+    let (mut row, oldest, ov) = sampled_row(report, role, sampled_at, source);
     let age = now.saturating_duration_since(oldest).as_millis();
     row.report_age_ms = u32::try_from(age).unwrap_or(u32::MAX);
+    if let Some(t) = ov {
+        let d = t.saturating_duration_since(oldest).as_micros();
+        row.overlap_window_micros = u32::try_from(d).unwrap_or(u32::MAX);
+    }
     row
 }
 
@@ -45,11 +49,12 @@ pub(crate) fn sampled_row(
     role: Role,
     sampled_at: Instant,
     source: SignalSource,
-) -> (LoadRow, Instant) {
+) -> (LoadRow, Instant, Option<Instant>) {
     let mut oldest = None;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
+    let (mut has_ph, mut ph_uncached, mut busy_rep, mut busy_ph) = (false, 0i64, None, None);
     let mut max_running: i64 = 0;
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
@@ -89,6 +94,15 @@ pub(crate) fn sampled_row(
         }
         let own = rank.sampled_at.unwrap_or(sampled_at);
         oldest = Some(own.min(oldest.unwrap_or(own)));
+        let (w, q) = (rank.num_waiting_uncached_tokens, rank.num_waiting_reqs);
+        if rank.is_placeholder {
+            (has_ph, ph_uncached) = (true, ph_uncached + i64::from(w));
+            if w > 0 {
+                busy_ph = Some(own.min(busy_ph.unwrap_or(own)));
+            }
+        } else if w > 0 || q > 0 {
+            busy_rep = Some(own.min(busy_rep.unwrap_or(own)));
+        }
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
@@ -115,11 +129,23 @@ pub(crate) fn sampled_row(
         live_rate = prefill_rate.unwrap_or(0.0);
     }
     let ranks = counted.max(1) as f64;
+    let oldest = oldest.unwrap_or(sampled_at);
+    let (overlap_kind, overlap_through) =
+        match (has_ph, busy_rep.filter(|&at| at > oldest), busy_ph) {
+            (true, Some(r), Some(p)) if p > oldest => (OverlapKind::Both, Some(r.min(p))),
+            (true, Some(r), Some(_)) => (OverlapKind::Both, Some(r)),
+            (true, Some(r), None) => (OverlapKind::Reported, Some(r)),
+            (true, None, Some(p)) => (OverlapKind::Placeholder, Some(p)),
+            _ => (OverlapKind::None, None),
+        };
     let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
         queue_complete: queue_complete && (queue_ordered || queue_distinct),
         waiting_uncached_tokens: narrow(uncached),
+        placeholder_waiting_uncached_tokens: narrow(ph_uncached).min(narrow(uncached)),
+        overlap_window_micros: 0,
+        overlap_kind,
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),
         live_rate: if live_rate.is_finite() && live_rate > 0.0 {
@@ -136,7 +162,7 @@ pub(crate) fn sampled_row(
         source,
         max_running: narrow(max_running),
     };
-    (row, oldest.unwrap_or(sampled_at))
+    (row, oldest, overlap_through)
 }
 
 fn narrow(count: impl Into<i128>) -> u32 {
@@ -153,6 +179,7 @@ pub(crate) enum ReportSample {
         id: i32,
         at: Option<Instant>,
         excluded: bool,
+        placeholder: bool,
     },
 }
 
@@ -172,6 +199,7 @@ pub(crate) fn report_samples(
             id: rank.dp_rank,
             at: rank.sampled_at,
             excluded: rank.verdict_excluded,
+            placeholder: rank.is_placeholder,
         })
     };
     let mut changed = true;
