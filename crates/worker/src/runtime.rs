@@ -695,8 +695,9 @@ pub struct WorkerRuntime {
     liveness_word: AtomicU64,
     queued_request_failures: AtomicUsize,
     /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
-    /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
-    /// outside `publish_lock` and `prefill`.
+    /// monitor's reports lock, the registry's mutation lock, `overload_transitions` and
+    /// `global_routing_update`, and the collector's slot lock, outside `publish_lock`, `prefill`
+    /// and the registry's `workers` map.
     liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open

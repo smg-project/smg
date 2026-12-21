@@ -6256,6 +6256,10 @@ async fn same_backend_grpc_replacement_blocks_old_push_from_rewedging_exposed_su
         "successor must already be exposed in workers at the post-insert hook"
     );
     assert!(!registry.is_current_handle(&old));
+    assert!(
+        old_rt.try_liveness_lock().is_none(),
+        "replacement must hold shared liveness_lock across workers.insert and supersession"
+    );
 
     let mut wedged = pushed(1);
     wedged.engine_silence = Some(Duration::from_millis(5_000));
