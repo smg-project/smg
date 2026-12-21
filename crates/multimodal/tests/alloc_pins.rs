@@ -4856,7 +4856,15 @@ fn qwen_mixed_resolution_video_drops_unused_scratch_slots_before_fallback() {
     let peak_ab2 = peak2.saturating_sub(base2);
     drop(got2);
     let _ = trim_pool();
-    let cap_ab2 = 8 * 1024 * 1024 + 2 * slot_bytes + 1_600_000;
+    // On x86-64, BandedPasses uses a <=1 MiB band (dropping `mid` keeps peak at ~15.2 MiB vs ~16.2 MiB
+    // with two bands); off x86-64, ClipBicubic returns None and main's per-frame resize allocates a
+    // full `out_w * in_h * 3` intermediate (~17.0 MiB).
+    let mid_slack = if cfg!(target_arch = "x86_64") {
+        1_600_000
+    } else {
+        1024 * 1025 * 3 + 512 * 1024
+    };
+    let cap_ab2 = 8 * 1024 * 1024 + 2 * slot_bytes + mid_slack;
     assert!(
         peak_ab2 <= cap_ab2,
         "ab_both_axes peak_delta={peak_ab2} B exceeded single-mid bound {cap_ab2} B"
