@@ -436,6 +436,8 @@ impl SpanPrompt {
     pub(crate) fn with_capacity(text_bytes: usize, control_count: usize) -> Self {
         #[cfg(test)]
         DIRECT_SPAN_CALLS.with(|c| c.set(c.get() + 1));
+        // Sizes are hints: a reserve that fails (a saturated estimate past
+        // `isize::MAX`) leaves the buffer to grow on demand instead of panicking.
         let mut text = String::new();
         let _ = text.try_reserve_exact(text_bytes);
         let mut controls = Vec::new();
