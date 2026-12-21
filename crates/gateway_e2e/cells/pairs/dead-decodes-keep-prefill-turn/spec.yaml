@@ -1,0 +1,14 @@
+# Round-robin on both sides with no healthy filter: a decision over four dead
+# decodes re-asks the pair and keeps its prefill turn so prefills stay even.
+apiVersion: smg.policy/v1
+plans:
+  pd-pair: { pairing: strict, decode: with-prefill }
+profiles:
+  prefill_rr:
+    pick: round-robin
+  decode_rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_rr, decode: decode_rr }
