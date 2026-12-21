@@ -120,7 +120,7 @@ impl Replication {
                     let elapsed = projected.saturating_sub(clock.micros(last.at));
                     last.keys.as_ref() == keys.as_slice()
                         && last.header.refund_mask == refund_mask
-                        && limit.refilled_to(&last.spent, elapsed, &spent)
+                        && limit.refilled_to(&keys, &last.spent, elapsed, &spent)
                 })
             {
                 samples.push(last.clone());

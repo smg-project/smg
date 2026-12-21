@@ -2,7 +2,7 @@
 # The setup binding rotates over both sides with no filter and no shadow, so
 # each worker takes one setup request and each load limit counts both of its workers.
 apiVersion: smg.policy/v1
-view: { headers: [x-setup], max_report_age_ms: 30000 }
+view: { headers: [x-setup] }
 admissions:
   worker_load:
     load_limits:

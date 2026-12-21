@@ -132,14 +132,14 @@ fn a_ring_profile_and_a_holders_profile_decide_one_models_requests() {
 fn by_key_ring(rest: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
-            "view":{{"headers":["x-talk","x-chat"]}},
+            "view":{{"headers":["x-talk","x-chat"],"routing_key":{{"sources":[{{"header":"x-talk"}},{{"header":"x-chat"}}]}}}},
             "profiles":{{
               "idle":{{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
               "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
               "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "sessions":{{
-              "talk":{{"sticky_header":"x-talk"}},
-              "chat":{{"sticky_header":"x-chat"}}}},
+              "talk":{{}},
+              "chat":{{}}}},
             "bindings":[
               {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"profile":"ring",
                 "sessions":"talk"}},
@@ -172,10 +172,10 @@ fn a_ring_by_the_routing_key_places_by_the_key_of_the_binding_that_takes_the_req
         homes.insert(first.0);
     }
     assert!(homes.len() > 1, "eight keys on one worker: {homes:?}");
-    for (_, key, at) in host.four(8, &[("x-chat", "c-1")]) {
+    for (_, key, at) in host.four(8, &()) {
         assert_eq!((key, at), (None, Some(0)));
     }
-    let short = host.four(7, &[("x-talk", "t-1"), ("x-chat", "c-1")]);
+    let short = host.four(7, &[("x-chat", "c-1")]);
     for (_, key, at) in short {
         assert_eq!((key.as_deref(), at), (Some("c-1"), Some(1)));
     }
@@ -203,7 +203,9 @@ impl LentRing for Told {
 
 #[test]
 fn a_ring_by_the_routing_key_walks_the_lent_ring_from_its_own_keys_place() {
-    let engine = keyed_by_binding(&by_key_ring("idle"), StageRegistry::builtin());
+    let mut document = by_key_ring("idle");
+    document.bindings[1].sessions = None;
+    let engine = keyed_by_binding(&document, StageRegistry::builtin());
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let owner = vec![list[0].url().to_owned()];
@@ -232,13 +234,14 @@ fn a_ring_by_the_routing_key_walks_the_lent_ring_from_its_own_keys_place() {
     let walked = walks();
     assert!(walked > 0, "the ring's profile walks the lent ring");
     assert_eq!(placed(7), Some(1), "the idle worker");
-    assert_eq!(*ring.1.lock(), ["t-1", "c-9"], "its own binding's key");
+    assert_eq!(*ring.1.lock(), ["t-1", "t-1"], "the view's routing key");
     assert_eq!(walks(), walked, "a short prompt walks none");
 }
 
 #[test]
 fn a_ring_by_the_routing_key_and_one_by_heads_are_each_stated_their_own_place() {
     let mut document = by_key_ring("near");
+    document.bindings[1].sessions = None;
     let near = r#"{"score":[{"consistent-hash":{"prefix_tokens":16}}],"pick":"best"}"#;
     let near = serde_json::from_str(near).expect("a well-formed profile");
     document.profiles.insert("near".to_owned(), near);
@@ -319,7 +322,7 @@ fn a_shadow_whose_ring_places_by_the_routing_key_is_lent_it_beside_a_request_mat
 
 #[test]
 fn a_ring_by_the_routing_key_places_the_one_key_a_models_bindings_name_alike() {
-    const BY_TALK: &str = r#"{"sticky_header":"x-talk"}"#;
+    const BY_TALK: &str = "{}";
     let ruled = |bindings: usize| {
         let mut document = by_key_ring("turns");
         document.bindings.truncate(bindings);

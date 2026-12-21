@@ -60,6 +60,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     if let Some(at) = found.filed_again_by(said) {
         return tell_again(world, found, said, at, listed);
     }
+    let booked = found.record.picked.booked();
     let hearers = Hearers {
         issuing: issuing(world, &found.record.lease),
         sends: world.spec().engine(),
@@ -74,10 +75,8 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         // A single's record says whether the counts took its send at its issue: its dispatch
         // to the pick's first target then counts nothing. A pair's record never says so.
         single_issued: found.decode.is_none() && found.record.picked.issue_counted(),
+        booked_by_lease: booked,
     };
-    // A request that booked its part on an admission's load limits: its booking
-    // ends behind the word, at the drop of the value made below.
-    let booked = found.record.picked.booked();
     let lease = (found.record.lease.generation, found.record.lease.id);
     // A release behind a dispatch ends a send: the counts hear it first.
     // A release alone reads a state, each side's own, and the end is told
@@ -110,7 +109,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     });
 }
 
-struct WakeOwed<'a>(&'a StoreSnapshot);
+pub(super) struct WakeOwed<'a>(pub(super) &'a StoreSnapshot);
 
 impl Drop for WakeOwed<'_> {
     fn drop(&mut self) {
@@ -164,7 +163,7 @@ impl Drop for OutWord<'_> {
         let sent = |dispatch| sent_on_file(found, said, dispatch);
         world
             .front()
-            .lease_said(lease, &said, || stood_on(found), sent);
+            .lease_said(lease, &said, || stood_on(found, said), sent);
     }
 }
 
@@ -189,9 +188,16 @@ fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<
     (side, held)
 }
 
-fn stood_on(found: &Sides) -> Target {
+fn stood_on(found: &Sides, said: Said) -> Target {
     let record = &found.record;
-    let own = record.target_at(record.lease.target_index);
+    // `found` stands as before the word: a single's dispatch names its worker by its own index.
+    let single_index = match said {
+        Said::Dispatched(dispatch, _) if found.decode.is_none() => Some(dispatch.target_index),
+        _ => None,
+    };
+    let own = single_index
+        .and_then(|index| record.target_at(index))
+        .or_else(|| record.target_at(record.lease.target_index));
     let (id, dp_rank) = own.unwrap_or((record.target, 0));
     let pair = found.decode.map(|decode| {
         let stands = decode.target_at(decode.target_index);

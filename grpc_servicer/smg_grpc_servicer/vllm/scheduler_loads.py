@@ -6,8 +6,9 @@ from datetime import datetime, timezone
 
 from smg_grpc_proto import vllm_engine_pb2 as pb
 
-from smg_grpc_servicer.load_record import engine_load_from
+from smg_grpc_servicer.load_record import dp_rank_mask, engine_load_from, stamp_dp_ranks
 from smg_grpc_servicer.vllm.loads import MAX_INT32, scheduler_load_fields
+from smg_grpc_servicer.vllm.ready_capacity import READY_CAPACITY_ATTR
 
 _MISSING = object()
 
@@ -123,19 +124,39 @@ def _is_nonnegative_int32(value):
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_INT32
 
 
+def _normalize_capacity(value):
+    """Return a positive protobuf-int32 KV token capacity, or 0 when unknown."""
+    return value if _is_nonnegative_int32(value) and value > 0 else 0
+
+
+def _per_rank_capacities(engine):
+    """Return the per-rank KV capacity mapping captured at startup, if any."""
+    for owner in (getattr(engine, "engine_core", None), engine):
+        capacities = getattr(owner, READY_CAPACITY_ATTR, None)
+        if isinstance(capacities, Mapping) and capacities:
+            return capacities
+    return None
+
+
+def _capacity_for_rank(rank, capacities, fallback):
+    """Resolve one rank's KV capacity without borrowing a peer rank's scalar."""
+    if capacities is not None:
+        return _normalize_capacity(capacities.get(rank))
+    return fallback
+
+
 def _engine_capacity(engine):
     config = getattr(engine, "vllm_config", None)
     cache = getattr(config, "cache_config", None)
     # This is profiled per DP engine and accounts for hybrid KV-cache groups.
     # num_gpu_blocks can be DP-summed and block multiplication is not group-aware.
-    capacity = getattr(cache, "kv_cache_size_tokens", None)
-    if not _is_nonnegative_int32(capacity) or capacity == 0:
-        capacity = 0
+    fallback_capacity = _normalize_capacity(getattr(cache, "kv_cache_size_tokens", None))
+    capacities = _per_rank_capacities(engine)
     scheduler = getattr(config, "scheduler_config", None)
     max_running = getattr(scheduler, "max_num_seqs", 0)
     if not _is_nonnegative_int32(max_running):
         max_running = 0
-    return capacity, max_running
+    return capacities, fallback_capacity, max_running
 
 
 def _scheduler_load_from_stats(rank, stats, *, capacity, max_running, trackers=None):
@@ -176,9 +197,9 @@ def load_record_lookup(engine, *, trackers=None):
     if not ranks:
         return lambda _dp_rank: None
     snapshots = _scheduler_stats_by_rank(engine, ranks)
-    capacity, max_running = _engine_capacity(engine)
+    capacities, fallback_capacity, max_running = _engine_capacity(engine)
     queued_token_work = trackers is not None
-    dp_rank_count = len(ranks)
+    rank_mask = dp_rank_mask(ranks)
     only_rank = ranks[0] if len(ranks) == 1 else None
 
     def lookup(dp_rank):
@@ -187,13 +208,16 @@ def load_record_lookup(engine, *, trackers=None):
         if stats is None:
             return None
         load = _scheduler_load_from_stats(
-            key, stats, capacity=capacity, max_running=max_running, trackers=trackers
+            key,
+            stats,
+            capacity=_capacity_for_rank(key, capacities, fallback_capacity),
+            max_running=max_running,
+            trackers=trackers,
         )
         if load is None:
             return None
         record = engine_load_from(load, queued_token_work=queued_token_work)
-        if "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = dp_rank_count
+        stamp_dp_ranks(record, ranks, rank_mask)
         return record
 
     return lookup
@@ -211,12 +235,16 @@ def build_loads_response(engine, request, version="", *, trackers=None):
     else:
         snapshots = _scheduler_stats_by_rank(engine, ranks)
 
-    capacity, max_running = _engine_capacity(engine)
+    capacities, fallback_capacity, max_running = _engine_capacity(engine)
 
     loads = []
     for rank, stats in sorted(snapshots.items()):
         load = _scheduler_load_from_stats(
-            rank, stats, capacity=capacity, max_running=max_running, trackers=trackers
+            rank,
+            stats,
+            capacity=_capacity_for_rank(rank, capacities, fallback_capacity),
+            max_running=max_running,
+            trackers=trackers,
         )
         if load is not None:
             loads.append(load)

@@ -3,11 +3,10 @@ use std::{cell::Cell, sync::Arc};
 use crate::{
     document::spec::{CostMargin, Needs, Unreported},
     engine::{
-        decision::{Decision, Overlap, Target},
-        framework::{active_session_pins, DecisionScope, ScoreFront, ScoreSpread, Scorer, TieBand},
+        decision::Target,
+        framework::{active_session_pins, ScoreFront, Scorer, TieBand},
         sticky_sessions::SessionPins,
-        view::{Candidate, LoadReportCutoff, LoadRow, Phase, PoolFacts, RequestFacts, WorkerId},
-        warm_up::WarmUpRule,
+        view::{Candidate, LoadRow, RequestFacts, WorkerId},
     },
     load::signals::{SignalSums, SignalTerm},
     stages::{
@@ -16,7 +15,7 @@ use crate::{
     },
     tracking::{
         dispatch_credit::DispatchCredit,
-        lease::{EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
+        lease::{EventKind, EventSet, Lease, Membership, Side},
         rank_credit::{Credits, DispatchCounts, HeldCredit, RankCredit, RankRows, SendSize},
     },
 };
@@ -48,179 +47,6 @@ pub(crate) trait ReadsLoad: Scorer {
             self.score_with(facts, candidates, asked, out, load),
             ScoreFront::Unsaid,
         )
-    }
-}
-
-#[derive(Debug)]
-struct WithLoadReportAgeLimit<S> {
-    stage: S,
-    max_age_ms: u64,
-}
-
-pub(crate) fn with_load_report_age_limit(
-    stage: impl ReadsLoad + 'static,
-    max_age_ms: Option<u64>,
-) -> Box<dyn Scorer> {
-    match max_age_ms {
-        Some(max_age_ms) => Box::new(WithLoadReportAgeLimit { stage, max_age_ms }),
-        None => Box::new(stage),
-    }
-}
-
-impl<S: ReadsLoad> Lifecycle for WithLoadReportAgeLimit<S> {
-    fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
-        self.stage.on_decision_issued(lease, decision);
-    }
-
-    fn on_dispatched(
-        &self,
-        lease: &Lease,
-        target: &Target,
-        side: Side,
-        since_decision_micros: u32,
-    ) {
-        self.stage
-            .on_dispatched(lease, target, side, since_decision_micros);
-    }
-
-    fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
-        self.stage.on_completed(lease, outcome);
-    }
-
-    fn on_released(&self, lease: &Lease, reason: ReleaseReason) {
-        self.stage.on_released(lease, reason);
-    }
-
-    fn on_membership(&self, change: &Membership<'_>) {
-        self.stage.on_membership(change);
-    }
-
-    fn on_signal(&self, signal: &Signal<'_>) {
-        self.stage.on_signal(signal);
-    }
-
-    fn keeps_loads(&self) -> bool {
-        self.stage.keeps_loads()
-    }
-
-    fn needs_lifecycle(&self) -> bool {
-        self.stage.needs_lifecycle()
-    }
-
-    fn hears(&self) -> EventSet {
-        self.stage.hears()
-    }
-
-    fn lasting_part(&self) -> Option<&dyn Lifecycle> {
-        self.stage.lasting_part()
-    }
-}
-
-impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
-    fn name(&self) -> &'static str {
-        self.stage.name()
-    }
-
-    fn score(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-    ) -> TieBand {
-        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
-        self.stage
-            .score_with(facts, candidates, kept, out, |row| cutoff.load(row))
-    }
-
-    fn score_front(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        asked: &[u32],
-        out: &mut [f32],
-    ) -> (TieBand, ScoreFront) {
-        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
-        self.stage
-            .score_front_with(facts, candidates, kept, asked, out, |row| cutoff.load(row))
-    }
-
-    fn row_wise(&self) -> bool {
-        self.stage.row_wise()
-    }
-
-    fn weighs_every_holder(&self) -> bool {
-        self.stage.weighs_every_holder()
-    }
-
-    fn front_wise(&self) -> bool {
-        self.stage.front_wise()
-    }
-
-    fn orders_by_its_rows(&self) -> bool {
-        self.stage.orders_by_its_rows()
-    }
-
-    fn orders_by_its_rows_at(&self, phase: Phase) -> bool {
-        self.stage.orders_by_its_rows_at(phase)
-    }
-
-    fn owns(&self) -> bool {
-        self.stage.owns()
-    }
-
-    // The rows reach the stage as they stand, not through the cutoff: a stage that owns its
-    // pool by a row's load would read past the limit. No wrapped stage owns a pool today.
-    fn own(
-        &self,
-        facts: &RequestFacts<'_>,
-        pool: &PoolFacts<'_>,
-        candidates: &[Candidate],
-        keep: &mut dyn FnMut(&Candidate) -> bool,
-        kept: &mut Vec<u32>,
-    ) -> bool {
-        self.stage.own(facts, pool, candidates, keep, kept)
-    }
-
-    fn spread(&self) -> ScoreSpread {
-        self.stage.spread()
-    }
-
-    fn needs(&self) -> Needs {
-        self.stage.needs()
-    }
-
-    fn reads_request(&self) -> bool {
-        self.stage.reads_request()
-    }
-
-    fn balances_load_against_affinity(&self) -> bool {
-        self.stage.balances_load_against_affinity()
-    }
-
-    fn scope(&self) -> Option<&dyn DecisionScope> {
-        self.stage.scope()
-    }
-
-    fn refuses_by_reports(&self) -> bool {
-        self.stage.refuses_by_reports()
-    }
-
-    fn warm_up_rule(&self) -> Option<WarmUpRule> {
-        self.stage.warm_up_rule()
-    }
-
-    fn states_overlap(&self) -> bool {
-        self.stage.states_overlap()
-    }
-
-    fn said(&self, facts: &RequestFacts<'_>, candidates: &[Candidate], row: u32) -> Overlap {
-        self.stage.said(facts, candidates, row)
-    }
-
-    fn reads_session_pins(&self) -> bool {
-        self.stage.reads_session_pins()
     }
 }
 

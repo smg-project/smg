@@ -14,7 +14,7 @@ use tonic::Status;
 use super::{hidden_states_cap, HiddenStatesCap, SglangModelInfo, State};
 use crate::{
     choice::{Plain, Shape},
-    load_tracker::{rank_of, ChoiceLoad, PendingGuard, PrefillProbe, Submission},
+    load_tracker::{ChoiceLoad, PendingGuard, PrefillProbe, Submission},
     servicer::RequestOrigin,
     stream::{Choices, RequestStream},
     BoxStream,
@@ -131,12 +131,13 @@ pub(super) async fn generate(
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
-            let rank = rank_of(
-                subs.iter()
-                    .find(|sub| sub.index() == 0)
-                    .or_else(|| subs.first())
-                    .and_then(SglangGenerateStream::engine_index),
-            );
+            let rank = subs
+                .iter()
+                .find(|sub| sub.index() == 0)
+                .or_else(|| subs.first())
+                .map_or(0, |sub| {
+                    state.shared.engine.rank_for_engine(sub.engine_id())
+                });
             (
                 state.shared.loads.submit(Submission {
                     request_id: &request_id,
@@ -163,9 +164,11 @@ pub(super) async fn generate(
     let mut choices = Choices::new();
     for sub in subs {
         let load = match origin {
-            RequestOrigin::Client => {
-                ChoiceLoad::new(rank_of(sub.engine_index()), sub.index(), probe)
-            }
+            RequestOrigin::Client => ChoiceLoad::new(
+                state.shared.engine.rank_for_engine(sub.engine_id()),
+                sub.index(),
+                probe,
+            ),
             RequestOrigin::HealthProbe => ChoiceLoad::uncounted(),
         };
         choices.push(Plain::new(

@@ -5,10 +5,19 @@ use std::{
     fmt,
     hash::{BuildHasher, BuildHasherDefault, Hash, Hasher},
     ops::Deref,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
 };
 
-use dashmap::DashMap;
+use dashmap::{
+    mapref::{
+        entry::Entry,
+        one::{Ref, RefMut},
+    },
+    DashMap,
+};
 use once_cell::sync::Lazy;
 use rustc_hash::{FxBuildHasher, FxHasher};
 
@@ -20,13 +29,24 @@ pub type TenantId = Arc<str>;
 struct InternedTenant {
     id: TenantId,
     name_hash: u64,
+    slot: u32,
 }
+
+/// Saturates to `u32::MAX` (out of bitset range, falling back to map probes) rather than wrapping.
+static NEXT_TENANT_SLOT: AtomicU64 = AtomicU64::new(0);
 
 /// Static reference to a pool entry; `Hash` passes through the stored name hash and `Eq` compares
 /// addresses. Valid only in maps using [`TenantHashBuilder`] (`TenantMap`, `SizeMap`).
 /// Clone/drop write no refcount; [`From`] clones the handle once when converting to [`TenantId`].
 #[derive(Clone)]
 pub(super) struct TenantKey(&'static InternedTenant);
+
+impl TenantKey {
+    #[inline]
+    pub(super) fn slot(&self) -> u32 {
+        self.0.slot
+    }
+}
 
 impl Deref for TenantKey {
     type Target = TenantId;
@@ -128,6 +148,13 @@ pub(super) struct SizeKey {
     id: TenantId,
 }
 
+impl SizeKey {
+    #[inline]
+    pub(super) fn slot(&self) -> u32 {
+        self.key.slot()
+    }
+}
+
 impl From<TenantKey> for SizeKey {
     #[inline]
     fn from(key: TenantKey) -> Self {
@@ -198,15 +225,145 @@ pub(super) fn intern_tenant(tenant: &str) -> TenantKey {
     if let Some(entry) = TENANT_INTERN_POOL.get(tenant) {
         return TenantKey::clone(entry.value());
     }
-    // Entry lock serializes concurrent first-sights: only the winner leaks an InternedTenant.
+    intern_tenant_cold(tenant)
+}
+
+#[cold]
+#[inline(never)]
+fn intern_tenant_cold(tenant: &str) -> TenantKey {
+    // Entry lock serializes concurrent first-sights: only the winner assigns a slot and leaks an InternedTenant.
     let id: TenantId = Arc::from(tenant);
     let entry = TENANT_INTERN_POOL
         .entry(Arc::clone(&id))
         .or_insert_with(|| {
             let name_hash = TenantHashBuilder::default().hash_one(tenant);
-            TenantKey(Box::leak(Box::new(InternedTenant { id, name_hash })))
+            let slot =
+                u32::try_from(NEXT_TENANT_SLOT.fetch_add(1, Ordering::Relaxed)).unwrap_or(u32::MAX);
+            TenantKey(Box::leak(Box::new(InternedTenant {
+                id,
+                name_hash,
+                slot,
+            })))
         });
     TenantKey::clone(entry.value())
+}
+
+const BITSET_INLINE_SLOTS: u32 = 64;
+const BITSET_OVERFLOW_CHUNK_WORDS: usize = 16;
+const BITSET_OVERFLOW_DIR: usize = 64;
+
+type OverflowChunk = Box<[AtomicU64; BITSET_OVERFLOW_CHUNK_WORDS]>;
+
+struct OverflowDir {
+    active: AtomicU64,
+    chunks: [OnceLock<OverflowChunk>; BITSET_OVERFLOW_DIR],
+}
+
+/// Lock-free atomic bitset keyed by [`TenantKey::slot`]: one inline word for slots `0..64` and a
+/// lazy two-level `OnceLock` overflow directory; out-of-range slots read false and fall back.
+pub(super) struct TenantBitset {
+    inline: AtomicU64,
+    overflow: OnceLock<Box<OverflowDir>>,
+}
+
+impl fmt::Debug for TenantBitset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenantBitset").finish_non_exhaustive()
+    }
+}
+
+impl TenantBitset {
+    pub(super) fn new() -> Self {
+        Self {
+            inline: AtomicU64::new(0),
+            overflow: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn overflow_word_read(&self, slot: u32) -> Option<&AtomicU64> {
+        let rel = ((slot as usize) >> 6) - 1;
+        let dir = self.overflow.get()?;
+        let chunk = dir.chunks.get(rel / BITSET_OVERFLOW_CHUNK_WORDS)?.get()?;
+        Some(&chunk[rel % BITSET_OVERFLOW_CHUNK_WORDS])
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow_word_write(&self, slot: u32) -> Option<&AtomicU64> {
+        let rel = ((slot as usize) >> 6) - 1;
+        let chunk_idx = rel / BITSET_OVERFLOW_CHUNK_WORDS;
+        if chunk_idx >= BITSET_OVERFLOW_DIR {
+            return None;
+        }
+        let dir = self.overflow.get_or_init(|| {
+            Box::new(OverflowDir {
+                active: AtomicU64::new(0),
+                chunks: [const { OnceLock::new() }; BITSET_OVERFLOW_DIR],
+            })
+        });
+        let chunk = dir.chunks[chunk_idx]
+            .get_or_init(|| Box::new([const { AtomicU64::new(0) }; BITSET_OVERFLOW_CHUNK_WORDS]));
+        dir.active.fetch_or(1u64 << chunk_idx, Ordering::Release);
+        Some(&chunk[rel % BITSET_OVERFLOW_CHUNK_WORDS])
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, slot: u32) -> bool {
+        if slot < BITSET_INLINE_SLOTS {
+            return (self.inline.load(Ordering::Acquire) & (1u64 << slot)) != 0;
+        }
+        self.contains_overflow(slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn contains_overflow(&self, slot: u32) -> bool {
+        let bit = 1u64 << (slot & 63);
+        self.overflow_word_read(slot)
+            .is_some_and(|w| (w.load(Ordering::Acquire) & bit) != 0)
+    }
+
+    #[inline]
+    pub(super) fn insert(&self, slot: u32) {
+        let bit = 1u64 << (slot & 63);
+        if slot < BITSET_INLINE_SLOTS {
+            self.inline.fetch_or(bit, Ordering::Release);
+            return;
+        }
+        if let Some(w) = self.overflow_word_write(slot) {
+            w.fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove(&self, slot: u32) {
+        let bit = 1u64 << (slot & 63);
+        if slot < BITSET_INLINE_SLOTS {
+            self.inline.fetch_and(!bit, Ordering::AcqRel);
+            return;
+        }
+        if let Some(w) = self.overflow_word_read(slot) {
+            w.fetch_and(!bit, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        self.inline.store(0, Ordering::Release);
+        if let Some(dir) = self.overflow.get() {
+            let active = dir.active.load(Ordering::Acquire);
+            if active != 0 {
+                let limit = (u64::BITS - active.leading_zeros()) as usize;
+                for slot in &dir.chunks[..limit] {
+                    if let Some(chunk) = slot.get() {
+                        for w in chunk.as_ref() {
+                            w.store(0, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -215,17 +372,56 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+/// Ensures `tenant` has rows in `root_map` and `counts`, gated by `root_tenants`.
+/// The cold path holds `counts` then `root_map` guards while setting the bit; removals clear the
+/// bit under each map's shard write lock so a set bit cannot outlive a removed row.
 #[inline]
-pub(super) fn ensure_tenant_row<K, V>(rows: &DashMap<K, V, TenantHashBuilder>, tenant: &TenantKey)
+pub(super) fn ensure_root_rows(
+    root_tenants: &TenantBitset,
+    root_map: &TenantMap<u64>,
+    counts: &SizeMap,
+    tenant: &TenantKey,
+) {
+    if !root_tenants.contains(tenant.slot()) {
+        ensure_root_rows_cold(root_tenants, root_map, counts, tenant);
+    }
+}
+
+type RowGuard<'a, K, V> = (Option<Ref<'a, K, V>>, Option<RefMut<'a, K, V>>);
+
+fn ensure_row_guard<'a, K, V>(
+    rows: &'a DashMap<K, V, TenantHashBuilder>,
+    tenant: &TenantKey,
+) -> RowGuard<'a, K, V>
 where
     K: Eq + Hash + Borrow<TenantKey> + From<TenantKey>,
     V: Default,
 {
-    if !rows.contains_key(tenant) {
-        #[cfg(test)]
-        TENANT_ROW_WRITES.with(|writes| writes.set(writes.get() + 1));
-        rows.entry(K::from(TenantKey::clone(tenant))).or_default();
+    if let Some(existing) = rows.get(tenant) {
+        return (Some(existing), None);
     }
+    let guard = match rows.entry(K::from(TenantKey::clone(tenant))) {
+        Entry::Occupied(entry) => entry.into_ref(),
+        Entry::Vacant(entry) => {
+            #[cfg(test)]
+            TENANT_ROW_WRITES.with(|writes| writes.set(writes.get() + 1));
+            entry.insert(V::default())
+        }
+    };
+    (None, Some(guard))
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_root_rows_cold(
+    root_tenants: &TenantBitset,
+    root_map: &TenantMap<u64>,
+    counts: &SizeMap,
+    tenant: &TenantKey,
+) {
+    let _count_guard = ensure_row_guard(counts, tenant);
+    let _root_guard = ensure_row_guard(root_map, tenant);
+    root_tenants.insert(tenant.slot());
 }
 
 /// Credit `amount` to `tenant`'s size row in place, taking an entry only when missing.

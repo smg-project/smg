@@ -16,7 +16,9 @@ use engine_zmq_client::{
     check_engine_layouts,
     codec::{add_request_capacity, tensor::encode_with_aux_frames, OpaqueValue},
     connect_handshake,
-    connector::{Client, EngineCoreClient, SglangClient, TokenSpeedClient, TrtllmClient},
+    connector::{
+        Client, EngineCoreClient, IdleAging, SglangClient, TokenSpeedClient, TrtllmClient,
+    },
     protocol::{
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
@@ -82,6 +84,19 @@ use crate::{
 };
 
 const SUPPORTED_TASKS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reported load snapshot for one connected rank; prefill work stays un-rebased for the reader.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct RankLoadSample {
+    pub snapshot: SchedulerLoadSnapshot,
+    /// The engine's queued-token count as this observation stated it; `None` if omitted, which
+    /// `snapshot.num_waiting_uncached_tokens` reads as 0.
+    pub waiting_uncached_tokens: Option<u64>,
+    pub received_at: std::time::Instant,
+    pub age: Duration,
+    pub measured_at: Instant,
+}
 
 /// An unconfigured vLLM wire keeps the engine's `auto` (xgrammar, every kind); the other wires
 /// judged nothing ahead of their engine and keep that, refusing nothing it would enforce.
@@ -596,7 +611,24 @@ impl ZmqEngineClient {
             .iter()
             .all(|engine| takes_dispatch_notices(&engine.ready_response));
         let tokenspeed = match dialect {
-            ZmqDialect::TokenSpeed => TokenSpeedHandshakes::declared(&transport.engines),
+            ZmqDialect::TokenSpeed => {
+                let handshakes = TokenSpeedHandshakes::declared(&transport.engines);
+                if handshakes.takes_generate {
+                    if let Some(engine) = transport
+                        .engines
+                        .iter()
+                        .find(|engine| engine.engine_id.engine_index().is_none())
+                    {
+                        return Err(format!(
+                            "TokenSpeed engine connected with non-indexed ZMQ identity {:?}; \
+                             every TokenSpeed peer must use a two-byte engine index",
+                            engine.engine_id
+                        )
+                        .into());
+                    }
+                }
+                handshakes
+            }
             ZmqDialect::Vllm | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
                 TokenSpeedHandshakes::declared(&[])
             }
@@ -858,12 +890,23 @@ impl ZmqEngineClient {
     }
 
     /// The handshake `READY` response of the engine serving `dp_rank`, resolving TokenSpeed's
-    /// handshake rank table when running on TokenSpeed and matching by engine index otherwise.
+    /// handshake rank table when running on TokenSpeed and matching by engine index (or a unique
+    /// opaque peer declaring `dp_rank`) otherwise.
     pub fn ready_response_for_rank(&self, dp_rank: u32) -> Option<&EngineCoreReadyResponse> {
         let index = self.engine_index_of_rank(dp_rank)?;
         self.engines()
             .iter()
             .find(|engine| engine.engine_id.engine_index() == Some(index))
+            .or_else(|| {
+                if matches!(self.backend, ZmqBackend::TokenSpeed(_)) {
+                    return None;
+                }
+                let mut matches = self.engines().iter().filter(|engine| {
+                    engine.engine_id.engine_index().is_none()
+                        && engine.ready_response.data_parallel_rank == dp_rank
+                });
+                matches.next().filter(|_| matches.next().is_none())
+            })
             .map(|engine| &engine.ready_response)
     }
 
@@ -2054,21 +2097,50 @@ impl ZmqEngineClient {
     /// The load of the connected engine at index `dp_rank`, its prefill work rebased to now; `None`
     /// when no such engine has reported.
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        self.engines()
-            .iter()
-            .any(|engine| {
-                #[cfg(test)]
-                self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
-                engine.engine_id.engine_index() == Some(dp_rank)
-            })
+        self.has_engine(dp_rank)
             .then(|| self.relay_load(dp_rank))
             .flatten()
+    }
+
+    fn has_engine(&self, dp_rank: u32) -> bool {
+        self.engines().iter().any(|engine| {
+            #[cfg(test)]
+            self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
+            engine.engine_id.engine_index() == Some(dp_rank)
+        })
     }
 
     fn relay_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
         let (mut load, received_at) = self.observed_load(engine_index)?;
         load.rebase_prefill_work(received_at, std::time::Instant::now());
         Some(load)
+    }
+
+    /// Reported load of the engine at `dp_rank` (resolved through TokenSpeed's handshake rank table
+    /// on TokenSpeed) paired with its receipt time, sample age, and measurement instant, its
+    /// prefill work left as sampled for the reader to decay; `None` if unknown or cold.
+    pub fn rank_load_sample_by_rank(&self, dp_rank: u32) -> Option<RankLoadSample> {
+        let aging = if self.has_load_heartbeat() {
+            IdleAging::FromLastBatch
+        } else {
+            IdleAging::ZeroWhileIdle
+        };
+        let sample = match &self.backend {
+            ZmqBackend::TokenSpeed(client) => {
+                client.engine_load_sample(self.engine_index_of_rank(dp_rank)?, aging)
+            }
+            _ if !self.has_engine(dp_rank) => return None,
+            ZmqBackend::Vllm(client) => client.engine_load_sample(dp_rank, aging),
+            ZmqBackend::Sglang(client) => client.engine_load_sample(dp_rank, aging),
+            ZmqBackend::Trtllm(client) => client.engine_load_sample(dp_rank, aging),
+        }?;
+        Some(RankLoadSample {
+            snapshot: Self::snapshot_of(dp_rank, sample.load),
+            waiting_uncached_tokens: sample.load.num_waiting_uncached_tokens,
+            received_at: sample.received_at,
+            age: sample.age,
+            measured_at: sample.measured_at,
+        })
     }
 
     fn engine_index_of_rank(&self, dp_rank: u32) -> Option<u32> {
@@ -2102,10 +2174,7 @@ impl ZmqEngineClient {
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return Some(engine_index);
         };
-        (0..self.meta.tokenspeed.ranks.len()).find_map(|rank| {
-            let rank = u32::try_from(rank).ok()?;
-            (self.meta.tokenspeed.ranks.index_of(rank) == Some(engine_index)).then_some(rank)
-        })
+        self.meta.tokenspeed.ranks.rank_of_index(engine_index)
     }
 
     /// For a caller that holds the index of a connected engine; `None` until it has reported.
@@ -2117,6 +2186,25 @@ impl ZmqEngineClient {
             })
     }
 
+    fn snapshot_of(engine_index: u32, load: EngineLoad) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
+            num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
+            num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
+            token_usage: load.kv_cache_usage,
+            active_token_usage: load.active_kv_usage,
+            num_resident_tokens: load
+                .num_resident_tokens
+                .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+            num_waiting_uncached_tokens: load
+                .num_waiting_uncached_tokens
+                .map_or(0, |n| i32::try_from(n).unwrap_or(i32::MAX)),
+            estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: load.estimated_prefill_token_rate,
+            ..Default::default()
+        }
+    }
+
     /// The latest load engine `engine_index` reported, as a [`SchedulerLoadSnapshot`], and its
     /// receipt time; `None` before its first report.
     pub fn observed_load(
@@ -2124,27 +2212,7 @@ impl ZmqEngineClient {
         engine_index: u32,
     ) -> Option<(SchedulerLoadSnapshot, std::time::Instant)> {
         self.engine_load_observation(engine_index)
-            .map(|(load, received_at)| {
-                (
-                    SchedulerLoadSnapshot {
-                        dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
-                        num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
-                        num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
-                        token_usage: load.kv_cache_usage,
-                        active_token_usage: load.active_kv_usage,
-                        num_resident_tokens: load
-                            .num_resident_tokens
-                            .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
-                        num_waiting_uncached_tokens: load
-                            .num_waiting_uncached_tokens
-                            .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
-                        estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
-                        estimated_prefill_token_rate: load.estimated_prefill_token_rate,
-                        ..Default::default()
-                    },
-                    received_at,
-                )
-            })
+            .map(|(load, received_at)| (Self::snapshot_of(engine_index, load), received_at))
     }
 
     /// Keep the KV-transfer samples the engines report from now on, for [`Self::take_kv_transfer`]
@@ -3384,6 +3452,143 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn tokenspeed_connect_rejects_opaque_generation_identities() {
+        use engine_zmq_client::{
+            mock_engine::{connect_to_frontend, default_ready_response},
+            EngineId,
+        };
+
+        let explicit = || {
+            vec![
+                "add".to_string(),
+                "abort".to_string(),
+                "control".to_string(),
+            ]
+        };
+        for (specs, named) in [
+            (
+                vec![
+                    (EngineId::from_engine_index(4), 0_u32, Vec::new()),
+                    (EngineId::from(b"opaque-r1"), 1, Vec::new()),
+                ],
+                EngineId::from(b"opaque-r1"),
+            ),
+            (
+                vec![
+                    (EngineId::from_engine_index(1), 1_u32, Vec::new()),
+                    (EngineId::from(b"opaque-r0"), 0, Vec::new()),
+                ],
+                EngineId::from(b"opaque-r0"),
+            ),
+            (
+                vec![
+                    (EngineId::from(b"opaque-a"), 0_u32, Vec::new()),
+                    (EngineId::from(b"opaque-b"), 1, Vec::new()),
+                ],
+                EngineId::from(b"opaque-a"),
+            ),
+            (
+                vec![(EngineId::from(b"opaque-solo"), 0_u32, explicit())],
+                EngineId::from(b"opaque-solo"),
+            ),
+        ] {
+            let count = specs.len();
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let peers = futures::future::join_all(specs.into_iter().map(|(id, rank, kinds)| {
+                connect_to_frontend(
+                    &hs,
+                    id,
+                    EngineCoreReadyResponse {
+                        data_parallel_size: count as u64,
+                        data_parallel_rank: rank,
+                        request_types: kinds,
+                        ..default_ready_response()
+                    },
+                )
+            }));
+            tokio::pin!(peers);
+            let connect = ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                count,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            );
+            tokio::pin!(connect);
+            let result = tokio::select! {
+                result = &mut connect => result,
+                _ = &mut peers => connect.await,
+            };
+            let Err(err) = result else {
+                panic!("opaque TokenSpeed generation peer must be rejected at connect");
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("non-indexed ZMQ identity"), "{msg}");
+            assert!(
+                !msg.contains("unexpected startup handshake message"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&format!("{named:?}")),
+                "{named:?} not named: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tokenspeed_connect_accepts_and_dispatches_to_opaque_encode_only_peer() {
+        use engine_zmq_client::{
+            mock_engine::{connect_to_frontend, default_ready_response},
+            EngineId,
+        };
+
+        use crate::tokenspeed::tests::encode_proto;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ready = EngineCoreReadyResponse {
+            num_gpu_blocks: 0,
+            request_types: vec!["encode".to_string()],
+            ..default_ready_response()
+        };
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                1,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&hs, EngineId::from(b"opaque-enc"), ready),
+        );
+        let client = client.expect("opaque encode-only TokenSpeed peer connects");
+        let (mut engine_in, _engine_out) = engine.expect("mock encode peer").split();
+
+        let rendezvous = EncodeRendezvous {
+            bootstrap_host: "127.0.0.1".to_string(),
+            bootstrap_port: 9000,
+        };
+        client
+            .encode_tokenspeed(encode_proto(41), &rendezvous)
+            .await
+            .expect("encode dispatches to opaque peer");
+        let frames = engine_in.recv_frames().await.expect("encode frame arrives");
+        assert_eq!(
+            TokenSpeedRequestType::from_frame(frames[0].as_ref()),
+            Some(TokenSpeedRequestType::Encode)
+        );
+    }
+
     #[test]
     fn each_dialect_names_the_cache_partition_fields_it_forwards() {
         for (runtime, fields) in [
@@ -3590,6 +3795,16 @@ mod tests {
                 let (_, received_at) = client.engine_load_observation(index).unwrap();
                 assert_eq!(by_rank.loads[pin].sampled_at, Some(received_at));
             }
+            let sample = client.rank_load_sample_by_rank(0).expect("reported rank 0");
+            assert_eq!(
+                (
+                    sample.snapshot.dp_rank,
+                    sample.snapshot.num_running_reqs,
+                    Some(sample.received_at)
+                ),
+                (0, running_of(count - 1), by_rank.loads[0].sampled_at)
+            );
+            assert!(client.rank_load_sample_by_rank(count).is_none());
             compared_by_both_reads.push((count, compared()));
 
             let last = *listed.last().unwrap();
@@ -4931,7 +5146,18 @@ mod tests {
 
         let loads = client.get_loads();
         assert_eq!(loads.loads.len(), 1);
-        for snapshot in [&loads.loads[0], &client.rank_load(0).expect("rank 0 load")] {
+        client.meta.engines_compared.store(0, Ordering::Relaxed);
+        let sample = client
+            .rank_load_sample_by_rank(0)
+            .expect("rank 0 load sample");
+        assert_eq!(client.meta.engines_compared.load(Ordering::Relaxed), 1);
+        assert_eq!(sample.age, Duration::ZERO);
+        assert_eq!(sample.waiting_uncached_tokens, None);
+        for snapshot in [
+            &loads.loads[0],
+            &sample.snapshot,
+            &client.rank_load(0).expect("rank 0 load"),
+        ] {
             assert_eq!(
                 (snapshot.num_running_reqs, snapshot.num_waiting_reqs),
                 (0, 0)

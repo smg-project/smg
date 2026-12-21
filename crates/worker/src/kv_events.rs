@@ -15,7 +15,7 @@ pub mod stats;
 mod subscription;
 
 #[cfg(feature = "runtime")]
-pub use collector::{KvEventCollector, KvEventHost, KvEventOpen};
+pub use collector::{KvEventCollector, KvEventHost, KvEventOpen, MemberEnroll};
 #[cfg(feature = "runtime")]
 pub use stats::{
     kv_stream_error_slot, KvBatchDisposition, KvEventTotals, KvGapOutcome, KV_RESYNC_REASONS,

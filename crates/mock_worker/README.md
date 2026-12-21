@@ -285,7 +285,13 @@ mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
 and gRPC workers, which bind and are dialed, each rank dials the frontend's
 handshake address, registers, takes `EngineCoreRequest`s and pushes
 `EngineCoreOutputs` with the engine's load as `scheduler_stats`; the admin API
-sees it as worker `zmq:<index>`. `--zmq-step-ms <ms>` has the ranks send an
+sees it as worker `zmq:<index>`. In its handshake ready response, each rank
+states its own engine limits (`max_model_len` from `--context-length`,
+`max_num_seqs` from `--max-running`, `block_size` from `--block-size`,
+`max_num_batched_tokens` from `--max-batched-tokens`, `kv_cache_size_tokens`
+from `--kv-tokens`/`--kv-blocks` after `--worker-kv-tokens`, and
+`num_gpu_blocks` from the engine's block pool, or `0` when KV capacity is `0`),
+in both canned and realistic modes. `--zmq-step-ms <ms>` has the ranks send an
 engine's steps: one message per period carrying the next token of every
 running request (a request that produced faster than the period waits its
 turn, one output per step), instead of one message per token;
@@ -355,7 +361,13 @@ experiments against it transfer to engines:
   tokens `T` of the pass, decode `max(1, 5.74 + 54.01·u − 25.74·u²)` ms over
   the KV utilisation `u` of the decoding requests; a pass lasts prefill plus
   decode (plus any restore from the shared KV tier, below), and the first
-  token of a prefill adds no decode time.
+  token of a prefill adds no decode time. Within a busy period each pass ends
+  at an absolute monotonic deadline advanced by its modelled duration, so the
+  time the mock spends stepping, delivering and waking does not add to the
+  model. The deadline restarts from the clock after idle periods, pauses,
+  cold-shape holds, or a lag past 50 ms (or past one pass after stepping)
+  without catching up, and any pass already at or past its deadline yields to
+  the runtime instead of sleeping.
   `--timing linear` is the simpler model: prefill at `--prefill-tps` tokens/s,
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less
@@ -1353,11 +1365,19 @@ The `calibrate` binary (`cargo run --release -p mock-worker --bin calibrate`)
 measures an OpenAI-compatible streaming endpoint and writes a calibration JSON
 that `mock-worker --engine realistic --timing fit:<path>` loads. For each
 length in `--lengths`, it sends `--repeats` sequential streaming requests with
-unique prompts (no prefix hit) and `max_tokens: 1`, recording the endpoint's
-reported uncached prompt tokens (`prompt_tokens - cached_tokens` from `usage`,
-falling back to the requested length with a stderr note when a stream carries no
-`usage`) and median TTFT into `prefill_table_ms`, together with the default
-decode polynomial (and `--kv-capacity-tokens` when given).
+unique prompts (no prefix hit) and `max_tokens` set from `--answer-tokens`
+(default `8`), recording the endpoint's reported uncached prompt tokens
+(`prompt_tokens - cached_tokens` from `usage`, falling back to the requested
+length with a stderr note when a stream carries no `usage`) and median TTFT into
+`prefill_table_ms`, together with `prefill_answer_tokens`, the default decode
+polynomial (and `--kv-capacity-tokens` when given). Asking for several
+output tokens instead of one avoids measuring the slower first-token path some
+engines take on single-token requests, while still timing only the first token
+and draining each stream before starting the next. `--answer-tokens` accepts
+any positive integer (for example `1` to reproduce single-token probing) and
+refuses `0`. For a model whose first generated token is hidden (for example a
+reasoning parser dropping an opening `<think>`), pass `--answer-tokens 1` or
+`--chat-template-kwargs '{"enable_thinking":false}'`.
 
 ```bash
 target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \

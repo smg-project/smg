@@ -81,8 +81,7 @@ fn room_with(
     workers: Arc<[Arc<dyn Worker>]>,
     queued: &[(usize, i32)],
 ) -> (Room, Instant) {
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
+    let mut admitted = Admitted::new(1);
     admitted.admit("batch", (i32::MIN, -1), rules, hold, [0]);
     let load_limits = admitted.load_limits(0, MODEL).expect("the admission is on");
     let ids = workers.iter().map(|worker| worker_id(&**worker)).collect();
@@ -191,8 +190,12 @@ fn a_panicking_dispatch_completes_its_transfer_and_keeps_the_crossing() {
         ..Target::default()
     };
     tally.dispatched(&lease, &target, Side::Single, 0, || true);
-    room.admitted
-        .sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (of(10), None));
+    room.admitted.sent_booked(
+        (0, Key::Seed(1)),
+        (FIRST, false),
+        (room.ids[0], 0),
+        (of(10), None),
+    );
     let word = member.load.over.load(SeqCst);
     assert_ne!(word & over_bit(0, 0), 0, "ten tokens of ten stands");
     assert_ne!(word & over_bit(1, 0), 0, "live limit reads as full");
@@ -244,25 +247,60 @@ fn a_first_live_read_panic_in_judged_marks_the_worker_full() {
 }
 
 #[test]
-fn a_load_read_that_panics_during_a_restate_publishes_clear_and_report_expiry() {
+fn a_load_read_that_panics_during_a_restate_publishes_clear_and_signal_expiry() {
+    use smg_worker::worker::NamedValue;
+
+    use crate::load::signals::SignalColumn;
+
     let entry = BandTerms {
-        bands: (-10, -1),
-        reserved_share: 0.2,
+        bands: (-100, -11),
+        limit_percent: 80,
         ..BandTerms::default()
     };
     let hold = Hold {
         entries: BandEntries::of([entry]),
         ..COUNT_ONLY
     };
-    let rules = vec![queued_and_sent(10.0), live(1, 100.0)];
-    let (room, member, start) = single(hold, rules, 9);
+    let room = room_holding(
+        hold,
+        |admitted| {
+            let held =
+                SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+            admitted.name_signals(std::slice::from_ref(&held));
+            let rule0 = LoadLimitRule {
+                signals: [(held, 1.0)].into_iter().collect(),
+                ..queued_and_sent(10.0)
+            };
+            vec![rule0, live(1, 100.0)]
+        },
+        1,
+    );
+    let snapshot = |queued: i32, at: Instant| {
+        let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+        LoadSnapshot::from_loads_for_test(
+            once((room.workers[0].url().to_owned(), report)).collect(),
+        )
+    };
+    let start = Instant::now();
+    room.staffed(&snapshot(9, start), start);
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("a load limit counts the worker");
     assert!(room.pick(1, 0, Part::default()));
     let both = over_bit(0, 0) | over_bit(0, 1);
     assert_eq!(member.load.over.load(SeqCst) & both, both);
     let armed = Arc::new(AtomicBool::new(true));
     let _hook = panic_load_while(&armed);
     let report_at = start + Duration::from_secs(1);
-    let loads = room.loads(&[(0, 4)], report_at);
+    let loads = snapshot(4, report_at);
     room.admitted.reported(&loads, &room.clock, report_at);
     room.admitted.unbook(Key::Seed(1), FIRST);
     assert_eq!(
@@ -273,7 +311,7 @@ fn a_load_read_that_panics_during_a_restate_publishes_clear_and_report_expiry() 
     assert_ne!(member.load.over.load(SeqCst) & over_bit(1, 0), 0);
     assert_eq!(member.load.restating.load(SeqCst) & 1, 0);
     assert!(!room.load_limits.open_at(0) && !room.load_limits.open_at(1));
-    // Report expiry was published despite the load panic: after MAX_AGE, refresh expires it.
+    // Signal expiry was published despite the load panic: after MAX_AGE, refresh expires it.
     let expired_at = report_at + MAX_AGE + Duration::from_secs(1);
     let _ = room.admitted.refresh(&room.clock, expired_at);
     let mut told = Vec::new();
@@ -282,11 +320,11 @@ fn a_load_read_that_panics_during_a_restate_publishes_clear_and_report_expiry() 
     assert_eq!(
         told[0],
         (0.0, 0.0, 0),
-        "expired report uncounts rule 0 on refresh"
+        "expired signal uncounts rule 0 on refresh"
     );
     armed.store(false, SeqCst);
     let heal_at = expired_at + Duration::from_secs(1);
-    let loads = room.loads(&[(0, 6)], heal_at);
+    let loads = snapshot(6, heal_at);
     room.admitted.reported(&loads, &room.clock, heal_at);
     assert_eq!(member.load.over.load(SeqCst), 0);
     assert!(room.load_limits.open_at(0) && room.load_limits.open_at(1));
@@ -712,8 +750,7 @@ fn a_worker_shared_by_two_admissions_warns_once_per_failed_scrape_and_resets_on_
     let redacted = w.redacted_url().to_owned();
     let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
     let ids = vec![worker_id(&*w)];
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
+    let mut admitted = Admitted::new(2);
     admitted.admit(
         "alpha",
         (i32::MIN, -1),
@@ -781,8 +818,7 @@ fn a_partial_healthy_scrape_across_shared_admissions_does_not_reset_the_warning(
     let w = ready_worker("http://user:secret@10.0.0.1:8000/v1?token=topsecret", MODEL);
     let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
     let ids = vec![worker_id(&*w)];
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
+    let mut admitted = Admitted::new(2);
     admitted.admit(
         "alpha",
         (i32::MIN, -1),

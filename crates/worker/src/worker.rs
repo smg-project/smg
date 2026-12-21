@@ -23,7 +23,16 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(feature = "axum")]
 use serde_json::json;
 
-use super::{identity::endpoint::Endpoint, model_card::ModelCard, value_bounds};
+use super::{
+    identity::endpoint::Endpoint,
+    model_card::ModelCard,
+    settings::{
+        DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+        DEFAULT_HEALTH_CHECK_TIMEOUT_SECS, DEFAULT_HEALTH_FAILURE_THRESHOLD,
+        DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+    },
+    value_bounds,
+};
 
 pub const DEFAULT_WORKER_PRIORITY: u32 = 50;
 pub const DEFAULT_WORKER_COST: f32 = 1.0;
@@ -434,19 +443,19 @@ fn default_cost() -> f32 {
 }
 
 fn default_health_check_timeout() -> u64 {
-    30
+    DEFAULT_HEALTH_CHECK_TIMEOUT_SECS
 }
 
 fn default_health_check_interval() -> u64 {
-    60
+    DEFAULT_HEALTH_CHECK_INTERVAL_SECS
 }
 
 fn default_health_success_threshold() -> u32 {
-    2
+    DEFAULT_HEALTH_SUCCESS_THRESHOLD
 }
 
 fn default_health_failure_threshold() -> u32 {
-    3
+    DEFAULT_HEALTH_FAILURE_THRESHOLD
 }
 
 fn default_max_connection_attempts() -> u32 {
@@ -454,13 +463,13 @@ fn default_max_connection_attempts() -> u32 {
 }
 
 fn default_drain_settle_secs() -> u64 {
-    5
+    DEFAULT_DRAIN_SETTLE_SECS
 }
 
 /// Health check configuration shared across protocol and runtime layers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HealthCheckConfig {
-    /// Health check timeout in seconds (default: 30).
+    /// Health check timeout in seconds (default: 5).
     #[serde(default = "default_health_check_timeout")]
     pub timeout_secs: u64,
 
@@ -488,16 +497,21 @@ pub struct HealthCheckConfig {
     pub drain_settle_secs: u64,
 }
 
+impl HealthCheckConfig {
+    /// Default health check settings shared by the gateway and Grand Central.
+    pub const DEFAULT: Self = Self {
+        timeout_secs: DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+        check_interval_secs: DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+        success_threshold: DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+        failure_threshold: DEFAULT_HEALTH_FAILURE_THRESHOLD,
+        disable_health_check: false,
+        drain_settle_secs: DEFAULT_DRAIN_SETTLE_SECS,
+    };
+}
+
 impl Default for HealthCheckConfig {
     fn default() -> Self {
-        Self {
-            timeout_secs: default_health_check_timeout(),
-            check_interval_secs: default_health_check_interval(),
-            success_threshold: default_health_success_threshold(),
-            failure_threshold: default_health_failure_threshold(),
-            disable_health_check: false,
-            drain_settle_secs: default_drain_settle_secs(),
-        }
+        Self::DEFAULT
     }
 }
 
@@ -542,12 +556,23 @@ impl WorkerModels {
         }
     }
 
-    /// Find a model by ID (checks aliases via `ModelCard::matches`).
+    /// Find a model by ID, preferring an exact canonical ID match over aliases.
     pub fn find(&self, id: &str) -> Option<&ModelCard> {
         match self {
             Self::Wildcard => None,
             Self::Single(card) => card.matches(id).then_some(card.as_ref()),
-            Self::Multi(cards) => cards.iter().find(|m| m.matches(id)),
+            Self::Multi(cards) => {
+                let mut alias_match = None;
+                for card in cards {
+                    if card.id == id {
+                        return Some(card);
+                    }
+                    if alias_match.is_none() && card.aliases.iter().any(|a| a == id) {
+                        alias_match = Some(card);
+                    }
+                }
+                alias_match
+            }
         }
     }
 
@@ -2141,6 +2166,13 @@ pub trait LoadRecord {
     fn dp_rank_count(&self) -> Option<u32> {
         None
     }
+
+    /// Bitmask of managed global DP ranks (`0 <= r < 64`) of the sender when
+    /// the record states it (`dp_rank_mask`), or `None` when the sender predates
+    /// the field or manages any rank past 63.
+    fn managed_rank_mask(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2927,6 +2959,22 @@ mod health_check_drain_settle_tests {
         }"#;
         let cfg: HealthCheckConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.drain_settle_secs, 5);
+    }
+
+    #[test]
+    fn test_health_check_config_defaults_and_empty_json_use_shared_timeout() {
+        let expected = HealthCheckConfig {
+            timeout_secs: 5,
+            check_interval_secs: 60,
+            success_threshold: 2,
+            failure_threshold: 3,
+            disable_health_check: false,
+            drain_settle_secs: 5,
+        };
+        assert_eq!(HealthCheckConfig::DEFAULT, expected);
+        assert_eq!(HealthCheckConfig::default(), expected);
+        let from_empty: HealthCheckConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, expected);
     }
 }
 
