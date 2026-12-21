@@ -7,7 +7,7 @@
 //! - Freeing a slot starts its members' stream; ended tasks restart on join.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{fence, AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock, Weak,
@@ -171,6 +171,8 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// task holding the lock at that try reads it set and opens no stream.
     stopped: Arc<AtomicBool>,
     avail_lock: Arc<parking_lot::Mutex<()>>,
+    /// Per-worker lifecycle generation keyed by object address for stale deferred retirements.
+    worker_generations: Arc<parking_lot::Mutex<WorkerGenerations>>,
     /// Says each place the sink has let go: its model, and a mark. A task
     /// whose open the host answered `LoadsOnly` listens, and the one that
     /// sets the mark of a place of its model asks the host again.
@@ -275,12 +277,69 @@ enum Settled {
     Leaving(watch::Receiver<()>),
 }
 
+const PRUNE_MIN: usize = 64;
+type WorkerGenEntry = (Weak<dyn Worker>, Box<str>, u64);
+
+#[derive(Default)]
+struct WorkerGenerations {
+    next: u64,
+    by_addr: HashMap<usize, WorkerGenEntry>,
+    prune_at: usize,
+}
+
+impl WorkerGenerations {
+    fn addr(ptr: *const dyn Worker) -> usize {
+        ptr.cast::<()>().addr()
+    }
+
+    fn current(&self, w: &Arc<dyn Worker>) -> u64 {
+        self.by_addr
+            .get(&Self::addr(Arc::as_ptr(w)))
+            .filter(|(wk, _, _)| wk.strong_count() > 0)
+            .map_or(0, |(_, _, seq)| *seq)
+    }
+
+    fn snapshot(&self, workers: &[Arc<dyn Worker>]) -> Vec<u64> {
+        workers.iter().map(|w| self.current(w)).collect()
+    }
+
+    fn advance(&mut self, w: &Arc<dyn Worker>) -> u64 {
+        let addr = Self::addr(Arc::as_ptr(w));
+        self.next = self.next.wrapping_add(1).max(1);
+        if !self.by_addr.contains_key(&addr) && self.by_addr.len() >= self.prune_at.max(PRUNE_MIN) {
+            self.retain(|_, _| true);
+        }
+        let val = (Arc::downgrade(w), w.url().into(), self.next);
+        self.by_addr.insert(addr, val);
+        self.next
+    }
+
+    fn remove(&mut self, worker: &Weak<dyn Worker>) {
+        self.by_addr.remove(&Self::addr(worker.as_ptr()));
+    }
+
+    fn remove_url(&mut self, url: &str, held: Option<&Arc<dyn Worker>>) {
+        let held = held.map(|w| Self::addr(Arc::as_ptr(w)));
+        self.retain(|addr, u| u != url || held == Some(addr));
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(usize, &str) -> bool) {
+        self.by_addr
+            .retain(|&a, (w, u, _)| w.strong_count() > 0 && keep(a, u));
+        self.prune_at = self.by_addr.len().saturating_mul(2).max(PRUNE_MIN);
+    }
+}
+
 fn retire_if_unjoined(
     handles: &mut Slots<Slot>,
     registry: &OnceLock<Weak<dyn WorkerLookup>>,
+    gens: Option<(&parking_lot::Mutex<WorkerGenerations>, &[u64])>,
     workers: &[Arc<dyn Worker>],
 ) {
-    for worker in workers {
+    for (idx, worker) in workers.iter().enumerate() {
+        if gens.is_some_and(|(gs, exp)| exp.get(idx).copied() != Some(gs.lock().current(worker))) {
+            continue;
+        }
         let held = registry.get().is_none_or(|reg| {
             reg.upgrade()
                 .and_then(|reg| reg.get_by_url(worker.url()))
@@ -318,13 +377,21 @@ struct RetireOnDrop<'a, H: KvEventHost> {
     collector: &'a KvEventCollector<H>,
     runtime: Option<Handle>,
     worker: Option<&'a Arc<dyn Worker>>,
+    generation: u64,
+}
+
+impl<H: KvEventHost> RetireOnDrop<'_, H> {
+    fn advance(&mut self, worker: &Arc<dyn Worker>) {
+        self.generation = self.collector.worker_generations.lock().advance(worker);
+    }
 }
 
 impl<H: KvEventHost> Drop for RetireOnDrop<'_, H> {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
+            let (rt, w) = (self.runtime.as_ref(), std::slice::from_ref(worker));
             self.collector
-                .retire_if_unjoined_or_defer(self.runtime.as_ref(), std::slice::from_ref(worker));
+                .retire_if_unjoined_or_defer(rt, w, Some(&[self.generation]));
         }
     }
 }
@@ -343,6 +410,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             worker_registry: Arc::new(OnceLock::new()),
             stopped: Arc::default(),
             avail_lock: Arc::default(),
+            worker_generations: Arc::default(),
             freed_places: broadcast::channel(FREED_PLACES_KEPT).0,
             runtime,
             #[cfg(test)]
@@ -359,33 +427,47 @@ impl<H: KvEventHost> KvEventCollector<H> {
         if let Some(handle) = &runtime {
             let _ = self.runtime.set(handle.clone());
         }
+        let generation = worker.map_or(0, |w| self.worker_generations.lock().current(w));
         RetireOnDrop {
             collector: self,
             runtime: runtime.or_else(|| self.runtime.get().cloned()),
             worker,
+            generation,
         }
     }
 
-    fn retire_if_unjoined_or_defer(&self, runtime: Option<&Handle>, workers: &[Arc<dyn Worker>]) {
+    fn retire_if_unjoined_or_defer(
+        &self,
+        runtime: Option<&Handle>,
+        workers: &[Arc<dyn Worker>],
+        expected: Option<&[u64]>,
+    ) {
         if workers.is_empty() {
             return;
         }
         if let Ok(mut handles) = self.worker_handles.try_lock() {
-            retire_if_unjoined(&mut handles, &self.worker_registry, workers);
+            let guard = expected.map(|exp| (&*self.worker_generations, exp));
+            retire_if_unjoined(&mut handles, &self.worker_registry, guard, workers);
         } else if let Some(handle) = Handle::try_current()
             .ok()
             .or_else(|| runtime.or_else(|| self.runtime.get()).cloned())
         {
-            let (slots, registry, workers) = (
+            let snapshot = expected.map_or_else(
+                || self.worker_generations.lock().snapshot(workers),
+                <[u64]>::to_vec,
+            );
+            let (slots, registry, gens, workers) = (
                 Arc::clone(&self.worker_handles),
                 Arc::clone(&self.worker_registry),
+                Arc::clone(&self.worker_generations),
                 workers.to_vec(),
             );
             #[cfg(test)]
             let done = Arc::clone(&self.deferred_retires);
             handle.spawn(async move {
                 let mut handles = slots.lock().await;
-                retire_if_unjoined(&mut handles, &registry, &workers);
+                let guard = Some((&*gens, snapshot.as_slice()));
+                retire_if_unjoined(&mut handles, &registry, guard, &workers);
                 drop(handles);
                 #[cfg(test)]
                 done.send_modify(|n| *n += 1);
@@ -514,6 +596,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 retire_if_unjoined(
                     &mut handles,
                     &self.worker_registry,
+                    None,
                     std::slice::from_ref(worker),
                 );
                 return;
@@ -525,6 +608,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             if let Some((_, mut done)) = handles.leaving.get(&url).cloned() {
                 if done.has_changed().is_ok() {
+                    retire_on_drop.advance(worker);
                     drop(handles);
                     let _ = done.changed().await;
                     continue;
@@ -538,7 +622,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
             // Another object took the URL or this object switched stream kind; leave and rejoin.
             if let Some(old) = filed.as_ref().filter(|_| !again) {
                 let same = handles.holds(old, worker);
+                retire_on_drop.advance(worker);
                 let left = handles.leave(old, &url).map(|m| (url.as_str(), m));
+                if let Some((_, m)) = left.as_ref().filter(|_| !same) {
+                    self.worker_generations.lock().remove(&m.worker);
+                }
                 let left = Self::settle(&mut handles, &self.start(), old, left, None);
                 drop(handles);
                 if same {
@@ -563,6 +651,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         if let Some(hook) = self.after_done_open.lock().take() {
                             hook();
                         }
+                        retire_on_drop.advance(worker);
                         let mut done = sub.done.clone();
                         drop(handles);
                         let _ = done.changed().await;
@@ -571,6 +660,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     None => match (&mut sub.handle).now_or_never() {
                         Some(result) => (None, Some(result)),
                         None => {
+                            retire_on_drop.advance(worker);
                             drop(handles);
                             tokio::task::yield_now().await;
                             continue;
@@ -578,12 +668,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     },
                 },
                 Some(Slot::Removing(held)) if held.done.has_changed().is_ok() => {
+                    retire_on_drop.advance(worker);
                     let mut done = held.done.clone();
                     drop(handles);
                     let _ = done.changed().await;
                     continue;
                 }
                 Some(Slot::Removing(held)) => {
+                    retire_on_drop.advance(worker);
                     let id = held.id;
                     Self::lift_reservation(&mut handles, &self.start(), &key, id);
                     continue;
@@ -592,6 +684,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             };
             if !again {
                 handles.join(&key, worker, model_id, kind);
+                retire_on_drop.advance(worker);
                 Self::cancel_forget(&mut handles, &url);
                 // Ahead of the first record a running stream brings the worker.
                 if self.load_sink.get().and_then(Weak::upgrade).is_some() {
@@ -1258,10 +1351,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
     pub async fn on_worker_removed(&self, worker_url: &str) {
         let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
+            let held = self.held_under(worker_url);
+            self.worker_generations
+                .lock()
+                .remove_url(worker_url, held.as_ref());
             let Some(key) = handles.key_of(worker_url).map(str::to_owned) else {
                 return;
             };
-            let held = self.held_under(worker_url);
             if held.is_some_and(|held| handles.holds(&key, &held)) {
                 debug!(worker_url = %Endpoint::redacted_str(worker_url), "KV event stream left to the worker the registry holds under the URL");
                 return;
@@ -1301,6 +1397,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 return;
             }
             let left = handles.leave(&key, url).map(|m| (url, m));
+            if let Some((_, m)) = &left {
+                self.worker_generations.lock().remove(&m.worker);
+            }
             let w = Some(Arc::downgrade(worker));
             let settled = Self::settle(&mut handles, &self.start(), &key, left, w);
             let pending = queue_forget(&mut handles, worker);
@@ -1335,6 +1434,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 return;
             };
             let key = key.to_owned();
+            self.worker_generations.lock().advance(worker);
             let left = handles.leave(&key, url).map(|m| (url, m));
             let w = Some(Arc::downgrade(worker));
             let settled = Self::settle(&mut handles, &self.start(), &key, left, w);
@@ -1387,6 +1487,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 .filter(|k| handles.holds_kind(k, worker, kind))
                 .map(str::to_owned)
                 .map(|key| {
+                    self.worker_generations.lock().advance(worker);
                     (
                         key.clone(),
                         Self::settle(&mut handles, &start, &key, None, None),
@@ -1408,15 +1509,21 @@ impl<H: KvEventHost> KvEventCollector<H> {
     }
 
     /// Retire inherited engine-reported stalls for registered workers that have not joined a
-    /// stream slot, deferring under the slot lock if it is contended.
+    /// stream slot, deferring under the slot lock if it is contended. One filed under no slot also
+    /// loses its pushed-load mark, and each stream still draining that served its URL clears both
+    /// again at its exit, unless the worker joins a slot first.
     pub fn retire_unstarted_stalls(&self, workers: &[Arc<dyn Worker>]) {
-        self.retire_if_unjoined_or_defer(self.runtime.get(), workers);
+        self.retire_if_unjoined_or_defer(self.runtime.get(), workers, None);
     }
 
     /// Retire inherited engine-reported stalls for registered unjoined workers under the slot lock.
+    /// One filed under no slot also loses its pushed-load mark, and each stream still draining
+    /// that served its URL clears both again at its exit, unless the worker joins a slot first.
     pub async fn retire_unstarted_stalls_async(&self, workers: &[Arc<dyn Worker>]) {
+        let exp = self.worker_generations.lock().snapshot(workers);
         let mut handles = self.worker_handles.lock().await;
-        retire_if_unjoined(&mut handles, &self.worker_registry, workers);
+        let guard = Some((&*self.worker_generations, exp.as_slice()));
+        retire_if_unjoined(&mut handles, &self.worker_registry, guard, workers);
     }
 
     fn begin_removal(
@@ -1513,6 +1620,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let (subscriptions, leaving) = {
             let mut handles = self.worker_handles.lock().await;
             self.stopped.store(true, Ordering::Relaxed);
+            self.worker_generations.lock().retain(|_, _| true);
             let mut active = Vec::new();
             let mut leaving: Vec<_> = handles.leaving.drain().map(|(_, (_, done))| done).collect();
             for (key, slot) in handles.drain() {
@@ -5061,5 +5169,82 @@ mod tests {
             assert!(!rt_state.engine_stalled());
             collector.stop().await;
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_generations_cleans_up_departed_and_prunes_dropped_workers() {
+        let url = "grpc://gen-cleanup.invalid:9000";
+        let host = Arc::new(RecordingHost::default());
+        let collector = Arc::new(KvEventCollector::new(host));
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+
+        let w1 = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&w1)).expect("registered w1");
+        collector
+            .on_worker_added(&w1, SubscriptionKind::Events)
+            .await;
+        assert_eq!(collector.worker_generations.lock().by_addr.len(), 1);
+        assert!(collector.worker_generations.lock().current(&w1) > 0);
+
+        let w2 = unconnected_grpc_worker_at(url);
+        registry.register_or_replace(Arc::clone(&w2));
+        collector
+            .on_worker_added(&w2, SubscriptionKind::Events)
+            .await;
+        assert_eq!(collector.worker_generations.lock().by_addr.len(), 1);
+        assert_eq!(collector.worker_generations.lock().current(&w1), 0);
+        let w2_gen = collector.worker_generations.lock().current(&w2);
+        assert!(w2_gen > 0);
+
+        collector.on_worker_removed(url).await;
+        assert_eq!(collector.worker_generations.lock().current(&w2), w2_gen);
+
+        let w3 = unconnected_grpc_worker_at(url);
+        registry.register_or_replace(Arc::clone(&w3));
+        collector.on_worker_added_without_stream(&w3).await;
+        assert_eq!(collector.worker_generations.lock().by_addr.len(), 0);
+        assert_eq!(collector.worker_generations.lock().current(&w2), 0);
+
+        collector
+            .on_worker_added(&w3, SubscriptionKind::Events)
+            .await;
+        collector.stop_worker_stream(&w3).await;
+        registry.remove_by_url(url);
+        collector.on_worker_removed(url).await;
+        assert_eq!(
+            collector.worker_generations.lock().by_addr.len(),
+            0,
+            "on_worker_removed removes departed worker even after stop_worker_stream"
+        );
+
+        let w4 = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&w4)).expect("registered w4");
+        collector
+            .on_worker_added(&w4, SubscriptionKind::Events)
+            .await;
+        assert_eq!(collector.worker_generations.lock().by_addr.len(), 1);
+        registry.remove_by_url(url);
+        collector.on_worker_removed(url).await;
+        assert_eq!(
+            collector.worker_generations.lock().by_addr.len(),
+            0,
+            "on_worker_removed removes active departed worker even while Arc is held"
+        );
+        collector.stop().await;
+
+        let mut gens = WorkerGenerations::default();
+        let keeper = unconnected_grpc_worker_at("grpc://gen-keeper.invalid:9000");
+        let keeper_gen = gens.advance(&keeper);
+        for i in 0..(PRUNE_MIN + 16) {
+            let tmp = unconnected_grpc_worker_at(&format!("grpc://gen-tmp-{i}.invalid:9000"));
+            gens.advance(&tmp);
+        }
+        assert!(
+            gens.by_addr.len() < PRUNE_MIN,
+            "dropped workers must be pruned automatically; len={}",
+            gens.by_addr.len()
+        );
+        assert_eq!(gens.current(&keeper), keeper_gen);
     }
 }
