@@ -1,10 +1,10 @@
 //! Hosts and gateways share the rules in [`KeySources::derive`]; a client key serves ring placement
 //! alone, only when there is no session key.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
-    document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
+    document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, ViewSpec, KEY_BYTES},
     engine::view::{fingerprint, Identity},
     names::intern,
     policies::consistent_hashing::LentRing,
@@ -26,7 +26,7 @@ fn is_issued(name: &str) -> bool {
 
 pub(crate) const ISSUED_BYTES: usize = 32;
 
-/// All bindings use `view.routing_key` when present, otherwise their sessions rule's headers.
+/// All bindings derive keys from `view.routing_key`.
 /// Client sources never supply session keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeySources {
@@ -176,33 +176,24 @@ impl<'a, F: Fn(&str) -> Option<&'a [u8]>> SourceRead<'a> for F {
 pub(crate) struct BindingSources<'a> {
     document: &'a PolicySpec,
     by_view: [Option<Option<KeySources>>; 2],
-    by_rule: BTreeMap<&'a str, Option<KeySources>>,
 }
 
 impl<'a> BindingSources<'a> {
     pub(crate) fn of(document: &'a PolicySpec) -> Self {
-        let (by_view, by_rule) = ([None, None], BTreeMap::new());
         Self {
             document,
-            by_view,
-            by_rule,
+            by_view: [None, None],
         }
     }
 
     pub(crate) fn of_binding(&mut self, binding: &'a BindingSpec) -> Option<KeySources> {
         let document = self.document;
-        let built = || KeySources::of_binding(binding, document);
-        if document.view.routing_key.is_some() {
-            let rule = document.sessions_of(binding);
-            let issues = rule.is_some_and(|rule| rule.issue_session_id);
-            return self.by_view[usize::from(issues)]
-                .get_or_insert_with(built)
-                .clone();
-        }
-        let rule = binding.sessions.as_ref()?;
-        self.by_rule
-            .entry(rule.as_str())
-            .or_insert_with(built)
+        document.view.routing_key.as_ref()?;
+        let issues = document
+            .sessions_of(binding)
+            .is_some_and(|rule| rule.issue_session_id);
+        self.by_view[usize::from(issues)]
+            .get_or_insert_with(|| KeySources::of_binding(binding, document))
             .clone()
     }
 }
@@ -220,13 +211,11 @@ impl KeySources {
     }
 
     pub(crate) fn of_binding(binding: &BindingSpec, document: &PolicySpec) -> Option<Self> {
-        let (rule, view) = (document.sessions_of(binding), &document.view);
-        let sources = match (&view.routing_key, rule) {
-            (Some(block), _) => Self::of_block(block, view),
-            (None, Some(rule)) if !rule.sticky_header.is_empty() => Self::of_rule(rule),
-            _ => return None,
-        };
-        let issues = rule.is_some_and(|rule| rule.issue_session_id);
+        let block = document.view.routing_key.as_ref()?;
+        let sources = Self::of_block(block, &document.view);
+        let issues = document
+            .sessions_of(binding)
+            .is_some_and(|rule| rule.issue_session_id);
         Some(if issues { sources.issuing() } else { sources })
     }
 
@@ -292,30 +281,6 @@ impl KeySources {
             strip_lineage: block.strip_lineage,
             target: target.map(Arc::from),
             target_kept: target.map(KeptName::of).unwrap_or_default(),
-        }
-    }
-
-    fn of_rule(rule: &SessionsSpec) -> Self {
-        let named = if rule.headers.is_empty() {
-            std::slice::from_ref(&rule.sticky_header)
-        } else {
-            rule.headers.as_slice()
-        };
-        let sources = named
-            .iter()
-            .map(|name| Source {
-                header: Some(intern(name)),
-                kept: KeptName::of(name),
-                max_bytes: bytes(KEY_BYTES),
-                plain: true,
-                client: false,
-            })
-            .collect();
-        Self {
-            sources,
-            strip_lineage: false,
-            target: None,
-            target_kept: KeptName::default(),
         }
     }
 

@@ -348,11 +348,11 @@ fn shadowed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     register_pd_workers(&registry, MODEL, 2);
     let stage = round_robin_pd_stage(Arc::clone(&registry));
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"first":{"pick":"round-robin"},
                     "second":{"pick":"round-robin"},
                     "twin":{"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk","inflight_cap":65535}},
+        "sessions":{"sticky":{"inflight_cap":65535}},
         "bindings":[{"match":{"model":"*"},
             "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
             "sessions":"sticky",
@@ -531,11 +531,11 @@ fn ringed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let rule = r#""sessions":"sticky""#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{{"headers":["x-talk"]}},
+            "view":{{"headers":["x-talk"],"routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
             "profiles":{{"first":{{"pick":"round-robin"}},
                          "second":{{"pick":"round-robin"}},
                          "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
-            "sessions":{{"sticky":{{"sticky_header":"x-talk","inflight_cap":65535}}}},
+            "sessions":{{"sticky":{{"inflight_cap":65535}}}},
             "bindings":[
                 {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"plan":"pd-pair",
                   "profile":{{"prefill":"first","decode":"ring"}},{rule}}},
@@ -595,11 +595,11 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{{"headers":["x-talk","x-chat"]}},
+            "view":{{"headers":["x-talk","x-chat"],"routing_key":{{"sources":[{{"header":"x-talk"}},{{"header":"x-chat"}}]}}}},
             "profiles":{{"first":{{"pick":"round-robin"}},
                          "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
-            "sessions":{{"talk":{{"sticky_header":"x-talk","sides":["decode"]}},
-                         "chat":{{"sticky_header":"x-chat","sides":["decode"]}}}},
+            "sessions":{{"talk":{{"sides":["decode"]}},
+                         "chat":{{"sides":["decode"]}}}},
             "bindings":[
                 {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},{long}}},
                 {{"match":{{"model":"*"}},{short}}}]}}"#,
@@ -619,10 +619,15 @@ async fn a_pair_is_decoded_where_the_key_of_its_own_binding_stands_on_the_ring()
         let mut placed = Vec::new();
         for n in 0..16 {
             let (talk, chat) = (format!("talk-{n}"), format!("chat-{n}"));
-            let stated = [("x-talk", talk.as_str()), ("x-chat", chat.as_str())];
-            let key = if long { &talk } else { &chat };
+            let both = [("x-talk", talk.as_str()), ("x-chat", chat.as_str())];
+            let fallback = [("x-chat", chat.as_str())];
+            let (stated, key) = if long {
+                (&both[..], &talk)
+            } else {
+                (&fallback[..], &chat)
+            };
             let owner = ring.find_healthy_url(key, |url| DECODES.contains(&url));
-            let pair = placed_stating(&stage, &registry, tokens, &stated).await;
+            let pair = placed_stating(&stage, &registry, tokens, stated).await;
             assert_eq!(Some(pair.1.as_str()), owner, "the ring's decode of {key}");
             placed.push(pair);
         }

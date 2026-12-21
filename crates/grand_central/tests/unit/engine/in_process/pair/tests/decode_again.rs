@@ -26,7 +26,7 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
     );
     assert_eq!(picked(&again), (1, 102));
     let engine = pair.spec.engine();
-    let decode = issue_decode(engine, engine, &facts, &again, &lease, 9_500);
+    let decode = issue_decode(engine, engine, &facts, &again, (&lease, None), 9_500);
     let decode = decode.expect("the decode side's lease");
     assert_eq!(
         (decode.id, decode.side, decode.booked, decode.session),

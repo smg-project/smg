@@ -16,8 +16,9 @@ use super::{
     document::InForce,
     hold,
     made::{first_ask, Made},
-    pair::PairLists,
+    pair::{self, PairLists},
     request::PlaceRequest,
+    short_eq::eq as str_eq,
     tickets::{Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
@@ -115,7 +116,7 @@ impl PoolMembers {
             Some(found) => found,
             None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
         };
-        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
+        let (load_limits, every) = word.as_ref().filter(|_| str_eq(named, model))?;
         Some((load_limits, *every))
     }
 
@@ -276,6 +277,7 @@ impl<'d> Loaded<'_, 'd> {
         pools: &[&'m PoolMembers],
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
+        first: bool,
     ) -> Option<Verdicts<'m>> {
         let spec = &self.document.spec;
         if spec.engine().seat_flags() & ADMISSIONS == 0
@@ -286,7 +288,12 @@ impl<'d> Loaded<'_, 'd> {
         let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
         let reserved = facts.attempt == 0 && self.reserved(limits.number());
         let band = (!reserved).then_some(facts.priority);
-        Some(admitted.verdicts(limits, band))
+        let shut = first
+            && facts.attempt == 0
+            && !limits.scheduled()
+            && limits.before_count()
+            && !limits.open();
+        Some(admitted.verdicts(limits, band).shut(shut))
     }
 
     fn worker_limits<'m>(
@@ -978,6 +985,15 @@ impl InProcess {
         if admitted.is_some_and(|admitted| admitted.takes_owed()) {
             self.woken(document);
         }
+        if admitted.is_some() && document.applied != self.applied.load(Acquire) {
+            self.wake_in_force();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_in_force(&self) {
+        (self.in_flight_wake.0)();
     }
 
     /// A release, a prefill ending before decode, or a dispatch that revises a
@@ -1003,14 +1019,15 @@ impl InProcess {
     #[inline(never)]
     fn woken(&self, document: &InForce) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.woken(document, now);
+        pair::keeping_turns(document.spec.engine(), || self.tickets.woken(document, now));
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.wake_one((room, model), document, now);
+        let wake = || self.tickets.wake_one((room, model), document, now);
+        pair::keeping_turns(document.spec.engine(), wake);
     }
 }
 

@@ -876,6 +876,10 @@ impl EngineConnector for Fronting {
         self.0.dial_grpc(base_url, timeout).await
     }
 
+    fn supports_tls(&self) -> bool {
+        self.0.supports_tls()
+    }
+
     async fn http_load_source(
         &self,
         base_url: &str,
@@ -1737,6 +1741,10 @@ pub(crate) mod tests {
         async fn http_load_source(&self, _: &str, _: RuntimeType) -> Option<Arc<dyn LoadSource>> {
             Some(Arc::clone(&self.0))
         }
+
+        fn supports_tls(&self) -> bool {
+            true
+        }
     }
 
     #[tokio::test]
@@ -1750,6 +1758,16 @@ pub(crate) mod tests {
         let wrap = Fronting::around(Arc::new(Hosts));
         let none = wrap.http_load_source(url, RuntimeType::Generic).await;
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn the_wrap_forwards_supports_tls_from_the_hosts_connector() {
+        let source: Arc<dyn LoadSource> = Arc::new(NoLoads);
+        let tls_wrap = Fronting::around(Arc::new(Sourced(source)));
+        assert!(tls_wrap.supports_tls());
+
+        let plain_wrap = Fronting::around(Arc::new(Hosts));
+        assert!(!plain_wrap.supports_tls());
     }
 
     /// A host's connection that tells each call it takes, and answers as a
