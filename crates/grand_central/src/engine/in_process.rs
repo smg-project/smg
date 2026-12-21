@@ -1844,6 +1844,30 @@ impl Loaded<'_, '_> {
                         own.document.pair_beside,
                         PairBeside::Judges | PairBeside::Holds
                     );
+                    if let Some(limits) = (admits && own.document.sizes)
+                        .then(|| admitted::pair_sides(own, &lists, request.constraints.wire_modes))
+                        .flatten()
+                        .and_then(|s| hold::pair_inside(own, &request.facts, s, None, loads, now))
+                    {
+                        let at = (matches!(maker.workers(), WorkerLists::Pair(_)), asker);
+                        let by = (own, limits, hold::PAIR, now);
+                        let d = hold::sized_unleased(by, &mut request, at, |o, r, f| {
+                            let l: super::records::with_shadow::Lends<'_> =
+                                &|s| maker.shadow_ring(&o.document.spec, s);
+                            let room = sides.filter(|_| o.document.any_shadow).map(|s| (s, l));
+                            let (mut d, no) = (pair::undecided(), overlap::no_list);
+                            let (send, held) = (|t: &_| maker.sends_to(t), (None, None));
+                            let tok = overlap::MakerKeys(maker);
+                            let cnt = || maker.session_counted_under();
+                            let (none, step) = (made::AskFlags::NONE, pair::StepBy(f));
+                            pair::decide_with(
+                                o, &lists, r, held, loads, now, tok, no, send, cnt, room, false,
+                                none, step, &mut d,
+                            );
+                            d
+                        });
+                        return Ok((d, None));
+                    }
                     let unfiled = if admits {
                         let (facts, wires) = (&request.facts, request.constraints.wire_modes);
                         let pairs = matches!(maker.workers(), WorkerLists::Pair(_));
@@ -2478,6 +2502,9 @@ impl Loaded<'_, '_> {
                     late,
                     answer,
                 );
+                if let Some(made) = late {
+                    made.note_shed_over(&answer.decision, pair::shed_over);
+                }
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
             }

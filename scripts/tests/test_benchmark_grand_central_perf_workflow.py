@@ -1,4 +1,4 @@
-"""Contracts for the layout-check step in `.github/workflows/benchmark-grand-central-perf.yml`."""
+"""Contracts for `.github/workflows/benchmark-grand-central-perf.yml`."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "benchmark-grand-central-perf.yml"
+CELLS_RS = ROOT / "crates" / "grand_central_perf" / "src" / "cells.rs"
 LAYOUT_TEST = "crates/grand_central_perf/tests/test_layout.py"
 STEP_NAME = "Check that planted strings move no count"
 
@@ -585,3 +586,38 @@ def test_layout_script_clears_stale_violations_file_on_entry(tmp_path: Path) -> 
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert not stale.exists()
+
+
+def rust_str_const(source: str, name: str) -> str:
+    match = re.search(rf'pub const {name}:\s*&str\s*=\s*"([^"]+)";', source)
+    assert match is not None, f"missing Rust constant {name} in {CELLS_RS}"
+    return match.group(1)
+
+
+def test_upload_step_includes_head_cells_alongside_cells_and_results() -> None:
+    cells_rs = CELLS_RS.read_text()
+    cells_file = rust_str_const(cells_rs, "CELLS_FILE")
+    head_cells_file = rust_str_const(cells_rs, "HEAD_CELLS_FILE")
+    results_file = rust_str_const(cells_rs, "RESULTS_FILE")
+
+    workflow = load_workflow()
+    measure = workflow["jobs"]["measure"]
+    out_env = measure["env"]["OUT"]
+    prefix = "${{ github.workspace }}/"
+    assert out_env.startswith(prefix), f"unexpected OUT env: {out_env!r}"
+    out_dir = out_env.removeprefix(prefix)
+
+    steps = measure["steps"]
+    by_name = {s.get("name"): (i, s) for i, s in enumerate(steps) if s.get("name")}
+    measure_idx, measure_step = by_name["Measure base against head"]
+    upload_idx, upload_step = by_name["Upload the run"]
+    assert measure_idx < upload_idx
+    assert '--out "$OUT"' in measure_step["run"]
+    assert upload_step.get("if") == "always()"
+    assert upload_step.get("uses", "").startswith("actions/upload-artifact@")
+
+    uploaded = [line.strip() for line in upload_step["with"]["path"].splitlines() if line.strip()]
+    assert len(uploaded) == len(set(uploaded)), f"duplicate artifact paths: {uploaded}"
+    for name in (cells_file, head_cells_file, results_file):
+        expected = f"{out_dir}/{name}"
+        assert expected in uploaded, f"{expected} missing from Upload the run paths: {uploaded}"

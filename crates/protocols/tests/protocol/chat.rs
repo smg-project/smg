@@ -2463,6 +2463,197 @@ fn chat_cross_parameter_rules_ordering_tool_choice_and_profiles() {
     );
 }
 
+#[test]
+fn tool_choice_direct_deserialize_covers_strings_objects_fallbacks_and_refusals() {
+    use openai_protocol::common::{ToolChoice, ToolChoiceValue, ToolReference};
+
+    for (raw, expected) in [
+        (r#""auto""#, "\"auto\""),
+        (r#""\u0061uto""#, "\"auto\""),
+        (r#""required""#, "\"required\""),
+        (r#""none""#, "\"none\""),
+        (r#"{"auto":null}"#, "\"auto\""),
+        (r#"{"\u0061uto":null}"#, "\"auto\""),
+        (r#"{"required":null}"#, "\"required\""),
+        (r#"{"none":null}"#, "\"none\""),
+        (
+            r#"{"auto":null,"type":"function","function":{"name":"get_weather"}}"#,
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+        ),
+        (
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+        ),
+        (
+            r#"{"function":{"name":"get_weather","extra":1},"type":"function","mode":99}"#,
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+        ),
+        (
+            r#"{"type":"function","function":["get_weather"]}"#,
+            r#"{"type":"function","function":{"name":"get_weather"}}"#,
+        ),
+        (
+            r#"{"type":"function","function":{"name":"a"},"allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"b"}}]}}"#,
+            r#"{"type":"function","function":{"name":"a"}}"#,
+        ),
+        (
+            r#"{"type":"function","function":123,"allowed_tools":{"mode":"auto","tools":[]}}"#,
+            r#"{"type":"function","allowed_tools":{"mode":"auto","tools":[]}}"#,
+        ),
+        (
+            r#"{"type":"function","function":{"name":"a"},"function":{"name":"b"},"allowed_tools":{"mode":"required","tools":[{"type":"file_search"}]}}"#,
+            r#"{"type":"function","allowed_tools":{"mode":"required","tools":[{"type":"file_search"}]}}"#,
+        ),
+        (
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","name":"a"},{"type":"function"},{"type":"function","name":"c"}]},"mode":"required","tools":[{"type":"function","name":"b"}]}"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"b"}}]}}"#,
+        ),
+        (
+            r#"{"type":"allowed_tools","allowed_tools":"bad","mode":"auto","tools":[{"type":"function","name":"w"}]}"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"w"}}]}}"#,
+        ),
+        (
+            r#"{"type":"allowed_tools","allowed_tools":["required",[["function","w"],[2]]] }"#,
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"required","tools":[{"type":"function","function":{"name":"w"}},{"type":"file_search"}]}}"#,
+        ),
+    ] {
+        let parsed: ToolChoice = serde_json::from_str(raw).expect(raw);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), expected, "{raw}");
+    }
+
+    assert!(matches!(
+        serde_json::from_str::<ToolChoice>(r#""auto""#).unwrap(),
+        ToolChoice::Value(ToolChoiceValue::Auto)
+    ));
+    assert!(matches!(
+        serde_json::from_str::<ToolChoice>(
+            r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"mcp","server_label":"s","name":null}]}}"#
+        )
+        .unwrap(),
+        ToolChoice::AllowedTools { tools, .. } if matches!(tools.as_slice(), [ToolReference::Mcp { server_label, name: None }] if server_label == "s")
+    ));
+
+    for bad in [
+        r#""AUTO""#,
+        "null",
+        "true",
+        "0",
+        "[]",
+        r#"["function",{"name":"f"}]"#,
+        "{}",
+        r#"{"auto":1}"#,
+        r#"{"auto":null,"extra":1}"#,
+        r#"{"auto":null,"auto":null}"#,
+        r#"{"type":"function","type":"function","function":{"name":"f"}}"#,
+        r#"{"type":"function","function":{"name":"a","name":"b"}}"#,
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":0,"function":{"name":"f"}}]}}"#,
+    ] {
+        let err = serde_json::from_str::<ToolChoice>(bad).unwrap_err();
+        assert!(!err.is_syntax(), "{bad}: {err}");
+        assert_eq!(
+            err.to_string(),
+            "data did not match any variant of untagged enum ToolChoice",
+            "{bad}"
+        );
+    }
+
+    for malformed in [
+        r#"{"type":"function","function":{"name":"f"},"extra":BAD}"#,
+        r#"{"type":1,"extra":BAD}"#,
+        r#"{"type":"function","function":{"name":"f","zz":"\udc00"}}"#,
+        r#"{"type":"function","function":{"name":"f"},"zz":"\udc00"}"#,
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[],"zz":"\udc00"}}"#,
+        r#"["auto","\udc00"]"#,
+    ] {
+        let err = serde_json::from_str::<ToolChoice>(malformed).unwrap_err();
+        assert!(err.is_syntax(), "{malformed}: {err}");
+    }
+
+    for overflow_in_ref in [
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"f"},"x":1e400}]},"mode":"auto","tools":[]}"#,
+        r#"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[["function",{"name":"f"},1e400]]},"mode":"auto","tools":[]}"#,
+    ] {
+        let err = serde_json::from_str::<ToolChoice>(overflow_in_ref).unwrap_err();
+        assert!(err.is_syntax(), "{overflow_in_ref}: {err}");
+        assert!(
+            err.to_string().contains("number out of range"),
+            "{overflow_in_ref}: {err}"
+        );
+    }
+}
+
+#[test]
+fn function_direct_deserialize_covers_fields_extras_nulls_duplicates_and_paths() {
+    use openai_protocol::common::Function;
+
+    let f: Function = serde_json::from_str(
+        r#"{"vendor_a":1,"strict":true,"parameters":{"type":"object"},"description":"d","name":"f","vendor_a":2,"\u0065xt_b":"ok"}"#,
+    )
+    .unwrap();
+    assert_eq!(f.name, "f");
+    assert_eq!(f.description.as_deref(), Some("d"));
+    assert_eq!(f.parameters, Some(json!({"type": "object"})));
+    assert_eq!(f.strict, Some(true));
+    assert_eq!(f.extra.len(), 2);
+    assert_eq!(
+        f.extra.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["vendor_a", "ext_b"]
+    );
+    assert_eq!(f.extra.get("vendor_a"), Some(&json!(2)));
+    assert_eq!(f.extra.get("ext_b"), Some(&json!("ok")));
+
+    let null_params: Function = serde_json::from_str(
+        r#"{"\u006eame":"f","description":null,"parameters":null,"strict":null}"#,
+    )
+    .unwrap();
+    assert_eq!(null_params.name, "f");
+    assert_eq!(null_params.description, None);
+    assert_eq!(null_params.parameters, None);
+    assert_eq!(null_params.strict, None);
+    assert!(null_params.extra.is_empty());
+
+    let empty_params: Function = serde_json::from_str(r#"{"name":"f","parameters":{}}"#).unwrap();
+    assert_eq!(empty_params.parameters, Some(json!({})));
+
+    for (bad, needle) in [
+        ("{}", "missing field `name`"),
+        (r#"{"name":"a","name":"b"}"#, "duplicate field `name`"),
+        (
+            r#"{"name":"a","description":null,"description":null}"#,
+            "duplicate field `description`",
+        ),
+        (
+            r#"{"name":"a","parameters":null,"parameters":null}"#,
+            "duplicate field `parameters`",
+        ),
+        (
+            r#"{"name":"a","strict":null,"strict":null}"#,
+            "duplicate field `strict`",
+        ),
+        (r#"["f",null,null,null]"#, "expected struct Function"),
+        ("123", "expected struct Function"),
+    ] {
+        let err = serde_json::from_str::<Function>(bad).unwrap_err();
+        assert!(
+            err.to_string().contains(needle),
+            "{bad}: expected {needle:?}, got {err}"
+        );
+    }
+
+    let from_val: Function = serde_json::from_value(json!({
+        "name": "g",
+        "parameters": null,
+        "response": {"type": "string"}
+    }))
+    .unwrap();
+    assert_eq!(from_val.name, "g");
+    assert_eq!(from_val.parameters, None);
+    assert_eq!(
+        from_val.extra.get("response"),
+        Some(&json!({"type": "string"}))
+    );
+}
+
 #[cfg(feature = "axum")]
 #[test]
 fn chat_normalize_and_validate_single_pass_generic_and_field_parity() {
