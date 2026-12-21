@@ -93,12 +93,14 @@ impl Order {
     /// arrivals' insert: with a second call of it here the compiler laid
     /// neither in line, and every ticket's filing paid 27 instructions or
     /// more for that, counted with Callgrind.
-    pub(super) fn join_line(&mut self, key: &Key, tenant: u64) {
+    pub(super) fn join_line(&mut self, key: &Key, tenant: u64, spare: &mut Option<Box<Rings>>) {
         debug_assert!(self.arrivals.contains(key), "a ticket that waits no more");
         if (self.arrivals.range(key..).nth(1)).is_some_and(|behind| behind.0 == key.0) {
             return;
         }
-        let rings = self.tenants.get_or_insert_default();
+        let rings = self
+            .tenants
+            .get_or_insert_with(|| spare.take().unwrap_or_default());
         rings.file(key.0 .0, key.1, tenant);
         debug_assert!(rings.len() <= self.arrivals.len());
     }
@@ -232,10 +234,32 @@ impl Order {
     }
 
     /// Under the hold of the file's lock that joined it, so it waits here.
-    pub(super) fn sized(&mut self, key: Key, part: Part) {
+    pub(super) fn sized(&mut self, key: Key, part: Part, spare: &mut Option<Box<BySize>>) {
         debug_assert!(self.arrivals.contains(&key), "it joined under this hold");
-        let by_size = self.by_size.get_or_insert_default();
+        let by_size = self
+            .by_size
+            .get_or_insert_with(|| spare.take().unwrap_or_default());
         by_size.joins(key.0 .0, part, key.1);
+    }
+
+    pub(super) fn from_arrivals(arrivals: BTreeSet<Key>) -> Self {
+        debug_assert!(arrivals.is_empty());
+        Self {
+            arrivals,
+            tenants: None,
+            by_size: None,
+        }
+    }
+
+    pub(super) fn take_empty(
+        &mut self,
+    ) -> (BTreeSet<Key>, Option<Box<Rings>>, Option<Box<BySize>>) {
+        debug_assert!(self.arrivals.is_empty());
+        (
+            std::mem::take(&mut self.arrivals),
+            self.tenants.take(),
+            self.by_size.take(),
+        )
     }
 
     pub(super) fn any_behind(&self, key: &Key) -> bool {

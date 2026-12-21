@@ -1,6 +1,10 @@
 use std::{collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
-use serde::{de, Deserialize, Deserializer, Serialize};
+use serde::{
+    de,
+    ser::{SerializeSeq, SerializeStruct},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::{Map, Value};
 use validator::{Validate, ValidateArgs, ValidationError, ValidationErrors};
 
@@ -206,6 +210,8 @@ impl<'de> de::DeserializeSeed<'de> for NullAsFalseSeed {
     }
 }
 
+// Distinct `const SLOT` values give each `deserialize_option`/`visit_some` call site
+// its own single-caller monomorphization so LLVM inlines it; keep each slot unique.
 struct OptSeed<const SLOT: u8, T>(PhantomData<T>);
 
 impl<'de, const SLOT: u8, T: Deserialize<'de>> de::DeserializeSeed<'de> for OptSeed<SLOT, T> {
@@ -272,9 +278,22 @@ macro_rules! sampling_params_other_fields {
                 $( stringify!($field), )*
             ];
 
+            const ALL: &'static [Self] = &[
+                Self::Temperature,
+                Self::MaxNewTokens,
+                $( Self::$var, )*
+            ];
+
             #[inline(always)]
             const fn bit(self) -> u32 {
                 1u32 << (self as u8)
+            }
+
+            #[cold]
+            fn from_index(index: u64) -> Option<Self> {
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|idx| Self::ALL.get(idx).copied())
             }
 
             #[cold]
@@ -343,6 +362,8 @@ macro_rules! sampling_params_other_fields {
         const _: fn(&SamplingParams) = |sp| {
             let SamplingParams { temperature: _, max_new_tokens: _, $( $field: _, )* } = sp;
         };
+
+        const _: () = assert!(SamplingField::FIELDS.len() <= u32::BITS as usize);
     };
 }
 
@@ -404,6 +425,11 @@ impl<'de, const FAST: bool> de::Visitor<'de> for SamplingKeySeed<FAST> {
     }
 
     #[cold]
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(SamplingField::from_index(value))
+    }
+
+    #[cold]
     fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
         Ok(std::str::from_utf8(value)
             .ok()
@@ -411,54 +437,48 @@ impl<'de, const FAST: bool> de::Visitor<'de> for SamplingKeySeed<FAST> {
     }
 }
 
-struct SamplingOptSeed;
+struct SamplingOptSeed<'a>(&'a mut Option<SamplingParams>);
 
-impl<'de> de::DeserializeSeed<'de> for SamplingOptSeed {
-    type Value = Option<SamplingParams>;
+impl<'de> de::DeserializeSeed<'de> for SamplingOptSeed<'_> {
+    type Value = ();
 
     #[inline(always)]
-    fn deserialize<D: Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Option<SamplingParams>, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         deserializer.deserialize_option(self)
     }
 }
 
-impl<'de> de::Visitor<'de> for SamplingOptSeed {
-    type Value = Option<SamplingParams>;
+impl<'de> de::Visitor<'de> for SamplingOptSeed<'_> {
+    type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("option")
     }
 
     #[inline(always)]
-    fn visit_none<E: de::Error>(self) -> Result<Option<SamplingParams>, E> {
-        Ok(None)
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
     }
 
     #[inline(always)]
-    fn visit_unit<E: de::Error>(self) -> Result<Option<SamplingParams>, E> {
-        Ok(None)
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
     }
 
     #[inline(always)]
-    fn visit_some<D: Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Option<SamplingParams>, D::Error> {
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         deserializer.deserialize_struct(
             "SamplingParams",
             SamplingField::FIELDS,
-            SamplingParamsHotVisitor,
+            SamplingParamsHotVisitor(self.0),
         )
     }
 }
 
-struct SamplingParamsHotVisitor;
+struct SamplingParamsHotVisitor<'a>(&'a mut Option<SamplingParams>);
 
-impl<'de> de::Visitor<'de> for SamplingParamsHotVisitor {
-    type Value = Option<SamplingParams>;
+impl<'de> de::Visitor<'de> for SamplingParamsHotVisitor<'_> {
+    type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("struct SamplingParams")
@@ -466,15 +486,15 @@ impl<'de> de::Visitor<'de> for SamplingParamsHotVisitor {
 
     #[cold]
     #[inline(never)]
-    fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Option<SamplingParams>, A::Error> {
-        SamplingParams::deserialize(de::value::SeqAccessDeserializer::new(seq)).map(Some)
+    fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        *self.0 = Some(SamplingParams::deserialize(
+            de::value::SeqAccessDeserializer::new(seq),
+        )?);
+        Ok(())
     }
 
     #[inline]
-    fn visit_map<A: de::MapAccess<'de>>(
-        self,
-        mut map: A,
-    ) -> Result<Option<SamplingParams>, A::Error> {
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let mut seen: u32 = 0;
         let mut temperature: Option<f32> = None;
         let mut max_new_tokens: Option<u32> = None;
@@ -497,24 +517,24 @@ impl<'de> de::Visitor<'de> for SamplingParamsHotVisitor {
                 }
                 Some(other) => {
                     seen |= other.bit();
-                    let mut sp = SamplingParams {
+                    let sp = self.0.insert(SamplingParams {
                         temperature,
                         max_new_tokens,
                         ..SamplingParams::default()
-                    };
-                    finish_sampling_params_full(other, map, &mut sp, seen)?;
-                    return Ok(Some(sp));
+                    });
+                    return finish_sampling_params_full(other, map, sp, seen);
                 }
                 None => {
                     let _: de::IgnoredAny = map.next_value()?;
                 }
             }
         }
-        Ok(Some(SamplingParams {
+        *self.0 = Some(SamplingParams {
             temperature,
             max_new_tokens,
             ..SamplingParams::default()
-        }))
+        });
+        Ok(())
     }
 }
 
@@ -630,10 +650,7 @@ macro_rules! generate_request_fields {
                         write_fresh_field(&mut req.model, map.next_value()?);
                     }
                     GenerateRequestField::SamplingParams => {
-                        write_fresh_field(
-                            &mut req.sampling_params,
-                            map.next_value_seed(SamplingOptSeed)?,
-                        );
+                        map.next_value_seed(SamplingOptSeed(&mut req.sampling_params))?;
                     }
                     $(
                         GenerateRequestField::$variant => {
@@ -838,10 +855,9 @@ impl<'de> Deserialize<'de> for GenerateRequest {
                                             write_fresh_field(&mut req.model, map.next_value()?);
                                         }
                                         GenerateRequestField::SamplingParams => {
-                                            write_fresh_field(
+                                            map.next_value_seed(SamplingOptSeed(
                                                 &mut req.sampling_params,
-                                                map.next_value_seed(SamplingOptSeed)?,
-                                            );
+                                            ))?;
                                         }
                                         optional => {
                                             seen = finish_generate_request_with_optional_fields(
@@ -1117,21 +1133,25 @@ impl GenerationRequest for GenerateRequest {
 ///   {"text": "...", "output_ids": [...], "meta_info": {...}}
 /// ]
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct GenerateResponse {
     pub text: String,
     pub output_ids: Vec<u32>,
     /// The prompt token ids sent to the engine, when requested. The
     /// gateway's gRPC path fills them; through an HTTP router the answer
     /// carries them only if the worker returns them.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::deserialize_optional_arc_slice"
+    )]
     pub prompt_token_ids: Option<Arc<[u32]>>,
     pub meta_info: GenerateMetaInfo,
 }
 
 /// Metadata for a single generate completion
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct GenerateMetaInfo {
     pub id: String,
     pub finish_reason: GenerateFinishReason,
@@ -1147,7 +1167,7 @@ pub struct GenerateMetaInfo {
 }
 
 /// Finish reason for generate endpoint
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum GenerateFinishReason {
     Length {
@@ -1169,6 +1189,145 @@ pub enum GenerateFinishReason {
 pub enum GenerateFinishType {
     Length,
     Stop,
+}
+
+// Distinct const slots give each hot `SerializeStruct::serialize_field` and
+// `SerializeSeq::serialize_element` call a single monomorphized site so LLVM
+// inlines field framing without altering wire JSON or Serde data-model events.
+#[repr(transparent)]
+struct SerSlot<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for SerSlot<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+#[repr(transparent)]
+struct SerSome<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for SerSome<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(&self.0)
+    }
+}
+
+#[repr(transparent)]
+struct InlineU32Slice<'a, const SLOT: u8>(&'a [u32]);
+
+impl<const SLOT: u8> Serialize for InlineU32Slice<'_, SLOT> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for &id in self.0 {
+            seq.serialize_element(&SerSlot::<SLOT, _>(id))?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for GenerateResponse {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            text,
+            output_ids,
+            prompt_token_ids,
+            meta_info,
+        } = self;
+        let len = 3 + usize::from(prompt_token_ids.is_some());
+        let mut s = serializer.serialize_struct("GenerateResponse", len)?;
+        s.serialize_field("text", &SerSlot::<0, _>(text.as_str()))?;
+        s.serialize_field("output_ids", &InlineU32Slice::<1>(output_ids.as_slice()))?;
+        if let Some(ids) = prompt_token_ids {
+            s.serialize_field(
+                "prompt_token_ids",
+                &SerSome::<2, _>(InlineU32Slice::<3>(ids.as_ref())),
+            )?;
+        } else {
+            s.skip_field("prompt_token_ids")?;
+        }
+        s.serialize_field("meta_info", &SerSlot::<4, _>(meta_info))?;
+        s.end()
+    }
+}
+
+impl Serialize for GenerateMetaInfo {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            finish_reason,
+            prompt_tokens,
+            weight_version,
+            input_token_logprobs,
+            output_token_logprobs,
+            completion_tokens,
+            cached_tokens,
+            reasoning_tokens,
+            e2e_latency,
+            matched_stop,
+        } = self;
+        let len = 7
+            + usize::from(input_token_logprobs.is_some())
+            + usize::from(output_token_logprobs.is_some())
+            + usize::from(reasoning_tokens.is_some())
+            + usize::from(matched_stop.is_some());
+        let mut s = serializer.serialize_struct("GenerateMetaInfo", len)?;
+        s.serialize_field("id", &SerSlot::<5, _>(id.as_str()))?;
+        s.serialize_field("finish_reason", &SerSlot::<6, _>(finish_reason))?;
+        s.serialize_field("prompt_tokens", &SerSlot::<7, _>(*prompt_tokens))?;
+        s.serialize_field("weight_version", &SerSlot::<8, _>(weight_version.as_str()))?;
+        if let Some(lp) = input_token_logprobs {
+            s.serialize_field("input_token_logprobs", &SerSome::<9, _>(lp))?;
+        } else {
+            s.skip_field("input_token_logprobs")?;
+        }
+        if let Some(lp) = output_token_logprobs {
+            s.serialize_field("output_token_logprobs", &SerSome::<10, _>(lp))?;
+        } else {
+            s.skip_field("output_token_logprobs")?;
+        }
+        s.serialize_field("completion_tokens", &SerSlot::<11, _>(*completion_tokens))?;
+        s.serialize_field("cached_tokens", &SerSlot::<12, _>(*cached_tokens))?;
+        if let Some(v) = *reasoning_tokens {
+            s.serialize_field("reasoning_tokens", &SerSome::<13, _>(v))?;
+        } else {
+            s.skip_field("reasoning_tokens")?;
+        }
+        s.serialize_field("e2e_latency", &SerSlot::<14, _>(*e2e_latency))?;
+        if let Some(stop) = matched_stop {
+            s.serialize_field("matched_stop", &SerSome::<15, _>(stop))?;
+        } else {
+            s.skip_field("matched_stop")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for GenerateFinishReason {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Length {
+                finish_type,
+                length,
+            } => {
+                let mut s = serializer.serialize_struct("GenerateFinishReason", 2)?;
+                s.serialize_field("type", &SerSlot::<16, _>(finish_type))?;
+                s.serialize_field("length", &SerSlot::<17, _>(*length))?;
+                s.end()
+            }
+            Self::Stop { finish_type } => {
+                let mut s = serializer.serialize_struct("GenerateFinishReason", 1)?;
+                s.serialize_field("type", &SerSlot::<18, _>(finish_type))?;
+                s.end()
+            }
+            Self::Other(value) => value.serialize(serializer),
+        }
+    }
 }
 
 #[cfg(test)]

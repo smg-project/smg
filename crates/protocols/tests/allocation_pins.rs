@@ -370,7 +370,7 @@ fn reading_a_chat_request_with_message_extensions_through_the_entry_check() {
 fn reading_a_chat_request_with_a_tool_through_the_entry_check() {
     entry_check_allocations::<ChatCompletionRequest>(
         "chat-tools",
-        36,
+        34,
         r#"{"model":"m","messages":[{"role":"user","content":"What is the weather like in Boston today?"}],"tools":[{"type":"function","function":{"name":"get_current_weather","description":"Get the current weather in a given location","parameters":{"type":"object","properties":{"location":{"type":"string","description":"The city and state, e.g. San Francisco, CA"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["location"]}}}],"tool_choice":"auto"}"#,
     )
     .expect("the body is accepted");
@@ -636,7 +636,7 @@ fn reading_structured_requests_through_the_entry_check() {
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 30);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 116);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 98);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
@@ -654,8 +654,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 130),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 153),
+        ("responses-parts-all-variants", LEADING_TYPE, 112),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 122),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");
