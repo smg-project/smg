@@ -42,10 +42,10 @@ impl<G: Generation> Objects<G> {
     /// The load counter of `row`'s object, or `None` if none is held; a host that files leases
     /// hands this reader to [`MemoryStore::counted_by`](crate::store::MemoryStore::counted_by).
     pub fn count_of(&self, row: WorkerId) -> Option<Arc<dyn HostCount>> {
-        self.fast_rows
+        self.published
             .load()
             .get(&row)
-            .map(|fast| Arc::clone(&fast.count))
+            .map(|(_, laid)| Arc::clone(&laid.count))
     }
 }
 
