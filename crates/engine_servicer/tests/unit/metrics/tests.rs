@@ -571,7 +571,8 @@ fn kv_events_dropped_counts_each_reason_independently() {
     let before = metrics.render(snapshot());
     assert!(before.contains("# HELP smg_servicer_kv_events_dropped_total "));
     assert!(before.contains("# TYPE smg_servicer_kv_events_dropped_total counter"));
-    for reason in DropReason::ALL {
+    for (index, reason) in DropReason::ALL.into_iter().enumerate() {
+        assert_eq!(reason as usize, index, "{reason:?}");
         assert_eq!(
             sample(
                 &before,

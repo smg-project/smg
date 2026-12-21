@@ -3342,6 +3342,7 @@ smg_servicer_inter_token_latency_seconds_count{model="served",wire="tokenspeed",
 smg_servicer_inter_token_latency_seconds_sum{model="served",wire="tokenspeed",rank="0"} <v>
 smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="malformed"} 0
 smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="non_local_locality"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="non_main_attention_group"} 0
 smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="placeholder"} 0
 smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="self_referencing_hashes"} 0
 smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="unaligned_blocks"} 0

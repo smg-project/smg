@@ -975,6 +975,129 @@ def test_unreadable_parent_block_hash_is_malformed_not_root():
     assert counts.dropped == {"malformed": 4, "wide_token": 1, "wide_token_truncated": 2}
 
 
+def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
+    wide = 1 << 32
+    absent_store = _store([31], [5, 6, 7, 8])
+    absent_store.pop("group_idx", None)
+    absent_remove = {"type": "BlockRemoved", "block_hashes": [31], "medium": "GPU"}
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([10], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                    _store([11], [1, 2, 3, 4], group_idx=1, kv_cache_spec_kind="sliding_window"),
+                ]
+            ),
+            _batch(
+                [
+                    _store([20, 21], [7, wide], block_size=1, group_idx=True),
+                    _store([22, 23], [7, wide], block_size=1, group_idx=False),
+                    _store([24, 25], [7, wide], block_size=1, group_idx="1"),
+                    _store([26, 27], [7, wide], block_size=1, group_idx=-1),
+                    _store([28, 29], [7, wide], block_size=1, group_idx=wide),
+                    _store([30], [1, 2, 3, 4], group_idx=True),
+                    ["BlockStored", [32, 33], None, [7, wide], 1, None, "GPU", None, None, True],
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [10],
+                        "medium": "GPU",
+                        "group_idx": True,
+                    },
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [10],
+                        "medium": "GPU",
+                        "group_idx": "bad",
+                    },
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [10],
+                        "medium": "GPU",
+                        "group_idx": -1,
+                    },
+                    {
+                        "type": "BlockRemoved",
+                        "block_hashes": [10],
+                        "medium": "GPU",
+                        "group_idx": wide,
+                    },
+                    ["BlockRemoved", [10], "GPU", True],
+                    _store([30], [1, 2, 3, 4], group_idx=None),
+                    absent_store,
+                    absent_remove,
+                ]
+            ),
+        ]
+    )
+    events = batches[1].events
+    assert len(events) == 3
+    assert [b.block_hash for b in events[0].stored.blocks] == [30]
+    assert [b.block_hash for b in events[1].stored.blocks] == [31]
+    assert list(events[2].removed.block_hashes) == [31]
+    assert counts.dropped == {"malformed": 12, "non_main_attention_group": 1}
+
+
+def test_malformed_non_main_store_preserves_group_and_blocks_main_eviction():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                        cache_salt="tenant-a",
+                    ),
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        group_idx=1,
+                        kv_cache_spec_kind="sliding_window",
+                        parent_block_hash="bad",
+                    ),
+                    {
+                        "type": "BlockStored",
+                        "block_hashes": [10],
+                        "parent_block_hash": None,
+                        "token_ids": "bad",
+                        "block_size": 4,
+                        "medium": "GPU",
+                        "group_idx": 2,
+                        "kv_cache_spec_kind": "mamba",
+                    },
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        group_idx=3,
+                        kv_cache_spec_kind="sliding_window",
+                        parent_block_hash="bad",
+                        ownership="kvcr",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": 1},
+                    {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": 2},
+                    _store([11], [5, 6, 7, 8], parent_block_hash=10, group_idx=0),
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [99], "medium": "GPU", "group_idx": 3},
+                ]
+            ),
+        ]
+    )
+    assert len(batches[1].events) == 1
+    child = batches[1].events[0].stored
+    assert [b.block_hash for b in child.blocks] == [11]
+    assert child.cache_salt == "tenant-a"
+    assert len(batches[2].events) == 1
+    assert counts.dropped == {"malformed": 3, "non_main_attention_group": 2}
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------
