@@ -131,9 +131,6 @@ pub(super) struct ReconcileActions {
     pub(super) remove: Vec<RemovalTarget>,
 }
 
-/// A same-instance worker with stale configuration is removed only as a leftover beside a
-/// registration with the published configuration; else the Upsert replaces it in place, as a
-/// removal would later delete the updated worker at that URL.
 #[cfg(test)]
 pub(super) fn compute_actions(
     desired: &DesiredState,
@@ -142,6 +139,10 @@ pub(super) fn compute_actions(
     compute_actions_with_refresh(desired, registered, &HashSet::new())
 }
 
+/// A same-instance worker with stale configuration is removed only as a leftover beside a
+/// registration with the published configuration; else the Upsert replaces it in place, as a
+/// removal would later delete the updated worker at that URL. A worker not draining whose key
+/// is in `refresh_owed` is not current, so the pass registers it again.
 pub(super) fn compute_actions_with_refresh(
     desired: &DesiredState,
     registered: &[OwnedWorker],

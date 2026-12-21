@@ -1288,7 +1288,12 @@ async fn http2_health_reachable(worker: &dyn Worker, slot: &LazyHttpClient) -> b
             );
             false
         }
-        Ok(resp) if resp.status() == StatusCode::HTTP_VERSION_NOT_SUPPORTED => {
+        Ok(resp)
+            if matches!(
+                resp.status(),
+                StatusCode::HTTP_VERSION_NOT_SUPPORTED | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            ) =>
+        {
             debug!(
                 worker_url = %worker.redacted_url(),
                 status = %resp.status(),

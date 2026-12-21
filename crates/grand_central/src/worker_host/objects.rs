@@ -582,7 +582,11 @@ impl<G: Generation> Objects<G> {
             return Some(Arc::clone(slot));
         }
         let clients = self.found_clients.as_ref().or(self.http_clients.as_ref())?;
-        match clients.slot(&HttpPoolConfig::default(), true) {
+        let probe_pool = HttpPoolConfig {
+            pool_max_idle_per_host: Some(0),
+            ..HttpPoolConfig::default()
+        };
+        match clients.slot(&probe_pool, true) {
             Ok(slot) => Some(Arc::clone(
                 self.http2_probe_slot.get_or_init(|| Arc::new(slot)),
             )),

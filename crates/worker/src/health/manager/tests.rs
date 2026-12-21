@@ -7837,7 +7837,7 @@ async fn ready_http_worker_http2_downgrade_without_not_ready_triggers_label_refr
 
 #[tokio::test]
 async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
     use axum::{
         extract::Request,
@@ -7848,7 +7848,7 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
     use tokio::{net::TcpListener, task::JoinSet};
 
     use crate::{
-        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        connection::http_client::{answers_grpc, WorkerHttpClientCache, WorkerHttpClientSettings},
         worker::HttpPoolConfig,
     };
 
@@ -7886,27 +7886,35 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
     }
 
     let mode = Arc::new(AtomicU8::new(0));
+    let h2_hits = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let mut servers = JoinSet::new();
     servers.spawn({
         let mode = Arc::clone(&mode);
+        let h2_hits = Arc::clone(&h2_hits);
         async move {
             let routes = Router::new().fallback(move |request: Request| {
                 let mode = Arc::clone(&mode);
+                let h2_hits = Arc::clone(&h2_hits);
                 async move {
                     let mut resp = StatusCode::OK.into_response();
                     if request.version() == Version::HTTP_2 {
+                        h2_hits.fetch_add(1, Ordering::AcqRel);
                         match mode.load(Ordering::Acquire) {
                             0 => {
                                 resp.headers_mut()
                                     .insert("grpc-status", HeaderValue::from_static("12"));
                             }
-                            _ => {
+                            1 => {
                                 resp.headers_mut().insert(
                                     CONTENT_TYPE,
                                     HeaderValue::from_static("application/grpc"),
                                 );
+                            }
+                            _ => {
+                                resp = StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+                                assert!(!answers_grpc(resp.headers()));
                             }
                         }
                     }
@@ -7949,7 +7957,14 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
         clients: Arc::clone(&clients),
     });
 
-    for (variant, label) in [(0_u8, "grpc-status: 12"), (1_u8, "application/grpc")] {
+    for (idx, (variant, label)) in [
+        (0_u8, "200 with grpc-status: 12"),
+        (1_u8, "200 with application/grpc"),
+        (2_u8, "headerless 415"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         mode.store(variant, Ordering::Release);
         let queue = RecordedQueue::default();
         let now = tokio::time::Instant::now();
@@ -7967,10 +7982,15 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
         );
         assert!(removals.is_empty());
         let completion = probes.next().await.expect("probe completion");
+        assert_eq!(
+            h2_hits.load(Ordering::Acquire),
+            idx + 1,
+            "{label} must hit the HTTP/2 handler"
+        );
         assert!(completion.probe_result.is_ok(), "{label}");
         assert!(
             completion.http2_downgraded,
-            "HTTP/2 200 with {label} must fail HTTP/2 revalidation"
+            "HTTP/2 {label} must fail HTTP/2 revalidation"
         );
         let answer =
             apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
@@ -7993,7 +8013,7 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
 
 #[tokio::test]
 async fn ready_http_worker_http2_503_and_timeout_do_not_trigger_label_refresh() {
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
     use axum::{
         extract::Request,
@@ -8042,21 +8062,25 @@ async fn ready_http_worker_http2_503_and_timeout_do_not_trigger_label_refresh() 
     }
 
     let mode = Arc::new(AtomicU8::new(0));
+    let h2_hits = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let mut servers = JoinSet::new();
     servers.spawn({
         let mode = Arc::clone(&mode);
+        let h2_hits = Arc::clone(&h2_hits);
         async move {
             let routes = Router::new().fallback(move |request: Request| {
                 let mode = Arc::clone(&mode);
+                let h2_hits = Arc::clone(&h2_hits);
                 async move {
                     if request.version() == Version::HTTP_2 {
+                        h2_hits.fetch_add(1, Ordering::AcqRel);
                         match mode.load(Ordering::Acquire) {
                             0 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                             _ => {
                                 tokio::time::sleep(Duration::from_secs(2)).await;
-                                return StatusCode::OK.into_response();
+                                return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
                             }
                         }
                     }
@@ -8099,7 +8123,10 @@ async fn ready_http_worker_http2_503_and_timeout_do_not_trigger_label_refresh() 
         clients: Arc::clone(&clients),
     });
 
-    for (variant, label) in [(0_u8, "HTTP/2 503"), (1_u8, "HTTP/2 timeout")] {
+    for (idx, (variant, label)) in [(0_u8, "HTTP/2 503"), (1_u8, "HTTP/2 timeout")]
+        .into_iter()
+        .enumerate()
+    {
         mode.store(variant, Ordering::Release);
         let queue = RecordedQueue::default();
         let now = tokio::time::Instant::now();
@@ -8117,6 +8144,11 @@ async fn ready_http_worker_http2_503_and_timeout_do_not_trigger_label_refresh() 
         );
         assert!(removals.is_empty());
         let completion = probes.next().await.expect("probe completion");
+        assert_eq!(
+            h2_hits.load(Ordering::Acquire),
+            idx + 1,
+            "{label} must hit the HTTP/2 handler"
+        );
         assert!(completion.probe_result.is_ok(), "{label}");
         assert!(
             !completion.http2_downgraded,
