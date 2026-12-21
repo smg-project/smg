@@ -2369,3 +2369,153 @@ fn a_retired_and_reused_url_is_not_marked_unavailable_by_old_shared_stream() {
         });
     });
 }
+
+#[traced_test]
+#[tokio::test]
+async fn a_same_rank_object_switching_kind_moves_between_loads_and_events_slots() {
+    let base = "grpc://shared-same-kind:9000";
+    let engine = ScriptedEngine::new(Script::Open);
+    let host = Arc::new(RecordingHost::default());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let ranks: Vec<_> = (0..3)
+        .map(|rank| engine.rank_worker(base, rank, 4))
+        .collect();
+    for worker in &ranks {
+        collector
+            .on_worker_added(worker, SubscriptionKind::Loads)
+            .await;
+    }
+    let stays = ranks[0].url();
+    let (loads_before, _) = collector.slot_ids(stays).await;
+    let calls = |count| tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(count));
+    calls(1).await.expect("shared loads stream subscribes");
+
+    collector
+        .on_worker_added(&ranks[1], SubscriptionKind::Events)
+        .await;
+    calls(3)
+        .await
+        .expect("restarted loads stream and rank 1 events stream");
+    assert!(logs_contain("switching stream kind"));
+    assert!(!logs_contain("re-registered worker"));
+    let (own, _) = collector.slot_ids(ranks[1].url()).await;
+    let (shared, _) = collector.slot_ids(stays).await;
+    assert!(own.is_some() && shared.is_some() && own != shared);
+    assert_ne!(
+        shared, loads_before,
+        "shared loads slot restarted without rank 1"
+    );
+    assert_eq!(
+        reach(&collector, stays).await,
+        objects([&ranks[0], &ranks[2]])
+    );
+    assert!(ranks[1]
+        .runtime_state()
+        .and_then(|s| s.kv_event_totals())
+        .is_some_and(|t| t.events_subscribed));
+
+    collector
+        .on_worker_added(&ranks[1], SubscriptionKind::Loads)
+        .await;
+    assert_eq!(
+        collector.slot_ids(ranks[1].url()).await,
+        (shared, None),
+        "rank 1 rejoined live shared loads stream without restarting siblings"
+    );
+    assert_eq!(reach(&collector, stays).await, objects(&ranks));
+    assert_eq!(
+        engine.calls().len(),
+        3,
+        "rejoining loads did not restart siblings"
+    );
+    assert!(!ranks[1]
+        .runtime_state()
+        .and_then(|s| s.kv_event_totals())
+        .is_some_and(|t| t.events_subscribed));
+    assert!(host
+        .calls()
+        .contains(&format!("model_left {UNKNOWN_MODEL_ID}")));
+    collector.stop().await;
+}
+
+#[tokio::test]
+async fn shared_events_slot_preserves_member_lifecycle_on_stop_and_kind_switch() {
+    let base = "grpc://shared-events-stop-switch:9000";
+    let engine = ScriptedEngine::new(Script::Open);
+    let host = Arc::new(RecordingHost::default());
+    host.remove_count.store(1, Ordering::Relaxed);
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let ranks: Vec<_> = (0..4)
+        .map(|rank| engine.rank_worker(base, rank, 4))
+        .collect();
+    seed_shared_slot(
+        &collector,
+        base,
+        &[
+            (&ranks[0], SubscriptionKind::Events),
+            (&ranks[1], SubscriptionKind::Events),
+            (&ranks[2], SubscriptionKind::Events),
+            (&ranks[3], SubscriptionKind::Events),
+        ],
+    )
+    .await;
+    let calls = |count| tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(count));
+    calls(1).await.expect("carrier subscribes");
+    let carrier_slot = collector.slot_ids(ranks[0].url()).await;
+    let subscribed = |w: &Arc<dyn Worker>| {
+        w.runtime_state()
+            .and_then(|s| s.kv_event_totals())
+            .is_some_and(|t| t.events_subscribed)
+    };
+
+    let mut freed_rx = collector.freed_places.subscribe();
+    collector.stop_worker_stream(&ranks[1]).await;
+    let (model, _) = tokio::time::timeout(Duration::from_secs(2), freed_rx.recv())
+        .await
+        .expect("non-carrier stop publishes freed place")
+        .expect("channel open");
+    assert_eq!(&*model, UNKNOWN_MODEL_ID);
+    assert_eq!(collector.slot_ids(ranks[0].url()).await, carrier_slot);
+    assert_eq!(engine.calls().len(), 1);
+    assert!(host
+        .calls()
+        .contains(&format!("remove_member {base} {}", ranks[1].url())));
+    assert!(!host.calls().iter().any(|c| c.starts_with("model_left")));
+    assert!(!subscribed(&ranks[1]) && subscribed(&ranks[0]));
+    assert_eq!(
+        reach(&collector, ranks[0].url()).await,
+        objects([&ranks[0], &ranks[2], &ranks[3]])
+    );
+
+    collector
+        .on_worker_added(&ranks[2], SubscriptionKind::Loads)
+        .await;
+    calls(2).await.expect("rank 2 opens loads stream");
+    let loads_slot = collector.slot_ids(ranks[2].url()).await.0;
+    assert!(loads_slot.is_some() && loads_slot != carrier_slot.0);
+    assert_eq!(collector.slot_ids(ranks[0].url()).await, carrier_slot);
+    assert!(host
+        .calls()
+        .contains(&format!("remove_member {base} {}", ranks[2].url())));
+    assert!(!subscribed(&ranks[2]) && subscribed(&ranks[0]));
+    assert_eq!(
+        reach(&collector, ranks[0].url()).await,
+        objects([&ranks[0], &ranks[3]])
+    );
+
+    collector.stop_worker_stream(&ranks[0]).await;
+    calls(3).await.expect("rank 3 takes over as carrier");
+    let handoff_slot = collector.slot_ids(ranks[3].url()).await.0;
+    assert!(handoff_slot.is_some() && handoff_slot != carrier_slot.0);
+    assert!(!subscribed(&ranks[0]) && subscribed(&ranks[3]));
+    assert!(!host.calls().iter().any(|c| c.starts_with("model_left")));
+
+    collector.stop_worker_stream(&ranks[3]).await;
+    assert_eq!(collector.slot_ids(ranks[3].url()).await, (None, None));
+    assert!(!subscribed(&ranks[3]));
+    assert!(host
+        .calls()
+        .contains(&format!("model_left {UNKNOWN_MODEL_ID}")));
+    assert_eq!(collector.slot_ids(ranks[2].url()).await.0, loads_slot);
+    collector.stop().await;
+}

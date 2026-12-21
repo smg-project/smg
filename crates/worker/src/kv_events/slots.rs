@@ -171,13 +171,25 @@ impl<T> Slots<T> {
             .any(ok)
     }
 
+    fn held_member(&self, key: &str, worker: &Arc<dyn Worker>) -> Option<&Member> {
+        let member = self.member(key, worker.url())?;
+        std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)).then_some(member)
+    }
+
     /// Whether the slot's member under `worker`'s URL is this object (the
     /// address alone: the object's vtable is no part of its identity).
     pub(super) fn holds(&self, key: &str, worker: &Arc<dyn Worker>) -> bool {
-        self.engines
-            .get(key)
-            .and_then(|slot| slot.members.get(worker.url()))
-            .is_some_and(|member| std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)))
+        self.held_member(key, worker).is_some()
+    }
+
+    pub(super) fn holds_kind(
+        &self,
+        key: &str,
+        worker: &Arc<dyn Worker>,
+        kind: SubscriptionKind,
+    ) -> bool {
+        self.held_member(key, worker)
+            .is_some_and(|member| member.kind == kind)
     }
 
     pub(super) fn wants(&self, key: &str, held: Held<'_>) -> Option<Wanted> {
@@ -409,5 +421,42 @@ mod tests {
         assert!(!slots.has_events_member("m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
+    }
+
+    #[test]
+    fn held_member_and_holds_kind_check_object_identity_and_subscription_kind() {
+        let mut slots = Slots::<u8>::default();
+        let (first, replacement, other) = (rank_worker(0), rank_worker(0), rank_worker(1));
+        assert!(slots.held_member(ENGINE, &first).is_none());
+        assert!(!slots.holds_kind(ENGINE, &first, Loads));
+
+        slots.join(ENGINE, &first, "m".to_string(), Loads);
+        assert_eq!(
+            slots.held_member(ENGINE, &first).map(|m| m.kind),
+            Some(Loads)
+        );
+        assert!(slots.holds_kind(ENGINE, &first, Loads));
+        assert!(!slots.holds_kind(ENGINE, &first, Events));
+        assert!(slots.held_member(ENGINE, &replacement).is_none());
+        assert!(!slots.holds_kind(ENGINE, &replacement, Loads));
+        assert!(slots.held_member(ENGINE, &other).is_none());
+        assert!(slots.held_member(first.url(), &first).is_none());
+
+        slots.join(ENGINE, &first, "m".to_string(), Events);
+        assert_eq!(
+            slots.held_member(ENGINE, &first).map(|m| m.kind),
+            Some(Events)
+        );
+        assert!(slots.holds_kind(ENGINE, &first, Events));
+        assert!(!slots.holds_kind(ENGINE, &first, Loads));
+
+        slots.join(ENGINE, &replacement, "m".to_string(), Events);
+        assert!(slots.held_member(ENGINE, &first).is_none());
+        assert!(!slots.holds_kind(ENGINE, &first, Events));
+        assert!(slots.holds_kind(ENGINE, &replacement, Events));
+
+        slots.leave(ENGINE, replacement.url());
+        assert!(slots.held_member(ENGINE, &replacement).is_none());
+        assert!(!slots.holds_kind(ENGINE, &replacement, Events));
     }
 }
