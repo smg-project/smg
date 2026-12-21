@@ -819,77 +819,86 @@ fn insert_unknown_generate_field<'de, A: de::MapAccess<'de>>(
     Ok(())
 }
 
-impl<'de> Deserialize<'de> for GenerateRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct GenerateRequestVisitor;
+struct GenerateRequestVisitor<'a>(&'a mut GenerateRequest);
 
-        impl<'de> de::Visitor<'de> for GenerateRequestVisitor {
-            type Value = GenerateRequest;
+impl<'de> de::Visitor<'de> for GenerateRequestVisitor<'_> {
+    type Value = ();
 
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("struct GenerateRequest")
-            }
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("struct GenerateRequest")
+    }
 
-            #[inline(never)]
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out: Result<GenerateRequest, A::Error> = Ok(empty_generate_request());
-                if let Ok(req) = &mut out {
-                    let res: Result<(), A::Error> = (|| {
-                        let mut seen: u64 = 0;
-                        let mut unknown_key: Option<String> = None;
-                        while let Some(field) =
-                            map.next_key_seed(GenerateRequestKeySeed::<true>(&mut unknown_key))?
-                        {
-                            match field {
-                                Some(known) => {
-                                    let bit = known.bit();
-                                    if seen & bit != 0 {
-                                        return Err(de::Error::duplicate_field(known.name()));
-                                    }
-                                    seen |= bit;
-                                    match known {
-                                        GenerateRequestField::Text => {
-                                            write_fresh_field(&mut req.text, map.next_value()?);
-                                        }
-                                        GenerateRequestField::Model => {
-                                            write_fresh_field(&mut req.model, map.next_value()?);
-                                        }
-                                        GenerateRequestField::SamplingParams => {
-                                            map.next_value_seed(SamplingOptSeed(
-                                                &mut req.sampling_params,
-                                            ))?;
-                                        }
-                                        optional => {
-                                            seen = finish_generate_request_with_optional_fields(
-                                                optional, &mut map, req, seen,
-                                            )?;
-                                            break;
-                                        }
-                                    }
-                                }
-                                None => {
-                                    insert_unknown_generate_field(
-                                        &mut req.other,
-                                        &mut unknown_key,
-                                        &mut map,
-                                    )?;
-                                }
-                            }
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let req = self.0;
+        let mut seen: u64 = 0;
+        let mut unknown_key: Option<String> = None;
+        while let Some(field) =
+            map.next_key_seed(GenerateRequestKeySeed::<true>(&mut unknown_key))?
+        {
+            match field {
+                Some(known) => {
+                    let bit = known.bit();
+                    if seen & bit != 0 {
+                        return Err(de::Error::duplicate_field(known.name()));
+                    }
+                    seen |= bit;
+                    match known {
+                        GenerateRequestField::Text => {
+                            write_fresh_field(&mut req.text, map.next_value()?);
                         }
-                        if seen & GenerateRequestField::Model.bit() == 0 {
-                            req.model = super::common::default_unknown_model();
+                        GenerateRequestField::Model => {
+                            write_fresh_field(&mut req.model, map.next_value()?);
                         }
-                        Ok(())
-                    })();
-                    if let Err(err) = res {
-                        out = Err(err);
+                        GenerateRequestField::SamplingParams => {
+                            map.next_value_seed(SamplingOptSeed(&mut req.sampling_params))?;
+                        }
+                        optional => {
+                            seen = finish_generate_request_with_optional_fields(
+                                optional, &mut map, req, seen,
+                            )?;
+                            break;
+                        }
                     }
                 }
-                out
+                None => {
+                    insert_unknown_generate_field(&mut req.other, &mut unknown_key, &mut map)?;
+                }
             }
         }
+        if seen & GenerateRequestField::Model.bit() == 0 {
+            req.model = super::common::default_unknown_model();
+        }
+        Ok(())
+    }
+}
 
-        deserializer.deserialize_map(GenerateRequestVisitor)
+impl GenerateRequest {
+    #[cfg(feature = "axum")]
+    #[inline(always)]
+    pub(crate) fn wire_default() -> Self {
+        empty_generate_request()
+    }
+
+    #[inline(always)]
+    pub(crate) fn deserialize_into<'de, D: Deserializer<'de>>(
+        &mut self,
+        deserializer: D,
+    ) -> Result<(), D::Error> {
+        deserializer.deserialize_map(GenerateRequestVisitor(self))
+    }
+}
+
+impl<'de> Deserialize<'de> for GenerateRequest {
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut out: Result<Self, D::Error> = Ok(empty_generate_request());
+        if let Ok(req) = &mut out {
+            if let Err(err) = req.deserialize_into(deserializer) {
+                out = Err(err);
+            }
+        }
+        out
     }
 }
 
