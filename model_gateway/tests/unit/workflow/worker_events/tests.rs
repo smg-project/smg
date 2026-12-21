@@ -1,0 +1,600 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Cursor, Write},
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use axum::http::{header::RETRY_AFTER, StatusCode};
+use futures::Stream;
+use openai_protocol::{messages::CountMessageTokensRequest, UNKNOWN_MODEL_ID};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use smg_grand_central::service::{
+    controller::{Controller, Scope, State},
+    proto::{
+        grand_central_client::GrandCentralClient, worker_event::Event, DeregisterWorkerRequest,
+        HealthPolicy, RegisterWorkerRequest, Role, WireMode, WorkerRow, WorkerSpec,
+    },
+    protocol::PRINCIPAL_ENTRY,
+};
+use smg_grpc_client::{
+    common_proto as common,
+    tokenizer_bundle::StreamBundle,
+    tokenspeed_proto::{
+        self as ts,
+        token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+    },
+};
+use smg_worker::test_support::RefusedAddress;
+use tokio::sync::oneshot;
+use tonic::{
+    transport::{Channel, Server},
+    Request, Response, Status,
+};
+use zip::{write::SimpleFileOptions, ZipWriter};
+
+use super::spawn_worker_event_reactions;
+use crate::{
+    app_context::{worker_follower_tests::controller_config, AppContext},
+    config::RouterConfig,
+    middleware::{test_support::json_of, TenantRequestMeta},
+    routers::{
+        error,
+        grpc::{mode::Mode, router::GrpcRouter, test_engine::serve_on_loopback},
+        RouterTrait,
+    },
+    server::health::ProbeState,
+    tenant::TenantKey,
+    workflow::{
+        tokenizer_registration::test_support::tokenizer_dir, JobQueue, JobQueueConfig,
+        TokenizerLoadFailure, WorkflowEngines,
+    },
+};
+
+const WAIT: Duration = Duration::from_secs(15);
+
+type TokenizerStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+struct TokenizerStubEngine {
+    calls: Arc<AtomicUsize>,
+    bundle: Arc<StreamBundle>,
+}
+
+#[tonic::async_trait]
+impl TokenSpeedScheduler for TokenizerStubEngine {
+    type GenerateStream = TokenizerStream<ts::GenerateResponse>;
+    type SubscribeKvEventsStream = TokenizerStream<common::KvEventBatch>;
+    type GetTokenizerStream = TokenizerStream<common::GetTokenizerChunk>;
+
+    async fn generate(
+        &self,
+        _request: Request<ts::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        Err(Status::unimplemented("test engine"))
+    }
+
+    async fn health_check(
+        &self,
+        _request: Request<ts::HealthCheckRequest>,
+    ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+        Ok(Response::new(ts::HealthCheckResponse {
+            healthy: true,
+            message: "ok".to_owned(),
+        }))
+    }
+
+    async fn abort(
+        &self,
+        _request: Request<ts::AbortRequest>,
+    ) -> Result<Response<ts::AbortResponse>, Status> {
+        Err(Status::unimplemented("test engine"))
+    }
+
+    async fn get_model_info(
+        &self,
+        _request: Request<ts::GetModelInfoRequest>,
+    ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+        Err(Status::unimplemented("test engine"))
+    }
+
+    async fn get_server_info(
+        &self,
+        _request: Request<ts::GetServerInfoRequest>,
+    ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+        Err(Status::unimplemented("test engine"))
+    }
+
+    async fn get_loads(
+        &self,
+        _request: Request<ts::GetLoadsRequest>,
+    ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+        Err(Status::unimplemented("test engine"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _request: Request<common::SubscribeKvEventsRequest>,
+    ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        Err(Status::unimplemented("test engine"))
+    }
+
+    async fn flush_cache(
+        &self,
+        _request: Request<common::FlushCacheRequest>,
+    ) -> Result<Response<common::FlushCacheResponse>, Status> {
+        Err(Status::unimplemented("test engine"))
+    }
+
+    async fn start_profile(
+        &self,
+        _request: Request<common::StartProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("test engine"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: Request<common::StopProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("test engine"))
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _request: Request<common::GetTokenizerRequest>,
+    ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let chunk = common::GetTokenizerChunk {
+            data: self
+                .bundle
+                .read_bytes()
+                .map_err(|err| Status::internal(err.to_string()))?,
+            sha256: self.bundle.sha256.clone(),
+        };
+        Ok(Response::new(Box::pin(futures::stream::once(async move {
+            Ok(chunk)
+        }))))
+    }
+}
+
+fn chat_tokenizer_dir() -> tempfile::TempDir {
+    let dir = tokenizer_dir();
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"chat_template": "hello"}"#,
+    )
+    .expect("tokenizer_config.json");
+    dir
+}
+
+fn bundle_from_dir(dir: &tempfile::TempDir) -> Arc<StreamBundle> {
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    for name in ["tokenizer.json", "tokenizer_config.json"] {
+        archive
+            .start_file(name, SimpleFileOptions::default())
+            .expect("zip entry");
+        let bytes = fs::read(dir.path().join(name)).expect("read tokenizer file");
+        archive.write_all(&bytes).expect("write zip entry");
+    }
+    let compressed = archive.finish().expect("finish zip").into_inner();
+    let sha256 = Sha256::digest(&compressed)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Arc::new(StreamBundle::from_bytes(&compressed, sha256).expect("stream bundle"))
+}
+
+async fn spawn_tokenizer_engine(
+    calls: Arc<AtomicUsize>,
+    bundle: Arc<StreamBundle>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let service = TokenSpeedSchedulerServer::new(TokenizerStubEngine { calls, bundle });
+    let router = Server::builder().add_service(service);
+    serve_on_loopback(router).await
+}
+
+fn operator<T>(body: T) -> Request<T> {
+    let mut request = Request::new(body);
+    request
+        .metadata_mut()
+        .insert(PRINCIPAL_ENTRY, "test-operator".parse().expect("principal"));
+    request
+}
+
+fn count_request(model: &str) -> CountMessageTokensRequest {
+    serde_json::from_value(json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hello"}]
+    }))
+    .expect("count request")
+}
+
+async fn readiness_answer(state: &ProbeState) -> (StatusCode, Value) {
+    let response = state.readiness_response();
+    (response.status(), json_of(response).await)
+}
+
+async fn start_followed_gateway(
+    gateway_address: SocketAddr,
+    tokenizer_path: Option<String>,
+) -> (Arc<AppContext>, Arc<ProbeState>) {
+    let config = RouterConfig {
+        port: 0,
+        grand_central: true,
+        grand_central_address: Some(gateway_address.to_string()),
+        tokenizer_path,
+        ..RouterConfig::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("the gateway starts"),
+    );
+    app.worker_job_queue
+        .set(JobQueue::new(
+            JobQueueConfig::default(),
+            Arc::downgrade(&app),
+        ))
+        .ok();
+    app.workflow_engines
+        .set(WorkflowEngines::new(&app.router_config))
+        .ok();
+    spawn_worker_event_reactions(&app);
+    let state = ProbeState::new(app.inflight_tracker.clone());
+    (app, state)
+}
+
+async fn register_grpc_worker(
+    control: &mut GrandCentralClient<Channel>,
+    url: &str,
+    models: Vec<String>,
+    labels: HashMap<String, String>,
+    disable_probes: bool,
+) -> WorkerRow {
+    let mut spec = WorkerSpec::default();
+    spec.url = url.to_owned();
+    spec.wire = WireMode::Grpc.into();
+    spec.role = Role::Single.into();
+    spec.runtime = "tokenspeed".to_owned();
+    spec.models = models;
+    spec.labels = labels;
+    if disable_probes {
+        let mut policy = HealthPolicy::default();
+        policy.disabled = true;
+        spec.health_policy = Some(policy);
+    }
+    let mut request = RegisterWorkerRequest::default();
+    request.spec = Some(spec);
+    let event = control
+        .register_worker(operator(request))
+        .await
+        .expect("RegisterWorker succeeds")
+        .into_inner();
+    match event.event {
+        Some(Event::Registered(row)) => row,
+        other => panic!("expected Registered event, got {other:?}"),
+    }
+}
+
+async fn wait_for_healthy_workers(app: &AppContext, count: usize) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let healthy = app
+                .worker_registry
+                .get_all()
+                .iter()
+                .filter(|worker| worker.is_healthy())
+                .count();
+            if healthy >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("followed workers became healthy");
+}
+
+async fn wait_for_readiness_ok(app: &AppContext, state: &ProbeState) {
+    let ready = tokio::time::timeout(WAIT, async {
+        loop {
+            state.recompute(
+                &app.worker_registry,
+                &app.tokenizer_registry,
+                &app.router_config,
+            );
+            if readiness_answer(state).await.0 == StatusCode::OK {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let (status, body) = readiness_answer(state).await;
+    assert!(ready.is_ok(), "readiness stays at {status}: {body}");
+}
+
+async fn bind_test_controller() -> (Controller, SocketAddr, SocketAddr) {
+    let mut controller = Controller::bind(controller_config()).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    controller
+        .identity_as_told("control")
+        .expect("control listener");
+    let gateway_addr = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway address");
+    let control_addr = controller
+        .addresses()
+        .of(Scope::Control)
+        .expect("control address");
+    (controller, gateway_addr, control_addr)
+}
+
+#[tokio::test]
+async fn register_worker_grpc_with_empty_labels_loads_tokenizer_from_model_id() {
+    let (controller, gateway_addr, control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let dir = chat_tokenizer_dir();
+    let model_id = dir.path().to_str().expect("utf-8 path").to_owned();
+    let unserved = RefusedAddress::reserve();
+    let worker_url = format!("grpc://{}", unserved.addr());
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, state) = start_followed_gateway(gateway_addr, None).await;
+        let mut control = GrandCentralClient::connect(format!("http://{control_addr}"))
+            .await
+            .expect("connect control");
+
+        register_grpc_worker(
+            &mut control,
+            &worker_url,
+            vec![model_id.clone()],
+            HashMap::new(),
+            true,
+        )
+        .await;
+        wait_for_healthy_workers(&app, 1).await;
+        wait_for_readiness_ok(&app, &state).await;
+
+        assert!(app.tokenizer_registry.contains(&model_id));
+        assert_eq!(app.tokenizer_load_failures.get(&model_id), None);
+        let router = GrpcRouter::new(&app, Mode::Regular).expect("regular router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let response = router
+            .route_messages_count_tokens(None, &tenant, count_request(&model_id), &model_id)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served.expect("controller stops");
+}
+
+#[tokio::test]
+async fn register_worker_grpc_with_empty_labels_fetches_tokenizer_via_get_tokenizer() {
+    const MODEL: &str = "/engine-only/registered-model";
+    let (controller, gateway_addr, control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let dir = chat_tokenizer_dir();
+    let bundle = bundle_from_dir(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (engine_addr, engine_handle) = spawn_tokenizer_engine(Arc::clone(&calls), bundle).await;
+    let worker_url = format!("grpc://{engine_addr}");
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, state) = start_followed_gateway(gateway_addr, None).await;
+        let mut control = GrandCentralClient::connect(format!("http://{control_addr}"))
+            .await
+            .expect("connect control");
+
+        let row = register_grpc_worker(
+            &mut control,
+            &worker_url,
+            vec![MODEL.to_owned()],
+            HashMap::new(),
+            false,
+        )
+        .await;
+        wait_for_healthy_workers(&app, 1).await;
+        wait_for_readiness_ok(&app, &state).await;
+
+        assert!(app.tokenizer_registry.contains(MODEL));
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+        let router = GrpcRouter::new(&app, Mode::Regular).expect("regular router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let response = router
+            .route_messages_count_tokens(None, &tenant, count_request(MODEL), MODEL)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut removal = DeregisterWorkerRequest::default();
+        removal.worker_id = row.id;
+        removal.revision = row.revision;
+        removal.drain = false;
+        control
+            .deregister_worker(operator(removal))
+            .await
+            .expect("deregister worker");
+        tokio::time::timeout(WAIT, async {
+            while app.tokenizer_registry.contains(MODEL) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("tokenizer released on deregister");
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    engine_handle.abort();
+    served.expect("controller stops");
+}
+
+#[tokio::test]
+async fn register_worker_grpc_with_unresolvable_model_id_records_load_failure() {
+    const MODEL: &str = "/nonexistent/unresolvable-model";
+    let (controller, gateway_addr, control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let unserved = RefusedAddress::reserve();
+    let worker_url = format!("grpc://{}", unserved.addr());
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, state) = start_followed_gateway(gateway_addr, None).await;
+        let mut control = GrandCentralClient::connect(format!("http://{control_addr}"))
+            .await
+            .expect("connect control");
+
+        register_grpc_worker(
+            &mut control,
+            &worker_url,
+            vec![MODEL.to_owned()],
+            HashMap::new(),
+            true,
+        )
+        .await;
+        wait_for_healthy_workers(&app, 1).await;
+
+        let failure = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(failure) = app.tokenizer_load_failures.get(MODEL) {
+                    break failure;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("failure recorded for unresolvable model");
+        assert!(
+            matches!(failure, TokenizerLoadFailure::Failed(_)),
+            "expected Failed after attempting load and GetTokenizer, got {failure:?}"
+        );
+
+        state.recompute(
+            &app.worker_registry,
+            &app.tokenizer_registry,
+            &app.router_config,
+        );
+        let (status, body) = readiness_answer(&state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["models"][0]["reason"], "tokenizer_not_ready");
+
+        let router = GrpcRouter::new(&app, Mode::Regular).expect("regular router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let response = router
+            .route_messages_count_tokens(None, &tenant, count_request(MODEL), MODEL)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "tokenizer_load_failed"
+        );
+        assert!(response.headers().get(RETRY_AFTER).is_none());
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served.expect("controller stops");
+}
+
+#[tokio::test]
+async fn register_worker_grpc_precedence_and_wildcard_behavior() {
+    const LABELED_MODEL: &str = "/nonexistent/labeled-model";
+    const FLAGGED_MODEL: &str = "/nonexistent/flagged-model";
+    let (controller, gateway_addr, control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let dir = chat_tokenizer_dir();
+    let source = dir.path().to_str().expect("utf-8 path").to_owned();
+    let (w1, w2, w3) = (
+        RefusedAddress::reserve(),
+        RefusedAddress::reserve(),
+        RefusedAddress::reserve(),
+    );
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app_plain, _) = start_followed_gateway(gateway_addr, None).await;
+        let (app_flagged, _) = start_followed_gateway(gateway_addr, Some(source.clone())).await;
+        let mut control = GrandCentralClient::connect(format!("http://{control_addr}"))
+            .await
+            .expect("connect control");
+
+        register_grpc_worker(
+            &mut control,
+            &format!("grpc://{}", w1.addr()),
+            vec![LABELED_MODEL.to_owned()],
+            HashMap::from([("tokenizer_path".to_owned(), source.clone())]),
+            true,
+        )
+        .await;
+        register_grpc_worker(
+            &mut control,
+            &format!("grpc://{}", w2.addr()),
+            vec![FLAGGED_MODEL.to_owned()],
+            HashMap::new(),
+            true,
+        )
+        .await;
+        register_grpc_worker(
+            &mut control,
+            &format!("grpc://{}", w3.addr()),
+            Vec::new(),
+            HashMap::new(),
+            true,
+        )
+        .await;
+
+        wait_for_healthy_workers(&app_plain, 3).await;
+        wait_for_healthy_workers(&app_flagged, 3).await;
+
+        tokio::time::timeout(WAIT, async {
+            while !app_plain.tokenizer_registry.contains(LABELED_MODEL)
+                || !app_flagged.tokenizer_registry.contains(FLAGGED_MODEL)
+                || app_plain.tokenizer_load_failures.get(UNKNOWN_MODEL_ID)
+                    != Some(TokenizerLoadFailure::NoSource)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("explicit label, router flag, and wildcard NoSource all held");
+        assert!(app_plain.tokenizer_registry.contains(LABELED_MODEL));
+        assert!(app_flagged.tokenizer_registry.contains(FLAGGED_MODEL));
+        assert!(!app_plain.tokenizer_registry.contains(UNKNOWN_MODEL_ID));
+        assert_eq!(
+            app_plain.tokenizer_load_failures.get(UNKNOWN_MODEL_ID),
+            Some(TokenizerLoadFailure::NoSource)
+        );
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served.expect("controller stops");
+}

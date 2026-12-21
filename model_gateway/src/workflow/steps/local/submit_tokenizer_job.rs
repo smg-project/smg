@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
+use openai_protocol::UNKNOWN_MODEL_ID;
 use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -69,6 +70,7 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
                 worker.model_id(),
                 labels,
                 chat_template.clone(),
+                None,
             )
             .await;
         }
@@ -87,11 +89,13 @@ pub(crate) async fn submit_tokenizer_job(
     model_id: &str,
     labels: &HashMap<String, String>,
     chat_template: Option<String>,
+    fallback_model_id: Option<&str>,
 ) {
     let tokenizer_path: String = if let Some(source) = tokenizer_source(
         labels,
         app_context.router_config.tokenizer_path.as_deref(),
         app_context.router_config.model_path.as_deref(),
+        fallback_model_id,
     ) {
         source.to_string()
     } else {
@@ -145,14 +149,15 @@ pub(crate) async fn submit_tokenizer_job(
     }
 }
 
-/// Some workers report only `model_id`. Use it after the worker's path labels and the router's
-/// `--tokenizer-path` and `--model-path`, ignoring empty values. If loading that ID fails,
-/// the gateway may fetch a gRPC worker's bundle. For ZMQ, the gateway must be able to load
-/// the fallback ID itself as a path or Hub ID.
+/// Some workers report only `model_id`, and imported workers may declare their model in
+/// `WorkerSpec.models` with no labels. Use `labels["model_id"]` and then `fallback_model_id`
+/// (ignoring empty values and `UNKNOWN_MODEL_ID`) after path labels and router flags.
+/// If loading that ID fails, the gateway may fetch a gRPC worker's bundle.
 fn tokenizer_source<'a>(
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,
+    fallback_model_id: Option<&'a str>,
 ) -> Option<&'a str> {
     let usable = |path: &&str| !path.is_empty();
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
@@ -161,6 +166,7 @@ fn tokenizer_source<'a>(
         .or_else(|| router_tokenizer_path.filter(usable))
         .or_else(|| router_model_path.filter(usable))
         .or_else(|| label("model_id"))
+        .or_else(|| fallback_model_id.filter(|id| !id.trim().is_empty() && *id != UNKNOWN_MODEL_ID))
 }
 
 #[cfg(test)]

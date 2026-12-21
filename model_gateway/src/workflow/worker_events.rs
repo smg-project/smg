@@ -119,5 +119,18 @@ async fn load_tokenizer_of_import(
         Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
         card => context.router_config.chat_template.clone().or(card),
     };
-    submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
+    let fallback_model_id = spec.models.primary().map(|card| card.id.as_str());
+    submit_tokenizer_job(
+        context,
+        job_queue,
+        model_id,
+        &spec.labels,
+        chat_template,
+        fallback_model_id,
+    )
+    .await;
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/workflow/worker_events/tests.rs"]
+mod tests;
