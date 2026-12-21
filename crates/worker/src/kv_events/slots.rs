@@ -82,10 +82,10 @@ impl<T> Slots<T> {
         self.engines.values().filter_map(|slot| slot.task.as_ref())
     }
 
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&str, &mut T)> {
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.engines
-            .iter_mut()
-            .filter_map(|(k, s)| Some((k.as_str(), s.task.as_mut()?)))
+            .values_mut()
+            .filter_map(|slot| slot.task.as_mut())
     }
 
     pub(super) fn insert(&mut self, key: String, task: T) {

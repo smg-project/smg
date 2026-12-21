@@ -6,9 +6,12 @@
 //! - Carrier or `Loads` leaves stop and await the slot task; non-carrier `Events` leaves await member cleanup.
 //! - Freeing a slot starts its members' stream; ended tasks restart on join.
 
-use std::sync::{
-    atomic::{fence, AtomicBool, AtomicU64, Ordering},
-    Arc, OnceLock, Weak,
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{fence, AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock, Weak,
+    },
 };
 
 use arc_swap::ArcSwap;
@@ -217,6 +220,8 @@ struct Reservation {
     runtime: Option<Weak<WorkerRuntime>>,
     /// The URL of the worker that carried the stream.
     worker_url: String,
+    /// Worker URLs ever placed on this subscription's roster (plus its carrier).
+    served: HashSet<String>,
     /// Non-carrier `Events` members that left while this removal ran.
     departing: Vec<(String, Member)>,
     /// Workers whose pushed-load and engine-stall flags clear if unfiled on lift.
@@ -231,6 +236,8 @@ struct WorkerSubscription {
     kind: SubscriptionKind,
     /// The URL of the worker that carries the stream.
     worker_url: String,
+    /// Worker URLs ever placed on this subscription's roster (plus its carrier).
+    served: HashSet<String>,
     /// The workers the stream's records reach: gone once the stream is over.
     roster: Weak<ArcSwap<EngineRoster>>,
     /// Shared runtime whose KV subscription flags clear when this slot retires.
@@ -566,6 +573,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             };
             if !again {
                 handles.join(&key, worker, model_id, kind);
+                Self::cancel_forget(&mut handles, &url);
                 // Ahead of the first record a running stream brings the worker.
                 if self.load_sink.get().and_then(Weak::upgrade).is_some() {
                     worker.enable_load_timeline();
@@ -573,8 +581,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             retire_on_drop.worker = None;
             if let Some((roster, active_kind, carrier_rt)) = roster {
+                let updated = Self::roster(&handles, &self.start(), &key);
+                if let Some(Slot::Active(sub)) = handles.get_mut(&key) {
+                    sub.served
+                        .extend(updated.all().iter().map(|w| w.url().to_owned()));
+                }
                 let _g = self.avail_lock.lock();
-                roster.store(Arc::new(Self::roster(&handles, &self.start(), &key)));
+                roster.store(Arc::new(updated));
                 if kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Events {
                     let rt = carrier_rt.as_ref().and_then(Weak::upgrade);
                     Self::init_events_member(&url, worker, Self::unavail(rt.as_deref()));
@@ -842,7 +855,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let (slot_key, registry) = (key.to_string(), Arc::clone(start.registry));
         let (freed_places, stopped) = (start.freed_places.clone(), Arc::clone(start.stopped));
         let avail_lock = Arc::clone(start.avail_lock);
-        let roster = Arc::new(ArcSwap::from_pointee(Self::roster(handles, start, key)));
+        let initial = Self::roster(handles, start, key);
+        let mut served: HashSet<String> =
+            initial.all().iter().map(|w| w.url().to_owned()).collect();
+        served.insert(url.clone());
+        let roster = Arc::new(ArcSwap::from_pointee(initial));
         let reached = Arc::downgrade(&roster);
 
         #[expect(
@@ -1004,6 +1021,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 model_id,
                 kind,
                 worker_url: url,
+                served,
                 roster: reached,
                 runtime,
                 shutdown_tx,
@@ -1240,7 +1258,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
         let mut retire_on_drop = self.arm_retire(Some(worker));
-        let (key, settled) = {
+        let (key, settled, pending) = {
             let mut handles = self.worker_handles.lock().await;
             retire_on_drop.worker = None;
             if !Self::still_held(&self.start(), worker) {
@@ -1264,28 +1282,25 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let left = handles.leave(&key, url).map(|m| (url, m));
             let w = Some(Arc::downgrade(worker));
             let settled = Self::settle(&mut handles, &self.start(), &key, left, w);
-            let _ = Self::queue_forget(&mut handles, worker);
+            let pending = Self::queue_forget(&mut handles, worker);
             liveness::retire_engine_stall(worker, "load stream disabled");
-            (key, settled)
+            (key, settled, pending)
         };
         if matches!(settled, Settled::Stop(_)) {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
         }
         self.finish_removal(&key, settled).await;
+        for mut done in pending {
+            let _ = done.changed().await;
+        }
     }
 
     fn queue_forget(handles: &mut Slots<Slot>, w: &Arc<dyn Worker>) -> Vec<watch::Receiver<()>> {
-        let (url, base, mut pending) = (w.url(), w.base_url(), Vec::new());
-        let rank = |e: &str| e == base || url.strip_prefix(e).is_some_and(|r| r.starts_with('@'));
+        let (url, mut pending) = (w.url(), Vec::new());
         let same = |p: &Weak<dyn Worker>| std::ptr::addr_eq(p.as_ptr(), Arc::as_ptr(w));
-        for (key, slot) in handles.iter_mut() {
+        for slot in handles.values_mut() {
             let Slot::Removing(res) = slot else { continue };
-            let hit = [key, res.worker_url.as_str()].contains(&url)
-                || key == base
-                || key.strip_prefix("loads ").is_some_and(rank)
-                || res.forget_loads.iter().any(|(u, _)| u == url)
-                || res.departing.iter().any(|(u, _)| u == url);
-            if hit && res.done.has_changed().is_ok() {
+            if res.served.contains(url) && res.done.has_changed().is_ok() {
                 if !res.forget_loads.iter().any(|(u, p)| u == url && same(p)) {
                     res.forget_loads.push((url.to_owned(), Arc::downgrade(w)));
                 }
@@ -1295,10 +1310,18 @@ impl<H: KvEventHost> KvEventCollector<H> {
         pending
     }
 
+    fn cancel_forget(handles: &mut Slots<Slot>, url: &str) {
+        for slot in handles.values_mut() {
+            if let Slot::Removing(res) = slot {
+                res.forget_loads.retain(|(u, _)| u != url);
+            }
+        }
+    }
+
     /// Ends an active subscription held by `worker` while it remains registered.
     pub async fn stop_worker_stream(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
-        let (key, settled) = {
+        let (key, settled, pending) = {
             let mut handles = self.worker_handles.lock().await;
             let Some(key) = handles.key_of(url).filter(|k| handles.holds(k, worker)) else {
                 return;
@@ -1307,12 +1330,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let left = handles.leave(&key, url).map(|m| (url, m));
             let w = Some(Arc::downgrade(worker));
             let settled = Self::settle(&mut handles, &self.start(), &key, left, w);
-            (key, settled)
+            let pending = Self::queue_forget(&mut handles, worker);
+            (key, settled, pending)
         };
         if matches!(settled, Settled::Stop(_)) {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a worker whose stream was turned off");
         }
         self.finish_removal(&key, settled).await;
+        for mut done in pending {
+            let _ = done.changed().await;
+        }
     }
 
     fn forget_loads_if_unfiled(
@@ -1389,7 +1416,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         key: &str,
     ) -> Option<WorkerSubscription> {
         match handles.remove(key) {
-            Some(Slot::Active(sub)) => {
+            Some(Slot::Active(mut sub)) => {
                 if let Some(roster) = sub.roster.upgrade() {
                     let _g = start.avail_lock.lock();
                     roster.store(Arc::new(EngineRoster::default()));
@@ -1415,6 +1442,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         kind: sub.kind,
                         runtime: sub.runtime.clone(),
                         worker_url: sub.worker_url.clone(),
+                        served: std::mem::take(&mut sub.served),
                         departing: Vec::new(),
                         forget_loads: Vec::new(),
                     }),
@@ -1834,7 +1862,7 @@ mod tests {
                 // cleanup waits at that lock once its loop has returned.
                 let mut handles = collector.worker_handles.lock().await;
                 handles.leave(&url, &url);
-                let Some(Slot::Active(sub)) = handles.remove(&url) else {
+                let Some(Slot::Active(mut sub)) = handles.remove(&url) else {
                     panic!("an active subscription");
                 };
                 let mut done = sub.done.clone();
@@ -1847,6 +1875,7 @@ mod tests {
                         kind: sub.kind,
                         runtime: sub.runtime.clone(),
                         worker_url: sub.worker_url.clone(),
+                        served: std::mem::take(&mut sub.served),
                         departing: Vec::new(),
                         forget_loads: Vec::new(),
                     }),
@@ -3193,6 +3222,7 @@ mod tests {
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Events,
                 worker_url: url.to_string(),
+                served: HashSet::from([url.to_string()]),
                 roster: Weak::new(),
                 runtime: None,
                 shutdown_tx,
@@ -3266,6 +3296,7 @@ mod tests {
                     kind: SubscriptionKind::Events,
                     runtime: None,
                     worker_url: url.to_string(),
+                    served: HashSet::from([url.to_string()]),
                     departing: Vec::new(),
                     forget_loads: Vec::new(),
                 }),
@@ -3425,7 +3456,7 @@ mod tests {
                 streams,
                 "{kind:?}: subscribe calls for the engine's four ranks"
             );
-            let mut ids = std::collections::HashSet::new();
+            let mut ids = HashSet::new();
             for worker in &ranks {
                 let (active, removing) = collector.slot_ids(worker.url()).await;
                 ids.insert(active.expect("each rank reads the stream of its slot"));
@@ -3520,6 +3551,7 @@ mod tests {
                 kind: SubscriptionKind::Loads,
                 runtime: None,
                 worker_url: "grpc://127.0.0.1:19".to_string(),
+                served: HashSet::from(["grpc://127.0.0.1:19".to_string()]),
                 departing: Vec::new(),
                 forget_loads: Vec::new(),
             }),

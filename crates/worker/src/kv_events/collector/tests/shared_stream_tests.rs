@@ -1039,6 +1039,7 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Loads,
                 worker_url: rank0.url().to_string(),
+                served: HashSet::from([rank0.url().to_string()]),
                 roster: weak_roster,
                 runtime: None,
                 shutdown_tx,
@@ -1110,6 +1111,7 @@ async fn a_mid_join_retirement_reaps_an_aborted_task_and_restarts_the_stream() {
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Loads,
                 worker_url: rank0.url().to_string(),
+                served: HashSet::from([rank0.url().to_string()]),
                 roster: weak_roster,
                 runtime: None,
                 shutdown_tx,
@@ -1175,6 +1177,7 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Loads,
                 worker_url: rank0.url().to_string(),
+                served: HashSet::from([rank0.url().to_string()]),
                 roster: Weak::new(),
                 runtime: None,
                 shutdown_tx,
@@ -1237,6 +1240,7 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
                 model_id: "m".to_string(),
                 kind: SubscriptionKind::Loads,
                 worker_url: rank0.url().to_string(),
+                served: HashSet::from([rank0.url().to_string()]),
                 roster: Weak::new(),
                 runtime: None,
                 shutdown_tx,
@@ -3172,6 +3176,334 @@ async fn non_streaming_replacement_after_stop_clears_late_pushed_load_on_task_ex
     assert_eq!(
         reach(&collector, ranks[0].url()).await,
         objects([&ranks[0]])
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejoin_invalidates_queued_forget_loads_so_old_removal_keeps_new_stream_wedged_veto() {
+    use std::{future::Future, task::Context};
+
+    let base = "grpc://rejoin-keeps-wedged:9000";
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let host = GatedRestartHost::new((entered_tx, release_rx));
+    let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+    let registry = Arc::new(WorkerRegistry::new());
+    collector.set_worker_registry(&registry);
+    let engine = ScriptedEngine::new(Script::Open);
+
+    let rank_a = engine.rank_worker(base, 1, 4);
+    let url = rank_a.url().to_string();
+    let loads_key =
+        KvEventCollector::<GatedRestartHost>::slot_key(&rank_a, SubscriptionKind::Loads);
+    registry.register(Arc::clone(&rank_a)).expect("register A");
+    collector
+        .on_worker_added(&rank_a, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("A events stream opens");
+    let rt = rank_a.runtime_state().expect("runtime");
+
+    let rank_b = engine.rank_worker(base, 1, 4);
+    registry.register_or_replace(Arc::clone(&rank_b));
+    assert!(Arc::ptr_eq(&rt, &rank_b.runtime_state().expect("runtime")));
+
+    let mut removal = std::pin::pin!(collector.on_worker_removed(&url));
+    {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            removal.as_mut().poll(&mut cx).is_pending(),
+            "A's Events removal pauses in sink cleanup"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("A entered sink removal")
+        .expect("entered channel");
+    assert!(collector.slot_ids(&url).await.1.is_some());
+
+    {
+        let mut without = std::pin::pin!(collector.on_worker_added_without_stream(&rank_b));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            without.as_mut().poll(&mut cx).is_pending(),
+            "non-streaming add queues B on A's draining Events slot and waits"
+        );
+    }
+
+    collector
+        .on_worker_added(&rank_b, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("B loads stream opens");
+    rt.note_load_record();
+    liveness::on_load_report(
+        &rank_b,
+        Some(rt.as_ref()),
+        0,
+        Some(Duration::from_secs(5)),
+        true,
+        None,
+    );
+    assert_eq!(rank_b.stall_reason(), Some(StallReason::Wedged));
+    assert!(rt.engine_stalled());
+    assert!(rt.pushes_load_records());
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives B's Loads->Events switch concurrently while A's removal is paused"
+    )]
+    let switch = tokio::spawn({
+        let collector = Arc::clone(&collector);
+        let rank_b = Arc::clone(&rank_b);
+        async move {
+            collector
+                .on_worker_added(&rank_b, SubscriptionKind::Events)
+                .await;
+        }
+    });
+    wait_until(
+        "B left Loads and is unfiled waiting on A's Events reservation",
+        || {
+            collector
+                .worker_handles
+                .try_lock()
+                .is_ok_and(|h| h.key_of(&url).is_none() && h.get(&loads_key).is_none())
+        },
+    )
+    .await;
+    assert!(!switch.is_finished());
+    assert!(collector.slot_ids(&url).await.1.is_some());
+    assert_eq!(rank_b.stall_reason(), Some(StallReason::Wedged));
+
+    let _ = release_tx.send(());
+    removal.await;
+    tokio::time::timeout(Duration::from_secs(5), switch)
+        .await
+        .expect("Loads->Events switch completes after A lifts")
+        .expect("switch task");
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(3))
+        .await
+        .expect("B events stream opens");
+
+    assert_eq!(
+        rank_b.stall_reason(),
+        Some(StallReason::Wedged),
+        "A's deferred reset must not clear B's newer Wedged veto during Loads->Events switch"
+    );
+    assert!(
+        rt.engine_stalled(),
+        "A's deferred reset must not clear B's newer engine_stalled flag"
+    );
+    assert!(
+        rt.pushes_load_records(),
+        "A's deferred reset must not clear B's newer pushed_loads mark"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_streaming_registration_waits_only_for_draining_slots_that_served_its_url() {
+    use std::{future::Future, task::Context};
+
+    struct GatedLoadSink {
+        monitor: Arc<WorkerMonitor>,
+        gate: parking_lot::Mutex<Option<RemoveGate>>,
+    }
+
+    impl PushedLoadSink for GatedLoadSink {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            received_at: Instant,
+        ) {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            Arc::clone(&self.monitor).push_load(worker, dp_rank, record, received_at);
+        }
+
+        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+            self.monitor.stream_connected(worker);
+        }
+    }
+
+    let make_plain = |engine: &FedEngine, url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connector(Arc::new(engine.clone()))
+                .build(),
+        )
+    };
+
+    let base = "grpc://unrelated-plain-events:9000";
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let host = GatedRestartHost::new((entered_tx, release_rx));
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let registry = Arc::new(WorkerRegistry::new());
+    collector.set_worker_registry(&registry);
+    let engine = ScriptedEngine::new(Script::Open);
+
+    let plain = engine.worker(base);
+    registry
+        .register(Arc::clone(&plain))
+        .expect("register plain");
+    collector
+        .on_worker_added(&plain, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("plain events stream opens");
+
+    registry.remove_by_url(base);
+    let mut removal = std::pin::pin!(collector.on_worker_removed(base));
+    {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            removal.as_mut().poll(&mut cx).is_pending(),
+            "plain Events removal pauses in sink cleanup"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("plain entered sink removal")
+        .expect("entered channel");
+    assert!(collector.slot_ids(base).await.1.is_some());
+
+    let rank1 = engine.rank_worker(base, 1, 4);
+    registry
+        .register(Arc::clone(&rank1))
+        .expect("register rank1");
+    {
+        let mut add = std::pin::pin!(collector.on_worker_added_without_stream(&rank1));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            add.as_mut().poll(&mut cx).is_ready(),
+            "non-streaming rank registration must not block on unrelated unranked Events removal at same base URL"
+        );
+    }
+
+    let plain_next = engine.worker(base);
+    registry
+        .register(Arc::clone(&plain_next))
+        .expect("register plain replacement");
+    let mut plain_add = std::pin::pin!(collector.on_worker_added_without_stream(&plain_next));
+    {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            plain_add.as_mut().poll(&mut cx).is_pending(),
+            "non-streaming replacement for the served unranked URL still waits for its draining Events slot"
+        );
+    }
+    let _ = release_tx.send(());
+    plain_add.await;
+    removal.await;
+    collector.stop().await;
+
+    let base = "grpc://unrelated-loads-rank:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let sink = Arc::new(GatedLoadSink {
+        monitor,
+        gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
+    });
+    let engine = FedEngine::default();
+    let collector = new_collector();
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank0 = engine.rank(base, 0);
+    registry
+        .register(Arc::clone(&rank0))
+        .expect("register rank0");
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Loads)
+        .await;
+    wait_until("rank0 shared loads stream opens", || {
+        engine.calls() == 1 && engine.open() == 1
+    })
+    .await;
+    let rt0 = rank0.runtime_state().expect("runtime");
+
+    engine.send(0, 5);
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("rank0 push_load entered")
+        .expect("entered channel");
+
+    let mut stop = std::pin::pin!(collector.stop_worker_stream(&rank0));
+    {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "stop waits for draining shared loads stream"
+        );
+    }
+
+    let plain = make_plain(&engine, base);
+    registry
+        .register(Arc::clone(&plain))
+        .expect("register plain");
+    {
+        let mut add = std::pin::pin!(collector.on_worker_added_without_stream(&plain));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            add.as_mut().poll(&mut cx).is_ready(),
+            "non-streaming unranked registration must not block on draining shared Loads slot"
+        );
+    }
+
+    let rank2 = engine.rank(base, 2);
+    registry
+        .register(Arc::clone(&rank2))
+        .expect("register rank2");
+    {
+        let mut add = std::pin::pin!(collector.on_worker_added_without_stream(&rank2));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            add.as_mut().poll(&mut cx).is_ready(),
+            "non-streaming unserved rank must not block on draining shared Loads slot that never served it"
+        );
+    }
+
+    let rank0_next = engine.rank(base, 0);
+    registry.register_or_replace(Arc::clone(&rank0_next));
+    assert!(Arc::ptr_eq(
+        &rt0,
+        &rank0_next.runtime_state().expect("runtime")
+    ));
+    let mut replace = std::pin::pin!(collector.on_worker_added_without_stream(&rank0_next));
+    {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            replace.as_mut().poll(&mut cx).is_pending(),
+            "non-streaming replacement for served rank0 still waits for draining shared Loads slot"
+        );
+    }
+    let _ = release_tx.send(());
+    replace.await;
+    stop.await;
+    assert!(
+        !rt0.pushes_load_records(),
+        "draining shared Loads slot clears served rank0 replacement's late pushed_loads mark"
     );
     collector.stop().await;
 }
