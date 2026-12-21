@@ -4749,10 +4749,10 @@ fn explicit_thinking(params: &ChatTemplateParams) -> Option<bool> {
 }
 
 /// Per DeepSeek's encoding README, preserve all reasoning when a system
-/// message declares `tools`; otherwise drop earlier reasoning. (The shims read
-/// the list with the developer role as written, as the engine's renderers
-/// hand it to their tokenizer wrappers, and a request's tools ride on the
-/// system message [`inject_tools_and_response_format`] attaches them to.)
+/// message declares `tools`; otherwise drop earlier reasoning. Request-level
+/// tools keep reasoning directly inside `deepseek_v32::render_into` on V3.2,
+/// and via the system message [`inject_tools_and_response_format`] attaches on
+/// V4.
 fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
     !messages.iter().any(|m| {
         m.get("role").and_then(|r| r.as_str()) == Some("system")
@@ -4780,14 +4780,10 @@ fn deepseek_response_format(
     truthy(&schema).then_some(schema)
 }
 
-/// Attach `tools`, and the request's response format where one is given (V4
-/// alone gives one), to a leading system message (an empty one put first when
-/// the conversation does not open with one) so the V3.2/V4 encoder renders
-/// the tools block, and V4's then the `## Response Format:` block, there. Mirrors the wrapper step in
-/// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving
-/// path, which put the tools there; DeepSeek's API writes the response format
-/// after them. Returns `None` when no rewrite is needed so callers can pass
-/// the input slice directly in the common path.
+/// Attach `tools` and the request's `response_format` to a leading system
+/// message (prepending an empty one when needed) for `apply_deepseek_v4`; V3.2
+/// attaches borrowed request tools directly inside `deepseek_v32::render_into`.
+/// Returns `None` when no rewrite is needed so callers borrow the input slice.
 fn inject_tools_and_response_format(
     messages: &[serde_json::Value],
     tools: Option<&[serde_json::Value]>,
@@ -4822,12 +4818,13 @@ fn apply_deepseek_v32_spans(
     prefix_reserve: usize,
 ) -> Result<(marks::SpanPrompt, bool)> {
     // Request tools ride on the leading system turn inside `render_spans`
-    // without cloning `messages` or `tools`; V3.2 renders no request `response_format`.
+    // without cloning; no request `response_format` because DeepSeek's API,
+    // whose prompt that block follows, does not serve V3.2.
     let request_tools = params.tools.filter(|tools| !tools.is_empty());
     let thinking_mode = derive_thinking_mode(params);
     let encode_params = deepseek_v32::EncodeParams {
         add_default_bos_token: true,
-        drop_thinking: request_tools.is_none() && resolve_drop_thinking(messages),
+        drop_thinking: resolve_drop_thinking(messages),
     };
     deepseek_v32::render_spans(
         messages,

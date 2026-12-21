@@ -229,10 +229,12 @@ fn render_message<S: PromptSink>(
     prompt: &mut S,
     index: usize,
     messages: &[Value],
+    override_tools: Option<Option<&[&Value]>>,
     last_user_idx: Option<usize>,
     thinking_mode: ThinkingMode,
 ) -> Result<(), DsEncodingError> {
     let turn = Turn::read(index, messages)?;
+    let tools = override_tools.unwrap_or_else(|| turn.tools.as_deref());
 
     // The thinking token after a user or developer message opens the thinking
     // at the last user turn in thinking mode and closes it everywhere else.
@@ -241,9 +243,9 @@ fn render_message<S: PromptSink>(
     match turn.role {
         "system" => {
             prompt.push_str(turn.content);
-            push_tools_and_response_format(prompt, turn.tools.as_deref(), turn.response_format);
+            push_tools_and_response_format(prompt, tools, turn.response_format);
         }
-        "developer" => render_developer(prompt, &turn, opens_thinking)?,
+        "developer" => render_developer(prompt, &turn, tools, opens_thinking)?,
         "user" => render_user(prompt, turn.content, opens_thinking),
         "assistant" => {
             // The turn's thinking goes out in thinking mode after the last
@@ -274,11 +276,12 @@ fn thinking_token(opens_thinking: bool) -> &'static str {
 fn render_developer<S: PromptSink>(
     prompt: &mut S,
     turn: &Turn<'_>,
+    tools: Option<&[&Value]>,
     opens_thinking: bool,
 ) -> Result<(), DsEncodingError> {
     let content = turn.developer_content()?;
     prompt.push_control(USER);
-    push_tools_and_response_format(prompt, turn.tools.as_deref(), turn.response_format);
+    push_tools_and_response_format(prompt, tools, turn.response_format);
     let _ = write!(prompt, "\n\n# The user's message is: {content}");
     prompt.push_control(ASSISTANT);
     prompt.push_control(thinking_token(opens_thinking));
@@ -598,20 +601,21 @@ fn render_into<S: PromptSink>(
     let clean = marks::without_marks(messages);
     let owned_dropped;
     let mut orig_indices = None;
-    let full_messages: &[Value] = if thinking_mode.is_thinking() && params.drop_thinking {
-        let last_user_idx = find_last_user_index(&clean);
-        if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
-            let (dropped, indices) =
-                drop_thinking_messages_with_indices(clean.into_owned(), last_user_idx, KEPT);
-            owned_dropped = dropped;
-            orig_indices = Some(indices);
-            &owned_dropped
+    let full_messages: &[Value] =
+        if thinking_mode.is_thinking() && params.drop_thinking && request_tools.is_none() {
+            let last_user_idx = find_last_user_index(&clean);
+            if drop_thinking_would_change(&clean, last_user_idx, KEPT) {
+                let (dropped, indices) =
+                    drop_thinking_messages_with_indices(clean.into_owned(), last_user_idx, KEPT);
+                owned_dropped = dropped;
+                orig_indices = Some(indices);
+                &owned_dropped
+            } else {
+                &clean
+            }
         } else {
             &clean
-        }
-    } else {
-        &clean
-    };
+        };
     let remap_err = |mut err: DsEncodingError| {
         if let (Some(map), DsEncodingError::InvalidToolMessages { index, .. }) =
             (&orig_indices, &mut err)
@@ -632,6 +636,9 @@ fn render_into<S: PromptSink>(
     // Read behind the drop, which can move the last user turn.
     let last_user_idx = find_last_user_index(full_messages);
     let mut idx = 0;
+    let clean_tools;
+    let converted;
+    let mut first_tools_override: Option<Option<&[&Value]>> = None;
     let mut synthetic_leading_system = false;
     // Checked only when tools exist and on raw messages so tool-less renders pay
     // zero cost and a marked `"system"` role still gets a synthetic leading turn.
@@ -641,35 +648,16 @@ fn render_into<S: PromptSink>(
             .and_then(|m| m.get("role"))
             .and_then(Value::as_str)
             == Some("system");
-        let clean_tools = marks::without_marks(request_tools);
-        let converted = tools_from_openai_format(&clean_tools);
+        clean_tools = marks::without_marks(request_tools);
+        converted = tools_from_openai_format(&clean_tools);
         let carried = (!converted.is_empty()).then_some(converted.as_slice());
         if !first_is_system {
             synthetic_leading_system = true;
             if let Some(tools) = carried {
                 push_tools_and_response_format(prompt, Some(tools), None);
             }
-        } else if orig_indices.as_ref().is_none_or(|m| m.first() == Some(&0)) {
-            if let Some(first) = full_messages.first() {
-                match text(first, "role") {
-                    "system" => {
-                        let turn = Turn::read(0, full_messages)?;
-                        prompt.push_str(turn.content);
-                        push_tools_and_response_format(prompt, carried, turn.response_format);
-                        idx = 1;
-                    }
-                    // A raw `"system"` role shadowed by a colliding marked `"developer"` key.
-                    "developer" => {
-                        let mut turn = Turn::read(0, full_messages)?;
-                        turn.tools = (!converted.is_empty()).then_some(converted);
-                        let opens_thinking =
-                            equals_last_user(0, last_user_idx) && thinking_mode.is_thinking();
-                        render_developer(prompt, &turn, opens_thinking).map_err(remap_err)?;
-                        idx = 1;
-                    }
-                    _ => {}
-                }
-            }
+        } else {
+            first_tools_override = Some(carried);
         }
     }
 
@@ -682,10 +670,10 @@ fn render_into<S: PromptSink>(
                     .count();
             let run_len = run_end - idx;
             let call_count = if idx == 0 && synthetic_leading_system {
-                return Err(remap_err(DsEncodingError::InvalidToolMessages {
+                return Err(DsEncodingError::InvalidToolMessages {
                     index: 0,
                     context: "tool result follows a system message, not an assistant turn with tool_calls".to_string(),
-                }));
+                });
             } else {
                 tool_run_call_count(idx, full_messages).map_err(remap_err)?
             };
@@ -727,8 +715,16 @@ fn render_into<S: PromptSink>(
             }
             idx = run_end;
         } else {
-            render_message(prompt, idx, full_messages, last_user_idx, thinking_mode)
-                .map_err(remap_err)?;
+            let override_tools = if idx == 0 { first_tools_override } else { None };
+            render_message(
+                prompt,
+                idx,
+                full_messages,
+                override_tools,
+                last_user_idx,
+                thinking_mode,
+            )
+            .map_err(remap_err)?;
             idx += 1;
         }
     }
@@ -766,11 +762,13 @@ pub(crate) fn render_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
-    render_messages_with_tools(messages, None, thinking_mode, params)
+    let mut scratch = PromptScratchHold::take();
+    render_into(messages, None, thinking_mode, *params, |_| scratch.buf())?;
+    Ok(scratch)
 }
 
-/// [`render_messages`] with request-level `tools` applied to a leading system turn
-/// without cloning `messages` or `tools`.
+/// Test helper exercising `render_into<&mut String>` with borrowed `request_tools`.
+#[cfg(test)]
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "the same signature as `encode_messages`"
@@ -788,7 +786,7 @@ pub(crate) fn render_messages_with_tools(
     Ok(scratch)
 }
 
-/// Direct-span counterpart of [`render_messages_with_tools`]: emits plain prompt text,
+/// Direct-span counterpart of [`render_messages`]: emits plain prompt text,
 /// control-token byte ranges, and whether the rendered final turn was an
 /// assistant message, in one pass without `marks::flatten`.
 #[expect(
