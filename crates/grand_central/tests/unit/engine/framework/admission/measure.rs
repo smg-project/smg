@@ -538,3 +538,39 @@ fn fits_retries_when_restate_starts_mid_read() {
     });
     assert!(!room.load_limits.fits(of(500), FIRST));
 }
+
+#[test]
+fn fits_retries_when_completed_restate_updates_earlier_rule() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+    let in_flight = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        sizing(COUNT_ONLY),
+        |_| vec![tokens, in_flight],
+        1,
+    )));
+    let start = Instant::now();
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let sent = start + Duration::from_secs(1);
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker counted by load limit");
+    let before = member.load.restating.load(SeqCst);
+
+    at_the_in_flight_read(move || {
+        room.send(&tally, 0, 900, sent);
+        room.admitted.swept(&room.clock, sent);
+    });
+    assert!(
+        !room.load_limits.fits(of(500), FIRST),
+        "completed mid-read restate must retry instead of accepting stale SentTokens pass"
+    );
+    assert_eq!(member.load.restating.load(SeqCst), before + 2);
+    assert!(room.load_limits.fits(of(100), FIRST));
+}

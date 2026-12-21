@@ -1286,7 +1286,8 @@ impl WorkerLoad {
         self.live_worker.is_some() && self.in_flight() >= self.near.requests.load(SeqCst)
     }
 
-    /// Returns true while `turn` is still under way and will recheck on exit.
+    /// Returns true while `turn` is still under way and will recheck on exit: the ask is stored
+    /// before rereading `restating`, which the restate bumps before taking the ask.
     pub(super) fn leave_to_restate(&self, turn: u32) -> bool {
         self.rejudge.store(true, SeqCst);
         self.restating.load(SeqCst) == turn
