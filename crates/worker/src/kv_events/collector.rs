@@ -43,7 +43,7 @@ pub enum KvEventOpen<S: KvEventSink> {
     /// Current worker that the sink has no place for: run a loads-only
     /// stream, and ask for it again as places of its model free.
     LoadsOnly,
-    /// Start no stream for this registration, and end its loads-only one.
+    /// Start no stream for this registration, stepping down to other slot members if any remain.
     Skip,
 }
 
@@ -78,9 +78,9 @@ pub trait KvEventHost: Send + Sync + 'static {
 
     /// Opens the worker's place in the sink ahead of its first round and behind
     /// each later [`Self::enroll`] (reopen or retry), unless stopped or dropped.
-    /// Through the default [`Self::open_stream`], `None` ends the task: the
-    /// host has said why and counted it, and the slot stays taken until
-    /// removal or re-registration.
+    /// Through the default [`Self::open_stream`], `None` marks this registration
+    /// refused and restarts the slot for remaining members, or leaves it taken
+    /// until removal or re-registration.
     fn open(
         &self,
         ticket: Self::Ticket,
@@ -588,17 +588,17 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
             }
             retire_on_drop.worker = None;
+            if let Some(old) = replaced {
+                Self::clear_flags(&handles, &self.avail_lock, &url, None, old.runtime.as_ref());
+            }
             if let Some((roster, active_kind, carrier_rt)) = roster {
                 let _g = self.avail_lock.lock();
                 roster.store(Arc::new(Self::roster(&handles, &self.start(), &key)));
                 if kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Events {
                     let rt = carrier_rt.as_ref().and_then(Weak::upgrade);
-                    Self::init_events_member(&url, worker, Self::unavail(rt.as_deref()));
+                    Self::init_events_member(&url, worker, Self::unavail(rt.as_deref()), !swap);
                 }
                 drop(_g);
-                if let Some(old) = replaced {
-                    Self::clear_flags(&handles, &self.avail_lock, &url, None, old.runtime.as_ref());
-                }
                 let mut restart =
                     kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Loads;
                 if kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Events {
@@ -622,9 +622,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     Self::reap_retired(&self.start(), key, sub);
                 }
                 return;
-            }
-            if let Some(old) = replaced {
-                Self::clear_flags(&handles, &self.avail_lock, &url, None, old.runtime.as_ref());
             }
             let settled = Self::settle(&mut handles, &self.start(), &key, None);
             drop(handles);
@@ -724,8 +721,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
     }
 
     /// Caller holds `avail_lock` (or runs before spawn), serializing with `set_unavailable`.
-    fn init_events_member(url: &str, w: &Arc<dyn Worker>, unavailable: bool) {
-        Metrics::init_kv_event_series(url);
+    fn init_events_member(url: &str, w: &Arc<dyn Worker>, unavailable: bool, init_series: bool) {
+        if init_series {
+            Metrics::init_kv_event_series(url);
+        }
         let keep = |s: &Arc<WorkerRuntime>| !(unavailable && Self::unavail(Some(s)));
         if let Some(s) = w.runtime_state().filter(keep) {
             s.init_kv_event_stats(true);
@@ -805,16 +804,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
     ) -> H::Ticket {
         let (host, reg, waiting) = env;
         let ticket = host.enroll(carrier, model);
+        handles.set_waiting(key, carrier.url(), false);
         for m in handles.events_members(key, &|w| Self::held_in(reg, w)) {
             if m.url() == carrier.url() {
                 continue;
             }
             let mm = handles.member(key, m.url()).map_or(model, |e| &e.model_id);
             let full = host.enroll_member_checked(key, &m, mm) == MemberEnroll::Full;
-            if handles.set_waiting(key, m.url(), full) {
-                waiting.store(true, Ordering::Release);
-            }
+            handles.set_waiting(key, m.url(), full);
         }
+        waiting.store(handles.any_waiting(), Ordering::Release);
         ticket
     }
 
@@ -862,7 +861,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 .iter()
                 .any(|m| Self::unavail(m.runtime_state().as_deref()));
             ms.iter()
-                .for_each(|m| Self::init_events_member(m.url(), m, u));
+                .for_each(|m| Self::init_events_member(m.url(), m, u, true));
         } else if let Some(state) = &runtime {
             state.init_kv_event_stats(false);
         }
@@ -943,15 +942,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
                             }
                         }
                     }
-                    let rm = feed
-                        .as_ref()
-                        .map_or_else(Vec::new, |_| opener.take_refused_members(key));
-                    if let Some(slots) = (!rm.is_empty()).then(|| task_slots.upgrade()).flatten() {
-                        let mut h = slots.lock().await;
-                        if matches!(h.get(key), Some(Slot::Active(s)) if s.id == id) {
-                            for u in rm {
-                                if h.set_waiting(key, &u, true) {
-                                    task_waiting.store(true, Ordering::Release);
+                    if let Some(slots) = feed.as_ref().and_then(|_| task_slots.upgrade()) {
+                        tokio::select! {
+                            biased;
+                            _ = &mut shutdown_rx => shutdown_rx = oneshot::channel().1,
+                            mut h = slots.lock() => if matches!(h.get(key), Some(Slot::Active(s)) if s.id == id) {
+                                for u in opener.take_refused_members(key) {
+                                    if h.set_waiting(key, &u, true) {
+                                        task_waiting.store(true, Ordering::Release);
+                                    }
                                 }
                             }
                         }
@@ -1265,9 +1264,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     (m.refused, m.waiting_for_place) = (true, false);
                 }
                 let wants = handles.wants(key, &|w| Self::still_held(start, w));
-                if refused.is_some() && wants.is_some() {
-                    let gone = refused.and_then(|c| before.all().iter().find(|w| w.url() == c));
-                    if let Some(w) = gone {
+                if let Some(c) = refused.filter(|_| wants.is_some()) {
+                    if let Some(w) = before.all().iter().find(|w| w.url() == c) {
                         liveness::retire_stream_stalls(std::slice::from_ref(w));
                     }
                     Self::begin_removal(&mut handles, start, key);

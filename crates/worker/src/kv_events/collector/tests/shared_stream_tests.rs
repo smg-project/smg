@@ -3201,3 +3201,231 @@ async fn a_same_url_non_carrier_events_replacement_swaps_without_restart() {
         .is_some_and(|t| t.events_subscribed));
     collector.stop().await;
 }
+
+#[tokio::test]
+async fn a_waiting_member_promoted_to_carrier_clears_waiting_and_hands_freed_place_to_waiter() {
+    let base = "grpc://shared-promote-wait:9000";
+    let engine = ScriptedEngine::new(Script::Open);
+    let host = Arc::new(RecordingHost::default());
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let ranks: Vec<_> = (0..3)
+        .map(|rank| engine.rank_worker(base, rank, 4))
+        .collect();
+    let calls = |n| tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(n));
+    let enrolled = |url: &str| {
+        let needle = format!("enroll_member {UNKNOWN_MODEL_ID} {base} {url}");
+        host.calls().iter().filter(|c| **c == needle).count()
+    };
+
+    collector
+        .on_worker_added(&ranks[0], SubscriptionKind::Events)
+        .await;
+    calls(1).await.expect("carrier subscribes");
+
+    host.full_on_member.store(true, Ordering::Relaxed);
+    for worker in &ranks[1..] {
+        collector
+            .on_worker_added(worker, SubscriptionKind::Events)
+            .await;
+    }
+
+    collector.on_worker_removed(ranks[0].url()).await;
+    calls(2).await.expect("promoted carrier subscribes");
+    let r1_before = enrolled(ranks[1].url());
+    let r2_before = enrolled(ranks[2].url());
+    {
+        let handles = collector.worker_handles.lock().await;
+        assert!(
+            !handles
+                .member(base, ranks[1].url())
+                .is_some_and(|m| m.waiting_for_place),
+            "promoted carrier must clear waiting_for_place"
+        );
+        assert!(
+            handles
+                .member(base, ranks[2].url())
+                .is_some_and(|m| m.waiting_for_place),
+            "unpromoted sibling keeps waiting_for_place"
+        );
+    }
+
+    host.full_on_member.store(false, Ordering::Relaxed);
+    let _ = collector
+        .freed_places
+        .send((Arc::from(UNKNOWN_MODEL_ID), Arc::default()));
+    wait_until("waiting sibling claims the single freed place", || {
+        enrolled(ranks[2].url()) == r2_before + 1
+    })
+    .await;
+    assert_eq!(
+        enrolled(ranks[1].url()),
+        r1_before,
+        "promoted carrier must not be re-enrolled on freed place"
+    );
+    assert!(!collector.has_waiting.load(Ordering::Acquire));
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_time_refusal_does_not_re_wait_a_same_url_replacement_that_attached_first() {
+    use std::{future::Future as _, sync::mpsc as std_mpsc};
+
+    struct GatedRefusalHost {
+        refused: parking_lot::Mutex<Vec<String>>,
+        entered: parking_lot::Mutex<Option<std_mpsc::Sender<()>>>,
+        release: parking_lot::Mutex<Option<std_mpsc::Receiver<()>>>,
+        done: parking_lot::Mutex<Option<std_mpsc::Sender<()>>>,
+        enroll_calls: AtomicUsize,
+    }
+
+    impl KvEventHost for GatedRefusalHost {
+        type Sink = NullSink;
+        type Ticket = ();
+
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<NullSink>> {
+            if let Some(tx) = self.entered.lock().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if let Some(tx) = self.done.lock().take() {
+                let _ = tx.send(());
+            }
+            Some((Arc::new(NullSink), ()))
+        }
+
+        fn enroll_member_checked(
+            &self,
+            _: &str,
+            worker: &Arc<dyn Worker>,
+            _: &str,
+        ) -> MemberEnroll {
+            self.enroll_calls.fetch_add(1, Ordering::AcqRel);
+            self.refused.lock().retain(|u| u != worker.url());
+            MemberEnroll::Attached
+        }
+
+        fn take_refused_members(&self, _: &str) -> Vec<String> {
+            std::mem::take(&mut *self.refused.lock())
+        }
+    }
+
+    let base = "grpc://shared-open-refuse-swap:9000";
+    let engine = ScriptedEngine::new(Script::Open);
+    let rank0 = engine.rank_worker(base, 0, 4);
+    let rank1_v1 = engine.rank_worker(base, 1, 4);
+    let rank1_v2 = engine.rank_worker(base, 1, 4);
+    let (entered_tx, entered_rx) = std_mpsc::channel();
+    let (release_tx, release_rx) = std_mpsc::channel();
+    let (done_tx, done_rx) = std_mpsc::channel();
+    let host = Arc::new(GatedRefusalHost {
+        refused: parking_lot::Mutex::new(vec![rank1_v1.url().to_string()]),
+        entered: parking_lot::Mutex::new(Some(entered_tx)),
+        release: parking_lot::Mutex::new(Some(release_rx)),
+        done: parking_lot::Mutex::new(Some(done_tx)),
+        enroll_calls: AtomicUsize::new(0),
+    });
+    let collector = KvEventCollector::new(Arc::clone(&host));
+
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("carrier entered open");
+
+    collector
+        .on_worker_added(&rank1_v1, SubscriptionKind::Events)
+        .await;
+    host.refused.lock().push(rank1_v1.url().to_string());
+
+    let slot_guard = collector.worker_handles.lock().await;
+    let mut swap = Box::pin(collector.on_worker_added(&rank1_v2, SubscriptionKind::Events));
+    std::future::poll_fn(|cx| {
+        assert!(swap.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    let _ = release_tx.send(());
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("carrier finished open");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(slot_guard);
+    swap.await;
+
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("carrier subscribed");
+    assert!(
+        !collector
+            .worker_handles
+            .lock()
+            .await
+            .member(base, rank1_v2.url())
+            .is_some_and(|m| m.waiting_for_place),
+        "stale open-time refusal must not re-flag an attached replacement"
+    );
+    assert!(!collector.has_waiting.load(Ordering::Acquire));
+    let calls_before = host.enroll_calls.load(Ordering::Acquire);
+    let asked = Arc::new(AtomicBool::new(false));
+    let _ = collector
+        .freed_places
+        .send((Arc::from(UNKNOWN_MODEL_ID), Arc::clone(&asked)));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!asked.load(Ordering::Acquire));
+    assert_eq!(host.enroll_calls.load(Ordering::Acquire), calls_before);
+    collector.stop().await;
+}
+
+#[test]
+fn a_same_url_non_carrier_swap_preserves_the_degraded_ranks_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let base = "grpc://shared-swap-degraded:9000";
+            let engine = ScriptedEngine::new(Script::Open);
+            let host = Arc::new(RecordingHost::default());
+            let collector = KvEventCollector::new(host);
+            let rank0 = engine.rank_worker(base, 0, 4);
+            let rank1 = engine.rank_worker(base, 1, 4);
+            for worker in [&rank0, &rank1] {
+                collector
+                    .on_worker_added(worker, SubscriptionKind::Events)
+                    .await;
+            }
+            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+                .await
+                .expect("carrier subscribes");
+
+            Metrics::set_kv_event_degraded_ranks(rank1.url(), 1);
+            let expected = format!(
+                "smg_kv_event_degraded_ranks{{worker=\"{}\"}} 1",
+                rank1.url()
+            );
+            assert!(handle.render().lines().any(|line| line == expected));
+
+            let replacement = engine.rank_worker(base, 1, 4);
+            collector
+                .on_worker_added(&replacement, SubscriptionKind::Events)
+                .await;
+            let rendered = handle.render();
+            assert!(
+                rendered.lines().any(|line| line == expected),
+                "same-URL swap must preserve degraded gauge; got:\n{rendered}"
+            );
+            collector.stop().await;
+        });
+    });
+}
