@@ -864,6 +864,8 @@ fn panicking_reader_cleanup_contains_panicking_pending_and_closed_wakers() {
             .expect("grace fallback fires after contained cleanup")
             .expect("watch stays open");
         assert_eq!(*counts.borrow_and_update(), 1);
+        // A panicking closed() waker can skip the sibling reader's watch slot.
+        peer.close_streams();
         peer.join_panicked_controller("turns reader panic").await;
     });
 }
@@ -1117,6 +1119,8 @@ fn normal_stream_end_resumes_first_pending_ask_panic_after_draining_handles() {
             .expect("grace fallback fires after normal stream end panic")
             .expect("watch stays open");
         assert_eq!(*counts.borrow_and_update(), 1);
+        // A panicking closed() waker can skip the sibling reader's watch slot.
+        peer.close_streams();
         peer.join_panicked_controller("normal end pending ask panic")
             .await;
     });

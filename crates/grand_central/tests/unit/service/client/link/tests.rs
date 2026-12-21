@@ -234,6 +234,11 @@ impl Peer {
         self.controller = None;
     }
 
+    pub(crate) fn close_streams(&mut self) {
+        self.controller = None;
+        self.decide = None;
+    }
+
     pub(crate) fn end_now(&self) {
         let (session, _) = self.link.shared.standing_session().expect("session stands");
         self.link.shared.read_session(
@@ -335,7 +340,7 @@ impl Peer {
         self.join_panicked_pair(false, expected).await;
     }
 
-    async fn join_panicked_pair(mut self, controller_failed: bool, expected: &str) {
+    async fn join_panicked_pair(self, controller_failed: bool, expected: &str) {
         let [controller, decide] = self.readers;
         let (failed, sibling) = if controller_failed {
             (controller, decide)
@@ -352,11 +357,10 @@ impl Peer {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
         assert_eq!(msg, Some(expected), "failing reader panic payload");
-        self.controller = None;
-        self.decide = None;
         within(sibling)
             .await
             .expect("sibling reader must exit normally");
+        drop((self.controller, self.decide));
     }
 }
 

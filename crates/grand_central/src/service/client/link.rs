@@ -553,11 +553,7 @@ impl Wakes {
         let many = mem::take(&mut self.many);
         let mut first = None;
         for waiter in once(one).chain(many) {
-            if panicking() || first.is_some() {
-                contained(|| waiter.notify());
-            } else {
-                first = catch_unwind(AssertUnwindSafe(|| waiter.notify())).err();
-            }
+            catching(&mut first, || waiter.notify());
         }
         first
     }
@@ -880,25 +876,26 @@ impl Open {
             _stop: stop,
         } = self;
         let mut first = None;
-        drop_catching(&mut first, stub);
-        drop_catching(&mut first, reports);
-        drop_catching(&mut first, unread);
-        drop_catching(&mut first, requests);
+        catching(&mut first, move || drop(stub));
+        catching(&mut first, move || drop(reports));
+        catching(&mut first, move || drop(unread));
+        catching(&mut first, move || drop(requests));
         for (_, waiting) in pending {
-            drop_catching(&mut first, waiting);
+            catching(&mut first, move || drop(waiting));
         }
-        drop_catching(&mut first, stop);
+        catching(&mut first, move || drop(stop));
         if let Some(panic) = first {
             resume_unwind(panic);
         }
     }
 }
 
-fn drop_catching<T>(first: &mut Option<Box<dyn Any + Send>>, value: T) {
+/// Keeps the first panic of `f` in `first`; contains the rest, and every panic while unwinding.
+fn catching(first: &mut Option<Box<dyn Any + Send>>, f: impl FnOnce()) {
     if panicking() || first.is_some() {
-        contained(move || drop(value));
+        contained(f);
     } else {
-        *first = catch_unwind(AssertUnwindSafe(move || drop(value))).err();
+        *first = catch_unwind(AssertUnwindSafe(f)).err();
     }
 }
 
