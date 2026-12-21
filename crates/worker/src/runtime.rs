@@ -42,6 +42,30 @@ impl Drop for LoadObserverGuard {
 
 type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 
+/// Called lock-free, outside any `WorkerRuntime` mutex, after published readiness changes.
+pub trait WorkerReadinessObserver: Send + Sync + fmt::Debug {
+    /// Called after published state changes whether the worker is routable ignoring overload, or
+    /// marks published state stale; callers should re-read live readiness.
+    fn on_readiness_changed(&self);
+}
+
+/// RAII handle that unregisters a [`WorkerReadinessObserver`] from its [`WorkerRuntime`] on drop.
+#[derive(Debug)]
+pub struct ReadinessObserverGuard {
+    runtime: Weak<WorkerRuntime>,
+    id: u64,
+}
+
+impl Drop for ReadinessObserverGuard {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.unregister_readiness_observer(self.id);
+        }
+    }
+}
+
+type ReadinessObserverEntry = (u64, Arc<dyn WorkerReadinessObserver>);
+
 use crate::{
     identity::basic::{BasicWorker, Worker, WorkerRoutingKeyLoad},
     kv_events::{
@@ -406,6 +430,7 @@ impl PoolRoutingSummary {
 struct RoutingSummaries {
     inline: [Option<(Weak<PoolRoutingSummary>, usize)>; 4],
     overflow: Vec<(Weak<PoolRoutingSummary>, usize)>,
+    published_ready: bool,
 }
 
 impl RoutingSummaries {
@@ -693,6 +718,9 @@ pub struct WorkerRuntime {
     has_load_observers: AtomicBool,
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
     load_observers_write: Mutex<u64>,
+    has_readiness_observers: AtomicBool,
+    readiness_observers: ArcSwapOption<Box<[ReadinessObserverEntry]>>,
+    readiness_observers_write: Mutex<u64>,
     kv_events: OnceLock<Box<KvEventStats>>,
 }
 
@@ -1019,7 +1047,10 @@ impl WorkerRuntime {
             published_state: AtomicU8::new(0),
             publish_lock: Mutex::new(()),
             has_pending_summaries: AtomicBool::new(false),
-            routing_summaries: Mutex::new(RoutingSummaries::default()),
+            routing_summaries: Mutex::new(RoutingSummaries {
+                published_ready: initial_status == WorkerStatus::Ready,
+                ..Default::default()
+            }),
             pending_summaries: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1040,6 +1071,9 @@ impl WorkerRuntime {
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
             load_observers_write: Mutex::new(0),
+            has_readiness_observers: AtomicBool::new(false),
+            readiness_observers: ArcSwapOption::empty(),
+            readiness_observers_write: Mutex::new(0),
             kv_events: OnceLock::new(),
         }
     }
@@ -1247,12 +1281,21 @@ impl WorkerRuntime {
         }
     }
 
-    fn update_published_state(&self, next: impl FnOnce(u8) -> Option<u8>) -> u8 {
+    pub(super) fn update_published_state_raw(
+        &self,
+        next: impl FnOnce(u8) -> Option<u8>,
+        next_ready: Option<bool>,
+    ) -> (u8, bool) {
         let mut summaries = self.routing_summaries.lock();
         let previous = self.published_state.load(Ordering::Relaxed);
+        let readiness_changed = next_ready.is_some_and(|ready| {
+            let changed = summaries.published_ready != ready;
+            summaries.published_ready = ready;
+            changed
+        });
         let Some(code) = next(previous) else {
             self.unlock_and_drain(summaries);
-            return previous;
+            return (previous, readiness_changed);
         };
         let (before, after) = (
             classify_published_state(previous),
@@ -1266,18 +1309,31 @@ impl WorkerRuntime {
         }
         PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
         self.unlock_and_drain(summaries);
-        previous
+        let stale_marked = code & STALE_BIT != 0 && previous & STALE_BIT == 0;
+        (previous, readiness_changed || stale_marked)
     }
 
     /// Called under `publish_lock`, so it lands before or after a whole publish.
     pub fn mark_published_stale(&self) {
-        self.update_published_state(|prev| (prev & STALE_BIT == 0).then_some(prev | STALE_BIT));
+        if self
+            .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
+            .1
+        {
+            self.notify_readiness_observers();
+        }
     }
 
     /// Called under [`Self::publish_lock`]; returns the previous code (0 when none). A change moves
     /// [`published_word`] after the code is written.
     pub fn swap_published_state(&self, code: u8) -> u8 {
-        self.update_published_state(|prev| (prev != code).then_some(code))
+        let ready = matches!(code, AVAILABLE_CODE | OVERLOADED_CODE)
+            && self.stall.load(Ordering::Acquire) == 0;
+        let (prev, notify) =
+            self.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
+        if notify {
+            self.notify_readiness_observers();
+        }
+        prev
     }
 
     /// The lock a publish of the `smg_worker_state` series holds from the read of the facts to its
@@ -1714,6 +1770,67 @@ impl WorkerRuntime {
                 observer.on_load_incremented();
             } else {
                 observer.on_load_decremented();
+            }
+        }
+    }
+
+    /// Register an observer called lock-free after every published readiness transition, until the
+    /// returned guard drops.
+    #[must_use]
+    pub fn register_readiness_observer(
+        self: &Arc<Self>,
+        observer: Arc<dyn WorkerReadinessObserver>,
+    ) -> ReadinessObserverGuard {
+        let mut next_id = self.readiness_observers_write.lock();
+        *next_id = next_id.wrapping_add(1);
+        let id = *next_id;
+        let current = self.readiness_observers.load();
+        let mut next = current.as_deref().map_or_else(Vec::new, |s| s.to_vec());
+        next.push((id, observer));
+        let old = self
+            .readiness_observers
+            .swap(Some(Arc::new(next.into_boxed_slice())));
+        self.has_readiness_observers.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        drop((current, next_id));
+        drop(old);
+        ReadinessObserverGuard {
+            runtime: Arc::downgrade(self),
+            id,
+        }
+    }
+
+    fn unregister_readiness_observer(&self, id: u64) {
+        let write = self.readiness_observers_write.lock();
+        let current = self.readiness_observers.load();
+        let Some(entries) = current.as_deref() else {
+            self.has_readiness_observers.store(false, Ordering::Release);
+            return;
+        };
+        let mut next = entries.to_vec();
+        next.retain(|(entry_id, _)| *entry_id != id);
+        let swapped = (!next.is_empty()).then(|| Arc::new(next.into_boxed_slice()));
+        if swapped.is_none() {
+            self.has_readiness_observers.store(false, Ordering::Release);
+        }
+        let old = self.readiness_observers.swap(swapped);
+        drop((current, write));
+        drop(old);
+    }
+
+    #[inline]
+    pub(super) fn notify_readiness_observers(&self) {
+        if self.has_readiness_observers.load(Ordering::Acquire) {
+            self.notify_readiness_observers_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_readiness_observers_slow(&self) {
+        if let Some(entries) = self.readiness_observers.load().as_deref() {
+            for (_, observer) in entries {
+                observer.on_readiness_changed();
             }
         }
     }
@@ -2697,6 +2814,266 @@ mod tests {
         assert!(runtime.try_decrement_load());
         assert_eq!(spy.inc.load(Ordering::SeqCst), 2);
         assert_eq!(spy.dec.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn readiness_observer_notifies_on_published_state_transitions_and_cleans_up_on_drop() {
+        #[derive(Debug)]
+        struct Spy {
+            runtime: Arc<WorkerRuntime>,
+            calls: AtomicUsize,
+            seen: Mutex<Vec<PublishedRouting>>,
+        }
+
+        impl WorkerReadinessObserver for Spy {
+            fn on_readiness_changed(&self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.seen.lock().push(self.runtime.published_routing());
+            }
+        }
+
+        let runtime = Arc::new(WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready));
+        assert!(!runtime.has_readiness_observers.load(Ordering::Acquire));
+
+        let spy = Arc::new(Spy {
+            runtime: Arc::clone(&runtime),
+            calls: AtomicUsize::new(0),
+            seen: Mutex::new(Vec::new()),
+        });
+        let reg = runtime
+            .register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+        assert!(runtime.has_readiness_observers.load(Ordering::Acquire));
+
+        assert_eq!(runtime.swap_published_state(AVAILABLE_CODE), 0);
+        assert_eq!(
+            runtime.swap_published_state(OVERLOADED_CODE),
+            AVAILABLE_CODE
+        );
+        assert_eq!(
+            runtime.swap_published_state(AVAILABLE_CODE),
+            OVERLOADED_CODE
+        );
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(runtime.swap_published_state(DRAINING_CODE), AVAILABLE_CODE);
+        assert_eq!(runtime.swap_published_state(PENDING_CODE), DRAINING_CODE);
+        assert_eq!(runtime.swap_published_state(AVAILABLE_CODE), PENDING_CODE);
+        assert_eq!(
+            runtime.swap_published_state(CIRCUIT_OPEN_CODE),
+            AVAILABLE_CODE
+        );
+        assert_eq!(
+            runtime.swap_published_state(AVAILABLE_CODE),
+            CIRCUIT_OPEN_CODE
+        );
+        runtime.mark_published_stale();
+        runtime.mark_published_stale();
+        assert_eq!(
+            runtime.swap_published_state(AVAILABLE_CODE),
+            AVAILABLE_CODE | STALE_BIT
+        );
+
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            *spy.seen.lock(),
+            vec![
+                PublishedRouting::Unavailable,
+                PublishedRouting::Available,
+                PublishedRouting::Other,
+                PublishedRouting::Available,
+                PublishedRouting::Other,
+            ]
+        );
+
+        drop(reg);
+        assert!(!runtime.has_readiness_observers.load(Ordering::Acquire));
+        let _ = runtime.swap_published_state(DRAINING_CODE);
+        let _ = runtime.swap_published_state(AVAILABLE_CODE);
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 5);
+
+        let guard_after_drop = runtime
+            .register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+        drop(spy);
+        drop(runtime);
+        drop(guard_after_drop);
+    }
+
+    #[test]
+    fn readiness_observer_allows_reentrant_unregister_and_panic_safe_drop() {
+        use std::sync::mpsc;
+
+        #[derive(Debug)]
+        struct SelfUnregister {
+            runtime: Arc<WorkerRuntime>,
+            guard: Mutex<Option<ReadinessObserverGuard>>,
+            calls: AtomicUsize,
+        }
+
+        impl WorkerReadinessObserver for SelfUnregister {
+            fn on_readiness_changed(&self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let _summary_lock = self.runtime.lock_routing_summaries_for_test();
+                assert_eq!(
+                    self.runtime.published_routing(),
+                    PublishedRouting::Unavailable
+                );
+                drop(_summary_lock);
+                drop(self.guard.lock().take());
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let runtime = Arc::new(WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready));
+            let _ = runtime.swap_published_state(AVAILABLE_CODE);
+            let obs = Arc::new(SelfUnregister {
+                runtime: Arc::clone(&runtime),
+                guard: Mutex::new(None),
+                calls: AtomicUsize::new(0),
+            });
+            let guard = runtime
+                .register_readiness_observer(Arc::clone(&obs) as Arc<dyn WorkerReadinessObserver>);
+            *obs.guard.lock() = Some(guard);
+
+            let _ = runtime.swap_published_state(DRAINING_CODE);
+            assert_eq!(obs.calls.load(Ordering::SeqCst), 1);
+            assert!(!runtime.has_readiness_observers.load(Ordering::Acquire));
+
+            let _ = runtime.swap_published_state(AVAILABLE_CODE);
+            assert_eq!(obs.calls.load(Ordering::SeqCst), 1);
+
+            #[derive(Debug)]
+            struct ChainedDrop {
+                other: Mutex<Option<ReadinessObserverGuard>>,
+            }
+            impl WorkerReadinessObserver for ChainedDrop {
+                fn on_readiness_changed(&self) {}
+            }
+            impl Drop for ChainedDrop {
+                fn drop(&mut self) {
+                    drop(self.other.lock().take());
+                }
+            }
+
+            let second = Arc::new(ChainedDrop {
+                other: Mutex::new(None),
+            });
+            let guard_second = runtime.register_readiness_observer(
+                Arc::clone(&second) as Arc<dyn WorkerReadinessObserver>
+            );
+            let first = Arc::new(ChainedDrop {
+                other: Mutex::new(Some(guard_second)),
+            });
+            let guard_first =
+                runtime.register_readiness_observer(first as Arc<dyn WorkerReadinessObserver>);
+            drop(second);
+            drop(guard_first);
+            assert!(!runtime.has_readiness_observers.load(Ordering::Acquire));
+
+            #[derive(Debug)]
+            struct Panicking;
+            impl WorkerReadinessObserver for Panicking {
+                fn on_readiness_changed(&self) {
+                    panic!("observer boom");
+                }
+            }
+
+            let rt_clone = Arc::clone(&runtime);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _guard = rt_clone.register_readiness_observer(
+                    Arc::new(Panicking) as Arc<dyn WorkerReadinessObserver>
+                );
+                let _ = rt_clone.swap_published_state(DRAINING_CODE);
+            }));
+            assert!(unwound.is_err());
+            assert!(!runtime.has_readiness_observers.load(Ordering::Acquire));
+            assert_eq!(runtime.published_routing(), PublishedRouting::Unavailable);
+            assert_eq!(runtime.swap_published_state(AVAILABLE_CODE), DRAINING_CODE);
+            let _ = tx.send(());
+        });
+        assert!(
+            !matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "reentrant readiness observer deadlocked"
+        );
+        handle.join().expect("worker thread panicked");
+    }
+
+    #[test]
+    fn readiness_observer_supports_multiple_concurrent_observers() {
+        #[derive(Debug, Default)]
+        struct Counter(AtomicUsize);
+
+        impl WorkerReadinessObserver for Counter {
+            fn on_readiness_changed(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let runtime = Arc::new(WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready));
+        let _ = runtime.swap_published_state(AVAILABLE_CODE);
+
+        let a = Arc::new(Counter::default());
+        let b = Arc::new(Counter::default());
+        let c = Arc::new(Counter::default());
+        let ga =
+            runtime.register_readiness_observer(Arc::clone(&a) as Arc<dyn WorkerReadinessObserver>);
+        let gb =
+            runtime.register_readiness_observer(Arc::clone(&b) as Arc<dyn WorkerReadinessObserver>);
+        let gc =
+            runtime.register_readiness_observer(Arc::clone(&c) as Arc<dyn WorkerReadinessObserver>);
+
+        let _ = runtime.swap_published_state(DRAINING_CODE);
+        assert_eq!(a.0.load(Ordering::Relaxed), 1);
+        assert_eq!(b.0.load(Ordering::Relaxed), 1);
+        assert_eq!(c.0.load(Ordering::Relaxed), 1);
+
+        drop(gb);
+        let _ = runtime.swap_published_state(AVAILABLE_CODE);
+        assert_eq!(a.0.load(Ordering::Relaxed), 2);
+        assert_eq!(b.0.load(Ordering::Relaxed), 1);
+        assert_eq!(c.0.load(Ordering::Relaxed), 2);
+        drop((ga, gc));
+        assert!(!runtime.has_readiness_observers.load(Ordering::Acquire));
+
+        let standing = Arc::new(Counter::default());
+        let standing_guard = runtime
+            .register_readiness_observer(Arc::clone(&standing) as Arc<dyn WorkerReadinessObserver>);
+        let stop = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            let rt_w = Arc::clone(&runtime);
+            let stop_w = Arc::clone(&stop);
+            scope.spawn(move || {
+                for i in 0..400u32 {
+                    let code = match i % 3 {
+                        0 => DRAINING_CODE,
+                        1 => AVAILABLE_CODE,
+                        _ => OVERLOADED_CODE,
+                    };
+                    let _ = rt_w.swap_published_state(code);
+                }
+                stop_w.store(true, Ordering::Release);
+            });
+            for _ in 0..4 {
+                let rt_r = Arc::clone(&runtime);
+                let stop_r = Arc::clone(&stop);
+                scope.spawn(move || {
+                    let obs = Arc::new(Counter::default());
+                    while !stop_r.load(Ordering::Acquire) {
+                        let g = rt_r.register_readiness_observer(
+                            Arc::clone(&obs) as Arc<dyn WorkerReadinessObserver>
+                        );
+                        thread::yield_now();
+                        drop(g);
+                    }
+                });
+            }
+        });
+        assert!(standing.0.load(Ordering::Relaxed) > 0);
+        drop(standing_guard);
+        assert!(!runtime.has_readiness_observers.load(Ordering::Acquire));
     }
 
     #[test]
