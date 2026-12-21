@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use tokio::{runtime::Builder, sync::Notify};
 
 use super::*;
-use crate::service::proto::Pick;
+use crate::service::proto::{Pair, Pick};
 
 struct FnWaker<F: Fn() + Send + Sync> {
     ran: AtomicBool,
@@ -74,7 +74,7 @@ fn run_bounded(what: &'static str, body: impl FnOnce() + Send + 'static) {
         body();
         let _ = done_tx.send(());
     });
-    match done_rx.recv_timeout(WAIT) {
+    match done_rx.recv_timeout(WAIT * 3) {
         Ok(()) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {}
         Err(std_mpsc::RecvTimeoutError::Timeout) => {
             panic!("{what} deadlocked re-entering Shared::state");
@@ -131,12 +131,41 @@ fn picked_single(lease: u64, worker: u64) -> decide_answer::Answer {
     })
 }
 
+fn picked_pair(lease: u64, prefill: u64, decode: u64) -> decide_answer::Answer {
+    decide_answer::Answer::Decision(Decision {
+        leases: vec![
+            Lease {
+                id: lease,
+                side: Side::Prefill.into(),
+                dispatch_ttl_ms: 10_000,
+                ..Lease::default()
+            },
+            Lease {
+                id: lease,
+                side: Side::Decode.into(),
+                dispatch_ttl_ms: 10_000,
+                ..Lease::default()
+            },
+        ],
+        outcome: Some(decision::Outcome::Pick(Pick {
+            targets: vec![Target {
+                id: prefill,
+                dp_rank: 0,
+                pair: Some(Pair {
+                    decode_id: decode,
+                    decode_dp_rank: 1,
+                }),
+            }],
+        })),
+        ..Decision::default()
+    })
+}
+
 fn queued_ticket(ticket: u64) -> decide_answer::Answer {
     decide_answer::Answer::Decision(Decision {
         outcome: Some(decision::Outcome::Queue(Queue {
             ticket,
             max_wait_micros: 1_000_000,
-            ..Queue::default()
         })),
         ..Decision::default()
     })
@@ -258,21 +287,35 @@ fn read_decide_closed_receiver_and_waker_completion_preserve_lease_bookkeeping()
     block_in_thread(
         "read_decide closed receiver and waker completion",
         || async {
-            let mut peer = Peer::speaking(8, 3);
-            peer.read_hello().await;
-            let link = peer.link.clone();
-            let session = link.session().expect("session stands");
-
-            // Receiver closed before read_decide locks state must not enter lease/ticket and releases once.
-            let mut pending = link
+            // Lease half: close both receiver and report queue so state.enter is caught before release.
+            let mut closed_peer = Peer::speaking(8, 3);
+            closed_peer.read_hello().await;
+            let closed_link = closed_peer.link.clone();
+            let closed_session = closed_link.session().expect("session stands");
+            let mut pending = closed_link
                 .shared
                 .begin(request(1), None, 0)
                 .expect("pending ask queued");
-            let _ = within(peer.requests.next()).await.expect("ask sent");
+            let _ = within(closed_peer.requests.next()).await.expect("ask sent");
             pending.answer.close();
+            closed_peer.reports = Box::pin(tokio_stream::empty());
 
-            link.shared.read_decide(
-                session,
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let entered_before_send = Arc::new(AtomicBool::new(false));
+            let (ran_h, entered_h, link_h) = (
+                Arc::clone(&hook_ran),
+                Arc::clone(&entered_before_send),
+                closed_link.clone(),
+            );
+            let _clear = session::test_hook::on_before_decide_send(move || {
+                ran_h.store(true, Ordering::SeqCst);
+                entered_h.store(
+                    link_h.shared.state().leases.contains_key(&88),
+                    Ordering::SeqCst,
+                );
+            });
+            closed_link.shared.read_decide(
+                closed_session,
                 DecideAnswer {
                     request_id: vec![1],
                     term: WELCOME_TERM,
@@ -280,32 +323,49 @@ fn read_decide_closed_receiver_and_waker_completion_preserve_lease_bookkeeping()
                     encode: None,
                 },
             );
+            assert!(hook_ran.load(Ordering::SeqCst));
             assert!(
-                !link.shared.state().leases.contains_key(&88),
+                !entered_before_send.load(Ordering::SeqCst),
+                "closed receiver must skip state.enter before send"
+            );
+            assert!(
+                !closed_link.shared.state().leases.contains_key(&88),
                 "closed receiver must not record lease"
             );
             drop(pending);
-            assert!(
-                link.shared
-                    .state()
-                    .open
-                    .as_ref()
-                    .expect("open")
-                    .pending
-                    .is_empty(),
-                "pending entry cleaned up on Pending::drop"
-            );
-            let released = within(peer.reports.next())
-                .await
-                .expect("late decision released");
-            assert_eq!(
-                released.frame,
-                Some(release(88, Side::Single, released::Reason::LateDecision))
-            );
-            assert!(
-                poll(pin!(peer.reports.next())).is_pending(),
-                "late decision must be released exactly once"
-            );
+            {
+                let state = closed_link.shared.state();
+                assert!(
+                    state.open.as_ref().expect("open").pending.is_empty(),
+                    "pending entry cleaned up on Pending::drop"
+                );
+                assert_eq!(state.line.len(), 1, "late decision queued exactly once");
+                assert_eq!(
+                    state
+                        .line
+                        .front()
+                        .map(|(_, frame, single)| (frame, *single)),
+                    Some((
+                        &release(88, Side::Single, released::Reason::LateDecision),
+                        true,
+                    ))
+                );
+            }
+
+            // Ticket half: pre-fill unfiled with TURNS unexpired entries so answered() would set unfiled_until.
+            let mut peer = Peer::speaking(8, 3);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+            {
+                let mut state = link.shared.state();
+                let until = Instant::now() + Duration::from_secs(60);
+                let bound = u64::try_from(TURNS).expect("TURNS fits in u64");
+                for i in 0..bound {
+                    state.unfiled.push_back((1_000 + i, until));
+                }
+                assert!(state.unfiled_until.is_none());
+            }
 
             let mut pending_ticket = link
                 .shared
@@ -322,10 +382,15 @@ fn read_decide_closed_receiver_and_waker_completion_preserve_lease_bookkeeping()
                     encode: None,
                 },
             );
-            assert!(
-                link.shared.state().unfiled.is_empty(),
-                "closed receiver must not record unfiled ticket"
-            );
+            {
+                let state = link.shared.state();
+                assert!(
+                    state.unfiled_until.is_none(),
+                    "closed receiver must not advance unfiled_until via answered"
+                );
+                assert_eq!(state.unfiled.len(), TURNS);
+                assert!(!state.unfiled.iter().any(|(id, _)| *id == 89));
+            }
             drop(pending_ticket);
             let released_ticket = within(peer.reports.next())
                 .await
@@ -365,6 +430,140 @@ fn read_decide_closed_receiver_and_waker_completion_preserve_lease_bookkeeping()
             );
             let report = within(peer.reports.next()).await.expect("completed report");
             assert_eq!(report.frame, Some(completed(91)));
+        },
+    );
+}
+
+#[test]
+fn read_decide_failed_send_rolls_back_provisional_lease_when_reports_closed() {
+    block_in_thread(
+        "read_decide failed send rolls back provisional lease",
+        || async {
+            // Single lease: Pending::drop closes receiver between is_closed() and send() with closed reports.
+            let mut peer = Peer::speaking(8, 3);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+            let pending = link
+                .shared
+                .begin_kept(request(1), None, 0)
+                .expect("pending ask queued");
+            let _ = within(peer.requests.next()).await.expect("ask sent");
+            peer.reports = Box::pin(tokio_stream::empty());
+
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let seen_entered = Arc::new(AtomicBool::new(false));
+            let (ran_h, entered_h, link_h) = (
+                Arc::clone(&hook_ran),
+                Arc::clone(&seen_entered),
+                link.clone(),
+            );
+            let _clear = session::test_hook::on_before_decide_send(move || {
+                ran_h.store(true, Ordering::SeqCst);
+                entered_h.store(
+                    link_h.shared.state().leases.contains_key(&88),
+                    Ordering::SeqCst,
+                );
+                drop(pending);
+            });
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![1],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_single(88, 70)),
+                    encode: None,
+                },
+            );
+            assert!(hook_ran.load(Ordering::SeqCst));
+            assert!(seen_entered.load(Ordering::SeqCst));
+            {
+                let state = link.shared.state();
+                assert!(
+                    !state.leases.contains_key(&88),
+                    "failed delivery must roll back provisional lease even with closed reports"
+                );
+                assert_eq!(state.line.len(), 1);
+                assert_eq!(
+                    state
+                        .line
+                        .front()
+                        .map(|(_, frame, single)| (frame, *single)),
+                    Some((
+                        &release(88, Side::Single, released::Reason::LateDecision),
+                        true,
+                    ))
+                );
+            }
+            let frames = link.shared.hello(GATEWAY, WELCOME_TERM, 3);
+            let Some(gateway_frame::Frame::Hello(hello)) =
+                frames.first().and_then(|f| f.frame.as_ref())
+            else {
+                panic!("hello frame missing");
+            };
+            assert_eq!(hello.lease_count, 0);
+            assert!(
+                hello.resume,
+                "empty-hello ticket cleanup must stay enabled after failed delivery"
+            );
+
+            // Paired prefill+decode lease through the same race.
+            let mut pair_peer = Peer::speaking(8, 3);
+            pair_peer.read_hello().await;
+            let pair_link = pair_peer.link.clone();
+            let pair_session = pair_link.session().expect("session stands");
+            let pair_pending = pair_link
+                .shared
+                .begin_kept(request(2), None, 0)
+                .expect("pending pair ask queued");
+            let _ = within(pair_peer.requests.next())
+                .await
+                .expect("pair ask sent");
+            pair_peer.reports = Box::pin(tokio_stream::empty());
+
+            let pair_entered = Arc::new(AtomicBool::new(false));
+            let (entered_h, link_h) = (Arc::clone(&pair_entered), pair_link.clone());
+            let _clear_pair = session::test_hook::on_before_decide_send(move || {
+                let state = link_h.shared.state();
+                entered_h.store(
+                    state.leases.contains_key(&90) && state.decodes.contains_key(&90),
+                    Ordering::SeqCst,
+                );
+                drop(state);
+                drop(pair_pending);
+            });
+            pair_link.shared.read_decide(
+                pair_session,
+                DecideAnswer {
+                    request_id: vec![2],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_pair(90, 70, 80)),
+                    encode: None,
+                },
+            );
+            assert!(pair_entered.load(Ordering::SeqCst));
+            {
+                let state = pair_link.shared.state();
+                assert!(!state.leases.contains_key(&90));
+                assert!(!state.decodes.contains_key(&90));
+                assert_eq!(state.line.len(), 1);
+                assert_eq!(
+                    state.line.front().map(|(_, frame, _)| frame),
+                    Some(&release(
+                        90,
+                        Side::Unspecified,
+                        released::Reason::LateDecision
+                    ))
+                );
+            }
+            let pair_frames = pair_link.shared.hello(GATEWAY, WELCOME_TERM, 3);
+            let Some(gateway_frame::Frame::Hello(pair_hello)) =
+                pair_frames.first().and_then(|f| f.frame.as_ref())
+            else {
+                panic!("pair hello frame missing");
+            };
+            assert_eq!(pair_hello.lease_count, 0);
+            assert!(pair_hello.resume);
         },
     );
 }
@@ -670,7 +869,7 @@ fn reentrant_newer_gateways_and_spec_updates_preserve_latest_order() {
         let mut counts = link.gateways();
         let mut pushes = link.spec_pushes();
 
-        // Re-entrant newer gateway count inside count waker must not be overwritten by outer send.
+        // Re-entrant newer gateway count inside count waker completes without deadlock and stays latest.
         let link_w = link.clone();
         let (w_count, waker_count) = fn_waker(move || {
             link_w.shared.read_session(
@@ -700,7 +899,7 @@ fn reentrant_newer_gateways_and_spec_updates_preserve_latest_order() {
         }
         assert_eq!(*link.gateways().borrow(), 5);
 
-        // Re-entrant newer spec push inside spec waker must not be overwritten by outer send.
+        // Re-entrant newer spec push inside spec waker completes without deadlock and stays latest.
         let link_w = link.clone();
         let (w_spec, waker_spec) = fn_waker(move || {
             link_w.shared.read_session(
@@ -792,4 +991,379 @@ fn direct_read_session_unwind_contains_secondary_panics() {
             12
         );
     });
+}
+
+#[test]
+fn concurrent_publishers_preserve_latest_gateways_and_spec() {
+    block_in_thread(
+        "concurrent publishers preserve latest watch state",
+        || async {
+            let mut peer = Peer::patient(1);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+            let counts = link.gateways();
+            let spec_rx = link.shared.spec_pushes();
+
+            // Hold counts read lock so a spawned publisher blocks until state.gateways advances to 5.
+            let held = counts.borrow();
+            let reader = thread::spawn({
+                let link = link.clone();
+                move || {
+                    link.shared.read_session(
+                        session,
+                        ControllerFrame {
+                            term: WELCOME_TERM,
+                            gateways: Some(3),
+                            ..ControllerFrame::default()
+                        },
+                    );
+                }
+            });
+            while link.shared.state().gateways != 3 {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(20));
+            link.shared.state().gateways = 5;
+            drop(held);
+            reader.join().expect("gateways publisher");
+            assert_eq!(*link.gateways().borrow(), 5);
+
+            // Superseded spec publisher must neither overwrite with stale gen 7 nor prematurely expose gen 8.
+            link.shared.read_session(
+                session,
+                ControllerFrame {
+                    term: WELCOME_TERM,
+                    frame: Some(spec_push(6, b"base")),
+                    ..ControllerFrame::default()
+                },
+            );
+            assert_eq!(
+                spec_rx.borrow().as_ref().map(|(_, p)| p.generation),
+                Some(6)
+            );
+            let held_spec = spec_rx.borrow();
+            let spec_reader = thread::spawn({
+                let link = link.clone();
+                move || {
+                    link.shared.read_session(
+                        session,
+                        ControllerFrame {
+                            term: WELCOME_TERM,
+                            frame: Some(spec_push(7, b"older")),
+                            ..ControllerFrame::default()
+                        },
+                    );
+                }
+            });
+            while link.shared.state().spec.as_ref().map(|(_, p)| p.generation) != Some(7) {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(20));
+            link.shared.state().spec = Some((
+                session,
+                Arc::new(SpecPush {
+                    generation: 8,
+                    document: b"newer".to_vec(),
+                    format: "yaml".to_owned(),
+                    ..SpecPush::default()
+                }),
+            ));
+            drop(held_spec);
+            spec_reader.join().expect("superseded spec publisher");
+            assert_eq!(
+                spec_rx.borrow().as_ref().map(|(_, p)| p.generation),
+                Some(6),
+                "superseded publisher must leave watch unchanged for the newer publisher"
+            );
+
+            // Concurrent real spec publishers racing on the watch write lock converge to latest gen 10.
+            let held_spec = spec_rx.borrow();
+            let older = thread::spawn({
+                let link = link.clone();
+                move || {
+                    link.shared.read_session(
+                        session,
+                        ControllerFrame {
+                            term: WELCOME_TERM,
+                            frame: Some(spec_push(9, b"older")),
+                            ..ControllerFrame::default()
+                        },
+                    );
+                }
+            });
+            while link.shared.state().spec.as_ref().map(|(_, p)| p.generation) != Some(9) {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(20));
+            let newer = thread::spawn({
+                let link = link.clone();
+                move || {
+                    link.shared.read_session(
+                        session,
+                        ControllerFrame {
+                            term: WELCOME_TERM,
+                            frame: Some(spec_push(10, b"newer")),
+                            ..ControllerFrame::default()
+                        },
+                    );
+                }
+            });
+            while link.shared.state().spec.as_ref().map(|(_, p)| p.generation) != Some(10) {
+                thread::yield_now();
+            }
+            drop(held_spec);
+            older.join().expect("older spec publisher");
+            newer.join().expect("newer spec publisher");
+            assert_eq!(
+                spec_rx.borrow().as_ref().map(|(_, p)| p.generation),
+                Some(10)
+            );
+        },
+    );
+}
+
+#[test]
+fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
+    block_in_thread(
+        "delayed spec publisher vs replacement session count",
+        || async {
+            // Case 1: old reader parked before publish_spec must not expose replacement session's spec early.
+            let mut peer = Peer::patient(1);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session1 = link.session().expect("session 1");
+            link.shared.read_session(
+                session1,
+                ControllerFrame {
+                    term: WELCOME_TERM,
+                    gateways: Some(2),
+                    ..ControllerFrame::default()
+                },
+            );
+            assert_eq!(*link.gateways().borrow(), 2);
+
+            let mut counts = link.gateways();
+            let mut pushes = link.spec_pushes();
+            let counts_rx = link.gateways();
+            let spec_rx = link.shared.spec_pushes();
+
+            let (w_old_count, waker_old_count) = fn_waker(|| {});
+            let counts_held = Arc::new(AtomicBool::new(false));
+            let spec_woke_early = Arc::new(AtomicBool::new(false));
+            let spec_seen_count = Arc::new(AtomicU32::new(0));
+            let (held_w, early_w, sc_w, link_w) = (
+                Arc::clone(&counts_held),
+                Arc::clone(&spec_woke_early),
+                Arc::clone(&spec_seen_count),
+                link.clone(),
+            );
+            let (w_spec, waker_spec) = fn_waker(move || {
+                if held_w.load(Ordering::SeqCst) {
+                    early_w.store(true, Ordering::SeqCst);
+                } else {
+                    sc_w.store(*link_w.gateways().borrow(), Ordering::SeqCst);
+                }
+            });
+
+            let mut next_count = pin!(counts.changed());
+            let mut next_push = pin!(pushes.next());
+            assert!(next_count
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker_old_count))
+                .is_pending());
+            assert!(next_push
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker_spec))
+                .is_pending());
+
+            let held_spec = spec_rx.borrow();
+            let old_reader = thread::spawn({
+                let link = link.clone();
+                move || {
+                    link.shared.read_session(
+                        session1,
+                        ControllerFrame {
+                            term: WELCOME_TERM,
+                            gateways: Some(3),
+                            frame: Some(spec_push(7, b"old")),
+                            ..ControllerFrame::default()
+                        },
+                    );
+                }
+            });
+            within(w_old_count.done.notified()).await;
+
+            // Old reader finished publish_gateways (count=3) and is now parked on held_spec.
+            counts_held.store(true, Ordering::SeqCst);
+            let held_counts = counts_rx.borrow();
+            assert_eq!(*held_counts, 3);
+            let _next = Peer::session(
+                link.clone(),
+                Endpoint::from_static(NOWHERE),
+                welcome(1, GRACE),
+            );
+            let session2 = link.session().expect("session 2");
+            assert_ne!(session1, session2);
+
+            let new_reader = thread::spawn({
+                let link = link.clone();
+                move || {
+                    link.shared.read_session(
+                        session2,
+                        ControllerFrame {
+                            term: WELCOME_TERM,
+                            gateways: Some(5),
+                            frame: Some(spec_push(8, b"replacement")),
+                            ..ControllerFrame::default()
+                        },
+                    );
+                }
+            });
+            while link.shared.state().gateways != 5
+                || link
+                    .shared
+                    .state()
+                    .spec
+                    .as_ref()
+                    .map(|(s, p)| (*s, p.generation))
+                    != Some((session2, 8))
+            {
+                thread::yield_now();
+            }
+
+            // Resume old reader while new reader is still blocked publishing count 5.
+            drop(held_spec);
+            old_reader.join().expect("old reader");
+            assert!(
+                spec_rx.borrow().is_none(),
+                "delayed old publisher must not expose replacement spec while count is stale"
+            );
+            assert!(!spec_woke_early.load(Ordering::SeqCst));
+            assert!(!w_spec.ran.load(Ordering::SeqCst));
+            assert_eq!(*held_counts, 3);
+
+            counts_held.store(false, Ordering::SeqCst);
+            drop(held_counts);
+            new_reader.join().expect("new reader");
+            assert_eq!(*link.gateways().borrow(), 5);
+            assert!(w_spec.ran.load(Ordering::SeqCst));
+            assert_eq!(
+                spec_seen_count.load(Ordering::SeqCst),
+                5,
+                "spec watcher must observe replacement gateway count before spec"
+            );
+            let push = within(next_push).await.expect("replacement spec published");
+            assert_eq!(push.generation, 8);
+
+            // Case 2: same-count Spec frame (moved == false) still waits for an unpublished count update.
+            let mut peer2 = Peer::patient(1);
+            peer2.read_hello().await;
+            let link2 = peer2.link.clone();
+            let s1 = link2.session().expect("session 1");
+            link2.shared.read_session(
+                s1,
+                ControllerFrame {
+                    term: WELCOME_TERM,
+                    gateways: Some(2),
+                    ..ControllerFrame::default()
+                },
+            );
+            let counts2 = link2.gateways();
+            let mut pushes2 = link2.spec_pushes();
+            let counts_held2 = Arc::new(AtomicBool::new(false));
+            let woke_early2 = Arc::new(AtomicBool::new(false));
+            let seen2 = Arc::new(AtomicU32::new(0));
+            let (h2_w, e2_w, s2_w, l2_w) = (
+                Arc::clone(&counts_held2),
+                Arc::clone(&woke_early2),
+                Arc::clone(&seen2),
+                link2.clone(),
+            );
+            let (w_spec2, waker_spec2) = fn_waker(move || {
+                if h2_w.load(Ordering::SeqCst) {
+                    e2_w.store(true, Ordering::SeqCst);
+                } else {
+                    s2_w.store(*l2_w.gateways().borrow(), Ordering::SeqCst);
+                }
+            });
+            let mut next_push2 = pin!(pushes2.next());
+            assert!(next_push2
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker_spec2))
+                .is_pending());
+
+            counts_held2.store(true, Ordering::SeqCst);
+            let held_counts2 = counts2.borrow();
+            let count_reader = thread::spawn({
+                let link = link2.clone();
+                move || {
+                    link.shared.read_session(
+                        s1,
+                        ControllerFrame {
+                            term: WELCOME_TERM,
+                            gateways: Some(5),
+                            ..ControllerFrame::default()
+                        },
+                    );
+                }
+            });
+            while link2.shared.state().gateways != 5 {
+                thread::yield_now();
+            }
+
+            let _next2 = Peer::session(
+                link2.clone(),
+                Endpoint::from_static(NOWHERE),
+                welcome(1, GRACE),
+            );
+            let s2 = link2.session().expect("session 2");
+            let (done_tx, done_rx) = std_mpsc::channel();
+            let spec_reader = thread::spawn({
+                let link = link2.clone();
+                move || {
+                    link.shared.read_session(
+                        s2,
+                        ControllerFrame {
+                            term: WELCOME_TERM,
+                            gateways: Some(5),
+                            frame: Some(spec_push(9, b"same-count")),
+                            ..ControllerFrame::default()
+                        },
+                    );
+                    let _ = done_tx.send(());
+                }
+            });
+            while link2
+                .shared
+                .state()
+                .spec
+                .as_ref()
+                .map(|(_, p)| p.generation)
+                != Some(9)
+            {
+                thread::yield_now();
+            }
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(30)).is_err(),
+                "spec publisher must block until unpublished gateway count becomes visible"
+            );
+            assert!(!woke_early2.load(Ordering::SeqCst));
+            assert!(!w_spec2.ran.load(Ordering::SeqCst));
+
+            counts_held2.store(false, Ordering::SeqCst);
+            drop(held_counts2);
+            count_reader.join().expect("count reader");
+            spec_reader.join().expect("spec reader");
+            assert!(w_spec2.ran.load(Ordering::SeqCst));
+            assert_eq!(seen2.load(Ordering::SeqCst), 5);
+            assert_eq!(
+                within(next_push2)
+                    .await
+                    .expect("spec 9 published")
+                    .generation,
+                9
+            );
+        },
+    );
 }

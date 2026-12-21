@@ -271,8 +271,10 @@ impl Shared {
         Arc::clone(&self.hashing)
     }
 
-    /// Mirrors `State::gateways` to watchers outside `Shared::state`, keeping frame order without
-    /// holding the lock while waking receivers.
+    /// Mirrors `State::gateways` to watchers once `Shared::state` is released. `State` is read
+    /// under the watch's write lock, so the last publisher stores the latest count. Lock order:
+    /// watch, then `Shared::state`; never borrow `gateways` or `spec` while holding
+    /// `Shared::state`.
     fn publish_gateways(&self) {
         self.gateways.send_if_modified(|last| {
             let current = self.state.lock().gateways;
@@ -280,21 +282,27 @@ impl Shared {
         });
     }
 
-    /// Mirrors `State::spec` to watchers outside `Shared::state`, keeping frame order without
-    /// holding the lock while waking receivers.
-    fn publish_spec(&self) {
+    /// Mirrors `origin` to `self.spec` watchers once `Shared::state` is released, skipping if a
+    /// newer push has already superseded `origin` in `State::spec`. Callers publish `gateways`
+    /// first so readers never observe `origin` with a stale count. Lock order: watch, then
+    /// `Shared::state`; never borrow `gateways` or `spec` while holding `Shared::state`.
+    fn publish_spec(&self, origin: &Arc<SpecPush>) {
         let mut before = None;
         self.spec.send_if_modified(|last| {
-            let current = self.state.lock().spec.clone();
-            let same = match (last.as_ref(), current.as_ref()) {
-                (Some((s1, p1)), Some((s2, p2))) => s1 == s2 && Arc::ptr_eq(p1, p2),
-                (None, None) => true,
-                _ => false,
-            };
-            if same {
+            if last.as_ref().is_some_and(|(_, p)| Arc::ptr_eq(p, origin)) {
                 return false;
             }
-            before = mem::replace(last, current);
+            let state = self.state.lock();
+            let Some((session, current)) = state
+                .spec
+                .as_ref()
+                .filter(|(_, current)| Arc::ptr_eq(current, origin))
+            else {
+                return false;
+            };
+            let current = (*session, Arc::clone(current));
+            drop(state);
+            before = last.replace(current);
             true
         });
         drop(before);
@@ -1049,7 +1057,10 @@ impl Shared {
     pub(super) fn read_session(&self, session: u64, frame: ControllerFrame) {
         enum Effect {
             None,
-            Spec(Option<(u64, Arc<SpecPush>)>),
+            Spec {
+                push: Arc<SpecPush>,
+                before: Option<(u64, Arc<SpecPush>)>,
+            },
             Hashing(Option<Arc<ModelBlockSizes>>),
             Preempt(Arc<Mark>),
         }
@@ -1079,7 +1090,9 @@ impl Shared {
                 Effect::None
             }
             Some(controller_frame::Frame::Spec(push)) => {
-                Effect::Spec(state.spec.replace((session, Arc::new(push))))
+                let push = Arc::new(push);
+                let before = state.spec.replace((session, Arc::clone(&push)));
+                Effect::Spec { push, before }
             }
             Some(controller_frame::Frame::Hashing(_)) => Effect::Hashing(self.hashing.set(told)),
             // A turn of a ticket the link has no room to keep ends the session, as a full report
@@ -1101,14 +1114,14 @@ impl Shared {
         };
         drop(state);
         let mut first = None;
-        if moved {
+        if moved || matches!(effect, Effect::Spec { .. }) {
             catching(&mut first, || self.publish_gateways());
         }
         match effect {
             Effect::None => {}
-            Effect::Spec(before) => {
+            Effect::Spec { push, before } => {
                 drop(before);
-                catching(&mut first, || self.publish_spec());
+                catching(&mut first, || self.publish_spec(&push));
             }
             Effect::Hashing(before) => drop(before),
             Effect::Preempt(wait) => catching(&mut first, || {
@@ -1196,6 +1209,8 @@ impl Shared {
             }
         }
         drop(state);
+        #[cfg(test)]
+        test_hook::before_decide_send();
         let undelivered = match sender {
             Some(sender) if deliver => sender.send(answer).err(),
             _ => Some(answer),
@@ -1222,7 +1237,10 @@ impl Shared {
                 // An unknown side gives back the whole lease.
                 side: side.into(),
             });
-            self.report(frame, side == Side::Single);
+            let mut state = self.state.lock();
+            // Drop any provisional entry even when the release waits in `line` for redial.
+            state.left(ended(&frame));
+            Self::report_locked(state, frame, side == Side::Single);
         }
         // Letting the ticket go first keeps a turn that crosses the release out of the turns kept.
         if let Some(decision::Outcome::Queue(queue)) = &decision.outcome {

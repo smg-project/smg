@@ -502,6 +502,7 @@ struct State {
     cut: usize,
     session: u64,
     welcome: Arc<Welcome>,
+    // 0 until a frame of the controller states a count, and 1 where no controller is to state one.
     gateways: u32,
     spec: Option<(u64, Arc<SpecPush>)>,
     stopped: watch::Receiver<()>,
@@ -629,7 +630,8 @@ impl State {
 
     /// Keeps the count of gateways a frame states (`ControllerFrame.gateways`), and says whether
     /// that moved the count the link holds. A 0, or no count at all, leaves the count before
-    /// standing.
+    /// standing. The caller must have checked the frame's term against the floor so counts stay in
+    /// frame order.
     fn count(&mut self, gateways: Option<u32>) -> bool {
         gateways
             .filter(|&gateways| gateways != 0)
