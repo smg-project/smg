@@ -218,6 +218,52 @@ impl PushedLoadSink for Reached {
     fn stream_connected(&self, _worker: &Arc<dyn Worker>) {}
 }
 
+struct GatedLoadSink {
+    monitor: Arc<WorkerMonitor>,
+    gate: parking_lot::Mutex<Option<RemoveGate>>,
+    gate_when: fn(&EngineLoad) -> bool,
+}
+
+impl GatedLoadSink {
+    fn new(monitor: Arc<WorkerMonitor>, gate: RemoveGate) -> Arc<Self> {
+        Self::when(monitor, gate, |_| true)
+    }
+
+    fn when(
+        monitor: Arc<WorkerMonitor>,
+        gate: RemoveGate,
+        gate_when: fn(&EngineLoad) -> bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            monitor,
+            gate: parking_lot::Mutex::new(Some(gate)),
+            gate_when,
+        })
+    }
+}
+
+impl PushedLoadSink for GatedLoadSink {
+    fn push_load(
+        self: Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        dp_rank: i32,
+        record: &EngineLoad,
+        received_at: Instant,
+    ) {
+        if (self.gate_when)(record) {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
+        Arc::clone(&self.monitor).push_load(worker, dp_rank, record, received_at);
+    }
+
+    fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+        self.monitor.stream_connected(worker);
+    }
+}
+
 async fn records(reached: &Reached, count: usize) -> Vec<(usize, i32, u32)> {
     wait_until("the records reach the sink", || {
         reached.records().len() >= count
@@ -2982,31 +3028,6 @@ async fn restarting_a_shared_loads_rank_keeps_its_connection_and_first_record() 
 async fn non_streaming_replacement_after_stop_clears_late_pushed_load_on_task_exit() {
     use std::{future::Future, task::Context};
 
-    struct GatedLoadSink {
-        monitor: Arc<WorkerMonitor>,
-        gate: parking_lot::Mutex<Option<RemoveGate>>,
-    }
-
-    impl PushedLoadSink for GatedLoadSink {
-        fn push_load(
-            self: Arc<Self>,
-            worker: &Arc<dyn Worker>,
-            dp_rank: i32,
-            record: &EngineLoad,
-            received_at: Instant,
-        ) {
-            if let Some((entered, release)) = self.gate.lock().take() {
-                let _ = entered.send(());
-                let _ = release.recv();
-            }
-            Arc::clone(&self.monitor).push_load(worker, dp_rank, record, received_at);
-        }
-
-        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
-            self.monitor.stream_connected(worker);
-        }
-    }
-
     let make_unranked = |engine: &FedEngine, url: &str| -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(url)
@@ -3032,10 +3053,7 @@ async fn non_streaming_replacement_after_stop_clears_late_pushed_load_on_task_ex
         ));
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = sync_mpsc::channel();
-        let sink = Arc::new(GatedLoadSink {
-            monitor,
-            gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
-        });
+        let sink = GatedLoadSink::new(monitor, (entered_tx, release_rx));
         let engine = FedEngine::default();
         let collector = new_collector();
         collector.set_worker_registry(&registry);
@@ -3111,10 +3129,7 @@ async fn non_streaming_replacement_after_stop_clears_late_pushed_load_on_task_ex
     ));
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = sync_mpsc::channel();
-    let sink = Arc::new(GatedLoadSink {
-        monitor,
-        gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
-    });
+    let sink = GatedLoadSink::new(monitor, (entered_tx, release_rx));
     let engine = FedEngine::default();
     let collector = new_collector();
     collector.set_worker_registry(&registry);
@@ -3309,31 +3324,6 @@ async fn rejoin_invalidates_queued_forget_loads_so_old_removal_keeps_new_stream_
 async fn non_streaming_registration_waits_only_for_draining_slots_that_served_its_url() {
     use std::{future::Future, task::Context};
 
-    struct GatedLoadSink {
-        monitor: Arc<WorkerMonitor>,
-        gate: parking_lot::Mutex<Option<RemoveGate>>,
-    }
-
-    impl PushedLoadSink for GatedLoadSink {
-        fn push_load(
-            self: Arc<Self>,
-            worker: &Arc<dyn Worker>,
-            dp_rank: i32,
-            record: &EngineLoad,
-            received_at: Instant,
-        ) {
-            if let Some((entered, release)) = self.gate.lock().take() {
-                let _ = entered.send(());
-                let _ = release.recv();
-            }
-            Arc::clone(&self.monitor).push_load(worker, dp_rank, record, received_at);
-        }
-
-        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
-            self.monitor.stream_connected(worker);
-        }
-    }
-
     let make_plain = |engine: &FedEngine, url: &str| -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(url)
@@ -3421,10 +3411,7 @@ async fn non_streaming_registration_waits_only_for_draining_slots_that_served_it
     ));
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = sync_mpsc::channel();
-    let sink = Arc::new(GatedLoadSink {
-        monitor,
-        gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
-    });
+    let sink = GatedLoadSink::new(monitor, (entered_tx, release_rx));
     let engine = FedEngine::default();
     let collector = new_collector();
     collector.set_worker_registry(&registry);
@@ -3504,6 +3491,223 @@ async fn non_streaming_registration_waits_only_for_draining_slots_that_served_it
     assert!(
         !rt0.pushes_load_records(),
         "draining shared Loads slot clears served rank0 replacement's late pushed_loads mark"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canceling_kind_switch_requeues_forget_loads_on_draining_stream() {
+    use std::{future::Future, task::Context};
+
+    let base = "grpc://cancel-switch-requeue:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (entered_tx, release_rx), |r| {
+        r.engine_silence_ms.is_some()
+    });
+    let stalled_batch = KvEventBatch {
+        dp_rank: Some(1),
+        load: Some(EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(5_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::Open),
+        loads: Box::new(Script::StreamOpen(vec![
+            Ok(load_of(1, 1)),
+            Ok(stalled_batch),
+        ])),
+    });
+    let collector = new_collector();
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank = engine.rank_worker(base, 1, 4);
+    let url = rank.url().to_string();
+    let loads_key = KvEventCollector::<RecordingHost>::slot_key(&rank, SubscriptionKind::Loads);
+    registry.register(Arc::clone(&rank)).expect("register rank");
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("stalled push_load entered")
+        .expect("entered channel");
+    let rt = rank.runtime_state().expect("runtime");
+    assert!(rt.pushes_load_records());
+    assert_eq!(rank.stall_reason(), None);
+
+    {
+        let mut stop = std::pin::pin!(collector.stop_worker_stream(&rank));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "first stop pauses on draining Loads slot R1"
+        );
+    }
+    assert!(collector.slot_ids(&loads_key).await.1.is_some());
+
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("Events stream opens");
+    assert!(collector.slot_ids(&url).await.0.is_some());
+    assert!(collector.slot_ids(&loads_key).await.1.is_some());
+
+    {
+        let mut switch = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Loads));
+        tokio::select! {
+            biased;
+            () = &mut switch => panic!("switch back to Loads must wait on draining Loads slot R1"),
+            () = async {
+                wait_until("Events slot lifted during Events->Loads switch", || {
+                    collector
+                        .worker_handles
+                        .try_lock()
+                        .is_ok_and(|h| h.key_of(&url).is_none() && h.get(&url).is_none())
+                })
+                .await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            } => {}
+        }
+    }
+    let cleared_on_cancel = !rt.pushes_load_records() && !rt.engine_stalled();
+    assert!(
+        collector.slot_ids(&loads_key).await.1.is_some(),
+        "draining Loads slot R1 is still paused in push_load"
+    );
+
+    let _ = release_tx.send(());
+    wait_until("draining Loads slot R1 lifted", || {
+        collector
+            .worker_handles
+            .try_lock()
+            .is_ok_and(|h| h.get(&loads_key).is_none())
+    })
+    .await;
+
+    assert_eq!(
+        (
+            cleared_on_cancel,
+            rt.pushes_load_records(),
+            rt.engine_stalled(),
+            rank.stall_reason(),
+        ),
+        (true, false, false, None),
+        "canceling Events->Loads switch must clear flags and requeue forget_loads on draining Loads slot R1"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_worker_stream_after_rejoin_restores_forget_loads_on_older_draining_slot() {
+    use std::{future::Future, task::Context};
+
+    let base = "grpc://stop-after-rejoin:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::new(monitor, (entered_tx, release_rx));
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 5))])),
+        loads: Box::new(Script::Open),
+    });
+    let collector = Arc::new(new_collector());
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank = engine.rank_worker(base, 1, 4);
+    let url = rank.url().to_string();
+    let loads_key = KvEventCollector::<RecordingHost>::slot_key(&rank, SubscriptionKind::Loads);
+    registry.register(Arc::clone(&rank)).expect("register rank");
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Events)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("R1 push_load entered")
+        .expect("entered channel");
+    let rt = rank.runtime_state().expect("runtime");
+
+    {
+        let mut stop1 = std::pin::pin!(collector.stop_worker_stream(&rank));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            stop1.as_mut().poll(&mut cx).is_pending(),
+            "first stop pauses on draining Events slot R1"
+        );
+    }
+    assert!(collector.slot_ids(&url).await.1.is_some());
+
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("rejoined Loads stream opens");
+    assert!(collector.slot_ids(&loads_key).await.0.is_some());
+    assert!(matches!(
+        collector.worker_handles.lock().await.get(&url),
+        Some(Slot::Removing(_))
+    ));
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives second stop while older Events slot R1 is paused in push_load"
+    )]
+    let stop2 = tokio::spawn({
+        let collector = Arc::clone(&collector);
+        let rank = Arc::clone(&rank);
+        async move {
+            collector.stop_worker_stream(&rank).await;
+        }
+    });
+    wait_until("rejoined Loads slot R2 exited and lifted", || {
+        collector
+            .worker_handles
+            .try_lock()
+            .is_ok_and(|h| h.key_of(&url).is_none() && h.get(&loads_key).is_none())
+    })
+    .await;
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), stop2)
+        .await
+        .expect("second stop finishes after older R1 exits")
+        .expect("stop2 task");
+    wait_until("older draining Events slot R1 lifted", || {
+        collector
+            .worker_handles
+            .try_lock()
+            .is_ok_and(|h| h.get(&url).is_none())
+    })
+    .await;
+
+    assert!(
+        !rt.pushes_load_records(),
+        "stop_worker_stream after rejoin must restore forget_loads on older draining slot R1"
     );
     collector.stop().await;
 }

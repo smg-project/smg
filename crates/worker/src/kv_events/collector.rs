@@ -276,7 +276,7 @@ enum Settled {
 }
 
 fn retire_if_unjoined(
-    handles: &Slots<Slot>,
+    handles: &mut Slots<Slot>,
     registry: &OnceLock<Weak<dyn WorkerLookup>>,
     workers: &[Arc<dyn Worker>],
 ) {
@@ -286,13 +286,32 @@ fn retire_if_unjoined(
                 .and_then(|reg| reg.get_by_url(worker.url()))
                 .is_some_and(|w| std::ptr::addr_eq(Arc::as_ptr(&w), Arc::as_ptr(worker)))
         });
-        let joined = handles
-            .key_of(worker.url())
-            .is_some_and(|key| handles.holds(key, worker));
+        let filed = handles.key_of(worker.url());
+        let unfiled = filed.is_none();
+        let joined = filed.is_some_and(|key| handles.holds(key, worker));
         if held && !joined {
+            if unfiled {
+                let _ = worker.runtime_state().inspect(|s| s.forget_load_records());
+                let _ = queue_forget(handles, worker);
+            }
             liveness::retire_engine_stall(worker, "load stream not started");
         }
     }
+}
+
+fn queue_forget(handles: &mut Slots<Slot>, w: &Arc<dyn Worker>) -> Vec<watch::Receiver<()>> {
+    let (url, mut pending) = (w.url(), Vec::new());
+    let same = |p: &Weak<dyn Worker>| std::ptr::addr_eq(p.as_ptr(), Arc::as_ptr(w));
+    for slot in handles.values_mut() {
+        let Slot::Removing(res) = slot else { continue };
+        if res.served.contains(url) && res.done.has_changed().is_ok() {
+            if !res.forget_loads.iter().any(|(u, p)| u == url && same(p)) {
+                res.forget_loads.push((url.to_owned(), Arc::downgrade(w)));
+            }
+            pending.push(res.done.clone());
+        }
+    }
+    pending
 }
 
 struct RetireOnDrop<'a, H: KvEventHost> {
@@ -351,8 +370,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         if workers.is_empty() {
             return;
         }
-        if let Ok(handles) = self.worker_handles.try_lock() {
-            retire_if_unjoined(&handles, &self.worker_registry, workers);
+        if let Ok(mut handles) = self.worker_handles.try_lock() {
+            retire_if_unjoined(&mut handles, &self.worker_registry, workers);
         } else if let Some(handle) = Handle::try_current()
             .ok()
             .or_else(|| runtime.or_else(|| self.runtime.get()).cloned())
@@ -365,8 +384,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             #[cfg(test)]
             let done = Arc::clone(&self.deferred_retires);
             handle.spawn(async move {
-                let handles = slots.lock().await;
-                retire_if_unjoined(&handles, &registry, &workers);
+                let mut handles = slots.lock().await;
+                retire_if_unjoined(&mut handles, &registry, &workers);
                 drop(handles);
                 #[cfg(test)]
                 done.send_modify(|n| *n += 1);
@@ -493,7 +512,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 debug!(worker_url = %Endpoint::redacted_str(&url), "no KV event stream from a stopped collector");
                 retire_on_drop.worker = None;
                 retire_if_unjoined(
-                    &handles,
+                    &mut handles,
                     &self.worker_registry,
                     std::slice::from_ref(worker),
                 );
@@ -1255,6 +1274,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
     }
 
     /// Ends the stream a former worker object has under the URL of `worker`, which streams nothing.
+    /// Also waits for every still-draining stream that served the URL; a dropped call leaves the
+    /// reset of `worker`'s pushed-load and engine-stall flags to those streams' exits.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
         let mut retire_on_drop = self.arm_retire(Some(worker));
@@ -1267,7 +1288,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             let filed = handles.key_of(url).map(str::to_owned);
             let Some(key) = filed else {
-                let pending = Self::queue_forget(&mut handles, worker);
+                let pending = queue_forget(&mut handles, worker);
                 let _ = worker.runtime_state().inspect(|s| s.forget_load_records());
                 liveness::retire_engine_stall(worker, "load stream disabled");
                 drop(handles);
@@ -1282,7 +1303,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let left = handles.leave(&key, url).map(|m| (url, m));
             let w = Some(Arc::downgrade(worker));
             let settled = Self::settle(&mut handles, &self.start(), &key, left, w);
-            let pending = Self::queue_forget(&mut handles, worker);
+            let pending = queue_forget(&mut handles, worker);
             liveness::retire_engine_stall(worker, "load stream disabled");
             (key, settled, pending)
         };
@@ -1295,21 +1316,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
-    fn queue_forget(handles: &mut Slots<Slot>, w: &Arc<dyn Worker>) -> Vec<watch::Receiver<()>> {
-        let (url, mut pending) = (w.url(), Vec::new());
-        let same = |p: &Weak<dyn Worker>| std::ptr::addr_eq(p.as_ptr(), Arc::as_ptr(w));
-        for slot in handles.values_mut() {
-            let Slot::Removing(res) = slot else { continue };
-            if res.served.contains(url) && res.done.has_changed().is_ok() {
-                if !res.forget_loads.iter().any(|(u, p)| u == url && same(p)) {
-                    res.forget_loads.push((url.to_owned(), Arc::downgrade(w)));
-                }
-                pending.push(res.done.clone());
-            }
-        }
-        pending
-    }
-
     fn cancel_forget(handles: &mut Slots<Slot>, url: &str) {
         for slot in handles.values_mut() {
             if let Slot::Removing(res) = slot {
@@ -1318,7 +1324,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
-    /// Ends an active subscription held by `worker` while it remains registered.
+    /// Ends an active subscription held by `worker` while it remains registered. Also waits for
+    /// every still-draining stream that served the URL; a dropped call leaves the reset of
+    /// `worker`'s pushed-load and engine-stall flags to those streams' exits.
     pub async fn stop_worker_stream(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
         let (key, settled, pending) = {
@@ -1330,7 +1338,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let left = handles.leave(&key, url).map(|m| (url, m));
             let w = Some(Arc::downgrade(worker));
             let settled = Self::settle(&mut handles, &self.start(), &key, left, w);
-            let pending = Self::queue_forget(&mut handles, worker);
+            // Restore resets a rejoin's `cancel_forget` removed from older draining slots.
+            let pending = queue_forget(&mut handles, worker);
             (key, settled, pending)
         };
         if matches!(settled, Settled::Stop(_)) {
@@ -1406,8 +1415,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
 
     /// Retire inherited engine-reported stalls for registered unjoined workers under the slot lock.
     pub async fn retire_unstarted_stalls_async(&self, workers: &[Arc<dyn Worker>]) {
-        let handles = self.worker_handles.lock().await;
-        retire_if_unjoined(&handles, &self.worker_registry, workers);
+        let mut handles = self.worker_handles.lock().await;
+        retire_if_unjoined(&mut handles, &self.worker_registry, workers);
     }
 
     fn begin_removal(
