@@ -72,7 +72,7 @@ And nothing behind a held send reads a worker's count: an open send that is not 
 A request is decided and placed before its answer and before a worker counts it, so the script's end orders what `expect` reads, except for a held request.
 A held request can be placed after the script's end, and its placement moves the body path, the pick, the send to a worker, a ticket's end and the held gauge.
 So behind a held send, `expect` reads only the counters a decision moves and nothing later does, `COUNTED_AT_DECISION` in `src/metrics.rs`, and an `until` reads every other series.
-A gauge is never on that list: a budget refills and a report ages with no request.
+A gauge is never on that list: a budget refills and a report comes with no request.
 The harness refuses a cell that reads another series there, so a series new to the cells is sorted before it is read.
 
 The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together, which for pairs means the prefill workers together and the decode workers together.

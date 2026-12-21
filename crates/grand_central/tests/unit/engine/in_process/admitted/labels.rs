@@ -85,8 +85,7 @@ fn a_load_limit_counts_the_workers_that_its_bindings_labels_keep() {
 #[tokio::test(start_paused = true)]
 async fn a_report_of_a_worker_outside_the_cut_restates_no_load_limit() {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut document = gold(admitting(stock("round_robin"), 1, load_limits));
-    document.view.max_report_age_ms = Some(15_000);
+    let document = gold(admitting(stock("round_robin"), 1, load_limits));
     let engine = holding(&document);
     let list = tiers(&[true, false, true]);
     let members = PublishedList::new(Arc::clone(&list));
@@ -208,7 +207,6 @@ fn a_worker_registered_again_without_the_label_leaves_the_load_limit_at_the_next
 async fn a_send_to_a_worker_ahead_of_its_labels_is_stated_by_its_report() {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut document = beside_a_plain_model(gold(admitting(stock("round_robin"), 1, load_limits)));
-    document.view.max_report_age_ms = Some(15_000);
     document.bindings[0].labels.clear();
     let engine = holding(&document);
     assert!(engine.loaded().document.first_ask.sends_serve_load_limits);

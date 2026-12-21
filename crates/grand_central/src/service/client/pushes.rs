@@ -26,9 +26,24 @@ pub async fn apply_pushes(
     engine: &InProcess,
     catalog: &StageRegistry,
     denied_headers: &[&str],
+    put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
+) {
+    bind_engine(link, engine);
+    read_pushes(link, engine, catalog, denied_headers, put).await;
+}
+
+fn bind_engine(link: &Link, engine: &InProcess) {
+    engine.asks_a_controller();
+    engine.affinity().set_told_block_sizes(link.hashing());
+}
+
+async fn read_pushes(
+    link: &Link,
+    engine: &InProcess,
+    catalog: &StageRegistry,
+    denied_headers: &[&str],
     mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
-    engine.asks_a_controller();
     let mut pushes = link.spec_pushes();
     let mut counts = link.gateways();
     state_hosts(engine, *counts.borrow_and_update());
@@ -36,13 +51,13 @@ pub async fn apply_pushes(
     loop {
         let push = tokio::select! {
             biased;
-            push = pushes.next() => push,
+            push = pushes.next_in_session() => push,
             Ok(()) = counts.changed() => {
                 state_hosts(engine, *counts.borrow_and_update());
                 continue;
             }
         };
-        let Some(push) = push else {
+        let Some((session, push)) = push else {
             break;
         };
         // The link records any count update before the frame's push. Read again
@@ -61,7 +76,7 @@ pub async fn apply_pushes(
                 Err(refused.to_string())
             }
         };
-        link.spec_ack(generation, answer);
+        link.spec_ack_in_session(session, generation, answer);
         task::yield_now().await;
     }
 }
@@ -120,8 +135,9 @@ impl PushReader {
         denied_headers: Vec<String>,
         put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
     ) -> Self {
-        // Mark the engine before spawning so the first request sees it.
-        engine.asks_a_controller();
+        // Bind before spawning so a delayed thread cannot overwrite a replacement's hashing cell;
+        // initial count publication stays in `read_pushes` so the replacement restores it on entry.
+        bind_engine(&link, engine);
         let catalog = catalog.stating_hosts();
         let runtime = Handle::current();
         let (stop, stopped) = oneshot::channel::<()>();
@@ -129,7 +145,7 @@ impl PushReader {
         let polling = runtime.clone();
         let mut thread = runtime.spawn_blocking(move || {
             let denied: Vec<&str> = denied_headers.iter().map(String::as_str).collect();
-            let pushes = apply_pushes(&link, engine, &catalog, &denied, put);
+            let pushes = read_pushes(&link, engine, &catalog, &denied, put);
             polling.block_on(async {
                 tokio::select! {
                     biased;

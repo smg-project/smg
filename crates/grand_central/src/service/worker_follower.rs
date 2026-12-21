@@ -348,6 +348,7 @@ impl LinkKeeper {
         link.state_breaker_settings(objects.breaker_settings());
         if let Some(engine) = settings.engine {
             link.read_spec_from(engine.digest_in_force());
+            engine.affinity().set_told_block_sizes(link.hashing());
             engine.link_keeper_started();
         }
         let (progress, first_snapshot) = watch::channel(false);

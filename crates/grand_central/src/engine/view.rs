@@ -134,6 +134,11 @@ impl Phase {
             Self::Encode => Role::Encode,
         }
     }
+
+    /// Whether this phase reads the KV-event index for `match.uncached_tokens`.
+    pub(crate) const fn takes_estimate(self) -> bool {
+        matches!(self, Self::Single | Self::Prefill)
+    }
 }
 
 /// What the request's block hashes were computed over.
@@ -862,7 +867,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 111 bytes, and the row is
+/// what every decision reads. Its fields take 119 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -938,6 +943,8 @@ pub struct Candidate {
     pub load_sampled_at_micros: u64,
     /// Position in the worker snapshot borrowed by this decision.
     pub(crate) decode_slot: Option<std::num::NonZeroU32>,
+    /// Publication number of `load` in the worker snapshot; zero for none.
+    pub(crate) load_publication: u64,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
