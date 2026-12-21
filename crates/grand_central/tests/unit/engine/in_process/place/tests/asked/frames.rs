@@ -590,16 +590,17 @@ async fn a_controllers_placement_states_no_source_of_its_requests_key() {
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk","x-chat"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}},
+        "sessions":{"talk":{"issue_session_id":true}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
            "sessions":"talk"},
-          {"match":{"model":"*"},"profile":"turns",
-           "sessions":"chat"}]}"#;
+          {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    let catalog = StageRegistry::builtin().keying_by_binding();
+    let catalog = StageRegistry::builtin()
+        .keying_by_binding()
+        .issuing_session_ids();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     let mut peer = Peer::new(6);
     peer.read_hello().await;
@@ -614,6 +615,8 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     let mut key_of = |tokens: usize, headers: &dyn HeaderRead| {
         asked += 1;
         let id = char::from(asked).to_string();
+        let own = [("x-request-id", id.as_str())];
+        let issued = IssuedSession::over(&own, "x-request-id");
         let request = PlaceRequest {
             prompt: Prompt {
                 tokens: Some(&ids[..tokens]),
@@ -621,6 +624,7 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
             },
             headers,
             request_id: Some(id.as_str()),
+            issued_session: Some(&issued),
             ..host.request()
         };
         let facts = host.frame(&mut peer, &request).facts;
@@ -628,29 +632,28 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
         key.and_then(|key| key.form)
     };
 
-    let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
+    let stated = [("x-talk", "t-1")];
     let (long, short) = (key_of(300, &stated), key_of(4, &stated));
-    assert!(long.is_some() && short.is_some());
-    assert_ne!(long, short, "each binding reads its own header");
-    let swapped = [("x-talk", "c-1"), ("x-chat", "t-1")];
-    assert_eq!((key_of(300, &swapped), key_of(4, &swapped)), (short, long));
-    assert_eq!(key_of(300, &[("x-chat", "c-1")]), None);
-    assert_eq!(key_of(4, &[("x-talk", "t-1")]), None);
+    assert_eq!(long, short, "both bindings read view.routing_key");
+    assert!(long.is_some());
+    assert!(key_of(300, &()).is_some(), "long binding issues an id");
+    assert_eq!(key_of(4, &()), None, "short binding issues no id");
 }
 
 fn keyed_by_size(mut document: PolicySpec) -> InProcess {
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
+    document.view.headers = vec!["x-talk".to_owned()];
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
     document.bindings.insert(0, long);
-    for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
-        let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
-        let rule = serde_json::from_str(&rule).expect("a sessions rule");
-        document.set_rule(at, Some(rule));
-    }
-    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let rule = serde_json::from_str(r#"{"issue_session_id":true}"#).expect("a sessions rule");
+    document.set_rule(0, Some(rule));
+    let catalog = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .issuing_session_ids();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     InProcess::new(spec.expect("the document validates"))
 }
@@ -664,10 +667,13 @@ fn each_frame_states_its_own_bindings_key<K: PartialEq + fmt::Debug>(keys: &[[Op
     let [long, short, cut] = keys else {
         panic!("three requests");
     };
-    assert!(long[0].is_some() && short[0].is_some());
-    assert_ne!(long[0], short[0], "each binding reads its own header");
-    assert_eq!((&long[1], &short[1]), (&long[0], &short[0]));
-    assert_eq!((&cut[0], &cut[1]), (&long[0], &short[0]));
+    assert!(long[0].is_some() && short[0].is_none());
+    assert_eq!(
+        long[1], long[0],
+        "the decode-again frame states the first frame's key"
+    );
+    assert!(short[1].is_none());
+    assert!(cut[0].is_some() && cut[1].is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -680,29 +686,39 @@ async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request
     let host = &pair.host;
 
     let ids = [7; 8];
-    let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
-    let sized = |id: &'static str, tokens: usize| PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(&ids[..tokens]),
-            ..Prompt::NONE
-        },
-        headers: &stated,
-        decode_again: true,
-        ..PairHost::request(id, pair.lists(&Open))
-    };
     let mut keys = Vec::new();
     for (id, first, again) in [("\u{1}", 8, 8), ("\u{2}", 7, 7), ("\u{3}", 8, 7)] {
-        let request = sized(id, first);
+        let own = [("x-request-id", id)];
+        let issued = IssuedSession::over(&own, "x-request-id");
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..first]),
+                ..Prompt::NONE
+            },
+            headers: &own,
+            issued_session: Some(&issued),
+            decode_again: true,
+            ..PairHost::request(id, pair.lists(&Open))
+        };
         let told = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
         let (sent, asked) = host.asked_beside(&mut peer, &request, told, None).await;
         let mut placement = asked.place(&request).expect("a placement");
-        let own = if first == 8 { "t-1" } else { "c-1" };
-        assert_eq!(placement.routing_key, Some(own), "ask {id:?}");
+        assert_eq!(placement.routing_key.is_some(), first == 8, "ask {id:?}");
         placement.sent(Side::Prefill);
         let Frame::Dispatched(_) = report(&mut peer).await else {
             panic!("the prefill's dispatch");
         };
-        let called = sized(id, again);
+        let again_issued = IssuedSession::over(&own, "x-request-id");
+        let called = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..again]),
+                ..Prompt::NONE
+            },
+            headers: &own,
+            issued_session: Some(&again_issued),
+            decode_again: true,
+            ..PairHost::request(id, pair.lists(&Open))
+        };
         let ask = placement.decode_asked(&host.objects, &called, WAIT);
         let told = pairs_under(&[(pair.rows(0).0, pair.rows(1).1)], &[proto::Side::Decode]);
         let (later, asked) = host.answered(&mut peer, ask, told, None).await;
@@ -730,7 +746,6 @@ async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_e
     let host = &pair.host;
 
     let ids = [7; 8];
-    let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
     let three = EncodeLists::of(
         pair.lists(&Open),
         pair.encoders.lent(),
@@ -742,26 +757,27 @@ async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_e
         keys: &item,
         ..EncodeItems::default()
     };
-    let sized = |id: &'static str, tokens: usize| PlaceRequest {
-        prompt: Prompt {
-            tokens: Some(&ids[..tokens]),
-            ..Prompt::NONE
-        },
-        headers: &stated,
-        request_id: Some(id),
-        decode_again: true,
-        encode: Some(items),
-        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
-    };
     let mut keys = Vec::new();
     for (id, first, again) in [("\u{1}", 8, 8), ("\u{2}", 7, 7), ("\u{3}", 8, 7)] {
-        let request = sized(id, first);
+        let own = [("x-request-id", id)];
+        let issued = IssuedSession::over(&own, "x-request-id");
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..first]),
+                ..Prompt::NONE
+            },
+            headers: &own,
+            request_id: Some(id),
+            issued_session: Some(&issued),
+            decode_again: true,
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+        };
         let told = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
         let beside = Some(placed_on(&[pair.encoder(0).0], false));
         let (sent, asked) = host.asked_beside(&mut peer, &request, told, beside).await;
         let mut placement = asked.place(&request).expect("a placement");
-        let own = if first == 8 { "t-1" } else { "c-1" };
-        assert_eq!(placement.routing_key, Some(own), "ask {id:?}");
+        assert_eq!(placement.routing_key.is_some(), first == 8, "ask {id:?}");
         let Frame::Dispatched(_) = report(&mut peer).await else {
             panic!("the encode side's dispatch");
         };
@@ -769,7 +785,19 @@ async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_e
         let Frame::Dispatched(_) = report(&mut peer).await else {
             panic!("the prefill's dispatch");
         };
-        let called = sized(id, again);
+        let again_issued = IssuedSession::over(&own, "x-request-id");
+        let called = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..again]),
+                ..Prompt::NONE
+            },
+            headers: &own,
+            request_id: Some(id),
+            issued_session: Some(&again_issued),
+            decode_again: true,
+            encode: Some(items),
+            ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+        };
         let ask = placement.decode_asked(&host.objects, &called, WAIT);
         let told = pairs_under(&[(pair.rows(0).0, pair.rows(1).1)], &[proto::Side::Decode]);
         let (later, asked) = host.answered(&mut peer, ask, told, None).await;
@@ -790,9 +818,9 @@ async fn an_encode_requests_two_frames_state_the_key_of_the_binding_that_takes_e
 #[tokio::test(start_paused = true)]
 async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk","issue_session_id":true}},
+        "sessions":{"sticky":{"issue_session_id":true}},
         "bindings":[
           {"match":{"model":"*"},"profile":"turns",
            "sessions":"sticky"}]}"#;
@@ -849,4 +877,210 @@ async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     let back = [("x-talk", id.as_str())];
     assert_eq!(key_of(&back), key, "the id brought back");
     assert_eq!(key_of(&own), None, "a request lent no value is asked no id");
+}
+
+#[tokio::test(start_paused = true)]
+async fn prompt_hashes_and_placement_share_explicit_view_block_size_on_a_follower() {
+    use crate::engine::{DecisionEngine, HashSeeds};
+
+    const TOLD: u32 = 256;
+    const EXPLICIT: u32 = 64;
+
+    let hashing = vec![proto::ModelHashing {
+        model: MODEL.to_owned(),
+        block_size: TOLD,
+        kind: proto::HashKind::Token.into(),
+        seed_rule: String::new(),
+    }];
+    let mut peer = Peer::hashing(4, hashing);
+    peer.read_hello().await;
+
+    let mut explicit_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    explicit_doc.generation = 1;
+    explicit_doc.view.block_size = Some(EXPLICIT);
+    let explicit_spec = AppliedSpec::validate(&explicit_doc).expect("valid spec");
+    let host = Host::of(InProcess::new(explicit_spec), 2, &peer);
+    host.engine
+        .affinity()
+        .set_told_block_sizes(host.link.hashing());
+
+    let prompt: Vec<u32> = (1..=2 * TOLD).collect();
+    let req = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts = host
+        .frame(&mut peer, &req)
+        .facts
+        .expect("asked request facts");
+    let helper =
+        DecisionEngine::prompt_hashes(host.engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    let mut helper_facts = RequestFacts::default();
+    helper.write_to(&mut helper_facts);
+    assert_eq!(facts.block_size, EXPLICIT);
+    assert_eq!(helper_facts.block_size, EXPLICIT);
+    assert_eq!(helper_facts.block_hashes.len(), facts.block_hashes.len());
+    assert_eq!(
+        host.engine
+            .affinity()
+            .block_size_under(&host.engine.spec(), MODEL),
+        Some(EXPLICIT)
+    );
+
+    let mut unset_doc = explicit_doc;
+    unset_doc.generation = 2;
+    unset_doc.view.block_size = None;
+    host.engine
+        .apply(AppliedSpec::validate(&unset_doc).expect("valid spec"))
+        .expect("apply gen 2");
+    let req2 = PlaceRequest {
+        request_id: Some("2"),
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts2 = host
+        .frame(&mut peer, &req2)
+        .facts
+        .expect("asked request facts");
+    let helper2 =
+        DecisionEngine::prompt_hashes(host.engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    let mut helper2_facts = RequestFacts::default();
+    helper2.write_to(&mut helper2_facts);
+    assert_eq!(facts2.block_size, TOLD);
+    assert_eq!(helper2_facts.block_size, TOLD);
+    assert_eq!(helper2_facts.block_hashes.len(), facts2.block_hashes.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_miss_after_redial_does_not_reuse_stale_told_block_size() {
+    use crate::engine::{CacheIndex, CacheIndexes};
+
+    struct FixedSize(u32);
+    impl CacheIndexes for FixedSize {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+        fn block_size(&self, _: &str) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    const OLD_TOLD: u32 = 256;
+    const LOCAL: u32 = 64;
+
+    let hashing = vec![proto::ModelHashing {
+        model: MODEL.to_owned(),
+        block_size: OLD_TOLD,
+        kind: proto::HashKind::Token.into(),
+        seed_rule: String::new(),
+    }];
+    let mut peer = Peer::hashing(4, hashing);
+    peer.read_hello().await;
+
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.block_size = None;
+    let engine = InProcess::new(AppliedSpec::validate(&doc).expect("valid spec"));
+    engine.affinity().set_indexes(Arc::new(FixedSize(LOCAL)));
+    let host = Host::of(engine, 2, &peer);
+    host.engine
+        .affinity()
+        .set_told_block_sizes(host.link.hashing());
+
+    let _old = peer.redial(4);
+    peer.read_hello().await;
+
+    let prompt: Vec<u32> = (1..=2 * OLD_TOLD).collect();
+    let req = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts = host
+        .frame(&mut peer, &req)
+        .facts
+        .expect("asked request facts");
+    assert_eq!(facts.block_size, LOCAL);
+    assert_eq!(facts.block_hashes.len(), (2 * OLD_TOLD / LOCAL) as usize);
+
+    let mut told_peer = Peer::hashing(
+        4,
+        vec![proto::ModelHashing {
+            model: MODEL.to_owned(),
+            block_size: OLD_TOLD,
+            kind: proto::HashKind::Token.into(),
+            seed_rule: String::new(),
+        }],
+    );
+    told_peer.read_hello().await;
+    host.engine
+        .affinity()
+        .set_told_block_sizes(told_peer.link.hashing());
+    let req2 = PlaceRequest {
+        request_id: Some("2"),
+        prompt: Prompt {
+            tokens: Some(&prompt),
+            ..Prompt::NONE
+        },
+        ..host.request()
+    };
+    let facts2 = host
+        .frame(&mut peer, &req2)
+        .facts
+        .expect("asked request facts");
+    assert_eq!(facts2.block_size, LOCAL);
+    assert_eq!(facts2.block_hashes.len(), (2 * OLD_TOLD / LOCAL) as usize);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_standalone_host_ignores_worker_kv_block_size() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder,
+        model_card::ModelCard,
+        worker::{WorkerModels, WorkerSpec},
+    };
+
+    use crate::engine::{
+        in_process::{membership::tests::Registry, task::tests::spawned},
+        DecisionEngine, HashSeeds, WorkerData,
+    };
+
+    const SPEC_BLOCK: u32 = 16;
+    const WORKER_BLOCK: usize = 256;
+
+    let registry = Arc::new(Registry::new());
+    let mut worker_spec = WorkerSpec::new("http://worker-0:8000");
+    worker_spec.models = WorkerModels::from(vec![ModelCard::new(MODEL)]);
+    worker_spec.kv_block_size = Some(WORKER_BLOCK);
+    registry
+        .register(Arc::new(
+            <BasicWorkerBuilder>::from_spec(worker_spec).build(),
+        ))
+        .expect("register worker");
+
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.block_size = Some(SPEC_BLOCK);
+    let (engine, task) = InProcess::start(
+        AppliedSpec::validate(&doc).expect("valid spec"),
+        WorkerData::of(registry as _, None, None),
+    );
+    let task = spawned(task).await;
+
+    let prompt: Vec<u32> = (1..=64).collect();
+    let hashes =
+        DecisionEngine::prompt_hashes(engine, MODEL, Some(&prompt), None, HashSeeds::PLAIN);
+    let mut facts = RequestFacts::default();
+    hashes.write_to(&mut facts);
+    assert_eq!(engine.affinity().block_size(MODEL), None);
+    assert_eq!(facts.block_size, SPEC_BLOCK);
+    task.abort();
 }
