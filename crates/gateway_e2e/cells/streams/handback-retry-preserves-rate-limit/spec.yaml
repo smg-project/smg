@@ -1,0 +1,34 @@
+# One request a minute per tenant, enforced, over a one-request-per-worker
+# load limit on mock-model. The limit holds a request only while no worker has
+# room, so least-load still picks the killed worker at its limit: its kept busy
+# report (1 running) has a shorter estimated wait than the live worker's 8
+# waiting. not-tried sends the retry to the live worker under the same
+# rate-limit charge.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  gate:
+    rate_limits:
+      - by: tenant
+        requests_per_minute: 1
+        mode: enforce
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+bindings:
+  - match: { model: mock-model }
+    profile: default
+    admission: gate
+  - match: { model: "*" }
+    profile: default

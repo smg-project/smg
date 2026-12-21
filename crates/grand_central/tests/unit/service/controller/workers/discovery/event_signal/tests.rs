@@ -1153,3 +1153,51 @@ async fn a_term_that_ends_in_the_wait_passes_no_more() {
     served(&mut serve, 16).await;
     assert_eq!((bed.asks(OTHER), bed.turns()), (false, 1), "no pass");
 }
+
+#[tokio::test]
+async fn an_uncached_tokens_match_turns_the_event_signal_and_stream_on() {
+    use smg_worker::kv_events::SubscriptionKind;
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        service::controller::Controller,
+        stages::registry::StageRegistry,
+    };
+
+    let bed = Bed::new();
+    bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
+    assert!(!bed.asks(STREAMS));
+
+    let text = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {{
+            "warm": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best" }},
+            "cold": {{ "filter": ["healthy"], "pick": "round-robin" }}
+          }},
+          "bindings": [
+            {{ "match": {{ "model": "{MODEL}", "uncached_tokens": {{ "max": 32 }} }}, "profile": "warm" }},
+            {{ "match": {{ "model": "{MODEL}" }}, "profile": "cold" }}
+          ]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the controller takes it");
+    bed.store.apply(spec).expect("the generation enters");
+
+    let passed = bed.signals.pass().await.expect("the pass completes");
+    assert_eq!(passed.moved, 1);
+    assert!(bed.asks(STREAMS));
+
+    let feed = KvFeed::new(Arc::clone(&bed.objects));
+    let (id, worker) = bed
+        .objects
+        .registry()
+        .get_all_with_ids()
+        .into_iter()
+        .find(|(_, w)| w.url() == STREAMS)
+        .expect("the worker's object");
+    assert_eq!(feed.stream_of(&id, &worker), Some(SubscriptionKind::Events));
+}
