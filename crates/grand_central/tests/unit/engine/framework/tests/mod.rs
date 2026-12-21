@@ -520,6 +520,7 @@ fn whole_pass(engine: &Engine, facts: &RequestFacts<'_>, pool: &[Candidate]) -> 
             candidates: pool,
             class: None,
             partnered: None,
+            preferred: [&[], &[]],
             fold: None,
             encode: false,
             vetoed: entry.vetoed,

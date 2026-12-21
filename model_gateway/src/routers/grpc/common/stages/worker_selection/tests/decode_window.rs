@@ -58,6 +58,7 @@ async fn a_decode_asked_again_demands_a_window_that_holds_the_request() {
             prefill_prompt_tokens,
             wire: grpc_wire(RuntimeType::Vllm),
             tried: &[],
+            attempt: None,
             ledger: &ledger,
             claimed: false,
         };

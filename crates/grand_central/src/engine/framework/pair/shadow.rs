@@ -139,7 +139,7 @@ impl Engine {
                 let ruled = |firsts: bool, scratch: &mut Scratch| {
                     let stated = with_lent(&prefill_facts, lent());
                     self.placed_prefill::<true>(
-                        (firsts, false),
+                        (firsts, false, false),
                         &entry.binding,
                         (index, &profile),
                         stated.as_ref().unwrap_or(&prefill_facts),

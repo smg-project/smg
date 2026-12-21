@@ -1315,6 +1315,7 @@ fn request_again<'a>(
         prefill_prompt_tokens: 0,
         wire,
         tried: &[],
+        attempt: None,
         ledger,
         claimed: false,
     }

@@ -2,6 +2,7 @@
 
 use std::{
     future::Future,
+    num::NonZeroU8,
     pin::Pin,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -309,6 +310,7 @@ pub(crate) fn execute_plan<'a>(
             headers: ctx.headers.as_ref(),
             wire: ctx.wire,
             tried: &ctx.tried,
+            attempt: NonZeroU8::new(u8::try_from(ctx.attempt).unwrap_or(u8::MAX)),
             guards,
             moved: &mut moved,
         });
@@ -7516,6 +7518,7 @@ pub(crate) mod tests {
             headers: None,
             wire,
             tried: &[],
+            attempt: None,
             guards: &mut guards,
             moved: &mut moved,
         });

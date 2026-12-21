@@ -1346,3 +1346,144 @@ fn a_pairs_retry_prefers_prefills_with_an_untried_decode_that_keeps_room() {
         "explicit prefill target_worker must not be redirected"
     );
 }
+
+#[test]
+fn a_pairs_retry_does_not_inherit_stale_overload_lift_from_reused_scratch() {
+    use rustc_hash::FxHashMap;
+
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let mut engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    engine.set_overload_refusal(0, false, false);
+
+    let row = |pos: u32, id: u64, class: u32, room: bool, overloaded: bool| {
+        let mut c = Candidate {
+            id: WorkerId(id),
+            position: pos,
+            pair_class: class,
+            has_capacity: true,
+            has_room: room,
+            ..candidate(pos, 0)
+        };
+        c.health.overloaded = overloaded;
+        c
+    };
+
+    let mut scratch = Scratch::new();
+    let prefills = [row(0, 10, 1, true, false), row(1, 11, 2, true, false)];
+    let all_overloaded = [row(0, 20, 1, true, true), row(1, 21, 2, true, true)];
+    let seed_decision = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &all_overloaded,
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert_eq!(
+        seed_decision.pick().expect("lifted pick").trace.lifted,
+        LiftedVeto::Overload,
+        "first all-overloaded decision must lift overload on shared scratch"
+    );
+
+    // Reusing the same scratch after an all-overloaded decision: D1 is healthy (tried) while D2 is
+    // overloaded (untried). Retry steering must not inherit the stale overload lift and admit D2.
+    let mixed_decodes = [row(0, 20, 1, true, false), row(1, 21, 2, true, true)];
+    let decode_places: FxHashMap<WorkerId, u32> =
+        [(WorkerId(20), 0), (WorkerId(21), 1)].into_iter().collect();
+    let retry_decision = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(20)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &mixed_decodes,
+            decode_places: Some(&decode_places),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let pick = retry_decision.pick().expect("a pair pick");
+    let lead = pick.targets.first().expect("a lead target");
+    assert_eq!(
+        (lead.position, lead.pair.expect("decode").decode_position),
+        (0, 0),
+        "reused scratch must not inherit stale overload lift to admit overloaded untried D2"
+    );
+    assert_eq!(pick.trace.lifted, LiftedVeto::None);
+
+    // Genuine all-overloaded retry still lifts overload and steers toward untried overloaded D2.
+    let lifted_retry = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(20)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &all_overloaded,
+            decode_places: Some(&decode_places),
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let lifted_pick = lifted_retry.pick().expect("lifted retry pick");
+    let lifted_lead = lifted_pick.targets.first().expect("lead target");
+    assert_eq!(
+        (
+            lifted_lead.position,
+            lifted_lead.pair.expect("decode").decode_position
+        ),
+        (1, 1),
+        "genuine all-overloaded retry must still prefer untried overloaded D2"
+    );
+    assert_eq!(lifted_pick.trace.lifted, LiftedVeto::Overload);
+}

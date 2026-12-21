@@ -27,6 +27,12 @@ use crate::routers::{
 #[derive(Clone)]
 struct FailedEngine(String);
 
+pub(crate) fn mark_failed_engine(response: &mut Response, engine: &str) {
+    response
+        .extensions_mut()
+        .insert(FailedEngine(engine.to_owned()));
+}
+
 pub(crate) fn note_failed_engines(
     tried: &mut Vec<String>,
     workers: Option<&WorkerSelection>,
@@ -139,7 +145,7 @@ fn classify_worker_error(e: &WorkerError, engine: &str, on_breaker: impl FnOnce(
     };
     let mut res = error::service_unavailable(CODE, msg);
     mark_error_reason(&mut res, label);
-    res.extensions_mut().insert(FailedEngine(engine.to_owned()));
+    mark_failed_engine(&mut res, engine);
     res
 }
 

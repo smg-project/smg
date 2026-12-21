@@ -2066,3 +2066,432 @@ async fn pd_pair_acquisition_retries_report_explicit_attempt_number_to_engine() 
         "third PD selection after two single-engine acquisition failures must report attempt 2"
     );
 }
+
+#[tokio::test]
+async fn pd_pair_prefill_acquisition_retry_releases_decode_booking_before_backoff() {
+    use std::sync::atomic::AtomicBool;
+
+    use smg_grand_central::tracking::Side;
+    use tokio::sync::Notify;
+
+    #[derive(Debug)]
+    struct ReleaseWatcher {
+        prefill_failed: Arc<(AtomicBool, Notify)>,
+        decode_released: Arc<(AtomicBool, Notify)>,
+    }
+    impl Lifecycle for ReleaseWatcher {
+        fn hears(&self) -> EventSet {
+            EventSet::LEASE
+        }
+        fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
+            if lease.side == Side::Prefill && outcome.status == 503 {
+                self.prefill_failed.0.store(true, Ordering::SeqCst);
+                self.prefill_failed.1.notify_waiters();
+            }
+        }
+        fn on_released(&self, lease: &Lease, _: ReleaseReason) {
+            if lease.side == Side::Decode {
+                self.decode_released.0.store(true, Ordering::SeqCst);
+                self.decode_released.1.notify_waiters();
+            }
+        }
+    }
+    impl Scorer for ReleaseWatcher {
+        fn name(&self) -> &'static str {
+            "release-watcher"
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            let denom = out.len().max(1) as f32;
+            for (pos, slot) in out.iter_mut().enumerate() {
+                *slot = (pos + 1) as f32 / denom;
+            }
+            TieBand::NORMALIZED
+        }
+    }
+
+    let p2_sched = GatedScheduler::default();
+    let d1_sched = GatedScheduler::default();
+    let p2_port = spawn_stub(p2_sched.clone()).await;
+    let d1_port = spawn_stub(d1_sched.clone()).await;
+    let dead_p1 = RefusedAddress::reserve();
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let _p2 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{p2_port}"),
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        None,
+        1,
+    );
+    let _p1 = register_worker_with_config(
+        &registry,
+        format!("grpc://{}", dead_p1.addr()),
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        None,
+        3,
+    );
+    let _d1 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{d1_port}"),
+        WorkerType::Decode,
+        RuntimeType::TokenSpeed,
+        None,
+        1,
+    );
+
+    let prefill_failed = Arc::new((AtomicBool::new(false), Notify::new()));
+    let decode_released = Arc::new((AtomicBool::new(false), Notify::new()));
+    let (pf, dr) = (Arc::clone(&prefill_failed), Arc::clone(&decode_released));
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer("release-watcher", move || {
+            Box::new(ReleaseWatcher {
+                prefill_failed: Arc::clone(&pf),
+                decode_released: Arc::clone(&dr),
+            })
+        })
+        .expect("register release-watcher");
+    let mut doc = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets");
+    doc.generation = 1;
+    for side in ["prefill", "decode"] {
+        let profile = doc.profiles.get_mut(side).expect("side profile");
+        profile.score = vec!["release-watcher".into()];
+        profile.pick = "best".into();
+    }
+    let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid spec");
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    engine_on(&policies, spec);
+    let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+    let pipeline = Arc::new(
+        RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+            .expect("pd pipeline"),
+    );
+    let comps = Arc::new(components(registry).await);
+    let retry = RetryConfig {
+        max_retries: 2,
+        initial_backoff_ms: 400,
+        max_backoff_ms: 400,
+        backoff_multiplier: 1.0,
+        jitter_factor: 0.0,
+    };
+
+    let (pipe, comp) = (Arc::clone(&pipeline), Arc::clone(&comps));
+    #[expect(clippy::disallowed_methods, reason = "test driver awaited before exit")]
+    let task = tokio::spawn(async move {
+        complete(&pipe, &comp, completion_request(false), Some(&retry)).await
+    });
+
+    async fn wait_flag(pair: &(AtomicBool, Notify), limit: Duration) -> bool {
+        let notified = pair.1.notified();
+        tokio::pin!(notified);
+        if pair.0.load(Ordering::SeqCst) {
+            return true;
+        }
+        tokio::time::timeout(limit, notified).await.is_ok()
+    }
+    assert!(
+        wait_flag(&prefill_failed, Duration::from_secs(5)).await,
+        "prefill acquisition failure must report 503"
+    );
+    let released_before_backoff = wait_flag(&decode_released, Duration::from_millis(150)).await;
+    assert!(
+        released_before_backoff,
+        "unused decode booking must be released before retry backoff sleep completes"
+    );
+    assert!(
+        !task.is_finished(),
+        "decode booking must drop while retry backoff is still sleeping"
+    );
+
+    let response = task.await.expect("pipeline task");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(p2_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(d1_sched.started.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pd_pair_sequential_prefill_internal_failure_leaves_unsent_decode_untried() {
+    use crate::routers::common::pd_admission::{self, Tried};
+
+    let _pd_on = pd_admission::disable_for_thread(false);
+    let p1_sched = GatedScheduler {
+        fail_internal: true,
+        ..Default::default()
+    };
+    let p2_sched = GatedScheduler::default();
+    let p3_sched = GatedScheduler::default();
+    let d1_sched = GatedScheduler::default();
+    let d2_sched = GatedScheduler::default();
+    let p1_port = spawn_vllm_stub(p1_sched.clone()).await;
+    let p2_port = spawn_vllm_stub(p2_sched.clone()).await;
+    let p3_port = spawn_vllm_stub(p3_sched.clone()).await;
+    let d1_port = spawn_vllm_stub(d1_sched.clone()).await;
+    let d2_port = spawn_vllm_stub(d2_sched.clone()).await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let windowed_decode = |url: String, pairing: &str| -> Arc<dyn Worker> {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new(MODEL))
+                .label("pairing_protocol", pairing)
+                .label("max_running_requests", "1")
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::from_secs(60),
+                    window_duration: Duration::from_secs(60),
+                })
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry.register(Arc::clone(&worker)).expect("register");
+        worker
+    };
+
+    // HearScorer picks last: register P3 (pair-b), P2 (pair-a), P1 (pair-a) so attempt 0 picks
+    // P1/D1 and attempt 1 picks P2/D1 when D1 stays untried instead of forcing P3/full D2.
+    let _p3 = register_paired_worker(
+        &registry,
+        format!("grpc://127.0.0.1:{p3_port}"),
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        "pair-b",
+        1,
+    );
+    let _p2 = register_paired_worker(
+        &registry,
+        format!("grpc://127.0.0.1:{p2_port}"),
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        "pair-a",
+        1,
+    );
+    let _p1 = register_paired_worker(
+        &registry,
+        format!("grpc://127.0.0.1:{p1_port}"),
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        "pair-a",
+        3,
+    );
+    let d2 = windowed_decode(format!("grpc://127.0.0.1:{d2_port}"), "pair-b");
+    let d1 = windowed_decode(format!("grpc://127.0.0.1:{d1_port}"), "pair-a");
+    let Tried::Claimed(_full_d2) = pd_admission::try_admit_decode(&d2, 1) else {
+        panic!("expected to fill D2's sole decode room");
+    };
+    assert!(pd_admission::has_free_room(d1.as_ref()));
+    assert!(!pd_admission::has_free_room(d2.as_ref()));
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let _heard = hearing_deterministic_pairs_on_sides(&policies, &["prefill", "decode"], false);
+    let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+    let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+        .expect("pd pipeline");
+    let comps = components(registry).await;
+    let retry = fast_retry_config(2);
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        complete(&pipeline, &comps, completion_request(false), Some(&retry)),
+    )
+    .await
+    .expect("sequential prefill failure must retry P2/D1 instead of blocking on full P3/D2");
+    assert_eq!(
+        response.status(),
+        http::StatusCode::OK,
+        "sequential prefill INTERNAL must leave unsent D1 untried and retry on P2/D1"
+    );
+    assert_eq!(p1_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(p2_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(p3_sched.started.load(Ordering::SeqCst), 0);
+    assert_eq!(d1_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(d2_sched.started.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn regular_single_worker_retries_report_explicit_attempt_numbers() {
+    #[derive(Debug)]
+    struct AttemptScorer(Arc<Mutex<Vec<u8>>>);
+    impl Lifecycle for AttemptScorer {}
+    impl Scorer for AttemptScorer {
+        fn name(&self) -> &'static str {
+            "attempt-hear"
+        }
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.lock().expect("attempts lock").push(facts.attempt);
+            out.fill(1.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    for (label, dispatch_failure) in [("ingress", false), ("dispatch", true)] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let url = if dispatch_failure {
+            let sched = GatedScheduler {
+                fail_always: true,
+                ..Default::default()
+            };
+            format!("grpc://127.0.0.1:{}", spawn_stub(sched).await)
+        } else {
+            let dead = RefusedAddress::reserve();
+            format!("grpc://{}", dead.addr())
+        };
+        let _worker = register_worker_with_config(
+            &registry,
+            url,
+            WorkerType::Regular,
+            RuntimeType::TokenSpeed,
+            None,
+            10,
+        );
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&attempts);
+        let mut stages = StageRegistry::builtin();
+        stages
+            .scorer("attempt-hear", move || {
+                Box::new(AttemptScorer(Arc::clone(&kept)))
+            })
+            .expect("register attempt scorer");
+        let doc: PolicySpec = serde_json::from_str(
+            r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{"score":["attempt-hear"],"pick":"best"}}}"#,
+        )
+        .expect("regular policy spec");
+        let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid spec");
+
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        engine_on(&policies, spec);
+        let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+        let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps)
+            .expect("regular pipeline");
+        let comps = components(registry).await;
+        let retry = fast_retry_config(4);
+
+        let response = complete(&pipeline, &comps, completion_request(false), Some(&retry)).await;
+        assert_ne!(response.status(), http::StatusCode::OK, "{label}");
+        assert_eq!(
+            *attempts.lock().expect("attempts lock"),
+            vec![0, 1, 2, 3],
+            "{label}: single-worker regular retries must report attempts 1, 2, 3 instead of 1, 1, 1"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pd_pair_after_prefill_decode_repick_reports_explicit_attempt_number() {
+    #[derive(Debug)]
+    struct AttemptScorer(Arc<Mutex<Vec<u8>>>);
+    impl Lifecycle for AttemptScorer {}
+    impl Scorer for AttemptScorer {
+        fn name(&self) -> &'static str {
+            "attempt-hear"
+        }
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.lock().expect("attempts lock").push(facts.attempt);
+            let denom = out.len().max(1) as f32;
+            for (pos, slot) in out.iter_mut().enumerate() {
+                *slot = (pos + 1) as f32 / denom;
+            }
+            TieBand::NORMALIZED
+        }
+    }
+
+    let p1_sched = GatedScheduler::default();
+    let d3_sched = GatedScheduler::default();
+    let p1_port = spawn_vllm_stub(p1_sched.clone()).await;
+    let d3_port = spawn_vllm_stub(d3_sched.clone()).await;
+    let dead_d1 = RefusedAddress::reserve();
+    let dead_d2 = RefusedAddress::reserve();
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let _p1 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{p1_port}"),
+        WorkerType::Prefill,
+        RuntimeType::Vllm,
+        None,
+        1,
+    );
+    let _d3 = register_worker_with_config(
+        &registry,
+        format!("grpc://127.0.0.1:{d3_port}"),
+        WorkerType::Decode,
+        RuntimeType::Vllm,
+        None,
+        1,
+    );
+    let _d2 = register_worker_with_config(
+        &registry,
+        format!("grpc://{}", dead_d2.addr()),
+        WorkerType::Decode,
+        RuntimeType::Vllm,
+        None,
+        3,
+    );
+    let _d1 = register_worker_with_config(
+        &registry,
+        format!("grpc://{}", dead_d1.addr()),
+        WorkerType::Decode,
+        RuntimeType::Vllm,
+        None,
+        3,
+    );
+
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&attempts);
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer("attempt-hear", move || {
+            Box::new(AttemptScorer(Arc::clone(&kept)))
+        })
+        .expect("register attempt scorer");
+    let mut doc = PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets");
+    doc.generation = 1;
+    doc.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    doc.profiles.get_mut("decode").unwrap().score = vec!["attempt-hear".into()];
+    doc.profiles.get_mut("decode").unwrap().pick = "best".into();
+    let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid spec");
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    engine_on(&policies, spec);
+    let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+    let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+        .expect("pd pipeline");
+    let comps = components(registry).await;
+    let retry = fast_retry_config(3);
+
+    let response = complete(&pipeline, &comps, completion_request(false), Some(&retry)).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        *attempts.lock().expect("attempts lock"),
+        vec![0, 1, 2, 2],
+        "AfterPrefill decode re-pick on attempt 2 must report attempt 2 instead of tried.len().div_ceil(2) == 1"
+    );
+}

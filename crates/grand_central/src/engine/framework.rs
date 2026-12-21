@@ -1662,6 +1662,18 @@ impl Buffers {
         self.kept.retain(|&row| keep(row));
     }
 
+    #[cold]
+    #[inline(never)]
+    fn prefer_classes(&mut self, candidates: &[Candidate], tiers: [&[u32]; 2]) {
+        for classes in tiers {
+            let has = |&i: &u32| classed(classes, candidates[i as usize].pair_class);
+            if !classes.is_empty() && self.kept.iter().any(has) {
+                self.kept.retain(has);
+                return;
+            }
+        }
+    }
+
     #[inline(always)]
     fn retain_by<F: Filter + ?Sized>(
         &mut self,
@@ -2595,6 +2607,7 @@ fn filter(
                     );
                 }
             }
+            set.prefer(buf);
             return None;
         }
     };
@@ -2610,6 +2623,7 @@ fn filter(
             retain_soft_stage(buf, s, facts, candidates, cx, &mut intact);
         }
     }
+    set.prefer(buf);
     None
 }
 
@@ -2854,6 +2868,7 @@ struct Set<'a> {
     candidates: &'a [Candidate],
     class: Option<&'a [u32]>,
     partnered: Option<&'a [u32]>,
+    preferred: [&'a [u32]; 2],
     fold: Option<RowTests>,
     encode: bool,
     vetoed: AllVetoed,
@@ -2873,10 +2888,23 @@ impl<'a> Set<'a> {
             candidates,
             class,
             partnered,
+            preferred: [&[], &[]],
             fold: None,
             encode: false,
             vetoed: AllVetoed::Unasked,
         }
+    }
+
+    const fn preferring(self, preferred: [&'a [u32]; 2]) -> Self {
+        Self { preferred, ..self }
+    }
+
+    #[inline(always)]
+    fn prefer(&self, buf: &mut Buffers) -> bool {
+        if !self.preferred[0].is_empty() || !self.preferred[1].is_empty() {
+            buf.prefer_classes(self.candidates, self.preferred);
+        }
+        true
     }
 
     const fn shedding(self) -> Self {
@@ -3329,12 +3357,13 @@ fn fold_side(
     let (tests, classes) = match side_fold(facts, set, cx) {
         SideFold::Whole(tests, classes) => (tests, classes),
         SideFold::Held(tests, classes) => {
-            return fold_side_held(tests, facts, set.candidates, classes, cx, buf);
+            return fold_side_held(tests, facts, set.candidates, classes, cx, buf)
+                && set.prefer(buf);
         }
         SideFold::Stages => return false,
     };
     buf.reserve(set.candidates.len());
-    buf.keep_side_folded(tests, facts, set.candidates, classes, cx)
+    buf.keep_side_folded(tests, facts, set.candidates, classes, cx) && set.prefer(buf)
 }
 
 #[inline(never)]
@@ -4899,6 +4928,7 @@ fn run_drawn_written<const AGAIN: bool>(
         candidates: rows,
         class: None,
         partnered: None,
+        preferred: [&[], &[]],
         fold: None,
         encode: false,
         vetoed,
@@ -9371,6 +9401,7 @@ impl Engine {
                 candidates: rows,
                 class: None,
                 partnered: None,
+                preferred: [&[], &[]],
                 fold: None,
                 encode: false,
                 vetoed: drawn.shadow.vetoed,
@@ -9487,6 +9518,7 @@ impl Engine {
             candidates,
             class: None,
             partnered: None,
+            preferred: [&[], &[]],
             fold: None,
             encode: false,
             vetoed: *vetoed,
@@ -9675,6 +9707,7 @@ impl Engine {
             candidates,
             class: None,
             partnered: None,
+            preferred: [&[], &[]],
             fold: None,
             encode: false,
             vetoed,
@@ -10716,7 +10749,7 @@ impl Engine {
     )]
     fn placed_prefill<const SHADOW: bool>(
         &self,
-        (firsts, keeps): (bool, bool),
+        (firsts, keeps, steered): (bool, bool, bool),
         binding: &Binding,
         (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
@@ -10732,11 +10765,19 @@ impl Engine {
             &mut scratch.classes
         };
         let classes = std::mem::take(shown);
+        let (t1, t2) = if steered {
+            (
+                std::mem::take(&mut scratch.decode.kept),
+                std::mem::take(&mut scratch.decode.before_soft),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         #[cfg(feature = "in-process")]
         if !SHADOW && self.takes_turns[usize::from(index)] {
             scratch.single.partners = pair::prefill_set_key(&classes, cx.places, prefills.len());
         }
-        let set = Set::side(prefills, None, Some(&classes));
+        let set = Set::side(prefills, None, Some(&classes)).preferring([&t1, &t2]);
         let decision = self.placed_side::<false, SHADOW>(
             binding,
             index,
@@ -10750,6 +10791,10 @@ impl Engine {
             counted_full,
             scratch,
         );
+        if steered {
+            scratch.decode.kept = t1;
+            scratch.decode.before_soft = t2;
+        }
         if firsts {
             scratch.firsts = classes;
         } else {

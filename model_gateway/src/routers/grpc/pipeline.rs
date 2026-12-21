@@ -455,6 +455,7 @@ impl RequestPipeline {
                 return Err(failure);
             };
             note_failed_engines(&mut tried, workers.as_ref(), &failure);
+            drop(workers);
             let delay = BackoffCalculator::calculate_delay(config, attempt);
             attempt += 1;
             if let Some(ep) = metrics_endpoint {

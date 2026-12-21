@@ -1,4 +1,5 @@
 use std::{
+    num::NonZeroU8,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,6 +29,7 @@ use crate::{
         grpc::{
             backend_client::BackendClient,
             common::stages::{
+                mark_failed_engine,
                 request_execution::{
                     decode_silence_response, dispatch_prefill_within,
                     first_prefill_response_within, is_prefill_silence, owe_decode_end,
@@ -620,6 +622,7 @@ pub(crate) struct DecodeBehindPrefill<'a> {
     pub headers: Option<&'a HeaderMap>,
     pub wire: WireConstraint,
     pub tried: &'a [String],
+    pub attempt: Option<NonZeroU8>,
     pub guards: &'a mut LoadGuards,
     pub moved: &'a mut Option<WorkerSelection>,
 }
@@ -658,7 +661,15 @@ pub(crate) async fn execute_sequential_pd(
         }),
         prefill_guard,
     )
-    .await?;
+    .await
+    .map_err(|mut failure| {
+        if batch_dispatched_at.is_none() {
+            if let Some(prefill) = workers.prefill_worker() {
+                mark_failed_engine(&mut failure, prefill.base_url());
+            }
+        }
+        failure
+    })?;
 
     debug!("vLLM PD: prefill completed, sending decode request");
 
@@ -673,6 +684,7 @@ pub(crate) async fn execute_sequential_pd(
             headers,
             wire,
             tried,
+            attempt,
             guards: held,
             moved: slot,
         } = behind;
@@ -685,6 +697,7 @@ pub(crate) async fn execute_sequential_pd(
                 prefill_prompt_tokens: harvest.prompt_tokens,
                 wire,
                 tried,
+                attempt,
                 ledger,
                 claimed: held.claimed(),
             };

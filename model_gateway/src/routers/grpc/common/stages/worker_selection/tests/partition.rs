@@ -502,6 +502,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         prefill_prompt_tokens: 0,
         wire: grpc_wire(RuntimeType::Vllm),
         tried: &[],
+        attempt: None,
         ledger: &ledger,
         claimed: false,
     };
