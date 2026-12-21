@@ -229,9 +229,9 @@ Queued requests of unknown size, unsized sends, unaccounted in-flight requests a
 
 The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also applies reported concurrency and waiting queues to its spill gate on cache hits.
 Complete rank reports supply the reported request mean and minimum queued token backlog.
-Depth-only queues and in-transit or post-sample local requests price at `least-load`'s `mean_prefill_tokens` (1,024 by default) each.
+Depth-only queues and unaccounted local requests or local growth since the sample price at `least-load`'s `mean_prefill_tokens` (1,024 by default) each.
 
-Effective requests are the larger of local in-flight requests and reported running plus queued requests plus post-sample sends.
+Effective requests are the larger of local in-flight requests and reported running plus queued requests plus local growth since the sample.
 Outside decode, waiting requests covered by the held prefix are discounted from effective requests.
 A complete holder spills when local or effective requests pass the count gate, or when queued tokens lead the minimum backlog past the held prefix and `mean_prefill_tokens`.
 Partial or missing reports never set the baseline, and misses or other scorer sequences keep the local-only `prefix-affinity` gate.

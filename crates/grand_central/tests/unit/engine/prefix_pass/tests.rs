@@ -36,3 +36,23 @@ fn a_new_stage_takes_a_number_of_its_own() {
     assert_ne!(one.0, 0);
     assert_ne!(two.0, 0);
 }
+
+#[test]
+fn negative_or_nan_mean_does_not_enable_recorded_margins_mode() {
+    let writer = PrefixStageId::next();
+    forget_prefix_pass();
+    keep_prefix_pass(writer, 3, -1.0);
+    assert_eq!(take_prefix_pass(writer, 0), Some((3, -1.0, None)));
+    keep_prefix_pass(writer, 3, f32::NAN);
+    let (_, mean, held) = take_prefix_pass(writer, 0).expect("pass recorded");
+    assert!(mean.is_nan());
+    assert_eq!(held, None);
+
+    reserve_prefix_margins(8);
+    keep_prefix_margins(writer, 0, true);
+    note_margin(writer, 5);
+    keep_prefix_margins(writer, 7, false);
+    assert_eq!(take_prefix_pass(writer, 5), Some((7, 0.0, Some(true))));
+    keep_prefix_margins(writer, 7, true);
+    assert_eq!(take_prefix_pass(writer, 5), Some((7, 0.0, Some(false))));
+}

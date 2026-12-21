@@ -131,7 +131,7 @@ At a mean of 16 requests in flight both bounds are 24: 1.5 times 16, and 16 plus
 Load then decides where the request goes.
 
 In the `cache_aware` scorer sequence, a holder with a complete load report also spills on reported concurrency and waiting queues.
-Effective requests include running, queued, and post-sample sends, discounting waits covered by the held prefix outside decode.
+Effective requests include running, queued, and local growth since the sample, discounting waits covered by the held prefix outside decode.
 It spills when effective requests pass both bounds over reporting peers, or when queued tokens lead the minimum backlog past both the held prefix and `least-load`'s `mean_prefill_tokens`.
 
 `spill.uncached_credit` changes no spill bound: it changes what a sent request adds to [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report).
@@ -172,7 +172,8 @@ A worker is warming while it is young or its cache is thin, and the settings say
 | `divert_every` | 8 | At most one hit in this many goes to a thin worker; 0 turns this off. |
 | `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
 
-A warming worker gets a miss only while no eligible peer has fewer local requests in flight and no peer with a complete report has fewer effective requests.
+A warming worker gets a miss only while no eligible peer has fewer local requests in flight.
+Where it reports load, no peer with a complete report may have fewer effective requests.
 While the model's index of cache events is empty, nobody warms: not a single request, and not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode).
 A request of text, or one that states no prompt, warms nobody either.
 

@@ -359,14 +359,9 @@ fn scorer_of(
             let above = |written: Option<f32>| written.is_some_and(|value| value > 0.0);
             let timed = p.accounting_time() != 0;
             if above(p.decay) || above(p.temperature) || timed {
-                built_scorer(
-                    PrefixAffinity::tempered(p, gates)
-                        .with_sent(backend_queue.map(|m| (m, sent()))),
-                )
+                built_scorer(PrefixAffinity::tempered(p, gates).with_queue_mean(backend_queue))
             } else {
-                built_scorer(
-                    PrefixAffinity::new(p, gates).with_sent(backend_queue.map(|m| (m, sent()))),
-                )
+                built_scorer(PrefixAffinity::new(p, gates).with_queue_mean(backend_queue))
             }
         }
         ScoreStage::KvPressure(_) => built_scorer(KvPressure),

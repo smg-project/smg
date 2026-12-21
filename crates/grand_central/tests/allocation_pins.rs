@@ -2337,3 +2337,117 @@ fn a_session_affinity_decision_after_the_first_allocates_nothing() {
     );
     assert_eq!(allocations, 0, "a session-affinity decision allocated");
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_miss_to_priced_hit_allocates_nothing_after_warmup() {
+    use smg_grand_central::{
+        engine::{Phase, Role},
+        load::load_row,
+    };
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4, spill: { prefix_margin_tokens: 2048 } }
+      - kv-pressure
+      - least-load: { weight: 1 }
+    pick: best
+bindings:
+  - match: { model: '*' }
+    profile: cache_aware
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("spec validates");
+    let now = Instant::now();
+    let make_load = |running: i32| {
+        let report = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: running,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        Some(load_row(
+            &report,
+            Role::Prefill,
+            now,
+            now,
+            SignalSource::Events,
+        ))
+    };
+    let mut cands: Vec<Candidate> = (0..16)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(u64::from(i) + 1), Role::Prefill);
+            c.load = make_load(4);
+            c
+        })
+        .collect();
+    cands[0].load = make_load(10);
+    let hashes = vec![1u64; 1_024];
+    let mut holder = AffinityHolder::default();
+    holder.row = 0;
+    holder.overlap_blocks = 1_024;
+    let holders = [holder];
+    let mut pool_facts = PoolFacts::default();
+    pool_facts.pool_size = 16;
+    pool_facts.generation = 1;
+    pool_facts.reported = true;
+
+    std::thread::spawn(move || {
+        let mut scratch = Scratch::new();
+        let mut miss = RequestFacts::default();
+        miss.model = "m";
+        miss.phase = Phase::Prefill;
+        miss.block_hashes = &hashes;
+        miss.prompt_tokens = 16_384;
+        miss.block_size = 16;
+        miss.named = Some(AffinityRows::default());
+        assert!(engine
+            .decide(
+                &miss,
+                &pool_facts,
+                &cands,
+                &Constraints::default(),
+                &mut scratch
+            )
+            .pick()
+            .is_some());
+
+        let mut hit_rows = AffinityRows::default();
+        hit_rows.holders = &holders;
+        let mut hit = miss;
+        hit.named = Some(hit_rows);
+        let (decision, allocations) = allocations_during(|| {
+            engine.decide(
+                &hit,
+                &pool_facts,
+                &cands,
+                &Constraints::default(),
+                &mut scratch,
+            )
+        });
+        assert_eq!(
+            decision
+                .pick()
+                .and_then(|p| p.targets.first())
+                .map(|t| t.position),
+            Some(0)
+        );
+        assert_eq!(
+            allocations, 0,
+            "priced hit recording margin_held must not allocate after miss warmup"
+        );
+    })
+    .join()
+    .expect("fresh thread completed");
+}

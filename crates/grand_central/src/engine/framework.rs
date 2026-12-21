@@ -32,6 +32,7 @@ use crate::{
         explain::shadow::SHADOW_FLOOR,
         id_set::{needs_index, Exclusions, IdSets, NOT_TRIED_INDEX_MIN_KEPT},
         masks::AscendingMask,
+        prefix_pass::reserve_prefix_margins,
         sticky_sessions::{self, Claim, SessionPins, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, Phase, PoolFacts, RequestFacts,
@@ -1866,6 +1867,7 @@ impl Buffers {
         room(&mut self.scores, rows);
         room(&mut self.stage, stage_rows);
         room(&mut self.before_soft, rows);
+        reserve_prefix_margins(rows);
         self.room = rows;
     }
 }
@@ -3965,11 +3967,8 @@ fn drawn_spill_load(
         sum += u64::from(local);
         any |= !any && row.load.as_ref().is_some_and(|load| load.queue_complete);
     }
-    let drawn = if any {
-        kept.len().min(usize::from(u16::MAX - 1)) as u16
-    } else {
-        u16::MAX
-    };
+    let d = kept.len().min(u16::MAX as usize - 1) as u16;
+    let drawn = if any { d } else { u16::MAX };
     (sum as f32 / kept.len().max(1) as f32, drawn)
 }
 

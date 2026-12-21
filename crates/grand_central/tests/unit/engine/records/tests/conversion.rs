@@ -486,4 +486,46 @@ fn pool_records_propagates_load_publication_across_direct_and_cached_writes() {
         [empty[0].load_publication, empty[1].load_publication],
         [0, 0]
     );
+    assert_eq!(
+        [empty[0].load_local_at_sample, empty[1].load_local_at_sample],
+        [None, None]
+    );
+}
+
+#[test]
+fn pool_records_propagates_local_at_sample_across_direct_and_cached_writes() {
+    use smg_worker::load::state::TestFeed;
+
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(2);
+    workers[0].enable_load_timeline();
+    workers[1].enable_load_timeline();
+    for _ in 0..3 {
+        workers[0].increment_load();
+    }
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|r| rx = r);
+    feed.publish_with_workers(
+        &workers,
+        &std::collections::HashMap::from([
+            (workers[0].url().to_string(), one_rank_load(0, 0.1, 1_000.0)),
+            (workers[1].url().to_string(), one_rank_load(0, 0.1, 1_000.0)),
+        ]),
+    );
+    let loads = rx.expect("receiver").borrow().clone();
+    let now = Instant::now();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut rows = Vec::new();
+    let claim = pool.converting.try_lock().expect("free");
+    let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+    let (direct, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(direct[0].load_local_at_sample, NonZeroU32::new(4));
+    assert_eq!(direct[1].load_local_at_sample, NonZeroU32::new(1));
+    drop(claim);
+
+    let live = Live::at(spec.engine(), &clock, now, Some(&loads), None);
+    let (cached, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(cached[0].load_local_at_sample, NonZeroU32::new(4));
+    assert_eq!(cached[1].load_local_at_sample, NonZeroU32::new(1));
 }

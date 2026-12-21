@@ -777,7 +777,7 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     let (full_holder, full_peer, full_scores) = score_pushed();
     assert_eq!(
         full_holder.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
-        Some(DEFAULT_MEAN_PREFILL_TOKENS + 1)
+        Some(u64::from(DEFAULT_MEAN_PREFILL_TOKENS) + 1)
     );
     assert_eq!(
         full_peer.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
@@ -805,7 +805,7 @@ fn reqs_only_reports_populate_complete_queue_tokens_while_mixed_ranks_stay_none(
     );
     assert_eq!(
         row.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
-        Some(10 * DEFAULT_MEAN_PREFILL_TOKENS)
+        Some(10 * u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
     );
 
     let two_reqs_only = report(vec![
@@ -823,7 +823,7 @@ fn reqs_only_reports_populate_complete_queue_tokens_while_mixed_ranks_stay_none(
     let row = load_row(&two_reqs_only, Role::Single, now, now, SignalSource::Poll);
     assert_eq!(
         row.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
-        Some(3 * DEFAULT_MEAN_PREFILL_TOKENS)
+        Some(3 * u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
     );
 
     let mixed = report(vec![

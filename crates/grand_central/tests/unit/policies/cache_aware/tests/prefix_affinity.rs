@@ -1329,6 +1329,8 @@ fn waiting_discount_subtracts_integer_sum_before_dividing() {
 
 #[test]
 fn post_sample_dispatches_count_in_spill_and_backlog() {
+    use std::num::NonZeroU32;
+
     use crate::{
         engine::{Role, Target},
         tracking::{Lease, Side},
@@ -1343,6 +1345,7 @@ fn post_sample_dispatches_count_in_spill_and_backlog() {
             ..LoadRow::default()
         })
     };
+    let baseline = |n: u32| NonZeroU32::new(n + 1);
     let engine = PolicySpec::preset("cache_aware")
         .expect("cache_aware preset")
         .validate()
@@ -1354,25 +1357,12 @@ fn post_sample_dispatches_count_in_spill_and_backlog() {
             let mut c = Candidate::ready(i, WorkerId(u64::from(i) + 1), Role::Single);
             c.in_flight = 10;
             c.load = complete(10, 0, 0);
-            c.load_sampled_at_micros = 1_000;
+            c.load_local_at_sample = baseline(10);
             c
         })
         .collect();
     cands[0].in_flight = 8;
-    let target0 = Target {
-        id: cands[0].id,
-        position: 0,
-        dp_rank: 0,
-        pair: None,
-    };
-    for _ in 0..8 {
-        let lease = Lease {
-            issued_micros: 2_000,
-            tokens: 512,
-            ..Lease::default()
-        };
-        engine.dispatched_held(&lease, &target0, Side::Single, 0, || true, || 0);
-    }
+    cands[0].load_local_at_sample = baseline(0);
     let holders = [AffinityHolder {
         row: 0,
         overlap_blocks: 32,
@@ -1416,49 +1406,43 @@ fn post_sample_dispatches_count_in_spill_and_backlog() {
     assert_ne!(
         decide(&cands, &engine, &mut scratch),
         0,
-        "post-sample dispatches must raise holder count from 10 to 18 and spill"
+        "local growth since sample must raise holder count from 10 to 18 and spill"
     );
 
-    // Pre-sample dispatches already reflected in the report must not double-count.
-    cands[0].load_sampled_at_micros = 2_500;
+    cands[0].load_local_at_sample = baseline(8);
+    let target0 = Target {
+        id: cands[0].id,
+        position: 0,
+        dp_rank: 0,
+        pair: None,
+    };
+    for _ in 0..8 {
+        let lease = Lease {
+            issued_micros: 2_000,
+            tokens: 512,
+            ..Lease::default()
+        };
+        engine.dispatched_held(&lease, &target0, Side::Single, 0, || true, || 0);
+    }
     assert_eq!(
         decide(&cands, &engine, &mut scratch),
         0,
-        "dispatches at or before load_sampled_at_micros must not double-count"
+        "reconciled baseline matching local in-flight must not double-count or drift on live credits"
     );
 
-    // Post-sample dispatches on a peer also count toward min_backlog.
-    let engine2 = PolicySpec::preset("cache_aware")
-        .expect("cache_aware preset")
-        .validate()
-        .expect("cache_aware validates");
     let mut pair = [
         Candidate::ready(0, WorkerId(1), Role::Single),
         Candidate::ready(1, WorkerId(2), Role::Single),
     ];
     pair[0].load = complete(1, 1, 2_048);
-    pair[0].load_sampled_at_micros = 1_000;
+    pair[0].load_local_at_sample = baseline(0);
     pair[1].in_flight = 4;
     pair[1].load = complete(10, 0, 0);
-    pair[1].load_sampled_at_micros = 1_000;
-    let target1 = Target {
-        id: pair[1].id,
-        position: 1,
-        dp_rank: 0,
-        pair: None,
-    };
-    for _ in 0..4 {
-        let lease = Lease {
-            issued_micros: 2_000,
-            tokens: 1_024,
-            ..Lease::default()
-        };
-        engine2.dispatched_held(&lease, &target1, Side::Single, 0, || true, || 0);
-    }
+    pair[1].load_local_at_sample = baseline(0);
     assert_eq!(
-        decide(&pair, &engine2, &mut scratch),
+        decide(&pair, &engine, &mut scratch),
         0,
-        "peer post-sample backlog must raise min_backlog and keep holder"
+        "peer local growth since sample must raise min_backlog and keep holder"
     );
 }
 
@@ -1627,5 +1611,321 @@ bindings:
     assert_eq!(
         picked, 1,
         "2 reqs-only waits at mean_prefill_tokens=4096 (8192) must spill over 4096 floor"
+    );
+}
+
+#[test]
+fn large_mean_prefill_tokens_queue_estimate_does_not_saturate_u32() {
+    use crate::engine::Role;
+
+    let complete = |queued| {
+        Some(LoadRow {
+            running: 1,
+            queued,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load: { weight: 1, mean_prefill_tokens: 1048576 }
+    pick: best
+bindings:
+  - match: { model: '*' }
+    profile: cache_aware
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("spec validates");
+    let mut scratch = Scratch::new();
+    let mut cands = [
+        Candidate::ready(0, WorkerId(1), Role::Prefill),
+        Candidate::ready(1, WorkerId(2), Role::Prefill),
+    ];
+    cands[0].load = complete(4_098);
+    cands[1].load = complete(4_096);
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 16,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 16];
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &hashes,
+        prompt_tokens: 256,
+        block_size: 16,
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &PoolFacts {
+                pool_size: 2,
+                generation: 1,
+                reported: true,
+                ..PoolFacts::default()
+            },
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 1,
+        "2,097,152-token queue lead at mean_prefill_tokens=1,048,576 must not saturate u32"
+    );
+}
+
+#[test]
+fn reported_spill_reads_each_row_at_most_twice_without_extra_base_scan() {
+    use std::cell::Cell;
+
+    use crate::stages::scorers::ReadsLoad;
+
+    let complete = |running| {
+        Some(LoadRow {
+            running,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let with_load = |pos, blocks, load| {
+        let mut h = candidate(pos, 0, blocks);
+        h.0.load = load;
+        h
+    };
+    let pool = [
+        with_load(0, 16, complete(10)),
+        with_load(1, 0, complete(0)),
+        with_load(2, 0, complete(0)),
+        with_load(3, 0, complete(0)),
+    ];
+    let rows_v = rows(&pool);
+    let col = column(&pool);
+    let req = RequestFacts {
+        affinity: &col,
+        ..facts(32)
+    };
+    let kept = [0u32, 1, 2, 3];
+    let stage = affinity(None).with_backend_queue(true);
+    let reads = Cell::new(0usize);
+    let mut out = [0.0f32; 4];
+    stage.score_with(&req, &rows_v, &kept, &mut out, |c| {
+        reads.set(reads.get() + 1);
+        c.load.as_ref()
+    });
+    assert_eq!(out, [0.0, 0.5, 0.5, 0.5]);
+    assert!(
+        reads.get() <= kept.len() * 2,
+        "expected at most {} load reads without extra base scan, got {}",
+        kept.len() * 2,
+        reads.get()
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn dp_rank_oldest_timestamp_does_not_double_count_local_requests() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::monitor::WorkerMonitor,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    use crate::{
+        document::AppliedSpec,
+        engine::{
+            records::{Live, PoolRecords},
+            DecisionClock, Target,
+        },
+        tracking::{Lease, Side},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let workers: Vec<Arc<dyn Worker>> = (0..12)
+        .map(|i| {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://dp-spill-{i}.invalid:50051"))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&w)).expect("register worker");
+            w
+        })
+        .collect();
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let spec = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    let applied = AppliedSpec::validate(&spec).expect("valid preset");
+    let engine = applied.engine();
+    let pool_records = PoolRecords::new(&workers, &applied, &clock);
+
+    let margin = Duration::from_millis(20);
+    for w in &workers {
+        w.enable_load_timeline();
+    }
+    for w in &workers[1..] {
+        for _ in 0..10 {
+            w.increment_load();
+        }
+    }
+    let t0 = Instant::now();
+    let idle = EngineLoad {
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&workers[0], 0, &idle, t0 + margin);
+    monitor.flush_pushed_for_test();
+
+    std::thread::sleep(Duration::from_millis(5));
+    let t1 = Instant::now();
+    for _ in 0..8 {
+        workers[0].increment_load();
+    }
+    let mut rows = Vec::new();
+    let live0 = Live::at(engine, &clock, t1, None, None);
+    let (base_rows, _) = pool_records.write(&workers, &live0, &mut rows);
+    let target0 = Target {
+        id: base_rows[0].id,
+        position: 0,
+        dp_rank: 0,
+        pair: None,
+    };
+    for _ in 0..8 {
+        let lease = Lease {
+            issued_micros: clock.micros(t1),
+            tokens: 512,
+            ..Lease::default()
+        };
+        engine.dispatched_held(&lease, &target0, Side::Single, 0, || true, || 0);
+    }
+
+    std::thread::sleep(Duration::from_millis(5));
+    let t2 = Instant::now();
+    let busy_holder = EngineLoad {
+        running_requests: 10,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let peer_half = EngineLoad {
+        running_requests: 5,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&workers[0], 1, &busy_holder, t2 + margin);
+    for w in &workers[1..] {
+        monitor.apply_pushed_load(w, 0, &peer_half, t2 + margin);
+        monitor.apply_pushed_load(w, 1, &peer_half, t2 + margin);
+    }
+    monitor.flush_pushed_for_test();
+
+    let snap = monitor.subscribe().borrow().clone();
+    let now = Instant::now();
+    let live = Live::at(engine, &clock, now, Some(&snap), None);
+    let (cands, pool_facts) = pool_records.write(&workers, &live, &mut rows);
+    assert!(
+        cands[0].load_sampled_at_micros < clock.micros(t1),
+        "aggregate timestamp must be dated at oldest idle rank t0 < t1"
+    );
+    assert_eq!(
+        cands[0].load_local_at_sample,
+        std::num::NonZeroU32::new(9),
+        "reconciled local_at_sample at busy rank t2 must be 8"
+    );
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 32,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 32];
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Single,
+        block_hashes: &hashes,
+        prompt_tokens: 512,
+        block_size: 16,
+        now_micros: clock.micros(now),
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &pool_facts,
+            cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 0,
+        "requests already included in busy DP rank at t2 must not double-count behind idle rank at t0"
+    );
+
+    for _ in 0..8 {
+        workers[0].increment_load();
+    }
+    let live_after = Live::at(engine, &clock, Instant::now(), Some(&snap), None);
+    let (cands_after, pool_after) = pool_records.write(&workers, &live_after, &mut rows);
+    let picked_after = engine
+        .decide(
+            &req,
+            &pool_after,
+            cands_after,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_ne!(
+        picked_after, 0,
+        "eight new local requests arriving after t2 must raise effective load to 18 and spill"
     );
 }

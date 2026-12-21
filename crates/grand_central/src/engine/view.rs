@@ -405,9 +405,9 @@ pub struct LoadRow {
 impl LoadRow {
     /// Backend queue work only where the report covers the worker, not where a partial
     /// report merely happened to contain an idle rank.
-    pub(crate) fn complete_queue_tokens(&self, mean_prefill: u32) -> Option<u32> {
-        let q = self.waiting_uncached_tokens;
-        let est = self.queued.saturating_mul(mean_prefill);
+    pub(crate) fn complete_queue_tokens(&self, mean_prefill: u32) -> Option<u64> {
+        let q = u64::from(self.waiting_uncached_tokens);
+        let est = u64::from(self.queued).saturating_mul(u64::from(mean_prefill));
         self.queue_complete.then_some(if q > 0 { q } else { est })
     }
 
@@ -630,8 +630,7 @@ pub struct AffinityRows<'a> {
     /// leaves `None`, which reads as the mean of the rows a stage is
     /// handed, and a debug build asserts that it did.
     pub mean_in_flight: Option<f32>,
-    /// Drawn rows at the front of `kept`: `0` when undrawn, `u16::MAX` when no drawn row has a
-    /// complete report.
+    /// Drawn prefix in `kept`: `0` undrawn, `u16::MAX` when no drawn row has a complete report.
     pub(crate) drawn_count: u16,
     /// The match the holders were named from, where a tree or a placement
     /// map a host lends named them ([`TreeMatch`]): every holder holds
@@ -945,6 +944,8 @@ pub struct Candidate {
     pub(crate) decode_slot: Option<std::num::NonZeroU32>,
     /// Publication number of `load` in the worker snapshot; zero for none.
     pub(crate) load_publication: u64,
+    /// Reconciled local in-flight baseline at `load`'s sample instant (`baseline + 1`).
+    pub(crate) load_local_at_sample: Option<std::num::NonZeroU32>,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
@@ -1022,6 +1023,11 @@ impl Candidate {
     /// A reporting decode worker needs a verified KV measurement.
     pub(crate) fn decode_comparable(&self) -> bool {
         self.role != Role::Decode || self.decode_slot.is_some()
+    }
+
+    pub(crate) fn local_growth(&self, local: u32) -> u32 {
+        self.load_local_at_sample
+            .map_or(0, |n| local.saturating_sub(n.get() - 1))
     }
 
     /// A record of a worker that can be sent to, for a caller that makes

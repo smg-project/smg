@@ -518,6 +518,19 @@ impl LoadSnapshot {
         Some((entry.update().sample()?, scored.decode_slot))
     }
 
+    /// [`Self::scored_for`] with the worker's reconciled local in-flight baseline.
+    pub fn scored_with_local_for(
+        &self,
+        worker: &dyn Worker,
+    ) -> Option<(LoadSample<'_>, Option<NonZeroU32>, Option<usize>)> {
+        let e = self.entries.get(worker.url())?;
+        let s = e
+            .sample
+            .as_ref()
+            .filter(|s| e.matches_worker(worker) && s.scored())?;
+        Some((e.update().sample()?, s.decode_slot, s.local_at_sample))
+    }
+
     /// [`Self::report_for`] with the report's publication number and whether
     /// it is a starting record.
     pub fn sample_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadSample<'_>> {
@@ -2577,5 +2590,38 @@ mod tests {
         let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
         assert!(synthetic.changed().is_none());
         assert!(synthetic.changed_since(c1).is_none());
+    }
+
+    #[test]
+    fn scored_with_local_for_returns_baseline_for_live_and_kept_samples() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w-local:8080")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker.enable_load_timeline();
+        for _ in 0..3 {
+            worker.increment_load();
+        }
+        registry.register(Arc::clone(&worker)).unwrap();
+        let state = LoadState::new(Arc::clone(&registry));
+        let busy = LoadOutcome::report(Arc::new(one_rank_load(0, 0.2, 100.0)));
+        state.publish(vec![(Arc::clone(&worker), busy)]);
+        let live = state.snapshot();
+        assert_eq!(
+            live.scored_with_local_for(worker.as_ref())
+                .map(|(_, _, b)| b),
+            Some(Some(3))
+        );
+
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let kept = state.snapshot();
+        assert_eq!(
+            kept.scored_with_local_for(worker.as_ref())
+                .map(|(_, _, b)| b),
+            Some(Some(3))
+        );
     }
 }

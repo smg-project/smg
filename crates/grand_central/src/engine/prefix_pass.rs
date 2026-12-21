@@ -19,6 +19,7 @@ struct PrefixPass {
     stage: u32,
     deepest: u32,
     mean_in_flight: f32,
+    margins: bool,
 }
 
 impl PrefixPass {
@@ -26,12 +27,17 @@ impl PrefixPass {
         stage: 0,
         deepest: 0,
         mean_in_flight: 0.0,
+        margins: false,
     };
 }
 
 thread_local! {
     static LAST_PASS: std::cell::Cell<PrefixPass> = const { std::cell::Cell::new(PrefixPass::NONE) };
     static LAST_MARGIN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn reserve_prefix_margins(rows: usize) {
+    LAST_MARGIN.with_borrow_mut(|v| v.reserve(rows.saturating_sub(v.len())));
 }
 
 #[inline]
@@ -42,8 +48,17 @@ pub(crate) fn keep_prefix_pass(stage: PrefixStageId, deepest: u32, mean_in_fligh
             stage: stage.0,
             deepest,
             mean_in_flight,
+            margins: false,
         });
-        if mean_in_flight.is_nan() {
+    }
+}
+
+pub(crate) fn keep_prefix_margins(stage: PrefixStageId, deepest: u32, clear: bool) {
+    let mut p = LAST_PASS.get();
+    if p.stage == 0 || p.stage == stage.0 {
+        (p.stage, p.deepest, p.margins) = (stage.0, deepest, true);
+        LAST_PASS.set(p);
+        if clear {
             LAST_MARGIN.with_borrow_mut(Vec::clear);
         }
     }
@@ -62,13 +77,13 @@ pub(crate) fn withdraw_prefix_pass(stage: PrefixStageId) {
     }
 }
 
-/// Empties the slot, whichever stage wrote it, and returns the deepest match and the mean in
-/// flight where a pass of `stage` left them.
+/// Empties the slot, whichever stage wrote it, and returns the deepest match, the mean in flight
+/// where a pass of `stage` left them, and `Some(held)` when that pass recorded margin-held rows.
 #[inline]
 pub(crate) fn take_prefix_pass(stage: PrefixStageId, row: u32) -> Option<(u32, f32, Option<bool>)> {
     let p = LAST_PASS.replace(PrefixPass::NONE);
-    let held = (p.mean_in_flight.is_nan() || p.mean_in_flight < 0.0)
-        .then(|| LAST_MARGIN.with_borrow(|r| r.contains(&row)));
+    let m = p.margins;
+    let held = m.then(|| LAST_MARGIN.with_borrow(|r| r.contains(&row)));
     (p.stage == stage.0).then_some((p.deepest, p.mean_in_flight, held))
 }
 

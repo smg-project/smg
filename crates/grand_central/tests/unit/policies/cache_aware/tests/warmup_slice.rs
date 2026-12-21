@@ -653,3 +653,38 @@ fn warmup_slice_preserves_local_least_loaded_over_partial_and_missing_reports() 
         "deep hit must not divert to locally busier partial-report thin worker"
     );
 }
+
+#[test]
+fn deep_hit_does_not_divert_to_busier_thin_worker_when_holder_report_is_partial_or_missing() {
+    let report = |running, queue_complete| {
+        Some(LoadRow {
+            running,
+            queue_complete,
+            ..LoadRow::default()
+        })
+    };
+    let mut now = facts(16);
+    now.now_micros = 5_000_000;
+
+    for holder_load in [report(1, false), None] {
+        let mut pool = [sized(0, 1, 12, 64), sized(1, 1, 0, 64), sized(2, 0, 0, 0)];
+        pool[0].0.load = holder_load;
+        pool[1].0.load = report(1, true);
+        pool[2].0.load = report(30, true);
+        assert_eq!(
+            scores(&warmup(0.25, 1), &now, &pool),
+            vec![1.0, 1.0, 1.0],
+            "deep hit must not divert to thin worker reporting 30 running when holder report is {holder_load:?}"
+        );
+    }
+
+    let mut idle_thin = [sized(0, 1, 12, 64), sized(1, 1, 0, 64), sized(2, 0, 0, 0)];
+    idle_thin[0].0.load = report(1, false);
+    idle_thin[1].0.load = report(1, true);
+    idle_thin[2].0.load = report(0, true);
+    assert_eq!(
+        scores(&warmup(0.25, 1), &now, &idle_thin),
+        vec![0.0, 0.0, 1.0],
+        "idle thin worker still diverts when holder has higher local load"
+    );
+}
