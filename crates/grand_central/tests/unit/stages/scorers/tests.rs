@@ -10,6 +10,25 @@ use crate::{
     Draw,
 };
 
+impl ResidentWork {
+    fn reported_cost(
+        &self,
+        in_flight: u32,
+        r: &LoadRow,
+        credit_tokens: u64,
+        credit_requests: u64,
+    ) -> f32 {
+        Self::reported_cost_of(
+            self.request_tokens as f32,
+            self.mean_prefill_tokens as f32,
+            in_flight,
+            r,
+            credit_tokens,
+            credit_requests,
+        )
+    }
+}
+
 pub(crate) fn candidate(position: u32, in_flight: u32) -> Candidate {
     Candidate {
         position,

@@ -322,24 +322,6 @@ impl ResidentWork {
         let requests = reported + credit_requests + unaccounted;
         resident + credit_tokens as f32 + unaccounted_work + request_tokens * requests as f32
     }
-
-    #[cfg(test)]
-    fn reported_cost(
-        &self,
-        in_flight: u32,
-        r: &LoadRow,
-        credit_tokens: u64,
-        credit_requests: u64,
-    ) -> f32 {
-        Self::reported_cost_of(
-            self.request_tokens as f32,
-            self.mean_prefill_tokens as f32,
-            in_flight,
-            r,
-            credit_tokens,
-            credit_requests,
-        )
-    }
 }
 
 impl ResidentWork {
