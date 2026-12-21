@@ -41,6 +41,7 @@ use crate::{
     },
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState},
+        liveness,
         resilience::{ResolvedResilience, StatusTables},
     },
     identity::{
@@ -1246,12 +1247,8 @@ impl BasicWorker {
             rt.swap_published_state(0);
         }
         let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
-        let index = routing_state_series(
-            rt.status(),
-            rt.is_overloaded(),
-            rt.stall_reason(),
-            circuit_open,
-        );
+        let (overloaded, stall) = rt.veto_snapshot();
+        let index = routing_state_series(rt.status(), overloaded, stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
         let previous = rt.swap_published_state(code) & SERIES_MASK;
@@ -1348,6 +1345,36 @@ impl BasicWorker {
 
     fn publish_state(&self) {
         self.publish_state_under(&self.runtime.load(), false);
+    }
+
+    pub(crate) fn publish_liveness_state(&self, rt: &WorkerRuntime) {
+        self.publish_state_under(rt, false);
+        self.signal_liveness();
+    }
+
+    fn veto_state(&self, rt: &WorkerRuntime) -> (bool, bool) {
+        let mut v = rt.veto_snapshot();
+        if v.1 == Some(StallReason::Unreachable) && liveness::expire_unreachable(self, rt, None) {
+            v = rt.veto_snapshot();
+        }
+        (v.0, v.1.is_some())
+    }
+
+    #[cold]
+    fn routing_state_slow(&self, rt: &WorkerRuntime) -> (bool, bool, bool, bool) {
+        loop {
+            let word = crate::runtime::published_word();
+            let (h, c) = (rt.status() == WorkerStatus::Ready, self.breaker_allows(rt));
+            let (o, s) = self.veto_state(rt);
+            if !(h && c && !o && !s)
+                || (rt.status() == WorkerStatus::Ready
+                    && self.circuit_breaker.load().peek_state() != CircuitState::Open
+                    && crate::runtime::published_word() == word)
+            {
+                return (h, c, o, s);
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// Record an outcome on `breaker` only while its circuit is closed, and return whether it was
@@ -1844,15 +1871,12 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false);
         }
-        rt.status() == WorkerStatus::Ready
-            && !rt.is_overloaded()
-            && rt.stall_reason().is_none()
-            && self.breaker_allows(&rt)
+        !rt.is_overloaded() && self.routing_state_slow(&rt) == (true, true, false, false)
     }
 
     fn is_healthy_and_eligible(&self) -> bool {
         let rt = self.runtime.load();
-        rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
+        rt.status() == WorkerStatus::Ready && self.veto_state(&rt) == (false, false)
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
@@ -1887,13 +1911,19 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false);
         }
+        let (healthy, can_execute, overloaded, stalled) = if rt.veto_snapshot() == (true, None) {
+            let h = rt.status() == WorkerStatus::Ready;
+            (h, self.breaker_allows(&rt), true, false)
+        } else {
+            self.routing_state_slow(&rt)
+        };
         RoutingState {
-            healthy: rt.status() == WorkerStatus::Ready,
-            can_execute: self.breaker_allows(&rt),
+            healthy,
+            can_execute,
             load: rt.load(),
             processed: rt.processed_requests(),
-            overloaded: rt.is_overloaded(),
-            stalled: rt.stall_reason().is_some(),
+            overloaded,
+            stalled,
         }
     }
 

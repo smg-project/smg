@@ -935,6 +935,12 @@ impl Metrics {
         }
     }
 
+    pub(crate) fn record_worker_stall(url: &str, r: &'static str, active: bool) {
+        let (w, v) = (intern_string(url), f64::from(active));
+        gauge!("smg_worker_stalled", "worker" => Arc::clone(&w), "reason" => r).set(v);
+        counter!("smg_worker_stall_transitions_total", "worker" => w, "reason" => r).increment(1);
+    }
+
     /// 0 when the model's last subscription ended and no size is known.
     pub fn set_kv_block_size(model_id: &str, tokens: usize) {
         gauge!(

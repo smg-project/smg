@@ -145,7 +145,7 @@ use std::{
 use tracing::{info, warn};
 
 use crate::{
-    identity::basic::{StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
+    identity::basic::{BasicWorker, StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
     metrics::writers::Metrics,
     runtime::WorkerRuntime,
     worker::WorkerStatus,
@@ -568,7 +568,7 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
     if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
         return;
     }
-    set(worker, state, None, "contact");
+    clear_veto(worker, state, true, "contact", true);
     if matches!(
         worker.status(),
         WorkerStatus::NotReady | WorkerStatus::Failed
@@ -590,7 +590,7 @@ pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
         state.note_contact();
     }
     if worker.stall_reason() == Some(StallReason::Unreachable) {
-        set(worker, state, None, "probe");
+        clear_veto(worker, state, true, "probe", true);
     }
 }
 
@@ -614,6 +614,74 @@ fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: D
         stall,
     ) {
         set(worker, state, Some(StallReason::Unreachable), what);
+    }
+}
+
+/// Request-path transport failure: vetoes `worker` at once until its next contact.
+pub fn on_transport_failure(worker: &Arc<dyn Worker>, what: &'static str) {
+    let u = Some(StallReason::Unreachable);
+    let state = worker.runtime_state();
+    let Some(s) = state.as_deref() else {
+        return set(worker, None, u, what);
+    };
+    let prev = s.note_request_transport_failure();
+    publish_liveness(worker, s);
+    if let Some(prev) = prev {
+        apply_stall(worker, Some(s), (prev, u), what, false);
+    }
+}
+
+/// Clears an `Unreachable` veto on an HTTP response head without resetting a breaker streak.
+pub fn on_response_head(worker: &Arc<dyn Worker>) {
+    let state = worker.runtime_state();
+    if let Some(s) = state.as_deref() {
+        s.note_contact();
+    }
+    clear_veto(worker, state.as_deref(), true, "response head", false);
+}
+
+pub(crate) fn expire_unreachable(w: &BasicWorker, rt: &WorkerRuntime, s: Option<Duration>) -> bool {
+    use crate::identity::basic::ConnectionMode;
+    let b = s.unwrap_or_else(|| thresholds().0);
+    let expired = w.metadata.spec.connection_mode != ConnectionMode::Zmq
+        && w.metadata.health_config.disable_health_check
+        && !rt.pushes_load_records()
+        && rt.try_expire_request_veto(if b.is_zero() { DEFAULT_STALL } else { b });
+    if expired {
+        info!(worker_url = %w.redacted_url(), cause = "re-entry", "Worker re-admitted by liveness");
+        rt.note_admitted();
+        clear_stall_gauge(w.url(), Some(rt), StallReason::Unreachable);
+        w.publish_liveness_state(rt);
+    }
+    expired
+}
+
+fn clear_stall_gauge(url: &str, state: Option<&WorkerRuntime>, prev: StallReason) {
+    let _guard = state.map(WorkerRuntime::publish_lock);
+    if state.is_none_or(|s| s.stall_reason() != Some(prev)) {
+        Metrics::set_worker_stalled(url, prev.as_str(), false);
+    }
+}
+
+fn publish_liveness(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
+    if let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() {
+        return basic.publish_liveness_state(state);
+    }
+    let _guard = state.publish_lock();
+    state.mark_published_stale();
+}
+
+fn clear_veto(w: &Arc<dyn Worker>, s: Option<&WorkerRuntime>, u: bool, cause: &str, reset: bool) {
+    if let Some(s) = s {
+        if let Some((p, req)) = s.clear_stall_for_contact(u) {
+            apply_stall(w, Some(s), (Some(p), None), cause, reset && !req);
+            publish_liveness(w, s);
+        }
+        return;
+    }
+    let prev = w.stall_reason();
+    if prev.is_some_and(|x| !u || x == StallReason::Unreachable) && w.set_stall(None) {
+        apply_stall(w, None, (prev, None), cause, reset);
     }
 }
 
@@ -641,7 +709,12 @@ pub(crate) fn sweep_with(
         stale,
     );
     match worker.stall_reason() {
-        Some(StallReason::Unreachable) => return,
+        Some(StallReason::Unreachable) => {
+            if let Some((b, s)) = worker.as_any().downcast_ref::<BasicWorker>().zip(state) {
+                expire_unreachable(b, s, Some(stall));
+            }
+            return;
+        }
         Some(StallReason::Wedged) => {
             if silent_after_failure {
                 set(
@@ -708,7 +781,7 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
         state.note_token_progress_at(now_ms);
     }
     if worker.stall_reason().is_some() {
-        set(worker, state, None, "progress");
+        clear_veto(worker, state, false, "progress", true);
     }
 }
 
@@ -717,7 +790,7 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
 pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
     runtime.note_token_progress_at(now_ms);
     if runtime.stall_reason().is_some() {
-        set(worker, Some(runtime), None, "progress");
+        clear_veto(worker, Some(runtime), false, "progress", true);
     }
 }
 
@@ -916,6 +989,16 @@ fn set(
     if !worker.set_stall(reason) {
         return;
     }
+    apply_stall(worker, state, (previous, reason), cause, true);
+}
+
+fn apply_stall(
+    worker: &Arc<dyn Worker>,
+    state: Option<&WorkerRuntime>,
+    (previous, reason): (Option<StallReason>, Option<StallReason>),
+    cause: &str,
+    reset_breaker: bool,
+) {
     match reason {
         Some(reason) => {
             warn!(
@@ -925,17 +1008,12 @@ fn set(
                 contact_age_ms = u64::try_from(state.map_or(Duration::ZERO, WorkerRuntime::contact_age).as_millis()).unwrap_or(u64::MAX),
                 "Worker vetoed by liveness"
             );
-            if let Some(previous) = previous.filter(|previous| *previous != reason) {
+            let _guard = state.map(WorkerRuntime::publish_lock);
+            let cur = state.map_or(Some(reason), WorkerRuntime::stall_reason);
+            if let Some(previous) = previous.filter(|previous| Some(*previous) != cur) {
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
             }
-            // The channel the engine's silence came on is gone with the
-            // transport; the next record speaks for the engine again.
-            if reason == StallReason::Unreachable {
-                if let Some(state) = state {
-                    state.note_engine_stall(false);
-                }
-            }
-            Metrics::set_worker_stalled(worker.url(), reason.as_str(), true);
+            Metrics::record_worker_stall(worker.url(), reason.as_str(), cur == Some(reason));
         }
         None => {
             info!(worker_url = %worker.redacted_url(), cause, "Worker re-admitted by liveness");
@@ -945,10 +1023,10 @@ fn set(
             if let Some(previous) = previous {
                 // The outage's connection failures also opened the circuit breaker, which would
                 // hold the worker out for its timeout and reopen on one error from a stale channel.
-                if previous == StallReason::Unreachable {
+                if reset_breaker && previous == StallReason::Unreachable {
                     worker.reset_circuit_breaker();
                 }
-                Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
+                clear_stall_gauge(worker.url(), state, previous);
             }
         }
     }
@@ -3108,5 +3186,900 @@ mod tests {
             "test",
         );
         assert!(!w.runtime_state().unwrap().engine_stalled());
+    }
+
+    #[test]
+    fn a_request_transport_failure_vetoes_at_once_and_contact_clears_it() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        on_contact(&w);
+        assert!(w.routing_state().eligible());
+        on_transport_failure(&w, "request stream");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(!w.routing_state().eligible());
+        assert!(w.runtime_state().unwrap().transport_failure_pending());
+        on_contact(&w);
+        assert!(w.stall_reason().is_none());
+        assert!(w.routing_state().eligible());
+        assert!(!w.runtime_state().unwrap().transport_failure_pending());
+    }
+
+    #[test]
+    fn on_response_head_clears_unreachable_without_resetting_breaker_or_clearing_wedged() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        w.record_outcome(502);
+        on_transport_failure(&w, "http body cut");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        on_response_head(&w);
+        assert_eq!(w.stall_reason(), None);
+        assert!(!w.runtime_state().unwrap().transport_failure_pending());
+        assert!(w.routing_state().eligible());
+
+        w.record_outcome(502);
+        assert!(
+            !w.circuit_breaker_can_execute(),
+            "on_response_head must not reset a closed breaker failure streak"
+        );
+
+        on_contact_failed_with(&w, "load poll", Duration::ZERO);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        on_response_head(&w);
+        assert_eq!(w.stall_reason(), None);
+        assert!(
+            !w.circuit_breaker_can_execute(),
+            "on_response_head must not reset an open breaker even after a monitor failure"
+        );
+
+        w.reset_circuit_breaker();
+        set(
+            &w,
+            w.runtime_state().as_deref(),
+            Some(StallReason::Wedged),
+            "pile",
+        );
+        on_response_head(&w);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "on_response_head must not clear a Wedged veto"
+        );
+    }
+
+    #[test]
+    fn unreachable_without_health_check_reenters_after_stall_without_resetting_breaker() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        w.record_outcome(502);
+        on_transport_failure(&w, "http request");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        sweep_with(&w, Duration::from_secs(600), DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        thread::sleep(Duration::from_millis(5));
+        sweep_with(&w, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(w.stall_reason(), None, "bounded re-entry clears veto");
+        assert!(w.routing_state().eligible());
+        w.record_outcome(502);
+        assert!(
+            !w.circuit_breaker_can_execute(),
+            "re-entry must not reset a closed breaker's failure streak"
+        );
+
+        let probed = worker();
+        on_transport_failure(&probed, "http request");
+        thread::sleep(Duration::from_millis(5));
+        sweep_with(
+            &probed,
+            Duration::from_millis(1),
+            DEFAULT_WEDGE,
+            DEFAULT_STALE,
+        );
+        assert_eq!(
+            probed.stall_reason(),
+            Some(StallReason::Unreachable),
+            "probed worker waits for its health check"
+        );
+    }
+
+    #[test]
+    fn probe_and_load_contact_after_request_veto_preserve_breaker_streak_and_open_state() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        w.record_outcome(502);
+        on_transport_failure(&w, "http request");
+        on_probe_passed(&w);
+        assert_eq!(w.stall_reason(), None);
+        w.record_outcome(502);
+        assert!(
+            !w.circuit_breaker_can_execute(),
+            "passing probe after request veto must not erase closed breaker streak"
+        );
+
+        on_transport_failure(&w, "http request");
+        on_contact(&w);
+        assert_eq!(w.stall_reason(), None);
+        assert!(
+            !w.circuit_breaker_can_execute(),
+            "load poll contact after request veto must not force-close an open breaker"
+        );
+    }
+
+    #[test]
+    fn grpc_worker_with_health_check_disabled_does_not_time_expire_monitor_failure() {
+        use crate::identity::basic::ConnectionMode;
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w1:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        on_contact_failed_with(&w, "load poll", Duration::ZERO);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        thread::sleep(Duration::from_millis(5));
+        sweep_with(&w, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "health-disabled gRPC worker failing GetLoads must not re-enter before monitor contact"
+        );
+        assert!(
+            w.routing_state().stalled,
+            "routing_state must not expire a monitored gRPC worker"
+        );
+    }
+
+    #[test]
+    fn routing_state_reentry_restarts_warmup_without_sweep() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        thread::sleep(Duration::from_millis(20));
+        on_transport_failure(&w, "http request");
+        assert!(w.routing_state().stalled);
+        thread::sleep(DEFAULT_STALL + Duration::from_millis(50));
+        let before_reentry = now_ms();
+        let state = w.routing_state();
+        assert!(!state.stalled, "routing_state re-admits after stall bound");
+        assert!(
+            noted_since(before_reentry, w.admitted_age()),
+            "read-path re-entry must restart warm-up via note_admitted"
+        );
+    }
+
+    #[test]
+    fn a_later_transport_failure_restarts_the_reentry_window() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().expect("runtime");
+        on_transport_failure(&w, "http request");
+        thread::sleep(Duration::from_millis(300));
+        on_transport_failure(&w, "http request");
+        assert!(
+            !rt.try_expire_request_veto(Duration::from_millis(200)),
+            "fresh failure stamp must reject expiry against a bound that would expire the first"
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    #[test]
+    fn concurrent_transport_failure_publishes_state_even_when_stall_was_already_set() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        assert!(w.published_available());
+        let rt = w.runtime_state().expect("runtime");
+        assert_eq!(rt.note_request_transport_failure(), Some(None));
+        assert!(
+            w.published_available(),
+            "first failure has not published yet"
+        );
+        on_transport_failure(&w, "request stream");
+        assert!(
+            !w.published_available(),
+            "second failing caller must publish or invalidate AVAILABLE_CODE before returning"
+        );
+        assert!(w.routing_state().stalled);
+    }
+
+    #[test]
+    fn earlier_contact_does_not_clear_fresher_transport_failure() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().expect("runtime");
+        on_transport_failure(&w, "request stream");
+        rt.note_contact();
+        on_transport_failure(&w, "request stream");
+        assert_eq!(
+            rt.clear_stall_for_contact(true),
+            None,
+            "earlier contact must reject clear once a fresher failure timestamp appeared"
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.transport_failure_pending());
+    }
+
+    #[test]
+    fn health_disabled_unmonitored_grpc_worker_reenters_after_request_only_veto() {
+        use crate::identity::basic::{ConnectionMode, RuntimeType};
+
+        for runtime in [RuntimeType::Mlx, RuntimeType::Vllm, RuntimeType::Sglang] {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://w1:8000")
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(runtime)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            on_transport_failure(&w, "grpc request");
+            assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+            thread::sleep(Duration::from_millis(5));
+            sweep_with(&w, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "health-disabled unmonitored {runtime:?} gRPC worker must re-enter after request-only veto"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_monitor_failure_is_not_reclassified_as_request_only_by_subsequent_request_failure() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        on_contact(&w);
+        on_contact_failed(&w, "load poll");
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "contact_age < stall leaves pending stamp"
+        );
+        assert!(w.runtime_state().unwrap().transport_failure_pending());
+
+        w.record_outcome(502);
+        assert!(!w.circuit_breaker_can_execute());
+        on_transport_failure(&w, "request stream");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+
+        thread::sleep(Duration::from_millis(5));
+        sweep_with(&w, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "pending monitor failure must stay non-expiring after a subsequent request reset"
+        );
+
+        on_contact(&w);
+        assert_eq!(w.stall_reason(), None);
+        assert!(
+            w.circuit_breaker_can_execute(),
+            "monitor recovery still resets the breaker when a monitor failure preceded the veto"
+        );
+    }
+
+    #[test]
+    fn zmq_worker_does_not_time_expire_request_veto() {
+        use crate::identity::basic::{ConnectionMode, RuntimeType};
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("ipc:///tmp/vllm-zmq-test")
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .build(),
+        );
+        on_transport_failure(&w, "request stream");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        thread::sleep(Duration::from_millis(5));
+        sweep_with(&w, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "ZMQ worker must not time-expire a request veto"
+        );
+        assert!(w.routing_state().stalled);
+    }
+
+    #[test]
+    fn pushing_health_disabled_worker_holds_request_veto_until_contact() {
+        use crate::identity::basic::{ConnectionMode, RuntimeType};
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w1:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Mlx)
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.runtime_state().unwrap().note_load_record();
+        on_transport_failure(&w, "grpc request");
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        thread::sleep(Duration::from_millis(5));
+        sweep_with(&w, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "pushing worker holds request veto until its stream reports"
+        );
+        assert!(w.routing_state().stalled);
+        on_contact(&w);
+        assert_eq!(w.stall_reason(), None);
+    }
+
+    #[test]
+    fn delayed_apply_stall_after_recovery_does_not_leave_stalled_gauge_at_one() {
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let url = "http://gauge-race-test:8000";
+        metrics::with_local_recorder(&recorder, || {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            let rt = w.runtime_state();
+            on_transport_failure(&w, "request stream");
+            on_probe_passed(&w);
+            assert_eq!(w.stall_reason(), None);
+            apply_stall(
+                &w,
+                rt.as_deref(),
+                (None, Some(StallReason::Unreachable)),
+                "request stream",
+                false,
+            );
+        });
+        let rendered = handle.render();
+        let line = rendered
+            .lines()
+            .find(|l| l.starts_with("smg_worker_stalled{") && l.contains(url))
+            .expect("smg_worker_stalled series present");
+        assert!(
+            line.ends_with(" 0"),
+            "delayed apply_stall after recovery must not leave stalled gauge at 1: {line}"
+        );
+    }
+
+    #[test]
+    fn routing_state_never_reports_eligible_across_overload_to_unreachable_transition() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        };
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://race-overload:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let rt = w.runtime_state().unwrap();
+        rt.set_overloaded(true);
+        let basic = w.as_any().downcast_ref::<BasicWorker>().unwrap();
+        basic.publish_liveness_state(&rt);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let w_reader = Arc::clone(&w);
+        let done_reader = Arc::clone(&done);
+        let start_reader = Arc::clone(&start);
+        let reader = thread::spawn(move || {
+            start_reader.wait();
+            while !done_reader.load(Ordering::Relaxed) {
+                let s = w_reader.routing_state();
+                assert!(
+                    s.overloaded || s.stalled,
+                    "worker must never look eligible across overload-to-unreachable handoff: {s:?}"
+                );
+            }
+        });
+
+        start.wait();
+        for _ in 0..40_000 {
+            on_contact_failed_with(&w, "load poll", Duration::ZERO);
+            rt.set_overloaded(false);
+            basic.publish_liveness_state(&rt);
+
+            rt.set_overloaded(true);
+            basic.publish_liveness_state(&rt);
+            on_contact(&w);
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().expect("reader never observed eligible");
+    }
+
+    #[test]
+    fn routing_state_never_reports_eligible_across_wedged_to_overload_transition() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        };
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://race-wedged-overload:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let rt = w.runtime_state().unwrap();
+        let basic = w.as_any().downcast_ref::<BasicWorker>().unwrap();
+        set(&w, Some(&rt), Some(StallReason::Wedged), "test");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let w_reader = Arc::clone(&w);
+        let done_reader = Arc::clone(&done);
+        let start_reader = Arc::clone(&start);
+        let reader = thread::spawn(move || {
+            start_reader.wait();
+            while !done_reader.load(Ordering::Relaxed) {
+                let s = w_reader.routing_state();
+                assert!(
+                    s.overloaded || s.stalled,
+                    "worker must never look eligible across wedged-to-overload handoff: {s:?}"
+                );
+            }
+        });
+
+        start.wait();
+        for _ in 0..80_000 {
+            rt.set_overloaded(true);
+            rt.note_token_progress();
+            let _ = rt.clear_stall_for_contact(false);
+            basic.publish_liveness_state(&rt);
+
+            rt.set_stall(Some(StallReason::Wedged));
+            rt.set_overloaded(false);
+            basic.publish_liveness_state(&rt);
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().expect("reader never observed eligible");
+    }
+
+    #[test]
+    fn delayed_unreachable_apply_stall_does_not_clear_fresh_engine_stall() {
+        let w = worker();
+        let rt = w.runtime_state().unwrap();
+        on_transport_failure(&w, "request stream");
+        on_contact(&w);
+        let wedge = Duration::from_millis(1);
+        on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        apply_stall(
+            &w,
+            Some(&rt),
+            (None, Some(StallReason::Unreachable)),
+            "request stream",
+            false,
+        );
+        assert!(
+            rt.engine_stalled(),
+            "delayed Unreachable apply_stall must not erase newer engine_stalled"
+        );
+        sweep_with(&w, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "empty-load sweep must not re-admit an engine-stalled worker"
+        );
+    }
+
+    #[test]
+    fn delayed_apply_stall_after_recovery_still_counts_stall_transition() {
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let url = "http://transition-race-test:8000";
+        metrics::with_local_recorder(&recorder, || {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            let rt = w.runtime_state().unwrap();
+            assert_eq!(rt.note_request_transport_failure(), Some(None));
+            publish_liveness(&w, &rt);
+            on_probe_passed(&w);
+            assert_eq!(w.stall_reason(), None);
+            apply_stall(
+                &w,
+                Some(&rt),
+                (None, Some(StallReason::Unreachable)),
+                "request stream",
+                false,
+            );
+        });
+        let rendered = handle.render();
+        let gauge = rendered
+            .lines()
+            .find(|l| l.starts_with("smg_worker_stalled{") && l.contains(url))
+            .expect("smg_worker_stalled series present");
+        assert!(
+            gauge.ends_with(" 0"),
+            "delayed apply_stall after recovery must keep gauge at 0: {gauge}"
+        );
+        let counter = rendered
+            .lines()
+            .find(|l| l.starts_with("smg_worker_stall_transitions_total{") && l.contains(url))
+            .expect("smg_worker_stall_transitions_total series present");
+        assert!(
+            counter.ends_with(" 1"),
+            "delayed apply_stall after recovery must still count the transition: {counter}"
+        );
+    }
+
+    #[test]
+    fn recovery_before_delayed_unreachable_apply_stall_still_clears_prior_engine_stall() {
+        let w = worker();
+        let rt = w.runtime_state().unwrap();
+        let wedge = Duration::from_millis(1);
+        on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        assert_eq!(
+            rt.note_request_transport_failure(),
+            Some(Some(StallReason::Wedged))
+        );
+        publish_liveness(&w, &rt);
+        on_probe_passed(&w);
+        assert_eq!(w.stall_reason(), None);
+        apply_stall(
+            &w,
+            Some(&rt),
+            (Some(StallReason::Wedged), Some(StallReason::Unreachable)),
+            "request stream",
+            false,
+        );
+        assert!(
+            !rt.engine_stalled(),
+            "entering Unreachable must clear prior engine_stalled even if recovery precedes apply_stall"
+        );
+        set(&w, Some(&rt), Some(StallReason::Wedged), "pile");
+        sweep_with(&w, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "subsequent pile-only wedge must drain on empty-load sweep"
+        );
+    }
+
+    #[test]
+    fn concurrent_probe_and_report_after_unreachable_keeps_fresh_engine_stall() {
+        use std::sync::Barrier;
+
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        let recorder = Arc::new(PrometheusBuilder::new().build_recorder());
+        let w = worker();
+        let rt = w.runtime_state().unwrap();
+        let wedge = Duration::from_millis(1);
+        let rounds = 4_000;
+        let go = Arc::new(Barrier::new(2));
+        let end = Arc::new(Barrier::new(2));
+
+        let w_bg = Arc::clone(&w);
+        let rt_bg = Arc::clone(&rt);
+        let go_bg = Arc::clone(&go);
+        let end_bg = Arc::clone(&end);
+        let rec_bg = Arc::clone(&recorder);
+        let t = thread::spawn(move || {
+            metrics::with_local_recorder(rec_bg.as_ref(), || {
+                for _ in 0..rounds {
+                    go_bg.wait();
+                    apply_stall(
+                        &w_bg,
+                        Some(&rt_bg),
+                        (Some(StallReason::Wedged), Some(StallReason::Unreachable)),
+                        "request stream",
+                        false,
+                    );
+                    end_bg.wait();
+                }
+            });
+        });
+
+        for _ in 0..rounds {
+            rt.note_engine_stall(false);
+            let _ = rt.note_request_transport_failure();
+            go.wait();
+            rt.note_contact();
+            let _ = rt.clear_stall_for_contact(true);
+            on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
+            end.wait();
+            assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+            assert!(
+                rt.engine_stalled(),
+                "delayed apply_stall must not erase fresh engine_stalled set after probe recovery"
+            );
+        }
+        t.join().expect("worker thread finished");
+    }
+
+    #[test]
+    fn routing_state_never_reports_eligible_across_breaker_to_unreachable_transition() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        };
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://race-breaker-unreachable:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w.record_outcome(502);
+        assert!(!w.circuit_breaker_can_execute());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let w_reader = Arc::clone(&w);
+        let done_reader = Arc::clone(&done);
+        let start_reader = Arc::clone(&start);
+        let reader = thread::spawn(move || {
+            start_reader.wait();
+            while !done_reader.load(Ordering::Relaxed) {
+                let s = w_reader.routing_state();
+                assert!(
+                    !s.eligible(),
+                    "worker must never look eligible across breaker/unreachable handoff: {s:?}"
+                );
+                assert!(
+                    !w_reader.is_available(),
+                    "is_available must never return true across breaker/unreachable handoff"
+                );
+            }
+        });
+
+        start.wait();
+        for _ in 0..40_000 {
+            on_transport_failure(&w, "request stream");
+            w.reset_circuit_breaker();
+            w.record_outcome(502);
+            on_contact(&w);
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().expect("reader never observed eligible");
+        assert!(!w.circuit_breaker_can_execute());
+    }
+
+    #[test]
+    fn liveness_word_preserves_overload_and_drops_request_only_on_monitor_failure() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let rt = w.runtime_state().unwrap();
+        rt.set_overloaded(true);
+        assert!(rt.is_overloaded());
+
+        on_transport_failure(&w, "http request");
+        assert!(
+            rt.is_overloaded(),
+            "request failure must keep OVERLOADED_BIT"
+        );
+        assert!(w.routing_state().overloaded);
+
+        thread::sleep(Duration::from_millis(5));
+        assert!(rt.try_expire_request_veto(Duration::from_millis(1)));
+        assert!(
+            rt.is_overloaded(),
+            "request veto expiry must keep OVERLOADED_BIT"
+        );
+        assert!(w.routing_state().overloaded);
+
+        assert!(rt.set_stall(Some(StallReason::Wedged)));
+        assert!(
+            rt.is_overloaded(),
+            "set_stall(Some) must keep OVERLOADED_BIT"
+        );
+        assert!(rt.set_stall(None));
+        assert!(
+            rt.is_overloaded(),
+            "set_stall(None) must keep OVERLOADED_BIT"
+        );
+        assert!(w.routing_state().overloaded);
+
+        on_transport_failure(&w, "http request");
+        on_contact(&w);
+        assert_eq!(w.stall_reason(), None);
+        assert!(
+            rt.is_overloaded(),
+            "clear_stall_for_contact must keep OVERLOADED_BIT"
+        );
+        assert!(w.routing_state().overloaded);
+
+        rt.note_engine_stall(true);
+        assert!(rt.set_stall(Some(StallReason::Wedged)));
+        assert!(rt.engine_stalled(), "Wedged must keep ENGINE_STALLED_BIT");
+        assert!(rt.set_stall(Some(StallReason::Unreachable)));
+        assert!(
+            !rt.engine_stalled(),
+            "set_stall(Unreachable) must clear ENGINE_STALLED_BIT atomically"
+        );
+        assert!(rt.is_overloaded());
+
+        let w2: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w2:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        on_transport_failure(&w2, "http request");
+        on_contact_failed_with(&w2, "load poll", Duration::ZERO);
+        thread::sleep(Duration::from_millis(5));
+        sweep_with(&w2, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w2.stall_reason(),
+            Some(StallReason::Unreachable),
+            "monitor failure after request failure must drop REQUEST_ONLY_BIT so veto does not expire"
+        );
+    }
+
+    #[test]
+    fn routing_state_never_reports_eligible_across_unpublished_unreachable_to_breaker_handoff() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        };
+
+        use crate::health::circuit_breaker::CircuitState;
+
+        let basic = Arc::new(
+            BasicWorkerBuilder::new("http://race-unpublished-handoff:8000")
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::from_secs(30),
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        let cb = basic.circuit_breaker.load_full();
+        let w: Arc<dyn Worker> = basic;
+        w.set_status(WorkerStatus::Ready);
+        on_transport_failure(&w, "request stream");
+        let rt = w.runtime_state().unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let b_start = Arc::new(Barrier::new(3));
+        let b_end = Arc::new(Barrier::new(3));
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let w_r = Arc::clone(&w);
+                let done_r = Arc::clone(&done);
+                let failed_r = Arc::clone(&failed);
+                thread::spawn(move || {
+                    while !done_r.load(Ordering::Relaxed) {
+                        let s = w_r.routing_state();
+                        if s.eligible() {
+                            failed_r.store(true, Ordering::Release);
+                            panic!(
+                                "worker must never look eligible across unpublished unreachable->breaker handoff: {s:?}"
+                            );
+                        }
+                        if w_r.is_available() {
+                            failed_r.store(true, Ordering::Release);
+                            panic!(
+                                "is_available must never return true across unpublished unreachable->breaker handoff"
+                            );
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let (w1, s1, e1, st1) = (
+            Arc::clone(&w),
+            Arc::clone(&b_start),
+            Arc::clone(&b_end),
+            Arc::clone(&stop),
+        );
+        let t_breaker = thread::spawn(move || loop {
+            s1.wait();
+            if st1.load(Ordering::Acquire) {
+                break;
+            }
+            w1.record_outcome(502);
+            e1.wait();
+        });
+
+        let (w2, rt2, cb2, s2, e2, st2) = (
+            Arc::clone(&w),
+            Arc::clone(&rt),
+            Arc::clone(&cb),
+            Arc::clone(&b_start),
+            Arc::clone(&b_end),
+            Arc::clone(&stop),
+        );
+        let t_contact = thread::spawn(move || loop {
+            s2.wait();
+            if st2.load(Ordering::Acquire) {
+                break;
+            }
+            while cb2.peek_state() != CircuitState::Open {
+                std::hint::spin_loop();
+            }
+            clear_veto(&w2, Some(&rt2), false, "probe", false);
+            e2.wait();
+        });
+
+        for _ in 0..8_000 {
+            if failed.load(Ordering::Acquire) {
+                break;
+            }
+            rt.note_contact();
+            let hold = rt.publish_lock();
+            b_start.wait();
+            while w.stall_reason().is_some() {
+                std::hint::spin_loop();
+            }
+            drop(hold);
+            b_end.wait();
+            on_transport_failure(&w, "request stream");
+            w.reset_circuit_breaker();
+        }
+        stop.store(true, Ordering::Release);
+        b_start.wait();
+        done.store(true, Ordering::Relaxed);
+        t_breaker.join().expect("breaker thread finished");
+        t_contact.join().expect("contact thread finished");
+        for reader in readers {
+            reader.join().expect("reader never observed eligible");
+        }
     }
 }
