@@ -824,7 +824,7 @@ impl Since {
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
-                if self.leave_to_restate(turn) {
+                if self.load.leave_to_restate(turn) {
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
@@ -908,14 +908,6 @@ impl Since {
                 Err(now) => was = now,
             }
         }
-    }
-
-    /// Returns true when the restate of `turn` is still under way and will recheck the worker at
-    /// its end; the ask is stored before rereading `restating`, which the restate bumps before
-    /// taking the ask.
-    fn leave_to_restate(&self, turn: u32) -> bool {
-        self.load.rejudge.store(true, SeqCst);
-        self.load.restating.load(SeqCst) == turn
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark

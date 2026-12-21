@@ -1103,8 +1103,7 @@ struct WorkerLoad {
     /// Below all thresholds, additions cannot reach the lowest mark (see [`LoadLimitRule::nears`]).
     /// Thresholds start above all counts because the member is uncounted until first restate.
     near: Tally,
-    /// Odd while the worker's restate holds its sends in neither [`Self::on`]
-    /// nor what it states: a look for a request to put out says no there.
+    /// Odd while a restate holds sends in neither [`Self::on`] nor what it states.
     restating: AtomicU32,
     /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
@@ -1112,8 +1111,7 @@ struct WorkerLoad {
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
     tx_epoch: AtomicU64,
-    /// Set by a recheck that met a restate under way and left the worker
-    /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
+    /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
     worker: (WorkerId, u16, u16),
     report_at: AtomicU64,
@@ -1367,6 +1365,13 @@ impl WorkerLoad {
     #[inline(always)]
     pub(super) fn in_flight_past_near(&self) -> bool {
         self.live_worker.is_some() && self.in_flight() >= self.near.requests.load(SeqCst)
+    }
+
+    /// Returns true while `turn` is still under way and will recheck on exit: the ask is stored
+    /// before rereading `restating`, which the restate bumps before taking the ask.
+    pub(super) fn leave_to_restate(&self, turn: u32) -> bool {
+        self.rejudge.store(true, SeqCst);
+        self.restating.load(SeqCst) == turn
     }
 }
 
