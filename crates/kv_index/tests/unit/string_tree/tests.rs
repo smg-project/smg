@@ -3678,6 +3678,10 @@ fn seqlock_concurrent_utf8_splits_and_lock_free_reads() {
     .into_iter()
     .map(String::from)
     .collect();
+    let pinned = [&prompts[0], &prompts[4], &prompts[7]];
+    for p in pinned {
+        tree.insert_text(p, "w0");
+    }
     let stop = AtomicBool::new(false);
     struct StopOnDrop<'a>(&'a AtomicBool);
     impl Drop for StopOnDrop<'_> {
@@ -3703,8 +3707,8 @@ fn seqlock_concurrent_utf8_splits_and_lock_free_reads() {
                     let m2 = tree.match_and_insert_with(p, |_| None);
                     assert_eq!(m2.input_char_count, chars);
                     assert!(m2.matched_char_count <= chars);
-                    let prefix = tree.prefix_match_tenant(p, "w0");
-                    assert!(p.starts_with(&prefix));
+                    let expected = pinned[i % pinned.len()];
+                    assert_eq!(tree.prefix_match_tenant(expected, "w0"), *expected);
                     i += 1;
                 }
             });
@@ -3741,6 +3745,7 @@ fn seqlock_concurrent_utf8_splits_and_lock_free_reads() {
     for p in &prompts {
         let res = tree.match_prefix_with_counts(p);
         assert_eq!(res.matched_char_count, p.chars().count());
+        assert_eq!(tree.prefix_match_tenant(p, "w0"), *p);
     }
     assert_eq!(
         tree.get_tenant_char_count(),
@@ -4073,4 +4078,111 @@ fn merge_tree_self_and_reciprocal_concurrent_do_not_deadlock() {
             );
         }
     }
+}
+
+#[test]
+fn merge_tree_vacant_entry_ignores_concurrent_remote_split() {
+    fn assert_edges_and_parents(node: &NodeRef) {
+        let expected = Arc::as_ptr(node) as usize;
+        for entry in &node.children {
+            let child = entry.value();
+            assert_eq!(child.parent_ptr.load(Ordering::Acquire), expected);
+            assert_eq!(
+                child.text.as_str_consistent().chars().next(),
+                Some(*entry.key())
+            );
+            assert_edges_and_parents(child);
+        }
+    }
+
+    let remote = Tree::new();
+    remote.insert_text("alpha_edge/one", "t_rem");
+    remote.insert_text("alpha_edge/two", "t_rem");
+    remote.insert_text("hello_edge/one", "t_rem");
+    remote.insert_text("hello_edge/two", "t_rem");
+
+    let order: Vec<char> = remote.root.children.iter().map(|e| *e.key()).collect();
+    assert_eq!(order.len(), 2);
+    let (occupied_key, vacant_key) = (order[0], order[1]);
+    let (occupied_base, vacant_p1, vacant_p2, vacant_split, vacant_after) = if occupied_key == 'a' {
+        (
+            "alpha_edge/one",
+            "hello_edge/one",
+            "hello_edge/two",
+            "helX",
+            "hz_after",
+        )
+    } else {
+        (
+            "hello_edge/one",
+            "alpha_edge/one",
+            "alpha_edge/two",
+            "alpX",
+            "az_after",
+        )
+    };
+
+    let local = Tree::new();
+    local.insert_text(occupied_base, "t_loc");
+    let blocker = Arc::clone(local.root.children.get(&occupied_key).unwrap().value());
+    let remote_vacant = Arc::clone(remote.root.children.get(&vacant_key).unwrap().value());
+
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let merge_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let guard = blocker.text.write_lock.lock();
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&merge_done);
+            local.merge_tree(&remote);
+        });
+        while Arc::strong_count(&blocker) < 3 && !merge_done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        if merge_done.load(Ordering::Acquire) {
+            drop(guard);
+            handle.join().unwrap();
+            panic!("merge_tree returned without locking occupied child");
+        }
+        remote.insert_text(vacant_split, "t_split");
+        assert_ne!(
+            remote_vacant.text.as_str_consistent().chars().next(),
+            Some(vacant_key)
+        );
+        drop(guard);
+        handle.join().unwrap();
+    });
+
+    assert_edges_and_parents(&local.root);
+    for path in [occupied_base, vacant_p1, vacant_p2] {
+        assert_eq!(
+            local.match_prefix_with_counts(path).matched_char_count,
+            path.chars().count(),
+            "lost path {path} after concurrent remote split"
+        );
+    }
+    local.insert_text(vacant_after, "t_after");
+    assert_eq!(
+        local
+            .match_prefix_with_counts(vacant_after)
+            .matched_char_count,
+        vacant_after.chars().count()
+    );
+    assert_edges_and_parents(&local.root);
+    assert_eq!(
+        local.get_tenant_char_count(),
+        local.get_used_size_per_tenant()
+    );
+    for name in ["t_rem", "t_loc", "t_after"] {
+        let t = tenant(name);
+        local.remove_tenant_all(&t);
+        assert_eq!(local.tenant_char_size(&t), 0);
+    }
+    assert_eq!(local.total_char_size(), 0);
+    assert!(local.root.children.is_empty());
 }

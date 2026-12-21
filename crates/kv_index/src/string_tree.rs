@@ -2279,11 +2279,10 @@ impl Tree {
     fn merge_nodes(&self, local: &NodeRef, remote: &NodeRef) {
         // Snapshot remote children and edges before locking `local` so reciprocal merges cannot
         // deadlock or read a concurrently split remote child's truncated edge.
-        let mut kids = Vec::with_capacity(remote.children.len());
-        for e in &remote.children {
-            let c = e.value();
-            kids.push((*e.key(), c.clone(), c.text.as_str_consistent().to_string()));
-        }
+        let kids = Vec::from_iter(remote.children.iter().map(|e| {
+            let s = e.text.as_str_consistent().to_string();
+            (*e.key(), Arc::clone(&e), s)
+        }));
         for (rc, remote_child, remote_edge) in kids {
             let entry = local.children.entry(rc);
             if let Entry::Occupied(mut local_entry) = entry {
@@ -2409,7 +2408,8 @@ impl Tree {
                 }
             } else if let Entry::Vacant(vacant) = entry {
                 // No local child at this char — copy entire remote subtree
-                let cloned = Self::clone_subtree(&remote_child, Some(local));
+                let cloned =
+                    Self::clone_subtree_as(&remote_child, NodeText::new(&remote_edge), Some(local));
                 self.accumulate_tenant_counts(&cloned);
                 vacant.insert(cloned);
             }
