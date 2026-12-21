@@ -315,6 +315,24 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
         rendered.text
     );
     assert!(rendered.generation_prompt);
+    let marked_asst = [
+        json!({"role": "user", "content": "q"}),
+        json!({"role": "\u{FDD0}assistant\u{FDD1}", "content": "a"}),
+    ];
+    let plain_asst = [
+        json!({"role": "user", "content": "q"}),
+        json!({"role": "assistant", "content": "a"}),
+    ];
+    let v32 = v32_like(&ADDED);
+    let rendered_marked = v32
+        .apply_chat_template_with_encoding(&marked_asst, params(), None)
+        .expect("v32 renders marked-role assistant");
+    let rendered_plain = v32
+        .apply_chat_template_with_encoding(&plain_asst, params(), None)
+        .expect("v32 renders plain-role assistant");
+    assert_eq!(rendered_marked.text, rendered_plain.text);
+    assert!(!rendered_marked.generation_prompt);
+    assert!(!rendered_plain.generation_prompt);
     let system_alone = [json!({"role": "system", "content": "Be brief."})];
     let rendered = v4_like(&ADDED)
         .apply_chat_template_with_encoding(&system_alone, params(), None)
