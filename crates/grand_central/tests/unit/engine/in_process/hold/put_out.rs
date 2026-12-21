@@ -3529,3 +3529,260 @@ async fn an_after_prefill_decode_moving_to_another_worker_updates_and_restores_i
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     drop(wait);
 }
+
+#[tokio::test]
+async fn an_after_prefill_pair_whose_prefill_ends_before_decode_dispatch_stays_preemptible() {
+    use crate::{
+        engine::records::worker_id,
+        tracking::{PlacedPair, Stated},
+    };
+
+    let decode_only =
+        || json!({ "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_only(), true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    let first_idx = usize::from(listed.decode_id() != Some(d0));
+    let other_id = if first_idx == 0 { d1 } else { d0 };
+    let PlacedPair {
+        prefill, decode, ..
+    } = PlacedPair::by_engine(listed, Stated::nothing()).expect("pair");
+    let prefill_guard = prefill.guard(None);
+    let ahead = decode.ahead(None);
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    drop(prefill_guard);
+    drop(prefill);
+
+    // `Of::decode_again` delivers the held prefill end immediately after issue, ahead of dispatch.
+    let (moved, ahead) = decode.decode_again(ahead, |side, _, _| {
+        side.decode_again(&sides.request(true)).ok()
+    });
+    let moved = moved.expect("decode issued");
+    assert_eq!(worker_id(moved.worker().as_ref()), other_id);
+    assert_eq!(
+        engine.listings.kept(),
+        1,
+        "issue-time decode_owed keeps listing when prefill ends before decode dispatch"
+    );
+    assert_eq!(list_standing(engine), 1);
+
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("moved decode worker is full");
+    };
+    assert_eq!(counted_out(engine), Some(1));
+    assert!(put_out(&wait).is_some());
+
+    drop((ahead, moved, decode));
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..high
+        })
+        .expect("waiting ticket gets its turn after unsent decode drops");
+    assert_eq!(placed.decode_id(), Some(other_id));
+    drop((placed, wait));
+}
+
+#[tokio::test]
+async fn an_after_prefill_decode_dispatched_at_fallback_index_updates_its_listing() {
+    use crate::engine::records::worker_id;
+
+    let decode_two =
+        json!({ "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+
+    let engine = engine_of_pairs_with_limits(decode_two, true);
+    let sides = Sides::two();
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let (listed, wait) = engine.preemptible(|| engine.place(&sides.request(true)));
+    let (mut listed, wait) = (listed.expect("room"), wait.expect("listed"));
+    listed.sent(Side::Prefill);
+
+    let passed = std::cell::Cell::new(None);
+    let skip_first = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        match passed.get() {
+            None => {
+                passed.set(Some(id));
+                false
+            }
+            Some(first) => id != first,
+        }
+    };
+    let fallback = PlaceRequest {
+        admits: Some(&skip_first),
+        ..sides.request(true)
+    };
+    assert_eq!(listed.decode_again(&fallback), Ok(()));
+    let passed_id = passed.get().expect("walk rejected targets[0]");
+    let first_target = listed
+        .lease_mut()
+        .expect("leased")
+        .decision()
+        .pick()
+        .expect("pick")
+        .targets
+        .first()
+        .expect("first target")
+        .pair
+        .expect("pair")
+        .decode_id;
+    assert_eq!(
+        first_target, passed_id,
+        "decode_listed counted targets[0] before walk fell back to index 1"
+    );
+    let taken_id = listed.decode_id().expect("fallback decode");
+    assert_ne!(taken_id, passed_id, "walk took target_index 1");
+
+    listed.sent(Side::Decode);
+    let passed_idx = usize::from(passed_id != d0);
+    sides.published[1].workers()[passed_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let fill = engine
+        .place(&sides.request(true))
+        .expect("second slot fills fallback decode worker");
+    assert_eq!(fill.decode_id(), Some(taken_id));
+    let prefill_end = ended_ok(Side::Prefill, listed.id());
+    listed.ended(Side::Prefill, prefill_end);
+    assert_eq!(engine.listings.kept(), 1, "fallback decode stays listed");
+
+    let high = PlaceRequest {
+        priority: -5,
+        ..sides.request(true)
+    };
+    let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+        panic!("fallback decode worker is full");
+    };
+    assert_eq!(
+        counted_out(engine),
+        Some(1),
+        "arrival blocked on index-1 decode worker evicts the pair"
+    );
+    assert!(put_out(&wait).is_some());
+    drop(listed);
+    assert_eq!(engine.listings.kept(), 0);
+    assert_eq!(list_standing(engine), 0);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..high
+        })
+        .expect("its turn came on the fallback decode worker");
+    assert_eq!(placed.decode_id(), Some(taken_id));
+    drop((fill, placed, wait));
+}
+
+#[test]
+fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
+    use crate::engine::records::worker_id;
+
+    let load_limits = json!({
+        "decode": [{
+            "limit": 100,
+            "metrics": [{ "name": "sent.tokens" }],
+            "reopen_at_percent": 50,
+        }],
+    });
+    let engine = engine_of_pairs_with_limits(load_limits, true);
+    let sides = Sides::two();
+    let ids = [1_u32; 105];
+    let sized = |tokens: usize| Prompt {
+        tokens: Some(&ids[..tokens]),
+        ..Prompt::NONE
+    };
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+
+    let (listed, wait) = engine.preemptible(|| {
+        let ask = PlaceRequest {
+            prompt: sized(90),
+            ..sides.request(true)
+        };
+        engine.place(&ask)
+    });
+    let (mut listed, wait) = (listed.expect("room on worker A"), wait.expect("listed"));
+    let first_idx = usize::from(listed.decode_id() != Some(d0));
+    let other_idx = 1 - first_idx;
+    let other_id = if other_idx == 0 { d0 } else { d1 };
+    listed.sent(Side::Prefill);
+
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let mut fill = engine
+        .place(&PlaceRequest {
+            prompt: sized(10),
+            ..sides.request(true)
+        })
+        .expect("room on worker B for initial booking");
+    assert_eq!(fill.decode_id(), Some(other_id));
+    fill.sent(Side::Prefill);
+    assert_eq!(
+        fill.decode_again(&PlaceRequest {
+            prompt: sized(105),
+            ..sides.request(true)
+        }),
+        Ok(())
+    );
+    fill.sent(Side::Decode);
+    engine.sweep(Instant::now());
+
+    let room = engine
+        .in_force()
+        .spec
+        .engine()
+        .admitted()
+        .expect("admitted")
+        .load_limits(0, MODEL)
+        .expect("load limits");
+    assert_eq!(
+        room.put_out(-5, None),
+        None,
+        "booking on unavailable worker A cannot reopen B"
+    );
+
+    let stop = AtomicBool::new(false);
+    let evicted = AtomicBool::new(false);
+    let reject = |_: &dyn Worker| false;
+    let failed = PlaceRequest {
+        admits: Some(&reject),
+        prompt: sized(20),
+        ..sides.request(true)
+    };
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                if room.put_out(-5, None).is_some() {
+                    evicted.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+        for _ in 0..20_000 {
+            if evicted.load(Ordering::Relaxed) {
+                break;
+            }
+            assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().expect("reader thread");
+    });
+
+    assert!(
+        !evicted.load(Ordering::Relaxed),
+        "arrival must not evict moved 20-token decode on B using worker A's 90-token credit"
+    );
+    assert!(put_out(&wait).is_none());
+    drop((fill, listed, wait));
+}

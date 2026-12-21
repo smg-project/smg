@@ -671,15 +671,13 @@ impl InProcess {
         wait
     }
 
-    fn count_decode(&self, lease: u64, target: &Target, tokens: Option<(u32, u32)>) {
+    fn count_decode(&self, lease: u64, target: &Target, tokens: Option<u32>) {
         self.listings.edit(lease, |item| {
             item.decode_owed = true;
             let Some(tokens) = tokens else { return };
-            if let Some(admitted) = self.in_force().spec.engine().admitted() {
-                admitted.set_decode_on(&item.room, &item.listed, target);
-            }
-            item.room
-                .sent_listed(&item.listed, Side::Decode, Some(tokens));
+            let rooms = self.in_force();
+            let admitted = rooms.spec.engine().admitted().map(Arc::as_ref);
+            item.listed.set_decode(admitted, &item.room, target, tokens);
         });
     }
 
@@ -687,7 +685,7 @@ impl InProcess {
         if let Some(issued) = answer.lease {
             if let Some(target) = answer.decision.pick().and_then(|pick| pick.targets.first()) {
                 let tokens = lease_events::stages_hear(&answer.decision, Side::Decode)
-                    .then(|| (issued.lease.prompt_size(), 0));
+                    .then(|| issued.lease.prompt_size());
                 self.count_decode(issued.lease.id.0, target, tokens);
             }
         }
@@ -760,11 +758,13 @@ impl InProcess {
         if let Said::Dispatched(dispatch, _) = said {
             let side = dispatch.side;
             if side == Side::Decode {
+                // `decode_listed` counted `targets[0]` at issue; a send at a later index, or of a
+                // decode no call issued, counts here.
                 let at_issue = lease_events::stages_hear(held.decision, side)
                     && !held.decode.chosen
                     && dispatch.target_index == 0;
                 let tokens = (!at_issue)
-                    .then(|| lease_events::held_at_send(held, side, dispatch.target_index));
+                    .then(|| lease_events::held_at_send(held, side, dispatch.target_index).0);
                 self.count_decode(lease, held.target, tokens);
             } else {
                 self.listings.counted(lease, side, || {
