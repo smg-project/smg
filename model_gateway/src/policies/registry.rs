@@ -797,6 +797,11 @@ impl PolicyRegistry {
         self.controller.get()?.get()
     }
 
+    #[inline]
+    pub(crate) fn dispatch_shed(&self, workers: &WorkerRegistry) -> bool {
+        self.controller.get().is_none() && workers.overload_shed_enabled()
+    }
+
     pub(crate) fn controller_answer_wait(&self) -> Duration {
         self.controller_answer_wait
     }
@@ -833,16 +838,15 @@ impl PolicyRegistry {
             warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
             false
         });
-        if !overload_on {
-            if let Some(under) = self.controller() {
-                under.state_overload_switch(false);
-            }
+        // Lower vetoes before writing the shed word and raise them after so readers never pair a
+        // new shed word with vetoes the old document suppressed.
+        let under = self.controller();
+        if let Some(under) = under.as_deref().filter(|_| !overload_on) {
+            under.state_overload_switch(false);
         }
         workers.set_overload_shed(shed);
-        if overload_on {
-            if let Some(under) = self.controller() {
-                under.state_overload_switch(true);
-            }
+        if let Some(under) = under.as_deref().filter(|_| overload_on) {
+            under.state_overload_switch(true);
         }
         // The retirement comes last: it can wait for a store's timer and walks each tree it
         // empties, while requests read the answers stored above.

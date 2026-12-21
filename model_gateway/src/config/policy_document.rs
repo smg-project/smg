@@ -296,7 +296,7 @@ impl RouterConfig {
             .filter(|(_, binding)| binding.overload.is_some())
             .map(|(at, _)| format!("bindings[{at}].overload.enabled"))
             .collect();
-        if !switches.is_empty() {
+        if self.grand_central_address.is_none() && !switches.is_empty() {
             warnings.push(format!("The gateway ignores {}", switches.join(", ")));
         }
         for (path, role) in spec.overload_without_load_limits(document) {

@@ -9,7 +9,7 @@ use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
-            AtomicBool, AtomicU32, AtomicU64,
+            AtomicBool, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
         Arc,
@@ -266,7 +266,7 @@ pub struct Objects<G> {
     model_aliases: HashMap<String, String>,
     overload_defaults: Option<OverloadThresholds>,
     defaults_on: AtomicBool,
-    follows_overload: AtomicBool,
+    follows_overload: AtomicU8,
     #[cfg(feature = "in-process")]
     numbers_wires: bool,
     turn: Mutex<()>,
@@ -341,7 +341,7 @@ impl<G: Generation> Objects<G> {
             model_aliases: HashMap::new(),
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
-            follows_overload: AtomicBool::new(false),
+            follows_overload: AtomicU8::new(FOLLOW_OFF),
             #[cfg(feature = "in-process")]
             numbers_wires: false,
             turn: Mutex::new(()),
@@ -358,12 +358,46 @@ impl<G: Generation> Objects<G> {
 
     pub(crate) fn follow_overload(&self) {
         if self.overload_defaults.is_none() {
-            self.follows_overload.store(true, Release);
+            self.follows_overload.store(FOLLOW_LIVE, Release);
         }
     }
 
+    fn switch_follow(&self, from: u8, to: u8) -> bool {
+        self.overload_defaults.is_none()
+            && self
+                .follows_overload
+                .compare_exchange(from, to, AcqRel, Acquire)
+                .is_ok()
+    }
+
+    #[cfg_attr(not(any(test, feature = "follower")), expect(dead_code))]
+    pub(crate) fn pause_followed_overload(&self) {
+        let _turn = self.turn.lock();
+        if self.switch_follow(FOLLOW_LIVE, FOLLOW_PAUSED) {
+            self.registry.clear_all_overload_flags();
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn resume_followed_overload(&self, store: &MemoryStore) {
+        let _turn = self.turn.lock();
+        self.resume_followed_overload_locked(store);
+    }
+
+    pub(super) fn mark_followed_live(&self) -> bool {
+        self.switch_follow(FOLLOW_PAUSED, FOLLOW_LIVE)
+    }
+
+    pub(super) fn resume_followed_overload_locked(&self, store: &MemoryStore) -> bool {
+        let resumed = self.mark_followed_live();
+        if resumed {
+            self.reconcile_followed_overload(store, true);
+        }
+        resumed
+    }
+
     pub(super) fn follows_published_overload(&self) -> bool {
-        self.overload_defaults.is_none() && self.follows_overload.load(Acquire)
+        self.overload_defaults.is_none() && self.follows_overload.load(Acquire) == FOLLOW_LIVE
     }
 
     pub(super) fn overload_from_row(&self, overload: Overload, published: bool) -> bool {
@@ -503,8 +537,8 @@ impl<G: Generation> Objects<G> {
             return 0;
         }
         let Some(defaults) = self.overload_defaults else {
-            if self.follows_overload.load(Acquire) {
-                self.reconcile_followed_overload(store);
+            if self.follows_overload.load(Acquire) == FOLLOW_LIVE {
+                self.reconcile_followed_overload(store, false);
             }
             return 0;
         };
@@ -531,17 +565,17 @@ impl<G: Generation> Objects<G> {
         laid
     }
 
-    fn reconcile_followed_overload(&self, store: &MemoryStore) {
-        let rows: Vec<WorkerId> = {
-            let held = self.held.read();
-            held.objects
-                .iter()
-                .filter(|(_, (_, laid))| !has_own_overload(laid.remainder.overload))
-                .map(|(&row, _)| row)
-                .collect()
-        };
+    pub(super) fn reconcile_followed_overload(&self, store: &MemoryStore, all: bool) {
+        let rows: Vec<WorkerId> = self
+            .held
+            .read()
+            .objects
+            .iter()
+            .filter(|(_, (_, laid))| all || !has_own_overload(laid.remainder.overload))
+            .map(|(&row, _)| row)
+            .collect();
         for row in rows {
-            self.copy_overload(store, row);
+            self.copy_status(store, row);
         }
     }
 
@@ -598,21 +632,12 @@ impl<G: Generation> Objects<G> {
 
     /// The row and revision `object` was built from; `None` unless it is held under `id`.
     pub fn standing_of(&self, id: &ObjectId, object: &Arc<dyn Worker>) -> Option<RowRevision> {
-        self.standing_overload(id, object)
-            .map(|(standing, _)| standing)
-    }
-
-    pub(super) fn standing_overload(
-        &self,
-        id: &ObjectId,
-        object: &Arc<dyn Worker>,
-    ) -> Option<(RowRevision, Overload)> {
         self.held
             .read()
             .rows
             .get(id)
             .filter(|laid| Arc::ptr_eq(&laid.object, object))
-            .map(|laid| (laid.remainder.standing, laid.remainder.overload))
+            .map(|laid| laid.remainder.standing)
     }
 
     #[cfg(feature = "controller")]
@@ -967,13 +992,14 @@ impl<G: Generation> Objects<G> {
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
         let mut handed = false;
+        let mut stood = None;
         if let Some(other) = self.standing(&id).filter(others) {
             if old == OldLife::Ends {
                 self.end(other.row);
                 id = self.registry.reserve_id_for_url(&row.facts.key);
             } else {
                 handed = true;
-                let stood = {
+                stood = {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
                     held.tell_a_list_left(other.row, &object, &row.facts);
@@ -1034,8 +1060,10 @@ impl<G: Generation> Objects<G> {
         };
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
+        let mut carried = false;
         if let Some(old) = standing
             .as_ref()
+            .or(stood.as_ref())
             .filter(|old| self.carries_overload(&old.object, &object, row))
         {
             let previous = &old.object;
@@ -1044,12 +1072,20 @@ impl<G: Generation> Objects<G> {
                 if Arc::ptr_eq(worker, previous) && worker.is_overloaded() {
                     if let Some(state) = object.runtime_state() {
                         state.set_overloaded(true);
+                        carried = true;
                     }
                 }
                 ((), None)
             };
             self.registry
                 .apply_if_revision(&id, previous.revision(), carry);
+        }
+        if !carried
+            && object.status() == ObjectStatus::Ready
+            && self.follows_published_overload()
+            && self.overload_from_row(row.facts.overload, row.overloaded)
+        {
+            object.set_status(ObjectStatus::Pending);
         }
         #[cfg(feature = "in-process")]
         let _staged = self.enter_staged(
@@ -1093,6 +1129,7 @@ impl<G: Generation> Objects<G> {
         self.held.write().replace(row.id, Some((id, laid)));
     }
 
+    #[cfg_attr(not(feature = "controller"), expect(unused_variables))]
     fn carries_overload(
         &self,
         old: &Arc<dyn Worker>,
@@ -1103,16 +1140,15 @@ impl<G: Generation> Objects<G> {
             return self.overload_from_row(row.facts.overload, row.overloaded);
         }
         #[cfg(feature = "controller")]
-        {
-            self.judges_overload(object.as_ref()) && same_thresholds(old, object)
-        }
+        return self.judges_overload(object.as_ref()) && same_thresholds(old, object);
         #[cfg(not(feature = "controller"))]
-        {
-            let _ = (old, object);
-            false
-        }
+        false
     }
 }
+
+const FOLLOW_OFF: u8 = 0;
+const FOLLOW_PAUSED: u8 = 1;
+const FOLLOW_LIVE: u8 = 2;
 
 fn has_own_overload(overload: Overload) -> bool {
     overload.waiting_requests.is_some() || overload.kv_usage_permille.is_some()

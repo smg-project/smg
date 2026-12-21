@@ -476,6 +476,10 @@ fn disaggregated((prefill, decode, runtime_type): AdmittedPdPair) -> WorkerSelec
 }
 
 impl WorkerSelectionStage {
+    pub(crate) fn dispatch_shed(&self) -> bool {
+        self.policy_registry.dispatch_shed(&self.worker_registry)
+    }
+
     /// Not a `PipelineStage` impl: that trait boxes the future of every call, one allocation per
     /// request.
     pub(crate) async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {

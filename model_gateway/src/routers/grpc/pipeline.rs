@@ -423,7 +423,7 @@ impl RequestPipeline {
             acquire_clients(
                 workers,
                 &ctx.input.model_id,
-                self.worker_registry.overload_shed_enabled(),
+                stages.worker_selection.dispatch_shed(),
             )
             .await
         )?);
@@ -469,7 +469,7 @@ impl RequestPipeline {
                 acquire_clients(
                     workers,
                     &dctx.model_id,
-                    self.worker_registry.overload_shed_enabled(),
+                    self.stages.worker_selection.dispatch_shed(),
                 )
                 .await?,
             );

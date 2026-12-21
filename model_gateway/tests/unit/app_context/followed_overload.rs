@@ -227,8 +227,6 @@ async fn a_gateway_deciding_alone_steers_around_and_sheds_controller_published_o
             );
             assert_eq!(worker_overloaded(&app, &url_b), all_overloaded);
 
-            stop.send(()).expect("controller serves");
-            until("session ended", || !link(&app).stands()).await;
             let router = front_door(&app, app.router_config.max_payload_size).await;
 
             if all_overloaded {
@@ -240,7 +238,12 @@ async fn a_gateway_deciding_alone_steers_around_and_sheds_controller_published_o
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(body))
                     .expect("a request");
-                let response = router.clone().oneshot(request).await.expect("an answer");
+                let response = placement::controller_answers_within(
+                    Duration::ZERO,
+                    router.clone().oneshot(request),
+                )
+                .await
+                .expect("an answer");
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
                 let payload = response
                     .into_body()
@@ -258,7 +261,11 @@ async fn a_gateway_deciding_alone_steers_around_and_sheds_controller_published_o
             } else {
                 for _ in 0..4 {
                     assert_eq!(
-                        generate_at_the_front_door(&router, None).await,
+                        placement::controller_answers_within(
+                            Duration::ZERO,
+                            generate_at_the_front_door(&router, None),
+                        )
+                        .await,
                         StatusCode::OK
                     );
                 }
@@ -266,11 +273,9 @@ async fn a_gateway_deciding_alone_steers_around_and_sheds_controller_published_o
                     (sent_a.load(Ordering::SeqCst), sent_b.load(Ordering::SeqCst)),
                     (0, 4)
                 );
-                assert_eq!(
-                    placed_without_controller(&app, &["reason=\"no-session\""]),
-                    4
-                );
+                assert_eq!(placed_without_controller(&app, &["reason=\"late\""]), 4);
             }
+            stop.send(()).expect("controller serves");
         };
         let (served, ()) = tokio::join!(served, gateway);
         served.expect("controller stops clean");
@@ -330,14 +335,15 @@ async fn a_pushed_overload_switch_gates_followed_default_overload_during_fallbac
         assert!(worker_overloaded(&app, &url_a));
         assert!(worker_overloaded(&app, &url_b));
 
-        stop.send(()).expect("controller serves");
-        until("session ended", || !link(&app).stands()).await;
         let router = front_door(&app, app.router_config.max_payload_size).await;
+        let local_generate = || {
+            placement::controller_answers_within(
+                Duration::ZERO,
+                generate_at_the_front_door(&router, None),
+            )
+        };
 
-        assert_eq!(
-            generate_at_the_front_door(&router, None).await,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_eq!(local_generate().await, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             (sent_a.load(Ordering::SeqCst), sent_b.load(Ordering::SeqCst)),
             (0, 0)
@@ -367,10 +373,7 @@ async fn a_pushed_overload_switch_gates_followed_default_overload_during_fallbac
             worker_overloaded(&app, &url_b),
             "own-threshold worker stays overloaded"
         );
-        assert_eq!(
-            generate_at_the_front_door(&router, None).await,
-            StatusCode::OK
-        );
+        assert_eq!(local_generate().await, StatusCode::OK);
         assert_eq!(
             (sent_a.load(Ordering::SeqCst), sent_b.load(Ordering::SeqCst)),
             (1, 0)
@@ -382,14 +385,168 @@ async fn a_pushed_overload_switch_gates_followed_default_overload_during_fallbac
             "default-judged worker restored"
         );
         assert!(worker_overloaded(&app, &url_b));
-        assert_eq!(
-            generate_at_the_front_door(&router, None).await,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_eq!(local_generate().await, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             (sent_a.load(Ordering::SeqCst), sent_b.load(Ordering::SeqCst)),
             (1, 0)
         );
+        stop.send(()).expect("controller serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("controller stops clean");
+}
+
+#[tokio::test]
+async fn a_controller_pick_admitted_by_load_limits_is_not_shed_at_dispatch() {
+    const LIMIT_SPEC: &str = "\
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+admissions:
+  wide:
+    load_limits:
+      single:
+        - limit: 32
+          metrics: [{ name: load.queued }]
+bindings:
+  - match: { model: \"*\" }
+    profile: default
+    admission: wide
+    overload: { shed_when_all_vetoed: true }
+";
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), LIMIT_SPEC).expect("spec written");
+    let mut controller = Controller::bind(fast_poll_controller())
+        .await
+        .expect("controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("controller takes spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway address");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let wait = Arc::new(AtomicU32::new(16));
+        let (url, sent) = load_reporting_worker(Arc::clone(&wait)).await;
+        tell_with_overload(&store, &holder, &url, Overload::default());
+
+        let app = gateway_with_workers(address, &[&url]).await;
+        until("pushed spec applied", || {
+            app.worker_registry.overload_shed_enabled()
+        })
+        .await;
+        until("controller published default-threshold overload", || {
+            controller_row_overloaded(&store, &holder, &url)
+        })
+        .await;
+        sync_watch(&store, &holder, &app, &url, "limit-sync").await;
+        assert!(worker_overloaded(&app, &url));
+
+        let router = front_door(&app, app.router_config.max_payload_size).await;
+        let status =
+            placement::controller_answers_within(WITHIN, generate_at_the_front_door(&router, None))
+                .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "controller admitted worker under load.queued <= 32; dispatch must not shed on raw flag"
+        );
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert!(
+            !app.policy_registry.dispatch_shed(&app.worker_registry),
+            "routes under a controller skip the raw-flag dispatch recheck (HTTP and gRPC)"
+        );
+
+        stop.send(()).expect("controller serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("controller stops clean");
+}
+
+#[tokio::test]
+async fn session_loss_clears_followed_overload_so_an_outage_does_not_shed_idle_workers() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), HAS_CAPACITY_SHED_SPEC).expect("spec written");
+    let mut controller = Controller::bind(fast_poll_controller())
+        .await
+        .expect("controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("controller takes spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway address");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let wait = Arc::new(AtomicU32::new(16));
+        let (url, sent) = load_reporting_worker(Arc::clone(&wait)).await;
+        tell_with_overload(&store, &holder, &url, Overload::default());
+
+        let app = gateway_with_workers(address, &[&url]).await;
+        let expected_digest = store.with_snapshot(|world| world.spec().digest());
+        until("pushed spec applied", || {
+            app.policy_registry
+                .engine()
+                .expect("engine")
+                .spec()
+                .digest()
+                == expected_digest
+        })
+        .await;
+        until("controller published overload", || {
+            controller_row_overloaded(&store, &holder, &url)
+        })
+        .await;
+        sync_watch(&store, &holder, &app, &url, "outage-sync").await;
+        assert!(worker_overloaded(&app, &url));
+
+        stop.send(()).expect("controller serves");
+        until("session ended", || !link(&app).stands()).await;
+        let cleared = tokio::time::timeout(Duration::from_secs(2), async {
+            while worker_overloaded(&app, &url) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            cleared.is_ok(),
+            "followed overload flag stayed set after session ended"
+        );
+        assert_eq!(app.worker_registry.overloaded_worker_count(MODEL), 0);
+
+        let router = front_door(&app, app.router_config.max_payload_size).await;
+        assert_eq!(
+            generate_at_the_front_door(&router, None).await,
+            StatusCode::OK
+        );
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("controller stops clean");

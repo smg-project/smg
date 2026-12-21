@@ -125,15 +125,15 @@ Set the limits in the policy instead.
 
 With protection off or both thresholds unset, the generated spec omits the limits and writes `overload.enabled: false` on each binding.
 This keeps a standalone controller's default thresholds off.
-The gateway ignores that switch in supplied overload blocks, even where it defaults to true.
-One startup warning names all such switches.
+A standalone gateway ignores that switch in supplied overload blocks, even where it defaults to true, and names all such switches in one startup warning.
+Under a controller, the gateway honors that switch for default-judged followed workers.
 
 The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
 The warning names the role and binding, or the profile for an implicit binding.
 A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
 Turning protection off without requesting refusal suppresses the missing-limit warning.
 
-Under Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
+Under standalone Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0; under a controller, followed worker vetoes count in `smg_workers_overloaded` and filter EPD `/readiness` when shedding is enabled.
 Watch `smg_policy_admission_load_limit_use_ratio` and `smg_policy_admission_load_limit_workers`.
 
 The command line refuses a replaced flag once you type it, even at its default value.

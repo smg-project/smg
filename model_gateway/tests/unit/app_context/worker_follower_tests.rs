@@ -1423,12 +1423,15 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
         };
         let router = Router::new(&app).await.expect("the HTTP router");
 
+        let local_generate =
+            || placement::controller_answers_within(Duration::ZERO, generate(&router));
+
         until("the first spec's two words", || {
             words(&app) == (false, PdPairingMode::Lenient)
         })
         .await;
         over();
-        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(local_generate().await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 1);
         assert!(pairs(&app));
 
@@ -1439,7 +1442,7 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
         })
         .await;
         over();
-        assert_eq!(generate(&router).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(local_generate().await, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(sent.load(Ordering::SeqCst), 1);
         assert!(!pairs(&app));
 
@@ -1450,7 +1453,7 @@ async fn a_pushed_spec_turns_the_shed_word_and_the_pairing_a_start_read() {
         })
         .await;
         over();
-        assert_eq!(generate(&router).await, StatusCode::OK);
+        assert_eq!(local_generate().await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 2);
         assert!(pairs(&app));
 

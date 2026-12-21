@@ -359,16 +359,21 @@ impl<G: Generation> Objects<G> {
         };
         let copy_overload = self.follows_published_overload();
         let write = |object: &Arc<dyn Worker>| {
-            let next = self
-                .standing_overload(&id, object)
-                .and_then(|(standing, overload)| {
-                    let (told, veto) = store.told_health(standing.row, standing.revision)?;
-                    if copy_overload {
-                        let overloaded = self.overload_from_row(overload, veto);
-                        self.registry.set_worker_overloaded(object, overloaded);
-                    }
-                    Some(status(told))
-                });
+            let row = self
+                .held
+                .read()
+                .rows
+                .get(&id)
+                .filter(|laid| Arc::ptr_eq(&laid.object, object))
+                .map(|laid| (laid.remainder.standing, laid.remainder.overload));
+            let next = row.and_then(|(standing, overload)| {
+                let (told, veto) = store.told_health(standing.row, standing.revision)?;
+                if copy_overload {
+                    let overloaded = self.overload_from_row(overload, veto);
+                    self.registry.set_worker_overloaded(object, overloaded);
+                }
+                Some(status(told))
+            });
             ((), next)
         };
         let revision = object.revision();
@@ -379,26 +384,6 @@ impl<G: Generation> Objects<G> {
         {
             self.date_status(&id, revision, dating);
         }
-    }
-
-    pub(super) fn copy_overload(&self, store: &MemoryStore, row: WorkerId) {
-        let Some(id) = self.object(row) else {
-            return;
-        };
-        let Some(object) = self.registry.get(&id) else {
-            return;
-        };
-        let write = |object: &Arc<dyn Worker>| {
-            if let Some((standing, overload)) = self.standing_overload(&id, object) {
-                if let Some((_, veto)) = store.told_health(standing.row, standing.revision) {
-                    let overloaded = self.overload_from_row(overload, veto);
-                    self.registry.set_worker_overloaded(object, overloaded);
-                }
-            }
-            ((), None)
-        };
-        self.registry
-            .apply_if_revision(&id, object.revision(), write);
     }
 
     /// A status written on the entry's object would publish its worker's series, so the entry takes

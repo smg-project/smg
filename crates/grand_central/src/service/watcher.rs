@@ -174,6 +174,10 @@ impl<G: Generation> Watcher<G> {
         }
     }
 
+    pub(crate) fn pause_overload(&self) {
+        self.objects.pause_followed_overload();
+    }
+
     /// The store the watcher writes.
     #[must_use]
     pub fn store(&self) -> &Arc<MemoryStore> {
@@ -309,6 +313,7 @@ impl<G: Generation> Watcher<G> {
                     return Err(WatchPositionLost::Order);
                 }
                 let wrote = if matches!(event, Event::Needs(_)) {
+                    self.objects.resume_followed_overload(&self.store);
                     Wrote::Nothing
                 } else {
                     let (epoch, change, row) =

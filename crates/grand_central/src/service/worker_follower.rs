@@ -537,6 +537,7 @@ async fn run<G: Generation>(
                 let standing = engine.map(|engine| standing(engine, link.session_end()));
                 let (after, told) = (&after_event, &progress);
                 let ended = kept(&link, &mut watcher, after, told, &mut waits, &mut followed).await;
+                watcher.pause_overload();
                 waits.ended(welcomed, Instant::now());
                 if let Some(standing) = standing {
                     let _ = standing.await;

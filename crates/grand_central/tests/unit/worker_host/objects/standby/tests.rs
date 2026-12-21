@@ -1735,7 +1735,7 @@ fn a_watch_propagates_published_overload_and_keeps_a_controller_standbys_objects
     assert!(next_b.is_overloaded(), "relabel carries published overload");
     assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
 
-    let mut replaced_b = WorkerRow {
+    let replaced_b = WorkerRow {
         id: crate::store::identity(B, 2),
         facts: WorkerFacts {
             key: B.to_owned(),
@@ -1754,11 +1754,99 @@ fn a_watch_propagates_published_overload_and_keeps_a_controller_standbys_objects
         old: b,
         new: next_id,
     };
-    replaced_b.overloaded = false;
     assert!(hand(&watcher, 1, replace, Some(replaced_b)));
     assert!(!objects
         .object_of(next_id)
         .expect("replaced B")
         .is_overloaded());
     assert_eq!(objects.registry().overloaded_worker_count("m"), 0);
+}
+
+#[test]
+fn a_resnapshot_keeps_a_newly_discovered_overloaded_worker_pending_until_its_veto_lands() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    cut.rows[0].status = WorkerStatus::Ready;
+    cut.rows[0].overloaded = true;
+    let id = cut.rows[0].id;
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    objects.follow_overload();
+    assert!(store.watch_handed(cut.clone(), Vec::new()));
+    objects.reconcile(&cut.rows, Vec::new(), OldLife::HandsOn);
+    let mid = objects.object_of(id).expect("registered object");
+    assert!(
+        !mid.is_available(),
+        "new overloaded worker must not be Ready and unvetoed before copy_status_dated"
+    );
+    assert_eq!(mid.status(), ObjectStatus::Pending);
+
+    objects.copy_status_dated(store, id, Since::anew);
+    assert_eq!(mid.status(), ObjectStatus::Ready);
+    assert!(mid.is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    let mut replaced = cut;
+    replaced.at.seq += 1;
+    replaced.epoch += 1;
+    replaced.rows[0].id = crate::store::identity(A, 2);
+    replaced.rows[0].facts.incarnation = 2;
+    let new_id = replaced.rows[0].id;
+    assert!(objects.watch_from(store, replaced));
+    let next = objects.object_of(new_id).expect("replaced object");
+    assert_eq!(next.status(), ObjectStatus::Ready);
+    assert!(next.is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+}
+
+#[test]
+fn pausing_followed_overload_clears_vetoes_and_a_resumed_event_restores_all_rows() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    leader.upsert(WorkerFacts {
+        key: B.to_owned(),
+        engine: B.to_owned(),
+        ..facts(1, "gold")
+    });
+    let mut cut = leader.objects.checkpoint(&leader.store);
+    for row in &mut cut.rows {
+        row.status = WorkerStatus::Ready;
+        row.overloaded = row.facts.key == A;
+    }
+    let a = cut.rows.iter().find(|r| r.facts.key == A).expect("A").id;
+    let b = cut.rows.iter().find(|r| r.facts.key == B).expect("B").id;
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    assert!(objects.watch_from(store, cut));
+    assert!(objects.object_of(a).expect("A").is_overloaded());
+    assert!(!objects.object_of(b).expect("B").is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+    objects.pause_followed_overload();
+    assert!(!objects.object_of(a).expect("A").is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 0);
+
+    assert_eq!(objects.state_overload_switch(store, false, &|| false), 0);
+    assert_eq!(objects.state_overload_switch(store, true, &|| false), 0);
+    assert!(
+        !objects.object_of(a).expect("A").is_overloaded(),
+        "switch toggles while paused must not restore stale vetoes"
+    );
+
+    let touch_b = MembershipChange::StatusChanged {
+        id: b,
+        from: WorkerStatus::Ready,
+        to: WorkerStatus::Ready,
+        overloaded: false,
+    };
+    assert!(hand(&watcher, 1, touch_b, None));
+    assert!(
+        objects.object_of(a).expect("A").is_overloaded(),
+        "first resumed tail event restores stored overload on all rows"
+    );
+    assert!(!objects.object_of(b).expect("B").is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
 }
