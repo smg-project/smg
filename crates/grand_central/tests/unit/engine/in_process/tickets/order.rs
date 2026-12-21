@@ -1360,6 +1360,7 @@ fn woken_without_refresh_preserves_deferred_orders_and_cap_overflow_for_wake_def
         };
         let low = BandTerms {
             queue_size: 512,
+            limit_percent: high.limit_percent,
             ..entry((-100, -100))
         };
         AgedRoom(Pool {
