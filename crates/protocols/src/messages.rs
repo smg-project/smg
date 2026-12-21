@@ -1056,17 +1056,6 @@ impl<'de> Deserialize<'de> for TextBlock {
             }
 
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<TextBlock, A::Error> {
-                struct FittedCitations;
-                impl<'de> de::DeserializeSeed<'de> for FittedCitations {
-                    type Value = Option<Vec<Citation>>;
-                    fn deserialize<D: Deserializer<'de>>(
-                        self,
-                        d: D,
-                    ) -> Result<Self::Value, D::Error> {
-                        crate::kind_read::fitted(d)
-                    }
-                }
-
                 let mut seen = 0u8;
                 let mut text = None;
                 let mut cache_control = None;
@@ -1093,7 +1082,7 @@ impl<'de> Deserialize<'de> for TextBlock {
                             }
                             seen |= 2;
                             citations = if crate::kind_read::is_direct() {
-                                map.next_value_seed(FittedCitations)?
+                                map.next_value_seed(crate::kind_read::Fitted(PhantomData))?
                             } else {
                                 map.next_value()?
                             };

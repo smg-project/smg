@@ -72,7 +72,7 @@ pub(crate) fn list<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de>>(
     if DIRECT.get() {
         deserializer.deserialize_seq(List::<T, Outer>(PhantomData))
     } else {
-        Vec::<T>::deserialize(deserializer)
+        Vec::deserialize(deserializer)
     }
 }
 
@@ -82,7 +82,7 @@ pub(crate) fn list_nested<'de, T: ByKind + Deserialize<'de>, D: Deserializer<'de
     if DIRECT.get() {
         deserializer.deserialize_seq(List::<T, Nested>(PhantomData))
     } else {
-        Vec::<T>::deserialize(deserializer)
+        Vec::deserialize(deserializer)
     }
 }
 
@@ -216,12 +216,19 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P
 
 struct Item<'a, 'de, T, P = Outer>(&'a mut Before<'de>, PhantomData<(T, P)>);
 
+const MAX_RETAINED_SCRATCH_BYTES: usize = 4096;
+
 impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> DeserializeSeed<'de> for Item<'_, 'de, T, P> {
     type Value = T;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
         self.0.clear();
-        deserializer.deserialize_newtype_struct(T::KEY, self)
+        let out =
+            deserializer.deserialize_newtype_struct(T::KEY, Item::<T, P>(self.0, PhantomData));
+        if self.0.capacity() * size_of::<Entry<'de>>() > MAX_RETAINED_SCRATCH_BYTES {
+            *self.0 = Vec::new();
+        }
+        out
     }
 }
 
@@ -271,13 +278,11 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for Item<'_, 
                             slots[n] = entry;
                         } else {
                             if n == slots.len() {
-                                if let Some(hint) = map.size_hint() {
-                                    let want = cautious_capacity::<Entry<'de>>(Some(
-                                        hint.saturating_add(slots.len()),
-                                    ));
-                                    if self.0.capacity() < want {
-                                        self.0.reserve_exact(want);
-                                    }
+                                let want = cautious_capacity::<Entry<'de>>(
+                                    map.size_hint().map(|h| h.saturating_add(slots.len())),
+                                );
+                                if self.0.capacity() < want {
+                                    self.0.reserve_exact(want);
                                 }
                                 self.0.extend(slots.iter_mut().map(Option::take));
                             }
@@ -634,9 +639,10 @@ impl<'de, E: de::Error> Deserializer<'de> for Replayed<'de, E> {
         }
         if let (true, Held::Map(entries)) = (matches!(name, "type" | "role"), &mut self.0) {
             if let Some(i) = entries.iter().position(|(k, _)| k == name) {
-                if i > 0 && !entries[i + 1..].iter().any(|(k, _)| k == name) {
-                    entries[..=i].rotate_right(1);
+                if entries[i + 1..].iter().any(|(k, _)| k == name) {
+                    return Err(de::Error::duplicate_field(name));
                 }
+                entries[..=i].rotate_right(usize::from(i > 0));
             }
         }
         visitor.visit_newtype_struct(self)
@@ -1239,7 +1245,15 @@ impl<'de> Visitor<'de> for Checked {
 }
 
 /// Read from the text a list grows by doubling, where the derived read sizes it from its tree.
-struct Fitted<T>(PhantomData<T>);
+pub(crate) struct Fitted<T>(pub(crate) PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for Fitted<T> {
+    type Value = Option<Vec<T>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
 
 pub(crate) fn fitted<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
@@ -2419,5 +2433,100 @@ mod tests {
             "closure must reach its planned panic so the inner assertion held"
         );
         assert!(!super::DIRECT.get());
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn nested_duplicate_late_discriminator_refuses_without_rebuilding_subtree() {
+        use std::marker::PhantomData;
+
+        use serde::de::DeserializeSeed;
+
+        use crate::messages::{CreateMessageRequest, InputContentBlock};
+
+        let held_dup_with_bad_source = super::Held::Map(vec![
+            (
+                std::borrow::Cow::Borrowed("source"),
+                super::Held::Str(std::borrow::Cow::Borrowed("not_a_source_map")),
+            ),
+            (
+                std::borrow::Cow::Borrowed("type"),
+                super::Held::Str(std::borrow::Cow::Borrowed("document")),
+            ),
+            (
+                std::borrow::Cow::Borrowed("type"),
+                super::Held::Str(std::borrow::Cow::Borrowed("text")),
+            ),
+        ]);
+        let mut before = Vec::new();
+        let err = super::Item::<InputContentBlock, super::Nested>(&mut before, PhantomData)
+            .deserialize(super::Replayed::<serde_json::Error>(
+                held_dup_with_bad_source,
+                PhantomData,
+            ))
+            .expect_err("duplicate late discriminator must refuse before replaying source");
+        assert!(
+            err.to_string().contains("duplicate field `type`"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(before.capacity(), 0);
+
+        let mut nested = r#"{"type":"text","text":"leaf"}"#.to_string();
+        for _ in 0..16 {
+            nested = format!(
+                r#"{{"source":{{"type":"content","content":[{nested}]}},"type":"document","type":"text"}}"#
+            );
+        }
+        let body = format!(
+            r#"{{"model":"claude-3-5-sonnet","max_tokens":16,"messages":[{{"role":"user","content":[{nested}]}}]}}"#
+        );
+        let direct_err = direct::<CreateMessageRequest, _>(|| {
+            serde_json::from_str::<CreateMessageRequest>(&body)
+        })
+        .expect_err("direct read must refuse nested duplicate late discriminator");
+        let stock_err = serde_json::from_str::<CreateMessageRequest>(&body)
+            .expect_err("stock read must refuse nested duplicate late discriminator");
+        assert!(direct_err.to_string().contains("duplicate field `type`"));
+        assert!(stock_err.to_string().contains("duplicate field `type`"));
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn oversized_pre_tag_scratch_buffer_is_released_after_item_while_small_buffer_reuses() {
+        use std::{fmt::Write, marker::PhantomData};
+
+        use serde::de::DeserializeSeed;
+
+        use crate::messages::{CreateMessageRequest, InputContentBlock};
+
+        let make_block = |ignored: usize| {
+            let mut s = String::from("{");
+            for i in 0..ignored {
+                let _ = write!(s, r#""k{i}":{i},"#);
+            }
+            s.push_str(r#""type":"text","text":"ok"}"#);
+            s
+        };
+
+        let small_json = make_block(6);
+        let huge_json = make_block(100);
+        let mut before = Vec::new();
+        direct::<CreateMessageRequest, _>(|| {
+            let block = super::Item::<InputContentBlock, super::Outer>(&mut before, PhantomData)
+                .deserialize(&mut serde_json::Deserializer::from_str(&small_json))
+                .expect("small pre-tag block parses");
+            assert!(matches!(block, InputContentBlock::Text(_)));
+            assert!(
+                before.capacity() > 0
+                    && before.capacity() * size_of::<super::Entry<'_>>()
+                        <= super::MAX_RETAINED_SCRATCH_BYTES
+            );
+
+            let block = super::Item::<InputContentBlock, super::Outer>(&mut before, PhantomData)
+                .deserialize(&mut serde_json::Deserializer::from_str(&huge_json))
+                .expect("oversized pre-tag block parses");
+            assert!(matches!(block, InputContentBlock::Text(_)));
+            assert_eq!(before.capacity(), 0);
+        });
     }
 }
