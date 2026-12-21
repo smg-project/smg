@@ -31,7 +31,7 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
-            written, Apart, DecodeOrigin, Engine, FollowsBy, Issuing, PairPools, PrefillHolders,
+            written, Apart, Engine, FollowsBy, Issuing, PairPools, PairTurns, PrefillHolders,
             Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
@@ -43,7 +43,7 @@ use crate::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
             Session, SessionCountedUnder, WireModes, WorkerId,
         },
-        RefusedPlaces, TokenKey,
+        RefusedPlaces,
     },
     stages::Lifecycle,
     tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -578,7 +578,7 @@ impl<'a> PairLists<'a> {
         now: Instant,
         request: &mut Request<'_>,
         (held, decided): (Option<&Target>, Option<&HeldDecision<'_>>),
-        token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        token_key: impl overlap::SideKeys<'p>,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
         sends_to: impl Fn(&Target) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
@@ -1016,6 +1016,7 @@ impl<'a> PairLists<'a> {
                 || listed(decode, decode_records),
                 &mut buffers.columns,
                 scratch,
+                token_key,
                 &sends_to,
                 over_columns,
                 turned,
@@ -1149,7 +1150,7 @@ thread_local! {
     pub(super) static BUFFERS: RefCell<Buffers> = RefCell::new(Buffers::default());
 
     static SAID_APART: Cell<Option<ShedOver>> = const { Cell::new(None) };
-    static SAID_APART_TURN: Cell<Option<DecodeOrigin>> = const { Cell::new(None) };
+    static SAID_APART_TURN: Cell<PairTurns> = const { Cell::new((None, None)) };
 }
 
 /// Save a nested decision's shed result before its private scratch goes away.
@@ -1157,7 +1158,7 @@ thread_local! {
 #[inline(never)]
 pub(super) fn said_apart(scratch: &Scratch) {
     SAID_APART.set(scratch.shed_over());
-    SAID_APART_TURN.set(scratch.decode_turn());
+    SAID_APART_TURN.set(scratch.pair_turns());
 }
 
 /// Read only after a pair or encode saturation shed or an encode shed under the places name, before
@@ -1169,18 +1170,30 @@ pub(super) fn shed_over() -> Option<ShedOver> {
     })
 }
 
-pub(super) fn decode_turn() -> Option<DecodeOrigin> {
-    BUFFERS.with(|buffers| match buffers.try_borrow() {
-        Ok(buffers) => buffers.scratch.decode_turn(),
+pub(super) fn pair_turns() -> Option<PairTurns> {
+    Result::ok(BUFFERS.try_with(|buffers| match buffers.try_borrow() {
+        Ok(buffers) => buffers.scratch.pair_turns(),
         Err(_) => SAID_APART_TURN.get(),
-    })
+    }))
 }
 
-fn restore_decode_turn(turn: Option<DecodeOrigin>) {
-    BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
-        Ok(mut buffers) => buffers.scratch.set_decode_turn(turn),
-        Err(_) => SAID_APART_TURN.set(turn),
+fn restore_pair_turns(turns: PairTurns) {
+    let _ = BUFFERS.try_with(|buffers| match buffers.try_borrow_mut() {
+        Ok(mut buffers) => buffers.scratch.set_pair_turns(turns),
+        Err(_) => SAID_APART_TURN.set(turns),
     });
+}
+
+/// A host callback or a synchronous `Waker` in `run` can place another request on this thread,
+/// and that decision resets the turns the placing call reads once `run` returns.
+#[inline(always)]
+pub(super) fn keeping_turns<T>(engine: &Engine, run: impl FnOnce() -> T) -> T {
+    let saved = engine.some_take_turns().then(pair_turns).flatten();
+    let out = run();
+    if let Some(saved) = saved {
+        restore_pair_turns(saved);
+    }
+    out
 }
 
 /// Missing classes default to zero, which pairs with nobody.
@@ -1342,9 +1355,9 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
-    let saved = decode_turn();
-    own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
-    restore_decode_turn(saved);
+    keeping_turns(engine, || {
+        own.word_caught(|| tell_first(engine, &lease, &decode, decision, told))
+    });
     Some((lease, session))
 }
 
@@ -1587,7 +1600,7 @@ pub(super) fn decide<'p>(
     target: Option<&Target>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
@@ -1646,7 +1659,7 @@ fn decide_with<'p, 'h>(
     held: (Option<&Target>, Option<&HeldDecision<'_>>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1746,7 +1759,7 @@ pub(super) fn decided<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1854,7 +1867,7 @@ pub(super) fn decided_again<'p, 'h>(
     held: (&HeldDecision<'_>, &HeldDecision<'_>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1884,7 +1897,7 @@ fn decided_beside<'p, 'h>(
     held: Option<(&HeldDecision<'_>, &HeldDecision<'_>)>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1924,7 +1937,7 @@ fn decided_holding<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1986,7 +1999,7 @@ fn decided_sizing<'p, 'h>(
     load_limits: &Arc<LoadLimits>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -2079,7 +2092,7 @@ fn decided_settling<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
