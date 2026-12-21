@@ -1,8 +1,11 @@
-# A ring keyed by the sessions rule's header. The rule's cap of one request
-# in flight hands every overlapping request of a key back to the ring.
+# A ring keyed by `view.routing_key` (`x-session-id`). The rule's cap of one
+# request in flight hands every overlapping request of a key back to the ring.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   ring:
     filter: [healthy]
@@ -10,7 +13,6 @@ profiles:
     pick: best
 sessions:
   sticky:
-    sticky_header: x-session-id
     inflight_cap: 1
 bindings:
   - match: { model: "*" }
