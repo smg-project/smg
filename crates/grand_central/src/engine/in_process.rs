@@ -63,7 +63,7 @@ use std::{
     time::Instant,
 };
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
@@ -173,9 +173,6 @@ impl fmt::Debug for InFlightWakeFn {
     }
 }
 
-/// A document's generation beside its booking table, which outlives it while it holds a booking.
-type KeptBookings = (u64, Arc<booked::Bookings>);
-
 /// Built once at gateway startup. The engine keeps stage state such as rotations and sent
 /// prefixes. Worker lists stay with the host. Health, vetoes and live in-flight counts stay on
 /// workers.
@@ -202,9 +199,8 @@ pub struct InProcess {
     /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
     first: FirstPass,
-    /// What [`Self::keep_bookings`] keeps, published whole so readers take no lock.
-    /// Unset until a document keeps a booking, and again behind an apply that finds none.
-    bookings_under: ArcSwapOption<Vec<KeptBookings>>,
+    /// Shared booking tables across documents; set when a document with an admission is installed.
+    bookings: OnceLock<Arc<booked::ActiveBookings>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
     leases: OwnWord,
@@ -658,8 +654,10 @@ impl InProcess {
             }
         }));
         let wake_id = Arc::as_ptr(&tickets).addr();
+        let bookings = OnceLock::new();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
+            admitted.share_active(Arc::clone(bookings.get_or_init(Arc::default)));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -685,7 +683,7 @@ impl InProcess {
             asks: AtomicBool::new(false),
             hosts: AtomicU32::new(0),
             first,
-            bookings_under: ArcSwapOption::empty(),
+            bookings,
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -708,7 +706,10 @@ impl InProcess {
     /// tables of gone documents. Single writer: startup, then each apply under `telling`.
     fn keep_bookings(&self, document: &InForce) {
         let admitted = document.spec.engine().admitted().filter(|on| on.holds());
-        let kept = self.bookings_under.load();
+        let Some(active) = self.bookings.get() else {
+            return;
+        };
+        let kept = active.load();
         if admitted.is_none() && kept.is_none() {
             return;
         }
@@ -729,17 +730,12 @@ impl InProcess {
         let added = admitted.map(|on| (document.spec.generation(), on.shared_bookings()));
         let next: Vec<_> = live.chain(added).collect();
         drop(kept);
-        self.bookings_under
-            .store((!next.is_empty()).then(|| Arc::new(next)));
+        active.keep(next);
     }
 
     /// The booking table of `generation` while its document lives or still holds a booking.
     fn bookings_of(&self, generation: u64) -> Option<Arc<booked::Bookings>> {
-        #[cfg(test)]
-        tests::looked_up();
-        let kept = self.bookings_under.load();
-        let found = kept.as_deref()?.iter().find(|(of, _)| *of == generation)?;
-        Some(Arc::clone(&found.1))
+        self.bookings.get()?.of(generation)
     }
 
     /// Use the host's origin so stages read host-dated leases on the clock that wrote them.
@@ -992,14 +988,18 @@ impl InProcess {
                     self.listings.mark_sent(held.lease.id.0, dispatch.side);
                 }
             }
-            // The lease's own document keeps its booking: it ends there, ahead of the stages.
-            if let Some(end) = lease_events::ends_behind(held, said) {
+            let sends = document.spec.engine();
+            // Under a send-reading document the counts' `sent_booked` ends the earlier booking
+            // through `ActiveBookings`; the fallback ends it only where no count asks.
+            let converts = matches!(said, Said::Dispatched(..))
+                && sends.admitted().is_some_and(|a| a.reads_sends());
+            if let Some(end) = lease_events::ends_behind(held, said).filter(|_| !converts) {
                 if let Some(table) = self.bookings_of(held.lease.generation) {
                     self.word_caught(|| lease_events::unbooked_behind(&table, held, said, end));
                 }
             }
             let stood = document.stood_at(held.lease.generation);
-            self.told_of(stood, document.spec.engine(), held, said);
+            self.told_of(stood, sends, held, said);
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);
             self.wake_owed(document);
@@ -1839,7 +1839,7 @@ impl Loaded<'_, '_> {
                         None,
                         loads,
                         now,
-                        |page| maker.token_key(page),
+                        overlap::MakerKeys(maker),
                         sends_to,
                         counted,
                         room,
@@ -2437,7 +2437,7 @@ impl Loaded<'_, '_> {
                     &mut request,
                     loads,
                     now,
-                    |page| maker.token_key(page),
+                    overlap::MakerKeys(maker),
                     move || late?.hashed_whole(spec),
                     sends_to,
                     counted,
