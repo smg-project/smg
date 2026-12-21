@@ -120,8 +120,8 @@ impl Engine {
                     Decision::Shed(shed) => shed.reason != ShedReason::PolicyDeclined,
                     Decision::Pick(_) | Decision::Queue(_) => false,
                 };
-                let own = |classes: &[u32], buf: &mut Buffers| {
-                    let set = Set::side(prefills, None, Some(classes));
+                let own = |classes: &[u32], tiers: [&[u32]; 2], buf: &mut Buffers| {
+                    let set = Set::side(prefills, None, Some(classes)).preferring(tiers);
                     run_side_lent(
                         profile,
                         index,
@@ -139,7 +139,7 @@ impl Engine {
                 let ruled = |firsts: bool, scratch: &mut Scratch| {
                     let stated = with_lent(&prefill_facts, lent());
                     self.placed_prefill::<true>(
-                        (firsts, false, false),
+                        (firsts, false),
                         &entry.binding,
                         (index, &profile),
                         stated.as_ref().unwrap_or(&prefill_facts),
@@ -153,7 +153,11 @@ impl Engine {
                 let mut run = if placed {
                     ruled(false, scratch)
                 } else {
-                    own(&scratch.classes, &mut scratch.single)
+                    own(
+                        &scratch.classes,
+                        scratch.retry.tiers(false),
+                        &mut scratch.single,
+                    )
                 };
                 // Unless a prefill waits on its limit alone, a shed among first partners runs the
                 // side again over every open class, which stand in `firsts` behind the swap.
@@ -171,7 +175,11 @@ impl Engine {
                     run = if placed {
                         ruled(true, scratch)
                     } else {
-                        own(&scratch.firsts, &mut scratch.single)
+                        own(
+                            &scratch.firsts,
+                            scratch.retry.tiers(true),
+                            &mut scratch.single,
+                        )
                     };
                 }
                 if !waits && refused(&run) {

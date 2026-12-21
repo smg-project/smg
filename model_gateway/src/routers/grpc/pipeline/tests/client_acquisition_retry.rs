@@ -2347,15 +2347,18 @@ async fn regular_single_worker_retries_report_explicit_attempt_numbers() {
 
     for (label, dispatch_failure) in [("ingress", false), ("dispatch", true)] {
         let registry = Arc::new(WorkerRegistry::new());
-        let url = if dispatch_failure {
+        let (url, dead) = if dispatch_failure {
             let sched = GatedScheduler {
                 fail_always: true,
                 ..Default::default()
             };
-            format!("grpc://127.0.0.1:{}", spawn_stub(sched).await)
+            (
+                format!("grpc://127.0.0.1:{}", spawn_stub(sched).await),
+                None,
+            )
         } else {
             let dead = RefusedAddress::reserve();
-            format!("grpc://{}", dead.addr())
+            (format!("grpc://{}", dead.addr()), Some(dead))
         };
         let _worker = register_worker_with_config(
             &registry,
@@ -2389,6 +2392,7 @@ async fn regular_single_worker_retries_report_explicit_attempt_numbers() {
         let retry = fast_retry_config(4);
 
         let response = complete(&pipeline, &comps, completion_request(false), Some(&retry)).await;
+        drop(dead);
         assert_ne!(response.status(), http::StatusCode::OK, "{label}");
         assert_eq!(
             *attempts.lock().expect("attempts lock"),
@@ -2493,5 +2497,113 @@ async fn pd_pair_after_prefill_decode_repick_reports_explicit_attempt_number() {
         *attempts.lock().expect("attempts lock"),
         vec![0, 1, 2, 2],
         "AfterPrefill decode re-pick on attempt 2 must report attempt 2 instead of tried.len().div_ceil(2) == 1"
+    );
+}
+
+#[tokio::test]
+async fn pd_pair_open_breaker_on_dead_decode_still_steers_past_full_healthy_decode() {
+    use crate::routers::common::pd_admission::{self, Tried};
+
+    let _pd_on = pd_admission::disable_for_thread(false);
+    let p1_sched = GatedScheduler::default();
+    let p2_sched = GatedScheduler::default();
+    let d2_sched = GatedScheduler::default();
+    let d3_sched = GatedScheduler::default();
+    let p1_port = spawn_stub(p1_sched.clone()).await;
+    let p2_port = spawn_stub(p2_sched.clone()).await;
+    let d2_port = spawn_stub(d2_sched.clone()).await;
+    let d3_port = spawn_stub(d3_sched.clone()).await;
+    let dead_d1 = RefusedAddress::reserve();
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let windowed = |url: String, pairing: &str, threshold: u32| -> Arc<dyn Worker> {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(MODEL))
+                .label("pairing_protocol", pairing)
+                .label("max_running_requests", "1")
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: threshold,
+                    success_threshold: 1,
+                    timeout_duration: Duration::from_secs(60),
+                    window_duration: Duration::from_secs(60),
+                })
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        registry.register(Arc::clone(&worker)).expect("register");
+        worker
+    };
+
+    // HearScorer picks the last row: register P2 before P1 and D3/D2 before dead D1.
+    // D1 has failure_threshold=1 so its breaker opens after the first failed dial.
+    let p2 = register_paired_worker(
+        &registry,
+        format!("grpc://127.0.0.1:{p2_port}"),
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        "pair-b",
+        1,
+    );
+    let p1 = register_paired_worker(
+        &registry,
+        format!("grpc://127.0.0.1:{p1_port}"),
+        WorkerType::Prefill,
+        RuntimeType::TokenSpeed,
+        "pair-a",
+        1,
+    );
+    let d3 = windowed(format!("grpc://127.0.0.1:{d3_port}"), "pair-b", 1);
+    let d2 = windowed(format!("grpc://127.0.0.1:{d2_port}"), "pair-a", 1);
+    let d1 = windowed(format!("grpc://{}", dead_d1.addr()), "pair-a", 1);
+    let Tried::Claimed(_full_d2) = pd_admission::try_admit_decode(&d2, 1) else {
+        panic!("expected to fill D2's sole decode room");
+    };
+    assert!(!pd_admission::has_free_room(d2.as_ref()));
+    assert!(pd_admission::has_free_room(d3.as_ref()));
+
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let _heard = hearing_deterministic_pairs_on_sides(&policies, &["prefill", "decode"], false);
+    let deps = PipelineDeps::new(registry.clone(), policies, None, None, NO_DEADLINE);
+    let pipeline = RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
+        .expect("pd pipeline");
+    let comps = components(registry).await;
+    let retry = fast_retry_config(2);
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        complete(&pipeline, &comps, completion_request(false), Some(&retry)),
+    )
+    .await
+    .expect("opening D1's breaker must not disable retry steering onto free P2/D3");
+    assert_eq!(
+        response.status(),
+        http::StatusCode::OK,
+        "retry must pick P2/D3 instead of shedding on P1/full-D2 after D1's breaker opens"
+    );
+    assert_eq!(
+        d1.circuit_breaker_state(),
+        CircuitState::Open,
+        "D1 breaker must be open"
+    );
+    assert_eq!(breaker_failures(&d1), 1);
+    assert_eq!(p1_sched.started.load(Ordering::SeqCst), 0);
+    assert_eq!(p2_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(d2_sched.started.load(Ordering::SeqCst), 0);
+    assert_eq!(d3_sched.started.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        (
+            breaker_failures(&p1),
+            breaker_failures(&p2),
+            breaker_failures(&d2),
+            breaker_failures(&d3)
+        ),
+        (0, 0, 0, 0)
     );
 }

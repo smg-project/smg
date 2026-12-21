@@ -263,6 +263,45 @@ impl<'a> FirstPartners<'a> {
         !classes.is_empty()
     }
 
+    pub(super) fn mark(
+        table: &PairTable<'_>,
+        open: impl Iterator<Item = u32>,
+        marks: &mut ClassBits,
+    ) {
+        let width = table.width();
+        marks.reset(width);
+        for class in open {
+            if class != 0 && (class as usize) < width {
+                marks.insert(class);
+            }
+        }
+    }
+
+    pub(super) fn listed(&self, table: &PairTable<'_>, marks: &mut ClassBits) {
+        Self::mark(
+            table,
+            self.lists
+                .prefill_classes()
+                .flat_map(|c| self.of(c).iter().copied()),
+            marks,
+        );
+    }
+
+    pub(super) fn partnered(
+        &self,
+        table: &PairTable<'_>,
+        open: impl Iterator<Item = u32>,
+        classes: &mut Vec<u32>,
+        marks: &mut ClassBits,
+    ) {
+        if table.is_empty() {
+            classes.clear();
+            return;
+        }
+        Self::mark(table, open, marks);
+        self.open(table, marks, classes);
+    }
+
     /// Checks this subset's layout and that each first partner pairs with its prefill class in
     /// `table`; `Err` names the first check that fails.
     pub fn within(&self, table: &PairTable<'_>) -> Result<(), FirstPartnersError> {

@@ -1487,3 +1487,612 @@ fn a_pairs_retry_does_not_inherit_stale_overload_lift_from_reused_scratch() {
     );
     assert_eq!(lifted_pick.trace.lifted, LiftedVeto::Overload);
 }
+
+#[test]
+fn a_pairs_retry_still_steers_when_tried_decode_fails_hard_filters() {
+    use rustc_hash::FxHashMap;
+
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let row = |pos: u32, id: u64, class: u32, room: bool, breaker_open: bool| {
+        let mut c = Candidate {
+            id: WorkerId(id),
+            position: pos,
+            pair_class: class,
+            has_capacity: true,
+            has_room: room,
+            ..candidate(pos, 0)
+        };
+        c.health.breaker_open = breaker_open;
+        c
+    };
+
+    let prefills = [row(0, 10, 1, true, false), row(1, 11, 2, true, false)];
+    // D1 is tried and its breaker opened (fails Healthy), D2 is healthy but full, D3 is healthy and free.
+    let decodes = [
+        row(0, 20, 1, true, true),
+        row(1, 21, 1, false, false),
+        row(2, 22, 2, true, false),
+    ];
+    let decode_places: FxHashMap<WorkerId, u32> =
+        [(WorkerId(20), 0), (WorkerId(21), 1), (WorkerId(22), 2)]
+            .into_iter()
+            .collect();
+    for places in [Some(&decode_places), None] {
+        let decision = engine.decide_pair(
+            &RequestFacts {
+                model: "m",
+                tried: &[WorkerId(20)],
+                ..RequestFacts::default()
+            },
+            &PoolFacts::default(),
+            PairPools {
+                prefills: &prefills,
+                decodes: &decodes,
+                decode_places: places,
+                ..PairPools::default()
+            },
+            &Constraints::default(),
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        let lead = decision
+            .pick()
+            .expect("pair pick")
+            .targets
+            .first()
+            .expect("lead target");
+        assert_eq!(
+            (lead.position, lead.pair.expect("decode").decode_position),
+            (1, 2),
+            "open breaker on tried D1 must keep retry steering active so P2/D3 beats P1/full-D2"
+        );
+    }
+
+    // An untried decoder failing hard filters (D4) must not enter preference tiers to promote P1.
+    let with_dead_untried = [
+        row(0, 20, 1, true, true),
+        row(1, 21, 1, false, false),
+        row(2, 23, 1, true, true),
+        row(3, 22, 2, true, false),
+    ];
+    let decision = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(20)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &with_dead_untried,
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead = decision
+        .pick()
+        .expect("pair pick")
+        .targets
+        .first()
+        .expect("lead target");
+    assert_eq!(
+        (lead.position, lead.pair.expect("decode").decode_position),
+        (1, 3),
+        "untried decoder failing Healthy must not enter preference tiers"
+    );
+}
+
+#[test]
+fn a_pairs_retry_preserves_ordered_soft_filter_fallback_in_tiers() {
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::{
+            cost_terms::{CostTerm, LoadField},
+            filters::{HasCapacity, HasRoom, HasRoomRule, Healthy, NotOverloaded, NotTried},
+        },
+    };
+
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let running_rule = HasRoomRule::new(
+        &[(CostTerm::Load(LoadField::Running), 1.0)],
+        0.0,
+        0.0,
+        2.0,
+        0.0,
+        None,
+    );
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(running_rule),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let row = |pos: u32, id: u64, class: u32, room: bool| Candidate {
+        id: WorkerId(id),
+        position: pos,
+        pair_class: class,
+        has_capacity: true,
+        has_room: room,
+        load: None,
+        ..candidate(pos, 0)
+    };
+
+    let prefills = [row(0, 10, 1, true), row(1, 11, 2, true)];
+    let decodes = [
+        row(0, 20, 1, true),
+        row(1, 21, 1, false),
+        row(2, 22, 2, true),
+    ];
+    let decision = engine.decide_pair(
+        &RequestFacts {
+            model: "m",
+            tried: &[WorkerId(20)],
+            ..RequestFacts::default()
+        },
+        &PoolFacts::default(),
+        PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        },
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let lead = decision
+        .pick()
+        .expect("pair pick")
+        .targets
+        .first()
+        .expect("lead target");
+    assert_eq!(
+        (lead.position, lead.pair.expect("decode").decode_position),
+        (1, 2),
+        "an emptying trailing soft filter must restore earlier HasRoom preference so P2/D3 beats P1/D1"
+    );
+}
+
+#[test]
+fn a_pairs_retry_computes_tiers_against_active_first_partners() {
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let engine = Engine::new(
+        vec![prefill_profile, decode_profile],
+        vec![Binding {
+            decode_profile: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let row = |pos: u32, id: u64, class: u32, room: bool| Candidate {
+        id: WorkerId(id),
+        position: pos,
+        pair_class: class,
+        has_capacity: true,
+        has_room: room,
+        ..candidate(pos, 0)
+    };
+    let run = |prefills: &[Candidate],
+               decodes: &[Candidate],
+               table: PairTable<'_>,
+               first: FirstPartners<'_>,
+               tried: &[WorkerId]| {
+        engine.decide_pair(
+            &RequestFacts {
+                model: "m",
+                tried,
+                ..RequestFacts::default()
+            },
+            &PoolFacts::default(),
+            PairPools {
+                prefills,
+                decodes,
+                table,
+                first,
+                ..PairPools::default()
+            },
+            &Constraints::default(),
+            &Constraints::default(),
+            &mut Scratch::new(),
+        )
+    };
+
+    // Case 1: P1 first={1(D1 tried), 2(D2 full)}, fallback={3(D_fb free)}; P2 first={4(D3 free)}.
+    // Unusable fallback D_fb must not promote P1 over P2/D3 while first partners are active.
+    let t1_ends = [3, 4];
+    let t1_classes = [1, 2, 3, 4];
+    let f1_ends = [2, 3];
+    let f1_classes = [1, 2, 4];
+    let prefills = [row(0, 10, 1, true), row(1, 11, 2, true)];
+    let decodes = [
+        row(0, 20, 1, true),
+        row(1, 21, 2, false),
+        row(2, 22, 3, true),
+        row(3, 23, 4, true),
+    ];
+    let d1 = run(
+        &prefills,
+        &decodes,
+        PairTable::new(&t1_ends, &t1_classes),
+        FirstPartners::new(&f1_ends, &f1_classes),
+        &[WorkerId(20)],
+    );
+    let l1 = d1.pick().expect("pair").targets.first().expect("lead");
+    assert_eq!(
+        (l1.position, l1.pair.expect("decode").decode_position),
+        (1, 3),
+        "fallback D_fb must not promote P1 into tier 1 over P2's free first partner D3"
+    );
+
+    // Case 2: P1 table={1,2} first={1}; P2 table={2} first={2}; D1 tried, D2 untried -> P2/D2.
+    let t2_ends = [2, 3];
+    let t2_classes = [1, 2, 2];
+    let f2_ends = [1, 2];
+    let f2_classes = [1, 2];
+    let d2 = run(
+        &prefills,
+        &[row(0, 20, 1, true), row(1, 21, 2, true)],
+        PairTable::new(&t2_ends, &t2_classes),
+        FirstPartners::new(&f2_ends, &f2_classes),
+        &[WorkerId(20)],
+    );
+    let l2 = d2.pick().expect("pair").targets.first().expect("lead");
+    assert_eq!(
+        (l2.position, l2.pair.expect("decode").decode_position),
+        (1, 1),
+        "non-first untried partner must not keep P1 ahead of P2's untried first partner D2"
+    );
+
+    // Case 3: First-partner prefill P3 is unhealthy, so prefill falls back to full PairTable;
+    // fallback tiers must then steer P2/free-D3 over P1/full-D2 (avoiding tried D1).
+    let t3_ends = [2, 3, 4];
+    let t3_classes = [1, 2, 3, 4];
+    let f3_ends = [0, 0, 1];
+    let f3_classes = [4];
+    let mut p3_down = [
+        row(0, 10, 1, true),
+        row(1, 11, 2, true),
+        row(2, 12, 3, true),
+    ];
+    p3_down[2].health.healthy = false;
+    let d3 = run(
+        &p3_down,
+        &[
+            row(0, 20, 1, true),
+            row(1, 21, 2, false),
+            row(2, 22, 3, true),
+            row(3, 23, 4, true),
+        ],
+        PairTable::new(&t3_ends, &t3_classes),
+        FirstPartners::new(&f3_ends, &f3_classes),
+        &[WorkerId(20)],
+    );
+    let l3 = d3.pick().expect("pair").targets.first().expect("lead");
+    assert_eq!(
+        (l3.position, l3.pair.expect("decode").decode_position),
+        (1, 2),
+        "when first-partner prefill sheds, fallback to full PairTable must still pick P2/free-D3"
+    );
+
+    // Case 4: No hard-open decodes with FirstPartners present must shed cleanly without reading
+    // row positions left in decode buffers as pair classes.
+    let mut down_decodes = [row(0, 20, 1, true), row(1, 21, 2, true)];
+    down_decodes[0].health.healthy = false;
+    down_decodes[1].health.healthy = false;
+    let d4 = run(
+        &prefills,
+        &down_decodes,
+        PairTable::new(&t2_ends, &t2_classes),
+        FirstPartners::new(&f2_ends, &f2_classes),
+        &[WorkerId(20)],
+    );
+    assert_eq!(
+        shed_of(&d4),
+        Some((ShedReason::NoEndpoints, "healthy")),
+        "empty open decode classes must shed without spurious first-partner marks"
+    );
+}
+
+#[test]
+fn a_pairs_retry_shadow_prefill_agrees_on_plain_and_placed_paths() {
+    use crate::{
+        policies::passthrough::Passthrough,
+        stages::filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried},
+    };
+
+    let make_prefill = |name: &str| Profile {
+        name: name.into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasCapacity),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let make_decode = || Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(HasRoom),
+            Box::new(NotTried),
+        ],
+        scorers: Vec::new(),
+        picker: Box::new(Passthrough),
+    };
+    let row = |pos: u32, id: u64, class: u32, room: bool| Candidate {
+        id: WorkerId(id),
+        position: pos,
+        pair_class: class,
+        has_capacity: true,
+        has_room: room,
+        ..candidate(pos, 0)
+    };
+    let lends: &dyn Fn(u16) -> Option<(&'static dyn LentRing, &'static [u64])> = &|_| None;
+
+    for (label, sessions, session_key) in [
+        ("plain", None, Identity::default()),
+        (
+            "placed",
+            Some(SessionRule {
+                assignment: Assignment::Delegate,
+                inflight_cap: 0,
+                sides: SessionSides::Prefill,
+                ..SESSIONS
+            }),
+            Identity::hashed(7),
+        ),
+    ] {
+        let engine = Engine::new(
+            vec![
+                make_prefill("live-prefill"),
+                make_prefill("shadow-prefill"),
+                make_decode(),
+            ],
+            vec![Binding {
+                decode_profile: Some(2),
+                shadow: Some(1),
+                sessions,
+                ..pair_binding()
+            }],
+            1,
+            Needs::default(),
+        );
+        let prefills = [row(0, 10, 1, true), row(1, 11, 2, true)];
+        let decodes = [row(0, 20, 1, true), row(1, 21, 2, true)];
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let retry_facts = RequestFacts {
+            model: "m",
+            tried: &[WorkerId(20)],
+            session_key,
+            ..RequestFacts::default()
+        };
+        let (pool, cx) = (PoolFacts::default(), Constraints::default());
+        let mut scratch = Scratch::new();
+        let live = engine.decide_pair(&retry_facts, &pool, pools, &cx, &cx, &mut scratch);
+        let live_pick = live.pick().expect("live pair pick");
+        let live_pos = live_pick.targets.first().expect("live lead").position;
+        assert_eq!(live_pos, 1, "{label}: live retry must pick P2");
+
+        let shadow = engine
+            .shadow_side(
+                0,
+                PairSide::Prefill,
+                &retry_facts,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                live_pick,
+                &mut scratch,
+                lends,
+            )
+            .expect("prefill shadow decision");
+        let shadow_pos = shadow
+            .pick()
+            .expect("shadow pick")
+            .targets
+            .first()
+            .expect("shadow lead")
+            .position;
+        assert_eq!(
+            shadow_pos, live_pos,
+            "{label}: identical shadow prefill must agree with live P2 on decode retry"
+        );
+
+        // Reusing scratch on a fresh non-retry request must clear retained retry tiers.
+        let fresh_facts = RequestFacts {
+            model: "m",
+            ..RequestFacts::default()
+        };
+        let fresh_live = engine.decide_pair(&fresh_facts, &pool, pools, &cx, &cx, &mut scratch);
+        let fresh_pick = fresh_live.pick().expect("fresh live pick");
+        let fresh_shadow = engine
+            .shadow_side(
+                0,
+                PairSide::Prefill,
+                &fresh_facts,
+                &pool,
+                pools,
+                &cx,
+                &cx,
+                fresh_pick,
+                &mut scratch,
+                lends,
+            )
+            .expect("fresh shadow decision");
+        assert_eq!(
+            fresh_shadow
+                .pick()
+                .expect("fresh shadow pick")
+                .targets
+                .first()
+                .expect("lead")
+                .position,
+            0,
+            "{label}: fresh non-retry shadow must not inherit stale retry tiers from reused scratch"
+        );
+    }
+
+    // FirstPartners shadow prefill must also agree on the active first-partner tiers.
+    let engine = Engine::new(
+        vec![
+            make_prefill("live-prefill"),
+            make_prefill("shadow-prefill"),
+            make_decode(),
+        ],
+        vec![Binding {
+            decode_profile: Some(2),
+            shadow: Some(1),
+            ..pair_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    let prefills = [row(0, 10, 1, true), row(1, 11, 2, true)];
+    let decodes = [
+        row(0, 20, 1, true),
+        row(1, 21, 2, false),
+        row(2, 22, 3, true),
+        row(3, 23, 4, true),
+    ];
+    let t_ends = [3, 4];
+    let t_classes = [1, 2, 3, 4];
+    let f_ends = [2, 3];
+    let f_classes = [1, 2, 4];
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: PairTable::new(&t_ends, &t_classes),
+        first: FirstPartners::new(&f_ends, &f_classes),
+        ..PairPools::default()
+    };
+    let facts = RequestFacts {
+        model: "m",
+        tried: &[WorkerId(20)],
+        ..RequestFacts::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let mut scratch = Scratch::new();
+    let live = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    let live_pick = live.pick().expect("live pair pick");
+    let shadow = engine
+        .shadow_side(
+            0,
+            PairSide::Prefill,
+            &facts,
+            &pool,
+            pools,
+            &cx,
+            &cx,
+            live_pick,
+            &mut scratch,
+            lends,
+        )
+        .expect("first-partner shadow decision");
+    assert_eq!(
+        shadow
+            .pick()
+            .expect("shadow pick")
+            .targets
+            .first()
+            .expect("lead")
+            .position,
+        1,
+        "FirstPartners shadow prefill must agree with live P2"
+    );
+}

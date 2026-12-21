@@ -986,6 +986,32 @@ pub(crate) fn release(payload: Box<dyn Any + Send>) {
     std::mem::forget(next);
 }
 
+#[derive(Debug, Default)]
+struct RetryTiers {
+    active: bool,
+    classes: [Vec<u32>; 2],
+    firsts: [Vec<u32>; 2],
+    marks: ClassBits,
+}
+
+impl RetryTiers {
+    fn tiers(&self, firsts: bool) -> [&[u32]; 2] {
+        if !self.active {
+            return [&[], &[]];
+        }
+        let [t1, t2] = if firsts { &self.firsts } else { &self.classes };
+        [t1, t2]
+    }
+
+    fn slot(&mut self, firsts: bool) -> &mut [Vec<u32>; 2] {
+        if firsts {
+            &mut self.firsts
+        } else {
+            &mut self.classes
+        }
+    }
+}
+
 /// Per-decision scratch the framework owns; kept by the host per thread so a decision allocates
 /// nothing after the first.
 #[derive(Debug, Default)]
@@ -995,6 +1021,7 @@ pub struct Scratch {
     classes: Vec<u32>,
     marks: ClassBits,
     firsts: Vec<u32>,
+    retry: RetryTiers,
     among_first: bool,
     encode: Option<Box<encode::EncodeScratch>>,
     sessions_found: SessionsFound,
@@ -10749,7 +10776,7 @@ impl Engine {
     )]
     fn placed_prefill<const SHADOW: bool>(
         &self,
-        (firsts, keeps, steered): (bool, bool, bool),
+        (firsts, keeps): (bool, bool),
         binding: &Binding,
         (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
@@ -10765,19 +10792,17 @@ impl Engine {
             &mut scratch.classes
         };
         let classes = std::mem::take(shown);
-        let (t1, t2) = if steered {
-            (
-                std::mem::take(&mut scratch.decode.kept),
-                std::mem::take(&mut scratch.decode.before_soft),
-            )
+        let steered = scratch.retry.active;
+        let tiers = if steered {
+            std::mem::take(scratch.retry.slot(firsts))
         } else {
-            (Vec::new(), Vec::new())
+            [Vec::new(), Vec::new()]
         };
         #[cfg(feature = "in-process")]
         if !SHADOW && self.takes_turns[usize::from(index)] {
             scratch.single.partners = pair::prefill_set_key(&classes, cx.places, prefills.len());
         }
-        let set = Set::side(prefills, None, Some(&classes)).preferring([&t1, &t2]);
+        let set = Set::side(prefills, None, Some(&classes)).preferring([&tiers[0], &tiers[1]]);
         let decision = self.placed_side::<false, SHADOW>(
             binding,
             index,
@@ -10792,8 +10817,7 @@ impl Engine {
             scratch,
         );
         if steered {
-            scratch.decode.kept = t1;
-            scratch.decode.before_soft = t2;
+            *scratch.retry.slot(firsts) = tiers;
         }
         if firsts {
             scratch.firsts = classes;
