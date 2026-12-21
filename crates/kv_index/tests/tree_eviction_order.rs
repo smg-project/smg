@@ -1190,6 +1190,7 @@ fn string_tree_evict_by_tenant_retains_entries_within_partial_budget() {
     assert_eq!(tree.prefix_match_tenant("bbbb", "t1"), "bbbb");
 
     let three_leaf_tree = Tree::new();
+    three_leaf_tree.insert_text("zzzz", "t1");
     three_leaf_tree.insert_text("cccc", "t2");
     three_leaf_tree.insert_text("dddd", "t2");
     three_leaf_tree.insert_text("eeee", "t2");
@@ -1198,10 +1199,19 @@ fn string_tree_evict_by_tenant_retains_entries_within_partial_budget() {
     let total = three_leaf_tree.tenant_char_size(&t2);
     assert!(total > 0 && total.is_multiple_of(3));
     let unit = total / 3;
+    assert_eq!(three_leaf_tree.tenant_size(&t1), unit);
 
     <Tree as RadixTree>::evict(&three_leaf_tree, &t2, 2 * unit);
+    assert_eq!(three_leaf_tree.tenant_size(&t1), unit);
     assert_eq!(three_leaf_tree.tenant_char_size(&t2), 2 * unit);
-    assert_eq!(three_leaf_tree.total_char_size(), 2 * unit);
+    assert_eq!(three_leaf_tree.total_char_size(), 3 * unit);
+    assert_eq!(
+        three_leaf_tree
+            .get_used_size_per_tenant()
+            .get("t1")
+            .copied(),
+        Some(unit),
+    );
     assert_eq!(
         three_leaf_tree
             .get_used_size_per_tenant()
@@ -1209,6 +1219,7 @@ fn string_tree_evict_by_tenant_retains_entries_within_partial_budget() {
             .copied(),
         Some(2 * unit),
     );
+    assert_eq!(three_leaf_tree.prefix_match_tenant("zzzz", "t1"), "zzzz");
     assert_eq!(three_leaf_tree.prefix_match_tenant("cccc", "t2"), "");
     assert_eq!(three_leaf_tree.prefix_match_tenant("dddd", "t2"), "dddd");
     assert_eq!(three_leaf_tree.prefix_match_tenant("eeee", "t2"), "eeee");
