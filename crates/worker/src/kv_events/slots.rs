@@ -3,18 +3,22 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use super::subscription::SubscriptionKind;
-use crate::identity::basic::Worker;
+use tokio::sync::watch;
 
-struct Member {
-    worker: Weak<dyn Worker>,
-    model_id: String,
-    kind: SubscriptionKind,
+use super::subscription::SubscriptionKind;
+use crate::{identity::basic::Worker, runtime::WorkerRuntime};
+
+pub(super) struct Member {
+    pub worker: Weak<dyn Worker>,
+    pub runtime: Option<Weak<WorkerRuntime>>,
+    pub model_id: String,
+    pub kind: SubscriptionKind,
 }
 
 /// Whether a stream may reach a worker object: the registry holds it.
 pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
 type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
+type EventsMember = (Arc<dyn Worker>, String);
 
 struct EngineSlot<T> {
     members: HashMap<String, Member>,
@@ -52,6 +56,7 @@ pub(super) struct Slots<T> {
     engines: HashMap<String, EngineSlot<T>>,
     /// Each member's slot, by the member's URL: a URL has one member.
     keys: HashMap<String, String>,
+    pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
 }
 
 impl<T> Default for Slots<T> {
@@ -59,6 +64,7 @@ impl<T> Default for Slots<T> {
         Self {
             engines: HashMap::new(),
             keys: HashMap::new(),
+            leaving: HashMap::new(),
         }
     }
 }
@@ -106,6 +112,7 @@ impl<T> Slots<T> {
     ) {
         let member = Member {
             worker: Arc::downgrade(worker),
+            runtime: worker.runtime_state().as_ref().map(Arc::downgrade),
             model_id,
             kind,
         };
@@ -115,16 +122,26 @@ impl<T> Slots<T> {
         }
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
-        slot.members.insert(worker.url().to_string(), member);
+        if let Some(old) = slot.members.insert(worker.url().to_string(), member) {
+            let new_rt = worker.runtime_state();
+            let diff = |r: &Arc<WorkerRuntime>| !new_rt.as_ref().is_some_and(|n| Arc::ptr_eq(r, n));
+            if old.kind == SubscriptionKind::Events {
+                if let Some(rt) = old.runtime.as_ref().and_then(Weak::upgrade).filter(diff) {
+                    rt.clear_kv_event_subscription();
+                }
+            }
+        }
     }
 
-    pub(super) fn leave(&mut self, key: &str, worker_url: &str) {
-        if let Some(slot) = self.engines.get_mut(key) {
-            if slot.members.remove(worker_url).is_some() {
-                self.keys.remove(worker_url);
-            }
-            self.prune(key);
-        }
+    pub(super) fn member(&self, key: &str, url: &str) -> Option<&Member> {
+        self.engines.get(key)?.members.get(url)
+    }
+
+    pub(super) fn leave(&mut self, key: &str, worker_url: &str) -> Option<Member> {
+        let left = self.engines.get_mut(key)?.members.remove(worker_url)?;
+        self.keys.remove(worker_url);
+        self.prune(key);
+        Some(left)
     }
 
     pub(super) fn key_of(&self, worker_url: &str) -> Option<&str> {
@@ -136,6 +153,27 @@ impl<T> Slots<T> {
         let members = slot.into_iter().flat_map(|slot| slot.members.values());
         let live = members.filter_map(|member| member.worker.upgrade().filter(held));
         live.collect()
+    }
+
+    pub(super) fn events_members(&self, key: &str, held: Held<'_>) -> Vec<EventsMember> {
+        self.engines
+            .get(key)
+            .into_iter()
+            .flat_map(|s| s.members.values())
+            .filter(|m| m.kind == SubscriptionKind::Events)
+            .filter_map(|m| Some((m.worker.upgrade().filter(held)?, m.model_id.clone())))
+            .collect()
+    }
+
+    pub(super) fn has_events_member(&self, model: &str, held: Held<'_>) -> bool {
+        self.engines
+            .values()
+            .flat_map(|s| s.members.values())
+            .any(|m| {
+                m.kind == SubscriptionKind::Events
+                    && m.model_id == model
+                    && m.worker.upgrade().as_ref().is_some_and(held)
+            })
     }
 
     /// Whether the slot's member under `worker`'s URL is this object (the
@@ -349,5 +387,43 @@ mod tests {
         assert_eq!(slots.values().copied().collect::<Vec<_>>(), [2]);
         assert_eq!(slots.drain(), [("grpc://elsewhere:9000".to_string(), 2)]);
         assert!(slots.engines.is_empty(), "a drain takes the members too");
+    }
+
+    #[test]
+    fn events_members_and_member_replacement_track_kind_and_runtime() {
+        let mut slots = Slots::<u8>::default();
+        let (events, loads) = (rank_worker(0), rank_worker(1));
+        let events_rt = events.runtime_state().expect("runtime");
+        events_rt.init_kv_event_stats(true);
+
+        slots.join(ENGINE, &events, "m".to_string(), Events);
+        slots.join(ENGINE, &loads, "m".to_string(), Loads);
+        assert!(slots.has_events_member("m", &|_| true));
+        assert!(!slots.has_events_member("other", &|_| true));
+        assert_eq!(slots.events_members(ENGINE, &|_| true).len(), 1);
+        assert_eq!(
+            slots.member(ENGINE, events.url()).map(|m| m.kind),
+            Some(Events)
+        );
+
+        let shared = rank_worker(0);
+        assert!(shared.inherit_shared_state_from(events.as_ref()));
+        slots.join(ENGINE, &shared, "m".to_string(), Events);
+        assert!(events_rt
+            .kv_event_totals()
+            .is_some_and(|t| t.events_subscribed));
+
+        let fresh = rank_worker(0);
+        slots.join(ENGINE, &fresh, "m".to_string(), Events);
+        assert!(!events_rt
+            .kv_event_totals()
+            .is_some_and(|t| t.events_subscribed));
+
+        let left = slots.leave(ENGINE, fresh.url()).expect("member left");
+        assert_eq!(left.kind, Events);
+        assert!(left.runtime.is_some());
+        assert!(!slots.has_events_member("m", &|_| true));
+        assert!(slots.events_members(ENGINE, &|_| true).is_empty());
+        assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
     }
 }

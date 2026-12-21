@@ -212,3 +212,22 @@ async fn collect_receipts_reads_every_live_worker_and_reports_the_first_failure(
     assert_eq!(receipts.workers_of(&id_before), ["b"]);
     assert_eq!(receipts.attempts(&id_b), 0);
 }
+
+#[test]
+fn dp_grpc_worker_expands_expected_urls_and_maps_rank_headers() {
+    let bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    assert_eq!(bed.name_of("grpc://127.0.0.1:7001@0"), Some("a"));
+    assert_eq!(bed.name_of("grpc://127.0.0.1:7001@3"), Some("a"));
+    assert_eq!(bed.name_of("grpc://127.0.0.1:7001@bad"), None);
+    let mut worker = bed.worker("a").unwrap().clone();
+    worker.place.spec.wire = Some(Some(cell::Wire::Grpc));
+    worker.place.spec.args = vec!["--grpc-dp-size".into(), "2".into()];
+    assert_eq!(
+        worker.expected_urls(),
+        ["grpc://127.0.0.1:7001@0", "grpc://127.0.0.1:7001@1"]
+    );
+    worker.place.spec.args = vec!["--grpc-dp-size=3".into()];
+    assert_eq!(worker.expected_urls().len(), 3);
+    worker.place.spec.args = vec!["--grpc-dp-size=1".into()];
+    assert_eq!(worker.expected_urls(), ["grpc://127.0.0.1:7001"]);
+}

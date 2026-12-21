@@ -49,6 +49,22 @@ impl Worker {
         self.place.spec.role()
     }
 
+    pub(crate) fn expected_urls(&self) -> Vec<String> {
+        let mut it = self.place.spec.args.iter();
+        let mut dp = None;
+        while let Some(a) = it.next().filter(|_| self.place.spec.speaks_grpc()) {
+            dp = if a == "--grpc-dp-size" {
+                it.next().map(String::as_str)
+            } else {
+                a.strip_prefix("--grpc-dp-size=").or(dp)
+            };
+        }
+        match dp.and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 1) {
+            Some(n) => (0..n).map(|r| format!("{}@{r}", self.url)).collect(),
+            None => vec![self.url.clone()],
+        }
+    }
+
     pub(crate) fn prior_before_registration(&self) -> u64 {
         self.prior_received_at_replace
     }
@@ -217,13 +233,20 @@ impl Bed {
     }
 }
 
+pub(crate) fn strip_dp_rank(url: &str) -> &str {
+    url.rsplit_once('@')
+        .filter(|(_, rank)| !rank.is_empty() && rank.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(url, |(base, _)| base)
+}
+
 pub(crate) fn name_of_url<'a>(
     mut workers: impl Iterator<Item = (&'a str, &'a str)>,
     routed: &str,
 ) -> Option<&'a str> {
     let routed = routed.trim_end_matches('/');
+    let base = strip_dp_rank(routed);
     workers
-        .find(|(_, url)| *url == routed)
+        .find(|(_, url)| *url == routed || *url == base)
         .map(|(name, _)| name)
 }
 

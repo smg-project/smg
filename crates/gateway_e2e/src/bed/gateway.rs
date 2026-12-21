@@ -59,7 +59,7 @@ impl Bed {
         let urls: Vec<String> = self
             .workers
             .iter()
-            .map(|worker| worker.url.clone())
+            .flat_map(Worker::expected_urls)
             .collect();
         ensure!(
             !urls.is_empty(),
