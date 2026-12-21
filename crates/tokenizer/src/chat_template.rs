@@ -3970,29 +3970,115 @@ fn python_join_filter(
     Ok(Value::from(text))
 }
 
+fn trim_method_chars<'a>(text: &'a str, chars: &str, method: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    let apply = |pat: &[char]| match method {
+        "lstrip" => text.trim_start_matches(pat),
+        "rstrip" => text.trim_end_matches(pat),
+        _ => text.trim_matches(pat),
+    };
+    let mut stack = ['\0'; 16];
+    let mut count = 0usize;
+    for ch in chars.chars() {
+        if count == stack.len() {
+            let owned: Vec<char> = chars.chars().collect();
+            return apply(&owned);
+        }
+        stack[count] = ch;
+        count += 1;
+    }
+    apply(&stack[..count])
+}
+
+fn try_zero_copy_string_method(
+    value: &Value,
+    s: &str,
+    method: &str,
+    args: &[Value],
+) -> Option<Value> {
+    match method {
+        "split" if matches!(args.len(), 1 | 2) => {
+            let sep = args[0].as_str().filter(|sep| !sep.is_empty())?;
+            let maxsplit = match args.get(1) {
+                None => None,
+                Some(v) if v.is_none() || v.is_undefined() => None,
+                Some(v) => Some(i64::try_from(v.clone()).ok()?),
+            };
+            if maxsplit == Some(0) || memchr::memmem::find(s.as_bytes(), sep.as_bytes()).is_none() {
+                return Some(Value::from(vec![value.clone()]));
+            }
+            None
+        }
+        "strip" | "lstrip" | "rstrip" if !value.is_safe() && args.len() <= 1 => {
+            let trimmed = match args.first() {
+                None => match method {
+                    "lstrip" => s.trim_start(),
+                    "rstrip" => s.trim_end(),
+                    _ => s.trim(),
+                },
+                Some(v) if v.is_none() || v.is_undefined() => match method {
+                    "lstrip" => s.trim_start(),
+                    "rstrip" => s.trim_end(),
+                    _ => s.trim(),
+                },
+                Some(v) => trim_method_chars(s, v.as_str()?, method),
+            };
+            Some(if trimmed.len() == s.len() {
+                value.clone()
+            } else {
+                Value::from(trimmed)
+            })
+        }
+        "replace" if !value.is_safe() && matches!(args.len(), 2 | 3) => {
+            let (old, new) = (args[0].as_str()?, args[1].as_str()?);
+            let count = match args.get(2) {
+                None => -1i32,
+                Some(v) if v.is_none() || v.is_undefined() => -1i32,
+                Some(v) => i32::try_from(v.clone()).ok()?,
+            };
+            if count == 0
+                || old == new
+                || (!old.is_empty() && memchr::memmem::find(s.as_bytes(), old.as_bytes()).is_none())
+            {
+                return Some(value.clone());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn python_method_callback(
     state: &State,
     value: &Value,
     method: &str,
     args: &[Value],
 ) -> std::result::Result<Value, MinijinjaError> {
-    if method == "replace"
-        && value.kind() == ValueKind::String
-        && PRESERVE_MARKS.with(std::cell::Cell::get)
-        && marks::has_marks(value.as_str().unwrap_or_default())
-        && matches!(args.len(), 2 | 3)
-    {
-        if let (Some(old), Some(new)) = (args[0].as_str(), args[1].as_str()) {
-            let count = match args.get(2) {
-                Some(v) => Some(i64::try_from(v.clone())?),
-                None => None,
-            };
-            return python_replace_filter(
-                value.clone(),
-                Cow::Borrowed(old),
-                Cow::Borrowed(new),
-                count,
-            );
+    if let Some(s) = value.as_str() {
+        if value.kind() == ValueKind::String {
+            if method == "replace"
+                && PRESERVE_MARKS.with(std::cell::Cell::get)
+                && marks::has_marks(s)
+                && matches!(args.len(), 2 | 3)
+            {
+                if let (Some(old), Some(new)) = (args[0].as_str(), args[1].as_str()) {
+                    let count = match args.get(2) {
+                        Some(v) => Some(i64::try_from(v.clone())?),
+                        None => None,
+                    };
+                    return python_replace_filter(
+                        value.clone(),
+                        Cow::Borrowed(old),
+                        Cow::Borrowed(new),
+                        count,
+                    );
+                }
+            }
+            if let Some(result) = try_zero_copy_string_method(value, s, method, args) {
+                return Ok(result);
+            }
         }
     }
     minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
