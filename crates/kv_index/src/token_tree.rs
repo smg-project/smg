@@ -1783,7 +1783,7 @@ impl TokenTree {
     /// Inserts may run beside the purge, so the count is debited by what each removal took out,
     /// never dropped whole; removed workers must be purged eagerly.
     pub fn remove_tenant_all(&self, tenant_id: &TenantId) {
-        self.remove_tenant_all_inner(tenant_id, |_| {}, || {});
+        self.remove_tenant_all_inner(tenant_id, |_| {}, || {}, |_| {});
     }
 
     fn remove_tenant_all_inner(
@@ -1791,6 +1791,7 @@ impl TokenTree {
         tenant_id: &TenantId,
         mut after_collect: impl FnMut(usize),
         mut after_remove: impl FnMut(),
+        mut after_recollect: impl FnMut(usize),
     ) {
         let expected_tokens = self.tenant_token_size(tenant_id);
         self.root
@@ -1805,13 +1806,11 @@ impl TokenTree {
         }
 
         let mut nodes: Vec<NodeRef> = Vec::new();
-        Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
-
-        let mut collected_tokens: usize = nodes.iter().map(|node| node.tokens.read().len()).sum();
+        let mut collected_tokens =
+            Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
         if collected_tokens != expected_tokens {
             nodes.clear();
-            self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
-            collected_tokens = nodes.iter().map(|node| node.tokens.read().len()).sum();
+            collected_tokens = Self::collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
         }
         let mut min_balance = expected_tokens.max(self.tenant_token_size(tenant_id));
         let mut min_collected = collected_tokens;
@@ -1832,7 +1831,6 @@ impl TokenTree {
 
             let mut removed = 0;
             let mut broken_link = false;
-            let mut skipped_leaf = false;
             while let Some((node, from_pending)) = nodes
                 .pop()
                 .map(|n| (n, false))
@@ -1845,7 +1843,6 @@ impl TokenTree {
                     } else {
                         let Some(removal) = self.remove_tenant_if_leaf(&node, tenant_id.as_ref())
                         else {
-                            skipped_leaf = true;
                             continue;
                         };
                         after_remove();
@@ -1910,33 +1907,28 @@ impl TokenTree {
             }
             self.sub_tenant_tokens(tenant_id, removed);
             let remaining = self.tenant_token_size(tenant_id);
-            let retry = broken_link || skipped_leaf;
-            if remaining == 0 || (!retry && budget_passes == Self::PURGE_PASSES) {
+            if remaining == 0 || (!broken_link && budget_passes == Self::PURGE_PASSES) {
                 break;
             }
             nodes.clear();
-            Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
-            let collected: usize = nodes.iter().map(|n| n.tokens.read().len()).sum();
-            let retry_progress = retry && (remaining < min_balance || collected < min_collected);
+            let mut got = Self::collect_tenant_nodes_pruned(&self.root, tenant_id, &mut nodes);
+            after_recollect(passes + 1);
+            let retry_progress = broken_link && (remaining < min_balance || got < min_collected);
             min_balance = min_balance.min(remaining);
             if !retry_progress || nodes.is_empty() {
                 if budget_passes == Self::PURGE_PASSES {
                     break;
                 }
                 budget_passes += 1;
-                if collected != remaining {
-                    self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
+                if got != remaining {
+                    let full = Self::collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
+                    got = if full > 0 { full } else { got };
                 }
             }
             if nodes.is_empty() {
                 break;
             }
-            let next_collected = if collected > 0 {
-                collected
-            } else {
-                nodes.iter().map(|n| n.tokens.read().len()).sum()
-            };
-            min_collected = min_collected.min(next_collected);
+            min_collected = min_collected.min(got);
             passes += 1;
             after_collect(passes);
         }
@@ -1964,9 +1956,10 @@ impl TokenTree {
         node: &NodeRef,
         tenant_id: &TenantId,
         result: &mut Vec<NodeRef>,
-    ) {
+    ) -> usize {
         // A stack, not recursion: a path is as deep as the sequences inserted
         // along it nest, and a frame per level would overflow the thread.
+        let mut collected = 0;
         let mut stack = vec![Arc::clone(node)];
         while let Some(node) = stack.pop() {
             #[cfg(test)]
@@ -1979,33 +1972,35 @@ impl TokenTree {
                 {
                     continue;
                 }
+                collected += child.tokens.read().len();
                 result.push(Arc::clone(child));
                 stack.push(Arc::clone(child));
             }
         }
+        collected
     }
 
     fn collect_tenant_nodes(
-        &self,
         node: &NodeRef,
         tenant_id: &TenantId,
         result: &mut Vec<NodeRef>,
-    ) {
+    ) -> usize {
+        let tenant = tenant_id.as_ref();
+        let mut collected = 0;
         let mut stack = vec![Arc::clone(node)];
         while let Some(node) = stack.pop() {
             #[cfg(test)]
             PURGE_COLLECT_VISITS.with(|n| n.set(n.get() + 1));
-            if !Arc::ptr_eq(&node, &self.root)
-                && node
-                    .tenant_last_access_time
-                    .contains_key(tenant_id.as_ref())
-            {
-                result.push(Arc::clone(&node));
-            }
             for child in &node.children {
-                stack.push(Arc::clone(child.value()));
+                let child = child.value();
+                if child.tenant_last_access_time.contains_key(tenant) {
+                    collected += child.tokens.read().len();
+                    result.push(Arc::clone(child));
+                }
+                stack.push(Arc::clone(child));
             }
         }
+        collected
     }
 
     const MAX_EVICTION_PASSES: usize = 32;

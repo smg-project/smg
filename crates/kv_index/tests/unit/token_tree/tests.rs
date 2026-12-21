@@ -4935,6 +4935,7 @@ fn remove_tenant_all_queues_parent_snapshot_across_concurrent_splits() {
                 tree.insert_tokens(&full[..pages * PAGE_SIZE], "t2");
             }
         },
+        |_| {},
     );
 
     assert_eq!(
@@ -4974,6 +4975,7 @@ fn remove_tenant_all_waits_for_guarded_credit_on_split_prefix() {
                     }
                 },
                 || {},
+                |_| {},
             );
         });
 
@@ -5075,6 +5077,7 @@ fn remove_tenant_all_queues_parent_of_stripped_node_and_waits_for_its_credit() {
                     }
                 },
                 || {},
+                |_| {},
             );
         });
 
@@ -5164,6 +5167,7 @@ fn remove_tenant_all_purges_ancestors_across_concurrent_splits() {
             }
         },
         || {},
+        |_| {},
     );
     assert_eq!(
         tree.tenant_token_size(&tenant("t1")),
@@ -5189,6 +5193,7 @@ fn remove_tenant_all_purges_ancestors_across_concurrent_splits() {
             }
         },
         || {},
+        |_| {},
     );
     assert_eq!(
         passes, 1,
@@ -5252,6 +5257,7 @@ fn remove_tenant_all_full_walk_checks_parent_once_in_linear_time() {
             }
         },
         || {},
+        |_| {},
     );
     let split_checks = CHILD_TENANT_CHECKS.with(|n| n.get());
     assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
@@ -5299,6 +5305,7 @@ fn remove_tenant_all_deduplicates_unowned_ancestor_hops_in_linear_time() {
                 tree.evict_tenant(&tenant("t1"), 0);
             }
         },
+        |_| {},
     );
     let hops = PURGE_ANCESTOR_HOPS.with(|n| n.get());
 
@@ -5349,6 +5356,7 @@ fn remove_tenant_all_queues_detached_grandparent_after_concurrent_eviction() {
             };
             tree.evict_tenant(&tenant("t1"), n - 1);
         },
+        |_| {},
     );
 
     assert_eq!(
@@ -5370,7 +5378,7 @@ fn remove_tenant_all_does_not_abandon_leaf_when_concurrent_insert_credit_is_dela
             probe.insert_tokens(&seq_a, "t1");
             probe.insert_tokens(cand, "t1");
             let mut nodes = Vec::new();
-            probe.collect_tenant_nodes(&probe.root, &tenant("t1"), &mut nodes);
+            TokenTree::collect_tenant_nodes(&probe.root, &tenant("t1"), &mut nodes);
             nodes
                 .last()
                 .is_some_and(|n| n.tokens.read().len() == 2 * PAGE_SIZE)
@@ -5461,6 +5469,7 @@ fn remove_tenant_all_queues_parent_snapshot_after_zero_token_removal() {
             }
         },
         || {},
+        |_| {},
     );
 
     assert_eq!(
@@ -5486,6 +5495,7 @@ fn remove_tenant_all_queues_parent_snapshot_after_zero_token_removal() {
             }
         },
         || {},
+        |_| {},
     );
 
     assert_eq!(
@@ -5631,6 +5641,7 @@ fn remove_tenant_all_retries_collection_after_broken_parent_link() {
         || {
             tree.evict_tenant(&tenant("t2"), 0);
         },
+        |_| {},
     );
 
     assert_eq!(
@@ -5657,6 +5668,7 @@ fn remove_tenant_all_retries_collection_after_broken_parent_link() {
             }
         },
         || {},
+        |_| {},
     );
 
     assert_eq!(
@@ -5697,6 +5709,7 @@ fn remove_tenant_all_walks_parent_of_detached_pending_node() {
                 tree.evict_tenant(&tenant("t1"), remaining - 1);
             }
         },
+        |_| {},
     );
 
     assert_eq!(
@@ -5735,6 +5748,7 @@ fn remove_tenant_all_walks_parent_of_detached_pending_node() {
                 tree.evict_tenant(&tenant("t1"), remaining - 2);
             }
         },
+        |_| {},
     );
 
     assert_eq!(passes, 2);
@@ -5803,6 +5817,7 @@ fn remove_tenant_all_recognizes_shrinking_reachable_ownership_with_deferred_evic
                 tree.evict_tenant(&tenant("t2"), n - 2);
             },
             || {},
+            |_| {},
         );
 
         reachable_before_debit = reachable_tokens(&tree, "t1");
@@ -5856,6 +5871,7 @@ fn remove_tenant_all_broken_link_retries_prune_unrelated_subtrees() {
         || {
             tree.evict_tenant(&tenant("t2"), 0);
         },
+        |_| {},
     );
     let visits = PURGE_COLLECT_VISITS.with(|n| n.get());
 
@@ -5923,6 +5939,7 @@ fn remove_tenant_all_revalidates_cached_unowned_ancestor_after_skipped_leaf() {
                 assert_eq!(reachable_tokens(&tree, "t1"), 1);
             }
         },
+        |_| {},
     );
 
     assert_eq!(
@@ -5984,6 +6001,7 @@ fn remove_tenant_all_revalidates_cached_unowned_ancestor_after_skipped_leaf() {
                 assert_eq!(reachable_tokens(&tree, "t1"), 1);
             }
         },
+        |_| {},
     );
 
     assert_eq!(
@@ -5992,5 +6010,148 @@ fn remove_tenant_all_revalidates_cached_unowned_ancestor_after_skipped_leaf() {
     );
     assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
     assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_captures_edge_lengths_during_collection_across_concurrent_splits() {
+    let full: Vec<TokenId> = (388_000..388_010).collect();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full, "t1");
+    tree.insert_tokens(&full, "t2");
+
+    let paused = AtomicUsize::new(0);
+    let allow = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let mut passes = 0usize;
+    let mut reachable_before_debit = usize::MAX;
+    let mut counted_before_debit = 0usize;
+
+    let wait_for_pause = |target: usize| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while paused.load(Ordering::Acquire) < target && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            paused.load(Ordering::Acquire),
+            target,
+            "evictor never reached pause {target}"
+        );
+    };
+
+    thread::scope(|scope| {
+        let _abort_guard = ReleaseFlag(&abort);
+        let evictor = scope.spawn(|| {
+            tree.evict_tenant_inner(&tenant("t1"), 2, || {
+                let step_num = paused.fetch_add(1, Ordering::AcqRel) + 1;
+                while allow.load(Ordering::Acquire) < step_num && !abort.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+            });
+        });
+
+        wait_for_pause(1);
+
+        tree.remove_tenant_all_inner(
+            &tenant("t1"),
+            |pass| {
+                passes = pass;
+                let Some(&n) = [10usize, 8, 6, 4].get(pass - 1) else {
+                    return;
+                };
+                if pass != 2 {
+                    tree.insert_tokens(&full[..n - 2], "t2");
+                }
+                allow.store(pass, Ordering::Release);
+                wait_for_pause(pass + 1);
+                tree.insert_tokens(&full[..n - 1], "t2");
+                tree.evict_tenant(&tenant("t2"), n - 2);
+            },
+            || {},
+            |recollect_pass| {
+                if recollect_pass == 2 {
+                    tree.insert_tokens(&full[..6], "t2");
+                }
+            },
+        );
+
+        reachable_before_debit = reachable_tokens(&tree, "t1");
+        counted_before_debit = tree.tenant_token_size(&tenant("t1"));
+        allow.store(5, Ordering::Release);
+        evictor.join().unwrap();
+    });
+
+    assert_eq!(
+        reachable_before_debit, 0,
+        "t1 retained reachable tokens after post-collection split (passes={passes}, counted_before_debit={counted_before_debit})"
+    );
+    assert_eq!(passes, 5);
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    let probe = TokenTree::with_config(1, EvictionPolicy::Lru);
+    probe.insert_tokens(&full[..8], "t1");
+    let mut pruned_nodes = Vec::new();
+    let pruned_len =
+        TokenTree::collect_tenant_nodes_pruned(&probe.root, &tenant("t1"), &mut pruned_nodes);
+    let mut full_nodes = Vec::new();
+    let full_len = TokenTree::collect_tenant_nodes(&probe.root, &tenant("t1"), &mut full_nodes);
+    probe.insert_tokens(&full[..6], "t2");
+    assert_eq!(pruned_len, 8);
+    assert_eq!(full_len, 8);
+    assert_eq!(pruned_nodes[0].tokens.read().len(), 2);
+    assert_eq!(full_nodes[0].tokens.read().len(), 2);
+}
+
+#[test]
+fn remove_tenant_all_bounds_passes_under_shrinking_concurrent_sibling_inserts() {
+    const K: usize = 10;
+    const N: usize = 256;
+    let prefix: TokenId = 389_000;
+    let make_sibling = |len: usize| -> Vec<TokenId> {
+        let mut seq = Vec::with_capacity(1 + len);
+        seq.push(prefix);
+        seq.push(389_100 + len as TokenId);
+        for i in 1..len {
+            seq.push(389_200 + i as TokenId);
+        }
+        seq
+    };
+
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    for i in 0..N as TokenId {
+        tree.insert_tokens(&[prefix, 390_000 + i], "t2");
+    }
+    tree.insert_tokens(&make_sibling(K), "t1");
+
+    PURGE_COLLECT_VISITS.with(|n| n.set(0));
+    let mut passes = 0usize;
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if pass < K {
+                tree.insert_tokens(&make_sibling(K - pass), "t1");
+            }
+        },
+        || {},
+        |_| {},
+    );
+    let visits = PURGE_COLLECT_VISITS.with(|n| n.get());
+
+    assert_eq!(
+        passes,
+        TokenTree::PURGE_PASSES,
+        "ordinary shrinking concurrent inserts bypassed PURGE_PASSES ({passes} passes, {visits} visits)"
+    );
+    assert!(
+        visits <= 3 * TokenTree::PURGE_PASSES,
+        "collector visits exceeded PURGE_PASSES bound ({visits} visits across {passes} passes)"
+    );
+    let expected_t1 = 1 + (K - TokenTree::PURGE_PASSES);
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), expected_t1);
+    assert_eq!(reachable_tokens(&tree, "t1"), expected_t1);
+    assert_eq!(tree.tenant_token_size(&tenant("t2")), 1 + N);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
