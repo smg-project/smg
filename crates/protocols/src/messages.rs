@@ -1346,9 +1346,7 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
     #[cold]
     #[inline(never)]
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
-        let d = SeqAccessDeserializer::new(seq);
-        self.0.push(InputContentBlock::deserialize(d)?);
-        Ok(())
+        crate::kind_read::push_seq_item::<InputContentBlock, _, _>(seq, self.0)
     }
     #[inline]
     fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
@@ -1436,8 +1434,8 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
 
 #[inline(never)]
 fn read_direct_input_blocks<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<InputBlocks, A::Error> {
-    let cap = 4096 / size_of::<InputContentBlock>();
-    let mut b = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(cap));
+    let cap = crate::kind_read::cautious_capacity::<InputContentBlock>(seq.size_hint());
+    let mut b = Vec::with_capacity(cap);
     let mut before: Option<crate::kind_read::Before<'de>> = None;
     while seq
         .next_element_seed(PushInputBlock(&mut b, &mut before))?
@@ -1473,8 +1471,8 @@ impl<'de> Deserialize<'de> for InputContent {
                         Ok(())
                     }
                 }
-                let cap = 1024 * 1024 / size_of::<InputContentBlock>();
-                let mut b = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(cap));
+                let cap = crate::kind_read::cautious_capacity::<InputContentBlock>(seq.size_hint());
+                let mut b = Vec::with_capacity(cap);
                 while seq.next_element_seed(PushDerived(&mut b))?.is_some() {}
                 Ok(InputContent::Blocks(b))
             }
@@ -1592,10 +1590,11 @@ pub struct TextBlock {
 
 const _: fn(&TextBlock) = |b| {
     let TextBlock {
-        text: _,
+        text,
         cache_control: _,
         citations: _,
     } = b;
+    let _: &String = text;
 };
 
 macro_rules! block_key_seed {
@@ -1867,11 +1866,12 @@ pub struct ToolUseBlock {
 
 const _: fn(&ToolUseBlock) = |b| {
     let ToolUseBlock {
-        id: _,
-        name: _,
-        input: _,
+        id,
+        name,
+        input,
         cache_control: _,
     } = b;
+    let _: (&String, &String, &Value) = (id, name, input);
 };
 
 block_key_seed!(ToolUseKeySeed -> ToolUseField {
@@ -1990,11 +1990,12 @@ pub struct ToolResultBlock {
 
 const _: fn(&ToolResultBlock) = |b| {
     let ToolResultBlock {
-        tool_use_id: _,
+        tool_use_id,
         content: _,
-        is_error: _,
+        is_error,
         cache_control: _,
     } = b;
+    let _: (&String, &Option<bool>) = (tool_use_id, is_error);
 };
 
 block_key_seed!(ToolResultKeySeed -> ToolResultField {

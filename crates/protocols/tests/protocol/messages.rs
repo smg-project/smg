@@ -2019,7 +2019,7 @@ fn input_content_blocks_direct_derived_parity_strict_nested_and_forged_size_hint
         r#"{"model":"m","max_tokens":64,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","extra":"\udc00"}]}]}]}"#,
         r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"file","file_id":"f1"},"extra":1e400}]}]}"#,
         r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"search_result","source":"https://example.com","title":"T","content":[{"text":"b","type":{"text":null,"extra":1}}]}]}]}"#,
-        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":1,"text":"a"}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":0,"text":"a"}]}]}"#,
         r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{}]}]}"#,
     ];
 

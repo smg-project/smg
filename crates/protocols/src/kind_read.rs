@@ -175,7 +175,7 @@ pub(crate) type Before<'de> = Vec<(Cow<'de, str>, Held<'de>)>;
 /// matching serde's cautious preallocation cap.
 const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
 
-fn cautious_capacity<T>(hint: Option<usize>) -> usize {
+pub(crate) fn cautious_capacity<T>(hint: Option<usize>) -> usize {
     if size_of::<T>() == 0 {
         0
     } else {
@@ -377,10 +377,39 @@ pub(crate) fn push_late_tag<'de, T: ByKind, S: Sink<T>, A: MapAccess<'de>>(
     out: &mut S,
     map: A,
 ) -> Result<(), A::Error> {
+    let res = visit_late_tag_map::<T, Outer, S, A>(first, before, out, map);
     if let Some(buf) = before.as_mut() {
         buf.clear();
     }
-    visit_late_tag_map::<T, Outer, S, A>(first, before, out, map)
+    res
+}
+
+#[cold]
+fn push_seq_with<'de, T: ByKind, P: Pass<'de>, S: Sink<T>, A: SeqAccess<'de>>(
+    mut seq: A,
+    out: &mut S,
+) -> Result<(), A::Error> {
+    let kind = seq
+        .next_element_seed(TagSeed::<T::Kind>(PhantomData))?
+        .ok_or_else(|| de::Error::missing_field(T::KEY))?;
+    let mut slot = FirstSlot(None);
+    P::push_seq(kind, &mut seq, &mut slot)?;
+    if seq.next_element_seed(Checked)?.is_some() {
+        return Err(other_kind());
+    }
+    if let Some(item) = slot.0 {
+        out.push(item, P::FIT);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn push_seq_item<'de, T: ByKind, S: Sink<T>, A: SeqAccess<'de>>(
+    seq: A,
+    out: &mut S,
+) -> Result<(), A::Error> {
+    push_seq_with::<T, Outer, S, A>(seq, out)
 }
 
 impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> Visitor<'de>
@@ -400,19 +429,8 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> Visitor<'de>
     // path inlined, and reading the tag through `TagSeed` avoids adding a
     // second caller to `T::Kind::deserialize` while preserving tag strictness.
     #[cold]
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let kind = seq
-            .next_element_seed(TagSeed::<T::Kind>(PhantomData))?
-            .ok_or_else(|| de::Error::missing_field(T::KEY))?;
-        let mut slot = FirstSlot(None);
-        P::push_seq(kind, &mut seq, &mut slot)?;
-        if seq.next_element_seed(Checked)?.is_some() {
-            return Err(other_kind());
-        }
-        if let Some(item) = slot.0 {
-            self.items.push(item, P::FIT);
-        }
-        Ok(())
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        push_seq_with::<T, P, S, A>(seq, self.items)
     }
 
     #[inline]
@@ -2076,16 +2094,19 @@ mod tests {
             r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":{"type":"future_caller","a":1,"a":2,"a":3}}"#,
             r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","cache_control":{"type":0}},{"type":"document","source":{"type":1,"data":"plain"}}]}"#,
             r#"{"text":"ok","type":"text","extra":[0,0,0]}"#,
+            r#"["document",{"type":"text","data":"ok","extra":[0,0,0]},null,null,null,null]"#,
         ];
         let bad = [
             r#"{"type":"unknown","text":"x"}"#,
             r#"{"text":"ok","type":"text","extra":1e400}"#,
             r#"{"text":"ok","type":"text","extra":"\udc00"}"#,
+            r#"["document",{"type":"text","data":"ok","extra":1e400},null,null,null,null]"#,
             r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","extra":1e400}]}"#,
             r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","extra":"\udc00"}]}"#,
             r#"{"text":"x","type":"unknown"}"#,
             r#"{"text":"x"}"#,
             r"{}",
+            r#"{"type":0,"text":"x"}"#,
             r#"{"type":1,"text":"x"}"#,
             r#"{"type":null,"text":"x"}"#,
             r#"{"type":{},"text":"x"}"#,
