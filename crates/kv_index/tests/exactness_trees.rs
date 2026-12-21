@@ -5,16 +5,20 @@
 //! ending size against `max_size` are not asserted.
 //! One test per tree (process-wide clocks). Env: `KV_INDEX_TREE_CALLS` (1000),
 //! `KV_INDEX_TREE_SEEDS` (3), `KV_INDEX_EXACTNESS_SEED` (base seed).
+//! Also pins `ModelTrees` and `ReferenceIndexer` public-API invariants.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
-use kv_index::{StringMatchResult, StringTree, TenantId, TokenMatchResult, TokenTree};
+use kv_index::{
+    ModelTrees, ReferenceIndexer, StoredBlock, StringMatchResult, StringTree, TenantId,
+    TokenMatchResult, TokenTree,
+};
 
 mod common;
-use common::Rng;
+use common::{blocks_of, content, Rng};
 
 /// Text units: Unicode scalar values (`StringTree`) or token IDs (`TokenTree`).
 type Text = Vec<u32>;
@@ -694,4 +698,89 @@ fn the_token_tree_answers_as_the_reference_at_every_call() {
         || Production::Tokens(TokenTree::with_config(4, Default::default())),
         false,
     );
+}
+
+fn chain_blocks(stream: u64, len: usize) -> Vec<StoredBlock> {
+    let contents: Vec<_> = (0..len).map(|pos| content(stream, pos)).collect();
+    blocks_of(&contents)
+}
+
+#[test]
+fn model_trees_token_tree_count_tracks_distinct_token_trees_only() {
+    let trees = ModelTrees::new(4);
+    assert_eq!(trees.token_tree_count(), 0);
+    assert_eq!(trees.string_tree_count(), 0);
+
+    let _string_only = trees.string_tree_or_new("model-string");
+    assert_eq!(trees.string_tree_count(), 1);
+    assert_eq!(trees.token_tree_count(), 0);
+
+    let model_a = trees.token_tree_or_new("model-a");
+    assert_eq!(trees.token_tree_count(), 1);
+    assert_eq!(trees.string_tree_count(), 1);
+
+    let model_a_again = trees.token_tree_or_new("model-a");
+    assert!(Arc::ptr_eq(&model_a, &model_a_again));
+    assert_eq!(trees.token_tree_count(), 1);
+
+    let _string_for_a = trees.string_tree_or_new("model-a");
+    assert_eq!(trees.string_tree_count(), 2);
+    assert_eq!(trees.token_tree_count(), 1);
+
+    let model_b = trees.token_tree_or_new("model-b");
+    assert!(!Arc::ptr_eq(&model_a, &model_b));
+    assert_eq!(trees.token_tree_count(), 2);
+    assert_eq!(trees.token_trees().len(), 2);
+}
+
+#[test]
+fn reference_indexer_worker_block_count_tracks_stores_removals_and_clears() {
+    let mut reference = ReferenceIndexer::new();
+    assert_eq!(reference.worker_block_count(1), 0);
+    assert_eq!(reference.worker_block_count(99), 0);
+
+    let shared_tail = content(10, 1);
+    let chain_a = blocks_of(&[content(10, 0), shared_tail]);
+    let chain_b = blocks_of(&[content(11, 0), shared_tail]);
+    assert_ne!(chain_a[0].seq_hash, chain_b[0].seq_hash);
+    assert_ne!(chain_a[1].seq_hash, chain_b[1].seq_hash);
+    assert_eq!(chain_a[1].content_hash, chain_b[1].content_hash);
+
+    reference
+        .apply_stored(1, &chain_a, None)
+        .expect("first 2-block chain store");
+    assert_eq!(reference.worker_block_count(1), 2);
+    assert_eq!(reference.worker_block_count(99), 0);
+
+    reference
+        .apply_stored(1, &chain_b, None)
+        .expect("second 2-block chain sharing position-1 content");
+    assert_eq!(reference.worker_block_count(1), 4);
+
+    reference.apply_removed(1, &[chain_b[1].seq_hash]);
+    assert_eq!(reference.worker_block_count(1), 3);
+
+    reference.apply_removed(1, &[chain_a[1].seq_hash]);
+    assert_eq!(reference.worker_block_count(1), 2);
+
+    reference.apply_removed(1, &[chain_a[0].seq_hash, chain_b[0].seq_hash]);
+    assert_eq!(reference.worker_block_count(1), 0);
+
+    let chain_w2 = chain_blocks(12, 2);
+    reference
+        .apply_stored(2, &chain_w2, None)
+        .expect("second worker store");
+    assert_eq!(reference.worker_block_count(2), 2);
+
+    reference.apply_cleared(2);
+    assert_eq!(reference.worker_block_count(2), 0);
+
+    let chain_w3 = chain_blocks(13, 2);
+    reference
+        .apply_stored(3, &chain_w3, None)
+        .expect("third worker store");
+    assert_eq!(reference.worker_block_count(3), 2);
+
+    reference.remove_worker(3);
+    assert_eq!(reference.worker_block_count(3), 0);
 }

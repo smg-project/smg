@@ -1,6 +1,6 @@
-//! Slab and arena sizing invariants of [`ChainIndex`]: single-word coverage chunks for up to 64
-//! workers, forwarding-table slot reuse across splits, and power-of-two growth of partial-holder
-//! tables.
+//! Slab, arena, and [`ChainBlockMap`] sizing invariants of [`ChainIndex`]: single-word coverage
+//! chunks for up to 64 workers, forwarding-table slot reuse across splits, power-of-two growth
+//! of partial-holder tables, and exact 3/4-load batch capacity.
 
 use kv_index::{
     compute_content_hash, request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndex,
@@ -211,4 +211,75 @@ fn partial_table_growth_at_power_of_two_needed_doubles_once() {
     for &(worker, _) in &live_partials {
         assert_eq!(scores.get(&worker), Some(&4));
     }
+}
+
+#[test]
+fn chain_block_map_keeps_exact_three_quarter_load_capacity_on_batch_store() {
+    let index = ChainIndex::new();
+    let w1 = index.intern_worker("w1").expect("worker 1");
+    let w2 = index.intern_worker("w2").expect("worker 2");
+
+    let mut map1 = ChainBlockMap::new();
+    assert_eq!(map1.len(), 0);
+    assert_eq!(map1.capacity(), 0);
+
+    let blocks12 = chain_blocks(1, 12);
+    index
+        .apply_stored(w1, &blocks12, None, &mut map1)
+        .expect("12-block batch store");
+    assert_eq!(map1.len(), 12);
+    assert_eq!(
+        map1.capacity(),
+        16,
+        "12 blocks fit at exact 3/4 load in 16 slots without doubling"
+    );
+
+    // Fresh root chain (`None` parent) skips parent re-insertion so `insert_run` reserves directly.
+    let extra1 = chain_blocks(2, 1);
+    index
+        .apply_stored(w1, &extra1, None, &mut map1)
+        .expect("13th block store");
+    assert_eq!(map1.len(), 13);
+    assert_eq!(
+        map1.capacity(),
+        32,
+        "13th block exceeds 3/4 of 16 slots and grows capacity to 32"
+    );
+    assert_eq!(index.worker_block_count(w1), 13);
+
+    let more12 = chain_blocks(3, 12);
+    index
+        .apply_stored(w1, &more12, None, &mut map1)
+        .expect("12-block batch store on populated map");
+    assert_eq!(map1.len(), 25);
+    assert_eq!(
+        map1.capacity(),
+        64,
+        "25th block in a populated batch exceeds 3/4 of 32 slots and grows capacity to 64"
+    );
+    assert_eq!(index.worker_block_count(w1), 25);
+
+    let mut map2 = ChainBlockMap::new();
+    let blocks24 = chain_blocks(4, 24);
+    index
+        .apply_stored(w2, &blocks24, None, &mut map2)
+        .expect("24-block batch store");
+    assert_eq!(map2.len(), 24);
+    assert_eq!(
+        map2.capacity(),
+        32,
+        "24 blocks fit at exact 3/4 load in 32 slots without doubling"
+    );
+
+    let extra2 = chain_blocks(5, 1);
+    index
+        .apply_stored(w2, &extra2, None, &mut map2)
+        .expect("25th block store");
+    assert_eq!(map2.len(), 25);
+    assert_eq!(
+        map2.capacity(),
+        64,
+        "25th block exceeds 3/4 of 32 slots and grows capacity to 64"
+    );
+    assert_eq!(index.worker_block_count(w2), 25);
 }
