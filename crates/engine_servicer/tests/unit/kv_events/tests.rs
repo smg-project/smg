@@ -4838,3 +4838,101 @@ async fn owned_clear_before_unowned_clear_at_cursor_still_restarts() {
     assert_eq!(second.sequence_number, 1);
     assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
 }
+
+#[tokio::test]
+async fn relay_exports_kv_event_drops_by_reason_and_keeps_them_monotonic_across_restarts() {
+    use crate::metrics::{names, Identity, ServicerMetrics, Snapshot};
+
+    let mut lab = start_lab(100, false).await;
+    let metrics = ServicerMetrics::new(
+        &Identity {
+            model: "served".to_string(),
+            wire: "sglang",
+            ranks: 1,
+            max_model_len: 100,
+            matches_string_stops: false,
+            processes_media: false,
+        },
+        true,
+    )
+    .expect("metrics");
+    lab.relay.set_metrics(Arc::clone(&metrics));
+    lab.prime().await;
+
+    let mut stream = lab.subscribe(0).expect("live");
+    assert_eq!(read(&mut stream).await.sequence_number, 0);
+
+    let pad: u64 = 750_437_259_385_834_976;
+    let mixed_batch = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {
+            "type": "BlockStored",
+            "block_hashes": [10, 11, 12],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4, 5, pad, 7, 8, 9, 10, 11, 12],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        },
+        {
+            "type": "BlockStored",
+            "block_hashes": [20],
+            "parent_block_hash": null,
+            "token_ids": [pad, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        },
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, -2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(1, &mixed_batch).await;
+
+    let forwarded = read(&mut stream).await;
+    assert_eq!(forwarded.sequence_number, 1);
+    assert_eq!(forwarded.events.len(), 1);
+    let prefix = stored(&forwarded.events[0]);
+    assert_eq!(prefix.blocks.len(), 1);
+    assert_eq!(prefix.blocks[0].block_hash, 10);
+    assert_eq!(prefix.blocks[0].token_ids, vec![1, 2, 3, 4]);
+
+    let body = metrics.render(Snapshot::default());
+    let metric = |text: &str, reason: &str| {
+        let prefix = format!("{}{{", names::KV_EVENTS_DROPPED_TOTAL);
+        let needle = format!("reason=\"{reason}\"");
+        text.lines()
+            .find(|line| line.starts_with(&prefix) && line.contains(&needle))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    assert_eq!(metric(&body, "wide_token"), Some(2));
+    assert_eq!(metric(&body, "malformed"), Some(1));
+    assert_eq!(metric(&body, "unknown_type"), Some(0));
+
+    let restart_batch = rmp_serde::to_vec_named(&serde_json::json!([3.0, [
+        {
+            "type": "BlockStored",
+            "block_hashes": [40],
+            "parent_block_hash": null,
+            "token_ids": [pad, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &restart_batch).await;
+    assert_eq!(read_error(&mut stream).await.code(), tonic::Code::DataLoss);
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+    let after_restart = metrics.render(Snapshot::default());
+    assert_eq!(metric(&after_restart, "wide_token"), Some(3));
+    assert_eq!(metric(&after_restart, "malformed"), Some(1));
+}

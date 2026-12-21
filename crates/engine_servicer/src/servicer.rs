@@ -114,10 +114,14 @@ impl Shared {
         tokenizer_dir: Option<String>,
         warmup_nonce: Option<String>,
     ) -> Self {
+        let kv_relay = kv_relay.into();
+        if let KvRelayState::Ready(relay) = &kv_relay {
+            relay.set_metrics(Arc::clone(&metrics));
+        }
         let engine = EngineLink::default();
         let loads = LoadTracker::new(engine.load_signal.clone());
         Self {
-            kv_relay: RwLock::new(kv_relay.into()),
+            kv_relay: RwLock::new(kv_relay),
             kv_load_source: OnceLock::new(),
             tokenizer_dir,
             engine,
@@ -281,6 +285,7 @@ impl Shared {
         if let Some(source) = self.kv_load_source.get() {
             relay.set_load_source(Arc::clone(source));
         }
+        relay.set_metrics(Arc::clone(&self.metrics));
         relay.start_at_boot();
         // Drop any replaced relay outside the write guard so its Drop impl
         // never runs while holding the `kv_relay` lock.

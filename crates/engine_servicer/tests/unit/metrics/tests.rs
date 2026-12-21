@@ -560,3 +560,54 @@ fn a_failed_scrape_answers_500_once_and_the_next_renders_again() {
     assert!(sample(&body, names::METRICS_SCRAPE_SECONDS, "wire=\"test\"").is_some());
     listener.stop(Duration::from_secs(5)).unwrap();
 }
+
+#[test]
+fn kv_events_dropped_counts_each_reason_independently() {
+    let disabled = ServicerMetrics::new(&identity(1), false).unwrap();
+    disabled.kv_events_dropped(DropReason::WideToken, 3);
+    assert_eq!(disabled.render(snapshot()), "");
+
+    let metrics = ServicerMetrics::new(&identity(1), true).unwrap();
+    let before = metrics.render(snapshot());
+    assert!(before.contains("# HELP smg_servicer_kv_events_dropped_total "));
+    assert!(before.contains("# TYPE smg_servicer_kv_events_dropped_total counter"));
+    for reason in DropReason::ALL {
+        assert_eq!(
+            sample(
+                &before,
+                names::KV_EVENTS_DROPPED_TOTAL,
+                &format!("reason=\"{}\"", reason.as_str()),
+            ),
+            Some(0.0),
+            "{reason:?}"
+        );
+    }
+
+    metrics.kv_events_dropped(DropReason::WideToken, 2);
+    metrics.kv_events_dropped(DropReason::Malformed, 1);
+    let after = metrics.render(snapshot());
+    assert_eq!(
+        sample(
+            &after,
+            names::KV_EVENTS_DROPPED_TOTAL,
+            "reason=\"wide_token\""
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        sample(
+            &after,
+            names::KV_EVENTS_DROPPED_TOTAL,
+            "reason=\"malformed\""
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        sample(
+            &after,
+            names::KV_EVENTS_DROPPED_TOTAL,
+            "reason=\"unknown_type\""
+        ),
+        Some(0.0)
+    );
+}

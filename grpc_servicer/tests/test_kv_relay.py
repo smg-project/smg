@@ -783,6 +783,141 @@ def test_a_non_batch_payload_is_an_error():
         kv_relay.decode_batch(msgspec.msgpack.encode({"not": "a batch"}))
 
 
+def test_wide_token_stores_forward_leading_u32_prefix_and_drop_wide_tail():
+    pad = 750_437_259_385_834_976
+    u32_max = (1 << 32) - 1
+    payload = _batch(
+        [
+            _store([9], [101, 102, 103, 104]),
+            _store(
+                [10, 11, 12],
+                [1, 2, 3, u32_max, u32_max + 1, pad, 7, 8, 9, 10, 11, 12],
+                parent_block_hash=9,
+                cache_salt="tenant-a",
+                session_id="req-mm",
+            ),
+            _store([20, 21], [1, pad, 3, 4, 5, 6, 7, 8]),
+            _store([30], [1, -2, 3, 4]),
+            _store([31], [1, pad, "bad", 4]),
+            _store([32], [pad, [1, 2]]),
+            _store(
+                [40, 41],
+                [[1, 2], [2, 3], [3, 4], [4, 5], [5, pad], [pad, 7], [7, 8], [8, 9]],
+            ),
+            _store([42], [[1, 2], [2, 3], [3, 4], [4, pad]]),
+            _store([50, 50], [1, 2, 3, 4, 5, pad, 7, 8]),
+            _store([51], [1, 2, 3, 4, 5, pad]),
+        ]
+    )
+    batches, counts = _normalize([payload])
+    events = batches[0].events
+    assert len(events) == 3
+    first = events[1].stored
+    assert first.parent_block_hash == 9
+    assert first.cache_salt == "tenant-a"
+    assert first.session_id == "req-mm"
+    assert [(b.block_hash, list(b.token_ids)) for b in first.blocks] == [(10, [1, 2, 3, u32_max])]
+    second = events[2].stored
+    assert [(b.block_hash, list(b.token_ids)) for b in second.blocks] == [(40, [1, 2, 3, 4])]
+    assert counts.forwarded_stored == 3
+    assert counts.bigram_stores == 1
+    assert counts.dropped == {
+        "wide_token": 4,
+        "malformed": 3,
+        "self_referencing_hashes": 1,
+        "unaligned_blocks": 1,
+    }
+    assert kv_relay.parse_event(_store([33], [1, 1 << 64, 3, 4])).kind == "malformed"
+
+
+def test_wide_token_prefix_verifies_sglang_hash_and_counts_duplicate_prefix():
+    pad = 750_437_259_385_834_976
+    prefix_hash = kv_relay.sglang_chain([1, 2, 3, 4], 4)[0][1]
+    normalizer = kv_relay.Normalizer(hash_check="sglang")
+    batch = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([prefix_hash, 101], [1, 2, 3, 4, pad, pad, pad, pad]),
+                    _store([prefix_hash, 102], [1, 2, 3, 4, pad + 1, pad + 1, pad + 1, pad + 1]),
+                    _store([201], [9, 10, 11, 12], parent_block_hash=101),
+                ]
+            )
+        ),
+        1,
+    )
+    assert len(batch.events) == 3
+    assert [b.block_hash for b in batch.events[0].stored.blocks] == [prefix_hash]
+    assert [b.block_hash for b in batch.events[1].stored.blocks] == [prefix_hash]
+    assert normalizer.counts.duplicate_stores == 1
+    assert normalizer.counts.hash_checked == 2
+    assert normalizer.counts.hash_mismatch == 0
+    assert normalizer.counts.hash_unverifiable == 1
+    assert normalizer.counts.dropped == {"wide_token": 2}
+
+
+def test_wide_token_truncated_continuation_drops_without_live_parent():
+    pad = 750_437_259_385_834_976
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([10, 11], [1, 2, 3, 4, pad, 6, 7, 8]),
+                    _store([12, 13], [9, 10, 11, 12, pad, 14, 15, 16], parent_block_hash=11),
+                    _store([20], [21, 22, 23, 24]),
+                    _store([21, 22], [25, 26, 27, 28, pad, 30, 31, 32], parent_block_hash=20),
+                    _store([30], [41, 42, 43, 44], medium="CPU_PINNED"),
+                    _store([31, 32], [45, 46, 47, 48, pad, 50, 51, 52], parent_block_hash=30),
+                ],
+                rank=0,
+            ),
+            _batch(
+                [_store([41, 42], [55, 56, 57, 58, pad, 60, 61, 62], parent_block_hash=20)],
+                rank=1,
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [20], "medium": "GPU"},
+                    _store([23, 24], [33, 34, 35, 36, pad, 38, 39, 40], parent_block_hash=20),
+                ],
+                rank=0,
+            ),
+        ]
+    )
+    forwarded_0 = [
+        (
+            e.stored.parent_block_hash if e.stored.HasField("parent_block_hash") else None,
+            [b.block_hash for b in e.stored.blocks],
+        )
+        for e in batches[0].events
+    ]
+    assert forwarded_0 == [(None, [10]), (None, [20]), (20, [21]), (None, [30])]
+    assert list(batches[1].events) == []
+    assert [e.WhichOneof("data") for e in batches[2].events] == ["removed"]
+    assert counts.dropped == {"wide_token": 6}
+
+
+def test_wide_token_debug_log_distinguishes_truncation_from_complete_drop(caplog):
+    import logging
+
+    pad = 750_437_259_385_834_976
+    with caplog.at_level(logging.DEBUG, logger="smg_grpc_servicer.kv_relay"):
+        _, counts = _normalize(
+            [
+                _batch(
+                    [
+                        _store([10, 11], [1, 2, 3, 4, pad, 6, 7, 8]),
+                        _store([20], [pad, 2, 3, 4]),
+                    ]
+                )
+            ]
+        )
+    assert counts.dropped == {"wide_token": 2}
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("prefix-truncated: wide_token" in msg for msg in messages), messages
+    assert any("not forwarded: wide_token" in msg for msg in messages), messages
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use serde::{
@@ -19,6 +19,7 @@ use tracing::{debug, warn};
 use crate::{
     engine_hash::{self, Digest32, EngineHash, VllmExtraKey},
     kv_state::COPIES_CAP,
+    metrics::ServicerMetrics,
 };
 
 /// `int.from_bytes(bytes, "big")` kept to 64 bits: the whole value for the publisher's
@@ -89,6 +90,51 @@ pub struct EventTail {
 pub enum WireTokens {
     Ids(Vec<u32>),
     Bigrams(Vec<(u32, u32)>),
+    WideIds(Vec<u64>),
+    WideBigrams(Vec<(u64, u64)>),
+}
+
+impl WireTokens {
+    fn len(&self) -> usize {
+        match self {
+            Self::Ids(v) => v.len(),
+            Self::Bigrams(v) => v.len(),
+            Self::WideIds(v) => v.len(),
+            Self::WideBigrams(v) => v.len(),
+        }
+    }
+
+    fn take_tokens(self, start: usize, width: usize) -> (Vec<u32>, Option<Vec<u32>>, bool) {
+        let cap = u64::from(u32::MAX);
+        match self {
+            Self::Ids(mut ids) => (
+                if start > 0 { ids.split_off(start) } else { ids },
+                None,
+                false,
+            ),
+            Self::Bigrams(pairs) => {
+                let s = &pairs[start..];
+                let ids = s.iter().map(|&(t, _)| t).collect();
+                let words = s.iter().flat_map(|&(t, n)| [t, n]).collect();
+                (ids, Some(words), false)
+            }
+            Self::WideIds(ids) => {
+                let s = &ids[start..];
+                let wide = s.iter().position(|&v| v > cap);
+                let keep = wide.map_or(s.len(), |pos| (pos / width) * width);
+                let ids = s[..keep].iter().map(|&v| v as u32).collect();
+                (ids, None, wide.is_some())
+            }
+            Self::WideBigrams(pairs) => {
+                let s = &pairs[start..];
+                let wide = s.iter().position(|&(a, b)| a > cap || b > cap);
+                let keep = wide.map_or(s.len(), |pos| (pos / width) * width);
+                let ids = s[..keep].iter().map(|&(a, _)| a as u32).collect();
+                let words = s[..keep].iter().flat_map(|&(a, b)| [a as u32, b as u32]);
+                (ids, Some(words.collect()), wide.is_some())
+            }
+        }
+    }
 }
 
 /// One entry of vLLM's untagged per-block `extra_keys`.
@@ -278,26 +324,43 @@ impl Loose {
         let Loose::Seq(items) = self else {
             return None;
         };
-        let mut ids = Vec::with_capacity(items.len());
-        let mut pairs = Vec::new();
+        let (mut ids, mut wide_ids) = (Vec::with_capacity(items.len()), Vec::new());
+        let (mut pairs, mut wide_pairs) = (Vec::new(), Vec::new());
         for item in items {
             match item {
-                Loose::Unsigned(value) => ids.push(u32::try_from(value).ok()?),
+                Loose::Unsigned(v) if wide_ids.is_empty() => match u32::try_from(v) {
+                    Ok(n) => ids.push(n),
+                    Err(_) => wide_ids = ids.drain(..).map(u64::from).chain([v]).collect(),
+                },
+                Loose::Unsigned(v) => wide_ids.push(v),
                 Loose::Seq(pair) => match pair.as_slice() {
-                    [Loose::Unsigned(first), Loose::Unsigned(second)] => {
-                        pairs.push((u32::try_from(*first).ok()?, u32::try_from(*second).ok()?));
+                    [Loose::Unsigned(a), Loose::Unsigned(b)] if wide_pairs.is_empty() => {
+                        match (u32::try_from(*a), u32::try_from(*b)) {
+                            (Ok(a), Ok(b)) => pairs.push((a, b)),
+                            _ => {
+                                wide_pairs = pairs
+                                    .drain(..)
+                                    .map(|(x, y)| (u64::from(x), u64::from(y)))
+                                    .chain([(*a, *b)])
+                                    .collect();
+                            }
+                        }
                     }
+                    [Loose::Unsigned(a), Loose::Unsigned(b)] => wide_pairs.push((*a, *b)),
                     _ => return None,
                 },
                 _ => return None,
             }
         }
-        if pairs.is_empty() {
-            Some(WireTokens::Ids(ids))
-        } else if ids.is_empty() {
-            Some(WireTokens::Bigrams(pairs))
-        } else {
-            None
+        match (
+            ids.is_empty() && wide_ids.is_empty(),
+            pairs.is_empty() && wide_pairs.is_empty(),
+        ) {
+            (_, true) if wide_ids.is_empty() => Some(WireTokens::Ids(ids)),
+            (_, true) => Some(WireTokens::WideIds(wide_ids)),
+            (true, false) if wide_pairs.is_empty() => Some(WireTokens::Bigrams(pairs)),
+            (true, false) => Some(WireTokens::WideBigrams(wide_pairs)),
+            (false, false) => None,
         }
     }
 
@@ -578,6 +641,7 @@ impl<'de> Deserialize<'de> for WireEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum DropReason {
     UnknownType,
     UnsupportedOwnership,
@@ -588,9 +652,22 @@ pub enum DropReason {
     /// An empty store hash list or, on a lane expecting tokens, a tokenless offload chunk key.
     Placeholder,
     Malformed,
+    WideToken,
 }
 
 impl DropReason {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::UnknownType,
+        Self::UnsupportedOwnership,
+        Self::NonLocalLocality,
+        Self::UnknownMedium,
+        Self::UnalignedBlocks,
+        Self::SelfReferencingHashes,
+        Self::Placeholder,
+        Self::Malformed,
+        Self::WideToken,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::UnknownType => "unknown_type",
@@ -601,9 +678,18 @@ impl DropReason {
             Self::SelfReferencingHashes => "self_referencing_hashes",
             Self::Placeholder => "placeholder",
             Self::Malformed => "malformed",
+            Self::WideToken => "wide_token",
         }
     }
 }
+
+const _: () = {
+    let mut i = 0;
+    while i < DropReason::ALL.len() {
+        assert!(DropReason::ALL[i] as usize == i);
+        i += 1;
+    }
+};
 
 /// What one stream has forwarded and dropped, by reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -704,6 +790,7 @@ pub struct Normalizer {
     ranks: HashMap<i32, RankState>,
     counts: Counts,
     hash_check: Option<EngineHash>,
+    metrics: Option<Arc<OnceLock<Arc<ServicerMetrics>>>>,
 }
 
 /// The environment variable that turns the engine-hash check on for every relay in the process:
@@ -833,11 +920,28 @@ impl Normalizer {
         self.hash_check
     }
 
+    pub(crate) fn with_metrics(mut self, metrics: Arc<OnceLock<Arc<ServicerMetrics>>>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     fn drop(&mut self, reason: DropReason, event_id: u64) -> DropReason {
+        self.record_drop(reason, event_id, false)
+    }
+
+    fn record_drop(&mut self, reason: DropReason, event_id: u64, truncated: bool) -> DropReason {
         let count = self.counts.dropped.entry(reason).or_insert(0);
         *count += 1;
+        if let Some(metrics) = self.metrics.as_ref().and_then(|cell| cell.get()) {
+            metrics.kv_events_dropped(reason, 1);
+        }
         if *count <= 3 {
-            debug!(event_id, reason = reason.as_str(), "KV event not forwarded");
+            let msg = if truncated {
+                "KV event prefix-truncated"
+            } else {
+                "KV event not forwarded"
+            };
+            debug!(event_id, reason = reason.as_str(), "{msg}");
         }
         reason
     }
@@ -1053,7 +1157,7 @@ impl Normalizer {
 
     fn normalize_stored(
         &mut self,
-        stored: WireStored,
+        mut stored: WireStored,
         rank: i32,
         event_id: u64,
     ) -> Result<kv_cache_event::Data, DropReason> {
@@ -1066,21 +1170,8 @@ impl Normalizer {
             return self.forward_group_stored(stored, tier, locality, event_id);
         }
         let window_only = lane == Lane::WindowOnly;
-        let (mut token_ids, mut bigram_words): (Vec<u32>, Option<Vec<u32>>) = match stored.token_ids
-        {
-            WireTokens::Ids(ids) => (ids, None),
-            WireTokens::Bigrams(pairs) => (
-                pairs.iter().map(|&(token, _)| token).collect(),
-                Some(
-                    pairs
-                        .iter()
-                        .flat_map(|&(token, next)| [token, next])
-                        .collect(),
-                ),
-            ),
-        };
-        let bigrams = bigram_words.is_some();
-        if stored.block_hashes.is_empty() || token_ids.is_empty() {
+        let span = stored.token_ids.len();
+        if stored.block_hashes.is_empty() || span == 0 {
             return Err(self.drop(DropReason::Placeholder, event_id));
         }
         // A sliding window can name only the newest blocks of a full step. Align fewer hashes
@@ -1091,14 +1182,10 @@ impl Normalizer {
         let Some(width) = width else {
             return Err(self.drop(DropReason::UnalignedBlocks, event_id));
         };
-        let span = token_ids.len();
-        let tail_aligned = match stored.block_hashes.len().checked_mul(width) {
-            Some(need) if need == span => false,
-            Some(need) if need < span && span.is_multiple_of(width) => {
-                let start = span - need;
-                token_ids = token_ids.split_off(start);
-                bigram_words = bigram_words.map(|mut words| words.split_off(start * 2));
-                true
+        let (start, tail_aligned) = match stored.block_hashes.len().checked_mul(width) {
+            Some(need) if need == span => (0, false),
+            Some(need) if window_only && need < span && span.is_multiple_of(width) => {
+                (span - need, true)
             }
             _ => return Err(self.drop(DropReason::UnalignedBlocks, event_id)),
         };
@@ -1111,6 +1198,21 @@ impl Normalizer {
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
         }
+        let (token_ids, bigram_words, wide_dropped) = stored.token_ids.take_tokens(start, width);
+        if wide_dropped {
+            let parent_live = stored.parent_block_hash.is_none_or(|p| {
+                self.ranks
+                    .get(&rank)
+                    .and_then(|s| s.tiers.get(&(tier as i32)))
+                    .is_some_and(|b| b.copies.contains_key(&p.0))
+            });
+            if token_ids.is_empty() || !parent_live {
+                return Err(self.drop(DropReason::WideToken, event_id));
+            }
+            self.record_drop(DropReason::WideToken, event_id, true);
+            stored.block_hashes.truncate(token_ids.len() / width);
+        }
+        let bigrams = bigram_words.is_some();
 
         let lora_name = stored.lora_name.filter(|name| !name.is_empty());
         let cache_salt = stored

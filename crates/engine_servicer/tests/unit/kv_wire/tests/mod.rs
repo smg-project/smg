@@ -1247,3 +1247,248 @@ fn residency_agent_events_match_kvcr_ownership_only() {
     assert!(!is_residency_agent_event(&WireEvent::Unknown));
     assert!(!is_residency_agent_event(&WireEvent::Malformed("type")));
 }
+
+#[test]
+fn wide_token_stores_forward_leading_u32_prefix_and_drop_wide_tail() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let max_u32 = u64::from(u32::MAX);
+    let mixed = with(
+        with(
+            with(
+                with(
+                    store(&[10, 11, 12], Some(9), &[]),
+                    "cache_salt",
+                    json!("tenant-a"),
+                ),
+                "session_id",
+                json!("req-mm"),
+            ),
+            "extra_keys",
+            json!([["k0"], ["k1"], ["k2"]]),
+        ),
+        "token_ids",
+        json!([1, 2, 3, max_u32, max_u32 + 1, pad, 7, 8, 9, 10, 11, 12]),
+    );
+    let all_wide = with(
+        store(&[20, 21], None, &[]),
+        "token_ids",
+        json!([1, pad, 3, 4, 5, 6, 7, 8]),
+    );
+    let max_u64 = with(
+        store(&[22], None, &[]),
+        "token_ids",
+        json!([u64::MAX, 2, 3, 4]),
+    );
+    let negative = with(store(&[30], None, &[]), "token_ids", json!([1, -2, 3, 4]));
+    let bad_after_wide = with(
+        store(&[31], None, &[]),
+        "token_ids",
+        json!([1, pad, "bad", 4]),
+    );
+    let mixed_shapes = with(store(&[32], None, &[]), "token_ids", json!([pad, [1, 2]]));
+    let array_mixed = json!([
+        "BlockStored",
+        [40, 41],
+        null,
+        [10, 11, 12, 13, pad, 15, 16, 17],
+        4,
+        null,
+        "GPU",
+    ]);
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        store(&[9], None, &[101, 102, 103, 104]),
+        mixed,
+        all_wide,
+        max_u64,
+        negative,
+        bad_after_wide,
+        mixed_shapes,
+        array_mixed,
+    ])]);
+    assert_eq!(batches[0].events.len(), 3);
+    let first = stored(&batches[0].events[1]);
+    assert_eq!(first.parent_block_hash, Some(9));
+    assert_eq!(first.cache_salt.as_deref(), Some("tenant-a"));
+    assert_eq!(first.session_id.as_deref(), Some("req-mm"));
+    assert_eq!(first.blocks.len(), 1);
+    assert_eq!(first.blocks[0].block_hash, 10);
+    assert_eq!(first.blocks[0].token_ids, vec![1, 2, 3, u32::MAX]);
+    assert_eq!(first.blocks[0].extra_keys.len(), 1);
+    let from_array = stored(&batches[0].events[2]);
+    assert_eq!(from_array.blocks.len(), 1);
+    assert_eq!(from_array.blocks[0].block_hash, 40);
+    assert_eq!(from_array.blocks[0].token_ids, vec![10, 11, 12, 13]);
+    let counts = normalizer.counts();
+    assert_eq!(counts.forwarded_stored, 3);
+    assert_eq!(counts.dropped(DropReason::WideToken), 4);
+    assert_eq!(counts.dropped(DropReason::Malformed), 3);
+}
+
+#[test]
+fn wide_token_bigrams_hash_check_lanes_and_structural_gates() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let prefix_hash = engine_hash::sglang_chain(&[1, 2, 3, 4], 4, None)[0].1;
+    let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut event_id = 0;
+    let batch = normalize(
+        &mut normalizer,
+        one(vec![
+            with(
+                store(&[prefix_hash, 101, 102], None, &[]),
+                "token_ids",
+                json!([1, 2, 3, 4, pad, pad, pad, pad, 9, 10, 11, 12]),
+            ),
+            with(
+                store(&[prefix_hash, 103], None, &[]),
+                "token_ids",
+                json!([1, 2, 3, 4, pad + 1, pad + 1, pad + 1, pad + 1]),
+            ),
+            store(&[201], Some(101), &[9, 10, 11, 12]),
+            with(
+                store(&[300, 301], None, &[]),
+                "token_ids",
+                json!([
+                    [1, 2],
+                    [2, 3],
+                    [3, 4],
+                    [4, 5],
+                    [5, pad],
+                    [pad, 7],
+                    [7, 8],
+                    [8, 9]
+                ]),
+            ),
+            with(
+                store(&[302], None, &[]),
+                "token_ids",
+                json!([[1, 2], [2, 3], [3, 4], [4, pad]]),
+            ),
+            with(
+                store(&[400, 400], None, &[]),
+                "token_ids",
+                json!([1, 2, 3, 4, 5, pad, 7, 8]),
+            ),
+            with(
+                store(&[401], None, &[]),
+                "token_ids",
+                json!([1, 2, 3, 4, 5, pad]),
+            ),
+            with(
+                with(store(&[402], None, &[]), "token_ids", json!([pad, 2, 3, 4])),
+                "ownership",
+                json!("kvcr"),
+            ),
+            with(
+                window(&[500], None, &[]),
+                "token_ids",
+                json!([pad, 2, 3, 4]),
+            ),
+        ]),
+        1,
+        &mut event_id,
+    );
+    assert_eq!(batch.events.len(), 5);
+    assert_eq!(stored(&batch.events[0]).blocks.len(), 1);
+    assert_eq!(stored(&batch.events[0]).blocks[0].block_hash, prefix_hash);
+    assert_eq!(stored(&batch.events[1]).blocks.len(), 1);
+    assert_eq!(stored(&batch.events[1]).blocks[0].block_hash, prefix_hash);
+    assert_eq!(stored(&batch.events[3]).blocks.len(), 1);
+    assert_eq!(stored(&batch.events[3]).blocks[0].block_hash, 300);
+    assert_eq!(
+        stored(&batch.events[3]).blocks[0].token_ids,
+        vec![1, 2, 3, 4]
+    );
+    assert!(stored(&batch.events[4]).blocks[0].token_ids.is_empty());
+    let counts = normalizer.counts();
+    assert_eq!(counts.duplicate_stores, 1);
+    assert_eq!(counts.bigram_stores, 1);
+    assert_eq!(counts.group_stores, 1);
+    assert_eq!(counts.hash_checked, 3);
+    assert_eq!(counts.hash_mismatch, 1);
+    assert_eq!(counts.hash_unverifiable, 1);
+    assert_eq!(counts.dropped(DropReason::WideToken), 4);
+    assert_eq!(counts.dropped(DropReason::SelfReferencingHashes), 1);
+    assert_eq!(counts.dropped(DropReason::UnalignedBlocks), 1);
+    assert_eq!(counts.dropped(DropReason::UnsupportedOwnership), 1);
+    assert_eq!(counts.dropped(DropReason::Malformed), 0);
+
+    let (tail_batches, tail_norm) = normalize_all(vec![one(vec![
+        with(
+            window(&[1, 2], None, &[]),
+            "token_ids",
+            json!([pad, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+        ),
+        with(
+            window(&[3, 4], None, &[]),
+            "token_ids",
+            json!([1, 2, 3, 4, 5, 6, 7, 8, 9, pad, 11, 12]),
+        ),
+    ])]);
+    assert_eq!(tail_batches[0].events.len(), 2);
+    assert_eq!(stored(&tail_batches[0].events[0]).blocks.len(), 2);
+    assert_eq!(stored(&tail_batches[0].events[1]).blocks.len(), 1);
+    assert_eq!(
+        stored(&tail_batches[0].events[1]).blocks[0].token_ids,
+        vec![5, 6, 7, 8]
+    );
+    assert_eq!(tail_norm.counts().dropped(DropReason::WideToken), 1);
+    assert_eq!(tail_norm.counts().tail_aligned_stores, 2);
+}
+
+#[test]
+fn full_attention_mismatched_span_is_unaligned_even_with_leading_wide_token() {
+    let wide: u64 = 1 << 32;
+    let two_wide = |hashes: &[i64], tokens: Value| {
+        with(
+            with(store(hashes, None, &[]), "block_size", json!(2)),
+            "token_ids",
+            tokens,
+        )
+    };
+    let sglang_like = json!({
+        "type": "BlockStored",
+        "block_hashes": [3],
+        "parent_block_hash": null,
+        "token_ids": [wide, 2, 3, 4],
+        "block_size": 2,
+        "lora_id": null,
+        "medium": "GPU",
+    });
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        two_wide(&[1], json!([wide, 2, 3, 4])),
+        two_wide(&[2], json!([1, 2, 3, 4])),
+        sglang_like,
+    ])]);
+    assert!(batches[0].events.is_empty(), "{:?}", batches[0].events);
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::UnalignedBlocks), 3);
+    assert_eq!(counts.dropped(DropReason::WideToken), 0);
+    assert_eq!(counts.tail_aligned_stores, 0);
+}
+
+#[test]
+fn wide_token_debug_log_distinguishes_truncation_from_complete_drop() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let (logs, _guard) = crate::testing::thread_logs(tracing::Level::DEBUG);
+    let (_, normalizer) = normalize_all(vec![one(vec![
+        with(
+            store(&[10, 11], None, &[]),
+            "token_ids",
+            json!([1, 2, 3, 4, pad, 6, 7, 8]),
+        ),
+        with(store(&[20], None, &[]), "token_ids", json!([pad, 2, 3, 4])),
+    ])]);
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 2);
+    let truncated = logs.lines_containing("KV event prefix-truncated");
+    let dropped = logs.lines_containing("KV event not forwarded");
+    assert_eq!(
+        truncated.len(),
+        1,
+        "truncated={truncated:?} dropped={dropped:?}"
+    );
+    assert_eq!(
+        dropped.len(),
+        1,
+        "truncated={truncated:?} dropped={dropped:?}"
+    );
+}
