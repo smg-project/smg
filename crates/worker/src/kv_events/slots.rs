@@ -52,6 +52,9 @@ impl<T> EngineSlot<T> {
     }
 }
 
+/// Join and leave generations by object address. The `Weak` pins the allocation, so an address
+/// names one object while its entry stands, and pruning drops only dead objects: a live object's
+/// count never restarts (even on `Slots::drain`), so two equal reads mean no join or leave between.
 #[derive(Default)]
 pub(super) struct JoinGens {
     gens: HashMap<usize, (Weak<dyn Worker>, u64)>,
@@ -72,10 +75,14 @@ impl JoinGens {
             return;
         }
         if self.gens.len() >= self.prune_at {
-            self.gens.retain(|_, (w, _)| w.strong_count() > 0);
-            self.prune_at = self.gens.len().saturating_mul(2).max(64);
+            self.prune_dead();
         }
         self.gens.insert(addr, (Arc::downgrade(worker), 1));
+    }
+
+    fn prune_dead(&mut self) {
+        self.gens.retain(|_, (w, _)| w.strong_count() > 0);
+        self.prune_at = self.gens.len().saturating_mul(2).max(64);
     }
 }
 
@@ -133,7 +140,7 @@ impl<T> Slots<T> {
     pub(super) fn drain(&mut self) -> Vec<(String, T)> {
         self.keys.clear();
         self.retire_cancels.clear();
-        *self.join_gens.lock() = JoinGens::default();
+        self.join_gens.lock().prune_dead();
         self.engines
             .drain()
             .filter_map(|(key, slot)| Some((key, slot.task?)))
@@ -513,13 +520,28 @@ mod tests {
             let ephemeral = rank_worker(2);
             slots.join(ENGINE, &ephemeral, "m".to_string(), Loads);
         }
-        slots.join(ENGINE, &rank1, "m".to_string(), Loads);
+        let rank3 = rank_worker(3);
+        slots.join(ENGINE, &rank3, "m".to_string(), Loads);
         assert_eq!(slots.join_gens.lock().gens.len(), 2);
         assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
-        assert_eq!(slots.join_gen(&rank1), gen1_before + 1);
+        assert_eq!(slots.join_gen(&rank3), 1);
+
+        {
+            let dead = rank_worker(2);
+            slots.join(ENGINE, &dead, "m".to_string(), Loads);
+        }
+        assert_eq!(slots.join_gens.lock().gens.len(), 3);
+        assert!(slots.retire_cancels.contains_key(rank1.url()));
 
         slots.drain();
         assert!(slots.retire_cancels.is_empty());
-        assert!(slots.join_gens.lock().gens.is_empty());
+        assert_eq!(slots.join_gens.lock().gens.len(), 2);
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
+        assert_eq!(slots.join_gen(&rank3), 1);
+
+        drop(rank3);
+        slots.drain();
+        assert_eq!(slots.join_gens.lock().gens.len(), 1);
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
     }
 }

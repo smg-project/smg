@@ -5985,10 +5985,22 @@ mod tests {
             .expect("B deferred retire finished")
             .expect("deferred retire channel open");
 
+        let events_key =
+            KvEventCollector::<NotifyHost>::slot_key(&worker_b, SubscriptionKind::Events);
         let loads_key =
             KvEventCollector::<NotifyHost>::slot_key(&worker_b, SubscriptionKind::Loads);
-        assert_eq!(collector.slot_ids(&loads_key).await, (None, None));
-        assert_eq!(collector.slot_ids(worker_b.url()).await, (None, None));
+        assert_ne!(events_key, loads_key);
+        {
+            let handles = collector.worker_handles.lock().await;
+            assert!(
+                handles.get(&loads_key).is_none(),
+                "shared Loads slot must have no active task or reservation"
+            );
+            assert!(
+                handles.get(&events_key).is_none(),
+                "original Events slot must have no active task or stranded reservation"
+            );
+        }
         assert!(
             !rt_b.engine_stalled(),
             "superseded A's late join must not prevent B's cancelled guard from clearing engine_stalled"
@@ -5999,5 +6011,100 @@ mod tests {
             "superseded A's late join must not leave replacement B Wedged without a stream"
         );
         collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_kind_switch_after_stop_drain_still_retires_engine_stall() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Instant,
+        };
+
+        use crate::{
+            common_proto::EngineLoad, health::liveness, load::monitor::WorkerMonitor,
+            runtime::StallReason, test_support::LoadReaders, worker::WorkerStatus,
+        };
+
+        let (sink, host) = NotifyHost::pair();
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:63");
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("register");
+        let opened = host.opened.notified();
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Events))
+            .await;
+        opened.await;
+
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt = worker.runtime_state().expect("runtime");
+        assert!(rt.engine_stalled());
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        *sink.release.lock() = Some(release_rx);
+        let mut switch =
+            Box::pin(collector.reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads)));
+        tokio::select! {
+            biased;
+            () = sink.entered.notified() => {}
+            () = &mut switch => {
+                panic!("reconcile_worker must block on Events shutdown");
+            }
+        }
+
+        let mut stop = Box::pin(collector.stop());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "stop() must wait for blocked Removing reservation"
+        );
+        assert!(
+            collector.stopped.load(Ordering::Relaxed),
+            "stop() must have run handles.drain()"
+        );
+
+        drop(switch);
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("stop() must finish once Events shutdown unblocks");
+
+        assert!(
+            !rt.engine_stalled(),
+            "cancelling Events -> Loads after stop() drain must retire unstarted engine stall"
+        );
+        liveness::on_load_poll(&worker, Some(&rt), 0);
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "registered worker must not remain Wedged after stop() followed by cancelled kind switch"
+        );
     }
 }
