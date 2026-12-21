@@ -1553,18 +1553,17 @@ fn overload_switch_flip_overlapping_multi_model_drops_hash_zero_workers() {
         "each of the 100 distinct overlapping pools carries from its 6-worker pre-flip ring once"
     );
 
+    for m in &cards {
+        let g = model_gen(&holder, m);
+        assert_eq!(g.members().len(), 5);
+        assert!(g.has_ring(), "shrunk overlapping model {m} must stay warm");
+    }
     let g0 = model_gen(&holder, &cards[0]);
     let g1 = model_gen(&holder, &cards[1]);
     assert!(!ptr::eq(
         holder.ring(&g0, &cards[0]),
         holder.ring(&g1, &cards[1]),
     ));
-    for m in &cards {
-        let g = model_gen(&holder, m);
-        assert_eq!(g.members().len(), 5);
-        assert!(g.has_ring(), "shrunk overlapping model {m} must stay warm");
-    }
-    let _ = Members::take_ring_counts();
     for &idx in &[0_usize, 99] {
         let g = model_gen(&holder, &cards[idx]);
         let walked = walk_ids(holder.ring(&g, &cards[idx]), 0);
