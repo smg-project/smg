@@ -491,6 +491,69 @@ fn a_stage_that_unwinds_a_pairs_filing_leaves_its_booking_under_the_lease() {
     assert_eq!(booked_on(store), (vec![0.0, 0.0], 0), "both parts end");
 }
 
+#[test]
+fn a_controller_pair_dispatch_and_decode_issue_convert_in_place_without_closing_the_worker() {
+    let reopen_bed = || {
+        let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets of this build");
+        document.generation = 1;
+        let load_limits = serde_json::json!({
+            "prefill": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+            "decode": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+        });
+        one_each_bed(holding_with(
+            document,
+            load_limits,
+            StageRegistry::builtin(),
+        ))
+    };
+
+    let bed = reopen_bed();
+    let (store, hand, now) = (&bed.0, open(&bed.0, GATEWAY), Instant::now());
+    let (first, _) = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    let _ = filed_pair(&bed, (2, true), 1).expect("files").expect("2/3");
+    lifecycle::dispatched(store, &hand, &sent(&first, proto::Side::Prefill, 0), now)
+        .expect("the frame reads");
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "prefill dispatch converted in place without closing prefill worker: {third:?}"
+    );
+
+    let bed = reopen_bed();
+    let _ = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    let _ = filed_pair(&bed, (2, false), 1)
+        .expect("files")
+        .expect("2/3 with immediate decode issue");
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "issue_pair decode converted in place without closing decode worker: {third:?}"
+    );
+
+    let bed = reopen_bed();
+    let (store, objects, hand, now) = (&bed.0, &bed.1, open(&bed.0, GATEWAY), Instant::now());
+    let (first, _) = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    let _ = filed_pair(&bed, (2, true), 1).expect("files").expect("2/3");
+    lifecycle::dispatched(store, &hand, &sent(&first, proto::Side::Prefill, 0), now)
+        .expect("prefill dispatched before delayed decode");
+    let call = at_call(1, first.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(store, objects, call, now);
+    assert!(issued.is_some(), "delayed decode issues");
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "issue_decode converted in place without closing decode worker: {third:?}"
+    );
+}
+
 fn two_decodes_bed() -> &'static Bed {
     let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets");
     document.generation = 1;

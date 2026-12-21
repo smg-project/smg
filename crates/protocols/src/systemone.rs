@@ -136,37 +136,50 @@ pub struct SystemOneNoulCriteria {
     pub other: Map<String, Value>,
 }
 
+#[cold]
+#[inline(never)]
+fn record_empty_questions_error(errors: &mut Option<ValidationErrors>) {
+    errors.get_or_insert_with(ValidationErrors::new).add(
+        "questions",
+        invalid("length", "at least one question is required"),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn record_empty_score_error(errors: &mut Option<ValidationErrors>, name: &str) {
+    errors.get_or_insert_with(ValidationErrors::new).add(
+        "questions",
+        invalid(
+            "length",
+            format!("question {name:?} requires at least one score criterion"),
+        ),
+    );
+}
+
 impl Validate for SystemOneRequest {
+    #[inline]
     fn validate(&self) -> Result<(), ValidationErrors> {
-        let mut errors = ValidationErrors::new();
+        let mut errors = None;
         if self.questions.is_empty() {
-            errors.add(
-                "questions",
-                invalid("length", "at least one question is required"),
-            );
+            record_empty_questions_error(&mut errors);
         }
         for (name, question) in &self.questions {
             if let SystemOneQuestion::Score { criteria, .. } = question {
                 if criteria.is_empty() {
-                    errors.add(
-                        "questions",
-                        invalid(
-                            "length",
-                            format!("question {name:?} requires at least one score criterion"),
-                        ),
-                    );
+                    record_empty_score_error(&mut errors, name);
                 }
             }
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
+        match errors {
+            None => Ok(()),
+            Some(errors) => Err(errors),
         }
     }
 }
 
 /// Answers keyed by the names in the request, with model and token usage.
+// `Serialize` is hand-written below; serde attributes here drive only `Deserialize` and `JsonSchema` (not `///`).
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct SystemOneResponse {
     pub model: String,
@@ -181,6 +194,7 @@ pub struct SystemOneResponse {
 /// (`noul`), a choice with its confidence and each option's probability, or a
 /// score with its confidence, legend and probabilities; the backend's extra
 /// fields ride along in each.
+// `Serialize` is hand-written below; serde attributes here drive only `Deserialize` and `JsonSchema` (not `///`).
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SystemOneAnswer {
@@ -212,6 +226,7 @@ pub enum SystemOneAnswer {
 
 /// The token usage of a System One response: input and output tokens, with the
 /// backend's extra fields kept as they came.
+// `Serialize` is hand-written below; serde attributes here drive only `Deserialize` and `JsonSchema` (not `///`).
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct SystemOneUsage {
     pub input_tokens: u64,

@@ -1123,9 +1123,9 @@ async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
 
 fn keeping_spec() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk","inflight_cap":65535,
+        "sessions":{"sticky":{"inflight_cap":65535,
                               "rule_placed":"untold"}},
         "admissions":{"batch":{
             "load_limits":{"single":[{"limit":2,"metrics":[{"name":"sent.requests"}]}]},
