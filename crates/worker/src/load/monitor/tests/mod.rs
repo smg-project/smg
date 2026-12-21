@@ -6010,6 +6010,7 @@ fn incompatible_replacement_sweep_during_pre_deindex_pause_does_not_readmit_wedg
         "predecessor is still indexed under m-old during pre-deindex pause"
     );
 
+    let base_refs = registry.mutation_lock_strong_count(&id);
     let swept = Arc::new(AtomicBool::new(false));
     let reg_sweep = Arc::clone(&registry);
     let swept_flag = Arc::clone(&swept);
@@ -6017,7 +6018,14 @@ fn incompatible_replacement_sweep_during_pre_deindex_pause_does_not_readmit_wedg
         sweep_liveness_once(&reg_sweep);
         swept_flag.store(true, Ordering::Release);
     });
-    std::thread::sleep(Duration::from_millis(25));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !swept.load(Ordering::Acquire) && registry.mutation_lock_strong_count(&id) <= base_refs {
+        assert!(
+            Instant::now() < deadline,
+            "liveness sweep did not queue behind paused replacement lock"
+        );
+        std::thread::yield_now();
+    }
 
     let pre_deindex_swept = swept.load(Ordering::Acquire);
     let pre_deindex_stall = old_worker.stall_reason();

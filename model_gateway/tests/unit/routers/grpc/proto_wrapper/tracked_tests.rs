@@ -569,3 +569,256 @@ fn a_dispatch_booking_holds_the_prompt_and_the_pile_until_its_stream_takes_over(
     drop(booking);
     assert_eq!(books(&worker), none);
 }
+
+#[tokio::test]
+async fn tracked_stream_decoded_recovery_resets_adopted_replacement_breaker_and_ignores_unadopted()
+{
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use prost::Message as _;
+    use smg_grpc_client::h2;
+    use smg_worker::{
+        health::{
+            circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            liveness,
+        },
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerStatus},
+    };
+    use tokio::sync::oneshot;
+
+    use crate::routers::grpc::backend_client::get_backend_client;
+
+    async fn start_delayed_sglang_peer() -> (
+        String,
+        oneshot::Sender<()>,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("grpc://{}", listener.local_addr().expect("addr"));
+        let (send_tx, send_rx) = oneshot::channel::<()>();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "test-only delayed generate peer")]
+        let task = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.expect("accept");
+            let mut conn = h2::server::handshake(io).await.expect("h2");
+            let mut send_rx = Some(send_rx);
+            let mut stream_send: Option<h2::SendStream<Bytes>> = None;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    () = async {
+                        if let Some(rx) = send_rx.as_mut() {
+                            let _ = rx.await;
+                        }
+                    }, if send_rx.is_some() && stream_send.is_some() => {
+                        send_rx = None;
+                        if let Some(mut send) = stream_send.take() {
+                            let msg = sglang::GenerateResponse {
+                                request_id: "late-token".into(),
+                                response: Some(sglang::generate_response::Response::Chunk(
+                                    sglang::GenerateStreamChunk {
+                                        token_ids: vec![7],
+                                        ..Default::default()
+                                    },
+                                )),
+                                ..Default::default()
+                            };
+                            let payload = msg.encode_to_vec();
+                            let mut framed = Vec::with_capacity(5 + payload.len());
+                            framed.push(0);
+                            framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                            framed.extend_from_slice(&payload);
+                            send.send_data(Bytes::from(framed), false).expect("chunk");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("trailers");
+                        }
+                    }
+                    next = conn.accept() => {
+                        let Some(Ok((_req, mut respond))) = next else { break };
+                        let head = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        stream_send = Some(respond.send_response(head, false).expect("headers"));
+                    }
+                }
+            }
+        });
+        (url, send_tx, stop_tx, task)
+    }
+
+    let (url, send_tx, stop_tx, peer) = start_delayed_sglang_peer().await;
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    old_worker.set_status(WorkerStatus::Ready);
+    let backend = get_backend_client(old_worker.as_ref())
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    let mut client = backend.as_ref().clone();
+    let raw = client
+        .generate(super::ProtoGenerateRequest::Sglang(Box::new(
+            sglang::GenerateRequest {
+                request_id: "late-token".into(),
+                ..Default::default()
+            },
+        )))
+        .await
+        .expect("generate headers");
+    let mut tracked = raw.tracked(Arc::clone(&old_worker), 0, true);
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 2,
+                ..Default::default()
+            })
+            .build(),
+    );
+    assert!(replacement.inherit_shared_state_from(old_worker.as_ref()));
+    old_worker.abort_background_tasks();
+
+    let runtime = replacement.runtime_state().expect("shared runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+
+    liveness::on_contact_failed(&replacement, "load poll");
+    old_worker.record_circuit_breaker_outcome(false);
+    replacement.record_circuit_breaker_outcome(false);
+    replacement.record_circuit_breaker_outcome(false);
+    assert_eq!(replacement.stall_reason(), Some(StallReason::Unreachable));
+    assert!(runtime.transport_failure_pending());
+    assert_eq!(old_worker.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(replacement.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = send_tx.send(());
+    let first = tracked
+        .next()
+        .await
+        .expect("decoded item")
+        .expect("ok chunk");
+    assert!(first.is_output());
+    tracked.mark_completed();
+
+    assert_eq!(replacement.stall_reason(), None);
+    assert!(!runtime.transport_failure_pending());
+    assert_eq!(
+        replacement.circuit_breaker_state(),
+        CircuitState::Closed,
+        "decoded recovery on adopted channel must reset live replacement breaker"
+    );
+    assert_eq!(
+        old_worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "retired worker breaker must not be the one reset instead of replacement"
+    );
+    assert!(replacement.is_available());
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
+
+    let (url2, send_tx2, stop_tx2, peer2) = start_delayed_sglang_peer().await;
+    let old2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url2)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let backend2 = get_backend_client(old2.as_ref())
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    let mut client2 = backend2.as_ref().clone();
+    let raw2 = client2
+        .generate(super::ProtoGenerateRequest::Sglang(Box::new(
+            sglang::GenerateRequest {
+                request_id: "late-token".into(),
+                ..Default::default()
+            },
+        )))
+        .await
+        .expect("generate headers");
+    let mut tracked2 = raw2.tracked(Arc::clone(&old2), 0, true);
+
+    let unadopted: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url2)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .api_key("rotated-key")
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 2,
+                ..Default::default()
+            })
+            .build(),
+    );
+    assert!(unadopted.inherit_shared_state_from(old2.as_ref()));
+    old2.abort_background_tasks();
+
+    let runtime2 = unadopted.runtime_state().expect("shared runtime");
+    let wait2 = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime2.contact_age());
+    tokio::time::sleep(wait2).await;
+
+    liveness::on_contact_failed(&unadopted, "load poll");
+    unadopted.record_circuit_breaker_outcome(false);
+    unadopted.record_circuit_breaker_outcome(false);
+    assert_eq!(unadopted.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(unadopted.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = send_tx2.send(());
+    let first2 = tracked2
+        .next()
+        .await
+        .expect("decoded item")
+        .expect("ok chunk");
+    assert!(first2.is_output());
+    tracked2.mark_completed();
+
+    assert_eq!(
+        unadopted.stall_reason(),
+        Some(StallReason::Unreachable),
+        "late token on retired unadopted channel must not clear replacement Unreachable"
+    );
+    assert!(runtime2.transport_failure_pending());
+    assert_eq!(unadopted.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = stop_tx2.send(());
+    let _ = peer2.await;
+}

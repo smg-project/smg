@@ -1965,3 +1965,188 @@ async fn partial_generate_after_get_loads_failure_leaves_unreachable_and_breaker
     let _ = mlx_stop_tx.send(());
     let _ = mlx_peer.await;
 }
+
+#[tokio::test]
+async fn truncated_unary_flush_cache_after_get_loads_failure_leaves_unreachable_and_breaker_open() {
+    use tonic::codegen::{http, Bytes};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (trunc_sent_tx, trunc_sent_rx) = oneshot::channel::<()>();
+    let (send_trailers_tx, send_trailers_rx) = oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only truncated unary peer")]
+    let peer = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut trunc_sent_tx = Some(trunc_sent_tx);
+        let mut send_trailers_rx = Some(send_trailers_rx);
+        let mut delayed_flush: Option<h2::SendStream<Bytes>> = None;
+        let mut load_calls = 0usize;
+        let mut flush_calls = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                () = async {
+                    if let Some(rx) = send_trailers_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if send_trailers_rx.is_some() && delayed_flush.is_some() => {
+                    send_trailers_rx = None;
+                    if let Some(mut send) = delayed_flush.take() {
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("delayed flush trailers");
+                    }
+                }
+                next = h2.accept() => {
+                    let Some(Ok((req, mut respond))) = next else { break };
+                    let path = req.uri().path();
+                    if path.ends_with("/GetLoads") {
+                        load_calls += 1;
+                        if load_calls == 1 {
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(reply, false).expect("headers");
+                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                                .expect("loads data");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("loads trailers");
+                        } else {
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "14")
+                                .body(())
+                                .expect("response");
+                            let _ = respond.send_response(reply, true);
+                        }
+                    } else if path.ends_with("/FlushCache") {
+                        flush_calls += 1;
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        let mut send = respond.send_response(reply, false).expect("headers");
+                        match flush_calls {
+                            1 => {
+                                send.send_data(Bytes::from_static(&[0]), false)
+                                    .expect("truncated 1-byte data");
+                                delayed_flush = Some(send);
+                                if let Some(tx) = trunc_sent_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            2 => {
+                                send.send_data(Bytes::from_static(&[0, 0, 0, 0, 4, 0x08]), false)
+                                    .expect("truncated payload");
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                send.send_trailers(trailers).expect("trailers");
+                            }
+                            3 => {
+                                send.send_data(
+                                    Bytes::from_static(&[0, 0, 0, 0, 2, 0xff, 0xff]),
+                                    false,
+                                )
+                                .expect("corrupt protobuf");
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                send.send_trailers(trailers).expect("trailers");
+                            }
+                            _ => {
+                                send.send_data(
+                                    Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]),
+                                    false,
+                                )
+                                .expect("valid FlushCacheResponse");
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                send.send_trailers(trailers).expect("trailers");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let worker = grpc_worker(&format!("grpc://{addr}"), None);
+    let runtime = worker.runtime_state().expect("runtime");
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+
+    let _ = conn.get_loads().await.expect("initial GetLoads ok");
+    liveness::on_contact(&worker);
+
+    let flush_conn = Arc::clone(&conn);
+    #[expect(clippy::disallowed_methods, reason = "test-only concurrent unary rpc")]
+    let flush_task = tokio::spawn(async move { flush_conn.flush_cache(0.0).await });
+    trunc_sent_rx.await.expect("1-byte FlushCache DATA sent");
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+
+    let err = conn
+        .get_loads()
+        .await
+        .expect_err("second GetLoads unavailable");
+    assert_eq!(err.code(), Code::Unavailable);
+    liveness::on_contact_failed(&worker, "load poll");
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert!(runtime.transport_failure_pending());
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = send_trailers_tx.send(());
+    let flush_err = flush_task
+        .await
+        .expect("flush task")
+        .expect_err("1-byte truncated FlushCache must fail decoding");
+    assert_eq!(flush_err.code(), Code::Internal);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "truncated 1-byte FlushCache with OK trailers must not clear Unreachable"
+    );
+    assert!(
+        runtime.transport_failure_pending(),
+        "truncated 1-byte FlushCache must not clear transport_failure_pending"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "truncated 1-byte FlushCache must not reset circuit breaker"
+    );
+
+    assert!(conn.flush_cache(0.0).await.is_err());
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    assert!(conn.flush_cache(0.0).await.is_err());
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let ok = conn
+        .flush_cache(0.0)
+        .await
+        .expect("complete decoded FlushCache succeeds");
+    assert!(ok.success);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!runtime.transport_failure_pending());
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
+}

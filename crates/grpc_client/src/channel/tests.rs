@@ -2919,3 +2919,76 @@ async fn transport_hook_excludes_health_and_background_telemetry_paths() {
     drop(err_ch);
     let _ = err_server.await;
 }
+
+#[tokio::test]
+async fn transport_hook_requires_complete_grpc_frame_before_connected() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    #[expect(clippy::disallowed_methods, reason = "test-only framing peer")]
+    let server = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let bodies: [&[&[u8]]; 5] = [
+            &[&[0]],
+            &[&[0, 0, 0, 0, 4, 0x0a]],
+            &[&[0, 0, 0, 0, 0, 0x00]],
+            &[&[1, 0, 0, 0, 0]],
+            &[&[0, 0], &[0, 0, 2, 0x08], &[0x01]],
+        ];
+        for chunks in bodies {
+            let Some(Ok((_req, mut respond))) = h2.accept().await else {
+                break;
+            };
+            let reply = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("response");
+            let mut send = respond.send_response(reply, false).expect("headers");
+            for chunk in chunks {
+                send.send_data(Bytes::copy_from_slice(chunk), false)
+                    .expect("data");
+            }
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+            send.send_trailers(trailers).expect("trailers");
+        }
+        let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+    });
+
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let mut ch = Channel::unconnected_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("channel");
+
+    for label in [
+        "1-byte truncated header",
+        "truncated message payload",
+        "complete frame plus trailing byte",
+        "unexpected compression flag",
+    ] {
+        let resp = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+            .await
+            .expect("head");
+        drain_recv_body(resp.into_body()).await;
+        assert!(
+            events.lock().expect("events").is_empty(),
+            "{label} with grpc-status: 0 must not emit Connected"
+        );
+    }
+
+    let resp = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("valid head");
+    drain_recv_body(resp.into_body()).await;
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Connected],
+        "split complete gRPC frame with grpc-status: 0 must emit Connected"
+    );
+
+    drop(ch);
+    let _ = server.await;
+}

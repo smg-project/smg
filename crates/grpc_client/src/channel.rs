@@ -96,7 +96,47 @@ pub struct RecvBody {
     write: Option<BodyWrite>,
     end: Arc<End>,
     confirm: Option<Weak<Shared>>,
-    saw_data: bool,
+    framing: GrpcFraming,
+}
+
+#[derive(Debug, Default)]
+struct GrpcFraming {
+    header: [u8; 5],
+    header_len: u8,
+    remaining: usize,
+    complete: bool,
+    invalid: bool,
+    allow_compressed: bool,
+}
+
+impl GrpcFraming {
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && !self.invalid {
+            if self.remaining > 0 {
+                let take = self.remaining.min(bytes.len());
+                self.remaining -= take;
+                bytes = &bytes[take..];
+                self.complete |= self.remaining == 0;
+            } else {
+                let start = usize::from(self.header_len);
+                let take = (5 - start).min(bytes.len());
+                self.header[start..start + take].copy_from_slice(&bytes[..take]);
+                self.header_len += take as u8;
+                bytes = &bytes[take..];
+                if self.header_len == 5 {
+                    self.header_len = 0;
+                    let [flag, b0, b1, b2, b3] = self.header;
+                    self.invalid = flag > u8::from(self.allow_compressed);
+                    self.remaining = u32::from_be_bytes([b0, b1, b2, b3]) as usize;
+                    self.complete |= !self.invalid && self.remaining == 0;
+                }
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.invalid && self.complete && self.header_len == 0 && self.remaining == 0
+    }
 }
 
 impl Service<Request<tonic::body::Body>> for Channel {
@@ -705,6 +745,11 @@ async fn exchange(
                 )
             })
     });
+    let allow_compressed = confirm.is_some()
+        && parts
+            .headers
+            .get("grpc-encoding")
+            .is_some_and(|v| v != "identity");
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
@@ -713,7 +758,10 @@ async fn exchange(
         write,
         end,
         confirm,
-        saw_data: false,
+        framing: GrpcFraming {
+            allow_compressed,
+            ..Default::default()
+        },
     };
     Ok(Response::from_parts(parts, body))
 }
@@ -866,14 +914,14 @@ impl http_body::Body for RecvBody {
                 .flow_control()
                 .release_capacity(data.len())
                 .map_err(|e| this.end.failure(e))?;
-            if !data.is_empty() {
-                this.saw_data = true;
+            if this.confirm.is_some() && !data.is_empty() {
+                this.framing.feed(&data);
             }
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         match ready!(this.stream.poll_trailers(cx)).map_err(|e| this.end.failure(e))? {
             Some(mut trailers) => {
-                if this.saw_data
+                if this.framing.is_complete()
                     && trailers
                         .get(&GRPC_STATUS)
                         .is_some_and(|s| Code::from_bytes(s.as_bytes()) == Code::Ok)

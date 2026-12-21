@@ -1287,14 +1287,44 @@ impl BasicWorker {
         slot.compare_and_swap(&None::<Arc<LivenessGuard>>, g);
     }
 
-    fn primary_transport_hook(&self) -> TransportStateHook {
-        self.attach_liveness_guard(false);
+    fn liveness_view(&self) -> Self {
         let mut view = self.clone();
         view.engine_connection = Arc::new(EngineConnectionCache::new(OnceCell::new()));
         view.engine_connector = None;
         view.completion_sink = Arc::new(std::sync::RwLock::new(None));
         view.superseded = AtomicBool::new(false);
-        let worker = Arc::new(view);
+        view
+    }
+
+    pub(crate) fn with_liveness_target(
+        &self,
+        rt: &WorkerRuntime,
+        worker: &Arc<dyn Worker>,
+        need_target: bool,
+        f: impl FnOnce(&Arc<dyn Worker>),
+    ) -> bool {
+        let guard = rt.liveness_guard.load();
+        if let Some(g) = guard.as_deref() {
+            if g.0.load(Ordering::Acquire) || !self.engine_connection.slot_ptr_eq(&g.1) {
+                return false;
+            }
+            if need_target
+                && (self.superseded.load(Ordering::Acquire)
+                    || !Arc::ptr_eq(&self.circuit_breaker.load(), &g.2))
+            {
+                let view = self.liveness_view();
+                view.circuit_breaker.store(Arc::clone(&g.2));
+                f(&(Arc::new(view) as Arc<dyn Worker>));
+                return true;
+            }
+        }
+        f(worker);
+        true
+    }
+
+    fn primary_transport_hook(&self) -> TransportStateHook {
+        self.attach_liveness_guard(false);
+        let worker = Arc::new(self.liveness_view());
         let slot = self.engine_connection.slot_weak();
         Arc::new(move |state| {
             let Some(g) = slot

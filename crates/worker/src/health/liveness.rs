@@ -586,6 +586,31 @@ pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
+fn with_live_worker(
+    runtime: &WorkerRuntime,
+    worker: &Arc<dyn Worker>,
+    need_target: bool,
+    f: impl FnOnce(&Arc<dyn Worker>),
+) -> bool {
+    match worker.as_any().downcast_ref::<BasicWorker>() {
+        Some(basic) => basic.with_liveness_target(runtime, worker, need_target, f),
+        None => {
+            f(worker);
+            true
+        }
+    }
+}
+
+/// Confirm primary-transport contact for a decoded reply, honoring any active liveness guard.
+pub fn on_decoded_contact(worker: &Arc<dyn Worker>) {
+    match worker.runtime_state() {
+        Some(rt) => {
+            with_live_worker(&rt, worker, true, on_contact);
+        }
+        None => on_contact(worker),
+    }
+}
+
 /// A health probe passed: contact, and the end of an unreachable veto, but
 /// no promotion. The health state machine promotes a pending worker on its
 /// first passing probe and a demoted worker on its success threshold (reads a
@@ -742,9 +767,17 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
 /// Note token progress on the `runtime` a stream captured from `worker` at its start, and clear a
 /// stall veto through `worker` when one stands.
 pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
+    if !with_live_worker(runtime, worker, false, |_| {}) {
+        return;
+    }
+    if runtime.stall_reason() == Some(StallReason::Unreachable) {
+        with_live_worker(runtime, worker, true, on_contact);
+    }
     runtime.note_token_progress_at(now_ms);
     if runtime.stall_reason().is_some() {
-        set(worker, Some(runtime), None, "progress");
+        with_live_worker(runtime, worker, true, |target| {
+            set(target, Some(runtime), None, "progress");
+        });
     }
 }
 
