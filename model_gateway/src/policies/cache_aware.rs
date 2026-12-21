@@ -1189,8 +1189,6 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.select_worker_scanned(workers, info)
     }
 
-    /// A request's end reaches the accounting, the load scorer and the
-    /// selection policy.
     fn on_request_complete(&self, worker_url: &str) {
         if let Some(accounting) = &self.accounting {
             accounting.release(worker_url);
@@ -1199,10 +1197,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.selection.on_request_complete(worker_url);
     }
 
-    /// Yes: the least_load scorer the policy places its requests through
-    /// counts its picks until their requests end. The optimistic accounting
-    /// (`selection_accounting_ttl_ms > 0`) and the picker of the selection
-    /// policy may act on a request's end as well.
+    /// Always yes: the least_load scorer counts its picks until their requests end.
     fn hears_request_complete(&self) -> bool {
         self.load_scorer.hears_request_complete()
             || self.accounting.is_some()
@@ -1253,8 +1248,6 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.selection.on_worker_removed(url);
     }
 
-    /// The load poll reaches the accounting, the load scorer and the
-    /// selection policy.
     fn reconcile_in_flight(&self, worker_url: &str, in_flight: usize) {
         let released = self
             .accounting

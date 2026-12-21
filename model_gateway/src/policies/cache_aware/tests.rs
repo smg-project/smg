@@ -4321,7 +4321,6 @@ fn hash_mode_short_request_stays_dark_fleet_expected_wait() {
     }
 
     let tokens: Vec<u32> = (0..8).collect();
-    // Each request ends before the next arrives.
     for _ in 0..5 {
         assert_eq!(route_tokens(&policy, &workers, &tokens), 1);
         policy.on_request_complete(workers[1].url());
@@ -4341,7 +4340,6 @@ fn hash_mode_untokenized_text_stays_dark_fleet_expected_wait() {
         request_text: Some("system prompt plus a user question"),
         ..Default::default()
     };
-    // Each request ends before the next arrives.
     for _ in 0..5 {
         assert_eq!(policy.select_worker(&workers, &info), Some(1));
         policy.on_request_complete(workers[1].url());
@@ -4350,8 +4348,6 @@ fn hash_mode_untokenized_text_stays_dark_fleet_expected_wait() {
     assert_eq!(policy.trees.string_tree_count(), 0);
 }
 
-/// w1 holds one request; each pick on w2 is dropped before its guard is
-/// taken, and the second poll that follows sets w2 back to the router's zero.
 #[test]
 fn the_load_poll_releases_a_pick_the_router_never_dispatched() {
     let policy = CacheAwarePolicy::with_config(hash_config(&[16]));
@@ -5115,9 +5111,6 @@ fn accounting_books_the_dispatch_until_completion() {
     assert_eq!(accounting.pending_prefill_tokens("http://w1:8000"), 0);
 }
 
-/// The policy acts on a request's end whether or not it books dispatches:
-/// its least_load scorer counts the picks it places until their requests
-/// end, so with no accounting, the default, it hears one too.
 #[test]
 fn the_policy_hears_a_request_end_whether_or_not_it_books() {
     assert_eq!(CacheAwareConfig::default().selection_accounting_ttl_ms, 0);

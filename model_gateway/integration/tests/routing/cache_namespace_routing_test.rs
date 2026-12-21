@@ -135,8 +135,7 @@ fn the_namespace_marker_alone_is_not_a_prefix_hit() {
     let workers = workers();
     policy.init_workers(&workers);
 
-    // Each request ends before the next arrives, so only the loads set here
-    // decide the misses.
+    // Each request ends before the next arrives, so only the loads set here decide the misses.
     let seed: Vec<u32> = (1..33).collect();
     workers[0].increment_load();
     assert_eq!(

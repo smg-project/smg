@@ -1027,10 +1027,8 @@ impl PolicyRegistry {
         let in_flight = worker.load();
         let policy = self.policy_for_worker(worker);
         policy.reconcile_in_flight(worker.url(), in_flight);
-        // A regular worker whose model has its own policy is reconciled on
-        // the default policy too: a request that names no model is placed by
-        // the default policy over every worker, and its end reaches only the
-        // worker's own.
+        // A request that names no model is placed by the default policy over every worker, but its
+        // end reaches only the worker's own policy, so the poll reconciles the default too.
         if matches!(worker.worker_type(), WorkerType::Regular)
             && !Arc::ptr_eq(&policy, &self.default_policy)
         {
@@ -3656,11 +3654,7 @@ mod tests {
         assert_eq!(prefill_policy.completed.lock().unwrap().len(), 1);
     }
 
-    /// A request that names no model is placed by the default policy over
-    /// every worker, while its end and the load poll reach the worker's model
-    /// policy. The poll reconciles the default policy there too, and only once
-    /// on a worker whose model shares it, so a pick still waiting for its
-    /// guard survives one poll on both and leaves at the second.
+    /// A second reconcile in one poll would drop a pick still waiting for its guard.
     #[test]
     fn the_load_poll_reconciles_the_default_policy_once_on_every_regular_worker() {
         let registry = PolicyRegistry::new(PolicyConfig::LeastLoad {
@@ -3693,9 +3687,6 @@ mod tests {
         }
     }
 
-    /// A request that names no model and runs to its end: the end reaches the
-    /// worker's model policy, so the default policy still counts the pick
-    /// until the polls clear it, at the second with nothing in flight.
     #[test]
     fn a_finished_request_with_no_model_leaves_the_default_policy_at_the_second_poll() {
         let registry = Arc::new(PolicyRegistry::new(PolicyConfig::LeastLoad {
@@ -3800,11 +3791,9 @@ mod tests {
         );
     }
 
-    /// Of the stock policies least_load hears a request's end, its picks
-    /// counting until their requests end, and so do power_of_two and
-    /// cache_aware, which place their requests through a least_load scorer.
-    /// A policy that hears is noted on every road it enters the registry by:
-    /// as the default, for a model's hint and on each side.
+    /// Of the stock policies least_load hears a request's end, and power_of_two and cache_aware
+    /// through their least_load scorer. A policy that hears is noted on every road it enters the
+    /// registry by: as the default, for a model's hint and on each side.
     #[test]
     fn a_policy_that_hears_is_noted_on_every_road_it_enters_by() {
         let heard = |registry: &PolicyRegistry| registry.completion_heard.load(Ordering::Acquire);
@@ -3828,8 +3817,7 @@ mod tests {
             assert_eq!(heard(&registry), hears, "{name}");
         }
 
-        // A cache_aware that books nothing, the default, hears through its
-        // least_load scorer, as the default policy too.
+        // A cache_aware that books nothing, the default, hears through its least_load scorer.
         assert!(heard(&PolicyRegistry::new(cache_aware_config())));
 
         let booking = || {

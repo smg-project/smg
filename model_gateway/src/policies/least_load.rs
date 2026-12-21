@@ -45,13 +45,10 @@ struct SincePollDispatch {
     /// entry is one dispatch.
     folded: [u64; 2],
     sealed: bool,
-    /// Requests this policy picked the worker for that have not ended: raised
-    /// at the pick, lowered when the request's load guard drops, and brought
-    /// back to the router's live count by the load polls ([`Self::reconcile`]).
-    /// The router counts a request only once it takes that guard, after the
-    /// pick; until then this is the only record of it.
+    /// Picks whose request has not ended. The router counts a request only when it takes the load
+    /// guard, after the pick; until then this is the only record of it.
     picked: u64,
-    /// The picks above the router's live count that the last load poll kept.
+    /// Picks above the router's live count that the last load poll kept.
     kept_by_poll: u64,
 }
 
@@ -183,9 +180,6 @@ struct Candidate {
     since_poll_requests: u64,
     sampled_at: Option<Instant>,
     release: bool,
-    /// This policy's picks there whose request has not ended (see
-    /// `SincePollDispatch::picked`); the score reads them only without a
-    /// report.
     picked: u64,
 }
 
@@ -605,6 +599,7 @@ impl LeastLoadPolicy {
                     + inputs.request_tokens * requests as f64
             }
             None => {
+                // The picks stand in for a missing report, not for one without resident tokens.
                 let in_flight = if candidate.report.is_none() {
                     Self::in_flight(worker, candidate)
                 } else {
@@ -911,12 +906,9 @@ impl LeastLoadPolicy {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         };
-        // With no report among the candidates the score reads only the picks,
-        // and decisions in flight at once can read the same ones. One that read
-        // them apart from this guard goes ahead only if no decision has taken
-        // its worker since, and otherwise decides again with one guard held. A
-        // count that rose elsewhere leaves this worker the least picked, so
-        // this one lookup is enough.
+        // Decisions that read the same picks at once would all take the same worker, so one whose
+        // worker was taken since decides again under one guard. A count that rose elsewhere leaves
+        // this worker the least picked.
         if dark_split
             && tally
                 .get(workers[best].url())
@@ -994,12 +986,8 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
             .remove(url);
     }
 
-    /// The request's load guard dropped: its pick is no longer in flight. The
-    /// hook names the worker and not the request, so a request this policy
-    /// did not pick (the single-worker shortcut, the sticky override, one in
-    /// flight across a `reset`) releases another request's pick if one is
-    /// held. The count then runs short, the score still reads at least the
-    /// router's live count, and the next load poll sets the count right.
+    /// The hook names the worker, not the request: the end of a request this policy did not pick
+    /// releases another's pick, until the next load poll sets the count right.
     fn on_request_complete(&self, worker_url: &str) {
         if let Some(dispatch) = self
             .tally
@@ -1011,13 +999,8 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
         }
     }
 
-    /// The load poll brings the worker's picks to the router's live count
-    /// (`SincePollDispatch::reconcile`): a pick the router dropped before
-    /// taking its guard never ends and leaves here, at the second poll to find
-    /// it, and a request this policy did not pick is counted from here on,
-    /// also on a worker it has not picked yet. A worker with nothing in flight
-    /// gets no entry here: a poll can outlast the worker's removal, and no
-    /// later poll would clear the entry.
+    /// A worker with nothing in flight gets no entry: a poll can outlast the worker's removal, and
+    /// no later poll would clear the entry.
     fn reconcile_in_flight(&self, worker_url: &str, in_flight: usize) {
         let mut tally = self
             .tally
@@ -1882,10 +1865,6 @@ mod tests {
         );
     }
 
-    /// Eight picks on four idle workers that never report, all made before
-    /// the router takes any of their load guards: the live in-flight count
-    /// still reads zero everywhere, so each pick must count the ones
-    /// before it. Thirty bursts, as in the issue's reproduction.
     #[test]
     fn a_dark_burst_splits_evenly_before_the_router_takes_its_guards() {
         for seed in 0..30 {
@@ -1906,9 +1885,6 @@ mod tests {
         }
     }
 
-    /// On each side of [`HELD_GUARD_CANDIDATES`], with one guard held across
-    /// the decision and with the read and the write apart, a pick counts the
-    /// picks before it.
     #[test]
     fn a_dark_burst_splits_evenly_under_both_guard_shapes() {
         for fleet in [HELD_GUARD_CANDIDATES, HELD_GUARD_CANDIDATES + 1] {
@@ -1928,8 +1904,6 @@ mod tests {
         }
     }
 
-    /// A read under the read guard answers the picks too: a fleet with a report
-    /// above [`HELD_GUARD_CANDIDATES`] scores its dark workers from it.
     #[test]
     fn a_read_under_the_read_guard_answers_the_picks() {
         let policy = LeastLoadPolicy::new();
@@ -1938,8 +1912,6 @@ mod tests {
         assert_eq!(policy.resolve_for_test(&workers, &[0])[0].picked, 2);
     }
 
-    /// Above [`HELD_GUARD_CANDIDATES`] a dark decision scores with no guard held,
-    /// and decides again under one guard if another decision takes its worker.
     #[test]
     fn a_dark_decision_whose_worker_is_taken_meanwhile_decides_again_under_one_guard() {
         let policy = LeastLoadPolicy::new();
@@ -1968,10 +1940,7 @@ mod tests {
         assert_ne!(picked, first.get());
     }
 
-    /// b holds one request. Every pick goes to a and is then dropped before
-    /// its guard is taken, as the router's overload re-check does, so it
-    /// never ends; the second poll that follows sets a back to the router's
-    /// zero.
+    /// The router's overload re-check drops a pick before its guard, so no end is ever reported.
     #[test]
     fn the_load_poll_releases_a_pick_the_router_never_dispatched() {
         let policy = LeastLoadPolicy::new().with_tie_break_seed(7);
@@ -1986,8 +1955,6 @@ mod tests {
         }
     }
 
-    /// A poll can land between a pick and its guard. The picks it finds without
-    /// one still count, so a burst stays even wherever the poll lands in it.
     #[test]
     fn a_poll_inside_a_dark_burst_keeps_the_picks_waiting_for_their_guards() {
         for picks_before_the_poll in 1..8 {
@@ -2019,8 +1986,6 @@ mod tests {
         }
     }
 
-    /// Nothing tells a pick the router dropped from one waiting for its guard,
-    /// so the first poll to find it keeps it and the second clears it.
     #[test]
     fn a_pick_that_never_gets_a_guard_leaves_at_the_second_poll() {
         let policy = LeastLoadPolicy::new();
@@ -2034,7 +1999,6 @@ mod tests {
         }
     }
 
-    /// A kept pick that then gets its guard is in the live count, and counts once.
     #[test]
     fn a_kept_pick_that_gets_its_guard_counts_once() {
         let policy = LeastLoadPolicy::new();
@@ -2051,10 +2015,7 @@ mod tests {
         }
     }
 
-    /// After one pick each, both ended, each worker takes a request this
-    /// policy did not pick (as one sent through the single-worker shortcut
-    /// is). Once the poll has set each count to the router's, two picks
-    /// made before their guards see each other.
+    /// A sticky key or the single-worker shortcut places a request without this policy.
     #[test]
     fn the_load_poll_counts_the_requests_the_policy_never_picked() {
         for seed in 0..30 {
@@ -2074,10 +2035,6 @@ mod tests {
         }
     }
 
-    /// a holds three requests this policy did not pick and has never been
-    /// picked itself. Once the poll has counted them, each pick on a moves
-    /// its score, so seven picks made before their guards level the two
-    /// workers at five each.
     #[test]
     fn the_load_poll_counts_the_requests_on_a_worker_not_picked_yet() {
         for seed in 0..30 {
@@ -2098,8 +2055,6 @@ mod tests {
         }
     }
 
-    /// A poll can outlast the removal of a worker it listed. It must not
-    /// bring a drained worker's entry back, since no later poll would clear it.
     #[test]
     fn a_load_poll_that_outlasts_a_removal_leaves_no_entry() {
         let policy = LeastLoadPolicy::new();
@@ -2111,8 +2066,6 @@ mod tests {
 
     #[test]
     fn a_strictly_cheaper_worker_wins_every_time() {
-        // Each request ends before the next arrives, so w77 stays the one
-        // worker with nothing in flight.
         let policy = LeastLoadPolicy::new().with_tie_break_seed(7);
         let workers: Vec<Arc<dyn Worker>> = (0..128)
             .map(|i| make_worker(&format!("http://w{i}:8000")))
