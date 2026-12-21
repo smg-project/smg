@@ -3260,6 +3260,8 @@ fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
     }
 }
 
+// Off x86_64 all three float formulas return None and take the table road (10 large allocs);
+// update `other` when a non-x86_64 formula routes a dtype onto the direct canvas road.
 const LLAVA_NEXT_WIRE_LARGE: Large = Large {
     x86_64: 4,
     other: 10,
