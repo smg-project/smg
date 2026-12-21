@@ -31,7 +31,7 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
-            written, Apart, DecodeOrigin, Engine, FollowsBy, Issuing, PairPools, PrefillHolders,
+            written, Apart, Engine, FollowsBy, Issuing, PairPools, PairTurns, PrefillHolders,
             Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
@@ -43,7 +43,7 @@ use crate::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
             Session, SessionCountedUnder, WireModes, WorkerId,
         },
-        RefusedPlaces, TokenKey,
+        RefusedPlaces,
     },
     stages::Lifecycle,
     tracking::lease::{Lease, LeaseId, LeaseKind, Side, DISPATCH_TTL},
@@ -578,7 +578,7 @@ impl<'a> PairLists<'a> {
         now: Instant,
         request: &mut Request<'_>,
         (held, decided): (Option<&Target>, Option<&HeldDecision<'_>>),
-        token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        token_key: impl overlap::SideKeys<'p>,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
         sends_to: impl Fn(&Target) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
@@ -597,7 +597,15 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        let read = || engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
+        let read = || {
+            engine.worker_verdicts(
+                &request.facts,
+                &[prefill, decode],
+                loads,
+                now,
+                held.is_none(),
+            )
+        };
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref())
@@ -1008,6 +1016,7 @@ impl<'a> PairLists<'a> {
                 || listed(decode, decode_records),
                 &mut buffers.columns,
                 scratch,
+                token_key,
                 &sends_to,
                 over_columns,
                 turned,
@@ -1141,7 +1150,7 @@ thread_local! {
     pub(super) static BUFFERS: RefCell<Buffers> = RefCell::new(Buffers::default());
 
     static SAID_APART: Cell<Option<ShedOver>> = const { Cell::new(None) };
-    static SAID_APART_TURN: Cell<Option<DecodeOrigin>> = const { Cell::new(None) };
+    static SAID_APART_TURN: Cell<PairTurns> = const { Cell::new((None, None)) };
 }
 
 /// Save a nested decision's shed result before its private scratch goes away.
@@ -1149,7 +1158,7 @@ thread_local! {
 #[inline(never)]
 pub(super) fn said_apart(scratch: &Scratch) {
     SAID_APART.set(scratch.shed_over());
-    SAID_APART_TURN.set(scratch.decode_turn());
+    SAID_APART_TURN.set(scratch.pair_turns());
 }
 
 /// Read only after a pair or encode saturation shed or an encode shed under the places name, before
@@ -1161,18 +1170,30 @@ pub(super) fn shed_over() -> Option<ShedOver> {
     })
 }
 
-pub(super) fn decode_turn() -> Option<DecodeOrigin> {
-    BUFFERS.with(|buffers| match buffers.try_borrow() {
-        Ok(buffers) => buffers.scratch.decode_turn(),
+pub(super) fn pair_turns() -> Option<PairTurns> {
+    Result::ok(BUFFERS.try_with(|buffers| match buffers.try_borrow() {
+        Ok(buffers) => buffers.scratch.pair_turns(),
         Err(_) => SAID_APART_TURN.get(),
-    })
+    }))
 }
 
-fn restore_decode_turn(turn: Option<DecodeOrigin>) {
-    BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
-        Ok(mut buffers) => buffers.scratch.set_decode_turn(turn),
-        Err(_) => SAID_APART_TURN.set(turn),
+fn restore_pair_turns(turns: PairTurns) {
+    let _ = BUFFERS.try_with(|buffers| match buffers.try_borrow_mut() {
+        Ok(mut buffers) => buffers.scratch.set_pair_turns(turns),
+        Err(_) => SAID_APART_TURN.set(turns),
     });
+}
+
+/// A host callback or a synchronous `Waker` in `run` can place another request on this thread,
+/// and that decision resets the turns the placing call reads once `run` returns.
+#[inline(always)]
+pub(super) fn keeping_turns<T>(engine: &Engine, run: impl FnOnce() -> T) -> T {
+    let saved = engine.some_take_turns().then(pair_turns).flatten();
+    let out = run();
+    if let Some(saved) = saved {
+        restore_pair_turns(saved);
+    }
+    out
 }
 
 /// Missing classes default to zero, which pairs with nobody.
@@ -1334,9 +1355,9 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
-    let saved = decode_turn();
-    own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
-    restore_decode_turn(saved);
+    keeping_turns(engine, || {
+        own.word_caught(|| tell_first(engine, &lease, &decode, decision, told))
+    });
     Some((lease, session))
 }
 
@@ -1484,7 +1505,7 @@ pub(super) fn issue_decode(
     engine: impl Issuing,
     facts: &RequestFacts<'_>,
     decision: &Decision,
-    prefill: &Lease,
+    (prefill, booked): (&Lease, Option<lease_events::BookingKey>),
     now_micros: u64,
 ) -> Option<Lease> {
     let decode = decode_side(facts, decision, prefill)?;
@@ -1494,7 +1515,10 @@ pub(super) fn issue_decode(
             ..decode
         };
         if let Some(target) = lease_events::decode_target(decision) {
-            counts.decode_issued(&issued, &target, || true);
+            match booked {
+                Some(key) => counts.decode_issued_booked(&issued, &target, || true, (key, true)),
+                None => counts.decode_issued(&issued, &target, || true),
+            }
         }
         engine.decision_issued(&issued, decision);
     }
@@ -1517,11 +1541,11 @@ fn issue_decode_caught(
     engine: impl Issuing,
     facts: &RequestFacts<'_>,
     decision: &Decision,
-    prefill: &Lease,
+    prefill: (&Lease, Option<lease_events::BookingKey>),
 ) -> Option<Lease> {
     let (counts, now) = (own.document.spec.engine(), facts.now_micros);
     let told = own.word_caught(|| issue_decode(counts, engine, facts, decision, prefill, now));
-    told.unwrap_or_else(|| decode_side(facts, decision, prefill))
+    told.unwrap_or_else(|| decode_side(facts, decision, prefill.0))
 }
 
 /// Notify only the issuing generation's stages. Use this path for all decode
@@ -1540,19 +1564,22 @@ fn issue_decode_apart(
 ) -> Option<Lease> {
     let document = own.document;
     let current = lease.generation == document.spec.generation();
+    let engine = document.spec.engine();
+    let booked = lease_events::booked(first, lease).map(|key| (lease.generation, key));
     let issued = if current {
-        let engine = Apart(document.spec.engine());
-        issue_decode_caught(own, engine, facts, decision, lease)
+        issue_decode_caught(own, Apart(engine), facts, decision, (lease, booked))
     } else {
         let stood = document.stood_at(lease.generation);
-        issue_decode_caught(own, stood, facts, decision, lease)
+        issue_decode_caught(own, stood, facts, decision, (lease, booked))
     };
     if issued.is_some() {
         if current && document.settles {
             let kept = !lease_events::stages_hear(decision, Side::Decode);
             hold::decode_taken_charged(own, first, lease, kept);
         } else if lease_events::stages_hear(decision, Side::Decode) {
-            hold::decode_taken(own, first, lease);
+            if current || !engine.admitted().is_some_and(|a| a.reads_sends()) {
+                hold::decode_taken(own, first, lease);
+            }
         } else {
             hold::decode_kept(own, first, lease);
         }
@@ -1573,7 +1600,7 @@ pub(super) fn decide<'p>(
     target: Option<&Target>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
@@ -1632,7 +1659,7 @@ fn decide_with<'p, 'h>(
     held: (Option<&Target>, Option<&HeldDecision<'_>>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1732,7 +1759,7 @@ pub(super) fn decided<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1840,7 +1867,7 @@ pub(super) fn decided_again<'p, 'h>(
     held: (&HeldDecision<'_>, &HeldDecision<'_>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1870,7 +1897,7 @@ fn decided_beside<'p, 'h>(
     held: Option<(&HeldDecision<'_>, &HeldDecision<'_>)>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1910,7 +1937,7 @@ fn decided_holding<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -1972,7 +1999,7 @@ fn decided_sizing<'p, 'h>(
     load_limits: &Arc<LoadLimits>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -2065,7 +2092,7 @@ fn decided_settling<'p, 'h>(
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -2126,7 +2153,8 @@ pub(super) fn issued(
         Some(held) => {
             let document = own.document;
             let issued = if held.lease.generation == document.tells_in_line() {
-                issue_decode_caught(own, document.spec.engine(), facts, decision, held.lease)
+                let engine = document.spec.engine();
+                issue_decode_caught(own, engine, facts, decision, (held.lease, None))
             } else {
                 issue_decode_apart(own, facts, decision, held.decision, held.lease)
             };

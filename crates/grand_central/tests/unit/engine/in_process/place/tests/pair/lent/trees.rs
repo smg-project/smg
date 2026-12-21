@@ -1,9 +1,12 @@
+use std::borrow::Cow;
+
 use kv_index::TokenTree;
 
 use super::{
     super::prompt_entry::{holders, Entry},
     *,
 };
+use crate::engine::decision_engine::TokenKey;
 
 struct SideTrees([Arc<TokenTree>; 2]);
 
@@ -395,4 +398,96 @@ fn a_pairs_side_lent_no_tree_sticks_by_the_whole_blocks_its_prompt_was_hashed_by
         let spread = pairs_lent_no_tree(size, page, apart.each_ref().map(Vec::as_slice));
         assert_eq!(spread[1], others(spread[0]), "{size:?}, {page}: by load");
     }
+}
+
+struct MarkedEntry<'a> {
+    tokens: &'a [u32],
+    prefill: &'a [u32],
+}
+
+impl PromptEntry for MarkedEntry<'_> {
+    fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        Some(TokenKey::of(Cow::Borrowed(self.tokens), 0))
+    }
+
+    fn prefill_token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        Some(TokenKey::of(Cow::Borrowed(self.prefill), 0))
+    }
+}
+
+#[test]
+fn a_salted_placed_pair_without_a_tree_matches_unchanged_prefill_blocks() {
+    let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
+    let mut document = pair.expect("the pair presets");
+    document.generation = 1;
+    document.view.block_size = Some(16);
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(4, 4);
+    let classes = lists.every();
+    let mut seeds = HashSeeds::PLAIN;
+    seeds.event = 0x9e37_79b9_7f4a_7c15;
+    seeds.partition = 0x517c_c1b7_2722_0a95;
+
+    let unmarked: Vec<u32> = (1_000..1_064).collect();
+    let mut marked: Vec<u32> = (1_000..1_032).collect();
+    marked.extend(2_000..2_032);
+    let other: Vec<u32> = (3_000..3_064).collect();
+
+    let warm = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&unmarked),
+            seeds,
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let first = lists.places(&engine.place(&warm).expect("a placement"));
+    for _ in 0..3 {
+        lists.prefills[first.0].increment_load();
+        lists.decodes[first.1].increment_load();
+    }
+
+    let marked_entry = MarkedEntry {
+        tokens: &unmarked,
+        prefill: &marked,
+    };
+    let marked_request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&unmarked),
+            entry: Some(&marked_entry),
+            seeds,
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let placed = engine.place(&marked_request).expect("a placement");
+    assert_eq!(
+        lists.places(&placed),
+        first,
+        "salted marked prefill must hit the pair holding its unchanged leading blocks"
+    );
+    assert_eq!(placed.overlap.blocks, 2);
+    assert_eq!(placed.overlap.of, 4);
+
+    let other_entry = MarkedEntry {
+        tokens: &unmarked,
+        prefill: &other,
+    };
+    let other_request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&unmarked),
+            entry: Some(&other_entry),
+            seeds,
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let missed = engine.place(&other_request).expect("a placement");
+    let missed_pair = lists.places(&missed);
+    assert_ne!(
+        missed_pair.0, first.0,
+        "distinct salted prefill key must miss loaded prefill holder"
+    );
+    assert_eq!(missed_pair.1, first.1, "decode stays on unmarked raw key");
+    assert_eq!(missed.overlap.blocks, 0);
 }

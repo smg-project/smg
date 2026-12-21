@@ -6,7 +6,7 @@ use crate::{
         framework::Filter,
         id_set::IdSets,
         masks::AscendingMask,
-        view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
+        view::{Candidate, Constraints, LoadRow, Phase, RequestFacts},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
     stages::cost_terms::{Coefficients, CostTerm},
@@ -442,65 +442,11 @@ impl Filter for HasRoomRule {
     }
 }
 
-/// A report past the view's report age limit reads as none, by the cutoff the scorers read under.
-#[derive(Debug)]
-struct HasRoomWithin {
-    rule: HasRoomRule,
-    max_age_ms: u64,
-}
-
-impl Filter for HasRoomWithin {
-    fn name(&self) -> &'static str {
-        self.rule.name()
-    }
-
-    fn refuses_by_reports(&self) -> bool {
-        self.rule.refuses_by_reports()
-    }
-
-    fn row_wise(&self) -> bool {
-        self.rule.row_wise()
-    }
-
-    fn soft(&self) -> bool {
-        self.rule.soft()
-    }
-
-    fn needs(&self) -> Needs {
-        self.rule.needs()
-    }
-
-    fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
-        self.rule.keep_with(facts, c, cutoff.load(c))
-    }
-
-    fn retain(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        _: &Constraints<'_>,
-        kept: &mut Vec<u32>,
-    ) {
-        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
-        self.rule
-            .retain_with(facts, candidates, kept, |row| cutoff.load(row));
-    }
-}
-
-pub(crate) fn has_room_rule(rule: HasRoomRule, max_age_ms: Option<u64>) -> Box<dyn Filter> {
-    match max_age_ms.filter(|_| rule.loads) {
-        Some(max_age_ms) => Box::new(HasRoomWithin { rule, max_age_ms }),
-        None => Box::new(rule),
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct HasRoomSignals {
     rule: HasRoomRule,
     signals: Box<[SignalTerm]>,
     capacity: Option<SignalColumn>,
-    max_age_ms: Option<u64>,
 }
 
 impl HasRoomSignals {
@@ -508,10 +454,8 @@ impl HasRoomSignals {
         rule: HasRoomRule,
         signals: Box<[SignalTerm]>,
         capacity: Option<SignalColumn>,
-        max_age_ms: Option<u64>,
     ) -> Self {
         Self {
-            max_age_ms: max_age_ms.filter(|_| rule.loads),
             rule,
             signals,
             capacity,
@@ -592,13 +536,7 @@ impl Filter for HasRoomSignals {
     }
 
     fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        match self.max_age_ms {
-            Some(max_age_ms) => {
-                let cutoff = LoadReportCutoff::new(facts.now_micros, max_age_ms);
-                self.keep_with(facts, c, cutoff.load(c))
-            }
-            None => self.keep_with(facts, c, c.load.as_ref()),
-        }
+        self.keep_with(facts, c, c.load.as_ref())
     }
 
     fn retain(
@@ -608,13 +546,7 @@ impl Filter for HasRoomSignals {
         _: &Constraints<'_>,
         kept: &mut Vec<u32>,
     ) {
-        match self.max_age_ms {
-            Some(max_age_ms) => {
-                let cutoff = LoadReportCutoff::new(facts.now_micros, max_age_ms);
-                self.retain_with(facts, candidates, kept, |row| cutoff.load(row));
-            }
-            None => self.retain_with(facts, candidates, kept, |row| row.load.as_ref()),
-        }
+        self.retain_with(facts, candidates, kept, |row| row.load.as_ref());
     }
 }
 

@@ -457,10 +457,12 @@ The same holds under `auto` in a host that states no count of hosts.
 So requests that are picked and not yet sent stand on no worker's load, and `would-hold` reads low under a burst.
 [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
-At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its booking until its send, as under `enforce`.
+Under a scheduler, a `share` under 1 or `auto` with a host count keeps each passing request's booking until its send, as under `enforce`.
 An arrival sees earlier picks, but requests that arrive before any pick can pass together.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 The standalone service judges at the whole `share`, whatever the spec states: a controller judges each worker once for every gateway.
+
+An admission with no scheduler keeps no booking at any `share`: its sends count at the send, not at the pick.
 
 With `share` under 1 a gateway keeps to its part of each worker.
 A worker's load then reads what its report holds of others, and the gateway's own sends and picks divided by the share.
@@ -480,6 +482,8 @@ The host may pass one request across all its auto load limits if the required wo
 
 A missing running window leaves that worker unbounded under `load.max_running`.
 The host still waits for the count before passing a second request.
+Without a scheduler, `has-capacity` reads those send-reading roles as overloaded on attempt-0 first decisions once that pass is spent, including `PlaceRequest::asked_again`.
+Retries (`attempt` above zero) and a pair's decode decided again still read each worker's own load.
 The gauge `smg_policy_hosts_wait_seconds` tells how long a spec waited for that count.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
@@ -581,7 +585,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # required when a limit counts sends
+    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:
@@ -604,7 +608,7 @@ admissions:                          # at most 16
 | Field | What it holds | Default |
 |---|---|---|
 | `load_limits` | Up to six load limits across all roles. | None |
-| `scheduler` | Queues for limits that count sends. | Required exactly when a load limit names a `sent.` metric |
+| `scheduler` | Queues for limits that count sends. | None (optional; requires a `sent.` metric for each non-`encode` role under `load_limits`) |
 | `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -706,7 +710,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 - An admission states `load_limits`, `rate_limits` or both.
   One that is on with neither is refused.
 
-- A scheduler requires at least one limit with a `sent.` metric, and such a limit requires a scheduler.
+- Load limits may stand without a scheduler.
+  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric.
 
 - Six words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.
@@ -1896,8 +1901,6 @@ Among what sends it elsewhere: the rule's cap (`inflight_cap`), a filter that re
 
 | `sessions.<name>` field | Default | Meaning |
 |---|---|---|
-| `sticky_header` | Required without `view.routing_key` | A header that holds the key. It must be listed in `view.headers`. |
-| `headers` | Empty: the sticky header alone | The headers looked up in order. A list that is not empty contains the sticky header. Each name is unique and listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time picks its worker. |
 | `ttl_s` | 14400 | Seconds an idle key stays pinned. Above zero. 4294967295 means no expiry. |
 | `sweep_s` | 120 | Seconds between sweeps of idle keys. Above zero. With a finite `ttl_s` the sweep is finite too. |
@@ -2074,7 +2077,6 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   The request that was issued the id bears no such header: a stage that reads that header in the view sees none on it.
 
 - The id comes back under the first header the binding reads a session's key from that takes 32 bytes.
-  A rule's own headers take them.
 
 - The target's header takes none where the key reads it too: its value names a worker.
   A rule is refused where no header of the key takes the id.
@@ -2126,6 +2128,9 @@ A host that issues none refuses a spec whose binding names a rule that issues id
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   chat:
     filter: [healthy, not-overloaded, not-tried]
@@ -2133,7 +2138,6 @@ profiles:
     pick: best
 sessions:
   sticky:
-    sticky_header: x-session-id
     issue_session_id: true
 bindings:
   - match: { model: "*" }
@@ -2360,12 +2364,10 @@ bindings:
 
 **A spec names its sources once.**
 
-- With `view.routing_key`, a sessions rule names neither `sticky_header` nor `headers`: a name there is refused.
-  The rule pins the key that the block reads.
+- A sessions rule names no key: `sticky_header` and `headers` are refused and point to `view.routing_key.sources`.
+  The rule pins the key that `view.routing_key` reads, and a binding that names a sessions rule requires `view.routing_key`.
 
-- Without it, a rule's own headers are the sources of its binding's requests.
-
-- A binding with no rule, in a spec with no `view.routing_key`, gives its requests no key.
+- A spec with no `view.routing_key` gives its requests no key.
   A `consistent-hash` scorer with no `prefix_tokens` scores every worker 0 for such a request.
 
 - A spec where such a binding names a profile of such a scorer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
@@ -2791,7 +2793,7 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
   A canary decides for its own binding alone.
 
 - A canary by `percent` draws a keyed request by its key there, read off the binding that takes the request.
-  The key comes of the spec's `view.routing_key`, or of that binding's `sessions` rule's own headers.
+  The key comes from the spec's `view.routing_key`.
   So a session stays on one side.
 
 - A request that carries no key is drawn by its decision's seed.
@@ -3183,7 +3185,6 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. | A larger amount, or `count-only`. |
-| `admissions.NAME.rate_limits[N].tenants` | Any entry, in an admission that is on, under the standalone controller. | Tenant ids listed in `tenants`, each overriding one amount of the limit at least. |
 | `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
 | `tenants` | A `priority` or a `max_priority`: under a named id where the host states no tenant, and under any id in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |

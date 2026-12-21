@@ -722,7 +722,7 @@ impl InProcess {
     /// A host must publish each worker list again with a fresh `ListCell` after `apply`; otherwise
     /// each apply adds a value to the list's cell chain that stays allocated until republished.
     pub fn apply(&self, mut spec: AppliedSpec) -> Result<(), StaleGeneration> {
-        let _held = self.telling.lock();
+        let held = self.telling.lock();
         let standing = self.document.load_full();
         let (stood, offered) = (standing.spec.generation(), spec.generation());
         if offered <= stood {
@@ -739,6 +739,7 @@ impl InProcess {
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         if let Some(admitted) = next.spec.engine().admitted() {
+            admitted.share_active(Arc::clone(self.bookings.get_or_init(Arc::default)));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(
                     self.in_flight_wake_id(),
@@ -831,8 +832,10 @@ impl InProcess {
         // A ticket stays with the admission of its name: the document
         // that stands now says whether it still waits. The push ends the
         // hold of the file that the store began.
-        push.applied(&*self.document.load_full(), Instant::now());
+        let wakes = push.applied(&*self.document.load_full(), Instant::now());
         self.spec_applied();
+        drop(held);
+        drop(wakes);
         Ok(())
     }
 
