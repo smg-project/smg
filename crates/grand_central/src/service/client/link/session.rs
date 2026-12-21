@@ -1,15 +1,18 @@
 //! What the handles of one link share, and the session the link runs on it.
 
 use std::{
+    any::Any,
     collections::{BTreeSet, VecDeque},
     mem,
     ops::Deref,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Weak,
     },
     task::{ready, Context, Poll},
+    thread::panicking,
     time::Duration,
 };
 
@@ -28,12 +31,12 @@ use tracing::warn;
 
 use super::{
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Open, Queued, State, Waiting, DECIDE_ENDED, ENTRY_MAX,
-    LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
+    states_demand, DecisionUnavailable, Open, Queued, State, Waiting, Wakes, DECIDE_ENDED,
+    ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
     engine::{
-        framework::admission::put_out::Mark,
+        framework::{admission::put_out::Mark, contained, release},
         in_process::{
             overlap::{ModelBlockSizes, ToldBlockSizes},
             DigestInForce, Waiter,
@@ -297,6 +300,42 @@ impl Shared {
         }
     }
 
+    fn awaits_alone(&self, welcome: &Arc<Welcome>) -> bool {
+        let state = self.state.lock();
+        Arc::ptr_eq(&state.welcome, welcome) && *self.gateways.borrow() == 0
+    }
+
+    async fn sleep_alone(shared: Weak<Self>, welcome: Arc<Welcome>) {
+        sleep(Duration::from_millis(u64::from(welcome.grace_period_ms))).await;
+        if let Some(shared) = shared.upgrade() {
+            shared.alone(&welcome);
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the grace timer holds only a weak link and exits after grace_period_ms"
+    )]
+    fn schedule_alone(self: &Arc<Self>, welcome: Arc<Welcome>) {
+        if self.awaits_alone(&welcome) {
+            let shared = Arc::downgrade(self);
+            drop(tokio::spawn(Self::sleep_alone(shared, welcome)));
+        }
+    }
+
+    fn fail_on_panic(
+        self: &Arc<Self>,
+        session: u64,
+        welcome: Option<Arc<Welcome>>,
+        panic: Box<dyn Any + Send>,
+    ) -> ! {
+        contained(|| Self::end(self.state.lock(), session, Error::LinkEnded));
+        if let Some(welcome) = welcome {
+            contained(|| self.schedule_alone(welcome));
+        }
+        resume_unwind(panic);
+    }
+
     pub(super) fn say_breaker(&self) {
         self.says_breaker.store(true, Ordering::Relaxed);
     }
@@ -429,6 +468,7 @@ impl Shared {
         controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
         decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
     ) -> Option<[JoinHandle<()>; 2]> {
+        let mut wakes = Wakes::default();
         let (stopped, line, welcome) = {
             let mut state = self.state.lock();
             if state.session != session {
@@ -459,11 +499,15 @@ impl Shared {
             state.welcome = Arc::clone(&welcome);
             state.open = Some(open);
             state.ended = None;
-            state.asks_again();
+            state.asks_again(&mut wakes);
             (state.stopped.clone(), line, welcome)
         };
         // The line's buffer is freed outside the lock.
         drop(line);
+        // Notify before spawning readers; close and arm grace fallback if a waker panics.
+        if let Some(panic) = wakes.flush() {
+            self.fail_on_panic(session, Some(welcome), panic);
+        }
         Some([
             self.reader(
                 session,
@@ -544,7 +588,9 @@ impl Shared {
             None
         };
         drop(state);
-        drop(open);
+        if let Some(open) = open {
+            open.drop_contained();
+        }
     }
 
     pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
@@ -948,30 +994,34 @@ impl Shared {
                     };
                     let status = match next {
                         Some(Ok(frame)) => {
-                            read(&shared, session, frame);
+                            if let Err(panic) =
+                                catch_unwind(AssertUnwindSafe(|| read(&shared, session, frame)))
+                            {
+                                shared.fail_on_panic(session, welcome, panic);
+                            }
                             continue;
                         }
                         Some(Err(status)) => status,
                         None => Status::ok(clean_end),
                     };
-                    Self::end(shared.state.lock(), session, status.into());
+                    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                        Self::end(shared.state.lock(), session, status.into());
+                    })) {
+                        shared.fail_on_panic(session, welcome, panic);
+                    }
                     break;
                 }
             }
             let Some(welcome) = welcome else {
                 return;
             };
-            let left = |shared: Arc<Self>| {
-                let state = shared.state.lock();
-                Arc::ptr_eq(&state.welcome, &welcome) && *shared.gateways.borrow() == 0
-            };
-            if !shared.upgrade().is_some_and(left) {
+            if !shared
+                .upgrade()
+                .is_some_and(|shared| shared.awaits_alone(&welcome))
+            {
                 return;
             }
-            sleep(Duration::from_millis(u64::from(welcome.grace_period_ms))).await;
-            if let Some(shared) = shared.upgrade() {
-                shared.alone(&welcome);
-            }
+            Self::sleep_alone(shared, welcome).await;
         })
     }
 
@@ -980,6 +1030,7 @@ impl Shared {
             Some(controller_frame::Frame::Hashing(push)) => hashing_of(&push.models),
             _ => None,
         };
+        let mut wakes = Wakes::default();
         let mut state = self.state.lock();
         // A frame its reader held across its session's end.
         if state.session != session {
@@ -1013,7 +1064,8 @@ impl Shared {
             // kept here go with this one.
             Some(controller_frame::Frame::Turns(turns)) => {
                 let now = Instant::now();
-                if !turns.tickets.into_iter().all(|id| state.turn(id, now)) {
+                let mut turn = |id| state.turn(id, now, &mut wakes);
+                if !turns.tickets.into_iter().all(&mut turn) {
                     state.turned.clear();
                     Self::end(state, session, Error::FrameQueueFull);
                 }
@@ -1034,6 +1086,7 @@ impl Shared {
     }
 
     pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {
+        let mut wakes = Wakes::default();
         let mut state = self.state.lock();
         if state.session != session {
             return;
@@ -1046,7 +1099,7 @@ impl Shared {
         let answer = match frame.answer {
             Some(decide_answer::Answer::Credit(credit)) => {
                 open.credit = open.credit.saturating_add(credit.window);
-                state.has_room();
+                state.has_room(&mut wakes);
                 return;
             }
             Some(decide_answer::Answer::Decision(decision)) => {
@@ -1079,9 +1132,14 @@ impl Shared {
         };
         let waiting = open.pending.get_mut(id);
         let left = waiting.as_ref().is_some_and(|waiting| waiting.left());
-        let undelivered = match waiting.and_then(Waiting::take) {
-            Some(sender) => sender.send(answer).err(),
-            None => Some(answer),
+        let (undelivered, send_panic) = match waiting.and_then(Waiting::take) {
+            Some(sender) => match catch_unwind(AssertUnwindSafe(|| sender.send(answer).err())) {
+                Ok(undelivered) => (undelivered, None),
+                // `oneshot::Sender::send` wakes only after storing the value for an open receiver,
+                // so a waker panic still delivered the answer.
+                Err(panic) => (None, Some(panic)),
+            },
+            None => (Some(answer), None),
         };
         if left {
             open.pending.remove(id);
@@ -1096,6 +1154,13 @@ impl Shared {
         drop(state);
         if let Some(Answer::Decision(decision, _)) = undelivered {
             self.release(decision);
+        }
+        if let Some(panic) = send_panic {
+            if panicking() {
+                release(panic);
+            } else {
+                resume_unwind(panic);
+            }
         }
     }
 
@@ -1138,19 +1203,23 @@ impl Shared {
     pub(super) fn file_waiter(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
         state.unfiled.retain(|(read, _)| *read != id);
-        state.files(id, waiter);
+        let turned = state.files(id, waiter);
         state.roomless.remove(&id);
+        drop(state);
+        Wakes::notify_if(turned, waiter);
     }
 
     pub(super) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
-        state.files(id, waiter);
+        let mut turned = state.files(id, waiter);
         if state.open.as_ref().is_some_and(|open| open.credit > 0) {
             state.roomless.remove(&id);
-            waiter.turned();
+            turned = turned || waiter.mark_turned();
         } else {
             state.roomless.insert(id);
         }
+        drop(state);
+        Wakes::notify_if(turned, waiter);
     }
 
     pub(super) fn forgets(&self, id: u64) {
@@ -1188,7 +1257,7 @@ impl Shared {
 #[derive(Debug)]
 pub(super) struct Pending<S: Deref<Target = Shared>> {
     shared: S,
-    session: u64,
+    pub(super) session: u64,
     id: Id,
     deadline: Option<Instant>,
     pub(super) answer: oneshot::Receiver<Answer>,
