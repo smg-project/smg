@@ -19,9 +19,11 @@ use crate::{
     store::StaleGeneration,
 };
 
-/// Use one reader per link to avoid duplicate replies. Of the readers bound to one engine, only
-/// the last states gateway counts or applies pushes; earlier ones stay muted even after it ends.
-/// `put` must apply the engine's next generation as given and return [`InProcess::apply`]'s result.
+/// Use one reader per link to avoid duplicate replies. Rebinding fences only subsequent gateway
+/// counts and new push admissions to the last reader on an engine (earlier ones stay muted even
+/// after it ends); an already-admitted `put` can still finish, so drain the previous reader first
+/// for an exclusive policy handoff. `put` must apply the engine's next generation as given and
+/// return [`InProcess::apply`]'s result.
 pub async fn apply_pushes(
     link: &Link,
     engine: &InProcess,
@@ -110,9 +112,14 @@ async fn read_pushes(
     }
 }
 
-/// Zero means the link has no count yet. Keeps the engine's count while this reader is active.
+/// Returns `true` while this reader still holds the engine's generation, even when `gateways` is
+/// zero (the link has no count yet, leaving the engine's count unchanged). Returns `false` once
+/// retired or superseded, in which case the push arm drops the push unanswered.
 fn state_hosts(engine: &InProcess, reader_generation: u64, gateways: u32) -> bool {
-    engine.set_hosts_for(reader_generation, NonZeroU32::new(gateways))
+    let active = engine.set_hosts_for(reader_generation, NonZeroU32::new(gateways));
+    #[cfg(test)]
+    tests::observe_hosts_check(engine, reader_generation, active);
+    active
 }
 
 fn taken(

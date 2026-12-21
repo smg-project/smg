@@ -744,6 +744,7 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
                 Ok(())
             },
         );
+        let old_checks = HostsCheckObserver::watch(engine, old_reader._writer.generation);
         assert_eq!(engine.affinity().block_size("model-a"), Some(256));
         drop(old_reader);
 
@@ -759,12 +760,14 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
         // Release the blocking thread without yielding so the retired reader runs its first poll
         // before the supervisor signals shutdown.
         let _ = release_tx.send(());
-        let deadline = Instant::now() + WAIT;
-        while !blocker.is_finished() {
-            assert!(Instant::now() < deadline, "blocker exits");
-            thread::sleep(Duration::from_millis(1));
-        }
-        thread::sleep(Duration::from_millis(20));
+        assert!(
+            !old_checks.recv("the delayed retired reader reached its entry generation check"),
+            "the delayed retired reader must be rejected at entry"
+        );
+        assert!(
+            !old_checks.recv("the delayed retired reader reached its push generation check"),
+            "the delayed retired reader must be rejected before applying its stale push"
+        );
         assert_eq!(
             engine.affinity().block_size("model-a"),
             Some(64),
@@ -806,6 +809,54 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
         );
         new_reader.stop().await;
     });
+}
+
+type HostsObserver = ((usize, Option<u64>), mpsc::Sender<bool>);
+
+static HOSTS_OBSERVERS: parking_lot::Mutex<Vec<HostsObserver>> =
+    parking_lot::Mutex::new(Vec::new());
+
+pub(super) fn observe_hosts_check(engine: &InProcess, reader_generation: u64, active: bool) {
+    let engine_id = std::ptr::from_ref(engine) as usize;
+    let observers = HOSTS_OBSERVERS.lock();
+    for ((observed_engine, observed_gen), tx) in observers.iter() {
+        if *observed_engine == engine_id
+            && observed_gen.is_none_or(|generation| generation == reader_generation)
+        {
+            let _ = tx.send(active);
+        }
+    }
+}
+
+struct HostsCheckObserver {
+    key: (usize, Option<u64>),
+    rx: mpsc::Receiver<bool>,
+}
+
+impl HostsCheckObserver {
+    fn watch(engine: &InProcess, reader_generation: u64) -> Self {
+        Self::register((std::ptr::from_ref(engine) as usize, Some(reader_generation)))
+    }
+
+    fn watch_engine(engine: &InProcess) -> Self {
+        Self::register((std::ptr::from_ref(engine) as usize, None))
+    }
+
+    fn register(key: (usize, Option<u64>)) -> Self {
+        let (tx, rx) = mpsc::channel();
+        HOSTS_OBSERVERS.lock().push((key, tx));
+        Self { key, rx }
+    }
+
+    fn recv(&self, message: &str) -> bool {
+        self.rx.recv_timeout(WAIT).expect(message)
+    }
+}
+
+impl Drop for HostsCheckObserver {
+    fn drop(&mut self) {
+        HOSTS_OBSERVERS.lock().retain(|(key, _)| *key != self.key);
+    }
 }
 
 async fn wait_count(link: &Link, wanted: u32) {
@@ -881,6 +932,7 @@ fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_co
             .recv_timeout(WAIT)
             .expect("the old reader paused inside its first push");
         assert_eq!(hosts(engine), 1, "the old reader stated its initial count");
+        let old_checks = HostsCheckObserver::watch(engine, old_reader._writer.generation);
 
         let round_robin = RANDOM.replace("pick: random", "pick: round-robin");
         old_peer.counting(TERM, 2, Some(member(8, round_robin.as_bytes(), "yaml")));
@@ -915,7 +967,11 @@ fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_co
             Some(gateway_frame::Frame::SpecAck(taken(7)))
         );
         assert!(
-            second_rx.recv_timeout(Duration::from_millis(30)).is_err(),
+            !old_checks.recv("the retired reader reached its generation check for the queued push"),
+            "the retired reader must reject the queued stale push"
+        );
+        assert!(
+            second_rx.try_recv().is_err(),
             "a retired push reader must not apply a queued stale push on its blocking thread"
         );
         assert_eq!(
@@ -930,6 +986,10 @@ fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_co
         );
 
         tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            second_rx.try_recv().is_err(),
+            "a retired push reader must not apply a queued stale push during shutdown"
+        );
         assert_eq!(
             hosts(engine),
             4,
@@ -994,18 +1054,37 @@ async fn a_superseded_push_reader_ignores_count_changes_and_dropping_it_keeps_th
     polled(&mut new_reading).await;
     assert_eq!(hosts(&engine), 4);
 
-    let mut old_seen = old_link.spec_pushes();
-    old_peer.counting(TERM, 2, Some(member(7, AUTO.as_bytes(), "yaml")));
+    let stale_checks = HostsCheckObserver::watch_engine(&engine);
+    old_peer.counting(TERM, 2, None);
     wait_count(&old_link, 2).await;
+    polled(&mut old_reading).await;
+    assert!(
+        !stale_checks.recv("the superseded reader reached its count-only generation check"),
+        "a superseded reader must reject a count-only update"
+    );
+    assert_eq!(
+        hosts(&engine),
+        4,
+        "a superseded reader must not overwrite the gateway count on a count-only update"
+    );
+
+    let mut old_seen = old_link.spec_pushes();
+    old_peer.counting(TERM, 3, Some(member(7, AUTO.as_bytes(), "yaml")));
+    wait_count(&old_link, 3).await;
     timeout(WAIT, old_seen.next())
         .await
         .expect("the stale push arrives in time")
         .expect("the old link holds the stale push");
     polled(&mut old_reading).await;
+    assert!(
+        !stale_checks.recv("the superseded reader reached its push generation check"),
+        "a superseded reader must reject a stale push"
+    );
+    drop(stale_checks);
     assert_eq!(
         hosts(&engine),
         4,
-        "a superseded reader must not overwrite the gateway count on a count change"
+        "a superseded reader must not overwrite the gateway count on a stale push"
     );
     assert_eq!(
         runs(&engine),
@@ -1070,6 +1149,7 @@ fn a_stopped_push_reader_without_replacement_skips_stale_push_and_its_count() {
             .recv_timeout(WAIT)
             .expect("an active reader still admits a valid push with no gateway count");
         assert_eq!(hosts(engine), 0, "the first push carried no gateway count");
+        let checks = HostsCheckObserver::watch(engine, reader._writer.generation);
 
         peer.counting(TERM, 2, Some(member(8, AUTO.as_bytes(), "yaml")));
         wait_count(&peer.link, 2).await;
@@ -1086,8 +1166,10 @@ fn a_stopped_push_reader_without_replacement_skips_stale_push_and_its_count() {
             recv_frame_without_yielding(&mut peer).await,
             Some(gateway_frame::Frame::SpecAck(taken(7)))
         );
-
-        thread::sleep(Duration::from_millis(20));
+        assert!(
+            !checks.recv("the stopped reader reached its generation check for the queued push"),
+            "the stopped reader must reject the queued stale push"
+        );
 
         timeout(WAIT, stopping).await.expect("stop completes");
         assert_eq!(
