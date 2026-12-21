@@ -577,3 +577,210 @@ async fn a_replicated_prefill_batch_guard_catches_judgment_unwind_and_registers_
     );
     drop((replica, primary, pair.decode));
 }
+
+#[tokio::test]
+async fn a_keyed_drop_only_prefill_dispatches_and_wakes_without_locking_admitted_kept() {
+    use crate::document::spec::{KeySourceSpec, RoutingKeySpec};
+
+    let key_spec = || {
+        Some(RoutingKeySpec {
+            sources: vec![KeySourceSpec {
+                rid: true,
+                ..KeySourceSpec::default()
+            }],
+            strip_lineage: false,
+        })
+    };
+    let mut gen1 = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    gen1.view.routing_key = key_spec();
+    let mut gen2 = prefill_limit(1);
+    gen2.generation = 2;
+    gen2.view.routing_key = key_spec();
+
+    let engine = counting_hosted(&gen1);
+    let (sides, prefill) = unobservable_sides();
+    let keyed_request = || PlaceRequest {
+        request_id: Some("engine-key"),
+        ..sides.request(false)
+    };
+
+    let p1 = engine.place(&keyed_request()).expect("gen1 pair 1");
+    assert!(!p1.owes_events());
+    assert_eq!(p1.routing_key, Some("engine-key"));
+    let pair1 = PlacedPair::by_engine(p1, Stated::nothing()).expect("pair 1");
+
+    let p2 = engine.place(&keyed_request()).expect("gen1 pair 2");
+    assert!(!p2.owes_events());
+    assert_eq!(p2.routing_key, Some("engine-key"));
+    let pair2 = PlacedPair::by_engine(p2, Stated::nothing()).expect("pair 2");
+
+    engine
+        .apply(counting_validated(&gen2))
+        .expect("gen2 applies");
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("admission on");
+    let room = admitted
+        .room(document.spec.engine(), "batch", MODEL, Phase::Prefill)
+        .expect("room exists");
+
+    let (worker, unsent, _) = pair1.prefill.unsent();
+    let mut unsent = unsent.expect("keyed prefill keeps Unsent");
+    assert!(unsent.owes_send());
+    let (tx, rx) = mpsc::channel();
+    let (outcome, handle) = with_kept_locked(admitted, || {
+        let handle = thread::spawn(move || {
+            let ahead = unsent.ahead(worker, Some("route-key"));
+            let sent = unsent.sent(ahead);
+            let _ = tx.send(sent);
+        });
+        (rx.recv_timeout(Duration::from_secs(2)), handle)
+    });
+    let load1 = outcome.expect("keyed drop-only Unsent::sent must not lock Admitted::kept");
+    handle.join().expect("send thread finishes");
+    assert_eq!(prefill.routing_key_inflight("route-key"), 0);
+    assert_eq!(prefill.routing_key_inflight("engine-key"), 1);
+    assert!(!room.open(), "room closes after keyed drop-only send");
+
+    let ticket1 = held_pair(engine, &sides);
+    {
+        let mut turn1 = pin!(engine.turn(ticket1));
+        let (woke1, waker1) = recording_waker();
+        let mut cx1 = Context::from_waker(&waker1);
+        assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+        drop(load1);
+        assert_eq!(prefill.load(), 0);
+        assert!(woke1.0.load(Ordering::SeqCst));
+        assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+    }
+    drop(pair(engine, &sides, Some(ticket1)).expect("ticket1 places at its turn"));
+    drop(pair1.decode);
+
+    let (tx, rx) = mpsc::channel();
+    let pair2_prefill = pair2.prefill;
+    let (outcome, handle) = with_kept_locked(admitted, || {
+        let handle = thread::spawn(move || {
+            let guard = pair2_prefill.guard(Some("route-key"));
+            let _ = tx.send(guard);
+        });
+        (rx.recv_timeout(Duration::from_secs(2)), handle)
+    });
+    let load2 = outcome.expect("keyed drop-only Placed::guard must not lock Admitted::kept");
+    handle.join().expect("guard thread finishes");
+    assert_eq!(prefill.routing_key_inflight("engine-key"), 1);
+    assert!(!room.open());
+
+    let ticket2 = held_pair(engine, &sides);
+    let mut turn2 = pin!(engine.turn(ticket2));
+    let (woke2, waker2) = recording_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+    drop(load2);
+    assert!(woke2.0.load(Ordering::SeqCst));
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+    drop(pair2.decode);
+}
+
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn an_unkeyed_drop_only_prefill_with_follower_count_keeps_no_end_and_counts_at_send() {
+    use crate::engine::ByHost;
+
+    let count_no_session = |engine: &InProcess| -> u64 {
+        let mut out = String::new();
+        engine.render_series(&mut out);
+        let prefix = "smg_policy_placed_without_controller_total{reason=\"no-session\"} ";
+        out.lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map_or(0, |v| v.parse().expect("counter value"))
+    };
+
+    let gen1 = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut gen2 = prefill_limit(1);
+    gen2.generation = 2;
+
+    let engine = counting_hosted(&gen1);
+    let (sides, prefill) = unobservable_sides();
+    let req = PlaceRequest {
+        without_controller: Some(ByHost::NoSession),
+        ..sides.request(false)
+    };
+    let placement = engine.place(&req).expect("gen1 room");
+    assert!(!placement.owes_events());
+    assert!(placement.without_controller().is_some());
+
+    let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
+    let placement2 = engine.place(&req).expect("gen1 room 2");
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-request-id", http::HeaderValue::from_static("req-drop"));
+    let issued = crate::engine::IssuedSession::over(&headers, "x-request-id");
+    assert!(issued.asked("x-session-id").is_some());
+    let pair_issued = PlacedPair::by_engine(placement2, Stated::nothing()).expect("pair 2");
+    let prefill_issued = pair_issued.prefill.issuing(&issued);
+    assert!(prefill_issued.issued_session().is_some());
+    assert!(
+        !pair.prefill.tells_end(),
+        "counted drop-only prefill must not report tells_end"
+    );
+    assert!(
+        !pair.prefill.owed_behind_prefill(),
+        "counted drop-only prefill must not report owed_behind_prefill"
+    );
+    assert!(pair
+        .prefill
+        .end_of(|| panic!("counted drop-only prefill must not invoke end_of"))
+        .is_empty());
+    assert_eq!(count_no_session(engine), 0);
+
+    let (worker, unsent, count) = pair.prefill.unsent();
+    let mut unsent = unsent.expect("drop target");
+    assert!(!unsent.owes_send());
+    let ahead = unsent.ahead(worker, None);
+    let load = unsent.sent(ahead);
+    assert_eq!(count_no_session(engine), 0);
+    count.count();
+    assert_eq!(count_no_session(engine), 1);
+
+    engine
+        .apply(counting_validated(&gen2))
+        .expect("gen2 applies");
+    let ticket = held_pair(engine, &sides);
+    {
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        drop(load);
+        assert_eq!(prefill.load(), 0);
+        assert!(woke.0.load(Ordering::SeqCst));
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    }
+    drop(self::pair(engine, &sides, Some(ticket)).expect("ticket places at its turn"));
+    drop(pair.decode);
+
+    let (w2, u2, count2) = prefill_issued.unsent();
+    let mut u2 = u2.expect("issued drop-only keeps Unsent");
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted().expect("admission on");
+    let (tx, rx) = mpsc::channel();
+    let (outcome, handle) = with_kept_locked(admitted, || {
+        let handle = thread::spawn(move || {
+            let ahead = u2.ahead(w2, None);
+            let _ = tx.send(u2.sent(ahead));
+        });
+        (rx.recv_timeout(Duration::from_secs(2)), handle)
+    });
+    let load2 = outcome.expect("issued drop-only send must not lock Admitted::kept");
+    handle.join().expect("issued send thread finishes");
+    count2.count();
+    assert_eq!(count_no_session(engine), 2);
+    let ticket2 = held_pair(engine, &sides);
+    let mut turn2 = pin!(engine.turn(ticket2));
+    let (woke2, waker2) = recording_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+    drop(load2);
+    assert!(woke2.0.load(Ordering::SeqCst));
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+    drop(pair_issued.decode);
+}

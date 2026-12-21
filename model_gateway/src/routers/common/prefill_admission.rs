@@ -123,7 +123,7 @@ impl PrefillAhead {
         &self,
         refusal: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
-        if self.unsent.is_some() {
+        if self.unsent.as_ref().is_some_and(Unsent::owes_send) {
             refusal()
         } else {
             Ok(())

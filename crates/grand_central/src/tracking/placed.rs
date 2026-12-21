@@ -135,9 +135,9 @@ impl PlacedPair {
             if let Some(target) = drop_target {
                 match prefill.engine.as_deref_mut() {
                     Some(Kept::Engine(e)) => {
-                        *e.side.get_mut() = SideSlot::Sent(Some((target.0, target.1, None)));
+                        *e.side.get_mut() = SideSlot::DropOnly(target);
                     }
-                    _ => prefill.engine = KeptSlot::new(Kept::Drop(target)),
+                    _ => prefill.engine = KeptSlot::new(Kept::Drop(target, Owed::default())),
                 }
             }
             #[cfg(feature = "follower")]
@@ -396,7 +396,7 @@ fn attach_in_flight(target: DropTarget, guard: WorkerLoadGuard) -> WorkerLoadGua
 enum Kept {
     Engine(ByEngine),
     Send(OwedSend),
-    Drop(DropTarget),
+    Drop(DropTarget, Owed),
     #[cfg(feature = "follower")]
     Count(Owed),
 }
@@ -406,7 +406,7 @@ impl Kept {
         match self {
             Self::Engine(engine) => engine.key(key),
             Self::Send(_) => key,
-            Self::Drop(_) => key,
+            Self::Drop(..) => key,
             #[cfg(feature = "follower")]
             Self::Count(_) => key,
         }
@@ -417,7 +417,7 @@ impl Kept {
         match self {
             Self::Engine(engine) => engine.send(guard, keeping_end),
             Self::Send(owed) => owed.send(guard),
-            Self::Drop(target) => attach_in_flight(*target, guard),
+            Self::Drop(target, _) => attach_in_flight(*target, guard),
             #[cfg(feature = "follower")]
             Self::Count(_) => guard,
         }
@@ -433,7 +433,7 @@ impl Kept {
         match self {
             Self::Engine(engine) => engine.guard(worker, key, keeping_end),
             Self::Send(owed) => owed.guard(worker, key),
-            Self::Drop(target) => attach_in_flight(*target, WorkerLoadGuard::with_key(worker, key)),
+            Self::Drop(t, _) => attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key)),
             #[cfg(feature = "follower")]
             Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
         }
@@ -444,7 +444,7 @@ impl Kept {
         match self {
             Self::Engine(engine) => engine.ahead(worker, engine.key(key)),
             Self::Send(owed) => owed.ahead(worker, key),
-            Self::Drop(target) => attach_in_flight(*target, WorkerLoadGuard::with_key(worker, key)),
+            Self::Drop(t, _) => attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key)),
             #[cfg(feature = "follower")]
             Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
         }
@@ -454,7 +454,7 @@ impl Kept {
         match self {
             Self::Engine(engine) => engine.owed.take(),
             Self::Send(_) => CountAtSend::default(),
-            Self::Drop(_) => CountAtSend::default(),
+            Self::Drop(_, owed) => owed.take(),
             #[cfg(feature = "follower")]
             Self::Count(owed) => owed.take(),
         }
@@ -464,7 +464,7 @@ impl Kept {
         match self {
             Self::Engine(engine) => Some(engine),
             Self::Send(_) => None,
-            Self::Drop(_) => None,
+            Self::Drop(..) => None,
             #[cfg(feature = "follower")]
             Self::Count(_) => None,
         }
@@ -593,6 +593,7 @@ type InFlightTarget = (&'static InProcess, (WorkerId, u16), Option<u64>);
 enum SideSlot {
     Unsent(Box<PlacementSide>),
     Sent(Option<InFlightTarget>),
+    DropOnly(DropTarget),
 }
 
 impl fmt::Debug for SideSlot {
@@ -603,6 +604,7 @@ impl fmt::Debug for SideSlot {
                 .debug_tuple("Sent")
                 .field(&target.map(|(_, rank, _)| rank))
                 .finish(),
+            Self::DropOnly(target) => f.debug_tuple("DropOnly").field(&target.1).finish(),
         }
     }
 }
@@ -622,7 +624,7 @@ impl SideSlot {
     fn as_unsent(&self) -> Option<&PlacementSide> {
         match self {
             Self::Unsent(side) => Some(side),
-            Self::Sent(_) => None,
+            Self::Sent(_) | Self::DropOnly(_) => None,
         }
     }
 
@@ -634,7 +636,7 @@ impl SideSlot {
     fn as_mut(&mut self) -> Option<&mut Box<PlacementSide>> {
         match self {
             Self::Unsent(side) => Some(side),
-            Self::Sent(_) => None,
+            Self::Sent(_) | Self::DropOnly(_) => None,
         }
     }
 
@@ -642,7 +644,7 @@ impl SideSlot {
         if self.is_unsent() {
             match std::mem::replace(self, Self::Sent(None)) {
                 Self::Unsent(side) => Some(side),
-                Self::Sent(_) => None,
+                Self::Sent(_) | Self::DropOnly(_) => None,
             }
         } else {
             None
@@ -661,6 +663,10 @@ impl SideSlot {
             Self::Sent(target) => {
                 *self = Self::Sent(target);
                 Err(target)
+            }
+            Self::DropOnly(target) => {
+                *self = Self::DropOnly(target);
+                Err(None)
             }
         }
     }
@@ -905,12 +911,14 @@ impl Placed {
                 *kept = owed;
                 return self;
             }
+            Some(Kept::Drop(_, kept)) => {
+                *kept = owed;
+                return self;
+            }
             Some(Kept::Send(_)) => {}
-            Some(Kept::Drop(_)) => {}
         }
         let slot = match self.engine.0.take().map(|b| *b) {
             Some(Kept::Send(send)) => send.into_slot(Arc::clone(&self.worker)),
-            Some(Kept::Drop(target)) => SideSlot::Sent(Some((target.0, target.1, None))),
             _ => SideSlot::of(None),
         };
         self.engine = KeptSlot::new(Kept::Engine(ByEngine {
@@ -973,7 +981,7 @@ impl Placed {
         }
         let (slot, owed) = match self.engine.0.take().map(|kept| *kept) {
             Some(Kept::Send(send)) => (send.into_slot(Arc::clone(&self.worker)), Owed::default()),
-            Some(Kept::Drop(t)) => (SideSlot::Sent(Some((t.0, t.1, None))), Owed::default()),
+            Some(Kept::Drop(target, owed)) => (SideSlot::DropOnly(target), owed),
             #[cfg(feature = "follower")]
             Some(Kept::Count(owed)) => (SideSlot::of(None), owed),
             _ => (SideSlot::of(None), Owed::default()),
@@ -1071,7 +1079,7 @@ impl Placed {
             Some(Kept::Engine(_) | Kept::Send(_)) => true,
             #[cfg(feature = "follower")]
             Some(Kept::Count(_)) => false,
-            Some(Kept::Drop(_)) => false,
+            Some(Kept::Drop(..)) => false,
             None => false,
         }
     }
@@ -1083,7 +1091,7 @@ impl Placed {
         match self.engine.as_deref() {
             Some(Kept::Engine(_)) => ask(),
             Some(Kept::Send(_)) => RequestEnd::default(),
-            Some(Kept::Drop(_)) => RequestEnd::default(),
+            Some(Kept::Drop(..)) => RequestEnd::default(),
             #[cfg(feature = "follower")]
             Some(Kept::Count(_)) => RequestEnd::default(),
             None => RequestEnd::default(),
@@ -1097,7 +1105,7 @@ impl Placed {
             Some(Kept::Engine(_) | Kept::Send(_)) => true,
             #[cfg(feature = "follower")]
             Some(Kept::Count(_)) => false,
-            Some(Kept::Drop(_)) => false,
+            Some(Kept::Drop(..)) => false,
             None => false,
         }
     }
@@ -1121,7 +1129,7 @@ impl Placed {
         let count = kept.take_count();
         match kept {
             Kept::Engine(_) | Kept::Send(_) => (self.worker, Some(Unsent(self.engine)), count),
-            Kept::Drop(_) => (self.worker, Some(Unsent(self.engine)), count),
+            Kept::Drop(..) => (self.worker, Some(Unsent(self.engine)), count),
             #[cfg(feature = "follower")]
             Kept::Count(_) => (self.worker, None, count),
         }
@@ -1156,6 +1164,15 @@ impl Placed {
 pub struct Unsent(KeptSlot);
 
 impl Unsent {
+    /// Whether this prefill owes the engine a send (or carries engine routing metadata): `false`
+    /// for an unkeyed drop-only hook kept only to wake `sent.in_flight` tickets on an unobservable
+    /// worker.
+    #[inline]
+    #[must_use]
+    pub fn owes_send(&self) -> bool {
+        matches!(self.0.as_deref(), Some(Kept::Engine(_) | Kept::Send(_)))
+    }
+
     /// Load guard on `worker` under `key` ahead of [`Self::sent`]; a paired prefill takes its
     /// booking's `sent.in_flight` unit so it counts once.
     #[inline]
@@ -1165,10 +1182,12 @@ impl Unsent {
                 SideSlot::Unsent(s) if s.reads_in_flight() || is_unobservable(worker.as_ref()) => {
                     engine.ahead(worker, key)
                 }
-                SideSlot::Sent(Some((_, _, None))) => engine.ahead(worker, key),
+                SideSlot::DropOnly(target) => {
+                    attach_in_flight(*target, WorkerLoadGuard::with_key(worker, key))
+                }
                 _ => WorkerLoadGuard::with_key(worker, key),
             },
-            Some(Kept::Drop(t)) => attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key)),
+            Some(Kept::Drop(t, _)) => attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key)),
             _ => WorkerLoadGuard::with_key(worker, key),
         }
     }
@@ -1210,7 +1229,14 @@ impl ByEngine {
         keeping_end: bool,
     ) -> WorkerLoadGuard {
         let key = self.key(key);
-        let taken = self.side.lock().take_for_send();
+        let taken = {
+            let mut slot = self.side.lock();
+            if let SideSlot::DropOnly(t) = *slot {
+                drop(slot);
+                return attach_in_flight(t, WorkerLoadGuard::with_key(worker, key));
+            }
+            slot.take_for_send()
+        };
         match taken {
             Ok((mut side, target)) => {
                 let booking = side.in_flight_booking_key();
@@ -1262,12 +1288,9 @@ impl ByEngine {
     fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
         let paired = {
             let slot = self.side.lock();
-            if let SideSlot::Sent(Some((door, rank, None))) = *slot {
+            if let SideSlot::DropOnly(target) = *slot {
                 drop(slot);
-                return attach_in_flight(
-                    DropTarget(door, rank),
-                    WorkerLoadGuard::with_key(worker, key),
-                );
+                return attach_in_flight(target, WorkerLoadGuard::with_key(worker, key));
             }
             slot.as_unsent()
                 .map(|side| (side.in_flight_booking_key(), side.in_flight_target()))
@@ -1309,7 +1332,14 @@ impl ByEngine {
     }
 
     fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
-        let taken = self.side.lock().take_for_send();
+        let taken = {
+            let mut slot = self.side.lock();
+            if let SideSlot::DropOnly(t) = *slot {
+                drop(slot);
+                return attach_in_flight(t, guard);
+            }
+            slot.take_for_send()
+        };
         match taken {
             Ok((mut side, target)) => {
                 // Record the primary guard ahead of `side.sent()` so flipping `Listed::sent` never
