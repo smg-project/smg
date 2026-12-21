@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -57,6 +58,7 @@ struct Seen {
     profile: Mutex<Option<common::StartProfileRequest>>,
     /// Every subscription request, in order.
     subscribes: Mutex<Vec<common::SubscribeKvEventsRequest>>,
+    sub_replies: Mutex<VecDeque<Vec<Result<common::KvEventBatch, Status>>>>,
 }
 
 fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -108,14 +110,24 @@ impl Engine {
         request: Request<common::SubscribeKvEventsRequest>,
     ) -> Result<Response<EventStream>, Status> {
         let asked = request.into_inner();
-        let (tx, rx) = mpsc::channel(1);
-        let batch = common::KvEventBatch {
-            sequence_number: asked.start_sequence_number,
-            ..Default::default()
-        };
-        tx.send(Ok(batch))
-            .await
-            .map_err(|_| Status::internal("the stream's reader is gone"))?;
+        let scripted = lock(&self.seen.sub_replies).pop_front();
+        let (tx, rx) = mpsc::channel(4);
+        match scripted {
+            Some(items) => {
+                for item in items {
+                    let _ = tx.send(item).await;
+                }
+            }
+            None => {
+                let batch = common::KvEventBatch {
+                    sequence_number: asked.start_sequence_number,
+                    ..Default::default()
+                };
+                tx.send(Ok(batch))
+                    .await
+                    .map_err(|_| Status::internal("the stream's reader is gone"))?;
+            }
+        }
         lock(&self.seen.subscribes).push(asked);
         Ok(Response::new(ReceiverStream::new(rx)))
     }
@@ -978,6 +990,7 @@ impl mlx_proto::mlx_engine_server::MlxEngine for Engine {
 
 struct RunningEngine {
     addr: SocketAddr,
+    seen: Arc<Seen>,
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -1000,9 +1013,10 @@ impl RunningEngine {
                 .expect("a loopback port"),
         };
         let bound = listener.local_addr().expect("bound address");
+        let seen = Arc::new(Seen::default());
         let engine = Engine {
             health: READY,
-            seen: Arc::default(),
+            seen: Arc::clone(&seen),
         };
         let router = Server::builder()
             .add_service(sglang_proto::sglang_scheduler_server::SglangSchedulerServer::new(engine));
@@ -1020,6 +1034,7 @@ impl RunningEngine {
         });
         Self {
             addr: bound,
+            seen,
             stop,
             task,
         }
@@ -1211,4 +1226,154 @@ async fn primary_transport_liveness_tracks_adopted_replacement_and_ignores_retir
         "unadopted channel from replaced worker must not poison replacement runtime"
     );
     drop(old_conn);
+}
+
+#[tokio::test]
+async fn retired_worker_late_dial_does_not_overwrite_replacement_liveness_guard() {
+    let server1 = RunningEngine::start(None).await;
+    let old_unadopted = grpc_worker(&server1.url(), Some("old-key"));
+    let new_unadopted = grpc_worker(&server1.url(), Some("new-key"));
+    assert!(new_unadopted.inherit_shared_state_from(old_unadopted.as_ref()));
+    old_unadopted.abort_background_tasks();
+    let new_conn = new_unadopted
+        .engine_connection()
+        .await
+        .expect("replacement connect")
+        .expect("grpc conn");
+    assert!(new_conn.health_answer().await.expect("health").healthy);
+    let _late_old = old_unadopted
+        .engine_connection()
+        .await
+        .expect("late retired dial")
+        .expect("grpc conn");
+    let new_rt = new_unadopted.runtime_state().expect("replacement runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(new_rt.contact_age());
+    tokio::time::sleep(wait).await;
+    let _ = server1.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        new_rt.transport_failure_pending()
+            && new_unadopted.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(
+        armed,
+        "retired worker late dial (unadopted slot) must not disable replacement primary liveness"
+    );
+
+    let server2 = RunningEngine::start(None).await;
+    let old_adopted = grpc_worker(&server2.url(), None);
+    let new_adopted = grpc_worker(&server2.url(), None);
+    assert!(new_adopted.inherit_shared_state_from(old_adopted.as_ref()));
+    old_adopted.abort_background_tasks();
+    let _first_from_retired = old_adopted
+        .engine_connection()
+        .await
+        .expect("retired initializes adopted empty slot")
+        .expect("grpc conn");
+    let shared_conn = new_adopted
+        .engine_connection()
+        .await
+        .expect("replacement shares adopted conn")
+        .expect("grpc conn");
+    assert!(shared_conn.health_answer().await.expect("health").healthy);
+    let adopted_rt = new_adopted.runtime_state().expect("replacement runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(adopted_rt.contact_age());
+    tokio::time::sleep(wait).await;
+    let _ = server2.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        adopted_rt.transport_failure_pending()
+            && new_adopted.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(
+        armed,
+        "retired worker late dial initializing adopted empty slot must not disable replacement primary liveness"
+    );
+}
+
+#[tokio::test]
+async fn subscription_empty_or_first_message_error_over_channel_leaves_unreachable_and_breaker_open(
+) {
+    let server = RunningEngine::start(None).await;
+    let worker = grpc_worker(&server.url(), None);
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    assert!(conn.health_answer().await.expect("health").healthy);
+
+    let runtime = worker.runtime_state().expect("runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+    let addr = server.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        worker.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(armed);
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let restarted = RunningEngine::start(Some(addr)).await;
+    lock(&restarted.seen.sub_replies).push_back(vec![Err(Status::unavailable("first failed"))]);
+    lock(&restarted.seen.sub_replies).push_back(Vec::new());
+    lock(&restarted.seen.sub_replies).push_back(vec![Ok(common::KvEventBatch {
+        sequence_number: 1,
+        ..Default::default()
+    })]);
+
+    let mut failing = conn
+        .subscribe_kv_events(0)
+        .await
+        .expect("initial headers arrive before first message error");
+    assert!(
+        matches!(failing.next().await, Some(Err(status)) if status.code() == Code::Unavailable)
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "stream failing on first message over Channel must not clear Unreachable"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "stream failing on first message over Channel must not reset circuit breaker"
+    );
+
+    let mut empty = conn
+        .subscribe_load_records()
+        .await
+        .expect("initial headers arrive before empty stream ends");
+    assert!(empty.next().await.is_none());
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "empty subscription stream over Channel must not clear Unreachable"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "empty subscription stream over Channel must not reset circuit breaker"
+    );
+
+    let mut delivered = conn
+        .subscribe_load_records()
+        .await
+        .expect("stream delivering batch");
+    assert!(matches!(delivered.next().await, Some(Ok(_))));
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "subscription delivering a batch over Channel clears Unreachable"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Closed,
+        "subscription delivering a batch over Channel closes circuit breaker"
+    );
+    let _ = restarted.stop().await;
 }

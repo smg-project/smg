@@ -345,7 +345,7 @@ where
             }
             Err(e) => info!("the connection to {peer} ended: {e}"),
         }
-        ended.closed.store(true, Ordering::Relaxed);
+        ended.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         if let Some(shared) = owner.and_then(|w| w.upgrade()) {
             shared.notify(Some(&ended), TransportState::Failed);

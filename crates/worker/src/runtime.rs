@@ -675,6 +675,7 @@ pub struct WorkerRuntime {
     last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     transport_failed: AtomicBool,
+    unreachable_since_ms: AtomicU64,
     pushed_loads: AtomicBool,
     engine_stalled: AtomicBool,
     last_load_sample: AtomicUsize,
@@ -1028,6 +1029,7 @@ impl WorkerRuntime {
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
             transport_failed: AtomicBool::new(false),
+            unreachable_since_ms: AtomicU64::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
             engine_stalled: AtomicBool::new(false),
             last_load_sample: AtomicUsize::new(0),
@@ -1087,6 +1089,20 @@ impl WorkerRuntime {
         self.transport_failed.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn clear_transport_failure(&self) {
+        self.transport_failed.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_unreachable_failure(&self) {
+        self.unreachable_since_ms
+            .store(super::health::liveness::now_ms(), Ordering::Release);
+    }
+
+    pub(crate) fn unreachable_age(&self) -> Option<Duration> {
+        let since = self.unreachable_since_ms.load(Ordering::Acquire);
+        (since != u64::MAX).then(|| Self::age_of(since))
+    }
+
     pub fn transport_failure_pending(&self) -> bool {
         self.transport_failed.load(Ordering::Relaxed)
     }
@@ -1098,7 +1114,14 @@ impl WorkerRuntime {
     /// Set or clear the veto; `true` when it changed.
     pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
         let next = reason.map_or(0, |reason| reason as u8);
-        self.stall.swap(next, Ordering::AcqRel) != next
+        if self.stall.swap(next, Ordering::AcqRel) == next {
+            return false;
+        }
+        let stamp = (reason == Some(StallReason::Unreachable))
+            .then(super::health::liveness::now_ms)
+            .unwrap_or(u64::MAX);
+        self.unreachable_since_ms.store(stamp, Ordering::Release);
+        true
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.

@@ -156,6 +156,8 @@ const DEFAULT_WEDGE: Duration = Duration::from_secs(3);
 /// Three idle heartbeats of a servicer's stream, and past the ten-second load-poll interval, so a
 /// stopped stream is never judged by its silence alone while the poll still answers.
 const DEFAULT_STALE: Duration = Duration::from_secs(15);
+const DEFAULT_UNREACHABLE_TRIAL: Duration = Duration::from_secs(30);
+const UNREACHABLE_TRIAL_CAUSE: &str = "unreachable trial";
 
 pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -614,6 +616,9 @@ fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: D
         state.note_transport_failure();
     }
     if worker.stall_reason() == Some(StallReason::Unreachable) {
+        if let Some(state) = state {
+            state.note_unreachable_failure();
+        }
         return;
     }
     if stalled(
@@ -635,6 +640,16 @@ pub(crate) fn sweep_with(
     wedge: Duration,
     stale: Duration,
 ) {
+    sweep_with_trial(worker, stall, wedge, stale, DEFAULT_UNREACHABLE_TRIAL);
+}
+
+fn sweep_with_trial(
+    worker: &Arc<dyn Worker>,
+    stall: Duration,
+    wedge: Duration,
+    stale: Duration,
+    trial: Duration,
+) {
     let state = worker.runtime_state();
     let state = state.as_deref();
     let load = state.map_or(0, WorkerRuntime::tracked_load);
@@ -649,7 +664,18 @@ pub(crate) fn sweep_with(
         stale,
     );
     match worker.stall_reason() {
-        Some(StallReason::Unreachable) => return,
+        Some(StallReason::Unreachable) => {
+            if let Some(s) = state.filter(|s| {
+                worker.metadata().health_config.disable_health_check
+                    && !records_stopped
+                    && !trial.is_zero()
+                    && s.unreachable_age().is_some_and(|age| age >= trial)
+            }) {
+                s.clear_transport_failure();
+                set(worker, state, None, UNREACHABLE_TRIAL_CAUSE);
+            }
+            return;
+        }
         Some(StallReason::Wedged) => {
             if silent_after_failure {
                 set(
@@ -953,7 +979,7 @@ fn set(
             if let Some(previous) = previous {
                 // The outage's connection failures also opened the circuit breaker, which would
                 // hold the worker out for its timeout and reopen on one error from a stale channel.
-                if previous == StallReason::Unreachable {
+                if previous == StallReason::Unreachable && cause != UNREACHABLE_TRIAL_CAUSE {
                     worker.reset_circuit_breaker();
                 }
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
@@ -1890,6 +1916,90 @@ mod tests {
         assert!(
             w.circuit_breaker_can_execute(),
             "primary contact clears failure, lifts Unreachable, and resets the breaker"
+        );
+    }
+
+    #[test]
+    fn unreachable_trial_readmits_unprobed_worker_without_resetting_breaker_or_masking_active_failures(
+    ) {
+        let stall = Duration::from_millis(15);
+        let trial = Duration::from_millis(30);
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://mlx-1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+        thread::sleep(Duration::from_millis(25));
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
+            w.record_circuit_breaker_outcome(false);
+        }
+        assert!(!w.circuit_breaker_can_execute());
+
+        on_contact_failed_with(&w, "primary transport", stall);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.transport_failure_pending());
+
+        sweep_with_trial(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "before trial window elapses, Unreachable stands"
+        );
+
+        thread::sleep(Duration::from_millis(40));
+        sweep_with_trial(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "after trial window, unprobed worker is released for a trial attempt"
+        );
+        assert!(!rt.transport_failure_pending());
+        assert!(
+            !w.circuit_breaker_can_execute(),
+            "timed trial must not reset an open circuit breaker"
+        );
+        assert!(
+            rt.contact_age() >= stall,
+            "timed trial must not refresh primary contact_age"
+        );
+
+        sweep_with_trial(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "worker stays eligible until a trial request runs"
+        );
+
+        on_contact_failed_with(&w, "primary transport", stall);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "a failed trial immediately re-arms Unreachable"
+        );
+
+        thread::sleep(Duration::from_millis(20));
+        on_contact_failed_with(&w, "load poll", stall);
+        thread::sleep(Duration::from_millis(20));
+        sweep_with_trial(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "active background failures refresh the trial cooldown"
+        );
+
+        let probed: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::new("grpc://probed:8000").build());
+        thread::sleep(Duration::from_millis(25));
+        on_contact_failed_with(&probed, "primary transport", stall);
+        assert_eq!(probed.stall_reason(), Some(StallReason::Unreachable));
+        thread::sleep(Duration::from_millis(40));
+        sweep_with_trial(&probed, stall, DEFAULT_WEDGE, DEFAULT_STALE, trial);
+        assert_eq!(
+            probed.stall_reason(),
+            Some(StallReason::Unreachable),
+            "health-checked worker relies on health probes, not sweep trial release"
         );
     }
 

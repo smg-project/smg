@@ -1273,17 +1273,22 @@ impl BasicWorker {
         }
     }
 
-    fn attach_liveness_guard(&self) {
-        let g = LivenessGuard(
+    fn attach_liveness_guard(&self, replace: bool) {
+        let g = Some(Arc::new(LivenessGuard(
             Arc::clone(&self.liveness_retired),
             self.engine_connection.slot_weak(),
             self.circuit_breaker.load_full(),
-        );
-        self.runtime.load().liveness_guard.store(Some(Arc::new(g)));
+        )));
+        let slot = &self.runtime.load().liveness_guard;
+        if replace {
+            slot.store(g);
+        } else {
+            slot.compare_and_swap(&None::<Arc<LivenessGuard>>, g);
+        }
     }
 
     fn primary_transport_hook(&self) -> TransportStateHook {
-        self.attach_liveness_guard();
+        self.attach_liveness_guard(false);
         let mut view = self.clone();
         view.engine_connection = Arc::new(EngineConnectionCache::new(OnceCell::new()));
         view.engine_connector = None;
@@ -1323,7 +1328,7 @@ impl BasicWorker {
         self.publish_state();
 
         self.adopt_backend_client_from(other);
-        self.attach_liveness_guard();
+        self.attach_liveness_guard(true);
     }
 
     /// Adopt the replaced worker's backend-client cell so a same-URL

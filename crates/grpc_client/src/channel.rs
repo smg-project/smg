@@ -36,7 +36,7 @@ use std::{
     pin::{pin, Pin},
     sync::{
         atomic::{fence, AtomicU64, Ordering},
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -90,11 +90,17 @@ pub struct Channel {
 
 /// The response's body: h2's receive stream as an HTTP body, each data frame's bytes released back
 /// to the stream's window as it is read, the trailers last.
-#[derive(Debug)]
 pub struct RecvBody {
     stream: RecvStream,
     write: Option<BodyWrite>,
     end: Arc<End>,
+    confirm: Option<Weak<Shared>>,
+}
+
+impl fmt::Debug for RecvBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecvBody").field("end", &self.end).finish()
+    }
 }
 
 impl Service<Request<tonic::body::Body>> for Channel {
@@ -564,8 +570,13 @@ impl Shared {
             let _g = self.notify_lock.lock();
             if end.is_none_or(|e| {
                 self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e))
-                    && (state != TransportState::Failed
-                        || !e.failed_reported.swap(true, Ordering::AcqRel))
+                    && match state {
+                        TransportState::Failed => !e.failed_reported.swap(true, Ordering::AcqRel),
+                        TransportState::Connected => {
+                            !e.closed.load(Ordering::Acquire)
+                                && !e.failed_reported.load(Ordering::Acquire)
+                        }
+                    }
             }) {
                 hook(state);
             }
@@ -635,7 +646,7 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
             .replace(connection.clone());
         fence(Ordering::SeqCst);
-        if connection.end.closed.load(Ordering::Relaxed) {
+        if connection.end.closed.load(Ordering::Acquire) {
             self.notify(Some(&connection.end), TransportState::Failed);
         }
         if previous.is_some() {
@@ -655,7 +666,7 @@ async fn exchange(
     stream: SendStream<Bytes>,
     body: tonic::body::Body,
     end: Arc<End>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     ended: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
@@ -674,21 +685,27 @@ async fn exchange(
     .await?
     .map_err(|e| end.failure(e))?;
     let (mut parts, stream) = head.into_parts();
-    if !end.confirmed.load(Ordering::Relaxed) {
-        let err = parts.headers.get(&GRPC_STATUS).is_some_and(|s| {
+    let confirm = (!end.confirmed.load(Ordering::Relaxed)
+        && shared.transport_hook.is_some()
+        && parts.status == 200
+        && !stream.is_end_stream()
+        && !parts.headers.get(&GRPC_STATUS).is_some_and(|s| {
             matches!(
                 Code::from_bytes(s.as_bytes()),
                 Code::Unavailable | Code::Unknown | Code::Cancelled | Code::Aborted
             )
-        });
-        if !err && !end.confirmed.swap(true, Ordering::AcqRel) {
-            shared.notify(Some(&end), TransportState::Connected);
-        }
-    }
+        }))
+    .then(|| Arc::downgrade(shared));
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
-    Ok(Response::from_parts(parts, RecvBody { stream, write, end }))
+    let body = RecvBody {
+        stream,
+        write,
+        end,
+        confirm,
+    };
+    Ok(Response::from_parts(parts, body))
 }
 
 enum Unwritten {
@@ -839,6 +856,13 @@ impl http_body::Body for RecvBody {
                 .flow_control()
                 .release_capacity(data.len())
                 .map_err(|e| this.end.failure(e))?;
+            if !data.is_empty() {
+                if let Some(shared) = this.confirm.take().and_then(|w| w.upgrade()) {
+                    if !this.end.confirmed.swap(true, Ordering::AcqRel) {
+                        shared.notify(Some(&this.end), TransportState::Connected);
+                    }
+                }
+            }
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         match ready!(this.stream.poll_trailers(cx)).map_err(|e| this.end.failure(e))? {
