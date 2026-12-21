@@ -332,13 +332,14 @@ fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
     check(0);
 
     let inner = ready_worker("http://127.0.0.1:9738", "m");
-    inner.runtime_state().expect("runtime").set_overloaded(true);
+    inner.set_overloaded(true);
     let id = registry
         .register(count_worker_reads(Arc::clone(&inner), Arc::clone(&reads)))
         .expect("registers");
     check(1);
     assert!(registry.replace(&id, Arc::clone(&inner)));
     assert!(inner.is_overloaded());
+    assert!(!inner.is_available());
     check(1);
     assert!(registry.remove(&id).is_some());
     assert!(!inner.is_overloaded());
