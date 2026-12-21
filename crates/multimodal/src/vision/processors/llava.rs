@@ -3042,7 +3042,6 @@ mod tests {
             image::Rgba([100u16, 200, 300, 400]),
         ));
 
-        // Exact 512 MiB limit (8,192^2 * 8 == 536,870,912) must pass; +1 px must refuse.
         assert!(check_pixel_limit((8_192, 8_192), 8, "rgba16 exact limit").is_ok());
         assert!(matches!(
             check_pixel_limit((8_193, 8_193), 8, "rgba16 over limit"),
@@ -3053,11 +3052,16 @@ mod tests {
             let mut proc =
                 LlavaNextProcessor::new().with_preprocessor_config(&PreProcessorConfig {
                     resampling: Some(2),
+                    size: Some(std::collections::HashMap::from([(
+                        "shortest_edge".to_string(),
+                        side,
+                    )])),
+                    crop_size: Some(std::collections::HashMap::from([
+                        ("height".to_string(), side),
+                        ("width".to_string(), side),
+                    ])),
                     ..reference_config()
                 });
-            proc.base.image_size = side;
-            proc.base.transforms.target_size = Some((side, side));
-            proc.base.transforms.crop_size = Some((side, side));
             proc.image_grid_pinpoints = pinpoints;
             proc
         };
@@ -3098,13 +3102,13 @@ mod tests {
         let site_cases: [(&str, LlavaNextProcessor, &DynamicImage, &str); 5] = [
             (
                 "overview_rgba8",
-                bilinear(11_760, vec![(336, 336)]),
+                bilinear(11_760, vec![(11_760, 11_760)]),
                 &rgba8,
                 "LLaVA-NeXT overview",
             ),
             (
                 "overview_rgb16",
-                bilinear(11_760, vec![(336, 336)]),
+                bilinear(11_760, vec![(11_760, 11_760)]),
                 &rgb16,
                 "LLaVA-NeXT overview",
             ),
@@ -3139,6 +3143,12 @@ mod tests {
                     0
                 };
                 for (name, proc, img, want_label) in &site_cases {
+                    let side = proc.base.target_side();
+                    assert_eq!(
+                        proc.sample_size(),
+                        (side, side),
+                        "{name}: sample_size must match target_side so bf16 enters plan_direct_batch"
+                    );
                     let pre_msg = match proc.preprocess(&[*img]) {
                         Err(TransformError::ShapeError(msg)) => msg,
                         other => panic!("{name}: preprocess expected ShapeError, got {other:?}"),
@@ -3152,17 +3162,32 @@ mod tests {
                         expected_held,
                         "{name} warm={warm}: preprocess refusal changed pool held"
                     );
+                    let plan_msg = match proc.plan_direct_batch(&[*img]) {
+                        Err(TransformError::ShapeError(msg)) => msg,
+                        _ => panic!("{name}: plan_direct_batch expected ShapeError"),
+                    };
+                    assert_eq!(
+                        plan_msg, pre_msg,
+                        "{name}: plan_direct_batch message differed from preprocess"
+                    );
                     for dtype in [
                         EncoderDtype::BFloat16,
                         EncoderDtype::Float16,
                         EncoderDtype::Float32,
                     ] {
+                        let _ = take_wire_road_counts();
                         let wire_msg = match proc.preprocess_wire(&[*img], dtype) {
                             Some(Err(TransformError::ShapeError(msg))) => msg,
                             other => panic!(
                                 "{name} {dtype}: preprocess_wire expected ShapeError, got {other:?}"
                             ),
                         };
+                        let counts = take_wire_road_counts();
+                        assert_eq!(
+                            (counts.next_direct_canvas, counts.next_table),
+                            (0, 0),
+                            "{name} {dtype}: refusal must happen before direct or table wire write"
+                        );
                         assert_eq!(
                             wire_msg, pre_msg,
                             "{name} {dtype}: preprocess_wire message differed from preprocess"
@@ -3406,7 +3431,7 @@ mod tests {
     }
 
     #[test]
-    fn llava_next_direct_canvas_planes_panics_on_mismatched_dst_len() {
+    fn llava_next_striped_planes_panics_on_mismatched_dst_len() {
         struct CopyPlane;
         impl StripWriter for CopyPlane {
             fn element_size(&self) -> usize {

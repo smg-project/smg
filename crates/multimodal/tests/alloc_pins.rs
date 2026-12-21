@@ -3361,7 +3361,7 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
             "bilinear_rgba8_11760_overview",
             serde_json::json!({
                 "model_type": "llava_next",
-                "image_grid_pinpoints": [[336, 336]]
+                "image_grid_pinpoints": [[11_760, 11_760]]
             }),
             PreProcessorConfig {
                 resampling: Some(2),
