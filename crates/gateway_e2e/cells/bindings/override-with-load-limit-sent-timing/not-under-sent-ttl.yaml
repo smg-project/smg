@@ -1,0 +1,29 @@
+# Under sent_ttl_ms on own, request ends remove no send from the shared load
+# limit, so sequential requests fill the limit of two and time out with 429.
+apiVersion: smg.policy/v1
+profiles:
+  own:
+    filter: [healthy]
+    pick: round-robin
+    sent_report_delay_ms: 600000
+    sent_ttl_ms: 600000
+  other:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 2 }
+      queues:
+        - size: 16
+          timeout_ms: 1
+bindings:
+  - match: { model: "*" }
+    profile: own
+    admission: gate
+    override: allowed

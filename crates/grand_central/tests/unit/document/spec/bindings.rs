@@ -1021,3 +1021,35 @@ fn a_named_profile_is_asked_the_overload_rule_of_its_binding_alone() {
         assert_eq!(named.is_some(), built, "{name} on {at} of\n{text}");
     }
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn override_overload_filter_still_applies_when_base_sets_sent_timing_for_load_limit() {
+    let naming = StageRegistry::builtin().naming_profiles();
+    let text = "\
+apiVersion: smg.policy/v1
+profiles:
+  p1:
+    filter: [healthy, not-overloaded]
+    pick: random
+    sent_report_delay_ms: 100
+  p2:
+    filter: [healthy]
+    pick: random
+admissions:
+  adm:
+    load_limits:
+      single:
+        - metrics:
+            - name: sent.requests
+          limit: 2.0
+bindings:
+  - match: { model: \"*\" }
+    profile: p1
+    admission: adm
+    overload: { enabled: true }
+    override: allowed
+";
+    let spec: PolicySpec = serde_yaml::from_str(text).expect("a document");
+    assert_eq!(spec.validate_in(&naming, &[]).err(), Some(lacking(0, "p2")));
+}
