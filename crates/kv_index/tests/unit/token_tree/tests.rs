@@ -1666,6 +1666,62 @@ fn test_match_and_insert_equiv_short_sequence() {
 }
 
 #[test]
+fn test_match_and_insert_equiv_deep_overflow_path() {
+    const DEPTH: usize = 40;
+    let trunk_page = |level: usize| -> Vec<TokenId> {
+        let base = 10_000 + (level as u32) * 100;
+        (base..base + PAGE_SIZE as u32).collect()
+    };
+    let branch_page = |level: usize, tag: u32| -> Vec<TokenId> {
+        let base = 100_000 + tag * 10_000 + (level as u32) * 100;
+        (base..base + PAGE_SIZE as u32).collect()
+    };
+
+    let mut trunk = Vec::with_capacity(DEPTH * PAGE_SIZE);
+    let mut ops: Vec<(Vec<TokenId>, &str)> = Vec::new();
+    for level in 0..DEPTH {
+        trunk.extend(trunk_page(level));
+        let mut fork = trunk.clone();
+        fork.extend(branch_page(level, 1));
+        ops.push((fork, "w1"));
+    }
+    ops.push((trunk.clone(), "w1"));
+    ops.push((trunk.clone(), "w2"));
+    let mut extended = trunk.clone();
+    extended.extend(branch_page(DEPTH, 2));
+    ops.push((extended, "w3"));
+    for boundary in [1usize, 7, 8, 9, 10, 16, 39] {
+        let mut split = trunk[..boundary * PAGE_SIZE].to_vec();
+        split.extend(branch_page(boundary, 3));
+        ops.push((split, "w4"));
+    }
+    let pair = TokenTree::new();
+    let fused = TokenTree::new();
+    let sorted = |result: &PrefixMatchResult| {
+        let mut tenants: Vec<&str> = result.matched_tenants.iter().map(AsRef::as_ref).collect();
+        tenants.sort_unstable();
+        tenants.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    for (tokens, tenant) in &ops {
+        let r_pair = pair.match_prefix_with_counts(tokens);
+        pair.insert_tokens(tokens, tenant);
+        let r_fused = fused.match_and_insert(tokens, tenant);
+        assert_eq!(r_pair.matched_token_count, r_fused.matched_token_count);
+        assert_eq!(r_pair.input_token_count, r_fused.input_token_count);
+        assert_eq!(sorted(&r_pair), sorted(&r_fused));
+        if r_fused.matched_token_count > 0 {
+            assert!(r_fused.matched_tenants.contains(&r_fused.tenant));
+        } else {
+            assert_eq!(r_fused.tenant.as_ref(), "empty");
+        }
+    }
+    assert_eq!(
+        pair.get_tenant_token_counts(),
+        fused.get_tenant_token_counts()
+    );
+}
+
+#[test]
 fn test_match_and_insert_with_select_and_skip() {
     let tokens = make_tokens(1, 3);
 

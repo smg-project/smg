@@ -15,7 +15,7 @@ use rustc_hash::FxBuildHasher;
 use super::{
     common::{
         credit_size_row, ensure_root_rows, intern_tenant, MatchResult, SizeMap, TenantBitset,
-        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        TenantHashBuilder, TenantId, TenantKey, TenantMap, WalkPath, MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -923,19 +923,18 @@ impl Tree {
         path_hash: Option<u64>,
         select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
     ) -> PrefixMatchResult {
+        struct Step {
+            node: NodeRef,
+            key: char,
+        }
         let mut remaining = text;
         let mut matched_chars = 0usize;
         let mut consumed_chars = 0usize;
-        let mut path: Vec<NodeRef> = Vec::with_capacity(16);
-        let mut keys: Vec<char> = Vec::with_capacity(16);
-        let mut current: Option<usize> = None;
+        let mut path: WalkPath<Step> = WalkPath::new();
         let mut partial: Option<NodeRef> = None;
 
         while let Some(first_char) = remaining.chars().next() {
-            let current_node = match current {
-                Some(i) => &path[i],
-                None => &self.root,
-            };
+            let current_node = path.last().map_or(&self.root, |step| &step.node);
             let child_node = current_node
                 .children
                 .get(&first_char)
@@ -961,24 +960,25 @@ impl Tree {
                     matched_chars += matched_node_text_count;
                     consumed_chars += matched_node_text_count;
                     remaining = &remaining[matched_node_text_len..];
-                    path.push(matched_node);
-                    keys.push(first_char);
-                    current = Some(path.len() - 1);
+                    path.push(Step {
+                        node: matched_node,
+                        key: first_char,
+                    });
                 }
                 Some(shared) => {
                     drop(matched_text_guard);
                     matched_chars += counted_prefix(remaining, shared).0;
                     partial = Some(matched_node);
-                    // `current` stays the parent: splice re-probes and splits `partial`.
+                    // `path.last()` stays the parent: splice re-probes and splits `partial`.
                     break;
                 }
             }
         }
         let input_char_count = consumed_chars + remaining.chars().count();
 
-        let match_curr: &NodeRef = match (&partial, current) {
+        let match_curr: &NodeRef = match (&partial, path.last()) {
             (Some(node), _) => node,
-            (None, Some(i)) => &path[i],
+            (None, Some(step)) => &step.node,
             (None, None) => &self.root,
         };
         let (match_tenant, match_slow) = self.resolve_tenant_readonly(match_curr);
@@ -1010,12 +1010,14 @@ impl Tree {
         // Each attach is made under the parent's child entry after confirming it still names the
         // node, so it serializes with `detach_if_empty` and never credits a detached node.
         let mut lost_edge = false;
-        for (i, node) in path.iter().enumerate() {
+        let mut parent = &self.root;
+        for step in path.iter() {
+            let node = &step.node;
             if node.tenant_last_access_time.contains_key(&tenant_id) {
+                parent = node;
                 continue;
             }
-            let parent = if i == 0 { &self.root } else { &path[i - 1] };
-            let edge = parent.children.get(&keys[i]);
+            let edge = parent.children.get(&step.key);
             if !edge
                 .as_ref()
                 .is_some_and(|edge| Arc::ptr_eq(edge.value(), node))
@@ -1030,6 +1032,7 @@ impl Tree {
             self.attach_counted(node, &tenant_id, text_guard.char_count() + NODE_WEIGHT);
             drop(text_guard);
             drop(edge);
+            parent = node;
         }
 
         if lost_edge {
@@ -1041,20 +1044,23 @@ impl Tree {
             );
         } else if remaining.is_empty() {
             let epoch = get_epoch();
-            let leaf = match current {
-                Some(i) => &path[i],
-                None => &self.root,
-            };
+            let leaf = path.last().map_or(&self.root, |step| &step.node);
             leaf.tenant_last_access_time
                 .insert(TenantKey::clone(&tenant_id), epoch);
-            self.record_hash(leaf, path_hash);
+            if path_hash.is_some() {
+                self.record_hash(leaf, path_hash);
+            }
         } else {
-            let resume = current.map(|i| {
-                let parent = if i == 0 { &self.root } else { &path[i - 1] };
+            let resume = path.last().map(|step| {
+                let parent = path
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|prev| path.get(prev))
+                    .map_or(&self.root, |prev| &prev.node);
                 (
                     Arc::clone(parent),
-                    keys[i],
-                    Arc::clone(&path[i]),
+                    step.key,
+                    Arc::clone(&step.node),
                     text.len() - remaining.len(),
                 )
             });

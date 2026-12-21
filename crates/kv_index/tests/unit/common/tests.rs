@@ -12,8 +12,8 @@ use rustc_hash::FxBuildHasher;
 
 use super::{
     credit_size_row, ensure_root_rows, intern_tenant, InternedTenant, SizeKey, SizeMap,
-    TenantBitset, TenantHashBuilder, TenantId, TenantMap, BITSET_INLINE_SLOTS,
-    BITSET_OVERFLOW_CHUNK_WORDS, BITSET_OVERFLOW_DIR, TENANT_ROW_WRITES,
+    TenantBitset, TenantHashBuilder, TenantId, TenantMap, WalkPath, BITSET_INLINE_SLOTS,
+    BITSET_OVERFLOW_CHUNK_WORDS, BITSET_OVERFLOW_DIR, TENANT_ROW_WRITES, WALK_PATH_INLINE,
 };
 use crate::{token_tree::PAGE_SIZE, TokenTree, Tree};
 
@@ -494,4 +494,84 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     assert_eq!(written() - before_gated, 0);
     assert!(!root_map.contains_key(&gated));
     assert!(!counts.contains_key(&gated));
+}
+
+#[test]
+fn walk_path_inline_overflow_capacity_and_drop() {
+    struct DropCounter<'a>(usize, &'a AtomicUsize);
+
+    impl Drop for DropCounter<'_> {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let drops = AtomicUsize::new(0);
+    let empty: WalkPath<DropCounter<'_>> = WalkPath::new();
+    assert_eq!(empty.len(), 0);
+    assert!(empty.last().is_none());
+    assert!(empty.get(0).is_none());
+    assert!(empty.get(WALK_PATH_INLINE).is_none());
+    assert_eq!(empty.iter().count(), 0);
+    drop(empty);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+    let mut inline = WalkPath::new();
+    for i in 0..5 {
+        inline.push(DropCounter(i, &drops));
+    }
+    assert_eq!(inline.len(), 5);
+    assert!(inline.overflow.is_none());
+    assert_eq!(inline.last().map(|x| x.0), Some(4));
+    assert_eq!(inline.get(0).map(|x| x.0), Some(0));
+    assert_eq!(inline.get(4).map(|x| x.0), Some(4));
+    assert!(inline.get(5).is_none());
+    assert!(inline.get(WALK_PATH_INLINE).is_none());
+    let seen: Vec<usize> = inline.iter().map(|x| x.0).collect();
+    assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+    drop(inline);
+    assert_eq!(drops.load(Ordering::Relaxed), 5);
+
+    drops.store(0, Ordering::Relaxed);
+    let mut deep = WalkPath::new();
+    for i in 0..WALK_PATH_INLINE {
+        deep.push(DropCounter(i, &drops));
+    }
+    assert_eq!(deep.len(), WALK_PATH_INLINE);
+    assert!(deep.overflow.is_none());
+    assert_eq!(deep.last().map(|x| x.0), Some(WALK_PATH_INLINE - 1));
+    assert!(deep.get(WALK_PATH_INLINE).is_none());
+
+    deep.push(DropCounter(WALK_PATH_INLINE, &drops));
+    assert_eq!(deep.len(), WALK_PATH_INLINE + 1);
+    assert_eq!(
+        deep.overflow.as_ref().map(Vec::capacity),
+        Some(WALK_PATH_INLINE)
+    );
+    assert_eq!(
+        deep.get(WALK_PATH_INLINE).map(|x| x.0),
+        Some(WALK_PATH_INLINE)
+    );
+    assert_eq!(deep.last().map(|x| x.0), Some(WALK_PATH_INLINE));
+
+    deep.push(DropCounter(WALK_PATH_INLINE + 1, &drops));
+    assert_eq!(
+        deep.overflow.as_ref().map(Vec::capacity),
+        Some(WALK_PATH_INLINE)
+    );
+    assert_eq!(deep.last().map(|x| x.0), Some(WALK_PATH_INLINE + 1));
+
+    for i in (WALK_PATH_INLINE + 2)..40 {
+        deep.push(DropCounter(i, &drops));
+    }
+    assert_eq!(deep.len(), 40);
+    assert_eq!(deep.last().map(|x| x.0), Some(39));
+    for i in 0..40 {
+        assert_eq!(deep.get(i).map(|x| x.0), Some(i));
+    }
+    assert!(deep.get(40).is_none());
+    let seen: Vec<usize> = deep.iter().map(|x| x.0).collect();
+    assert_eq!(seen, (0..40).collect::<Vec<_>>());
+    drop(deep);
+    assert_eq!(drops.load(Ordering::Relaxed), 40);
 }

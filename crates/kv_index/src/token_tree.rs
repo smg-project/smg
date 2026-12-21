@@ -19,7 +19,7 @@ use tracing::debug;
 use super::{
     common::{
         ensure_root_rows, intern_tenant, MatchResult, SizeKey, SizeMap, TenantBitset,
-        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        TenantHashBuilder, TenantId, TenantKey, TenantMap, WalkPath, MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -1009,8 +1009,7 @@ impl TokenTree {
             stamped: Option<TenantKey>,
             key: TokenPageKey,
         }
-        let mut path: Vec<Step> = Vec::with_capacity(16);
-        let mut current: Option<usize> = None;
+        let mut path: WalkPath<Step> = WalkPath::new();
         let mut last_full: Option<usize> = None;
         let mut partial: Option<(NodeRef, TenantKey)> = None;
         let mut match_frozen = false;
@@ -1035,10 +1034,7 @@ impl TokenTree {
                 Some(page) if page_size == PAGE_SIZE => default_page_key(page),
                 _ => page_key_of(remaining, page_size),
             };
-            let current_node = match current {
-                Some(i) => &path[i].node,
-                None => &self.root,
-            };
+            let current_node = path.last().map_or(&self.root, |step| &step.node);
 
             let step = match current_node.children.get(&page_key) {
                 None => MatchStep::Stop,
@@ -1107,14 +1103,13 @@ impl TokenTree {
                         key: page_key,
                     });
                     remaining = &remaining[advance..];
-                    current = Some(path.len() - 1);
                 }
             }
         }
 
-        let (matched_key, matched_tenants) = match (&partial, last_full) {
+        let (matched_key, matched_tenants) = match (&partial, last_full.and_then(|i| path.get(i))) {
             (Some((node, t)), _) => (Some(TenantKey::clone(t)), node.matched_tenants()),
-            (None, Some(i)) => (path[i].stamped.clone(), path[i].node.matched_tenants()),
+            (None, Some(step)) => (step.stamped.clone(), step.node.matched_tenants()),
             (None, None) => (None, Vec::new()),
         };
         let tenant = match &matched_key {
@@ -1146,7 +1141,8 @@ impl TokenTree {
         // Each replay attach is made under the parent's child entry after confirming it still names
         // the node; the detach takes that shard's write lock, so the two serialize.
         let mut lost_edge = false;
-        for (i, step) in path.iter().enumerate() {
+        let mut parent = &self.root;
+        for step in path.iter() {
             let (node, matched) = (&step.node, &step.stamped);
             if matched.as_ref().is_some_and(|t| t == &tenant_id)
                 && node.tenant_last_access_time.contains_key(&tenant_id)
@@ -1154,13 +1150,9 @@ impl TokenTree {
                 if track_lfu {
                     node.hit_count.fetch_add(1, Ordering::Relaxed);
                 }
+                parent = node;
                 continue;
             }
-            let parent = if i == 0 {
-                &self.root
-            } else {
-                &path[i - 1].node
-            };
             let edge = parent.children.get(&step.key);
             if !edge
                 .as_ref()
@@ -1178,6 +1170,7 @@ impl TokenTree {
             }
             drop(node_tokens);
             drop(edge);
+            parent = node;
         }
 
         if lost_edge {
@@ -1196,10 +1189,7 @@ impl TokenTree {
                 self.record_hash(&end, path_hash);
             }
         } else if remaining.len() >= page_size {
-            let fall_off = match current {
-                Some(i) => Arc::clone(&path[i].node),
-                None => Arc::clone(&self.root),
-            };
+            let fall_off = Arc::clone(path.last().map_or(&self.root, |step| &step.node));
             let (added, ends_at) = Self::insert_from(
                 fall_off,
                 remaining,
@@ -1212,11 +1202,8 @@ impl TokenTree {
             if let Some(end) = ends_at {
                 self.record_hash(&end, path_hash);
             }
-        } else {
-            let end = match current {
-                Some(i) => &path[i].node,
-                None => &self.root,
-            };
+        } else if path_hash.is_some() {
+            let end = path.last().map_or(&self.root, |step| &step.node);
             self.record_hash(end, path_hash);
         }
 

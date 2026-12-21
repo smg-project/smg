@@ -1857,6 +1857,46 @@ fn test_string_match_and_insert_equiv_deep_chain() {
 }
 
 #[test]
+fn test_string_match_and_insert_equiv_deep_overflow_path() {
+    const DEPTH: usize = 40;
+    let mut trunk = String::with_capacity(DEPTH * 2);
+    let mut owned: Vec<(String, &str)> = Vec::new();
+    for level in 0..DEPTH {
+        let seg = if level % 2 == 0 { "ab" } else { "cd" };
+        trunk.push_str(seg);
+        owned.push((format!("{trunk}z"), "w1"));
+    }
+    owned.push((trunk.clone(), "w1"));
+    owned.push((trunk.clone(), "w2"));
+    owned.push((format!("{trunk}ef"), "w3"));
+    for boundary in [1usize, 7, 8, 9, 10, 16, 39] {
+        let prefix = &trunk[..boundary * 2];
+        owned.push((format!("{prefix}y"), "w4"));
+    }
+    let pair = Tree::new();
+    let fused = Tree::new();
+    let sorted = |result: &PrefixMatchResult| {
+        let mut tenants: Vec<&str> = result.matched_tenants.iter().map(AsRef::as_ref).collect();
+        tenants.sort_unstable();
+        tenants.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    for (text, tenant) in &owned {
+        let r_pair = pair.match_prefix_with_counts(text);
+        pair.insert_text(text, tenant);
+        let r_fused = fused.match_and_insert(text, tenant);
+        assert_eq!(r_pair.matched_char_count, r_fused.matched_char_count);
+        assert_eq!(r_pair.input_char_count, r_fused.input_char_count);
+        assert_eq!(sorted(&r_pair), sorted(&r_fused));
+        if r_fused.matched_char_count > 0 {
+            assert!(r_fused.matched_tenants.contains(&r_fused.tenant));
+        } else {
+            assert_eq!(r_fused.tenant.as_ref(), "empty");
+        }
+    }
+    assert_eq!(pair.get_tenant_char_count(), fused.get_tenant_char_count());
+}
+
+#[test]
 fn test_string_match_and_insert_equiv_empty_and_unicode() {
     assert_fused_matches_pair(&[
         ("", "w1"),         // empty text -> tenant attached at root

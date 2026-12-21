@@ -4,6 +4,7 @@ use std::{
     borrow::Borrow,
     fmt,
     hash::{BuildHasher, BuildHasherDefault, Hash, Hasher},
+    mem::ManuallyDrop,
     ops::Deref,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -461,6 +462,110 @@ pub trait MatchResult {
 /// Candidate cap for a match result's `matched_tenants`: enough for pressure selection to
 /// discriminate, small enough to bound the per-match allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;
+
+pub(super) const WALK_PATH_INLINE: usize = 8;
+
+/// Stack-backed walk path for fused match-and-insert: holds `WALK_PATH_INLINE` steps inline and
+/// spills deeper walks to a heap `Vec` starting at capacity `WALK_PATH_INLINE`.
+pub(super) struct WalkPath<T> {
+    inline: ManuallyDrop<[Option<T>; WALK_PATH_INLINE]>,
+    inline_len: usize,
+    overflow: ManuallyDrop<Option<Vec<T>>>,
+}
+
+pub(super) struct WalkPathIter<'a, T> {
+    inline: std::slice::Iter<'a, Option<T>>,
+    overflow: std::slice::Iter<'a, T>,
+}
+
+impl<'a, T> Iterator for WalkPathIter<'a, T> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(slot) = self.inline.next() {
+            return slot.as_ref();
+        }
+        self.overflow.next()
+    }
+}
+
+impl<T> WalkPath<T> {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            inline: ManuallyDrop::new([const { None }; WALK_PATH_INLINE]),
+            inline_len: 0,
+            overflow: ManuallyDrop::new(None),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.inline_len + self.overflow.as_ref().map_or(0, Vec::len)
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, step: T) {
+        if let Some(slot) = self.inline.get_mut(self.inline_len) {
+            *slot = Some(step);
+            self.inline_len += 1;
+        } else {
+            self.push_overflow(step);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&mut self, step: T) {
+        let overflow = self
+            .overflow
+            .get_or_insert_with(|| Vec::with_capacity(WALK_PATH_INLINE));
+        overflow.push(step);
+    }
+
+    #[inline]
+    pub(super) fn get(&self, index: usize) -> Option<&T> {
+        if index < self.inline_len {
+            self.inline.get(index).and_then(Option::as_ref)
+        } else {
+            self.overflow
+                .as_deref()?
+                .get(index.checked_sub(WALK_PATH_INLINE)?)
+        }
+    }
+
+    #[inline]
+    pub(super) fn last(&self) -> Option<&T> {
+        if let Some(overflow) = self.overflow.as_deref() {
+            return overflow.last();
+        }
+        let idx = self.inline_len.checked_sub(1)?;
+        self.inline.get(idx).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> WalkPathIter<'_, T> {
+        let len = self.inline_len.min(WALK_PATH_INLINE);
+        WalkPathIter {
+            inline: self.inline[..len].iter(),
+            overflow: self.overflow.as_deref().unwrap_or(&[]).iter(),
+        }
+    }
+}
+
+impl<T> Drop for WalkPath<T> {
+    #[inline]
+    fn drop(&mut self) {
+        let len = self.inline_len.min(WALK_PATH_INLINE);
+        for slot in &mut self.inline[..len] {
+            *slot = None;
+        }
+        if let Some(overflow) = self.overflow.take() {
+            drop(overflow);
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "../tests/unit/common/tests.rs"]
