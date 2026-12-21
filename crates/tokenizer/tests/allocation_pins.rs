@@ -1664,15 +1664,14 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         "41 extra fields (40 keys + unused_payload) must add 0 allocs ({extra_calls} vs {plain_calls})"
     );
     assert_eq!(
-        plain_calls, 51,
-        "100 KB single-turn XTML render made {plain_calls} allocs (main: 87)"
+        plain_calls, 8,
+        "100 KB single-turn XTML render made {plain_calls} allocs"
     );
-    // Reads 310,620 today (body copy into segment, flattened output growth, tags).
-    // The floor rejects a zero counter; one more full copy of the message adds at
-    // least another `BODY_LEN` and crosses the ceiling.
+    // `plain_calls` catches extra reallocations (including joined-output regrowth);
+    // the byte ceiling catches a full-message copy or excessive capacity.
     assert!(
-        (2 * BODY_LEN..340_000).contains(&plain_bytes),
-        "100 KB render allocated {plain_bytes} bytes (expected in {}..340000)",
+        (2 * BODY_LEN..220_000).contains(&plain_bytes),
+        "100 KB render allocated {plain_bytes} bytes (expected in {}..220000)",
         2 * BODY_LEN
     );
     assert_eq!(
@@ -1718,8 +1717,8 @@ fn kimi_k3_xtml_no_clone_road_and_borrowed_attrs_pin() {
         "20-turn in-order tool run must stay on the no-clone road ({d_extra_calls} vs {d_calls})"
     );
     assert_eq!(
-        d_calls, 433,
-        "20-turn tool XTML render made {d_calls} allocs (main: 944)"
+        d_calls, 34,
+        "20-turn tool XTML render made {d_calls} allocs"
     );
 }
 

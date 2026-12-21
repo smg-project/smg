@@ -4489,6 +4489,79 @@ fn mark_kept_rows(written: &mut Vec<u32>, kept: &[u32]) {
 #[cfg(feature = "in-process")]
 #[cold]
 #[inline(never)]
+fn write_named_marked(
+    named: AffinityRows<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    buf: &mut Buffers,
+) {
+    mark_kept_rows(&mut buf.before_soft, &buf.kept);
+    let holders = named.holders.iter().map(|holder| holder.row);
+    for place in holders.chain(named.warming.iter().copied()) {
+        let at = place as usize;
+        let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
+            continue;
+        };
+        if mark_row_fresh(&mut buf.before_soft, place) {
+            write(fixed, row);
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[inline(always)]
+fn write_named_plain(
+    named: AffinityRows<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    buf: &Buffers,
+) {
+    use std::cmp::Ordering;
+
+    for holder in named.holders {
+        let place = holder.row;
+        let at = place as usize;
+        let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
+            continue;
+        };
+        if !buf.keeps(place) {
+            write(fixed, row);
+        }
+    }
+    if !named.warming.is_empty() {
+        let mut holders = named.holders;
+        for &place in named.warming {
+            let mut held = false;
+            while let Some((first, rest)) = holders.split_first() {
+                match first.row.cmp(&place) {
+                    Ordering::Less => holders = rest,
+                    Ordering::Equal => {
+                        holders = rest;
+                        held = true;
+                        break;
+                    }
+                    Ordering::Greater => break,
+                }
+            }
+            if held {
+                continue;
+            }
+            let at = place as usize;
+            let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
+                continue;
+            };
+            if !buf.keeps(place) {
+                write(fixed, row);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[cold]
+#[inline(never)]
 fn write_unmarked(
     written: &mut [u32],
     fixed: &[Candidate],
@@ -4560,6 +4633,7 @@ fn run_drawn_written<const AGAIN: bool>(
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
+    debug_assert_named(facts, fixed);
     if draws_four_alike(engine, at, profile, facts, fixed.len()) {
         debug_assert!(
             !places::stated(cx),
@@ -4701,22 +4775,9 @@ fn run_drawn_written<const AGAIN: bool>(
         match after.named {
             Some(named) if profile.picker.joined_by_named() => {
                 if !buf.before_soft.is_empty() || (AGAIN && named.asks_again()) {
-                    mark_kept_rows(&mut buf.before_soft, &buf.kept);
-                }
-                let holders = named.holders.iter().map(|holder| holder.row);
-                for place in holders.chain(named.warming.iter().copied()) {
-                    let at = place as usize;
-                    let (Some(fixed), Some(row)) = (fixed.get(at), rows.get_mut(at)) else {
-                        continue;
-                    };
-                    if buf.before_soft.is_empty() {
-                        if buf.keeps(place) {
-                            continue;
-                        }
-                    } else if !mark_row_fresh(&mut buf.before_soft, place) {
-                        continue;
-                    }
-                    write(fixed, row);
+                    write_named_marked(named, fixed, rows, write, buf);
+                } else {
+                    write_named_plain(named, fixed, rows, write, buf);
                 }
                 let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
                 order_joined::<AGAIN>(
@@ -7476,6 +7537,16 @@ impl Engine {
         self.sessions = table;
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn share_sent_credits(&mut self, whole: &Self) {
+        self.sent_credits.clone_from(&whole.sent_credits);
+        self.sent_of.clone_from(&whole.sent_of);
+        self.sent_born.clone_from(&whole.sent_born);
+        self.sent_under.clone_from(&whole.sent_under);
+        self.sent_counts_ended.clone_from(&whole.sent_counts_ended);
+        self.count_sends();
+    }
+
     /// A host says it only for a registration that is the same worker: its role, its models and its
     /// wires.
     pub fn pins_follow(&self, old: WorkerId, new: WorkerId) {
@@ -8113,7 +8184,7 @@ impl Engine {
                     needs = own
                         .or(self.shadow_needs(binding, phase))
                         .or(session_needs(binding, phase))
-                        .or(self.asked_needs_at(at));
+                        .or(self.asked_needs_at(at, phase));
                     if entry.override_allowed {
                         needs = needs.or(every);
                     }

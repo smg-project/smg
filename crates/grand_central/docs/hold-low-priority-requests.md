@@ -65,7 +65,7 @@ bindings:
 | Field | Here | What it does |
 |---|---|---|
 | `load_limits` | one load limit of the `single` role | Up to six across all roles. See [Load limits](#load-limits). |
-| `scheduler` | its three words | Its mode, `Retry-After` and queues. Write it when a limit counts sends. Omit it for reports alone. |
+| `scheduler` | its three words | Its mode, `Retry-After` and queues. Optional: omit it to steer placement without holding requests. |
 | `mode` | `enforce` | Holds requests; `count-only`, the default, only checks and counts. |
 | `retry_after_s` | 10 to 30 | The range of seconds that a refusal's `Retry-After` is drawn from; each end is from 1 to 65535. |
 | `queues` | one queue | The scheduler lists one to eight queues. |
@@ -505,12 +505,12 @@ For the `decode` role it counts whole tokens: a decode worker prefills nothing.
 One test of the gateway runs it under a controller: a generation over gRPC, under `count-only`.
 Four tests of the gateway run it on a pair's `prefill` pool, over gRPC: [What works where](what-works-where.md) lists where each feature runs.
 
-Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
+With `view.block_size` unset, a gateway under a controller hashes by the size its controller told last, or 16 tokens where it told none; an explicit `view.block_size` wins.
 With another size no block of a prompt matches the controller's index of cache events.
 
 Some rules of a load limit:
 
-- A scheduler requires a limit that reads `sent.requests`, `sent.tokens` or `sent.uncached_tokens`.
+- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric.
   Such a load limit counts a request from the moment it is sent, ahead of the next report.
 - A load limit that reads `sent.` names alone bounds what is sent between two load reports, not the work in flight.
   A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.
@@ -565,6 +565,8 @@ admissions:
         - limit: 750
           metrics:
             - name: load.active_kv_permille
+            - name: sent.requests
+              multiplier: 10
           reopen_at_percent: 95
     scheduler:
       mode: enforce
@@ -581,8 +583,7 @@ bindings:
 ```
 
 The first load limit holds the bands below 0 while every prefill worker has 200,000 prompt tokens, waiting to be computed or just sent.
-At 750 per thousand active KV usage, the second limit steers requests away from the decode worker.
-It never holds a request.
+The second holds them while every decode worker has 750 per thousand active KV usage, counting each newly sent request as 10.
 
 ## Try it in `count-only` first
 
