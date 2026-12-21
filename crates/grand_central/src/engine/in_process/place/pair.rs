@@ -23,7 +23,7 @@ use crate::{
         framework::{KeptTurn, LeftTurn, Lent, ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
-            pair::{pair_turns, shed_over},
+            pair::pair_turns,
             request::{RuleCell, Taken},
             InProcess, Loaded,
         },
@@ -766,7 +766,8 @@ pub(super) fn again<'a>(
         let whole = request.demands == demands
             && lists.prefill_places.is_none()
             && lists.decode_places.is_none();
-        let first = FirstShed::read(shed, whole, call.named == super::Named::Prefill)?;
+        let over = call.shed_over.get();
+        let first = FirstShed::read(shed, whole, call.named == super::Named::Prefill, over)?;
         let mut meets = [Vec::new(), Vec::new()];
         let among = if request.admits.is_some() {
             meeting(engine, demands, lists, &mut meets)?
@@ -803,11 +804,10 @@ pub(super) fn again<'a>(
         return call.again(|call| next(&lent, call));
     };
     let error = call.again(|call| next(&lent, call)).err();
-    Err(answer_of_decision_more(error, told))
+    Err(answer_of_decision_more(error, told, call.shed_over.get()))
 }
 
-/// A rule may place a request on this thread, and that decision writes its own word of the list a
-/// shed was over ([`shed_over`]), so the first shed is read ahead of the rule.
+/// Captures the first ask's `shed_over` ahead of the rule and retry asks on this call.
 #[derive(Clone, Copy)]
 struct FirstShed {
     over: Option<(Unplaced, ShedOver)>,
@@ -818,10 +818,15 @@ struct FirstShed {
 
 impl FirstShed {
     #[inline(always)]
-    fn read(shed: Option<Unplaced>, whole: bool, names_prefill: bool) -> Result<Self, Unplaced> {
+    fn read(
+        shed: Option<Unplaced>,
+        whole: bool,
+        names_prefill: bool,
+        shed_over: Option<ShedOver>,
+    ) -> Result<Self, Unplaced> {
         let saturated = |shed: &Unplaced| reason_of(shed) == Some(ShedReason::Saturated);
         let over = shed.filter(saturated);
-        let over = over.and_then(|shed| Some((shed, shed_over()?)));
+        let over = over.and_then(|shed| Some((shed, shed_over?)));
         if let Some((shed, ShedOver::Encoders)) = over {
             return Err(shed);
         }
@@ -871,12 +876,16 @@ impl FirstShed {
     }
 }
 
-fn answer_of_decision_more(judged: Option<Unplaced>, told: Unplaced) -> Unplaced {
+fn answer_of_decision_more(
+    judged: Option<Unplaced>,
+    told: Unplaced,
+    shed_over: Option<ShedOver>,
+) -> Unplaced {
     match judged {
         Some(refused @ Unplaced::Refused(_)) => refused,
         Some(judged)
             if reason_of(&judged) == Some(ShedReason::Saturated)
-                && shed_over() != Some(ShedOver::Encoders) =>
+                && shed_over != Some(ShedOver::Encoders) =>
         {
             judged
         }

@@ -2211,3 +2211,221 @@ fn a_cached_prefill_completed_after_decode_again_releases_only_its_uncached_rema
     engine.sweep(Instant::now());
     assert_eq!(loads(engine), [0.0]);
 }
+
+fn alternate_pair(
+    engine: &'static InProcess,
+    sides: &Sides,
+    tokens: &[u32],
+    later: bool,
+) -> Placement<'static> {
+    let now = Instant::now();
+    let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+    let mut asks = Asks::of(stated(), None);
+    asks.members = WorkerLists::Pair(sides.lists());
+    asks.key = Some(tokens);
+    asks.request.facts.phase = Phase::Prefill;
+    asks.request.facts.priority = -100;
+    asks.request.facts.prompt_tokens = PROMPT;
+    hashes.write_to(&mut asks.request.facts);
+    asks.request.constraints.decode_later = later;
+    let (decided, chosen) = engine
+        .decide_at(&asks, || now)
+        .expect("a pair decision")
+        .whole()
+        .expect("a whole pair decision");
+    let pick = decided.decision.pick().expect("a pair pick");
+    assert!(
+        pick.targets.as_slice().len() >= 2,
+        "need at least two pair targets: {}",
+        pick.targets.as_slice().len()
+    );
+    assert!(
+        pick.overlap().of != 0 && pick.overlap().blocks == pick.overlap().of,
+        "full prefix hit expected: {:?}",
+        pick.overlap()
+    );
+    let target = pick.targets.as_slice()[1];
+    let pair = target.pair.expect("a pair target");
+    let prefill = Arc::clone(&sides.published[0].workers()[target.position as usize]);
+    let decode = Arc::clone(&sides.published[1].workers()[pair.decode_position as usize]);
+    Placement::taken(
+        engine.loaded(),
+        &decided,
+        chosen,
+        now,
+        1,
+        prefill,
+        Some(decode),
+        |_| Default::default(),
+        |_| {},
+    )
+    .expect("an alternate-target placement")
+}
+
+fn warmed() -> (&'static InProcess, Sides, Vec<u32>) {
+    let mut document = keyed_by_block(pair_presets());
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = hosted(&holding(document, 1, pair_limits_of(2 * PROMPT), 8));
+    let sides = Sides::one_prefill();
+    let seen = prompt(0);
+    let entry = Entry(&seen);
+    let mut warm = engine
+        .place(&pairing(0, None, sides.lists(), &entry, &()))
+        .map(Placement::kept)
+        .expect("warmup placement");
+    warm.sent(Side::Prefill);
+    warm.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    drop(warm);
+    engine.sweep(Instant::now());
+    assert_eq!(loads(engine), [0.0], "warmup drained");
+    (engine, sides, seen)
+}
+
+#[test]
+fn an_alternate_target_cached_prefill_releases_its_full_charge_without_decode_again() {
+    let (engine, sides, seen) = warmed();
+    let whole = f64::from(PROMPT);
+
+    for later in [false, true] {
+        let mut completed = alternate_pair(engine, &sides, &seen, later);
+        assert_eq!(
+            completed
+                .lease_mut()
+                .and_then(|guard| guard.lease())
+                .map(|leased| leased.lease.target_index),
+            Some(0),
+            "later={later}: held lease starts at index 0 before dispatch"
+        );
+        completed.sent(Side::Prefill);
+        assert_eq!(
+            loads(engine),
+            [whole],
+            "later={later}: alternate-target dispatch charges full prompt"
+        );
+        if !later {
+            let moved = completed
+                .lease_mut()
+                .expect("a held guard")
+                .take_decode(0)
+                .is_some();
+            assert!(moved, "decode moves to target 0");
+            completed.sent(Side::Decode);
+        }
+        completed.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+        engine.sweep(Instant::now());
+        assert_eq!(
+            loads(engine),
+            [0.0],
+            "later={later}: completion releases full charged prompt with zero phantom tokens"
+        );
+        drop(completed);
+
+        let mut cancelled = alternate_pair(engine, &sides, &seen, later);
+        cancelled.sent(Side::Prefill);
+        assert_eq!(loads(engine), [whole]);
+        drop(cancelled);
+        engine.sweep(Instant::now());
+        assert_eq!(
+            loads(engine),
+            [0.0],
+            "later={later}: drop releases full charged prompt with zero phantom tokens"
+        );
+    }
+}
+
+#[test]
+fn an_alternate_target_cached_prefill_releases_its_full_charge_after_failed_decode_again() {
+    let (engine, sides, seen) = warmed();
+    let whole = f64::from(PROMPT);
+    let entry = Entry(&seen);
+
+    let again_req = || {
+        let mut req = pairing(-100, None, sides.lists(), &entry, &());
+        req.decode_again = true;
+        req
+    };
+    let set_decodes = |status: WorkerStatus| {
+        for worker in sides.published[1].workers().iter() {
+            worker.set_status(status);
+        }
+    };
+
+    for complete in [true, false] {
+        let mut shed_case = alternate_pair(engine, &sides, &seen, true);
+        shed_case.sent(Side::Prefill);
+        assert_eq!(loads(engine), [whole]);
+        set_decodes(WorkerStatus::NotReady);
+        let shed = shed_case.decode_again(&again_req());
+        set_decodes(WorkerStatus::Ready);
+        assert!(
+            matches!(shed, Err(Unplaced::Shed { .. })),
+            "complete={complete}: expected shed decode_again, got {shed:?}"
+        );
+        assert!(shed_case.decode_chosen());
+        if complete {
+            shed_case.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+        }
+        drop(shed_case);
+        engine.sweep(Instant::now());
+        assert_eq!(
+            loads(engine),
+            [0.0],
+            "complete={complete}: shed decode_again leaves zero phantom tokens"
+        );
+
+        let mut rolled_back = alternate_pair(engine, &sides, &seen, true);
+        rolled_back.sent(Side::Prefill);
+        assert_eq!(loads(engine), [whole]);
+        let reject_all = |_: &dyn Worker| false;
+        let rollback_req = PlaceRequest {
+            admits: Some(&reject_all),
+            ..again_req()
+        };
+        let rolled = rolled_back.decode_again(&rollback_req);
+        assert!(
+            matches!(rolled, Err(Unplaced::NoWorkers)),
+            "complete={complete}: expected rolled-back decode_again, got {rolled:?}"
+        );
+        assert!(rolled_back.decode_chosen());
+        if complete {
+            rolled_back.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+        }
+        drop(rolled_back);
+        engine.sweep(Instant::now());
+        assert_eq!(
+            loads(engine),
+            [0.0],
+            "complete={complete}: rolled-back decode_again leaves zero phantom tokens"
+        );
+    }
+}
+
+#[test]
+fn an_alternate_target_cached_prefill_releases_its_full_charge_after_decode_again_succeeds() {
+    let (engine, sides, seen) = warmed();
+    let whole = f64::from(PROMPT);
+    let entry = Entry(&seen);
+    let mut req = pairing(-100, None, sides.lists(), &entry, &());
+    req.decode_again = true;
+
+    let mut succeeded = alternate_pair(engine, &sides, &seen, true);
+    succeeded.sent(Side::Prefill);
+    assert_eq!(loads(engine), [whole]);
+    assert_eq!(succeeded.decode_again(&req), Ok(()));
+    assert_eq!(
+        succeeded
+            .lease_mut()
+            .and_then(|guard| guard.lease())
+            .map(|leased| leased.lease.target_index),
+        Some(1),
+        "successful decode_again preserves prefill target_index"
+    );
+    succeeded.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    drop(succeeded);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        loads(engine),
+        [0.0],
+        "successful decode_again leaves zero phantom tokens"
+    );
+}
