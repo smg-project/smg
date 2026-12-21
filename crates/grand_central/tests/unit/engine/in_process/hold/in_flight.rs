@@ -9456,21 +9456,23 @@ async fn unlocked_unobservable_refresh_preserves_pending_wakes_without_stealing(
     fn install(
         engine: &'static InProcess,
         seen_calls: Arc<AtomicU32>,
-        woke: Arc<AtomicBool>,
+        woke1: Arc<AtomicBool>,
+        woke2: Arc<AtomicBool>,
         stolen: Arc<AtomicBool>,
     ) {
         at_the_unobservable_recheck(move |_| {
             let n = seen_calls.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 3 {
                 let _ = engine.tickets.waiting();
-                if woke.load(Ordering::SeqCst) {
+                if woke1.load(Ordering::SeqCst) || woke2.load(Ordering::SeqCst) {
                     stolen.store(true, Ordering::SeqCst);
                 }
             } else if n < 3 {
                 install(
                     engine,
                     Arc::clone(&seen_calls),
-                    Arc::clone(&woke),
+                    Arc::clone(&woke1),
+                    Arc::clone(&woke2),
                     Arc::clone(&stolen),
                 );
             }
@@ -9511,26 +9513,41 @@ async fn unlocked_unobservable_refresh_preserves_pending_wakes_without_stealing(
     engine.tickets.reported(&*doc, Instant::now());
     assert_eq!(stood(engine).1, 2);
 
-    let Err(Unplaced::Held(live)) = place(None) else {
-        panic!("live waiter must hold");
+    let Err(Unplaced::Held(live1)) = place(None) else {
+        panic!("first live waiter must hold");
     };
-    let woke = Arc::new(AtomicBool::new(false));
-    let saw_locked = Arc::new(AtomicBool::new(false));
-    let waker = Waker::from(Arc::new(RecordWake {
+    let Err(Unplaced::Held(live2)) = place(None) else {
+        panic!("second live waiter must hold");
+    };
+    let woke1 = Arc::new(AtomicBool::new(false));
+    let saw_locked1 = Arc::new(AtomicBool::new(false));
+    let waker1 = Waker::from(Arc::new(RecordWake {
         engine,
-        woke: Arc::clone(&woke),
-        saw_locked: Arc::clone(&saw_locked),
+        woke: Arc::clone(&woke1),
+        saw_locked: Arc::clone(&saw_locked1),
     }));
-    let mut cx = Context::from_waker(&waker);
-    let mut live_turn = pin!(engine.turn(live));
-    assert!(live_turn.as_mut().poll(&mut cx).is_pending());
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut live1_turn = pin!(engine.turn(live1));
+    assert!(live1_turn.as_mut().poll(&mut cx1).is_pending());
+
+    let woke2 = Arc::new(AtomicBool::new(false));
+    let saw_locked2 = Arc::new(AtomicBool::new(false));
+    let waker2 = Waker::from(Arc::new(RecordWake {
+        engine,
+        woke: Arc::clone(&woke2),
+        saw_locked: Arc::clone(&saw_locked2),
+    }));
+    let mut cx2 = Context::from_waker(&waker2);
+    let mut live2_turn = pin!(engine.turn(live2));
+    assert!(live2_turn.as_mut().poll(&mut cx2).is_pending());
 
     let seen_calls = Arc::new(AtomicU32::new(0));
     let stolen = Arc::new(AtomicBool::new(false));
     install(
         engine,
         Arc::clone(&seen_calls),
-        Arc::clone(&woke),
+        Arc::clone(&woke1),
+        Arc::clone(&woke2),
         Arc::clone(&stolen),
     );
 
@@ -9542,15 +9559,25 @@ async fn unlocked_unobservable_refresh_preserves_pending_wakes_without_stealing(
         "another FileLock during unlocked refresh must not steal pending wakes"
     );
     assert!(
-        woke.load(Ordering::SeqCst),
-        "pending wake must fire when the outer FileLock drops"
+        woke1.load(Ordering::SeqCst),
+        "first pending wake must fire when the outer FileLock drops"
     );
     assert!(
-        !saw_locked.load(Ordering::SeqCst),
-        "waker must run with Tickets::file unlocked"
+        woke2.load(Ordering::SeqCst),
+        "second pending wake must fire when the outer FileLock drops"
     );
-    assert_eq!(live_turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
-    engine.give_up(live, ReleaseReason::ClientGone);
+    assert!(
+        !saw_locked1.load(Ordering::SeqCst),
+        "first waker must run with Tickets::file unlocked"
+    );
+    assert!(
+        !saw_locked2.load(Ordering::SeqCst),
+        "second waker must run with Tickets::file unlocked"
+    );
+    assert_eq!(live1_turn.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+    assert_eq!(live2_turn.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+    engine.give_up(live1, ReleaseReason::ClientGone);
+    engine.give_up(live2, ReleaseReason::ClientGone);
     assert_eq!(stood(engine).1, 0);
 }
 
