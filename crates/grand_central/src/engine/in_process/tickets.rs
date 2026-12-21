@@ -752,6 +752,7 @@ impl Drop for Wakes {
     }
 }
 
+/// Bounds retained `Arc` keys across `File::unfile` between wakes; >64 falls back to a full scan.
 const OWED_ORDERS_CAP: usize = 64;
 type OwedOrders = FxHashSet<(Arc<str>, Arc<str>)>;
 
@@ -765,7 +766,7 @@ struct Told {
 }
 
 impl Told {
-    fn owe_order(&mut self, order: &Order, tickets: &FxHashMap<u64, Ticket>) {
+    fn defer_order(&mut self, order: &Order, tickets: &FxHashMap<u64, Ticket>) {
         if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
             let key = (Arc::clone(&t.admission), Arc::clone(&t.model));
             if !self.owed_all && self.owed.insert(key) && self.owed.len() > OWED_ORDERS_CAP {
@@ -776,7 +777,7 @@ impl Told {
         }
     }
 
-    fn take_owed(&mut self) -> Option<OwedOrders> {
+    fn take_deferred(&mut self) -> Option<OwedOrders> {
         let all = std::mem::replace(&mut self.owed_all, false);
         let owed = std::mem::take(&mut self.owed);
         (!all).then_some(owed)
@@ -1381,7 +1382,7 @@ impl File {
                 let waiting = (&mut *order, &mut held.waiting);
                 Self::starved::<false>(&mut self.tickets, &mut self.turned, waiting, room, now);
                 if held.waiting != before && !order.is_empty() {
-                    self.turned.owe_order(order, &self.tickets);
+                    self.turned.defer_order(order, &self.tickets);
                 }
             }
             first = order.first().copied();
@@ -1810,7 +1811,7 @@ impl File {
             );
         }
         if held.waiting != before && order.first().is_some_and(|at| at.0 != Reverse(band)) {
-            self.turned.owe_order(order, &self.tickets);
+            self.turned.defer_order(order, &self.tickets);
         }
         let emptied = order.is_empty();
         room.waits(!emptied);
@@ -2011,7 +2012,7 @@ impl File {
         file.shrink_empty_held();
         file.spare_held.clear();
         file.turned.drain().for_each(|(_, turned)| turned.clear());
-        let _ = file.turned.take_owed();
+        let _ = file.turned.take_deferred();
         let taken = std::mem::take(&mut file.tickets).into_values();
         let gone = taken.map(|t| ((TicketEnd::Client, now), t));
         drain_left((tickets, file), gone, (rooms, now));
@@ -2092,10 +2093,18 @@ impl File {
         if rooms.number() != locked.under {
             return deferred;
         }
-        let only = locked.turned.take_owed().filter(|_| owed_only);
-        if owed_only && only.as_ref().is_some_and(FxHashSet::is_empty) {
-            return deferred;
-        }
+        let only = if owed_only {
+            let only = locked.turned.take_deferred();
+            if only.as_ref().is_some_and(FxHashSet::is_empty) {
+                return deferred;
+            }
+            only
+        } else {
+            if refresh {
+                let _ = locked.turned.take_deferred();
+            }
+            None
+        };
         let under = locked.under;
         let mut emptied = false;
         let mut to_refresh = Vec::new();
@@ -3341,7 +3350,7 @@ impl Tickets {
             }
         });
         file.held.clear();
-        let _ = file.turned.take_owed();
+        let _ = file.turned.take_deferred();
         file.shrink_empty_held();
         file.spare_held.clear();
         first.then_some(ended)
@@ -3446,7 +3455,7 @@ impl Tickets {
         self.wake_orders(rooms, now, false, false);
     }
 
-    pub(crate) fn wake_owed(&self, rooms: &impl Rooms, now: Instant) {
+    pub(crate) fn wake_deferred_orders(&self, rooms: &impl Rooms, now: Instant) {
         self.wake_orders(rooms, now, true, true);
     }
 
@@ -3456,7 +3465,7 @@ impl Tickets {
         let deferred = {
             let mut file = self.file.lock();
             if file.tickets.is_empty() {
-                let _ = file.turned.take_owed();
+                let _ = file.turned.take_deferred();
                 return;
             }
             File::wake_all(&mut file, rooms, now, refresh, owed_only)

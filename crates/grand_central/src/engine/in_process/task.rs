@@ -168,7 +168,7 @@ impl InProcess {
     }
 
     pub(crate) fn wake_tickets(&self, now: Instant) {
-        let _woken = self.held(|| self.tickets.wake_owed(&*self.in_force(), now));
+        let _woken = self.held(|| self.tickets.wake_deferred_orders(&*self.in_force(), now));
     }
 
     async fn run_with(&self, upkeep: impl Fn(Instant)) {

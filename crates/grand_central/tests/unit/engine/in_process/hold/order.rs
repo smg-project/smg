@@ -176,6 +176,129 @@ async fn a_lower_fifo_arrival_promoting_a_first_fit_head_wakes_the_fitting_follo
     drop((w0_stay, w1_stay));
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_in_line_woken_preserves_deferred_unobservable_refresh_for_wake_tickets() {
+    use std::time::Duration;
+
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::{
+        engine::in_process::tickets::tests::take_wake,
+        tracking::{Placed, Placement},
+    };
+
+    const OTHER: &str = "other";
+    let load_limits = json!({
+        "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "sent.in_flight" }],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let queues = json!([
+        { "priority": -10, "size": 8, "timeout_ms": 60_000, "limit_percent": 100 },
+        {
+            "priority": -100,
+            "size": 8,
+            "timeout_ms": 100,
+            "starvation_threshold_ms": 60,
+            "limit_percent": 50,
+        },
+    ]);
+    let document = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = in_flight::counting_hosted(&document);
+
+    let raw_a = pool(2);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw_a[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw_a[1]));
+    let members_a = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let wb = smg_worker::test_support::without_runtime_state(ready_worker(&url(2), OTHER));
+    let members_b = PublishedList::new(Arc::from([Arc::clone(&wb)]));
+
+    let placed_guard = |placement: Placement<'_>| {
+        let worker = Arc::clone(&placement.worker);
+        let side = Box::new(placement.kept().sides().0);
+        Placed::by_engine(worker, Some(side), None).guard(None)
+    };
+    let place_a = |priority: i32| {
+        engine.place(&request(
+            priority,
+            0,
+            None,
+            WorkerLists::Single(members_a.lent()),
+        ))
+    };
+    let place_b = |priority: i32| {
+        engine.place(&PlaceRequest {
+            priority,
+            ..PlaceRequest::of(OTHER, WorkerLists::Single(members_b.lent()))
+        })
+    };
+    let decide_held_a = |priority: i32, seed: u64| {
+        let mut req = stated();
+        req.facts.priority = priority;
+        req.facts.seed = seed;
+        let asks = Asks::of(req, Some(&members_a));
+        let now = tokio::time::Instant::now().into_std();
+        let answer = engine.decide_at(&asks, || now).expect("a decision");
+        let (outcome, _) = answer.whole().expect("a held decision");
+        match outcome.decision {
+            Decision::Queue(queue) => Ticket {
+                id: queue.ticket,
+                max_wait_micros: queue.max_wait_micros,
+            },
+            other => panic!("expected queued ticket, got {other:?}"),
+        }
+    };
+
+    drop(placed_guard(place_a(-10).expect("staffs model-a")));
+    let g0 = WorkerLoadGuard::with_key(Arc::clone(&w0), None);
+    let g1 = WorkerLoadGuard::with_key(Arc::clone(&w1), None);
+
+    let b1 = placed_guard(place_b(-10).expect("b1 1/2"));
+    let b2 = placed_guard(place_b(-10).expect("b2 2/2"));
+    let Err(Unplaced::Held(b_wait)) = place_b(-10) else {
+        panic!("b_wait must hold on saturated model-b");
+    };
+
+    let wake_orders = engine.ticket_wake();
+    let head = decide_held_a(-100, 1);
+    assert!(!engine.tickets.turned_for(head.id, MODEL, 1));
+
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let follower = decide_held_a(-100, 2);
+    assert!(!engine.tickets.turned_for(follower.id, MODEL, 1));
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let third = decide_held_a(-100, 3);
+    assert!(
+        engine.tickets.turned_for(head.id, MODEL, 1),
+        "head promoted at 60 ms threshold"
+    );
+    assert!(!engine.tickets.turned_for(follower.id, MODEL, 1));
+    assert!(!engine.tickets.turned_for(third.id, MODEL, 1));
+    assert!(take_wake(&wake_orders));
+
+    drop((g0, g1));
+    drop(b1);
+    assert!(
+        engine.tickets.turned_for(b_wait.id, OTHER, 1),
+        "other model's completion ran in-line woken"
+    );
+    assert!(
+        !engine.tickets.turned_for(follower.id, MODEL, 1),
+        "in-line woken skips unobservable sent.in_flight refresh"
+    );
+
+    engine.wake_tickets(tokio::time::Instant::now().into_std());
+    assert!(
+        engine.tickets.turned_for(follower.id, MODEL, 1),
+        "wake_tickets must still refresh unobservable workers and wake the runnable follower after an intervening woken"
+    );
+    assert_eq!(engine.turn(follower).await, Turn::Now);
+    drop(b2);
+}
+
 #[tokio::test]
 async fn the_waiting_ticket_that_fills_the_room_goes_first_under_best_fit() {
     let ids = [7_u32; 150];

@@ -1503,7 +1503,7 @@ fn a_tenant_fair_filing_continuation_does_not_measure_a_lower_best_fit_band() {
         "a filing that empties its queue wakes the lower queue off the request path"
     );
 
-    tickets.wake_owed(&spec, now);
+    tickets.wake_deferred_orders(&spec, now);
     assert_eq!(stands(&tickets, b1), Some(Wait::Now));
     assert_eq!(stands(&tickets, b2), Some(Wait::Now));
     assert!(spec.pool().measures.get() > 0, "wake runs best-fit pass");

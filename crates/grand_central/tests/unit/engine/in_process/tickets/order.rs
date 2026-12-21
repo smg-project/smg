@@ -1087,7 +1087,7 @@ fn a_starved_promotion_schedules_an_off_request_wake_without_measuring_another_b
             "{queue_order:?}: promotion exposing work must schedule an off-request wake"
         );
 
-        tickets.wake_owed(&spec, now + Duration::from_millis(60));
+        tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
         assert_eq!(
             stands(&tickets, follower_2),
             Some(Wait::Now),
@@ -1149,6 +1149,9 @@ fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
     let mut rooms = HashMap::new();
     rooms.insert(MODEL.to_owned(), make_room(100, 60));
     rooms.insert(OTHER.to_owned(), make_room(1000, 0));
+    for idx in 0..OWED_ORDERS_CAP {
+        rooms.insert(format!("model-exact-{idx}"), make_room(100, 60));
+    }
     for idx in 0..=OWED_ORDERS_CAP {
         rooms.insert(format!("model-cap-{idx}"), make_room(100, 60));
     }
@@ -1177,7 +1180,7 @@ fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
     other_room.0.largest.set(5);
     other_room.0.measures.set(0);
 
-    // Promote a starved head on MODEL; only MODEL should be scanned on wake_owed.
+    // Promote a starved head on MODEL; only MODEL should be scanned on wake_deferred_orders.
     let model_room = spec.rooms.get(MODEL).unwrap();
     let head = held(tickets.admit(&ask_for(MODEL, -10, 8, 3), model_room, &spec, now));
     let follower = held(tickets.admit(
@@ -1200,7 +1203,7 @@ fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
     assert_eq!(stands(&tickets, follower), None);
     assert!(take_wake(&wake_orders));
 
-    tickets.wake_owed(&spec, now + Duration::from_millis(60));
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
     assert_eq!(
         stands(&tickets, follower),
         Some(Wait::Now),
@@ -1217,43 +1220,72 @@ fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
         "unrelated model's queue must remain untouched by another model's deferred wake"
     );
 
-    // A second wake_owed with nothing owed must also leave the unrelated model untouched.
-    tickets.wake_owed(&spec, now + Duration::from_millis(60));
+    // A second wake_deferred_orders with nothing owed must also leave the unrelated model untouched.
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
     assert_eq!(other_room.0.measures.get(), 0);
     assert_eq!(stands(&tickets, other_follower), None);
 
-    // Exceeding OWED_ORDERS_CAP distinct models falls back to scanning all held orders.
-    let mut cap_followers = Vec::new();
     let mut seed = 100_u64;
-    for idx in 0..=OWED_ORDERS_CAP {
-        let name = format!("model-cap-{idx}");
-        let room = spec.rooms.get(&name).unwrap();
-        let make_ask = |band: i32, tokens: u32, s: u64| Asked {
-            model: &name,
-            part: Part {
-                tokens,
-                uncached: 0,
-            },
-            ..asked(band, s)
-        };
-        let _h = held(tickets.admit(&make_ask(-10, 8, seed), room, &spec, now));
-        let f = held(tickets.admit(
-            &make_ask(-10, 2, seed + 1),
-            room,
-            &spec,
-            now + Duration::from_millis(40),
-        ));
-        room.0.free.set(2);
-        room.0.largest.set(5);
-        let _p = held(tickets.admit(
-            &make_ask(-100, 2, seed + 2),
-            room,
-            &spec,
-            now + Duration::from_millis(60),
-        ));
-        cap_followers.push(f);
-        seed += 3;
+    let mut queue_promoted = |prefix: &str, count: usize| {
+        let mut followers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let name = format!("{prefix}-{idx}");
+            let room = spec.rooms.get(&name).unwrap();
+            let make_ask = |band: i32, tokens: u32, s: u64| Asked {
+                model: &name,
+                part: Part {
+                    tokens,
+                    uncached: 0,
+                },
+                ..asked(band, s)
+            };
+            let _h = held(tickets.admit(&make_ask(-10, 8, seed), room, &spec, now));
+            let f = held(tickets.admit(
+                &make_ask(-10, 2, seed + 1),
+                room,
+                &spec,
+                now + Duration::from_millis(40),
+            ));
+            room.0.free.set(2);
+            room.0.largest.set(5);
+            let _p = held(tickets.admit(
+                &make_ask(-100, 2, seed + 2),
+                room,
+                &spec,
+                now + Duration::from_millis(60),
+            ));
+            followers.push(f);
+            seed += 3;
+        }
+        followers
+    };
+
+    // Exactly OWED_ORDERS_CAP distinct models stays on the selective path and wakes every follower.
+    let exact_followers = queue_promoted("model-exact", OWED_ORDERS_CAP);
+    assert!(take_wake(&wake_orders));
+    assert_eq!(other_room.0.measures.get(), 0);
+
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
+    for (idx, f) in exact_followers.into_iter().enumerate() {
+        assert_eq!(
+            stands(&tickets, f),
+            Some(Wait::Now),
+            "selective wake at exact OWED_ORDERS_CAP must grant follower {idx}"
+        );
     }
+    assert_eq!(
+        other_room.0.measures.get(),
+        0,
+        "exact OWED_ORDERS_CAP batch must stay selective without measuring unrelated model"
+    );
+    assert_eq!(
+        stands(&tickets, other_follower),
+        None,
+        "exact OWED_ORDERS_CAP batch must leave unrelated model untouched"
+    );
+
+    // Exceeding OWED_ORDERS_CAP distinct models falls back to scanning all held orders.
+    let cap_followers = queue_promoted("model-cap", OWED_ORDERS_CAP + 1);
     assert!(take_wake(&wake_orders));
     assert_eq!(
         other_room.0.measures.get(),
@@ -1261,7 +1293,7 @@ fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
         "cap overflow has not scanned unrelated model yet"
     );
 
-    tickets.wake_owed(&spec, now + Duration::from_millis(60));
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
     assert!(
         other_room.0.measures.get() > 0,
         "overflowing OWED_ORDERS_CAP falls back to full scan"
@@ -1271,7 +1303,149 @@ fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
         Some(Wait::Now),
         "fallback full scan wakes unrelated model too"
     );
-    for f in [cap_followers[0], *cap_followers.last().unwrap()] {
-        assert_eq!(stands(&tickets, f), Some(Wait::Now));
+    for (idx, f) in cap_followers.into_iter().enumerate() {
+        assert_eq!(
+            stands(&tickets, f),
+            Some(Wait::Now),
+            "fallback full scan must grant follower {idx}"
+        );
+    }
+}
+
+#[test]
+fn woken_without_refresh_preserves_deferred_orders_and_cap_overflow_for_wake_deferred_orders() {
+    struct UnobsMultiModelSpec {
+        rooms: HashMap<String, AgedRoom>,
+        unobs: FxHashSet<u64>,
+        refreshes: Cell<usize>,
+    }
+
+    impl Rooms for UnobsMultiModelSpec {
+        type Room<'a>
+            = &'a AgedRoom
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<&'a AgedRoom> {
+            (admission == ADMISSION)
+                .then(|| self.rooms.get(model))
+                .flatten()
+        }
+
+        fn needs_unobservable_refresh(&self, room: &Self::Room<'_>) -> bool {
+            self.unobs.contains(&room.number())
+        }
+
+        fn refresh_unobservable(&self, room: &Self::Room<'_>) {
+            self.refreshes.set(self.refreshes.get() + 1);
+            room.0.free.set(4);
+            room.0.largest.set(u32::MAX);
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let make_room = || {
+        let high = BandTerms {
+            bands: (-10, -10),
+            queue_timeout_ms: 100,
+            starvation_threshold_ms: 60,
+            queue_size: 512,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 50,
+        };
+        let low = BandTerms {
+            queue_size: 512,
+            ..entry((-100, -100))
+        };
+        AgedRoom(Pool {
+            entries: BandEntries::of([high, low]),
+            largest: Cell::new(0),
+            terms: Terms {
+                queue_size: 512,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        })
+    };
+
+    for overflow in [false, true] {
+        let count = if overflow { OWED_ORDERS_CAP + 1 } else { 1 };
+        let mut rooms = HashMap::new();
+        let mut unobs = FxHashSet::default();
+        for idx in 0..count {
+            let room = make_room();
+            unobs.insert(room.number());
+            rooms.insert(format!("model-unobs-{idx}"), room);
+        }
+        let spec = UnobsMultiModelSpec {
+            rooms,
+            unobs,
+            refreshes: Cell::new(0),
+        };
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let wake_orders = tickets.orders_wake();
+        let mut followers = Vec::with_capacity(count);
+        let mut seed = 1_u64;
+        for idx in 0..count {
+            let name = format!("model-unobs-{idx}");
+            let room = spec.rooms.get(&name).unwrap();
+            let make_ask = |band: i32, s: u64| Asked {
+                model: &name,
+                ..asked(band, s)
+            };
+            let head = held(tickets.admit(&make_ask(-10, seed), room, &spec, now));
+            let follower = held(tickets.admit(
+                &make_ask(-10, seed + 1),
+                room,
+                &spec,
+                now + Duration::from_millis(40),
+            ));
+            room.0.free.set(1);
+            let _low = held(tickets.admit(
+                &make_ask(-100, seed + 2),
+                room,
+                &spec,
+                now + Duration::from_millis(60),
+            ));
+            assert_eq!(stands(&tickets, head), Some(Wait::Now));
+            assert_eq!(stands(&tickets, follower), None);
+            followers.push(follower);
+            seed += 3;
+        }
+        assert!(take_wake(&wake_orders));
+
+        let at = now + Duration::from_millis(60);
+        tickets.woken(&spec, at);
+        assert_eq!(
+            spec.refreshes.get(),
+            0,
+            "overflow={overflow}: woken must not refresh unobservable rooms"
+        );
+        for (idx, &f) in followers.iter().enumerate() {
+            assert_eq!(
+                stands(&tickets, f),
+                None,
+                "overflow={overflow}: follower {idx} waits until unobservable refresh runs"
+            );
+        }
+
+        tickets.wake_deferred_orders(&spec, at);
+        assert_eq!(
+            spec.refreshes.get(),
+            count,
+            "overflow={overflow}: wake_deferred_orders must still refresh every deferred room after woken"
+        );
+        for (idx, f) in followers.into_iter().enumerate() {
+            assert_eq!(
+                stands(&tickets, f),
+                Some(Wait::Now),
+                "overflow={overflow}: follower {idx} must wake after woken preserved deferred keys"
+            );
+        }
     }
 }

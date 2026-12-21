@@ -97,7 +97,7 @@ fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: I
     file.wake(admission, model, room, passes, lent, now);
 }
 
-fn take_wake(notify: &Notify) -> bool {
+pub(in crate::engine::in_process) fn take_wake(notify: &Notify) -> bool {
     use std::{
         future::Future,
         pin::pin,
