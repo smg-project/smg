@@ -2076,7 +2076,7 @@ async fn gateway_kill_timestamps_metrics_before_pre_kill_explain_lookups() {
         thread,
     };
 
-    use crate::{bed::tests::with_standing_gateway, invariants::rate_limit};
+    use crate::bed::tests::with_standing_gateway;
 
     let root = tempfile::tempdir().unwrap();
     let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
@@ -2089,12 +2089,20 @@ async fn gateway_kill_timestamps_metrics_before_pre_kill_explain_lookups() {
         })
     });
     with_admin(&mut bed, "a", &admin, "http:7001");
+    let kill_started_slot = Arc::new(Mutex::new(None::<Instant>));
+    let metrics_ready_at = Arc::new(Mutex::new(None::<Duration>));
+    let kill_started_metrics = Arc::clone(&kill_started_slot);
+    let metrics_ready_srv = Arc::clone(&metrics_ready_at);
     *metrics_of(&mut bed) = format!(
         "{}/metrics",
-        writing(|_| {
-            http_page(
-                "smg_policy_spec_generation 1\nsmg_http_rate_limit_total{result=\"allowed\"} 2\n",
-            )
+        writing(move |_| {
+            if let Some(started) = *kill_started_metrics.lock().unwrap() {
+                let mut slot = metrics_ready_srv.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(started.elapsed());
+                }
+            }
+            http_page("smg_policy_spec_generation 1\n")
         })
     );
     bed.explain_sample = true;
@@ -2102,7 +2110,6 @@ async fn gateway_kill_timestamps_metrics_before_pre_kill_explain_lookups() {
 
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let next_id = Arc::new(AtomicUsize::new(0));
-    let kill_started_slot = Arc::new(Mutex::new(None::<Instant>));
     let first_explain_at = Arc::new(Mutex::new(None::<Duration>));
     let explained_paths = Arc::new(Mutex::new(Vec::<String>::new()));
 
@@ -2150,7 +2157,6 @@ async fn gateway_kill_timestamps_metrics_before_pre_kill_explain_lookups() {
                         }
                     }
                     paths.lock().unwrap().push(path.to_string());
-                    thread::sleep(Duration::from_millis(300));
                     let body = r#"{"error":"not kept","code":"DECISION_NOT_KEPT"}"#;
                     let reply = format!(
                         "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
@@ -2168,8 +2174,6 @@ async fn gateway_kill_timestamps_metrics_before_pre_kill_explain_lookups() {
         "
 shows: Pre-kill metrics timestamp excludes post-scrape explain lookups.
 controller: { replicas: [lead] }
-gateway:
-  args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"2\"]
 workers: [{ name: a }]
 script:
   - send: { as: open-empty, count: 2, open: true, headers: { x-request-id: \"\" } }
@@ -2237,7 +2241,6 @@ expect:
     )
     .await
     .unwrap();
-    let after_kill = kill_started.elapsed();
     bed.stop().await;
 
     let mut paths = explained_paths.lock().unwrap().clone();
@@ -2247,47 +2250,19 @@ expect:
         ["/policy/explain/gw-open-1", "/policy/explain/gw-open-2"],
         "both rebound empty-ID open requests must trigger pre-kill explain lookups"
     );
-    let explain_started = first_explain_at.lock().unwrap().unwrap();
+    let metrics_ready = metrics_ready_at
+        .lock()
+        .unwrap()
+        .expect("pre-kill metrics scrape must record response preparation time");
+    let first_explain = first_explain_at
+        .lock()
+        .unwrap()
+        .expect("pre-kill explain lookup must record arrival time");
     assert_eq!(seen.stopped_gateways.len(), 1);
-
-    let spec = json!({
-        "profiles": { "default": { "pick": "round-robin" } },
-        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
-    });
-    let fill = |text: &str, _: u32| text.to_string();
-    let findings = rate_limit::check(
-        &cell,
-        &spec,
-        &seen,
-        &[("gateway", &[])],
-        after_kill,
-        Some(("lead", &[])),
-        &fill,
-    );
+    let scraped_at = seen.stopped_gateways[0].scraped_at;
     assert!(
-        findings
-            .iter()
-            .any(|f| f.contains("allowed 2") && f.contains("above the gateway limit's 1")),
-        "delay during pre-kill explain GETs must not grant refill credit past the scrape, got: {findings:?}"
-    );
-    assert!(
-        seen.stopped_gateways[0].scraped_at <= explain_started,
-        "metrics snapshot timestamp ({:?}) must precede explain lookups ({explain_started:?})",
-        seen.stopped_gateways[0].scraped_at
-    );
-
-    seen.stopped_gateways[0].scraped_at = after_kill;
-    let stale = rate_limit::check(
-        &cell,
-        &spec,
-        &seen,
-        &[("gateway", &[])],
-        after_kill,
-        Some(("lead", &[])),
-        &fill,
-    );
-    assert!(
-        stale.is_empty(),
-        "post-explain timestamp ({after_kill:?}) should cross the 500 ms refill threshold, got: {stale:?}"
+        metrics_ready <= scraped_at && scraped_at <= first_explain,
+        "metrics snapshot timestamp ({scraped_at:?}) must fall between metrics response \
+         preparation ({metrics_ready:?}) and first explain lookup ({first_explain:?})"
     );
 }
