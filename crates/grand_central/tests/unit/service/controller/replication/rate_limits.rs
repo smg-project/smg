@@ -10,6 +10,7 @@ use crate::{
     },
     service::controller::{
         decision_slots::tests::preset,
+        frame_loads::tests::silent,
         gateways::tests::lease,
         lifecycle,
         policy::generations::Format,
@@ -190,7 +191,7 @@ fn an_old_leaders_completion_cannot_refund_its_successors_spending() {
         let mut leader = Leader::leading();
         let original = source(&leader);
         let store = &leader.store;
-        assert!(lifecycle::tells(store, &leader.objects));
+        assert!(lifecycle::tells(store, &leader.objects, silent()));
         assert!(passes(store, 7, 10, leader.at));
         assert!(leader.elector.release().expect("the old lease"));
         let follower = Follower::new(Arc::clone(store), Arc::clone(&leader.log), leader.objects())

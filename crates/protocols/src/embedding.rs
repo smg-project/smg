@@ -694,7 +694,7 @@ impl Serialize for EmbeddingResponse {
         state.serialize_field("object", &SerSlot::<3, str>(object.as_str()))?;
         state.serialize_field("data", &SerSlot::<4, [EmbeddingObject]>(data.as_slice()))?;
         state.serialize_field("model", &SerSlot::<5, str>(model.as_str()))?;
-        state.serialize_field("usage", &SerSlot::<6, UsageInfo>(usage))?;
+        state.serialize_field("usage", &crate::common::UsageInfoSlot::<11>(usage))?;
         state.end()
     }
 }

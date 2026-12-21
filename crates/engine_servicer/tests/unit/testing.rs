@@ -4,15 +4,18 @@ use std::{
     net::{SocketAddr, TcpStream},
     panic::Location,
     path::Path,
-    sync::{mpsc, Arc, Mutex, OnceLock, PoisonError},
+    sync::{mpsc, Arc, LazyLock, Mutex, OnceLock, PoisonError},
     thread,
     time::Duration,
 };
 
 use engine_zmq_client::mock_engine::MOCK_DEADLINE;
 use smg_grpc_client::common_proto::KvEventBatch;
-use tokio::time::timeout;
-use tonic::Streaming;
+use tokio::{
+    runtime::{Builder, Runtime},
+    time::timeout,
+};
+use tonic::{transport::Channel, Streaming};
 use tracing::{
     subscriber::{DefaultGuard, NoSubscriber},
     Dispatch,
@@ -20,6 +23,27 @@ use tracing::{
 use tracing_subscriber::EnvFilter;
 
 use crate::{kv_events::KvEventRelay, ServicerConfig};
+
+/// Drive the gRPC connection while the test thread blocks in `server.stop()`.
+/// Otherwise the client cannot answer the HTTP/2 shutdown handshake until
+/// the server has waited out its entire drain grace.
+pub(crate) async fn grpc_channel(address: String) -> Channel {
+    static CLIENTS: LazyLock<Runtime> = LazyLock::new(|| {
+        Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("gRPC test client runtime")
+    });
+    let endpoint = Channel::from_shared(format!("http://{address}"))
+        .expect("grpc address")
+        .timeout(MOCK_DEADLINE);
+    CLIENTS
+        .spawn(async move { endpoint.connect().await })
+        .await
+        .expect("gRPC connection task")
+        .expect("grpc client")
+}
 
 /// A probed TCP port is not reserved, so parallel tests could pick the same one and a mock engine
 /// would handshake with another test's servicer and wait forever.

@@ -57,6 +57,27 @@ fn a_controllers_catalog_refuses_a_written_refusal_block() {
             "{refused:?}"
         );
     }
+
+    let capacity_doc = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": {
+            "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true, "refusal": { "status": 529 } } }],
+            "pick": "random"
+          } },
+          "bindings": [{ "profile": "p" }]
+        }"#;
+    let capacity_doc: PolicySpec = serde_json::from_str(capacity_doc).expect("valid spec");
+    let capacity_path = "profiles.p.filter[1].has-capacity.refusal";
+    let said = StageRegistry::builtin().answering_refusal_blocks();
+    for handed in [StageRegistry::builtin(), said] {
+        let catalog = Controller::served_catalog(handed);
+        let refused = capacity_doc.validate_in(&catalog, &[]).err();
+        assert!(
+            matches!(&refused, Some(SpecError::NotInBuild { path: at, .. }) if at == capacity_path),
+            "{refused:?}"
+        );
+    }
 }
 
 fn judged(bed: &Bed) -> [u64; 2] {
@@ -95,8 +116,12 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let mut bed = bed(Some(spec), true, (2, 8), []);
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
-    let (store, published) = (Arc::clone(&bed.store), bed.reads.loads.clone());
-    task.spawn(frame_loads::tell_engine(store, published, stopped));
+    let (store, objects, published) = (
+        Arc::clone(&bed.store),
+        Arc::clone(&bed.reads.objects),
+        bed.reads.loads.clone(),
+    );
+    task.spawn(frame_loads::tell_engine(store, objects, published, stopped));
 
     let answer = bed.ask(frame(1, 101)).await;
     assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");

@@ -1195,14 +1195,15 @@ impl BasicWorker {
     }
 
     #[inline]
-    fn breaker_state(&self, rt: &WorkerRuntime) -> CircuitState {
+    fn breaker_state(&self, rt: &Arc<WorkerRuntime>) -> CircuitState {
         let breaker = self.circuit_breaker.load();
         let state = breaker.peek_state();
         if state == CircuitState::Open {
             return self.breaker_state_when_open(rt, breaker);
         }
         drop(breaker);
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
+        {
             self.publish_state_under(rt, false);
         }
         state
@@ -1214,13 +1215,15 @@ impl BasicWorker {
     #[inline(never)]
     fn breaker_state_when_open(
         &self,
-        rt: &WorkerRuntime,
+        rt: &Arc<WorkerRuntime>,
         breaker: Guard<Arc<CircuitBreaker>>,
     ) -> CircuitState {
         let (state, transitioned) = breaker.state_with_transition();
         drop(breaker);
         if transitioned
-            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+            || (state != CircuitState::Open
+                && rt.published_state() & BREAKER_OPEN_BIT != 0
+                && !self.superseded.load(Ordering::Acquire))
         {
             self.publish_state_under(rt, false);
         }
@@ -1230,33 +1233,40 @@ impl BasicWorker {
     // Kept out of line so `routing_state` and `is_available` do not spill registers on the
     // `AVAILABLE_CODE` fast path.
     #[inline(never)]
-    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
+    fn breaker_allows(&self, rt: &Arc<WorkerRuntime>) -> bool {
         self.breaker_state(rt) != CircuitState::Open
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
     /// every fact that moved.
-    fn publish_state_under(&self, rt: &WorkerRuntime, forget_previous: bool) {
-        let _publish = rt.publish_lock();
+    fn publish_state_under(&self, rt: &Arc<WorkerRuntime>, forget_previous: bool) {
+        let notify = {
+            let _publish = rt.publish_lock();
+            self.publish_state_locked(rt, forget_previous)
+        };
+        rt.notify_or_defer_readiness(usize::from(notify));
+    }
+
+    fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
         if self.superseded.load(Ordering::Acquire) {
-            rt.mark_published_stale();
-            return;
+            return rt
+                .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
+                .1;
         }
         if forget_previous {
-            rt.swap_published_state(0);
+            let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
+        let (status, stall) = (rt.status(), rt.stall_reason());
         let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
-        let index = routing_state_series(
-            rt.status(),
-            rt.is_overloaded(),
-            rt.stall_reason(),
-            circuit_open,
-        );
+        let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
-        let previous = rt.swap_published_state(code) & SERIES_MASK;
+        let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
+        let (prev, notify) =
+            rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
+        let previous = prev & SERIES_MASK;
         if previous == series {
-            return;
+            return notify;
         }
         let (state, reason) = ROUTING_STATE_SERIES[index];
         Metrics::set_worker_state(self.url(), state, reason, true);
@@ -1264,6 +1274,7 @@ impl BasicWorker {
             let (state, reason) = ROUTING_STATE_SERIES[left];
             Metrics::set_worker_state(self.url(), state, reason, false);
         }
+        notify
     }
 
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
@@ -1805,7 +1816,8 @@ impl Worker for BasicWorker {
         }
         breaker.clear_failure_streak();
         let rt = self.runtime.load();
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
+        {
             self.publish_state_under(&rt, false);
         }
         false

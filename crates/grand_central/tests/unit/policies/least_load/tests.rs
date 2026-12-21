@@ -1,3 +1,6 @@
+#[cfg(feature = "controller")]
+mod ended;
+
 use super::*;
 use crate::{
     engine::{
