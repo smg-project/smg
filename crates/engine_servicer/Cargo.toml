@@ -31,6 +31,9 @@ futures.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
 prost-types.workspace = true
+# The gRPC listener's TLS: tonic's own is not enabled in this workspace.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rmp-serde.workspace = true
 rustc-hash = "2"
 serde = { workspace = true, features = ["derive"] }
@@ -56,6 +59,9 @@ kv-index.workspace = true
 # The engines' KV-event wire shapes, built in code for the normalizer tests.
 rmpv.workspace = true
 portpicker = "0.1"
+# The TLS listener's tests: a test CA and the gateway's dial settings.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+smg-worker.workspace = true
 tempfile = "3"
 # Paused time for the load-record stream's cadence tests.
 tokio = { workspace = true, features = ["test-util"] }
