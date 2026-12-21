@@ -1000,6 +1000,78 @@ async fn a_transient_http1_health_failure_is_retried_during_discovery_registrati
     assert!(h1_calls.load(Relaxed) >= 3);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url() {
+    use std::sync::atomic::AtomicUsize;
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+    use smg_worker::jobs::WorkerJobs as _;
+
+    let h1_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&h1_calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let url = format!("http://{addr}");
+    let bare = addr.to_string();
+    let routes = Router::new().fallback(move |request: Request| {
+        let calls = Arc::clone(&calls);
+        async move {
+            if request.uri().path() == "/health" && request.version() != Version::HTTP_2 {
+                let seen = calls.fetch_add(1, Relaxed);
+                if seen < 2 {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+            match request.uri().path() {
+                "/health" => StatusCode::OK.into_response(),
+                "/v1/models" => Json(models_of("served")).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let mut engine_task = JoinSet::new();
+    engine_task.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+
+    let timing = StartTiming {
+        timeout_secs: 5,
+        delay_secs: 0,
+        check_interval_secs: 30,
+    };
+    let (store, jobs) = host_stating(
+        true,
+        ENDED_RUN_KEPT,
+        (Config::DEFAULT_WORKER_OVERLOAD, timing),
+    );
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
+    let err = queue
+        .submit_and_wait(found(&bare), Duration::from_secs(120))
+        .await
+        .expect_err("registration must time out before the 60 s third attempt");
+    assert!(
+        err.to_string().contains("Workflow timeout"),
+        "expected workflow timeout error: {err}"
+    );
+    assert!(!queue.job_in_flight(&bare));
+
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert!(
+        jobs.objects.told_row_under(&store, &url).is_none(),
+        "timed-out registration must not publish a worker after returning failure"
+    );
+    assert_eq!(
+        h1_calls.load(Relaxed),
+        2,
+        "cancelled registration must not run a third detection attempt"
+    );
+}
+
 #[tokio::test]
 async fn a_slow_dual_protocol_health_and_read_do_not_share_confirm_engine_reads_timeout() {
     use std::sync::atomic::{AtomicBool, Ordering};

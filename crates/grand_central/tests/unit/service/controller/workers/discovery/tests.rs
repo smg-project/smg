@@ -1493,6 +1493,7 @@ async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_s
         response::IntoResponse,
         Json, Router,
     };
+    use smg_service_discovery::DiscoveryHost;
     use smg_worker::{
         connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
         registry::WorkerRegistry,
@@ -1633,6 +1634,13 @@ async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_s
         Some(DiscoverySettings::new(file.settings(), None, None)?.starting_by(timing));
     let mut controller = Controller::bind(config).await?;
     controller.identity_as_told("gateway")?;
+    let jobs = controller
+        .discovery
+        .as_ref()
+        .expect("configured discovery")
+        .host
+        .jobs()
+        .expect("the queue of the bind");
     let gateway_addr = controller
         .addresses()
         .of(Scope::Gateway)
@@ -1645,6 +1653,15 @@ async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_s
     });
     let follow = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let h2_only_ended = until(SERVED, || {
+            (h2_only_h1_rejects.load(Ordering::Relaxed) >= 1 && !jobs.job_in_flight(&h2_only_bare))
+                .then_some(())
+        })
+        .await;
+        assert!(
+            h2_only_ended.is_some(),
+            "HTTP/2-only bare worker registration did not finish"
+        );
         for (switch, expected_dual) in [(false, Version::HTTP_11), (true, Version::HTTP_2)] {
             let store = Arc::new(MemoryStore::new());
             let registry = Arc::new(WorkerRegistry::<Members>::new());
@@ -1663,9 +1680,7 @@ async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_s
                 let dual = registry.get_by_url(&dual_url)?;
                 let h1 = registry.get_by_url(&h1_url)?;
                 let grpc = registry.get_by_url(&grpc_url)?;
-                let h2_only_checked = h2_only_h1_rejects.load(Ordering::Relaxed) >= 2
-                    || registry.get_by_url(&h2_only_url).is_some();
-                (dual.is_healthy() && h1.is_healthy() && grpc.is_healthy() && h2_only_checked)
+                (dual.is_healthy() && h1.is_healthy() && grpc.is_healthy())
                     .then_some((dual, h1, grpc))
             })
             .await;
@@ -1674,6 +1689,7 @@ async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_s
                 registry.get_by_url(&h2_only_url).is_none(),
                 "HTTP/2-only worker must not be followed, switch {switch}"
             );
+            assert!(h2_only_h1_rejects.load(Ordering::Relaxed) >= 3);
             assert_eq!(grpc.connection_mode(), &ConnectionMode::Grpc);
             assert_eq!(dual.http2(), switch, "bare dual worker, switch {switch}");
             assert!(!h1.http2(), "bare http1-only worker, switch {switch}");

@@ -407,9 +407,22 @@ impl JobHost for Jobs {
                     .await
                     .map_err(|error| format!("the registration did not start: {error:?}"))?;
                 let label = Endpoint::redacted_str(&spec.url);
-                self.registration
-                    .wait_for_completion(run, &label, self.registration_wait())
-                    .await
+                let (eng, wait) = (&self.registration, self.registration_wait());
+                let state = match eng.wait_for_terminal_state(run, &label, wait).await {
+                    Ok(state) => state,
+                    Err(timeout) => match eng.cancel_workflow_if_active(run).await {
+                        Ok(true) => {
+                            let ended = eng.wait_for_terminal_state(run, &label, wait).await;
+                            return Err(match ended {
+                                Ok(_) => timeout,
+                                Err(err) => format!("{timeout}; cancelled run did not end: {err}"),
+                            });
+                        }
+                        Ok(false) => eng.wait_for_terminal_state(run, &label, wait).await?,
+                        Err(_) => return Err(timeout),
+                    },
+                };
+                wfaas::completion_outcome(&state, &label)
             }
             WorkerJob::Remove {
                 url,
