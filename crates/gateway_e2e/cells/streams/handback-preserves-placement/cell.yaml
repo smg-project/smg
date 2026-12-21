@@ -34,6 +34,7 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 1
+  - mark: start
   - send:
       as: behind
       open: true
@@ -103,7 +104,12 @@ expect:
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 45, max: 60 }
+        retry-after: { min: 60, max: 60, less_seconds_since: start }
+  - answers:
+      of: second
+      status: 429
+      headers:
+        retry-after: { min: 1 }
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: held }

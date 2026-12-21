@@ -66,6 +66,7 @@ script:
   # Kill `dead` before sending `behind`: with default 60 s health probes it
   # stays healthy with its last load report (1, 0) so attempt 0 fails before headers.
   - kill: dead
+  - mark: start
   - send:
       as: behind
       open: true
@@ -79,9 +80,10 @@ script:
         is: 1
   # Join a second model so the streamed path hands `behind` back once woken.
   - join: other
-  # Drop `live`'s running count to 0 while keeping waiting=8: fleet running
-  # drops to 0/2 so `behind` wakes on `dead`, hands back on model_ambiguous,
-  # fails before headers on `dead`, and retries onto `live` without re-charging.
+  # Drop `live`'s running count to 0 while keeping waiting=8: `dead` keeps its
+  # last running count of 1, so fleet running drops to 1/2, `behind` wakes on
+  # `dead`, hands back on model_ambiguous, fails before headers on `dead`, and
+  # retries onto `live` without re-charging.
   - state_load: { worker: live, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
   - until:
       metric:
@@ -100,19 +102,37 @@ script:
         is: 1
   - until:
       metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 2
+  # Three dispatches to mock-model (`prime`, `behind` attempt 0 on `dead`,
+  # retry on `live`), at least one on `live`, and none on `other`.
+  - until:
+      metric:
         name: smg_worker_requests_total
         labels: { worker: "${live}" }
         min: 1
   - until:
       metric:
-        name: smg_http_responses_total
-        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
-        is: 2
+        name: smg_worker_requests_total
+        labels: { model: mock-model }
+        is: 3
+  - until:
+      metric:
+        name: smg_worker_requests_total
+        labels: { worker: "${other}" }
+        is: 0
   - until:
       metric:
         name: smg_policy_admission_held
         labels: { admission: gate }
         is: 0
+  # `dead` retains load.running=1; returning to 1/2 proves no dispatch credit leaked.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
   # Three selections total: `prime`, `behind` attempt 0 (`dead`), retry (`live`).
   - until:
       metric:
@@ -139,7 +159,12 @@ expect:
       status: 429
       code: policy_rate_limit_exceeded
       headers:
-        retry-after: { min: 45, max: 60 }
+        retry-after: { min: 60, max: 60, less_seconds_since: start }
+  - answers:
+      of: second
+      status: 429
+      headers:
+        retry-after: { min: 1 }
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: held }
