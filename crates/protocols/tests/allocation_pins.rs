@@ -370,7 +370,7 @@ fn reading_a_chat_request_with_message_extensions_through_the_entry_check() {
 fn reading_a_chat_request_with_a_tool_through_the_entry_check() {
     entry_check_allocations::<ChatCompletionRequest>(
         "chat-tools",
-        36,
+        34,
         r#"{"model":"m","messages":[{"role":"user","content":"What is the weather like in Boston today?"}],"tools":[{"type":"function","function":{"name":"get_current_weather","description":"Get the current weather in a given location","parameters":{"type":"object","properties":{"location":{"type":"string","description":"The city and state, e.g. San Francisco, CA"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["location"]}}}],"tool_choice":"auto"}"#,
     )
     .expect("the body is accepted");
@@ -636,7 +636,7 @@ fn reading_structured_requests_through_the_entry_check() {
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 30);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 116);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 98);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
@@ -654,8 +654,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 130),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 152),
+        ("responses-parts-all-variants", LEADING_TYPE, 112),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 122),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");
@@ -719,10 +719,18 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         validated::ValidatedJson,
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ExpectShape {
+        Refusal,
+        Message,
+        SimpleSlice,
+    }
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime of one thread");
-    let run = |family: &str, body: Bytes, expect_ok: bool| -> (usize, usize) {
+    let run = |family: &str, body: Bytes, expected: ExpectShape| -> (usize, usize) {
+        let expect_ok = expected != ExpectShape::Refusal;
         let posted = || {
             Request::builder()
                 .method("POST")
@@ -743,22 +751,23 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         let (outcome, calls, bytes) = calls_and_bytes_during(|| read(request));
         match outcome {
             Ok(ValidatedJson(req)) => {
-                assert!(expect_ok, "{family} should refuse");
                 let ResponseInput::Items(items) = &req.input else {
                     panic!("expected ResponseInput::Items");
                 };
-                assert!(
-                    matches!(
+                match expected {
+                    ExpectShape::Message => assert!(matches!(
                         items.as_slice(),
                         [ResponseInputOutputItem::Message { content, .. }] if content.len() == 128
-                    ) || matches!(
+                    )),
+                    ExpectShape::SimpleSlice => assert!(matches!(
                         items.as_slice(),
                         [ResponseInputOutputItem::SimpleInputMessage {
                             content: openai_protocol::responses::StringOrContentParts::Array(parts),
                             ..
                         }] if parts.len() == 128 && parts.capacity() == 128
-                    )
-                );
+                    )),
+                    ExpectShape::Refusal => panic!("{family} should refuse"),
+                }
             }
             Err(resp) => {
                 assert!(!expect_ok, "{family} should accept");
@@ -791,11 +800,19 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"unknown_part","text":"hi"}},{refusal_tail}]}}]}}"#
     ));
 
-    let (seq_calls, seq_bytes) = run("responses-parts-seq-128", seq_body, true);
-    let (slice_calls, slice_bytes) = run("responses-parts-slice-128", slice_body, true);
-    let (refusal_calls, refusal_bytes) = run("responses-parts-refusal-128", refusal_body, false);
+    let (seq_calls, seq_bytes) = run("responses-parts-seq-128", seq_body, ExpectShape::Message);
+    let (slice_calls, slice_bytes) = run(
+        "responses-parts-slice-128",
+        slice_body,
+        ExpectShape::SimpleSlice,
+    );
+    let (refusal_calls, refusal_bytes) = run(
+        "responses-parts-refusal-128",
+        refusal_body,
+        ExpectShape::Refusal,
+    );
     assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 532);
-    assert_entry_check_pin("responses-parts-slice-128", slice_calls, slice_bytes, 912);
+    assert_entry_check_pin("responses-parts-slice-128", slice_calls, slice_bytes, 784);
     assert_entry_check_pin(
         "responses-parts-refusal-128",
         refusal_calls,
@@ -810,8 +827,16 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
     let second_bad = Bytes::from(format!(
         r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"input_text","text":"ok"}}{zeros}]}}]}}"#
     ));
-    let (_, first_bad_bytes) = run("responses-parts-first-refusal-100k", first_bad, false);
-    let (_, second_bad_bytes) = run("responses-parts-second-refusal-100k", second_bad, false);
+    let (_, first_bad_bytes) = run(
+        "responses-parts-first-refusal-100k",
+        first_bad,
+        ExpectShape::Refusal,
+    );
+    let (_, second_bad_bytes) = run(
+        "responses-parts-second-refusal-100k",
+        second_bad,
+        ExpectShape::Refusal,
+    );
     let extra = second_bad_bytes.saturating_sub(first_bad_bytes);
     assert!(
         extra <= 1024 * 1024 + 4096,

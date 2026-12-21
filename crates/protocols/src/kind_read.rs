@@ -263,13 +263,17 @@ impl<'de, T: ByKind + Deserialize<'de>, S: Sink<T>> Visitor<'de> for Item<'_, 'd
         let kind = seq
             .next_element_seed(TagSeed::<T::Kind>(PhantomData))?
             .ok_or_else(|| de::Error::missing_field(T::KEY))?;
+        let mut slot = FirstSlot(None);
         T::push_of_kind(
             kind,
             Strict(SeqAccessDeserializer::new(&mut seq)),
-            self.items,
+            &mut slot,
         )?;
         if seq.next_element_seed(Checked)?.is_some() {
             return Err(other_kind());
+        }
+        if let Some(item) = slot.0 {
+            self.items.push(item);
         }
         Ok(())
     }
@@ -612,7 +616,7 @@ impl<'de, E: de::Error> IntoDeserializer<'de, E> for Held<'de> {
 }
 
 fn other_kind<E: de::Error>() -> E {
-    E::custom("a value of another kind")
+    E::custom("a value of a different kind")
 }
 
 macro_rules! kinds {
@@ -2278,5 +2282,28 @@ mod tests {
             "closure must reach its planned panic so the inner assertion held"
         );
         assert!(!super::DIRECT.get());
+    }
+
+    #[test]
+    fn rejected_sequence_item_with_trailing_elements_does_not_grow_output_vec() {
+        use std::marker::PhantomData;
+
+        use serde::de::DeserializeSeed;
+
+        use crate::chat::ChatMessage;
+
+        let mut items: Vec<ChatMessage> = Vec::new();
+        let mut before = None;
+        let mut de = serde_json::Deserializer::from_str(r#"["tool","result","c1","more"]"#);
+        let err = super::Item {
+            items: &mut items,
+            before: &mut before,
+            of: PhantomData,
+        }
+        .deserialize(&mut de)
+        .expect_err("trailing sequence element must be refused");
+        assert!(!err.to_string().is_empty());
+        assert!(items.is_empty());
+        assert_eq!(items.capacity(), 0);
     }
 }
