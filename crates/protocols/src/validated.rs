@@ -857,6 +857,74 @@ fn json_rejection(err: JsonRejection) -> Response {
 }
 
 #[cfg(feature = "axum")]
+type BoxedExtractFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<ValidatedJson<T>, Response>> + Send>>;
+
+#[cfg(feature = "axum")]
+enum ExtractStart<T> {
+    Plain(Body),
+    Cold(BoxedExtractFuture<T>),
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_encoded_request<T>(req: Request) -> ExtractStart<T>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    match gunzipped(req) {
+        Ok(decoded) if has_plain_json_content_type(&decoded) => {
+            ExtractStart::Plain(axum::RequestExt::into_limited_body(decoded))
+        }
+        Ok(decoded) => cold_non_plain_json::<T>(decoded),
+        Err(message) => {
+            let refused = with_accept_encoding_identity(rejection(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "json_parse_error",
+                None,
+                message,
+            ));
+            ExtractStart::Cold(Box::pin(async move { Err(refused) }))
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_non_plain_json<T>(req: Request) -> ExtractStart<T>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    ExtractStart::Cold(Box::pin(async move {
+        json_type_taken(req.headers().get(CONTENT_TYPE).cloned())
+            .await
+            .map_err(json_rejection)?;
+        let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
+            .await
+            .map_err(json_rejection)?;
+        if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+            return read_on_pool(bytes, stock::<T>).await;
+        }
+        stock(bytes)
+    }))
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn cold_read_on_pool<T>(
+    bytes: Bytes,
+    read: fn(Bytes) -> Result<ValidatedJson<T>, Response>,
+) -> BoxedExtractFuture<T>
+where
+    T: Send + 'static,
+{
+    Box::pin(read_on_pool(bytes, read))
+}
+
+#[cfg(feature = "axum")]
 impl<S, T> FromRequest<S> for ValidatedJson<T>
 where
     T: DeserializeOwned + Validate + Normalizable + Send + 'static,
@@ -864,46 +932,30 @@ where
 {
     type Rejection = Response;
 
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "an async fn keeps a by-value argument twice in its state machine (the captured argument and the rebound local); the async move block holds each once"
-    )]
+    // Header checks and `into_limited_body` run before `async move` so `req`
+    // and cold futures stay out of the inline future state machine.
+    #[inline(always)]
     fn from_request(
-        mut req: Request,
+        req: Request,
         _state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
+        let start = if undecodable_content_encoding(&req).is_some() {
+            cold_encoded_request::<T>(req)
+        } else if has_plain_json_content_type(&req) {
+            ExtractStart::Plain(axum::RequestExt::into_limited_body(req))
+        } else {
+            cold_non_plain_json::<T>(req)
+        };
         async move {
-            if undecodable_content_encoding(&req).is_some() {
-                req = gunzipped(req).map_err(|message| {
-                    with_accept_encoding_identity(rejection(
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "json_parse_error",
-                        None,
-                        message,
-                    ))
-                })?;
-            }
-            // Parsed once directly; axum's extractor parses again only on failure, so the rejection
-            // names the failing field's path.
-            if has_plain_json_content_type(&req) {
-                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
-                    .await
-                    .map_err(json_rejection)?;
-                if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
-                    return read_on_pool(bytes, typed::<T>).await;
+            match start {
+                ExtractStart::Plain(body) => {
+                    let bytes = read_body_bytes(body).await.map_err(json_rejection)?;
+                    if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+                        return cold_read_on_pool(bytes, typed::<T>).await;
+                    }
+                    typed(bytes)
                 }
-                typed(bytes)
-            } else {
-                Box::pin(json_type_taken(req.headers().get(CONTENT_TYPE).cloned()))
-                    .await
-                    .map_err(json_rejection)?;
-                let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
-                    .await
-                    .map_err(json_rejection)?;
-                if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
-                    return read_on_pool(bytes, stock::<T>).await;
-                }
-                stock(bytes)
+                ExtractStart::Cold(fut) => fut.await,
             }
         }
     }
@@ -1561,6 +1613,10 @@ mod tests {
             ours < axums,
             "the extractor future holds {ours} bytes, the axum Json future {axums}"
         );
+        assert!(
+            ours <= 184,
+            "ValidatedJson::from_request future grew past 184 bytes: {ours}"
+        );
     }
 
     #[tokio::test]
@@ -2129,6 +2185,25 @@ mod tests {
             Some(StatusCode::BAD_REQUEST)
         );
         assert_eq!(decoded, extract("application/json", invalid).await.err());
+    }
+
+    #[tokio::test]
+    async fn a_gzip_body_under_another_type_answers_as_the_unencoded_body() {
+        let good = br#"{"value":0.5,"name":"x"}"#;
+        for content_type in ["application/vnd.api+json", "text/plain"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", content_type)
+                .header("content-encoding", "gzip")
+                .body(Body::from(gzip(good)))
+                .unwrap_or_default();
+            assert_eq!(
+                extracted(request).await.map(|body| body.name),
+                extract(content_type, good).await.map(|body| body.name),
+                "{content_type}"
+            );
+        }
     }
 
     #[tokio::test]

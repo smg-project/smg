@@ -49,16 +49,48 @@ const V41_MODELS: [&str; 3] = [
     "deepseek-v4.1-flash-1214",
 ];
 
+const DEEPSEEK_MODELS: [&str; 3] = ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"];
+const MIN_MODEL_LEN: usize = 14;
+const MAX_MODEL_LEN: usize = 24;
+
+const fn every_len_in(names: &[&str], min_len: usize, max_len: usize) -> bool {
+    let mut i = 0;
+    while i < names.len() {
+        let len = names[i].len();
+        if len < min_len || len > max_len {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(
+    super::every_name_starts_with(&DEEPSEEK_MODELS, b"d")
+        && super::every_name_starts_with(&V41_MODELS, b"d")
+        && super::every_name_is_valid_segment(&DEEPSEEK_MODELS, super::MIN_VENDOR_SEGMENT_LEN)
+        && super::every_name_is_valid_segment(&V41_MODELS, super::MIN_VENDOR_SEGMENT_LEN)
+        && every_len_in(&DEEPSEEK_MODELS, MIN_MODEL_LEN, MAX_MODEL_LEN)
+        && every_len_in(&V41_MODELS, MIN_MODEL_LEN, MAX_MODEL_LEN)
+);
+
+#[inline]
+pub(super) fn matches_model_bytes(segment: &[u8]) -> bool {
+    if segment.len() < MIN_MODEL_LEN || segment.len() > MAX_MODEL_LEN {
+        return false;
+    }
+    let last = segment[segment.len() - 1] | 0x20;
+    DEEPSEEK_MODELS.iter().chain(&V41_MODELS).any(|model| {
+        let b = model.as_bytes();
+        segment.len() == b.len()
+            && last == (b[b.len() - 1] | 0x20)
+            && super::eq_ascii_ci(segment, b)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn matches_model(segment: &str) -> bool {
-    const NAMES: [&str; 3] = ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"];
-    // A segment reaches this test under the letter `d` only, in
-    // `ProviderProfile::from_model_segments`: a name under another letter
-    // does not build before it has its arm there.
-    const _: () = assert!(
-        super::every_name_starts_with(&NAMES, b"d")
-            && super::every_name_starts_with(&V41_MODELS, b"d")
-    );
-    NAMES
+    DEEPSEEK_MODELS
         .iter()
         .chain(&V41_MODELS)
         .any(|model| segment.eq_ignore_ascii_case(model))
