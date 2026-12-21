@@ -624,33 +624,6 @@ impl EngineShared {
             |key| mirror.get(&key).copied().unwrap_or(unrecorded),
         )
     }
-
-    fn oracle_tokens_for(
-        &self,
-        ids: &[u32],
-        keys: &[u64],
-        keys_block_size: u32,
-        prompt_len: u32,
-    ) -> u32 {
-        if !self.prefix_cache {
-            return 0;
-        }
-        let owned;
-        let keys = if self.block_size == keys_block_size {
-            keys
-        } else {
-            owned = prompt_blocks(ids, self.block_size as usize).0;
-            &owned
-        };
-        let (local, aligned) = self.match_prefix_aligned(keys, None);
-        let best = if aligned {
-            local
-        } else {
-            let best = local + l3_match_prefix(keys, local, self.global_l3);
-            align_hit_blocks(best, self.block_size, self.prefix_hit_step)
-        };
-        (best as u32 * self.block_size).min(prompt_len)
-    }
 }
 
 #[derive(Clone)]
@@ -921,10 +894,17 @@ fn reuse_blocks(
     (cached, reused - cached)
 }
 
+#[cfg(test)]
+thread_local! {
+    static L3_PREFIX_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn l3_match_prefix(keys: &[u64], local: usize, on: bool) -> usize {
     if !on {
         return 0;
     }
+    #[cfg(test)]
+    L3_PREFIX_SCANS.set(L3_PREFIX_SCANS.get() + 1);
     global_l3()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1759,6 +1739,79 @@ async fn deliver(
     }
 }
 
+fn arrival_oracle_tokens(
+    shared: &EngineShared,
+    params: &EngineParams,
+    ids: &[u32],
+    keys: &[u64],
+    prompt_len: u32,
+) -> u32 {
+    if !params.prefix_cache {
+        return 0;
+    }
+    let own_class = (
+        shared.block_size,
+        hit_step_blocks(shared.block_size, shared.prefix_hit_step),
+        shared.global_l3,
+    );
+    let mut best_tokens = 0u32;
+    let mut own_local: Option<usize> = None;
+    let mut other_classes: Vec<((u32, usize, bool), usize)> = Vec::new();
+    let fleet = fleet_shared();
+    for engine in fleet
+        .iter()
+        .map(|e| e.shared.as_ref())
+        .chain(std::iter::once(shared))
+    {
+        if !engine.prefix_cache {
+            continue;
+        }
+        let owned;
+        let engine_keys = if engine.block_size == params.block_size {
+            keys
+        } else {
+            owned = prompt_blocks(ids, engine.block_size as usize).0;
+            &owned
+        };
+        let (local, aligned) = engine.match_prefix_aligned(engine_keys, None);
+        if aligned {
+            best_tokens = best_tokens.max((local as u32 * engine.block_size).min(prompt_len));
+            continue;
+        }
+        let class = (
+            engine.block_size,
+            hit_step_blocks(engine.block_size, engine.prefix_hit_step),
+            engine.global_l3,
+        );
+        if class == own_class {
+            own_local = Some(own_local.map_or(local, |prev| prev.max(local)));
+        } else if let Some((_, max_local)) = other_classes.iter_mut().find(|(c, _)| *c == class) {
+            *max_local = (*max_local).max(local);
+        } else {
+            other_classes.push((class, local));
+        }
+    }
+    let score_class = |(bs, step, l3_on): (u32, usize, bool), max_local: usize| -> u32 {
+        let owned;
+        let class_keys = if bs == params.block_size {
+            keys
+        } else {
+            owned = prompt_blocks(ids, bs as usize).0;
+            &owned
+        };
+        let total = max_local + l3_match_prefix(class_keys, max_local, l3_on);
+        let aligned = (total / step) * step;
+        (aligned as u32 * bs).min(prompt_len)
+    };
+    if let Some(max_local) = own_local {
+        best_tokens = best_tokens.max(score_class(own_class, max_local));
+    }
+    for (class, max_local) in other_classes {
+        best_tokens = best_tokens.max(score_class(class, max_local));
+    }
+    best_tokens
+}
+
 fn handle_msg(
     state: &mut SchedulerState,
     shared: &Arc<EngineShared>,
@@ -1769,21 +1822,13 @@ fn handle_msg(
         EngineMsg::Request(req, key_ids) => {
             let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
             let (keys, rolling_hash) = prompt_blocks(ids, params.block_size as usize);
-            let oracle_tokens = if params.prefix_cache {
-                let prompt_len = req.prompt_token_ids.len() as u32;
-                let fleet_best = fleet_shared()
-                    .iter()
-                    .map(|e| {
-                        e.shared
-                            .oracle_tokens_for(ids, &keys, params.block_size, prompt_len)
-                    })
-                    .max()
-                    .unwrap_or(0);
-                let own_best = shared.oracle_tokens_for(ids, &keys, params.block_size, prompt_len);
-                fleet_best.max(own_best)
-            } else {
-                0
-            };
+            let oracle_tokens = arrival_oracle_tokens(
+                shared,
+                params,
+                ids,
+                &keys,
+                req.prompt_token_ids.len() as u32,
+            );
             if state.is_idle() {
                 shared.note_output();
             }
@@ -5049,6 +5094,26 @@ mod tests {
                 "{id}"
             );
         }
+
+        let mut l3_params = step_params(Some(16));
+        l3_params.global_l3_blocks = 1024;
+        let l3_ids: Vec<u32> = (98_900..98_932).collect();
+        let l3_keys = prompt_blocks(&l3_ids, 4).0;
+        let mut l3_engines = Vec::new();
+        let mut scans = Vec::new();
+        for count in [1usize, 8] {
+            while l3_engines.len() < count {
+                let name = format!("step-l3-oracle-{}", l3_engines.len());
+                l3_engines.push(Engine::spawn_named(l3_params.clone(), name, true));
+            }
+            L3_PREFIX_SCANS.set(0);
+            let _ = arrival_oracle_tokens(&l3_engines[0].shared, &l3_params, &l3_ids, &l3_keys, 32);
+            scans.push(L3_PREFIX_SCANS.get());
+        }
+        assert!(
+            scans[0] >= 1 && scans[0] == scans[1],
+            "L3 scans must not scale with uniform workers: {scans:?}"
+        );
     }
 
     #[test]
