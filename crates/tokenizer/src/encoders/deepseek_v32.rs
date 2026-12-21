@@ -849,7 +849,10 @@ pub(crate) mod tests {
 
         let s_empty_bos =
             assert_spans_match_flatten("empty_bos", &[], ThinkingMode::Chat, default_p, 0);
-        assert_eq!(s_empty_bos.controls(), &[0..BOS_TOKEN.len()]);
+        assert_eq!(
+            s_empty_bos.controls(),
+            std::slice::from_ref(&(0..BOS_TOKEN.len()))
+        );
         let s_empty_nobos =
             assert_spans_match_flatten("empty_nobos", &[], ThinkingMode::Chat, no_bos, 0);
         assert!(s_empty_nobos.text().is_empty() && s_empty_nobos.controls().is_empty());
