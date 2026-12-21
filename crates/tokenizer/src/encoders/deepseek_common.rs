@@ -887,15 +887,15 @@ pub(super) fn push_response_format<S: PromptSink>(prompt: &mut S, response_forma
 /// The tools template and the response format a system or developer turn
 /// carries, each after a blank line, when the turn has them; `render_tools`
 /// is the dialect's tools template.
-pub(super) fn push_tools_and_response_format(
-    prompt: &mut String,
+pub(super) fn push_tools_and_response_format<S: PromptSink>(
+    prompt: &mut S,
     tools: Option<&[&Value]>,
     response_format: Option<&Value>,
     render_tools: fn(&[&Value]) -> String,
 ) {
     if let Some(tools) = tools {
         prompt.push_str("\n\n");
-        prompt.push_str(&render_tools(tools));
+        prompt.push_marked(&render_tools(tools));
     }
     push_response_format(prompt, response_format);
 }
@@ -903,8 +903,8 @@ pub(super) fn push_tools_and_response_format(
 /// A system message: its content (the families' `system_msg_template` is
 /// "{content}"), then the tools and the response format it carries;
 /// `render_tools` is the dialect's tools template.
-pub(super) fn render_system_message(
-    prompt: &mut String,
+pub(super) fn render_system_message<S: PromptSink>(
+    prompt: &mut S,
     turn: &Turn<'_>,
     render_tools: fn(&[&Value]) -> String,
 ) {
