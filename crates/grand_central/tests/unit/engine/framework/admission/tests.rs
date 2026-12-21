@@ -73,10 +73,21 @@ impl Admitted {
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
+        let cut_id = listed.2.map_or(0, |cut| {
+            let h = cut.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &x| {
+                (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+            });
+            if h == 0 {
+                1
+            } else {
+                h
+            }
+        });
+        let list = (listed.0, listed.1, listed.2, cut_id);
         let mut deferred = super::DeferredDrops::default();
         self.staffed_into_pools(
             load_limits,
-            &[Some((pool, listed))],
+            &[Some((pool, list))],
             loads,
             (clock, now),
             &mut deferred,

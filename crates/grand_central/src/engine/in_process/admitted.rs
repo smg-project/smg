@@ -325,7 +325,7 @@ impl<'d> Loaded<'_, 'd> {
             }
             let r = m.records(spec, &self.clock);
             let cut = (labels != 0).then_some(r.carrying(labels));
-            joins[pool] = Some((pool, (&m.workers, r.ids(), cut)));
+            joins[pool] = Some((pool, (&m.workers, r.ids(), cut, labels)));
         }
         if joins.iter().any(Option::is_some) {
             let load_limits = admitted.load_limits(admission, place.0)?;
@@ -752,57 +752,26 @@ fn limited_at(
     limited(no_room, facts.seed, own.document.spec.generation())
 }
 
-#[cold]
-#[inline(never)]
-pub(super) fn pair_unleased(
-    own: Loaded<'_, '_>,
-    facts: &RequestFacts<'_>,
-    (lists, encoders): (&PairLists<'_>, Option<LentList<'_>>),
-    wires: WireModes,
-    asker: Option<&Asker>,
-    loads: Option<&Arc<LoadSnapshot>>,
-    now: Instant,
-) -> Option<Decision> {
-    let sides = pair_sides(own, lists, wires)?;
-    let road = ((&sides[..], encoders), FIRST | DECODES);
-    unleased(own, facts, road, (None, false), asker, loads, now)
-}
-
-#[cold]
-#[inline(never)]
+#[inline(always)]
 #[expect(
     clippy::result_large_err,
-    reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
+    reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
 )]
-pub(super) fn pair_unleased_keeping(
+pub(super) fn charge_unleased(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    (lists, encoders): (&PairLists<'_>, Option<LentList<'_>>),
-    wires: WireModes,
-    asker: &Asker,
-    loads: Option<&Arc<LoadSnapshot>>,
+    holds: bool,
+    asker: Option<&Asker>,
     now: Instant,
-) -> Result<Charged, Decision> {
-    let Some(sides) = pair_sides(own, lists, wires) else {
-        return Ok(Charged::NONE);
-    };
-    let stated = asker.body_tokens;
-    let word = charge_keeping(own, facts, stated, FIRST | DECODES, None, Some(asker), now)?;
-    let road = ((&sides[..], encoders), FIRST | DECODES);
-    let load_limits = judge(own, facts, road, None, loads, now);
-    if let Some(load_limits) = load_limits.filter(|load_limits| !load_limits.hold().enforce) {
-        drop(hold::step(
-            own,
-            load_limits,
-            facts,
-            FIRST | DECODES,
-            None,
-            None,
-            now,
-            true,
-        ));
+) -> Result<Option<Charged>, Decision> {
+    if let Some(a) = asker.filter(|_| holds && own.document.settles) {
+        let on = FIRST | DECODES;
+        return charge_keeping(own, facts, a.body_tokens, on, None, Some(a), now).map(Some);
     }
-    Ok(word)
+    match charged_first(own, facts, None, asker, now) {
+        Some(refused) => Err(refused),
+        None => Ok(None),
+    }
 }
 
 #[inline(always)]

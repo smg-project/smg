@@ -1,11 +1,16 @@
 use std::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        mpsc,
+    },
+    thread,
     time::Duration,
 };
 
 use smg_worker::{
     identity::basic::RequestCompletionSink,
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    worker::NamedValue,
 };
 
 use super::*;
@@ -1014,10 +1019,12 @@ fn sized_epd_rate_limit_refusal_skips_worker_registration() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-#[allow(clippy::absolute_paths)]
 async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
     let load_limits = json!({
-        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "prefill": [{
+            "limit": 1,
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }],
+        }],
         "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
@@ -1035,12 +1042,30 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
     let engine = hosted(&two_model_epd(mk_adm(), mk_adm()));
     let classes = PartnerClasses::number(1, [&[0_u32][..]]);
 
-    let pa = make_worker("http://conc-pa:8000", WorkerType::Prefill);
+    let pa_url = "http://conc-pa:8000";
+    let pa = make_worker(pa_url, WorkerType::Prefill);
     let da = make_worker("http://conc-da:8000", WorkerType::Decode);
     let ea = make_worker("http://conc-ea:8000", WorkerType::Regular);
     let pb = make_worker("http://conc-pb:8000", WorkerType::Prefill);
     let db = make_worker("http://conc-db:8000", WorkerType::Decode);
     let eb = make_worker("http://conc-eb:8000", WorkerType::Regular);
+
+    let snap = LoadSnapshot::from_loads_for_test(vec![
+        (pa_url.to_owned(), one_rank_load_reqs_only(5, 0.0, 0.0)),
+        (
+            "http://conc-ea:8000".to_owned(),
+            one_rank_load_reqs_only(0, 0.0, 0.0),
+        ),
+        (
+            "http://conc-pb:8000".to_owned(),
+            one_rank_load_reqs_only(0, 0.0, 0.0),
+        ),
+        (
+            "http://conc-eb:8000".to_owned(),
+            one_rank_load_reqs_only(0, 0.0, 0.0),
+        ),
+    ]);
+    engine.admitted_loads(&snap, Instant::now());
 
     let pa1 = PublishedList::new(Arc::from([Arc::clone(&pa)]));
     let da_empty = PublishedList::new(Arc::from([]));
@@ -1056,21 +1081,21 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
         None,
         WorkerLists::Encode(epd_lists(&pa1, &da_empty, &ea1, &classes)),
     ));
-    let _pa_lease = engine
+    let _pa_init = engine
         .place(&request(
-            -100,
+            0,
             0,
             None,
             WorkerLists::Encode(epd_lists(&pa1, &da_pop1, &ea1, &classes)),
         ))
-        .expect("fills model-a prefill");
+        .expect("registers model-a populated decode");
     let Err(Unplaced::Held(ticket_a)) = engine.place(&request(
         -100,
         0,
         None,
         WorkerLists::Encode(epd_lists(&pa1, &da_pop1, &ea1, &classes)),
     )) else {
-        panic!("model-a ticket must wait while prefill is full");
+        panic!("model-a ticket must wait while prefill is overloaded");
     };
     let turn_a = engine.turn(ticket_a);
     tokio::pin!(turn_a);
@@ -1090,7 +1115,7 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
         })
         .expect("registers model-b");
 
-    let pa2 = PublishedList::new(Arc::from([Arc::clone(&pa)]));
+    let pa2 = PublishedList::new(Arc::from([make_worker(pa_url, WorkerType::Prefill)]));
     let da_pop2 = PublishedList::new(Arc::from([make_worker(
         "http://conc-da:8000",
         WorkerType::Decode,
@@ -1110,15 +1135,14 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
         })
         .expect("caches model-b decode and encoder lists");
 
-    let b_pb2 = PublishedList::new(Arc::from([Arc::clone(&pb)]));
+    let (tx_a_between, rx_a_between) = mpsc::channel();
+    let (tx_b_entering, rx_b_entering) = mpsc::channel();
+    let (tx_b_done, rx_b_done) = mpsc::channel();
 
-    let (tx_a_in_batch, rx_a_in_batch) = std::sync::mpsc::channel();
-    let (tx_b_probed, rx_b_probed) = std::sync::mpsc::channel();
-
-    let b_thread = std::thread::spawn(move || {
-        rx_a_in_batch
+    let b_thread = thread::spawn(move || {
+        rx_a_between
             .recv_timeout(Duration::from_secs(1))
-            .expect("A should enter batch");
+            .expect("A should pause between pool 0 and pool 1");
         assert!(
             engine
                 .document
@@ -1126,36 +1150,42 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
                 .spec
                 .engine()
                 .admitted()
-                .unwrap()
+                .expect("admitted")
                 .is_locked(),
-            "A must be holding kept"
+            "A must still hold kept between pool 0 and pool 1"
         );
-        tx_b_probed.send(()).unwrap();
-
         let classes_b = PartnerClasses::number(1, [&[0_u32, 1][..]]);
         let req_b = PlaceRequest {
             priority: 0,
             ..PlaceRequest::of(
                 "model-b",
-                WorkerLists::Encode(epd_lists(&b_pb2, &db1_b, &eb1_b, &classes_b)),
+                WorkerLists::Encode(epd_lists(&pb2, &db1_b, &eb1_b, &classes_b)),
             )
         };
+        tx_b_entering.send(()).expect("signal A before parking");
         let placed = engine.place(&req_b);
+        let _ = tx_b_done.send(());
         assert!(
             placed.is_ok(),
             "concurrent model-b join must succeed: {placed:?}"
         );
-        assert!(pool_asked(engine, &b_pb2, 0));
+        assert!(pool_asked(engine, &pb2, 0));
     });
 
     drop(da_pop1);
-    admission::on_rebind(move |worker| {
-        if worker.url() == "http://conc-da:8000" {
-            tx_a_in_batch.send(()).unwrap();
-            rx_b_probed
-                .recv_timeout(Duration::from_secs(1))
-                .expect("B should probe and resume");
-        }
+    admission::on_between_pools(move |pool| {
+        assert_eq!(pool, 0, "hook must fire right after pool 0 joins");
+        tx_a_between.send(()).expect("wake B between pool 0 and 1");
+        rx_b_entering
+            .recv_timeout(Duration::from_secs(1))
+            .expect("B should probe and enter place");
+        assert!(
+            matches!(
+                rx_b_done.recv_timeout(Duration::from_millis(20)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "B must remain blocked on kept until A finishes pool 1"
+        );
     });
 
     let placed_a = engine.place(&request(
@@ -1164,7 +1194,7 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
         None,
         WorkerLists::Encode(epd_lists(&pa2, &da_pop2, &ea2, &classes)),
     ));
-    admission::on_rebind(|_| {});
+    admission::on_between_pools(|_| {});
     b_thread.join().expect("model-b thread finished");
     assert!(
         placed_a.is_ok(),
@@ -1564,5 +1594,520 @@ fn text_only_and_masked_epd_without_encoder_limit_do_not_initialize_encoder_list
     assert!(
         !list_kept(engine, &eb_list3),
         "rate-limited masked EPD must not initialize fresh encoder list"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn panic_in_later_pool_rebind_contains_retired_prefill_drop_panic_without_abort() {
+    let load_limits = json!({
+        "prefill": [{
+            "limit": 4,
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }],
+        }],
+        "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
+    let engine = hosted(&holding(epd_stock(), 1, load_limits, 8));
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let p_url = "http://unwind-drop-p0:8000";
+    let d_url = "http://unwind-drop-d0:8000";
+    let e_url = "http://unwind-drop-e0:8000";
+    let p1_w = make_worker(p_url, WorkerType::Prefill);
+    let d1_w = make_worker(d_url, WorkerType::Decode);
+    let e_w = make_worker(e_url, WorkerType::Regular);
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let fired = Arc::new(AtomicBool::new(false));
+    p1_w.set_completion_sink(Some(Arc::new(DropsLoudly {
+        armed: Arc::clone(&armed),
+        fired: Arc::clone(&fired),
+    })));
+
+    let snap = |prefill_queued: i32| {
+        LoadSnapshot::from_loads_for_test(vec![
+            (
+                p_url.to_owned(),
+                one_rank_load_reqs_only(prefill_queued, 0.0, 0.0),
+            ),
+            (e_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+        ])
+    };
+    engine.admitted_loads(&snap(9), Instant::now());
+
+    let p1 = PublishedList::new(Arc::from([Arc::clone(&p1_w)]));
+    let d1 = PublishedList::new(Arc::from([Arc::clone(&d1_w)]));
+    let e1 = PublishedList::new(Arc::from([Arc::clone(&e_w)]));
+    let init = engine
+        .place(&request(
+            0,
+            0,
+            None,
+            WorkerLists::Encode(epd_lists(&p1, &d1, &e1, &classes)),
+        ))
+        .expect("registers initial lists");
+    let Err(Unplaced::Held(ticket)) = engine.place(&request(
+        -100,
+        0,
+        None,
+        WorkerLists::Encode(epd_lists(&p1, &d1, &e1, &classes)),
+    )) else {
+        panic!("ticket must wait while prefill is overloaded");
+    };
+    let turn = engine.turn(ticket);
+    tokio::pin!(turn);
+    tokio::select! {
+        biased;
+        turn = &mut turn => panic!("ticket turned before overload cleared: {turn:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+
+    drop(init);
+    drop(p1);
+    drop(p1_w);
+    armed.store(true, SeqCst);
+
+    let p2 = PublishedList::new(Arc::from([make_worker(p_url, WorkerType::Prefill)]));
+    let d2 = PublishedList::new(Arc::from([make_worker(d_url, WorkerType::Decode)]));
+    let e2 = PublishedList::new(Arc::from([Arc::clone(&e_w)]));
+    let asks = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&p2, &d2, &e2, &classes),
+        loads: Some(snap(0)),
+    };
+    arm_rebind_panic_on(d_url.to_owned());
+    let mut placed = EncodePlaced::new();
+    let res = engine.decide_encode_at(&asks, EncodeItems::default(), &mut placed, Instant::now);
+    admission::on_rebind(|_| {});
+    armed.store(false, SeqCst);
+
+    assert!(
+        matches!(res, Err(DecisionRefused::Faulted)),
+        "decode rebind panic must surface as Faulted without abort: {res:?}"
+    );
+    assert!(
+        fired.load(SeqCst),
+        "retired prefill worker destructor must have run during unwind"
+    );
+    tokio::select! {
+        biased;
+        turn = &mut turn => assert_eq!(turn, Turn::Now),
+        () = tokio::task::yield_now() => {
+            panic!("pool 0 reopen wake was lost when pool 1 panicked with loud retired prefill drop");
+        }
+    }
+}
+
+fn arm_restate_panic(armed: &Arc<AtomicBool>) {
+    fn rearm(armed: Arc<AtomicBool>) {
+        admission::at_the_put_out_look(move || {
+            let should_panic = armed.load(SeqCst);
+            rearm(armed);
+            assert!(!should_panic, "simulated replacement restate panic");
+        });
+    }
+    rearm(Arc::clone(armed));
+}
+
+#[test]
+fn rebind_restate_panic_does_not_zero_shared_valid_through_for_healthy_model() {
+    let mk_adm = |extra_prefill_metric: Option<&str>| {
+        let mut metrics = vec![json!({ "name": "sent.requests" })];
+        if let Some(name) = extra_prefill_metric {
+            metrics.push(json!({ "name": name }));
+        }
+        serde_json::from_value::<Admission>(json!({
+            "load_limits": {
+                "prefill": [{ "limit": 100, "metrics": metrics }],
+                "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+                "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission")
+    };
+
+    // Case A: no finite signal expiry (prev_through == u64::MAX).
+    let engine_a = hosted(&two_model_epd(mk_adm(None), mk_adm(None)));
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let pa = make_worker("http://vt-a-p0:8000", WorkerType::Prefill);
+    let da_url = "http://vt-a-d0:8000";
+    let da1 = make_worker(da_url, WorkerType::Decode);
+    let ea = make_worker("http://vt-a-e0:8000", WorkerType::Regular);
+    let pb = make_worker("http://vt-b-p0:8000", WorkerType::Prefill);
+    let db = make_worker("http://vt-b-d0:8000", WorkerType::Decode);
+    let eb = make_worker("http://vt-b-e0:8000", WorkerType::Regular);
+
+    let pa_l = PublishedList::new(Arc::from([Arc::clone(&pa)]));
+    let da_l1 = PublishedList::new(Arc::from([Arc::clone(&da1)]));
+    let ea_l = PublishedList::new(Arc::from([Arc::clone(&ea)]));
+    let pb_l = PublishedList::new(Arc::from([Arc::clone(&pb)]));
+    let db_l = PublishedList::new(Arc::from([Arc::clone(&db)]));
+    let eb_l = PublishedList::new(Arc::from([Arc::clone(&eb)]));
+
+    let _ = engine_a
+        .place(&request(
+            0,
+            0,
+            None,
+            WorkerLists::Encode(epd_lists(&pa_l, &da_l1, &ea_l, &classes)),
+        ))
+        .expect("registers model-a");
+    let _ = engine_a
+        .place(&PlaceRequest {
+            priority: 0,
+            ..PlaceRequest::of(
+                "model-b",
+                WorkerLists::Encode(epd_lists(&pb_l, &db_l, &eb_l, &classes)),
+            )
+        })
+        .expect("registers model-b");
+
+    let da_l2 = PublishedList::new(Arc::from([make_worker(da_url, WorkerType::Decode)]));
+    let panic_on_restate = Arc::new(AtomicBool::new(true));
+    arm_restate_panic(&panic_on_restate);
+    let mut placed = EncodePlaced::new();
+    let asks_a = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&pa_l, &da_l2, &ea_l, &classes),
+        loads: None,
+    };
+    let fault =
+        engine_a.decide_encode_at(&asks_a, EncodeItems::default(), &mut placed, Instant::now);
+    assert!(
+        matches!(fault, Err(DecisionRefused::Faulted)),
+        "replacement join restate panic must surface as Faulted: {fault:?}"
+    );
+
+    let asks_b = EncodeAsks {
+        model: "model-b",
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&pb_l, &db_l, &eb_l, &classes),
+        loads: None,
+    };
+    let healthy =
+        engine_a.decide_encode_at(&asks_b, EncodeItems::default(), &mut placed, Instant::now);
+    panic_on_restate.store(false, SeqCst);
+    admission::at_the_put_out_look(|| {});
+    assert!(
+        matches!(healthy, Ok((ref out, _)) if matches!(out.decision, Decision::Pick(_))),
+        "cached request on unrelated healthy model must not fault after replacement panic: {healthy:?}"
+    );
+
+    // Case B: model-b has a finite signal expiry; replacement panic preserves it (neither 0 nor MAX).
+    let mut spec_b = two_model_epd(mk_adm(None), mk_adm(Some("signal.held")));
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 2_000 }))
+        .expect("valid signal spec");
+    spec_b.signals.insert("held".to_owned(), signal);
+    let engine_b = hosted(&spec_b);
+
+    let pa_b = make_worker("http://vtf-a-p0:8000", WorkerType::Prefill);
+    let da_b_url = "http://vtf-a-d0:8000";
+    let da_b1 = make_worker(da_b_url, WorkerType::Decode);
+    let ea_b = make_worker("http://vtf-a-e0:8000", WorkerType::Regular);
+    let pb_b_url = "http://vtf-b-p0:8000";
+    let pb_b = make_worker(pb_b_url, WorkerType::Prefill);
+    let db_b = make_worker("http://vtf-b-d0:8000", WorkerType::Decode);
+    let eb_b = make_worker("http://vtf-b-e0:8000", WorkerType::Regular);
+
+    let t0 = Instant::now();
+    let mut report_pb = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report_pb.sampled_at = Some(t0);
+    report_pb.loads[0].values = vec![NamedValue {
+        name: "held".into(),
+        unit: "tokens".into(),
+        value: 1.0,
+        age_ms: None,
+    }];
+    let snap_b = LoadSnapshot::from_loads_for_test(vec![
+        (pb_b_url.to_owned(), report_pb),
+        (
+            "http://vtf-b-e0:8000".to_owned(),
+            one_rank_load_reqs_only(0, 0.0, 0.0),
+        ),
+    ]);
+
+    let pa_bl = PublishedList::new(Arc::from([Arc::clone(&pa_b)]));
+    let da_bl1 = PublishedList::new(Arc::from([Arc::clone(&da_b1)]));
+    let ea_bl = PublishedList::new(Arc::from([Arc::clone(&ea_b)]));
+    let pb_bl = PublishedList::new(Arc::from([Arc::clone(&pb_b)]));
+    let db_bl = PublishedList::new(Arc::from([Arc::clone(&db_b)]));
+    let eb_bl = PublishedList::new(Arc::from([Arc::clone(&eb_b)]));
+
+    let asks_bb = EncodeAsks {
+        model: "model-b",
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&pb_bl, &db_bl, &eb_bl, &classes),
+        loads: Some(snap_b),
+    };
+    let _ = engine_b
+        .decide_encode_at(&asks_bb, EncodeItems::default(), &mut placed, || t0)
+        .expect("registers model-b with finite expiry");
+    let asks_ba1 = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&pa_bl, &da_bl1, &ea_bl, &classes),
+        loads: None,
+    };
+    let _ = engine_b
+        .decide_encode_at(&asks_ba1, EncodeItems::default(), &mut placed, || t0)
+        .expect("registers model-a");
+
+    let da_bl2 = PublishedList::new(Arc::from([make_worker(da_b_url, WorkerType::Decode)]));
+    let asks_ba2 = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&pa_bl, &da_bl2, &ea_bl, &classes),
+        loads: None,
+    };
+    let panic_b = Arc::new(AtomicBool::new(true));
+    arm_restate_panic(&panic_b);
+    let fault_b = engine_b.decide_encode_at(&asks_ba2, EncodeItems::default(), &mut placed, || {
+        t0 + Duration::from_millis(100)
+    });
+    assert!(matches!(fault_b, Err(DecisionRefused::Faulted)));
+
+    let asks_bb_cached = EncodeAsks {
+        model: "model-b",
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&pb_bl, &db_bl, &eb_bl, &classes),
+        loads: None,
+    };
+    let before_expiry =
+        engine_b.decide_encode_at(&asks_bb_cached, EncodeItems::default(), &mut placed, || {
+            t0 + Duration::from_millis(500)
+        });
+    panic_b.store(false, SeqCst);
+    admission::at_the_put_out_look(|| {});
+    assert!(
+        matches!(before_expiry, Ok((ref out, _)) if matches!(out.decision, Decision::Pick(_))),
+        "cached request before real expiry must not fault: {before_expiry:?}"
+    );
+
+    let refreshed = Arc::new(AtomicUsize::new(0));
+    let refreshed_cb = Arc::clone(&refreshed);
+    admission::at_the_put_out_look(move || {
+        refreshed_cb.fetch_add(1, SeqCst);
+    });
+    let after_expiry =
+        engine_b.decide_encode_at(&asks_bb_cached, EncodeItems::default(), &mut placed, || {
+            t0 + Duration::from_secs(3)
+        });
+    admission::at_the_put_out_look(|| {});
+    assert!(matches!(after_expiry, Ok((ref out, _)) if matches!(out.decision, Decision::Pick(_))));
+    assert!(
+        refreshed.load(SeqCst) > 0,
+        "preserved real expiry must still trigger refresh once elapsed"
+    );
+}
+
+#[test]
+fn keyless_controller_rate_limit_refusal_skips_encoder_registration() {
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "cache_aware", "round_robin").expect("epd presets");
+    let written = json!({
+        "load_limits": {
+            "prefill": [{ "limit": 8192, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+            "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+            "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+        },
+        "rate_limits": [{ "by": "admission", "tokens_per_minute": 100, "mode": "enforce" }],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("admission");
+    document.generation = 1;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+
+    let engine = hosted(&document);
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let p = make_worker("http://ctrl-rl-p0:8000", WorkerType::Prefill);
+    let d = make_worker("http://ctrl-rl-d0:8000", WorkerType::Decode);
+    let e = make_worker("http://ctrl-rl-e0:8000", WorkerType::Regular);
+
+    let p1 = PublishedList::new(Arc::from([Arc::clone(&p)]));
+    let d1 = PublishedList::new(Arc::from([Arc::clone(&d)]));
+    let e1 = PublishedList::new(Arc::from([Arc::clone(&e)]));
+    let asks1 = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 200,
+        lists: epd_lists(&p1, &d1, &e1, &classes),
+        loads: None,
+    };
+    let asker_over = Asker {
+        ticket: None,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        body_tokens: 200,
+    };
+    let mut placed = EncodePlaced::new();
+    let refused = engine
+        .loaded()
+        .decide_encode_without_lease(
+            &asks1,
+            EncodeItems::default(),
+            &mut placed,
+            Some(&asker_over),
+            Instant::now(),
+            None,
+        )
+        .expect("decision");
+    assert!(
+        matches!(refused, Decision::Shed(s) if s.emptied_by == ADMISSION_LIMIT),
+        "over-budget keyless controller encode request must shed ADMISSION_LIMIT: {refused:?}"
+    );
+    assert!(
+        !list_kept(engine, &e1) && !pool_asked(engine, &p1, 0) && !pool_asked(engine, &d1, 1),
+        "token-rate refusal must not register encoders or pair pools before refusing"
+    );
+
+    let p2 = PublishedList::new(Arc::from([Arc::clone(&p)]));
+    let d2 = PublishedList::new(Arc::from([Arc::clone(&d)]));
+    let e2 = PublishedList::new(Arc::from([Arc::clone(&e)]));
+    let asks2 = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 200,
+        lists: epd_lists(&p2, &d2, &e2, &classes),
+        loads: None,
+    };
+    let (refused_pair, _) = engine
+        .loaded()
+        .decide_without_lease_beside(&asks2, Some(&asker_over), Instant::now(), None)
+        .expect("decision");
+    assert!(
+        matches!(refused_pair, Decision::Shed(s) if s.emptied_by == ADMISSION_LIMIT),
+        "over-budget controller pair/text-only EPD request must shed ADMISSION_LIMIT: {refused_pair:?}"
+    );
+    assert!(
+        !list_kept(engine, &e2) && !pool_asked(engine, &p2, 0) && !pool_asked(engine, &d2, 1),
+        "token-rate refusal on decide_without_lease_beside must not register encoders or pair pools"
+    );
+
+    // Budget is 100 tpm; 80 tokens must succeed (a double-charge of 160 would refuse).
+    let asker_fit = Asker {
+        body_tokens: 80,
+        ..asker_over
+    };
+    let asks_fit = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 80,
+        lists: epd_lists(&p1, &d1, &e1, &classes),
+        loads: None,
+    };
+    let picked = engine
+        .loaded()
+        .decide_encode_without_lease(
+            &asks_fit,
+            EncodeItems::default(),
+            &mut placed,
+            Some(&asker_fit),
+            Instant::now(),
+            None,
+        )
+        .expect("decision");
+    assert!(
+        matches!(picked, Decision::Pick(_)),
+        "in-budget priority-0 keyless request must charge once and pick: {picked:?}"
+    );
+
+    // Asker-less Entry::Unleased path with 1-rpm budget: first picks (no double charge), second skips encoders.
+    let mut doc_rpm =
+        PolicySpec::epd_presets("round_robin", "cache_aware", "round_robin").expect("epd presets");
+    let rpm_adm: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "prefill": [{ "limit": 8192, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+            "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+            "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+        },
+        "rate_limits": [{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("admission");
+    doc_rpm.generation = 1;
+    doc_rpm.admissions.insert("batch".to_owned(), rpm_adm);
+    doc_rpm.bindings[0].admission = Some("batch".to_owned());
+    let engine_rpm = hosted(&doc_rpm);
+
+    let pr1 = PublishedList::new(Arc::from([Arc::clone(&p)]));
+    let dr1 = PublishedList::new(Arc::from([Arc::clone(&d)]));
+    let er1 = PublishedList::new(Arc::from([Arc::clone(&e)]));
+    let asks_r1 = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 64,
+        lists: epd_lists(&pr1, &dr1, &er1, &classes),
+        loads: None,
+    };
+    let ok_unleased = engine_rpm
+        .loaded()
+        .decide_encode_without_lease(
+            &asks_r1,
+            EncodeItems::default(),
+            &mut placed,
+            None,
+            Instant::now(),
+            None,
+        )
+        .expect("decision");
+    assert!(
+        matches!(ok_unleased, Decision::Pick(_)),
+        "first asker-less priority-0 request must charge once and pick: {ok_unleased:?}"
+    );
+
+    let pr2 = PublishedList::new(Arc::from([Arc::clone(&p)]));
+    let dr2 = PublishedList::new(Arc::from([Arc::clone(&d)]));
+    let er2 = PublishedList::new(Arc::from([Arc::clone(&e)]));
+    let asks_r2 = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 64,
+        lists: epd_lists(&pr2, &dr2, &er2, &classes),
+        loads: None,
+    };
+    let rl_unleased = engine_rpm
+        .loaded()
+        .decide_encode_without_lease(
+            &asks_r2,
+            EncodeItems::default(),
+            &mut placed,
+            None,
+            Instant::now(),
+            None,
+        )
+        .expect("decision");
+    assert!(
+        matches!(rl_unleased, Decision::Shed(s) if s.emptied_by == ADMISSION_LIMIT),
+        "second asker-less request must shed ADMISSION_LIMIT: {rl_unleased:?}"
+    );
+    assert!(
+        !list_kept(engine_rpm, &er2)
+            && !pool_asked(engine_rpm, &pr2, 0)
+            && !pool_asked(engine_rpm, &dr2, 1),
+        "rate-limited asker-less request must not initialize fresh encoder list"
     );
 }

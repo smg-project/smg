@@ -1974,8 +1974,8 @@ impl Held {
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// Weak pool list with original positions and keys for the included workers.
-type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
+/// Weak pool list, its cut key, and original positions and keys for the included workers.
+type Listed = (Weak<[Arc<dyn Worker>]>, u64, Box<[(u32, Key)]>);
 
 #[derive(Debug)]
 struct Known {
@@ -2093,7 +2093,6 @@ impl DeferredDrops {
                 wake();
             }
         }
-        self.workers.clear();
         for panic in self.panics.drain(..) {
             super::release(panic);
         }
@@ -2102,6 +2101,9 @@ impl DeferredDrops {
     #[cold]
     #[inline(never)]
     fn drain_drop(&mut self) {
+        for panic in self.panics.drain(..) {
+            super::release(panic);
+        }
         let mut first = None;
         for w in self.workers.drain(..) {
             if thread::panicking() || first.is_some() {
@@ -2119,7 +2121,7 @@ impl DeferredDrops {
 impl Drop for DeferredDrops {
     #[inline]
     fn drop(&mut self) {
-        if !self.workers.is_empty() {
+        if !self.workers.is_empty() || !self.panics.is_empty() {
             self.drain_drop();
         }
     }
@@ -2231,7 +2233,7 @@ fn sync_senders(
     senders.store(Arc::new(next));
 }
 
-pub(crate) type PoolJoin<'a> = (usize, (&'a Workers, &'a [WorkerId], Option<&'a [u32]>));
+pub(crate) type PoolJoin<'a> = (usize, (&'a Workers, &'a [WorkerId], Option<&'a [u32]>, u64));
 
 enum Update<'a> {
     Join(
@@ -2760,7 +2762,11 @@ impl Admitted {
             }
             let step = || self.join_pool(&mut kept, known_idx, load_limits, pool, list, deferred);
             match catch_unwind(AssertUnwindSafe(step)) {
-                Ok(()) => joined |= 1 << pool,
+                Ok(()) => {
+                    joined |= 1 << pool;
+                    #[cfg(test)]
+                    tests::index::run_the_between_pools_step(pool);
+                }
                 Err(panic) => {
                     join_panic = Some(panic);
                     break;
@@ -2802,7 +2808,7 @@ impl Admitted {
         known_idx: usize,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
+        (workers, ids, cut, cut_id): (&Workers, &[WorkerId], Option<&[u32]>, u64),
         deferred: &mut DeferredDrops,
     ) {
         let Kept {
@@ -2861,9 +2867,9 @@ impl Admitted {
         let standing = &mut known[known_idx].lists[pool];
         if !standing
             .iter()
-            .any(|(list, kept)| list.ptr_eq(&listed) && **kept == *keys)
+            .any(|(list, kept_cut, _)| list.ptr_eq(&listed) && *kept_cut == cut_id)
         {
-            standing.push((listed, keys));
+            standing.push((listed, cut_id, keys));
         }
     }
 
@@ -3054,11 +3060,11 @@ impl Admitted {
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
-                let listed = every.any(|(list, _)| list.strong_count() != 0);
+                let listed = every.any(|(list, ..)| list.strong_count() != 0);
                 let unasked = !listed && known.load_limits.never_listed();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
-                    lists.retain(|(list, _)| list.strong_count() != 0);
-                    let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
+                    lists.retain(|(list, ..)| list.strong_count() != 0);
+                    let keys = lists.iter().flat_map(|(_, _, keys)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
@@ -3071,7 +3077,7 @@ impl Admitted {
             let at_of = |l: &Arc<LoadLimits>| known_by_number.get(&l.number()).copied();
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
-                .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
+                .filter_map(|(list, _, keys)| Some((list.upgrade()?, keys)))
                 .collect();
             let objects = alive.iter().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);
@@ -3193,6 +3199,7 @@ impl Admitted {
             if force_all {
                 *share_changed = false;
             }
+            let prev_through = self.valid_through.load(Relaxed);
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
@@ -3210,7 +3217,8 @@ impl Admitted {
                             } else if let Some(deferred) = deferred.as_deref_mut() {
                                 deferred.panics.push(panic);
                             }
-                            through = through.min(old);
+                            let keep = if old == 0 { prev_through } else { old };
+                            through = through.min(keep);
                             continue;
                         }
                     },
@@ -3931,7 +3939,10 @@ pub struct AdmissionLoadLimitUse<'a> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{index::on_rebind, load_panics::on_worker_load};
+pub(crate) use tests::{
+    index::{on_between_pools, on_rebind},
+    load_panics::on_worker_load,
+};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]

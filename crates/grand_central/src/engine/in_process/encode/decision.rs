@@ -345,37 +345,21 @@ fn asked_over<'m>(
         return super::super::admitted::leased_charged(own, facts, pools, late, None, loads, now);
     }
     if asker.is_some() {
-        let charged = by == Entry::SettlingBeside;
-        return asked_beside(own, facts, pools, (late, asker), charged, loads, now);
+        debug_assert!(
+            matches!(by, Entry::Unleased | Entry::SettlingBeside),
+            "only controller unleased entries pass an asker"
+        );
+        return super::super::admitted::leased_charged(own, facts, pools, late, asker, loads, now);
     }
     debug_assert!(
         by != Entry::SettlingBeside,
         "a controller's entry that charged its request hands an asker's word"
     );
-    match super::super::admitted::unleased(own, facts, pools, (late, false), None, loads, now) {
+    let charged = by == Entry::Unleased;
+    match super::super::admitted::unleased(own, facts, pools, (late, charged), None, loads, now) {
         Some(refused) => Step::Answer(refused),
         None => Step::Go,
     }
-}
-
-#[cold]
-#[inline(never)]
-fn asked_beside<'m>(
-    own: Loaded<'_, '_>,
-    facts: &RequestFacts<'_>,
-    pools: (super::super::admitted::Pools<'m, '_>, u8),
-    (late, asker): (
-        Option<&super::super::made::Made<'_, '_>>,
-        Option<&super::super::hold::Asker>,
-    ),
-    charged: bool,
-    loads: Option<&Arc<LoadSnapshot>>,
-    now: Instant,
-) -> Step<'m> {
-    if charged {
-        return super::super::admitted::leased_charged(own, facts, pools, late, asker, loads, now);
-    }
-    super::super::admitted::leased(own, facts, pools, late, asker, loads, now)
 }
 
 pub(super) type SizedRoad<'m> = (&'m Arc<LoadLimits>, u8);
@@ -436,22 +420,20 @@ fn charged_keeping(
     clippy::result_large_err,
     reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
 )]
-fn charged_beside(
+pub(super) fn charge_unleased(
     own: Loaded<'_, '_>,
     lists: &EncodeLists<'_>,
     request: &Request<'_>,
     items: &EncodeItems<'_>,
-    asker: &super::super::hold::Asker,
+    asker: Option<&super::super::hold::Asker>,
     now: Instant,
-) -> Result<Charged, Decision> {
+) -> Result<Option<Charged>, Decision> {
     if left_to_its_pair(&request.constraints)
         || declined_ahead(own, lists, lists.asked(own), request, items)
     {
-        return Ok(Charged::NONE);
+        return Ok(None);
     }
-    let (facts, stated) = (&request.facts, asker.body_tokens);
-    let pools = FIRST | DECODES;
-    super::super::admitted::charge_keeping(own, facts, stated, pools, None, Some(asker), now)
+    super::super::admitted::charge_unleased(own, &request.facts, true, asker, now)
 }
 
 #[cold]
@@ -523,16 +505,9 @@ pub(super) fn decided_keeping<'p>(
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
     ),
-    asker: &super::super::hold::Asker,
+    (asker, word): (&super::super::hold::Asker, Charged),
 ) -> Decision {
     let copy = items;
-    let word = match charged_beside(own, lists, request, &copy, asker, now) {
-        Ok(word) => word,
-        Err(refused) => {
-            placed.clear();
-            return refused;
-        }
-    };
     let asked = (&copy, Entry::SettlingBeside);
     let step = asked_of_its_admission(own, lists, request, asked, loads, None, Some(asker), now);
     let booking = match step {

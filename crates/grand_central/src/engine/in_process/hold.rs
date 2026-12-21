@@ -1536,7 +1536,7 @@ pub(super) fn sized_step<'m>(
 pub(super) fn sized_unleased(
     (mut own, limits, road, now): (Loaded<'_, '_>, &Arc<LoadLimits>, u8, Instant),
     request: &mut Request<'_>,
-    (holds, asker): (bool, Option<&Asker>),
+    (holds, asker, word): (bool, Option<&Asker>, Option<Charged>),
     run: impl FnOnce(
         Loaded<'_, '_>,
         &mut Request<'_>,
@@ -1544,16 +1544,6 @@ pub(super) fn sized_unleased(
     ) -> Decision,
 ) -> Decision {
     let f = &request.facts;
-    let word = if let Some(a) = asker.filter(|_| holds && own.document.settles) {
-        match admitted::charge_keeping(own, f, a.body_tokens, PAIR, None, Some(a), now) {
-            Ok(w) => Some(w),
-            Err(r) => return r,
-        }
-    } else if let Some(r) = admitted::charged_first(own, f, None, asker, now) {
-        return r;
-    } else {
-        None
-    };
     let (enforces, holds) = (limits.hold().enforce, holds && asker.is_some());
     if enforces && holds {
         match prepare_ticket(own, limits, f, road, None, asker, now) {

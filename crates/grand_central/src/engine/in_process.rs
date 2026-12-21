@@ -92,6 +92,7 @@ use super::{
     explain::shadow::Shadowed,
     framework::{
         admission::{booked, AheadState, FirstPass},
+        limits::Charged,
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
     },
@@ -1845,15 +1846,25 @@ impl Loaded<'_, '_> {
                         own.document.pair_beside,
                         PairBeside::Judges | PairBeside::Holds
                     );
-                    if let Some(limits) = (admits && own.document.sizes)
+                    let pairs = matches!(workers, WorkerLists::Pair(_));
+                    let (pair_sides, word) = match admits
                         .then(|| admitted::pair_sides(own, &lists, request.constraints.wire_modes))
                         .flatten()
-                        .and_then(|s| {
-                            let enc = own.pair_encoders(&workers);
-                            hold::pair_inside(own, &request.facts, (&s[..], enc), None, loads, now)
-                        })
                     {
-                        let at = (matches!(maker.workers(), WorkerLists::Pair(_)), asker);
+                        Some(s) => {
+                            match admitted::charge_unleased(own, &request.facts, pairs, asker, now)
+                            {
+                                Ok(word) => (Some(s), word),
+                                Err(answer) => return Ok((answer, None)),
+                            }
+                        }
+                        None => (None, None),
+                    };
+                    if let Some(limits) = pair_sides.filter(|_| own.document.sizes).and_then(|s| {
+                        let enc = own.pair_encoders(&workers);
+                        hold::pair_inside(own, &request.facts, (&s[..], enc), None, loads, now)
+                    }) {
+                        let at = (pairs, asker, word);
                         let by = (own, limits, hold::PAIR, now);
                         let d = hold::sized_unleased(by, &mut request, at, |o, r, f| {
                             let l: super::records::with_shadow::Lends<'_> =
@@ -1873,10 +1884,9 @@ impl Loaded<'_, '_> {
                         return Ok((d, None));
                     }
                     let unfiled = if admits {
-                        let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-                        let pairs = matches!(workers, WorkerLists::Pair(_));
-                        let lent = (&lists, own.pair_encoders(&workers), pairs);
-                        match own.pair_asked_first(facts, lent, wires, asker, loads, now) {
+                        let facts = &request.facts;
+                        let lent = (&lists, pair_sides, own.pair_encoders(&workers), pairs);
+                        match own.pair_asked_first(facts, lent, asker, word, loads, now) {
                             Ok(unfiled) => unfiled,
                             Err(answer) => return Ok((answer, None)),
                         }
@@ -1935,33 +1945,30 @@ impl Loaded<'_, '_> {
     fn pair_asked_first<'m>(
         self,
         facts: &super::view::RequestFacts<'_>,
-        (lists, encoders, pairs): (&pair::PairLists<'m>, Option<LentList<'m>>, bool),
-        wires: WireModes,
+        (lists, sides, encoders, pairs): (
+            &pair::PairLists<'m>,
+            Option<[&'m PoolMembers; 2]>,
+            Option<LentList<'m>>,
+            bool,
+        ),
         asker: Option<&Asker>,
+        word: Option<Charged>,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
     ) -> Result<Option<hold::Unfiled<'m>>, super::decision::Decision> {
-        let keeps = pairs && self.document.settles;
-        let asked = (lists, encoders);
-        let word = match asker.filter(|_| keeps) {
-            Some(asker) => Some(admitted::pair_unleased_keeping(
-                self, facts, asked, wires, asker, loads, now,
-            )?),
-            None => {
-                let refused = admitted::pair_unleased(self, facts, asked, wires, asker, loads, now);
-                if let Some(refused) = refused {
-                    return Err(refused);
-                }
-                None
-            }
-        };
+        if let Some(sides) = sides {
+            let road = ((&sides[..], encoders), hold::PAIR);
+            let _ = admitted::unleased(self, facts, road, (None, true), asker, loads, now);
+        }
         let holds = pairs && self.document.pair_beside == PairBeside::Holds;
         let booking = match asker.filter(|_| holds && self.document.holds_band(facts.priority)) {
             Some(asker) => {
-                let sides = [
-                    self.members_of(lists.prefill),
-                    self.members_of(lists.decode),
-                ];
+                let sides = sides.unwrap_or_else(|| {
+                    [
+                        self.members_of(lists.prefill),
+                        self.members_of(lists.decode),
+                    ]
+                });
                 match hold::pair(self, facts, sides, None, Some(asker), loads, now) {
                     hold::Step::Go => None,
                     hold::Step::Answer(decision) => return Err(decision),

@@ -963,9 +963,11 @@ fn two_panicking_outgoing_workers_from_one_list_do_not_abort() {
 }
 
 type RebindStep = Box<dyn FnOnce(&Arc<dyn Worker>)>;
+type BetweenPoolsStep = Box<dyn FnOnce(usize)>;
 
 thread_local! {
     static REBIND_STEP: std::cell::RefCell<Option<RebindStep>> = const { std::cell::RefCell::new(None) };
+    static BETWEEN_POOLS_STEP: std::cell::RefCell<Option<BetweenPoolsStep>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(in crate::engine::framework::admission) fn run_the_rebind_step(worker: &Arc<dyn Worker>) {
@@ -976,6 +978,18 @@ pub(in crate::engine::framework::admission) fn run_the_rebind_step(worker: &Arc<
 
 pub(crate) fn on_rebind(step: impl FnOnce(&Arc<dyn Worker>) + 'static) {
     REBIND_STEP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(step));
+    });
+}
+
+pub(in crate::engine::framework::admission) fn run_the_between_pools_step(pool: usize) {
+    if let Some(step) = BETWEEN_POOLS_STEP.with(|slot| slot.borrow_mut().take()) {
+        step(pool);
+    }
+}
+
+pub(crate) fn on_between_pools(step: impl FnOnce(usize) + 'static) {
+    BETWEEN_POOLS_STEP.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(step));
     });
 }
@@ -1075,6 +1089,57 @@ fn deferred_worker_drops_run_after_kept_unlocks() {
     drop(outgoing);
     f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     assert!(saw_worker.load(SeqCst));
+}
+
+#[test]
+fn standing_list_dedup_uses_arc_and_cut_identity() {
+    let f = Fixture::new();
+    let w1 = ready_worker("http://dedup-1:8000", MODEL);
+    let w2 = ready_worker("http://dedup-2:8000", MODEL);
+    let ids = [worker_id(&*w1), worker_id(&*w2)];
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([w1, w2]);
+
+    f.admitted.staffed(
+        &f.plain,
+        0,
+        (&list, &ids, Some(&[0])),
+        None,
+        &f.clock,
+        f.now,
+    );
+    f.admitted.staffed(
+        &f.plain,
+        0,
+        (&list, &ids, Some(&[0])),
+        None,
+        &f.clock,
+        f.now,
+    );
+    {
+        let kept = f.admitted.kept.lock();
+        let idx = kept.known_by_number[&f.plain.number()];
+        assert_eq!(
+            kept.known[idx].lists[0].len(),
+            1,
+            "same Arc and cut must deduplicate without pushing another entry"
+        );
+    }
+
+    f.admitted.staffed(
+        &f.plain,
+        0,
+        (&list, &ids, Some(&[1])),
+        None,
+        &f.clock,
+        f.now,
+    );
+    let kept = f.admitted.kept.lock();
+    let idx = kept.known_by_number[&f.plain.number()];
+    assert_eq!(
+        kept.known[idx].lists[0].len(),
+        2,
+        "distinct cut on the same Arc must retain both entries"
+    );
 }
 
 #[test]
