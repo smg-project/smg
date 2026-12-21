@@ -364,12 +364,16 @@ def test_layout_failure_is_reported_as_a_verdict_not_no_verdict(tmp_path: Path) 
     [
         ("clean_pass", 0, "", None, None),
         ("confirmed_moved_counts", 1, "violation", 1, "layout"),
+        ("enough_steady_cells_with_moved_cell", 1, "violation", 1, "layout"),
         ("confirmed_missing_short_compare", 1, "violation", 1, "layout"),
         ("missing_current_build", 1, "", 2, "no_verdict"),
         ("nm_error", 1, "", 2, "no_verdict"),
+        ("nm_stripped", 1, "", 2, "no_verdict"),
+        ("nm_unparsable", 1, "", 2, "no_verdict"),
         ("valgrind_error", 1, "", 2, "no_verdict"),
         ("valgrind_no_irefs", 1, "", 2, "no_verdict"),
         ("too_few_steady_cells", 1, "", 2, "no_verdict"),
+        ("too_few_steady_cells_with_moved_cell", 1, "", 2, "no_verdict"),
         ("stale_violations_with_valgrind_error", 1, "", 2, "no_verdict"),
     ],
 )
@@ -404,6 +408,8 @@ def test_layout_check_signals_only_confirmed_violations_end_to_end(
     nm_mode = {
         "confirmed_missing_short_compare": "missing",
         "nm_error": "error",
+        "nm_stripped": "stripped",
+        "nm_unparsable": "unparsable",
     }.get(scenario, "ok")
     write_executable(
         stub_bin / "nm",
@@ -415,7 +421,14 @@ def test_layout_check_signals_only_confirmed_violations_end_to_end(
         "  missing)\n"
         "    printf '0000000000001000 T main\\n'\n"
         "    exit 0 ;;\n"
+        "  stripped)\n"
+        "    echo 'nm: in_process: no symbols' >&2\n"
+        "    exit 0 ;;\n"
+        "  unparsable)\n"
+        "    printf 'unexpected nm output\\n'\n"
+        "    exit 0 ;;\n"
         "  *)\n"
+        "    printf '0000000000001000 T main\\n'\n"
         "    echo 'nm: bad binary' >&2\n"
         "    exit 1 ;;\n"
         "esac\n",
@@ -423,10 +436,12 @@ def test_layout_check_signals_only_confirmed_violations_end_to_end(
 
     valgrind_mode = {
         "confirmed_moved_counts": "moved",
+        "enough_steady_cells_with_moved_cell": "mixed_enough_steady",
         "valgrind_error": "error",
         "stale_violations_with_valgrind_error": "error",
         "valgrind_no_irefs": "no_irefs",
         "too_few_steady_cells": "unsteady",
+        "too_few_steady_cells_with_moved_cell": "mixed_too_few_steady",
     }.get(scenario, "steady")
     state_dir = tmp_path / "vg-state"
     state_dir.mkdir()
@@ -448,6 +463,9 @@ def test_layout_check_signals_only_confirmed_violations_end_to_end(
         "done\n"
         'case "$VALGRIND_MODE" in\n'
         "  error)\n"
+        "    per=500\n"
+        '    if [ "$planted" -eq 64 ]; then per=510; fi\n'
+        '    printf "==1== I   refs:      %d\\n" "$((decisions * per))" > "$log"\n'
         "    echo 'valgrind failed' >&2\n"
         "    exit 1 ;;\n"
         "  no_irefs)\n"
@@ -459,6 +477,26 @@ def test_layout_check_signals_only_confirmed_violations_end_to_end(
         "  moved)\n"
         "    per=500\n"
         '    if [ "$planted" -eq 64 ]; then per=510; fi\n'
+        '    printf "==1== I   refs:      %d\\n" "$((decisions * per))" > "$log"\n'
+        "    exit 0 ;;\n"
+        "  mixed_too_few_steady)\n"
+        "    per=500\n"
+        '    if [ "$cell" = round_robin ]; then\n'
+        '      if [ "$planted" -eq 64 ]; then per=510; fi\n'
+        '    elif [ "$decisions" -eq 60000 ] && ! mkdir "$VG_STATE/${cell}-${planted}-seen" 2>/dev/null; then\n'
+        "      per=510\n"
+        "    fi\n"
+        '    printf "==1== I   refs:      %d\\n" "$((decisions * per))" > "$log"\n'
+        "    exit 0 ;;\n"
+        "  mixed_enough_steady)\n"
+        "    per=500\n"
+        '    if [ "$cell" = round_robin ]; then\n'
+        '      if [ "$planted" -eq 64 ]; then per=510; fi\n'
+        '    elif [ "$cell" = random ]; then\n'
+        '      if [ "$decisions" -eq 60000 ] && ! mkdir "$VG_STATE/${cell}-${planted}-seen" 2>/dev/null; then\n'
+        "        per=510\n"
+        "      fi\n"
+        "    fi\n"
         '    printf "==1== I   refs:      %d\\n" "$((decisions * per))" > "$log"\n'
         "    exit 0 ;;\n"
         "  unsteady)\n"
@@ -478,7 +516,7 @@ def test_layout_check_signals_only_confirmed_violations_end_to_end(
         "PATH": f"{stub_bin}:{os.environ['PATH']}",
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_OUTPUT": str(gh_output),
-        "CELLS": "round-robin,plain",
+        "CELLS": "round-robin,plain,random",
         "NM_MODE": nm_mode,
         "VALGRIND_MODE": valgrind_mode,
         "VG_STATE": str(state_dir),
@@ -497,6 +535,14 @@ def test_layout_check_signals_only_confirmed_violations_end_to_end(
     assert verdict == expect_verdict, (
         f"scenario={scenario}: got verdict={verdict!r}, stdout={result.stdout}, stderr={result.stderr}"
     )
+    expected_diagnostic = {
+        "nm_error": "nm: bad binary",
+        "nm_stripped": "no symbols",
+        "nm_unparsable": "unexpected nm output",
+        "valgrind_error": "valgrind failed",
+    }.get(scenario)
+    if expected_diagnostic is not None:
+        assert expected_diagnostic in (result.stdout + result.stderr)
 
     if expect_judge_rc is not None:
         judge = run_judge_step(
