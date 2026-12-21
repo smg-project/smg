@@ -413,9 +413,9 @@ The stock image holds neither command, so the provider cannot start there: run i
   A gateway takes such a value under the same flag: the controller differs from it there.
   The timeout keeps its range.
 
-- A registration finds the HTTP version of any clear-text HTTP worker, with an `http://` scheme or none.
-  It probes HTTP/2 by prior knowledge beside HTTP/1.1, and requires HTTP/1.1 to answer so default gateways can dial it.
-  No flag turns that probe off.
+- A registration probes clear-text HTTP workers (`http://` or bare) over HTTP/2 by prior knowledge beside HTTP/1.1.
+  The row states HTTP/2 where both answered; no flag turns this probe off.
+  It refuses an HTTP/2-only worker: controller health checks and gateways without `--upstream-http2` dial HTTP/1.1.
 
 - At a bare address the controller probes HTTP/2, HTTP/1.1 and gRPC.
   A gRPC server's answer is refused on the HTTP probes by its gRPC headers.

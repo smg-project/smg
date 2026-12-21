@@ -1624,7 +1624,13 @@ async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_s
         h2_only_bare.as_str(),
     ])?;
     let mut config = valid();
-    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let timing = StartTiming {
+        timeout_secs: 2,
+        delay_secs: 0,
+        check_interval_secs: 1,
+    };
+    config.discovery =
+        Some(DiscoverySettings::new(file.settings(), None, None)?.starting_by(timing));
     let mut controller = Controller::bind(config).await?;
     controller.identity_as_told("gateway")?;
     let gateway_addr = controller

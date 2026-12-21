@@ -93,22 +93,6 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
                     .to_owned(),
             });
         }
-        let probe_url = data.http_request_base_url.as_deref().unwrap_or(url);
-        let is_https = crate::worker_host::is_https_url;
-        let clear = mode == ConnectionMode::Http && data.http2 == Some(true);
-        if clear && !is_https(url) && !is_https(probe_url) {
-            let secs = data.config.health.timeout_secs;
-            let secs = secs.unwrap_or(host.settings.health_check_timeout_secs);
-            let secs = secs.clamp(1, CONFIRM_ENGINE_READ_BOUND.as_secs());
-            let err = |why| WorkflowError::StepFailed {
-                step_id: StepId::new(CONFIRM_ENGINE_READ_STEP),
-                message: format!("HTTP/1.1 health check failed: {why}"),
-            };
-            let client = host.clients.get(&data.config.http_pool, false);
-            let client = client.map_err(err)?;
-            let reach = smg_worker::workflow::http_reachable_with(probe_url, secs, &client, key);
-            reach.await.map_err(err)?;
-        }
         let behind = data.host_notes.behind_a_return && host.found_here(url);
         if !(behind || data.discovered_labels.is_empty()) {
             return Ok(StepResult::Skip);
@@ -383,6 +367,10 @@ impl WorkflowHost for Jobs {
 
     fn registration_settings(&self) -> &RegistrationSettings {
         &self.settings
+    }
+
+    fn requires_http1_on_clear_text(&self) -> bool {
+        true
     }
 
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {

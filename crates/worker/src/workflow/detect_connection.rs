@@ -115,6 +115,9 @@ async fn probe_http<H: WorkflowHost>(
                 reach_http(h1_url, timeout, &h1.client, key, key_to)
             );
             match (h2_result, h1_result) {
+                (Ok(()), Err(h1_err)) if host.requires_http1_on_clear_text() => Err(format!(
+                    "HTTP/2 succeeded, but HTTP/1.1 is required: {h1_err}"
+                )),
                 (Ok(()), _) => Ok(HttpProbe {
                     http2: true,
                     slot: h2.slot,

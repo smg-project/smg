@@ -843,7 +843,17 @@ async fn http2_only_engine(model: &'static str) -> (String, JoinSet<()>) {
 async fn an_http2_only_worker_is_refused_at_registration_for_bare_and_http_urls() {
     let (url, _engine_task) = http2_only_engine("served").await;
     let bare = url.strip_prefix("http://").expect("http scheme").to_owned();
-    let (store, jobs, queue) = queue(true);
+    let timing = StartTiming {
+        timeout_secs: 2,
+        delay_secs: 0,
+        check_interval_secs: 1,
+    };
+    let (store, jobs) = host_stating(
+        true,
+        ENDED_RUN_KEPT,
+        (Config::DEFAULT_WORKER_OVERLOAD, timing),
+    );
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
 
     for address in [bare.as_str(), url.as_str()] {
         let outcome = queue.submit_and_wait(found(address), WAIT).await;
@@ -860,6 +870,197 @@ async fn an_http2_only_worker_is_refused_at_registration_for_bare_and_http_urls(
             "HTTP/2-only worker at {address} must leave no standing object"
         );
     }
+}
+
+#[tokio::test]
+async fn a_keyed_bare_http2_only_worker_never_receives_the_key_over_http1() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+
+    let saw_key_on_http1 = Arc::new(AtomicBool::new(false));
+    let saw_key = Arc::clone(&saw_key_on_http1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let url = format!("http://{addr}");
+    let bare = addr.to_string();
+    let routes = Router::new().fallback(move |request: Request| {
+        let saw_key = Arc::clone(&saw_key);
+        async move {
+            if request.version() != Version::HTTP_2 {
+                if request.headers().contains_key("authorization") {
+                    saw_key.store(true, Ordering::Release);
+                }
+                return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+            }
+            match request.uri().path() {
+                "/health" => StatusCode::OK.into_response(),
+                "/v1/models" => Json(models_of("served")).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let mut engine_task = JoinSet::new();
+    engine_task.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+
+    let timing = StartTiming {
+        timeout_secs: 2,
+        delay_secs: 0,
+        check_interval_secs: 1,
+    };
+    let (store, jobs) = host_stating(
+        true,
+        ENDED_RUN_KEPT,
+        (Config::DEFAULT_WORKER_OVERLOAD, timing),
+    );
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
+    let mut spec = WorkerSpec::new(&bare);
+    spec.api_key = Some(WORKER_KEY.to_owned());
+    let job = WorkerJob::Add {
+        spec: Box::new(spec),
+        mode: WorkerRegistrationMode::Upsert,
+        asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
+    };
+    let outcome = queue.submit_and_wait(job, WAIT).await;
+    assert!(
+        matches!(&outcome, Err(JobOutcomeError::Failed(why)) if why.contains("HTTP/1.1")),
+        "keyed bare HTTP/2-only worker must be refused on HTTP/1.1 check: {outcome:?}"
+    );
+    assert!(
+        !saw_key_on_http1.load(Ordering::Acquire),
+        "API key must not be sent over HTTP/1.1 after a failed keyless HTTP/1.1 preflight"
+    );
+    assert!(jobs.objects.told_row_under(&store, &url).is_none());
+}
+
+#[tokio::test]
+async fn a_transient_http1_health_failure_is_retried_during_discovery_registration() {
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+
+    let h1_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&h1_calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let url = format!("http://{addr}");
+    let bare = addr.to_string();
+    let routes = Router::new().fallback(move |request: Request| {
+        let calls = Arc::clone(&calls);
+        async move {
+            if request.uri().path() == "/health" && request.version() != Version::HTTP_2 {
+                let seen = calls.fetch_add(1, Relaxed);
+                if seen < 2 {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+            match request.uri().path() {
+                "/health" => StatusCode::OK.into_response(),
+                "/v1/models" => Json(models_of("served")).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let mut engine_task = JoinSet::new();
+    engine_task.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+
+    let timing = StartTiming {
+        timeout_secs: 5,
+        delay_secs: 0,
+        check_interval_secs: 1,
+    };
+    let (store, jobs) = host_stating(
+        true,
+        ENDED_RUN_KEPT,
+        (Config::DEFAULT_WORKER_OVERLOAD, timing),
+    );
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
+    queue
+        .submit_and_wait(found(&bare), WAIT)
+        .await
+        .expect("transient HTTP/1.1 health failure must retry and register");
+    let row = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("registered row");
+    assert_eq!(row.facts.http_version, HttpVersion::Http2);
+    assert!(h1_calls.load(Relaxed) >= 3);
+}
+
+#[tokio::test]
+async fn a_slow_dual_protocol_health_and_read_do_not_share_confirm_engine_reads_timeout() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+
+    let slow = Arc::new(AtomicBool::new(false));
+    let is_slow = Arc::clone(&slow);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let url = format!("http://{addr}");
+    let bare = addr.to_string();
+    let routes = Router::new().fallback(move |request: Request| {
+        let is_slow = Arc::clone(&is_slow);
+        async move {
+            let slow_now = is_slow.load(Ordering::Acquire);
+            match request.uri().path() {
+                "/health" => {
+                    if slow_now && request.version() != Version::HTTP_2 {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    StatusCode::OK.into_response()
+                }
+                "/v1/models" => {
+                    if slow_now {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    Json(models_of("served")).into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let mut engine_task = JoinSet::new();
+    engine_task.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+
+    let (store, jobs, queue) = queue(true);
+    queue
+        .submit_and_wait(found(&bare), WAIT)
+        .await
+        .expect("initial registration");
+    assert!(jobs.owed.owe(&url));
+    assert_eq!(jobs.owed.take_free(|_| false).len(), 1);
+
+    slow.store(true, Ordering::Release);
+    queue
+        .submit_and_wait(found(&bare), WAIT)
+        .await
+        .expect("10s HTTP/1.1 health check and 1s strict read must succeed within 30s default");
+    let row = jobs
+        .objects
+        .told_row_under(&store, &url)
+        .expect("standing row");
+    assert_eq!(row.facts.http_version, HttpVersion::Http2);
 }
 
 #[tokio::test]
