@@ -417,7 +417,11 @@ impl DecideStats {
 
 pub(crate) const QUEUE_DEPTH: usize = 1_024;
 
+const BASE_QUEUE_DEPTH: usize = 128;
+
 const INITIAL_SERVICE_NS: u64 = 20_000;
+
+const ADMIT_HORIZON: Duration = Duration::from_millis(5);
 
 const LOOK_FLOOR: Duration = Duration::from_millis(1);
 
@@ -513,8 +517,8 @@ pub(crate) enum Refused {
     Gone,
 }
 
-/// Per-shard in-flight count and EWMA service time, shedding jobs whose wait would outlast their
-/// budget instead of letting them expire in the queue.
+/// Per-shard in-flight count and EWMA service time, shedding non-retry jobs whose wait would
+/// outlast half their remaining budget (capped at `ADMIT_HORIZON` past `BASE_QUEUE_DEPTH`).
 #[repr(align(128))]
 struct ShardBacklog {
     in_flight: AtomicUsize,
@@ -534,13 +538,22 @@ impl ShardBacklog {
     fn would_outlast(&self, ahead: usize, budget: Duration) -> bool {
         let per_job_ns = self.service_ns.load(Ordering::Relaxed);
         let jobs = u128::try_from(ahead).unwrap_or(u128::MAX).saturating_add(1);
-        per_job_ns != 0 && jobs.saturating_mul(u128::from(per_job_ns)) >= budget.as_nanos()
+        let effective = if ahead < BASE_QUEUE_DEPTH {
+            budget
+        } else {
+            budget.min(ADMIT_HORIZON)
+        };
+        per_job_ns != 0 && jobs.saturating_mul(u128::from(per_job_ns)) >= (effective / 2).as_nanos()
     }
 
-    fn try_admit(&self, budget: Duration) -> bool {
+    fn try_admit(&self, again: bool, mut budget: impl FnMut() -> Duration) -> bool {
+        let mut left = None;
         self.in_flight
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |ahead| {
-                (ahead == 0 || !self.would_outlast(ahead, budget)).then_some(ahead + 1)
+                (again
+                    || ahead == 0
+                    || !self.would_outlast(ahead, *left.get_or_insert_with(&mut budget)))
+                .then_some(ahead + 1)
             })
             .is_ok()
     }
@@ -584,8 +597,13 @@ impl Shard {
         Self { queue, backlog }
     }
 
-    fn submit(&self, job: Job) -> Option<(Refused, Job)> {
-        if !self.backlog.try_admit(job.request.budget()) {
+    fn submit(&self, job: Job, clock: &Clock) -> Option<(Refused, Job)> {
+        let admitted = self.backlog.try_admit(job.request.again(), || {
+            job.request
+                .budget()
+                .saturating_sub(clock().saturating_duration_since(job.received))
+        });
+        if !admitted {
             return Some((Refused::Full, job));
         }
         match self.queue.try_send(job) {
@@ -717,7 +735,7 @@ impl DecisionSlots {
             self.queues.get(file)
         });
         let shard = home.unwrap_or_else(|| &self.queues[self.of(job.request.model())]);
-        shard.submit(job)
+        shard.submit(job, &self.reads.clock)
     }
 }
 

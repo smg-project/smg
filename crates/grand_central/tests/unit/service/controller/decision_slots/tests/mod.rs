@@ -24,7 +24,7 @@ use tokio::{
 use super::{
     decode_call, watched, Clock, DecideCounter, DecideStats, Deciding, DecisionCall, DecisionSlots,
     FiledBeside, FrameBlockSizes, Hand, Job, Part, Reads, Refused, Shard, ShardBacklog,
-    INITIAL_SERVICE_NS, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
+    ADMIT_HORIZON, BASE_QUEUE_DEPTH, INITIAL_SERVICE_NS, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
 };
 use crate::{
     document::spec::{self, AppliedSpec, PolicySpec},
@@ -488,7 +488,16 @@ fn bed_over(
     });
     let clock: Clock = {
         let script = Arc::clone(&script);
-        Arc::new(move || script.read())
+        Arc::new(move || {
+            if thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("decide-"))
+            {
+                script.read()
+            } else {
+                script.taken + *script.shown.lock()
+            }
+        })
     };
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let (loads, published) = watch::channel(Arc::new(LoadSnapshot::default()));
@@ -524,8 +533,11 @@ fn bed_over(
 }
 
 fn deciding(bed: &Bed) -> Deciding {
+    let script = Arc::clone(&bed.script);
+    let mut reads = bed.reads.clone();
+    reads.clock = Arc::new(move || script.read());
     Deciding {
-        reads: bed.reads.clone(),
+        reads,
         frames: Default::default(),
         loads: FrameLoads::of(bed.reads.loads.clone()),
         block_sizes: FrameBlockSizes::of(bed.reads.objects.kv_tables()),
