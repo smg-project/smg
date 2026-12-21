@@ -783,6 +783,147 @@ def test_a_non_batch_payload_is_an_error():
         kv_relay.decode_batch(msgspec.msgpack.encode({"not": "a batch"}))
 
 
+def test_out_of_range_signed_int64_fields_match_rust_bounds_without_raising():
+    i64_max = (1 << 63) - 1
+    i64_min = -(1 << 63)
+    i64_overflow = 1 << 63
+    i64_underflow = i64_min - 1
+
+    # Msgpack carries uint64 (2**63) on the wire; -(2**63) - 1 enters through parse_event.
+    payload = _batch(
+        [
+            _store([1], [1, 2, 3, 4], lora_id=i64_max),
+            _store([2], [1, 2, 3, 4], lora_id=i64_min),
+            _store([3], [1, 2, 3, 4], lora_id=0),
+            _store([4], [1, 2, 3, 4], lora_id=i64_overflow),
+            _store([5], [1, 2, 3, 4], block_size=i64_overflow),
+        ]
+    )
+    decoded = kv_relay.decode_batch(payload)
+    assert decoded.events[3].lora_id is None
+    assert (decoded.events[4].kind, decoded.events[4].missing) == ("malformed", "block_size")
+
+    underflow_lora = kv_relay.parse_event(_store([6], [1, 2, 3, 4], lora_id=i64_underflow))
+    underflow_size = kv_relay.parse_event(_store([7], [1, 2, 3, 4], block_size=i64_underflow))
+    assert underflow_lora.lora_id is None
+    assert (underflow_size.kind, underflow_size.missing) == ("malformed", "block_size")
+
+    normalizer = kv_relay.Normalizer()
+    # Rejected out-of-range block_size stores must not mutate rank state.
+    rejected = kv_relay.WireBatch(ts=1.5, events=[decoded.events[4], underflow_size], dp_rank=0)
+    rejected_proto = normalizer.normalize_batch(rejected, 1, 0)
+    assert list(rejected_proto.events) == []
+    assert normalizer.ranks == {}
+    assert normalizer.counts.dropped == {"malformed": 2}
+
+    # Boundary lora_id values round-trip; out-of-range lora_id decodes as None (Rust parity).
+    proto = normalizer.normalize_batch(decoded, 2, 0)
+    assert len(proto.events) == 4
+    blocks = [event.stored.blocks[0] for event in proto.events]
+    assert [b.block_hash for b in blocks] == [1, 2, 3, 4]
+    assert blocks[0].lora_id == i64_max
+    assert blocks[1].lora_id == i64_min
+    assert blocks[2].HasField("lora_id") and blocks[2].lora_id == 0
+    assert not blocks[3].HasField("lora_id")
+
+    underflow_proto = normalizer.normalize_batch(
+        kv_relay.WireBatch(ts=1.5, events=[underflow_lora], dp_rank=0), 3, 0
+    )
+    assert len(underflow_proto.events) == 1
+    assert underflow_proto.events[0].stored.blocks[0].block_hash == 6
+    assert not underflow_proto.events[0].stored.blocks[0].HasField("lora_id")
+    assert normalizer.counts.dropped == {"malformed": 3}
+
+
+def test_out_of_range_multimodal_offset_clamps_proto_and_guards_cbor_hash_check():
+    i64_max = (1 << 63) - 1
+    i64_min = -(1 << 63)
+    i64_overflow = 1 << 63
+    i64_underflow = i64_min - 1
+
+    # Wire msgpack carries 2**63; verify exact hash preservation and proto clamping.
+    overflow_digest = kv_relay.vllm_block(None, [1, 2, 3, 4], [("mm", "img", i64_overflow)])
+    overflow_hash = kv_relay.vllm_event_int(overflow_digest)
+    payload = _batch(
+        [
+            _store([1], [1, 2, 3, 4], extra_keys=[[["img", i64_max]]]),
+            _store([2], [1, 2, 3, 4], extra_keys=[[["img", i64_min]]]),
+            _store([overflow_hash], [1, 2, 3, 4], extra_keys=[[["img", i64_overflow]]]),
+        ]
+    )
+    normalizer = kv_relay.Normalizer(hash_check="vllm-sha256-cbor")
+    proto = normalizer.normalize_batch(kv_relay.decode_batch(payload), 1, 0)
+    offsets = [event.stored.blocks[0].extra_keys[0].multimodal.offset for event in proto.events]
+    assert offsets == [i64_max, i64_min, i64_max]
+    # All three blocks hashed; the third matched vllm_block with the unclamped 2**63 offset.
+    assert normalizer.counts.hash_checked == 3
+    assert normalizer.counts.hash_mismatch == 2
+    assert normalizer.counts.hash_unverifiable == 0
+
+    # Underflow and outside-CBOR-64-bit offsets clamp in proto and mark unverifiable for CBOR.
+    extra_events = [
+        kv_relay.parse_event(_store([3], [1, 2, 3, 4], extra_keys=[[["img", i64_underflow]]])),
+        kv_relay.parse_event(_store([4], [1, 2, 3, 4], extra_keys=[[["img", 1 << 64]]])),
+        kv_relay.parse_event(_store([5], [1, 2, 3, 4], extra_keys=[[["img", -(1 << 64) - 1]]])),
+    ]
+    extra_proto = normalizer.normalize_batch(
+        kv_relay.WireBatch(ts=1.5, events=extra_events, dp_rank=0), 2, 0
+    )
+    extra_offsets = [
+        event.stored.blocks[0].extra_keys[0].multimodal.offset for event in extra_proto.events
+    ]
+    assert extra_offsets == [i64_min, i64_max, i64_min]
+    assert normalizer.counts.hash_unverifiable == 2
+
+
+def test_out_of_range_dp_rank_in_batch_decodes_as_none_without_raising():
+    i32_max = (1 << 31) - 1
+    i32_min = -(1 << 31)
+
+    valid_batches, _ = _normalize(
+        [
+            _batch([_store([1], [1, 2, 3, 4])], rank=i32_max),
+            _batch([_store([2], [1, 2, 3, 4])], rank=i32_min),
+        ]
+    )
+    assert valid_batches[0].dp_rank == i32_max
+    assert valid_batches[1].dp_rank == i32_min
+
+    out_of_range_batches, _ = _normalize(
+        [
+            _batch([_store([3], [1, 2, 3, 4])], rank=i32_max + 1),
+            _batch([_store([4], [1, 2, 3, 4])], rank=i32_min - 1),
+        ]
+    )
+    assert not out_of_range_batches[0].HasField("dp_rank")
+    assert not out_of_range_batches[1].HasField("dp_rank")
+
+
+def test_failed_proto_construction_does_not_mutate_normalizer_ranks():
+    normalizer = kv_relay.Normalizer()
+    bad_store = kv_relay.WireEvent(
+        kind="BlockStored",
+        block_hashes=[10],
+        token_ids=[1, 2, 3, 4],
+        block_size=4,
+        lora_id=1 << 63,
+    )
+    with pytest.raises(ValueError):
+        normalizer.normalize_batch(kv_relay.WireBatch(ts=1.5, events=[bad_store], dp_rank=0), 1, 0)
+    assert normalizer.ranks == {}
+    assert normalizer.counts.forwarded_stored == 0
+
+    good_store = kv_relay.parse_event(_store([10], [1, 2, 3, 4]))
+    normalizer.normalize_batch(kv_relay.WireBatch(ts=1.5, events=[good_store], dp_rank=0), 2, 0)
+    assert 10 in normalizer.ranks[0].tiers[TIERS["device"]]
+
+    bad_remove = kv_relay.WireEvent(kind="BlockRemoved", block_hashes=[10, 1 << 63], medium="GPU")
+    with pytest.raises(ValueError):
+        normalizer.normalize_batch(kv_relay.WireBatch(ts=1.5, events=[bad_remove], dp_rank=0), 3, 0)
+    assert 10 in normalizer.ranks[0].tiers[TIERS["device"]]
+    assert normalizer.counts.forwarded_removed == 0
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------
@@ -1099,6 +1240,39 @@ async def test_bad_payloads_relay_empty_and_duplicates_are_skipped_without_repla
     ]
     assert seen[2].events[0].stored.blocks[0].block_hash == 3
     assert not await bridge.routers[0].poll(timeout=50), "no replay for a consumed sequence"
+    call.cancel()
+
+
+@pytest.mark.asyncio
+async def test_out_of_range_integer_fields_keep_subscribe_kv_events_stream_alive(bridge):
+    i64_max = (1 << 63) - 1
+    i64_min = -(1 << 63)
+    i64_overflow = 1 << 63
+
+    call = bridge.subscribe()
+    await bridge.subscribed()
+    await bridge.publish(0, 0, _batch([_store([10], [1, 2, 3, 4], lora_id=i64_max)]))
+    await bridge.publish(
+        0,
+        1,
+        _batch(
+            [
+                _store([11], [1, 2, 3, 4], lora_id=i64_overflow),
+                _store([12], [1, 2, 3, 4], block_size=i64_overflow),
+                _store([13], [1, 2, 3, 4], extra_keys=[[["img", i64_overflow]]]),
+            ]
+        ),
+    )
+    await bridge.publish(0, 2, _batch([_store([14], [1, 2, 3, 4], lora_id=i64_min)]))
+
+    seen = [await read(call) for _ in range(3)]
+    assert [batch.sequence_number for batch in seen] == [0, 1, 2]
+    assert seen[0].events[0].stored.blocks[0].lora_id == i64_max
+    assert [event.stored.blocks[0].block_hash for event in seen[1].events] == [11, 13]
+    assert not seen[1].events[0].stored.blocks[0].HasField("lora_id")
+    assert seen[1].events[1].stored.blocks[0].extra_keys[0].multimodal.offset == i64_max
+    assert seen[2].events[0].stored.blocks[0].block_hash == 14
+    assert seen[2].events[0].stored.blocks[0].lora_id == i64_min
     call.cancel()
 
 

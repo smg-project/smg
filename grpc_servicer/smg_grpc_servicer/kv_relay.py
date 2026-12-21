@@ -189,8 +189,20 @@ def _unsigned32(value: object) -> int | None:
     )
 
 
+def _signed32(value: object) -> int | None:
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and -(2**31) <= value < 2**31
+        else None
+    )
+
+
 def _signed(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and -(2**63) <= value < 2**63
+        else None
+    )
 
 
 def _hashes(value: object) -> list[int] | None:
@@ -409,8 +421,7 @@ def decode_batch(payload: bytes) -> WireBatch:
     if not isinstance(raw, (list, tuple)) or len(raw) < 2 or not isinstance(raw[1], (list, tuple)):
         raise ValueError("KV event batch is not [ts, events, rank]")
     ts = raw[0] if isinstance(raw[0], (int, float)) and not isinstance(raw[0], bool) else 0.0
-    rank = raw[2] if len(raw) > 2 else None
-    rank = rank if isinstance(rank, int) and not isinstance(rank, bool) else None
+    rank = _signed32(raw[2]) if len(raw) > 2 else None
     return WireBatch(ts=float(ts), events=[parse_event(item) for item in raw[1]], dp_rank=rank)
 
 
@@ -469,7 +480,9 @@ def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey:
     if key[0] == "blob":
         return common_pb2.KvBlockExtraKey(blob=key[1])
     return common_pb2.KvBlockExtraKey(
-        multimodal=common_pb2.KvMultimodalKey(identifier=key[1], offset=key[2])
+        multimodal=common_pb2.KvMultimodalKey(
+            identifier=key[1], offset=max(-(2**63), min(key[2], 2**63 - 1))
+        )
     )
 
 
@@ -607,28 +620,15 @@ class Normalizer:
         cache_salt = (event.cache_salt or None) or _salt_from_extra_keys(
             event.extra_keys, lora_name
         )
-        blocks_state = self.ranks.setdefault(rank, _RankState()).tiers.setdefault(tier, {})
+        state = self.ranks.get(rank)
+        existing_tier = state.tiers.get(tier) if state is not None else None
         if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
-            parent = blocks_state.get(event.parent_block_hash)
+            parent = (
+                existing_tier.get(event.parent_block_hash) if existing_tier is not None else None
+            )
             if parent is not None:
                 lora_name = lora_name if lora_name is not None else parent[0][0]
                 cache_salt = cache_salt if cache_salt is not None else parent[0][1]
-        namespace = (lora_name, cache_salt)
-        all_seen = True
-        for block_hash in event.block_hashes:
-            record = blocks_state.get(block_hash)
-            if record is None:
-                all_seen = False
-                blocks_state[block_hash] = (namespace, None, 1)
-            else:
-                # A second physical copy: the digest stays, one more copy counted.
-                blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
-        if all_seen:
-            self.counts.duplicate_stores += 1
-        if event.bigrams:
-            self.counts.bigram_stores += 1
-        if self.hash_check is not None:
-            self._verify_hashes(blocks_state, event, width, lora_name, cache_salt)
 
         cache_level = _CACHE_LEVEL[tier]
         extra_keys = event.extra_keys or []
@@ -662,6 +662,24 @@ class Normalizer:
         ):
             if value is not None:
                 setattr(stored, name, value)
+
+        blocks_state = self.ranks.setdefault(rank, _RankState()).tiers.setdefault(tier, {})
+        namespace = (lora_name, cache_salt)
+        all_seen = True
+        for block_hash in event.block_hashes:
+            record = blocks_state.get(block_hash)
+            if record is None:
+                all_seen = False
+                blocks_state[block_hash] = (namespace, None, 1)
+            else:
+                # A second physical copy: the digest stays, one more copy counted.
+                blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
+        if all_seen:
+            self.counts.duplicate_stores += 1
+        if event.bigrams:
+            self.counts.bigram_stores += 1
+        if self.hash_check is not None:
+            self._verify_hashes(blocks_state, event, width, lora_name, cache_salt)
         self.counts.forwarded_stored += 1
         return stored
 
@@ -670,19 +688,6 @@ class Normalizer:
         if admitted is None:
             return None
         tier, locality = admitted
-        state = self.ranks.get(rank)
-        if state is not None:
-            blocks_state = state.tiers.get(tier)
-            if blocks_state:
-                # One physical copy goes; the record goes with the last.
-                for block_hash in event.block_hashes:
-                    record = blocks_state.get(block_hash)
-                    if record is None:
-                        continue
-                    if record[2] <= 1:
-                        del blocks_state[block_hash]
-                    else:
-                        blocks_state[block_hash] = (record[0], record[1], record[2] - 1)
         removed = common_pb2.KvBlocksRemoved(
             block_hashes=event.block_hashes, tier=tier, locality=locality
         )
@@ -696,6 +701,19 @@ class Normalizer:
         ):
             if value is not None:
                 setattr(removed, name, value)
+        state = self.ranks.get(rank)
+        if state is not None:
+            blocks_state = state.tiers.get(tier)
+            if blocks_state:
+                # One physical copy goes; the record goes with the last.
+                for block_hash in event.block_hashes:
+                    record = blocks_state.get(block_hash)
+                    if record is None:
+                        continue
+                    if record[2] <= 1:
+                        del blocks_state[block_hash]
+                    else:
+                        blocks_state[block_hash] = (record[0], record[1], record[2] - 1)
         self.counts.forwarded_removed += 1
         return removed
 
@@ -897,6 +915,8 @@ def _vllm_hash_keys(keys, index: int):
         if key[0] == "text" and index == 0:
             tagged.append(("cache_salt", key[1]))
         elif key[0] == "multimodal":
+            if not -(2**64) <= key[2] < 2**64:
+                return _UNVERIFIABLE
             tagged.append(("mm", key[1], key[2]))
         elif key[0] == "blob":
             tagged.append(("prompt_embeds", key[1]))
