@@ -2113,7 +2113,8 @@ pub struct CitationsConfig {
 }
 
 /// Citation types
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[expect(
     clippy::enum_variant_names,
@@ -2595,12 +2596,22 @@ impl<'de> Deserialize<'de> for ThinkingDisplay {
 // `SerializeStruct::serialize_field` site so LLVM inlines the field write and
 // folds `State::First`/`State::Rest` away without changing serialized output.
 #[repr(transparent)]
-struct SerSlot<const SLOT: u8, T>(T);
+struct SerSlot<const SLOT: u8, T, const B: u8 = 0>(T);
 
-impl<const SLOT: u8, T: Serialize> Serialize for SerSlot<SLOT, T> {
+impl<const SLOT: u8, T: Serialize, const B: u8> Serialize for SerSlot<SLOT, T, B> {
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(serializer)
+    }
+}
+
+#[repr(transparent)]
+struct SerSome<const SLOT: u8, T, const B: u8 = 0>(T);
+
+impl<const SLOT: u8, T: Serialize, const B: u8> Serialize for SerSome<SLOT, T, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(&self.0)
     }
 }
 
@@ -2613,16 +2624,163 @@ macro_rules! ser_obj {
 }
 
 #[repr(transparent)]
-struct SerContentSlice<'a>(&'a [ContentBlock]);
+struct SerContentSlice<'a, const B: u8 = 1>(&'a [ContentBlock]);
 
-impl Serialize for SerContentSlice<'_> {
+impl<const B: u8> Serialize for SerContentSlice<'_, B> {
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for block in self.0 {
-            seq.serialize_element(block)?;
+            seq.serialize_element(&SerFullBlock::<B>(block))?;
         }
         seq.end()
+    }
+}
+
+macro_rules! ser_ref {
+    ($name:ident < $t:ty > |$v:ident, $s:ident| $body:expr) => {
+        #[repr(transparent)]
+        struct $name<'a>(&'a $t);
+        impl Serialize for $name<'_> {
+            #[inline(always)]
+            fn serialize<S: serde::Serializer>(&self, $s: S) -> Result<S::Ok, S::Error> {
+                let $v = self.0;
+                $body
+            }
+        }
+    };
+}
+
+#[inline(always)]
+fn is_fast_block(b: &ContentBlock) -> bool {
+    matches!(
+        b,
+        ContentBlock::Text {
+            citations: None,
+            ..
+        } | ContentBlock::Thinking { .. }
+            | ContentBlock::ToolUse {
+                caller: ToolUseCaller::Direct,
+                ..
+            }
+    )
+}
+
+struct SerDirectCaller<const B: u8 = 0>;
+impl<const B: u8> Serialize for SerDirectCaller<B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ser_obj!(s, "ToolUseCaller"; "type" => &SerSlot::<50, _, B>("direct"))
+    }
+}
+
+#[repr(transparent)]
+struct SerFastBlock<'a, const B: u8 = 0>(&'a ContentBlock);
+impl<const B: u8> Serialize for SerFastBlock<'_, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use ContentBlock as Cb;
+        match self.0 {
+            Cb::Text { text, .. } => {
+                let mut st = s.serialize_struct("ContentBlock", 2)?;
+                st.serialize_field("type", &SerSlot::<51, _, B>("text"))?;
+                st.serialize_field("text", &SerSlot::<52, _, B>(text.as_str()))?;
+                st.skip_field("citations")?;
+                st.end()
+            }
+            Cb::Thinking {
+                thinking,
+                signature,
+            } => {
+                ser_obj!(s, "ContentBlock"; "type" => &SerSlot::<53, _, B>("thinking"), "thinking" => &SerSlot::<54, _, B>(thinking.as_str()), "signature" => &SerSlot::<55, _, B>(signature.as_str()))
+            }
+            Cb::ToolUse {
+                id, name, input, ..
+            } => {
+                ser_obj!(s, "ContentBlock"; "type" => &SerSlot::<56, _, B>("tool_use"), "id" => &SerSlot::<57, _, B>(id.as_str()), "name" => &SerSlot::<58, _, B>(name.as_str()), "input" => &SerSlot::<59, _, B>(input), "caller" => &SerSlot::<60, _, B>(SerDirectCaller::<B>))
+            }
+            _ => s.serialize_unit(),
+        }
+    }
+}
+
+#[repr(transparent)]
+struct SerFullBlock<'a, const B: u8 = 1>(&'a ContentBlock);
+impl<const B: u8> Serialize for SerFullBlock<'_, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use ContentBlock as Cb;
+        match self.0 {
+            b if is_fast_block(b) => SerFastBlock::<B>(b).serialize(s),
+            Cb::Text {
+                text,
+                citations: Some(c),
+            } => {
+                ser_obj!(s, "ContentBlock"; "type" => &SerSlot::<8, _, B>("text"), "text" => &SerSlot::<9, _, B>(text.as_str()), "citations" => &SerSome::<39, _, B>(c.as_slice()))
+            }
+            Cb::ToolUse {
+                id,
+                name,
+                input,
+                caller,
+            } => {
+                ser_obj!(s, "ContentBlock"; "type" => &SerSlot::<13, _, B>("tool_use"), "id" => &SerSlot::<14, _, B>(id.as_str()), "name" => &SerSlot::<15, _, B>(name.as_str()), "input" => &SerSlot::<31, _, B>(input), "caller" => &SerSlot::<32, _, B>(caller))
+            }
+            b => serialize_cold_content_block(b, s),
+        }
+    }
+}
+
+ser_ref!(SerFastContentSlice<[ContentBlock]> |slice, s| {
+    let mut seq = s.serialize_seq(Some(slice.len()))?;
+    for block in slice {
+        seq.serialize_element(&SerFastBlock::<0>(block))?;
+    }
+    seq.end()
+});
+
+#[repr(transparent)]
+struct SerUsage<'a, const B: u8>(&'a Usage);
+impl<const B: u8> Serialize for SerUsage<'_, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_with::<B, _>(s)
+    }
+}
+
+ser_ref!(SerFullMessage<Message> |m, s| m.serialize_fields::<2, _, _, _>(SerContentSlice::<3>(&m.content), &m.usage, s));
+
+macro_rules! ser_cit {
+    ($s:expr, $ty:ident ($c:ident) { $($f:ident),+ } => $name:literal; $($k:literal => $v:expr),+ $(; opt $ok:literal => $ov:expr, $slot:literal)?) => {{
+        let $ty { $($f: _),+ } = $c;
+        let len = 0usize $(+ { let _ = $k; 1 })+ $(+ usize::from($ov.is_some()))?;
+        let mut st = $s.serialize_struct($name, len)?;
+        $(st.serialize_field($k, $v)?;)+
+        $(if let Some(v) = $ov { st.serialize_field($ok, &SerSome::<$slot, _>(v))?; } else { st.skip_field($ok)?; })?
+        st.end()
+    }};
+}
+
+impl Serialize for Citation {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::CharLocation(c) => {
+                ser_cit!(s, CharLocationCitation(c) { cited_text, document_index, document_title, start_char_index, end_char_index, file_id } => "CharLocationCitation"; "type" => &SerSlot::<84, _>("char_location"), "cited_text" => &SerSlot::<85, _>(c.cited_text.as_str()), "document_index" => &SerSlot::<86, _>(c.document_index), "document_title" => &SerSlot::<87, _>(c.document_title.as_deref()), "start_char_index" => &SerSlot::<88, _>(c.start_char_index), "end_char_index" => &SerSlot::<89, _>(c.end_char_index); opt "file_id" => c.file_id.as_deref(), 90)
+            }
+            Self::PageLocation(c) => {
+                ser_cit!(s, PageLocationCitation(c) { cited_text, document_index, document_title, start_page_number, end_page_number } => "PageLocationCitation"; "type" => &SerSlot::<110, _>("page_location"), "cited_text" => &SerSlot::<111, _>(c.cited_text.as_str()), "document_index" => &SerSlot::<112, _>(c.document_index), "document_title" => &SerSlot::<113, _>(c.document_title.as_deref()), "start_page_number" => &SerSlot::<114, _>(c.start_page_number), "end_page_number" => &SerSlot::<115, _>(c.end_page_number))
+            }
+            Self::ContentBlockLocation(c) => {
+                ser_cit!(s, ContentBlockLocationCitation(c) { cited_text, document_index, document_title, start_block_index, end_block_index } => "ContentBlockLocationCitation"; "type" => &SerSlot::<116, _>("content_block_location"), "cited_text" => &SerSlot::<117, _>(c.cited_text.as_str()), "document_index" => &SerSlot::<118, _>(c.document_index), "document_title" => &SerSlot::<119, _>(c.document_title.as_deref()), "start_block_index" => &SerSlot::<120, _>(c.start_block_index), "end_block_index" => &SerSlot::<121, _>(c.end_block_index))
+            }
+            Self::WebSearchResultLocation(c) => {
+                ser_cit!(s, WebSearchResultLocationCitation(c) { cited_text, url, title, encrypted_index } => "WebSearchResultLocationCitation"; "type" => &SerSlot::<122, _>("web_search_result_location"), "cited_text" => &SerSlot::<123, _>(c.cited_text.as_str()), "url" => &SerSlot::<124, _>(c.url.as_str()), "title" => &SerSlot::<125, _>(c.title.as_deref()), "encrypted_index" => &SerSlot::<126, _>(c.encrypted_index.as_str()))
+            }
+            Self::SearchResultLocation(c) => {
+                ser_cit!(s, SearchResultLocationCitation(c) { cited_text, search_result_index, source, title, start_block_index, end_block_index } => "SearchResultLocationCitation"; "type" => &SerSlot::<127, _>("search_result_location"), "cited_text" => &SerSlot::<128, _>(c.cited_text.as_str()), "search_result_index" => &SerSlot::<129, _>(c.search_result_index), "source" => &SerSlot::<130, _>(c.source.as_str()), "title" => &SerSlot::<131, _>(c.title.as_deref()), "start_block_index" => &SerSlot::<132, _>(c.start_block_index), "end_block_index" => &SerSlot::<133, _>(c.end_block_index))
+            }
+        }
     }
 }
 
@@ -2664,33 +2822,58 @@ pub struct Message {
     pub container: Option<Value>,
 }
 
-impl Serialize for Message {
-    #[inline(never)]
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Message {
+    #[inline(always)]
+    fn serialize_fields<const B: u8, C: Serialize, U: Serialize, S: serde::Serializer>(
+        &self,
+        c: C,
+        u: U,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         let Self {
             id,
             message_type,
             role,
-            content,
+            content: _,
             model,
             stop_reason,
             stop_sequence,
             stop_details,
-            usage,
+            usage: _,
             container,
         } = self;
-        ser_obj!(serializer, "Message";
-            "id" => &SerSlot::<0, _>(id.as_str()),
-            "type" => &SerSlot::<1, _>(message_type.as_str()),
-            "role" => &SerSlot::<2, _>(role.as_str()),
-            "content" => &SerContentSlice(content),
-            "model" => &SerSlot::<3, _>(model.as_str()),
-            "stop_reason" => &SerSlot::<4, _>(stop_reason.as_ref()),
-            "stop_sequence" => &SerSlot::<5, _>(stop_sequence.as_deref()),
-            "stop_details" => &SerSlot::<6, _>(stop_details.as_ref()),
-            "usage" => &SerSlot::<34, _>(usage),
-            "container" => &SerSlot::<7, _>(container.as_ref()),
+        ser_obj!(s, "Message";
+            "id" => &SerSlot::<0, _, B>(id.as_str()),
+            "type" => &SerSlot::<1, _, B>(message_type.as_str()),
+            "role" => &SerSlot::<2, _, B>(role.as_str()),
+            "content" => &c,
+            "model" => &SerSlot::<3, _, B>(model.as_str()),
+            "stop_reason" => &SerSlot::<4, _, B>(stop_reason.as_ref()),
+            "stop_sequence" => &SerSlot::<5, _, B>(stop_sequence.as_deref()),
+            "stop_details" => &SerSlot::<6, _, B>(stop_details.as_ref()),
+            "usage" => &SerSlot::<34, _, B>(u),
+            "container" => &SerSlot::<7, _, B>(container.as_ref()),
         )
+    }
+}
+
+#[inline(never)]
+fn serialize_message_full<S: serde::Serializer>(msg: &Message, s: S) -> Result<S::Ok, S::Error> {
+    msg.serialize_fields::<1, _, _, _>(SerContentSlice::<1>(&msg.content), &msg.usage, s)
+}
+
+impl Serialize for Message {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.content.iter().all(is_fast_block) {
+            let (c, u) = (
+                SerFastContentSlice(&self.content),
+                SerUsage::<0>(&self.usage),
+            );
+            self.serialize_fields::<0, _, _, _>(c, u, s)
+        } else {
+            serialize_message_full(self, s)
+        }
     }
 }
 
@@ -2763,7 +2946,6 @@ pub enum ContentBlock {
     Other(Value),
 }
 
-#[cold]
 #[inline(never)]
 fn serialize_cold_content_block<S: serde::Serializer>(
     block: &ContentBlock,
@@ -2771,7 +2953,7 @@ fn serialize_cold_content_block<S: serde::Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match block {
         ContentBlock::RedactedThinking { data } => {
-            ser_obj!(serializer, "ContentBlock"; "type" => "redacted_thinking", "data" => data)
+            ser_obj!(serializer, "ContentBlock"; "type" => &SerSlot::<91, _>("redacted_thinking"), "data" => &SerSlot::<92, _>(data.as_str()))
         }
         ContentBlock::ServerToolUse { id, name, input } => {
             ser_obj!(serializer, "ContentBlock"; "type" => "server_tool_use", "id" => id, "name" => name, "input" => input)
@@ -2933,7 +3115,8 @@ impl Serialize for ToolUseCaller {
 }
 
 /// Stop reasons
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model reached a natural stopping point
@@ -2952,6 +3135,22 @@ pub enum StopReason {
     /// `max_tokens`: the client treats it as truncated and does not retry
     /// with a larger budget
     ModelContextWindowExceeded,
+}
+
+impl Serialize for StopReason {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (idx, variant) = match self {
+            Self::EndTurn => (0, "end_turn"),
+            Self::MaxTokens => (1, "max_tokens"),
+            Self::StopSequence => (2, "stop_sequence"),
+            Self::ToolUse => (3, "tool_use"),
+            Self::PauseTurn => (4, "pause_turn"),
+            Self::Refusal => (5, "refusal"),
+            Self::ModelContextWindowExceeded => (6, "model_context_window_exceeded"),
+        };
+        serializer.serialize_unit_variant("StopReason", idx, variant)
+    }
 }
 
 /// Billing and rate-limit usage.
@@ -3001,9 +3200,9 @@ pub struct Usage {
 }
 
 #[repr(transparent)]
-struct SerCacheCreation<'a>(&'a CacheCreation);
+struct SerCacheCreation<'a, const B: u8>(&'a CacheCreation);
 
-impl Serialize for SerCacheCreation<'_> {
+impl<const B: u8> Serialize for SerCacheCreation<'_, B> {
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let CacheCreation {
@@ -3011,26 +3210,39 @@ impl Serialize for SerCacheCreation<'_> {
             ephemeral_1h_input_tokens,
         } = self.0;
         ser_obj!(serializer, "CacheCreation";
-            "ephemeral_5m_input_tokens" => &SerSlot::<21, _>(*ephemeral_5m_input_tokens),
-            "ephemeral_1h_input_tokens" => &SerSlot::<22, _>(*ephemeral_1h_input_tokens),
+            "ephemeral_5m_input_tokens" => &SerSlot::<21, _, B>(*ephemeral_5m_input_tokens),
+            "ephemeral_1h_input_tokens" => &SerSlot::<22, _, B>(*ephemeral_1h_input_tokens),
         )
     }
 }
 
 #[repr(transparent)]
-struct SerOutputTokensDetails<'a>(&'a OutputTokensDetails);
+struct SerServerToolUsage<'a, const B: u8>(&'a ServerToolUsage);
 
-impl Serialize for SerOutputTokensDetails<'_> {
+impl<const B: u8> Serialize for SerServerToolUsage<'_, B> {
     #[inline(always)]
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let OutputTokensDetails { thinking_tokens } = self.0;
-        ser_obj!(serializer, "OutputTokensDetails"; "thinking_tokens" => &SerSlot::<25, _>(*thinking_tokens))
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ser_obj!(s, "ServerToolUsage"; "web_search_requests" => &SerSlot::<38, _, B>(self.0.web_search_requests))
     }
 }
 
-impl Serialize for Usage {
-    #[inline(never)]
+#[repr(transparent)]
+struct SerOutputTokensDetails<'a, const B: u8>(&'a OutputTokensDetails);
+
+impl<const B: u8> Serialize for SerOutputTokensDetails<'_, B> {
+    #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let OutputTokensDetails { thinking_tokens } = self.0;
+        ser_obj!(serializer, "OutputTokensDetails"; "thinking_tokens" => &SerSlot::<25, _, B>(*thinking_tokens))
+    }
+}
+
+impl Usage {
+    #[inline(always)]
+    fn serialize_with<const B: u8, S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let Self {
             input_tokens,
             output_tokens,
@@ -3046,36 +3258,46 @@ impl Serialize for Usage {
             + usize::from(server_tool_use.is_some())
             + usize::from(output_tokens_details.is_some());
         let mut s = serializer.serialize_struct("Usage", len)?;
-        s.serialize_field("input_tokens", &SerSlot::<17, _>(*input_tokens))?;
-        s.serialize_field("output_tokens", &SerSlot::<18, _>(*output_tokens))?;
+        s.serialize_field("input_tokens", &SerSlot::<17, _, B>(*input_tokens))?;
+        s.serialize_field("output_tokens", &SerSlot::<18, _, B>(*output_tokens))?;
         s.serialize_field(
             "cache_creation_input_tokens",
-            &SerSlot::<19, _>(*cache_creation_input_tokens),
+            &SerSlot::<19, _, B>(*cache_creation_input_tokens),
         )?;
         s.serialize_field(
             "cache_read_input_tokens",
-            &SerSlot::<20, _>(*cache_read_input_tokens),
+            &SerSlot::<20, _, B>(*cache_read_input_tokens),
         )?;
         s.serialize_field(
             "cache_creation",
-            &SerSlot::<35, _>(cache_creation.as_ref().map(SerCacheCreation)),
+            &SerSlot::<35, _, B>(cache_creation.as_ref().map(SerCacheCreation::<B>)),
         )?;
-        if server_tool_use.is_some() {
-            s.serialize_field("server_tool_use", server_tool_use)?;
+        if let Some(stu) = server_tool_use {
+            let v = SerSome::<36, _, B>(SerServerToolUsage::<B>(stu));
+            s.serialize_field("server_tool_use", &v)?;
         } else {
             s.skip_field("server_tool_use")?;
         }
-        s.serialize_field("service_tier", &SerSlot::<23, _>(service_tier.as_deref()))?;
-        s.serialize_field("inference_geo", &SerSlot::<24, _>(inference_geo.as_deref()))?;
+        let tier = service_tier.as_deref();
+        s.serialize_field("service_tier", &SerSlot::<23, _, B>(tier))?;
+        let geo = inference_geo.as_deref();
+        s.serialize_field("inference_geo", &SerSlot::<24, _, B>(geo))?;
         if let Some(details) = output_tokens_details {
             s.serialize_field(
                 "output_tokens_details",
-                &Some(SerOutputTokensDetails(details)),
+                &SerSome::<37, _, B>(SerOutputTokensDetails::<B>(details)),
             )?;
         } else {
             s.skip_field("output_tokens_details")?;
         }
         s.end()
+    }
+}
+
+impl Serialize for Usage {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_with::<1, _>(serializer)
     }
 }
 
@@ -3182,35 +3404,96 @@ pub enum MessageStreamEvent {
     Error { error: ErrorResponse },
 }
 
+struct SerDeltaStr<'a, const A: u8, const B: u8>(&'static str, &'static str, &'a str);
+impl<const A: u8, const B: u8> Serialize for SerDeltaStr<'_, A, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut st = s.serialize_struct("ContentBlockDelta", 2)?;
+        st.serialize_field("type", &SerSlot::<A, _>(self.0))?;
+        st.serialize_field(self.1, &SerSlot::<B, _>(self.2))?;
+        st.end()
+    }
+}
+
+ser_ref!(SerMessageDelta<MessageDelta> |d, s| {
+    ser_obj!(s, "MessageDelta"; "stop_reason" => &SerSlot::<93, _>(d.stop_reason.as_ref()), "stop_sequence" => &SerSlot::<94, _>(d.stop_sequence.as_deref()), "stop_details" => &SerSlot::<95, _>(d.stop_details.as_ref()), "container" => &SerSlot::<96, _>(d.container.as_ref()))
+});
+ser_ref!(SerCitationsDelta<Citation> |c, s| {
+    ser_obj!(s, "ContentBlockDelta"; "type" => &SerSlot::<82, _>("citations_delta"), "citation" => &SerSlot::<83, _>(c))
+});
+ser_ref!(SerErrorDetails<ErrorDetails> |d, s| ser_cit!(s, ErrorDetails(d) { error_code, unsupported } => "ErrorDetails"; "error_code" => &SerSlot::<134, _>(d.error_code.as_str()); opt "unsupported" => d.unsupported.as_deref(), 135));
+ser_ref!(SerDetailedError<ErrorResponse> |e, s| ser_cit!(s, ErrorResponse(e) { error_type, message, details } => "ErrorResponse"; "type" => &SerSlot::<136, _>(e.error_type.as_str()), "message" => &SerSlot::<137, _>(e.message.as_str()); opt "details" => e.details.as_ref().map(SerErrorDetails), 138));
+
+#[inline(never)]
+fn serialize_complex_stream_event<S: serde::Serializer>(
+    event: &MessageStreamEvent,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match event {
+        MessageStreamEvent::MessageStart { message } => {
+            ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<61, _>("message_start"), "message" => &SerSlot::<62, _>(SerFullMessage(message)))
+        }
+        MessageStreamEvent::MessageDelta { delta, usage } => {
+            ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<63, _>("message_delta"), "delta" => &SerSlot::<64, _>(SerMessageDelta(delta)), "usage" => &SerSlot::<65, _>(usage))
+        }
+        MessageStreamEvent::ContentBlockStart {
+            index,
+            content_block,
+        } => {
+            ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<67, _>("content_block_start"), "index" => &SerSlot::<68, _>(*index), "content_block" => &SerSlot::<69, _>(SerFullBlock::<2>(content_block)))
+        }
+        MessageStreamEvent::ContentBlockDelta {
+            index,
+            delta: ContentBlockDelta::CitationsDelta { citation },
+        } => {
+            ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<70, _>("content_block_delta"), "index" => &SerSlot::<71, _>(*index), "delta" => &SerSlot::<72, _>(SerCitationsDelta(citation)))
+        }
+        _ => serializer.serialize_unit(),
+    }
+}
+
 impl Serialize for MessageStreamEvent {
-    #[inline]
+    #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use ContentBlockDelta as D;
         match self {
-            Self::ContentBlockDelta { index, delta } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<26, _>("content_block_delta"), "index" => &SerSlot::<27, _>(*index), "delta" => &SerSlot::<33, _>(delta))
+            Self::ContentBlockDelta {
+                index,
+                delta: D::TextDelta { text },
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<26, _>("content_block_delta"), "index" => &SerSlot::<27, _>(*index), "delta" => &SerSlot::<33, _>(SerDeltaStr::<43, 44>("text_delta", "text", text)))
             }
-            Self::MessageStart { message } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_start", "message" => message)
+            Self::ContentBlockDelta {
+                index,
+                delta: D::InputJsonDelta { partial_json },
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<40, _>("content_block_delta"), "index" => &SerSlot::<41, _>(*index), "delta" => &SerSlot::<42, _>(SerDeltaStr::<45, 46>("input_json_delta", "partial_json", partial_json)))
             }
-            Self::MessageDelta { delta, usage } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_delta", "delta" => delta, "usage" => usage)
+            Self::ContentBlockDelta {
+                index,
+                delta: D::ThinkingDelta { thinking },
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<79, _>("content_block_delta"), "index" => &SerSlot::<80, _>(*index), "delta" => &SerSlot::<81, _>(SerDeltaStr::<97, 98>("thinking_delta", "thinking", thinking)))
+            }
+            Self::ContentBlockDelta {
+                index,
+                delta: D::SignatureDelta { signature },
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<99, _>("content_block_delta"), "index" => &SerSlot::<100, _>(*index), "delta" => &SerSlot::<101, _>(SerDeltaStr::<102, 103>("signature_delta", "signature", signature)))
             }
             Self::MessageStop => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_stop")
-            }
-            Self::ContentBlockStart {
-                index,
-                content_block,
-            } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_start", "index" => index, "content_block" => content_block)
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<66, _>("message_stop"))
             }
             Self::ContentBlockStop { index } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_stop", "index" => index)
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<73, _>("content_block_stop"), "index" => &SerSlot::<74, _>(*index))
             }
-            Self::Ping => ser_obj!(serializer, "MessageStreamEvent"; "type" => "ping"),
+            Self::Ping => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<75, _>("ping"))
+            }
             Self::Error { error } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "error", "error" => error)
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<47, _>("error"), "error" => &SerSlot::<48, _>(SerDetailedError(error)))
             }
+            _ => serialize_complex_stream_event(self, serializer),
         }
     }
 }
