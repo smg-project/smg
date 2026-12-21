@@ -1414,3 +1414,44 @@ async fn a_purge_that_panicked_is_told_to_the_host_and_ends_the_task() {
         "no sweep, the unheard events, the panic: {said:?}"
     );
 }
+
+#[test]
+fn forget_workers_purges_flushed_workers_across_trees_sides_and_placement_maps() {
+    let mut stated = document(1_000, 0);
+    stated
+        .index
+        .insert("other*".to_owned(), entry(2_000, u32::MAX));
+    stated
+        .index
+        .insert("brief*".to_owned(), hashed(600, u32::MAX));
+    let trees = owner(stated);
+    sent(&trees, MODEL, &["http://ok:1", "http://fail:1"]);
+    sent(&trees, "other-a", &["http://ok:1", "http://fail:1"]);
+    let (map_a, map_b) = (trees.placement_map(MODEL), trees.placement_map("brief-a"));
+    let now = Instant::now();
+    for map in [&map_a, &map_b] {
+        placed(map, 1, "http://ok:1", now);
+        placed(map, 1, "http://fail:1", now);
+        placed(map, 2, "http://ok:1", now);
+    }
+
+    trees.forget_workers::<&str>(&[]);
+    assert!(holds(&trees, MODEL, &["http://fail:1", "http://ok:1"]));
+    assert!(holds(&trees, "other-a", &["http://fail:1", "http://ok:1"]));
+    assert_eq!(held(&map_a, 1), ["http://fail:1", "http://ok:1"]);
+    assert_eq!(held(&map_b, 1), ["http://fail:1", "http://ok:1"]);
+
+    trees.forget_workers(&["http://ok:1"]);
+    assert!(holds(&trees, MODEL, &["http://fail:1"]));
+    assert!(holds(&trees, "other-a", &["http://fail:1"]));
+    for map in [&map_a, &map_b] {
+        assert_eq!(held(map, 1), ["http://fail:1"]);
+        assert!(held(map, 2).is_empty());
+        assert_eq!(map.len(), 1);
+    }
+
+    sent(&trees, MODEL, &["http://ok:1"]);
+    placed(&map_a, 2, "http://ok:1", now);
+    assert!(holds(&trees, MODEL, &["http://fail:1", "http://ok:1"]));
+    assert_eq!(held(&map_a, 2), ["http://ok:1"]);
+}

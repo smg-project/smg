@@ -609,8 +609,8 @@ fn controller_for_ticket_keeps_aged_reserved_headroom_after_close_admission() {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [
-                { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-                { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+                { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+                { "priority": -1, "size": 4, "timeout_ms": 60_000 },
             ],
         },
     });

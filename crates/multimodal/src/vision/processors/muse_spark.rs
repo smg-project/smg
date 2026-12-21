@@ -17,7 +17,10 @@ use crate::{
         preprocessor_config::PreProcessorConfig,
         processor::{VideoClipOptions, VisionPreProcessor},
         rgb_runs::{self, RgbSplitter},
-        transforms::{resize_lanczos_torch_aa_rgb_bytes, rgb_bytes, ClipBicubic, TransformError},
+        transforms::{
+            resize_lanczos_torch_aa_rgb_bytes, rgb_bytes, ClipBicubic, ClipResizeScratch,
+            TransformError,
+        },
     },
 };
 
@@ -405,6 +408,7 @@ impl MuseSparkVisionProcessor {
         let groups = count.div_ceil(temporal);
         let mut plan: Option<ResizePlan> = None;
         let mut shared: Option<ClipBicubic> = None;
+        let mut resize_scratch = ClipResizeScratch::default();
         let mut slot_bufs: Vec<Vec<u8>> = Vec::new();
         let mut slot_count = 0usize;
         let mut original = (0u32, 0u32);
@@ -453,7 +457,8 @@ impl MuseSparkVisionProcessor {
                     buf.resize(frame_bytes, 0);
                     slot_bufs.push(buf);
                 }
-                if !kernels.resize_into(
+                if !resize_scratch.resize_into(
+                    kernels,
                     width as u32,
                     height as u32,
                     &data,
