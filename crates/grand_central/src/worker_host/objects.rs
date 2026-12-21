@@ -241,36 +241,34 @@ pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
 }
 
-/// Whole-engine rows (`url == engine`) never feed ranked upper ranks so a retiring plain stream
-/// cannot claim or clear `@1+` lanes across a plain-to-DP handoff.
-fn plain_fenced(laid: &Laid, upper_ranked: bool) -> bool {
-    laid.object.url() == engine_of(laid.object.as_ref())
-        && (laid.remainder.dp_size <= 1 || upper_ranked)
+/// Whole-engine rows (`url == engine`) are fenced from upper ranks when width-1 or beside a
+/// ranked `@0` row, keeping sole width-capable producers while fencing retiring plain streams.
+fn plain_fenced(h: &Held, laid: &Laid) -> bool {
+    let e = engine_of(laid.object.as_ref());
+    let r0 = |&(r, id): &(u16, WorkerId)| {
+        r == 0
+            && h.objects
+                .get(&id)
+                .is_some_and(|(_, u)| u.object.metadata().spec.url_is_ranked())
+    };
+    laid.object.url() == e
+        && (laid.remainder.dp_size <= 1 || h.ranks.get(e).is_some_and(|rs| rs.iter().any(r0)))
 }
 
-fn is_ranked_row(held: &Held, row: WorkerId) -> bool {
-    held.objects
-        .get(&row)
-        .is_some_and(|(_, u)| u.object.metadata().spec.url_is_ranked())
-}
-
-fn rank0_streaming(held: &Held, engine: &str, upper_ranked: bool) -> Option<ObjectId> {
-    let mut plain = None;
+fn rank0_streaming(held: &Held, engine: &str) -> Option<ObjectId> {
+    let mut only = None;
     for &(r, id) in held.tables.as_ref().and_then(|_| held.ranks.get(engine))? {
-        if let Some((o, l)) = (r == 0)
+        if let Some((o, _)) = (r == 0)
             .then(|| held.objects.get(&id))
             .flatten()
-            .filter(|(_, l)| l.remainder.signals.events)
+            .filter(|(_, l)| l.remainder.signals.events && !plain_fenced(held, l))
         {
-            if l.object.url() != engine {
-                return Some(o.clone());
-            }
-            if !plain_fenced(l, upper_ranked) {
-                plain = Some(o);
+            if only.replace(o).is_some() {
+                return None;
             }
         }
     }
-    plain.cloned()
+    only.cloned()
 }
 
 #[cfg(feature = "controller")]
@@ -612,8 +610,7 @@ impl<G: Generation> Objects<G> {
             if let Some(t) = held.tables.as_ref().filter(|_| dialed) {
                 let row = laid.remainder.row(laid.object.as_ref());
                 if t.member(&row).is_some() && rank > 0 {
-                    let ranked = laid.object.metadata().spec.url_is_ranked();
-                    reset.extend(rank0_streaming(&held, engine, ranked));
+                    reset.extend(rank0_streaming(&held, engine));
                 }
             }
             held.rows.insert(oid, laid);
@@ -791,7 +788,7 @@ impl<G: Generation> Objects<G> {
 
     /// The row of rank `rank` of the engine whose rank 0 row is `row` (`row` itself for rank 0);
     /// `None` if `row` is no held rank 0 row, no held row has that rank, or `row` is a plain
-    /// whole-engine row fenced from ranked upper ranks.
+    /// whole-engine row fenced from upper ranks.
     pub fn rank_row(&self, row: WorkerId, rank: u16) -> Option<WorkerId> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
@@ -801,12 +798,14 @@ impl<G: Generation> Objects<G> {
         if rank == 0 {
             return Some(row);
         }
+        if plain_fenced(&held, laid) {
+            return None;
+        }
         held.ranks
             .get(engine_of(laid.object.as_ref()))?
             .iter()
             .find(|&&(ranked, _)| ranked == rank)
-            .map(|&(_, target)| target)
-            .filter(|&target| !plain_fenced(laid, is_ranked_row(&held, target)))
+            .map(|&(_, row)| row)
     }
 
     pub(crate) fn rank_rows(&self, row: WorkerId) -> Vec<WorkerId> {
@@ -814,12 +813,10 @@ impl<G: Generation> Objects<G> {
         let lowest = held.objects.get(&row);
         let lowest = lowest.filter(|(_, laid)| laid.remainder.dp_rank == 0);
         let ranks = lowest.and_then(|(_, laid)| held.ranks.get(engine_of(laid.object.as_ref())));
-        let laid = lowest.map(|(_, laid)| laid);
+        let fenced = lowest.is_some_and(|(_, laid)| plain_fenced(&held, laid));
         let ranks = ranks.into_iter().flatten();
         ranks
-            .filter(|&&(_, id)| {
-                id == row || laid.is_none_or(|l| !plain_fenced(l, is_ranked_row(&held, id)))
-            })
+            .filter(|&&(_, id)| !fenced || id == row)
             .map(|&(_, ranked)| ranked)
             .collect()
     }
@@ -1103,11 +1100,7 @@ impl<G: Generation> Objects<G> {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
             if entries.state(row).is_some() && row.facts.dp_rank > 0 {
-                restart_r0 = rank0_streaming(
-                    &entries,
-                    dial_address(&row.facts),
-                    object.metadata().spec.url_is_ranked(),
-                );
+                restart_r0 = rank0_streaming(&entries, dial_address(&row.facts));
             }
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.

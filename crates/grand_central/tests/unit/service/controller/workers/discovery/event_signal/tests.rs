@@ -1421,7 +1421,7 @@ async fn plain_to_dp_transition_restarts_ranked_rank_0_events_stream() {
                     .remove(&bed.store, plain.id, plain.revision)
                     .expect("remove plain");
                 timeout(Duration::from_secs(2), async {
-                    while sink.has_feed(plain.id) {
+                    while collector.slot_ids(engine).await != (None, None) {
                         sleep(POLL).await;
                     }
                 })
@@ -1679,6 +1679,190 @@ async fn slow_removal_does_not_block_unrelated_signal_reconcile() {
             })
             .await
             .expect("parked removal drains once permits release");
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT, both).await.expect("test ends in time");
+}
+
+#[tokio::test]
+async fn sole_width_capable_base_row_routes_ranked_upper_and_transfers_on_ranked_r0() {
+    let bed = Bed::new();
+    let (feed, host) = KvFeed::with_host(Arc::clone(&bed.objects));
+    let sink = host.sink();
+    let tables = bed.objects.kv_tables().expect("tables");
+    let engine = "grpc://10.8.3.1:9000";
+    bed.enter("cache_aware", 1);
+
+    let lay = |key: &str, dp_rank: u16, dp_size: u16| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: engine.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            dp_rank,
+            dp_size,
+            ..WorkerFacts::default()
+        };
+        facts.signals.events = true;
+        bed.objects
+            .upsert(&bed.store, facts, Registrant::Control)
+            .expect("worker")
+    };
+    let r1_url = rank_url(engine, 1);
+    let r0_url = rank_url(engine, 0);
+    lay(engine, 0, 2);
+    lay(&r1_url, 1, 2);
+    let plain = bed.row(engine);
+    let r1 = bed.row(&r1_url);
+
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            let collector = feed.collector();
+            while !sink.has_feed(plain.id) {
+                sleep(POLL).await;
+            }
+            assert_eq!(
+                bed.objects.rank_row(plain.id, 1),
+                Some(r1.id),
+                "sole width-capable base row must route ranked upper row"
+            );
+            assert_eq!(bed.objects.rank_rows(plain.id), vec![plain.id, r1.id]);
+            assert_eq!(
+                sink.admit(plain.id, 1, chunk(), &stored(1)),
+                BatchOutcome::Applied
+            );
+            assert_eq!(tables.indexed_blocks(r1.id, 1), 1);
+
+            lay(&r0_url, 0, 2);
+            let r0 = bed.row(&r0_url);
+            assert_eq!(
+                bed.objects.rank_row(plain.id, 1),
+                None,
+                "base row must be fenced once ranked @0 appears"
+            );
+            assert_eq!(bed.objects.rank_row(r0.id, 1), Some(r1.id));
+            while !sink.has_feed(r0.id) {
+                sleep(POLL).await;
+            }
+            assert_eq!(
+                sink.admit(
+                    plain.id,
+                    1,
+                    BatchFacts {
+                        sequence: 2,
+                        ..BatchFacts::default()
+                    },
+                    &stored(1),
+                ),
+                BatchOutcome::Skipped
+            );
+
+            bed.objects
+                .remove(&bed.store, plain.id, plain.revision)
+                .expect("remove base row");
+            sink.resync(r0.id, None, ResyncReason::Snapshot);
+            assert_eq!(
+                sink.admit(r0.id, 1, chunk(), &stored(1)),
+                BatchOutcome::Applied
+            );
+            timeout(Duration::from_secs(2), async {
+                while collector.slot_ids(engine).await != (None, None) {
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("base stream drains");
+            assert_eq!(
+                tables.indexed_blocks(r1.id, 1),
+                1,
+                "retiring base row cleanup must not clear @1 after @0 took ownership"
+            );
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT, both).await.expect("test ends in time");
+}
+
+#[tokio::test]
+async fn competing_unfenced_rank0_streams_do_not_restart_and_drop_owned_upper_lane() {
+    let bed = Bed::new();
+    let (feed, host) = KvFeed::with_host(Arc::clone(&bed.objects));
+    let sink = host.sink();
+    let tables = bed.objects.kv_tables().expect("tables");
+    let engine = "grpc://10.8.4.1:9000";
+    let r0_url = format!("{engine}#0");
+    let r1_url = format!("{engine}#1");
+    let r2_url = format!("{engine}#2");
+    bed.enter("cache_aware", 1);
+
+    let lay = |key: &str, dp_rank: u16| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: engine.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            dp_rank,
+            dp_size: 3,
+            ..WorkerFacts::default()
+        };
+        facts.signals.events = true;
+        bed.objects
+            .upsert(&bed.store, facts, Registrant::Control)
+            .expect("worker")
+    };
+    lay(engine, 0);
+    lay(&r0_url, 0);
+    lay(&r1_url, 1);
+    let plain = bed.row(engine);
+    let r0 = bed.row(&r0_url);
+    let r1 = bed.row(&r1_url);
+
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            let collector = feed.collector();
+            while !sink.has_feed(plain.id) || !sink.has_feed(r0.id) {
+                sleep(POLL).await;
+            }
+            let slot_r0 = loop {
+                if let Some(id) = collector.slot_ids(&r0_url).await.0 {
+                    break id;
+                }
+                sleep(POLL).await;
+            };
+            assert_eq!(
+                sink.admit(r0.id, 1, chunk(), &stored(1)),
+                BatchOutcome::Applied
+            );
+            assert_eq!(tables.indexed_blocks(r1.id, 1), 1);
+
+            lay(&r2_url, 2);
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                collector.slot_ids(&r0_url).await.0,
+                Some(slot_r0),
+                "adding #2 must not restart #0 while an unfenced competing rank-0 stream stands"
+            );
+            assert_eq!(
+                tables.indexed_blocks(r1.id, 1),
+                1,
+                "#1 lane must stay intact when #2 joins beside competing rank-0 streams"
+            );
+            assert_eq!(
+                sink.admit(
+                    plain.id,
+                    1,
+                    BatchFacts {
+                        sequence: 2,
+                        ..BatchFacts::default()
+                    },
+                    &stored(1),
+                ),
+                BatchOutcome::Skipped,
+                "competing base stream must not steal #1 from #0"
+            );
             stop.send_replace(true);
         });
     };
