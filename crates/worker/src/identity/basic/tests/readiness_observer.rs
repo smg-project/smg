@@ -1046,3 +1046,75 @@ fn basic_worker_readiness_observer_cutoff_skips_observer_registered_after_transi
     assert_eq!(late.0.load(Ordering::SeqCst), 1);
     drop(late_guard);
 }
+
+#[test]
+fn basic_worker_readiness_observer_returned_publish_lock_defers_until_unlock() {
+    #[derive(Debug)]
+    struct ReadOtherSpy {
+        other: Arc<BasicWorker>,
+        calls: AtomicUsize,
+        observed: Mutex<Vec<bool>>,
+    }
+
+    impl WorkerReadinessObserver for ReadOtherSpy {
+        fn on_readiness_changed(&self) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.observed
+                .lock()
+                .push(self.other.routing_state().eligible_ignoring_overload());
+        }
+    }
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let worker_a = worker_with_breaker("http://ret-guard-a:8000", Duration::from_secs(60));
+        let worker_b = worker_with_breaker("http://ret-guard-b:8000", Duration::from_secs(60));
+        worker_a.set_status(WorkerStatus::Ready);
+        worker_b.set_status(WorkerStatus::Ready);
+        let rt_a = worker_a.runtime_state().expect("worker A runtime");
+        let rt_b = worker_b.runtime_state().expect("worker B runtime");
+
+        let spy_b = WorkerSpy::new(&worker_b);
+        let _guard_b_obs = rt_b
+            .register_readiness_observer(Arc::clone(&spy_b) as Arc<dyn WorkerReadinessObserver>);
+
+        let returned_b = rt_a.with_publish_lock(|| {
+            rt_b.with_publish_lock(|| rt_b.mark_published_stale());
+            rt_b.publish_lock()
+        });
+        assert_eq!(spy_b.calls(), 0);
+        drop(returned_b);
+        assert_eq!(spy_b.calls(), 2);
+        assert_eq!(spy_b.take_observed(), vec![true, true]);
+
+        let spy_a = Arc::new(ReadOtherSpy {
+            other: Arc::clone(&worker_b),
+            calls: AtomicUsize::new(0),
+            observed: Mutex::new(Vec::new()),
+        });
+        let _guard_a_obs = rt_a
+            .register_readiness_observer(Arc::clone(&spy_a) as Arc<dyn WorkerReadinessObserver>);
+
+        let raw_b = rt_b.publish_lock();
+        rt_b.mark_published_stale();
+        rt_a.with_publish_lock(|| rt_a.mark_published_stale());
+        assert_eq!(spy_a.calls.load(Ordering::SeqCst), 0);
+        drop(raw_b);
+        assert_eq!(spy_a.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::mem::take(&mut *spy_a.observed.lock()), vec![true]);
+        rt_b.flush_readiness_notifications();
+        assert_eq!(spy_b.calls(), 4);
+        let _ = tx.send(());
+    });
+
+    assert!(
+        !matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "returned publish_lock deadlocked deferred readiness observer"
+    );
+    handle
+        .join()
+        .expect("returned publish_lock test thread panicked");
+}
