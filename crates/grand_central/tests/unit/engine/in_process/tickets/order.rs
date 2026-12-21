@@ -15,7 +15,7 @@ fn entry(bands: (i32, i32)) -> BandTerms {
         starvation_threshold_ms: 500,
         queue_size: 64,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     }
 }
 
@@ -480,12 +480,12 @@ fn a_filing_that_would_not_fit_asks_no_pass() {
 
 #[test]
 fn a_look_judges_a_part_under_its_bands_ceiling() {
-    let reserving = BandTerms {
-        reserved_share: 0.5,
-        ..entry((-10, -1))
+    let half = BandTerms {
+        limit_percent: 50,
+        ..first_fit((-100, -100))
     };
     let pool = Pool {
-        entries: BandEntries::of([first_fit((-100, -100)), reserving]),
+        entries: BandEntries::of([half, entry((-10, -1))]),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,

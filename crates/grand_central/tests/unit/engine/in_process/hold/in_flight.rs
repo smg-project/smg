@@ -4703,8 +4703,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 4,
             ),
             json!([
-                { "priority": -11, "size": 4, "timeout_ms": 1000 },
-                { "priority": -1, "size": 4, "timeout_ms": 1000, "reserved_share": 0.5 }
+                { "priority": -11, "size": 4, "timeout_ms": 1000, "limit_percent": 50 },
+                { "priority": -1, "size": 4, "timeout_ms": 1000 }
             ]),
         );
         let engine4c = counting_hosted(&spec4c);

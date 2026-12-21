@@ -2948,12 +2948,16 @@ fn reserving_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
     batch["load_limits"]["single"][0]["limit"] = 2.into();
-    let under = serde_json::json!({ "priority": -1, "size": 1, "timeout_ms": 60_000 });
+    let under = serde_json::json!({
+        "priority": -1,
+        "size": 1,
+        "timeout_ms": 60_000,
+        "limit_percent": 50,
+    });
     let own = serde_json::json!({
         "priority": 0,
         "size": 1,
         "timeout_ms": 60_000,
-        "reserved_share": 0.5,
     });
     batch["scheduler"]["size"] = 1.into();
     batch["scheduler"]["queues"] = serde_json::json!([under, own]);
