@@ -1479,7 +1479,7 @@ fn iter_entries_skips_detached_and_replaced_queued_children() {
     let prefix_key = page_key_of(&prefix, PAGE_SIZE);
     let right_key = page_key_of(&suffixes[1], PAGE_SIZE);
     let prefix_node = Arc::clone(tree.root.children.get(&prefix_key).unwrap().value());
-    let replacement = Arc::new(Node::new(suffixes[1].clone()));
+    let replacement = Arc::new(Node::new(&suffixes[1], PAGE_SIZE, None));
     replacement.set_parent(&prefix_node, right_key);
     replacement.touch_tenant(&intern_tenant("w2"), 2, false);
     prefix_node.children.insert(right_key, replacement);
@@ -2179,7 +2179,7 @@ fn path_nodes(tree: &TokenTree, tokens: &[TokenId]) -> Vec<NodeRef> {
     while remaining.len() >= tree.page_size {
         let key = page_key_of(remaining, tree.page_size);
         let child = Arc::clone(current.children.get(&key).expect("edge").value());
-        let len = child.tokens.read().len();
+        let len = child.token_len();
         remaining = &remaining[len..];
         nodes.push(Arc::clone(&child));
         current = child;
@@ -2194,7 +2194,7 @@ fn reachable_tokens(tree: &TokenTree, tenant: &str) -> usize {
             .map(|child| {
                 let child = child.value();
                 let owned = if child.tenant_last_access_time.contains_key(tenant) {
-                    child.tokens.read().len()
+                    child.token_len()
                 } else {
                     0
                 };
@@ -2392,7 +2392,7 @@ fn test_match_and_insert_with_counts_stay_reachable_under_injected_evictions() {
 
 #[test]
 fn test_touch_any_tenant_reports_only_a_stamped_tenant() {
-    let node = Node::new(make_tokens(1, 1));
+    let node = Node::new(&make_tokens(1, 1), PAGE_SIZE, None);
     let (w1, w2) = (intern_tenant("w1"), intern_tenant("w2"));
     node.touch_tenant(&w1, 1, false);
     node.touch_tenant(&w2, 2, false);
@@ -2454,7 +2454,7 @@ fn test_touch_any_tenant_reports_only_a_stamped_tenant() {
 
 #[test]
 fn test_any_tenant_lookups_write_the_cache_on_a_miss() {
-    let node = Node::new(make_tokens(1, 1));
+    let node = Node::new(&make_tokens(1, 1), PAGE_SIZE, None);
     let w1 = intern_tenant("w1");
     // ts 1: the one-in-sixteen refresh does not fire; the cache stays empty.
     node.touch_tenant(&w1, 1, false);
@@ -2503,7 +2503,7 @@ fn hashed_nodes(tree: &TokenTree) -> Vec<(Vec<TokenId>, NodeRef)> {
     fn walk(node: &NodeRef, path: &mut Vec<TokenId>, out: &mut Vec<(Vec<TokenId>, NodeRef)>) {
         for child in &node.children {
             let child = child.value();
-            let edge = child.tokens.read().clone();
+            let edge = child.tokens_slice().to_vec();
             path.extend_from_slice(&edge);
             if child.path_hash.load(Ordering::Relaxed) != 0 {
                 out.push((path.clone(), Arc::clone(child)));
@@ -2902,10 +2902,14 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
     let entered = AtomicBool::new(false);
     let until = Instant::now() + Duration::from_secs(60);
 
+    let key = page_key_of(&prompt, PAGE_SIZE);
     thread::scope(|scope| {
-        let held = node.tokens.read();
+        let held = node.write_lock.lock();
         scope.spawn(|| tree.insert_tokens(&prompt[..PAGE_SIZE], "tenant2"));
-        while node.tokens.try_read().is_some() {
+        while !matches!(
+            tree.root.children.try_get(&key),
+            dashmap::try_result::TryResult::Locked
+        ) {
             assert!(Instant::now() < until, "the split never asked to write");
             thread::yield_now();
         }
@@ -2914,8 +2918,6 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
             let taken = tree.remove_tenant_and_cleanup(&node, &purged).0;
             tree.sub_tenant_tokens(&purged, taken);
         });
-        // The split is let go once the ownership left, as it does where the
-        // helper takes it ahead of the guard, or 50 ms into the helper's wait.
         while !entered.load(Ordering::Relaxed) {
             thread::yield_now();
         }
@@ -2926,7 +2928,7 @@ fn a_removal_beside_a_split_leaves_no_count_without_a_node() {
         drop(held);
     });
 
-    assert_eq!(node.tokens.read().len(), PAGE_SIZE);
+    assert_eq!(node.token_len(), PAGE_SIZE);
     tree.remove_tenant_all(&purged);
     assert!(
         !tree.get_tenant_token_counts().contains_key("tenant1"),
@@ -3213,7 +3215,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
         assert!(node_parent_is(&child, &tree.root));
         assert!(!node_parent_is(&child, &child));
 
-        let intermediate = Arc::new(Node::new(full[..PAGE_SIZE].to_vec()));
+        let intermediate = Arc::new(Node::new(&full[..PAGE_SIZE], PAGE_SIZE, None));
         intermediate.set_parent(&tree.root, p1_key);
         let stale_key = intern_tenant("stale-w");
         intermediate
@@ -3222,7 +3224,8 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
         *intermediate.last_tenant.write() = Some(stale_key);
 
         let result = thread::scope(|scope| {
-            let mut tokens_guard = child.tokens.write();
+            child.version.fetch_add(1, Ordering::Relaxed);
+            fence(Ordering::Release);
             let full_ref = &full;
             let reader = scope.spawn(|| {
                 if fused {
@@ -3235,10 +3238,10 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
                 thread::yield_now();
             }
             intermediate.children.insert(p2_key, Arc::clone(&child));
-            *tokens_guard = suffix.clone();
+            child.base.store(PAGE_SIZE as u32, Ordering::Release);
             child.set_parent(&intermediate, p2_key);
+            child.version.fetch_add(1, Ordering::Release);
             tree.root.children.insert(p1_key, Arc::clone(&intermediate));
-            drop(tokens_guard);
             reader.join().unwrap()
         });
         assert_eq!(result.matched_token_count, full.len());
@@ -3250,4 +3253,566 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
 
     make_split_case(false);
     make_split_case(true);
+}
+
+#[test]
+fn seqlock_odd_version_retries_until_split_completes() {
+    struct FinishOnDrop<'a>(&'a Node, bool);
+    impl Drop for FinishOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.version.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+    let full = make_tokens(1, 2);
+    let root = Arc::new(Node::new_root());
+    let child = Arc::new(Node::new(&full, PAGE_SIZE, None));
+    let key = page_key_of(&full, PAGE_SIZE);
+    child.set_parent(&root, key);
+    let root_ptr = Arc::as_ptr(&root) as usize;
+    let Span(b0, p0) = child.snapshot_span();
+    assert_eq!((b0, p0), (0, root_ptr));
+    assert_eq!(child.token_len(), 2 * PAGE_SIZE);
+    assert_eq!(child.tokens_slice(), &full[..]);
+
+    let intermediate = Arc::new(Node::new(&full[..PAGE_SIZE], PAGE_SIZE, None));
+    let inter_ptr = Arc::as_ptr(&intermediate) as usize;
+    let entered = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+
+    child.version.fetch_add(1, Ordering::Relaxed);
+    fence(Ordering::Release);
+    child.base.store(PAGE_SIZE as u32, Ordering::Release);
+    child.parent_ptr.store(0, Ordering::Release);
+
+    let Span(sb, sp) = thread::scope(|scope| {
+        let mut release = FinishOnDrop(&child, true);
+        let reader = scope.spawn(|| {
+            entered.store(true, Ordering::Release);
+            let res = child.snapshot_span();
+            finished.store(true, Ordering::Release);
+            res
+        });
+        while !entered.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        for _ in 0..256 {
+            assert!(!finished.load(Ordering::Acquire));
+            thread::yield_now();
+        }
+        child.set_parent(&intermediate, page_key_of(&full[PAGE_SIZE..], PAGE_SIZE));
+        child.version.fetch_add(1, Ordering::Release);
+        release.1 = false;
+        reader.join().unwrap()
+    });
+
+    assert_eq!((sb, sp), (PAGE_SIZE, inter_ptr));
+    assert_eq!(child.version.load(Ordering::Acquire), 2);
+    let Span(b1, p1) = child.snapshot_span();
+    assert_eq!((b1, p1), (PAGE_SIZE, inter_ptr));
+    assert_eq!(child.token_len(), PAGE_SIZE);
+    assert_eq!(child.tokens_slice(), &full[PAGE_SIZE..]);
+}
+
+#[test]
+fn repeated_splits_advance_base_and_preserve_slices_and_counts() {
+    let tree = TokenTree::new();
+    let full = make_tokens(1, 4);
+    let full_hash = crate::hash_token_path(&full);
+    tree.insert_tokens_with_hash(&full, "t1", full_hash);
+    let leaf = Arc::clone(
+        tree.root
+            .children
+            .get(&page_key_of(&full, PAGE_SIZE))
+            .unwrap()
+            .value(),
+    );
+    assert_eq!(leaf.token_len(), 4 * PAGE_SIZE);
+    assert_eq!(leaf.version.load(Ordering::Relaxed), 0);
+
+    for (pages, name) in [(1usize, "t2"), (2, "t3"), (3, "t4")] {
+        tree.insert_tokens(&full[..pages * PAGE_SIZE], name);
+    }
+
+    assert_eq!(leaf.base.load(Ordering::Acquire) as usize, 3 * PAGE_SIZE);
+    assert_eq!(leaf.token_len(), PAGE_SIZE);
+    assert_eq!(leaf.version.load(Ordering::Acquire), 6);
+    assert_eq!(leaf.tokens_slice(), &full[3 * PAGE_SIZE..]);
+
+    let (rebuilt, tenants) = tree.entry_by_hash(full_hash).expect("hashed leaf live");
+    assert_eq!(rebuilt, full);
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0].0.as_ref(), "t1");
+
+    for pages in 1..=4 {
+        let m = tree.match_prefix_with_counts(&full[..pages * PAGE_SIZE]);
+        assert_eq!(m.matched_token_count, pages * PAGE_SIZE);
+        let f = tree.match_and_insert_with(&full[..pages * PAGE_SIZE], |_| Some("t1"));
+        assert_eq!(f.matched_token_count, pages * PAGE_SIZE);
+    }
+
+    let entries: Vec<Vec<TokenId>> = tree.iter_entries().map(|(p, _)| p).collect();
+    assert_eq!(entries.len(), 5);
+    assert!(entries.contains(&full));
+    for (pages, name) in [(4usize, "t1"), (1, "t2"), (2, "t3"), (3, "t4")] {
+        let tid = tenant(name);
+        assert_eq!(tree.tenant_token_size(&tid), pages * PAGE_SIZE);
+        assert_eq!(reachable_tokens(&tree, name), pages * PAGE_SIZE);
+    }
+    for name in ["t1", "t2", "t3", "t4"] {
+        tree.remove_tenant_all(&tenant(name));
+    }
+    assert_eq!(tree.total_token_size(), 0);
+    assert!(tree.root.children.is_empty());
+}
+
+#[test]
+fn concurrent_seqlock_reads_beside_splits_and_removals() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let tree = Arc::new(TokenTree::new());
+    let prompts: Vec<Vec<TokenId>> = (0..16u32).map(|g| make_tokens(g * 1000 + 1, 4)).collect();
+    let hashes: Vec<u64> = prompts.iter().map(|p| crate::hash_token_path(p)).collect();
+    let tenants: Vec<String> = (0..4).map(|i| format!("seq-w{i}")).collect();
+
+    // Phase 1: concurrent lock-free reads + fused inserts beside splits (no removals).
+    let done = AtomicBool::new(false);
+    let barrier = std::sync::Barrier::new(9);
+    thread::scope(|scope| {
+        let _stop = SetOnDrop(&done);
+        for r in 0..8usize {
+            let (tree, prompts, hashes, tenants, done, barrier) =
+                (&tree, &prompts, &hashes, &tenants, &done, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                let mut i = r;
+                while !done.load(Ordering::Acquire) {
+                    let p = &prompts[i % prompts.len()];
+                    let m = tree.match_prefix_with_counts(p);
+                    assert_eq!(m.matched_token_count % PAGE_SIZE, 0);
+                    assert!(m.matched_token_count <= p.len());
+                    let t_name = &tenants[(i + r) % tenants.len()];
+                    let f = tree.match_and_insert_with(p, |_| Some(t_name.as_str()));
+                    assert_eq!(f.matched_token_count % PAGE_SIZE, 0);
+                    assert!(f.matched_token_count <= p.len());
+                    if i % 8 == 0 {
+                        if let Some((path, _)) = tree.entry_by_hash(hashes[i % hashes.len()]) {
+                            assert_eq!(path, *p);
+                        }
+                    }
+                    if i % 32 == 0 {
+                        for (path, _) in tree.iter_entries() {
+                            assert_eq!(path.len() % PAGE_SIZE, 0);
+                        }
+                    }
+                    i += 1;
+                }
+            });
+        }
+        barrier.wait();
+        for round in 0..16usize {
+            for (g, p) in prompts.iter().enumerate() {
+                let t0 = &tenants[round % tenants.len()];
+                let t1 = &tenants[(round + 1) % tenants.len()];
+                tree.insert_tokens_with_hash(p, t0, hashes[g]);
+                for pages in [3, 2, 1] {
+                    tree.insert_tokens(&p[..pages * PAGE_SIZE], t1);
+                }
+            }
+        }
+    });
+
+    // Phase 2: read-only fused walks, hash lookups, and iteration beside splits and removals.
+    let done2 = AtomicBool::new(false);
+    let barrier2 = std::sync::Barrier::new(9);
+    thread::scope(|scope| {
+        let _stop = SetOnDrop(&done2);
+        for r in 0..8usize {
+            let (tree, prompts, hashes, done2, barrier2) =
+                (&tree, &prompts, &hashes, &done2, &barrier2);
+            scope.spawn(move || {
+                barrier2.wait();
+                let mut i = r;
+                while !done2.load(Ordering::Acquire) {
+                    let p = &prompts[i % prompts.len()];
+                    let f = tree.match_and_insert_with(p, |_| None);
+                    assert_eq!(f.matched_token_count % PAGE_SIZE, 0);
+                    assert!(f.matched_token_count <= p.len());
+                    if i % 8 == 0 {
+                        if let Some((path, _)) = tree.entry_by_hash(hashes[i % hashes.len()]) {
+                            assert_eq!(path, *p);
+                        }
+                    }
+                    if i % 32 == 0 {
+                        for (path, _) in tree.iter_entries() {
+                            assert_eq!(path.len() % PAGE_SIZE, 0);
+                        }
+                    }
+                    i += 1;
+                }
+            });
+        }
+        barrier2.wait();
+        for round in 0..24usize {
+            for (g, p) in prompts.iter().enumerate() {
+                let t0 = &tenants[round % tenants.len()];
+                let t1 = &tenants[(round + 1) % tenants.len()];
+                tree.insert_tokens_with_hash(p, t0, hashes[g]);
+                for pages in [3, 2, 1] {
+                    tree.insert_tokens(&p[..pages * PAGE_SIZE], t1);
+                }
+            }
+            let purge = tenant(&tenants[(round + 2) % tenants.len()]);
+            if round % 2 == 0 {
+                tree.remove_tenant_all(&purge);
+            } else {
+                tree.evict_tenant(&purge, PAGE_SIZE * 4);
+            }
+        }
+    });
+
+    let mut sum = 0;
+    for name in &tenants {
+        let tid = tenant(name);
+        let counted = tree.tenant_token_size(&tid);
+        assert_eq!(counted, reachable_tokens(&tree, name));
+        sum += counted;
+    }
+    assert_eq!(tree.total_token_size(), sum);
+    for name in &tenants {
+        tree.remove_tenant_all(&tenant(name));
+    }
+    assert_eq!(tree.total_token_size(), 0);
+    assert!(tree.root.children.is_empty());
+}
+
+#[test]
+fn split_descending_prefixes_bounds_retained_token_buffers() {
+    fn unique_buf_capacity(root: &NodeRef) -> (usize, usize) {
+        let mut seen: HashMap<*const TokenId, usize> = HashMap::new();
+        let mut stack = vec![Arc::clone(root)];
+        while let Some(node) = stack.pop() {
+            for entry in &node.children {
+                let child = Arc::clone(entry.value());
+                let slice = child.buf.as_slice();
+                seen.insert(slice.as_ptr(), slice.len());
+                stack.push(child);
+            }
+        }
+        (seen.len(), seen.values().sum())
+    }
+    fn shared_arc(buf: &TokenBuf) -> &Arc<[TokenId]> {
+        match buf {
+            TokenBuf::Shared(arc) => arc,
+            TokenBuf::Owned(_) => panic!("expected Shared TokenBuf"),
+        }
+    }
+
+    let pages = 64usize;
+    let full = make_tokens(1, pages);
+    let full_hash = crate::hash_token_path(&full);
+    let tree = TokenTree::new();
+    tree.insert_tokens_with_hash(&full, "t1", full_hash);
+    for p in (1..pages).rev() {
+        tree.insert_tokens(&full[..p * PAGE_SIZE], "t2");
+    }
+
+    let (unique_bufs, retained_cap) = unique_buf_capacity(&tree.root);
+    assert!(
+        unique_bufs < pages,
+        "expected shared buffers, got {unique_bufs}"
+    );
+    assert!(
+        retained_cap < 2 * full.len(),
+        "retained capacity {retained_cap} should stay below 2x {}",
+        full.len()
+    );
+    let (rebuilt, _) = tree.entry_by_hash(full_hash).expect("hashed leaf live");
+    assert_eq!(rebuilt, full);
+    for p in 1..=pages {
+        let prefix = &full[..p * PAGE_SIZE];
+        assert_eq!(
+            tree.match_prefix_with_counts(prefix).matched_token_count,
+            prefix.len()
+        );
+        assert_eq!(
+            tree.match_and_insert_with(prefix, |_| None)
+                .matched_token_count,
+            prefix.len()
+        );
+    }
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), full.len());
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t2")),
+        (pages - 1) * PAGE_SIZE
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), full.len());
+    assert_eq!(reachable_tokens(&tree, "t2"), (pages - 1) * PAGE_SIZE);
+
+    let tree_bal = TokenTree::new();
+    tree_bal.insert_tokens_with_hash(&full, "t1", full_hash);
+    let mut intervals = std::collections::VecDeque::from([(0usize, pages)]);
+    while let Some((lo, hi)) = intervals.pop_front() {
+        if hi - lo <= 1 {
+            continue;
+        }
+        let mid = lo + (hi - lo) / 2;
+        tree_bal.insert_tokens(&full[..mid * PAGE_SIZE], "t2");
+        intervals.push_back((lo, mid));
+        intervals.push_back((mid, hi));
+    }
+    let bal_nodes = path_nodes(&tree_bal, &full);
+    assert_eq!(bal_nodes.len(), pages);
+    assert!(bal_nodes.iter().all(|n| n.token_len() == PAGE_SIZE));
+    let (bal_bufs, bal_cap) = unique_buf_capacity(&tree_bal.root);
+    assert!(
+        bal_bufs < pages,
+        "expected shared buffers on balanced splits, got {bal_bufs}"
+    );
+    assert!(
+        bal_cap <= 2 * full.len(),
+        "balanced-split retained capacity {bal_cap} should stay <= 2x {}",
+        full.len()
+    );
+    let (bal_rebuilt, _) = tree_bal.entry_by_hash(full_hash).expect("hashed leaf live");
+    assert_eq!(bal_rebuilt, full);
+    for p in 1..=pages {
+        let prefix = &full[..p * PAGE_SIZE];
+        assert_eq!(
+            tree_bal
+                .match_prefix_with_counts(prefix)
+                .matched_token_count,
+            prefix.len()
+        );
+        assert_eq!(
+            tree_bal
+                .match_and_insert_with(prefix, |_| None)
+                .matched_token_count,
+            prefix.len()
+        );
+    }
+    assert_eq!(tree_bal.tenant_token_size(&tenant("t1")), full.len());
+    assert_eq!(
+        tree_bal.tenant_token_size(&tenant("t2")),
+        (pages - 1) * PAGE_SIZE
+    );
+    assert_eq!(reachable_tokens(&tree_bal, "t1"), full.len());
+    assert_eq!(reachable_tokens(&tree_bal, "t2"), (pages - 1) * PAGE_SIZE);
+
+    assert!(matches!(
+        Node::new(&make_tokens(99, 1), PAGE_SIZE, None).buf,
+        TokenBuf::Owned(_)
+    ));
+    assert!(matches!(
+        Node::new(&make_tokens(99, 4), PAGE_SIZE, None).buf,
+        TokenBuf::Owned(_)
+    ));
+    assert!(matches!(
+        Node::new(&make_tokens(99, 5), PAGE_SIZE, None).buf,
+        TokenBuf::Shared(_)
+    ));
+
+    let four = make_tokens(10_000, 4);
+    let tree_owned = TokenTree::new();
+    tree_owned.insert_tokens(&four, "t1");
+    {
+        let leaf = tree_owned
+            .root
+            .children
+            .get(&page_key_of(&four, PAGE_SIZE))
+            .unwrap();
+        assert!(matches!(leaf.value().buf, TokenBuf::Owned(_)));
+    }
+    for p in (1..4).rev() {
+        tree_owned.insert_tokens(&four[..p * PAGE_SIZE], "t2");
+    }
+    let (_, owned_cap) = unique_buf_capacity(&tree_owned.root);
+    assert!(
+        owned_cap <= 2 * four.len(),
+        "4-page owned splits retained {owned_cap} > 2x {}",
+        four.len()
+    );
+    let owned_nodes = path_nodes(&tree_owned, &four);
+    assert_eq!(owned_nodes.len(), 4);
+    assert!(matches!(owned_nodes[0].buf, TokenBuf::Owned(_)));
+    assert!(matches!(owned_nodes[1].buf, TokenBuf::Shared(_)));
+    assert!(matches!(owned_nodes[2].buf, TokenBuf::Shared(_)));
+    assert!(Arc::ptr_eq(
+        shared_arc(&owned_nodes[1].buf),
+        shared_arc(&owned_nodes[2].buf)
+    ));
+    assert!(matches!(owned_nodes[3].buf, TokenBuf::Owned(_)));
+
+    let six = make_tokens(15_000, 6);
+    let tree_share = TokenTree::new();
+    tree_share.insert_tokens(&six, "t1");
+    let leaf_share = Arc::clone(
+        tree_share
+            .root
+            .children
+            .get(&page_key_of(&six, PAGE_SIZE))
+            .unwrap()
+            .value(),
+    );
+    let orig_share_buf = Arc::clone(shared_arc(&leaf_share.buf));
+    tree_share.insert_tokens(&six[..4 * PAGE_SIZE], "t2");
+    let prefix_share = Arc::clone(
+        tree_share
+            .root
+            .children
+            .get(&page_key_of(&six, PAGE_SIZE))
+            .unwrap()
+            .value(),
+    );
+    assert!(Arc::ptr_eq(shared_arc(&prefix_share.buf), &orig_share_buf));
+    assert_eq!(prefix_share.base.load(Ordering::Acquire), 0);
+    assert_eq!(prefix_share.end as usize, 4 * PAGE_SIZE);
+    assert_eq!(prefix_share.token_len(), 4 * PAGE_SIZE);
+    assert_eq!(prefix_share.tokens_slice(), &six[..4 * PAGE_SIZE]);
+    assert_eq!(
+        leaf_share.base.load(Ordering::Acquire) as usize,
+        4 * PAGE_SIZE
+    );
+    assert_eq!(leaf_share.end as usize, 6 * PAGE_SIZE);
+
+    let tree_half = TokenTree::new();
+    tree_half.insert_tokens(&six, "t1");
+    tree_half.insert_tokens(&six[..3 * PAGE_SIZE], "t2");
+    {
+        let prefix = tree_half
+            .root
+            .children
+            .get(&page_key_of(&six, PAGE_SIZE))
+            .unwrap();
+        let leaf = prefix
+            .value()
+            .children
+            .get(&page_key_of(&six[3 * PAGE_SIZE..], PAGE_SIZE))
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            shared_arc(&prefix.value().buf),
+            shared_arc(&leaf.value().buf)
+        ));
+        assert_eq!(prefix.value().base.load(Ordering::Acquire), 0);
+        assert_eq!(prefix.value().end as usize, 3 * PAGE_SIZE);
+        assert_eq!(prefix.value().tokens_slice(), &six[..3 * PAGE_SIZE]);
+        assert_eq!(
+            leaf.value().base.load(Ordering::Acquire) as usize,
+            3 * PAGE_SIZE
+        );
+        assert_eq!(leaf.value().end as usize, 6 * PAGE_SIZE);
+    }
+
+    let five = make_tokens(20_000, 5);
+    let tree_below_half = TokenTree::new();
+    tree_below_half.insert_tokens(&five, "t1");
+    let orig_below_weak = {
+        let leaf = tree_below_half
+            .root
+            .children
+            .get(&page_key_of(&five, PAGE_SIZE))
+            .unwrap();
+        Arc::downgrade(shared_arc(&leaf.value().buf))
+    };
+    tree_below_half.insert_tokens(&five[..2 * PAGE_SIZE], "t2");
+    {
+        let prefix = tree_below_half
+            .root
+            .children
+            .get(&page_key_of(&five, PAGE_SIZE))
+            .unwrap();
+        let leaf = prefix
+            .value()
+            .children
+            .get(&page_key_of(&five[2 * PAGE_SIZE..], PAGE_SIZE))
+            .unwrap();
+        assert!(!Arc::ptr_eq(
+            shared_arc(&prefix.value().buf),
+            shared_arc(&leaf.value().buf)
+        ));
+        assert_eq!(prefix.value().buf.as_slice().len(), 2 * PAGE_SIZE);
+        assert_eq!(prefix.value().end as usize, 2 * PAGE_SIZE);
+        assert_eq!(prefix.value().tokens_slice(), &five[..2 * PAGE_SIZE]);
+    }
+    tree_below_half.remove_tenant_all(&tenant("t1"));
+    assert_eq!(orig_below_weak.strong_count(), 0);
+    assert_eq!(
+        unique_buf_capacity(&tree_below_half.root),
+        (1, 2 * PAGE_SIZE)
+    );
+
+    let tree_small = TokenTree::new();
+    tree_small.insert_tokens(&full, "t1");
+    let orig_small_weak = {
+        let leaf = tree_small
+            .root
+            .children
+            .get(&page_key_of(&full, PAGE_SIZE))
+            .unwrap();
+        Arc::downgrade(shared_arc(&leaf.value().buf))
+    };
+    tree_small.insert_tokens(&full[..PAGE_SIZE], "t2");
+    {
+        let prefix = tree_small
+            .root
+            .children
+            .get(&page_key_of(&full, PAGE_SIZE))
+            .unwrap();
+        assert!(matches!(prefix.value().buf, TokenBuf::Owned(_)));
+    }
+    tree_small.remove_tenant_all(&tenant("t1"));
+    assert_eq!(orig_small_weak.strong_count(), 0);
+    assert_eq!(unique_buf_capacity(&tree_small.root), (1, PAGE_SIZE));
+    assert_eq!(
+        tree_small
+            .match_prefix_with_counts(&full)
+            .matched_token_count,
+        PAGE_SIZE
+    );
+
+    let tree_mid = TokenTree::new();
+    tree_mid.insert_tokens(&five, "t1");
+    tree_mid.insert_tokens(&five[..2 * PAGE_SIZE], "t2");
+    tree_mid.insert_tokens(&five[..3 * PAGE_SIZE], "t3");
+    let p2 = Arc::clone(
+        tree_mid
+            .root
+            .children
+            .get(&page_key_of(&five, PAGE_SIZE))
+            .unwrap()
+            .value(),
+    );
+    let mid = Arc::clone(
+        p2.children
+            .get(&page_key_of(&five[2 * PAGE_SIZE..], PAGE_SIZE))
+            .unwrap()
+            .value(),
+    );
+    let tail = Arc::clone(
+        mid.children
+            .get(&page_key_of(&five[3 * PAGE_SIZE..], PAGE_SIZE))
+            .unwrap()
+            .value(),
+    );
+    assert!(!Arc::ptr_eq(shared_arc(&p2.buf), shared_arc(&tail.buf)));
+    assert!(Arc::ptr_eq(shared_arc(&mid.buf), shared_arc(&tail.buf)));
+    assert_eq!(mid.base.load(Ordering::Acquire) as usize, 2 * PAGE_SIZE);
+    assert_eq!(mid.end as usize, 3 * PAGE_SIZE);
+    assert_eq!(mid.token_len(), PAGE_SIZE);
+    assert_eq!(mid.tokens_slice(), &five[2 * PAGE_SIZE..3 * PAGE_SIZE]);
+    assert_eq!(
+        tree_mid.match_prefix_with_counts(&five).matched_token_count,
+        five.len()
+    );
+    assert_eq!(
+        tree_mid
+            .match_and_insert_with(&five[..3 * PAGE_SIZE], |_| None)
+            .matched_token_count,
+        3 * PAGE_SIZE
+    );
 }
