@@ -821,3 +821,6 @@ async fn an_exhausted_kv_index_falls_back_to_a_loads_only_stream() {
     monitor.on_worker_removed(&worker_url).await;
     server.abort();
 }
+
+#[path = "mixed_fleet_recovery.rs"]
+mod mixed_fleet_recovery;

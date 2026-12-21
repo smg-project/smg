@@ -24,6 +24,8 @@
 //!
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
+#[cfg(feature = "in-process")]
+use super::pair;
 use super::{
     classed, engines::run_owned, filter, fold_survivors, leads, places, reason_of, run_single,
     score_and_pick, score_survivors, shed, single_emptied, trace_of, Assignment, Binding, Buffers,
@@ -736,6 +738,43 @@ impl<'a> Half<'a> {
         )
     }
 
+    #[cfg(feature = "in-process")]
+    fn steered_prefill(
+        &self,
+        pool: &PoolFacts<'_>,
+        scratch: &mut Scratch,
+        keep: bool,
+    ) -> (Decision, u32) {
+        let key = if keep
+            && !self.placed
+            && !scratch.single.turnless
+            && self.profile.picker.takes_turns()
+            && !self.profile.picker.by_assignment()
+        {
+            pair::prefill_set_key(&scratch.decode.before_soft, self.cx.places, self.rows.len())
+        } else {
+            0
+        };
+        let (p, f, r) = (self.profile, self.facts, self.rows);
+        let kept = (key != 0 && !self.cx.excluded.is_empty())
+            .then(|| pair::kept_turn(true, self.index, p, self.cx, key))
+            .flatten();
+        let step = kept
+            .and_then(|at| {
+                scratch.single.keep_place::<true>(
+                    p,
+                    self.index,
+                    f,
+                    pool,
+                    r,
+                    at,
+                    LiftedVeto::Overload,
+                )
+            })
+            .unwrap_or_else(|| self.steered(pool, &mut scratch.single));
+        (step, key)
+    }
+
     fn checks_capacity(&self) -> bool {
         self.profile
             .hard_filters()
@@ -846,6 +885,10 @@ pub(super) fn paired<const SHADOW: bool>(
         let mut trace = if full {
             trace_of(prefill.index, prefill.facts, pool, prefill.rows, &[], &[])
         } else {
+            #[cfg(feature = "in-process")]
+            let (step, prefill_key) =
+                prefill.steered_prefill(pool, scratch, !SHADOW && lifted == LiftedVeto::Overload);
+            #[cfg(not(feature = "in-process"))]
             let step = prefill.steered(pool, &mut scratch.single);
             let Decision::Pick(mut taken) = step else {
                 return Some(step.of_side(PairSide::Prefill));
@@ -855,6 +898,11 @@ pub(super) fn paired<const SHADOW: bool>(
                 || !prefill.checks_capacity()
                 || prefill.row(taken.targets.first()?.position)?.has_capacity
             {
+                #[cfg(feature = "in-process")]
+                if prefill_key != 0 {
+                    scratch.single.turned = Some(prefill.index);
+                    scratch.prefill_key = prefill_key;
+                }
                 return Some(Decision::Pick(taken));
             }
             taken.trace
