@@ -1373,8 +1373,12 @@ fn a_prefill_shadow_does_not_overwrite_the_live_prefill_turn_under_overload() {
 fn an_unpinned_prefill_session_under_delegate_keeps_its_turn_and_a_pinned_session_keeps_its_pin() {
     let engine = filtered(DecodePick::WithPrefill, &[], |document| {
         document.view.headers.push("x-session-id".into());
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                .expect("a routing key"),
+        );
         let rule: SessionsSpec = serde_json::from_str(
-            r#"{"sticky_header":"x-session-id","assignment":"delegate","sides":["prefill"],"inflight_cap":65535}"#,
+            r#"{"assignment":"delegate","sides":["prefill"],"inflight_cap":65535}"#,
         )
         .expect("valid session spec");
         document.sessions.insert("sticky".into(), rule);

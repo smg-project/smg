@@ -1,0 +1,26 @@
+# The prefill worker may have one request in flight. The scheduler holds a
+# pair that finds it there, in a queue of one place, until that prefill ends.
+# No limit reads the decode worker.
+apiVersion: smg.policy/v1
+profiles:
+  prefill_rr:
+    pick: round-robin
+  decode_rr:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      prefill:
+        - limit: 1
+          metrics: [{ name: sent.in_flight }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 1
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_rr, decode: decode_rr }
+    admission: gate

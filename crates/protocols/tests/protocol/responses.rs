@@ -6622,3 +6622,378 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
         r#"f(background)= | None | f(conversation)= | struct(ResponseConversation,1) | f(id)= | str("conv_1") | end_struct | f(status)="#
     ));
 }
+
+#[test]
+fn response_input_deserialize_covers_strings_items_size_hint_cap_and_error_paths() {
+    use serde::{
+        de::{
+            value::Error as DeValueError, DeserializeSeed, Deserializer, Error as DeError,
+            SeqAccess, Visitor,
+        },
+        Deserialize,
+    };
+
+    let borrowed: ResponseInput =
+        serde_json::from_str(r#""plain text""#).expect("borrowed string deserializes");
+    assert!(matches!(borrowed, ResponseInput::Text(ref s) if s == "plain text"));
+
+    let escaped: ResponseInput =
+        serde_json::from_str(r#""line1\n\"line2\"""#).expect("escaped string deserializes");
+    assert!(matches!(escaped, ResponseInput::Text(ref s) if s == "line1\n\"line2\""));
+
+    let owned: ResponseInput =
+        serde_json::from_value(json!("owned text")).expect("owned Value string deserializes");
+    assert!(matches!(owned, ResponseInput::Text(ref s) if s == "owned text"));
+
+    let empty: ResponseInput = serde_json::from_str("[]").expect("empty array deserializes");
+    match empty {
+        ResponseInput::Items(items) => {
+            assert!(items.is_empty());
+            assert_eq!(items.capacity(), 0);
+        }
+        ResponseInput::Text(_) => panic!("expected empty items"),
+    }
+
+    let multi: ResponseInput = serde_json::from_str(
+        r#"[
+            {"role":"user","content":"hi"},
+            {"type":"item_reference","id":"item_1"},
+            {"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c1","output":"ok"}
+        ]"#,
+    )
+    .expect("multi-item array deserializes");
+    assert!(matches!(multi, ResponseInput::Items(ref items) if items.len() == 4));
+
+    for bad in ["null", "true", "42", "-7", "1.5", "{}"] {
+        let err = serde_json::from_str::<ResponseInput>(bad)
+            .expect_err("non-string non-array input must fail")
+            .to_string();
+        assert!(
+            err.contains("expected a string or an array of input items"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+
+    for malformed in [
+        r#"[{"role":"user","content":1e400}]"#,
+        r#"[{"role":"user","content":"\udc00"}]"#,
+        r#"[{"role":"user","content":"ok"}, 1e400]"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ResponseInput>(malformed).is_err(),
+            "malformed JSON must fail: {malformed}"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+        use openai_protocol::validated::ValidatedJson;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime builds");
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"m","input":[{"role":"user","content":"ok"},{"type":"message","role":"user","content":[{"type":"unknown_part","text":"x"}]}]}"#,
+            ))
+            .expect("request builds");
+        let resp = rt
+            .block_on(ValidatedJson::<ResponsesRequest>::from_request(req, &()))
+            .err()
+            .expect("invalid second item must return 400");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = rt
+            .block_on(to_bytes(resp.into_body(), usize::MAX))
+            .expect("body reads");
+        let err_json: serde_json::Value = serde_json::from_slice(&body).expect("error JSON parses");
+        assert_eq!(
+            err_json["error"]["param"].as_str(),
+            Some("input[1].content[0].type")
+        );
+    }
+
+    struct HugeHintSeq {
+        remaining: usize,
+        hint: usize,
+    }
+
+    impl<'de> SeqAccess<'de> for HugeHintSeq {
+        type Error = DeValueError;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            if self.remaining == 0 {
+                return Ok(None);
+            }
+            self.remaining -= 1;
+            let item = json!({"role": "user", "content": "hi"});
+            seed.deserialize(item).map(Some).map_err(DeError::custom)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            Some(self.hint)
+        }
+    }
+
+    struct HugeHintSeqDe(HugeHintSeq);
+
+    impl<'de> Deserializer<'de> for HugeHintSeqDe {
+        type Error = DeValueError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_seq(self.0)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    let cap_limit = 4096 / size_of::<ResponseInputOutputItem>();
+    for (count, hint) in [(0, usize::MAX), (1, usize::MAX), (1, 1_000_000)] {
+        let parsed = ResponseInput::deserialize(HugeHintSeqDe(HugeHintSeq {
+            remaining: count,
+            hint,
+        }))
+        .expect("huge size_hint sequence deserializes safely");
+        match parsed {
+            ResponseInput::Items(items) => {
+                assert_eq!(items.len(), count);
+                if count == 0 {
+                    assert_eq!(items.capacity(), 0);
+                } else {
+                    assert!(
+                        items.capacity() <= cap_limit,
+                        "capacity {} exceeded 4096 B cap ({cap_limit} items)",
+                        items.capacity()
+                    );
+                }
+            }
+            ResponseInput::Text(_) => panic!("expected items"),
+        }
+    }
+}
+
+#[test]
+fn responses_input_item_validation_preserves_role_content_and_additional_tools_errors() {
+    for role in ["user", "assistant", "system", "developer"] {
+        validate_input_message_role(role).expect("valid role accepted");
+    }
+    for bad in ["", "USER", "tool", "root", "user "] {
+        let err = validate_input_message_role(bad).unwrap_err();
+        assert_eq!(err.code, "invalid_value");
+        assert_eq!(
+            err.message.as_deref(),
+            Some(
+                format!(
+                    "Invalid value: '{bad}'. Supported values are: 'assistant', 'system', 'developer', and 'user'."
+                )
+                .as_str()
+            )
+        );
+    }
+
+    let bad_role_empty: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [{"type": "message", "role": "bad", "content": ""}]
+    }))
+    .unwrap();
+    let errs = bad_role_empty.validate().unwrap_err();
+    assert_eq!(errs.field_errors()["input"][0].code, "invalid_value");
+
+    let empty_content: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [
+            {"type": "message", "role": "user", "content": "ok"},
+            {"type": "message", "role": "developer", "content": []}
+        ]
+    }))
+    .unwrap();
+    let errs = empty_content.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].code,
+        "message_content_empty"
+    );
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Message content parts cannot be empty")
+    );
+
+    let typed_empty_msg: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [
+            {"type": "message", "id": "msg_1", "role": "user", "content": []}
+        ]
+    }))
+    .unwrap();
+    let errs = typed_empty_msg.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].code,
+        "message_content_empty"
+    );
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Message content cannot be empty")
+    );
+
+    let ok_tool: ResponseTool = serde_json::from_value(json!({
+        "type": "function",
+        "name": "f",
+        "parameters": {"type": "object"}
+    }))
+    .unwrap();
+    let bad_tool: ResponseTool = serde_json::from_value(json!({
+        "type": "function",
+        "name": "f",
+        "parameters": 123
+    }))
+    .unwrap();
+    let msg_item: ResponseInputOutputItem =
+        serde_json::from_value(json!({"type": "message", "role": "user", "content": "ok"}))
+            .unwrap();
+
+    let mut req: ResponsesRequest = serde_json::from_str(r#"{"model":"m","input":"x"}"#).unwrap();
+    req.input = ResponseInput::Items(vec![
+        msg_item.clone(),
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![ok_tool.clone()],
+        },
+    ]);
+    req.validate()
+        .expect("valid AdditionalTools item validates");
+
+    req.input = ResponseInput::Items(vec![
+        msg_item.clone(),
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![bad_tool.clone()],
+        },
+    ]);
+    let errs = req.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Invalid type for 'input[1].tools[0].parameters': expected an object, but got a number instead.")
+    );
+
+    req.input = ResponseInput::Items(vec![
+        msg_item,
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![ok_tool],
+        },
+        ResponseInputOutputItem::AdditionalTools {
+            id: None,
+            role: Some("user".to_string()),
+            tools: vec![bad_tool],
+        },
+    ]);
+    let errs = req.validate().unwrap_err();
+    assert_eq!(
+        errs.field_errors()["input"][0].message.as_deref(),
+        Some("Invalid type for 'input[2].tools[0].parameters': expected an object, but got a number instead.")
+    );
+}
+
+#[test]
+fn responses_request_in_place_visitor_preserves_defaults_cross_loop_duplicates_and_seq_form() {
+    // Minimal wire defaults (matching temperature: Some(1.0) vs Default::default() None).
+    let minimal: ResponsesRequest = serde_json::from_str(r#"{"model":"m","input":"hi"}"#).unwrap();
+    assert_eq!(minimal.model, "m");
+    assert!(matches!(minimal.input, ResponseInput::Text(ref t) if t == "hi"));
+    assert_eq!(minimal.temperature, Some(1.0));
+    assert_eq!(minimal.top_k, -1);
+    assert_eq!(minimal.min_p, 0.0);
+    assert_eq!(minimal.repetition_penalty, 1.0);
+    assert_eq!(minimal.priority, 0);
+    assert_eq!(ResponsesRequest::default().temperature, None);
+
+    // Explicit null overrides wire default temperature, and escaped hot keys parse via visit_str.
+    let explicit_null: ResponsesRequest =
+        serde_json::from_str(r#"{"\u006dodel":"m","\u0069nput":"hi","temperature":null}"#).unwrap();
+    assert_eq!(explicit_null.temperature, None);
+    let from_val: ResponsesRequest =
+        serde_json::from_value(json!({"input": "hi", "model": "m", "temperature": 0.25})).unwrap();
+    assert_eq!(from_val.temperature, Some(0.25));
+
+    // Cross-loop duplicate refusals across fast visit_map -> finish_responses_request_with_optional_fields handoff.
+    for (body, expected_field) in [
+        (
+            r#"{"model":"m","temperature":0.5,"model":"m2","input":"hi"}"#,
+            "model",
+        ),
+        (
+            r#"{"input":"a","temperature":0.5,"input":"b","model":"m"}"#,
+            "input",
+        ),
+        (
+            r#"{"temperature":0.5,"model":"m","temperature":0.6,"input":"hi"}"#,
+            "temperature",
+        ),
+        (r#"{"model":"m","model":"m2","input":"hi"}"#, "model"),
+        (r#"{"input":"a","input":"b","model":"m"}"#, "input"),
+    ] {
+        let err = serde_json::from_str::<ResponsesRequest>(body)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("duplicate field `{expected_field}`")),
+            "{body}: got {err}"
+        );
+    }
+
+    // Missing required fields both before and after optional fields, and unknown field denial.
+    for (body, needle) in [
+        (r#"{"model":"m"}"#, "missing field `input`"),
+        (r#"{"input":"hi"}"#, "missing field `model`"),
+        (
+            r#"{"model":"m","temperature":0.5}"#,
+            "missing field `input`",
+        ),
+        (
+            r#"{"input":"hi","temperature":0.5}"#,
+            "missing field `model`",
+        ),
+        (
+            r#"{"model":"m","input":"hi","bogus":1}"#,
+            "unknown field `bogus`",
+        ),
+        (
+            r#"{"bogus":1,"model":"m","input":"hi"}"#,
+            "unknown field `bogus`",
+        ),
+    ] {
+        let err = serde_json::from_str::<ResponsesRequest>(body)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(needle), "{body}: expected {needle}, got {err}");
+    }
+
+    // Sequence form writes directly in place with default tail fields omitted.
+    let seq_arr = json!([
+        null, null, "hello", null, null, null, null, "m", null, null, null, null, null, null, null,
+        0.5, null, null, null, null, null, null, null, null, 0, null, null, null, null, null, null,
+        null, null, null
+    ]);
+    let from_seq: ResponsesRequest = serde_json::from_value(seq_arr).unwrap();
+    assert_eq!(from_seq.model, "m");
+    assert!(matches!(from_seq.input, ResponseInput::Text(ref t) if t == "hello"));
+    assert_eq!(from_seq.temperature, Some(0.5));
+    assert_eq!(from_seq.top_k, -1);
+    assert_eq!(from_seq.repetition_penalty, 1.0);
+}

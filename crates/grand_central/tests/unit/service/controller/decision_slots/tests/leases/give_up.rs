@@ -116,7 +116,7 @@ fn staged_with_later(
     let digest = document.digest().expect("the document digests");
     let later = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
         .expect("the catalog holds the stage");
-    let bed = bed(Some(spec), true, (2, 8), []);
+    let bed = bed(Some(spec), true, (1, 8), []);
     (bed, told, issued, (at_issue, word), later)
 }
 
@@ -511,7 +511,7 @@ async fn a_slow_decisions_lease_says_what_is_left_of_its_span_and_none_left_is_n
 #[tokio::test]
 async fn the_engine_that_decided_is_told_of_a_lease_and_of_its_end_at_the_dispatch_deadline() {
     let told = Arc::new(Mutex::new(Vec::new()));
-    let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
+    let mut bed = bed(Some(hearing(&told, 1)), true, (1, 8), []);
     let id = |count: u64| 1 << 32 | count;
     for request in 1..=2 {
         bed.ask(frame(request, 1)).await;

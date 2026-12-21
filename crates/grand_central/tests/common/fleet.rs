@@ -546,7 +546,27 @@ impl Replica {
         catalog: StageRegistry,
         spec: Option<&Path>,
     ) -> Result<Self, String> {
-        Self::serve(id, lease, loopback().ip(), 0, false, (Some(catalog), spec)).await
+        Self::serve(
+            id,
+            lease,
+            loopback().ip(),
+            0,
+            false,
+            (Some(catalog), spec, None),
+        )
+        .await
+    }
+
+    pub async fn start_sharded(id: &str, shards: usize) -> Result<Self, String> {
+        Self::serve(
+            id,
+            None,
+            loopback().ip(),
+            0,
+            false,
+            (Some(StageRegistry::builtin()), None, Some(shards)),
+        )
+        .await
     }
 
     pub async fn start_at(
@@ -555,7 +575,7 @@ impl Replica {
         ip: IpAddr,
         port: u16,
     ) -> Result<Self, String> {
-        Self::serve(id, lease, ip, port, true, (None, None)).await
+        Self::serve(id, lease, ip, port, true, (None, None, None)).await
     }
 
     async fn serve(
@@ -564,7 +584,7 @@ impl Replica {
         ip: IpAddr,
         port: u16,
         standbys: bool,
-        (catalog, spec): (Option<StageRegistry>, Option<&Path>),
+        (catalog, spec, shards): (Option<StageRegistry>, Option<&Path>, Option<usize>),
     ) -> Result<Self, String> {
         let listener = |name: &str, scopes: &[Scope], port: u16| {
             Listener::of(
@@ -587,6 +607,9 @@ impl Replica {
             configuration.shutdown_settle = Duration::ZERO;
             configuration.shutdown_grace = Duration::from_secs(5);
             configuration.load_poll_interval = POLL_INTERVAL;
+            if let Some(shards) = shards {
+                configuration.decide_shards = shards;
+            }
             configuration.election.lease = lease.map_or(LeasePlace::Process, |file| {
                 LeasePlace::File(file.to_owned())
             });
@@ -764,6 +787,11 @@ impl Replica {
 impl Harness {
     pub async fn start() -> Result<Self, String> {
         let replica = Replica::start("fleet-controller", None).await?;
+        Self::around(replica).await
+    }
+
+    pub async fn start_sharded(shards: usize) -> Result<Self, String> {
+        let replica = Replica::start_sharded("fleet-controller", shards).await?;
         Self::around(replica).await
     }
 

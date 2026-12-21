@@ -1110,26 +1110,6 @@ pub(crate) const LOAD_REPORT_CLOCK_HISTORY_MS: u32 = 3_600_000;
 /// A sample clipped to the clock's origin must already be past the limit.
 pub(crate) const MAX_LOAD_REPORT_AGE_MS: u32 = LOAD_REPORT_CLOCK_HISTORY_MS - 1;
 
-/// The oldest sample a decision can use under a report age limit.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LoadReportCutoff(u64);
-
-impl LoadReportCutoff {
-    /// The cutoff of a view that sets no limit: no sample is older than
-    /// the clock's origin, so every report is read.
-    pub(crate) const ANY_AGE: Self = Self(0);
-
-    pub(crate) fn new(now_micros: u64, max_age_ms: u64) -> Self {
-        Self(now_micros.saturating_sub(max_age_ms * 1_000))
-    }
-
-    pub(crate) fn load(self, row: &Candidate) -> Option<&LoadRow> {
-        row.load
-            .as_ref()
-            .filter(|_| row.load_sampled_at_micros >= self.0)
-    }
-}
-
 /// Media on the request: counts and bytes, for workers that take media.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
