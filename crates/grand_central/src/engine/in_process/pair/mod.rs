@@ -474,7 +474,7 @@ impl<'a> PairLists<'a> {
     pub(super) fn decide_over(
         &self,
         engine: Loaded<'_, '_>,
-        (sides, encoders): ((&PoolMembers, &PoolMembers), Option<&PoolMembers>),
+        (sides, encoders): ((&PoolMembers, &PoolMembers), Option<LentList<'_>>),
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         request: &mut Request<'_>,
@@ -487,12 +487,13 @@ impl<'a> PairLists<'a> {
                 *room = refused;
                 return;
             }
-            let (pools, n) = admitted::pair_pools([sides.0, sides.1], encoders);
-            if let Some(sized) = hold::pair_inside(engine, facts, &pools[..n], None, loads, now) {
+            let pair = [sides.0, sides.1];
+            let pools = (&pair[..], encoders);
+            if let Some(sized) = hold::pair_inside(engine, facts, pools, None, loads, now) {
                 self.decide_sizing_over(engine, sides, loads, now, request, sized, room);
                 return;
             }
-            let road = (&pools[..n], hold::PAIR);
+            let road = (pools, hold::PAIR);
             let _ = admitted::unleased(engine, facts, road, (None, true), None, loads, now);
         }
         let counted = SessionCountedUnder::default;
@@ -1760,7 +1761,7 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 pub(super) fn decided<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
-    encoders: Option<&PoolMembers>,
+    encoders: Option<LentList<'_>>,
     request: &mut Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -1823,7 +1824,7 @@ enum Road<'m> {
 #[inline(never)]
 fn judged_first<'m>(
     own: Loaded<'_, '_>,
-    lists: (&PairLists<'m>, Option<&'m PoolMembers>),
+    lists: (&PairLists<'m>, Option<LentList<'m>>),
     request: &Request<'_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,

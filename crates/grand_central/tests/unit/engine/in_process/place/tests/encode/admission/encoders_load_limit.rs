@@ -230,9 +230,10 @@ fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     let mut three = Three::of([2, 2, 2], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
     let asked = |three: &Three| {
-        let own = engine.loaded();
-        let encoders = own.members_of(three.published[2].lent());
-        encoders.load_limits[LoadLimits::ENCODERS].get().is_some()
+        engine
+            .loaded()
+            .members_kept(three.published[2].lent())
+            .is_some()
     };
     drop(sent(engine, &three, said, None).expect("a placement"));
     assert!(!asked(&three), "a list's first request");

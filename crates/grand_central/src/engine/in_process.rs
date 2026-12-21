@@ -1892,11 +1892,11 @@ impl Loaded<'_, '_> {
         })
     }
 
-    fn pair_encoders<'m>(self, lists: &WorkerLists<'m>) -> Option<&'m PoolMembers> {
+    fn pair_encoders<'m>(self, lists: &WorkerLists<'m>) -> Option<LentList<'m>> {
         let (WorkerLists::Encode(e), true) = (lists, self.document.load_limits_encoders) else {
             return None;
         };
-        Some(self.members_of(e.encoders))
+        Some(e.encoders)
     }
 
     #[cold]
@@ -1908,7 +1908,7 @@ impl Loaded<'_, '_> {
     fn pair_asked_first<'m>(
         self,
         facts: &super::view::RequestFacts<'_>,
-        (lists, encoders, pairs): (&pair::PairLists<'m>, Option<&'m PoolMembers>, bool),
+        (lists, encoders, pairs): (&pair::PairLists<'m>, Option<LentList<'m>>, bool),
         wires: WireModes,
         asker: Option<&Asker>,
         loads: Option<&Arc<LoadSnapshot>>,

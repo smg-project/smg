@@ -334,7 +334,7 @@ impl EncodeLists<'_> {
             let enc = engine
                 .document
                 .load_limits_encoders
-                .then(|| encoders.unwrap_or_else(|| engine.members_of(self.encoders)));
+                .then_some(self.encoders);
             let sides = ((prefill, decode), enc);
             pair.decide_over(engine, sides, loads, now, request, None, into);
             return;

@@ -17,6 +17,7 @@ use super::overlap::ToldBlockSizes;
 use super::{
     document::InForce,
     hold,
+    lists::LentList,
     made::{first_ask, Made},
     pair::{self, PairLists},
     request::PlaceRequest,
@@ -44,13 +45,15 @@ use crate::{
 /// `None` where no binding of the model names an admission that is on.
 pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
 
-#[inline(always)]
-pub(super) fn pair_pools<'m>(
-    sides: [&'m PoolMembers; 2],
-    enc: Option<&'m PoolMembers>,
-) -> ([&'m PoolMembers; 3], usize) {
-    let third = enc.unwrap_or(sides[0]);
-    ([sides[0], sides[1], third], 2 + usize::from(enc.is_some()))
+pub(super) type Pools<'m, 'a> = (&'a [&'m PoolMembers], Option<LentList<'m>>);
+
+struct StaffWake<'a, 'd>(Loaded<'a, 'd>, Instant, admission::DeferredDrops);
+
+impl Drop for StaffWake<'_, '_> {
+    fn drop(&mut self) {
+        let drops = std::mem::take(&mut self.2);
+        drops.finish(|| self.0.object.tickets.reported(self.0.document, self.1));
+    }
 }
 
 impl PoolMembers {
@@ -89,83 +92,14 @@ impl PoolMembers {
 
     /// The load limits are found once per list and pool, for the model of its first ask; a request
     /// of another model reads `None`.
-    fn load_limits(
-        &self,
-        own: Loaded<'_, '_>,
-        (model, phase): (&str, Phase),
-        pool: usize,
-        loads: Option<&LoadSnapshot>,
-        now: Instant,
-        staffed: &mut Option<Box<admission::DeferredDrops>>,
-    ) -> Option<(&Arc<LoadLimits>, bool)> {
-        let (named, word) = match self.load_limits.get(pool)?.get() {
-            Some(found) => found,
-            None => self.load_limits_first(own, (model, phase), pool, loads, now, staffed)?,
-        };
-        let (load_limits, every) = word.as_ref().filter(|_| str_eq(named, model))?;
-        Some((load_limits, *every))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn load_limits_first(
-        &self,
-        own: Loaded<'_, '_>,
-        (model, phase): (&str, Phase),
-        pool: usize,
-        loads: Option<&LoadSnapshot>,
-        now: Instant,
-        staffed: &mut Option<Box<admission::DeferredDrops>>,
-    ) -> Option<&(Box<str>, LoadLimitsWord)> {
-        let mut drops = admission::DeferredDrops::default();
-        let mut reopened = false;
-        let mut find = || {
-            let (found, woke) =
-                self.load_limits_found(own, (model, phase), pool, loads, now, &mut drops);
-            reopened = woke;
-            // An empty list may return before the lookup, so its answer is not kept.
-            if !self.workers.is_empty() {
-                self.keep_encoders_load_limit(&found);
-            }
-            found
-        };
-        let entry = self
-            .load_limits
-            .get(pool)?
-            .get_or_init(|| (model.into(), find()));
-        admission::DeferredDrops::record(staffed, reopened, drops);
-        Some(entry)
-    }
-
-    fn load_limits_found(
-        &self,
-        own: Loaded<'_, '_>,
-        (model, phase): (&str, Phase),
-        pool: usize,
-        loads: Option<&LoadSnapshot>,
-        now: Instant,
-        drops: &mut admission::DeferredDrops,
-    ) -> (LoadLimitsWord, bool) {
-        let spec = &own.document.spec;
-        let engine = spec.engine();
-        let Some(admitted) = engine.admitted() else {
-            return (None, false);
-        };
-        let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
-            return (None, false);
-        };
-        // An empty pool has no verdicts. Only a scheduler needs its membership.
-        if self.workers.is_empty() && !admitted.schedules(admission) {
-            return (None, false);
-        }
-        let Some(load_limits) = admitted.load_limits(admission, model) else {
-            return (None, false);
-        };
-        let records = self.records(spec, &own.clock);
-        let cut = records.carrying(labels);
-        let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
-        (Some((load_limits, every)), woke)
+    #[inline]
+    fn cached_limits(&self, pool: usize, model: &str) -> Option<Option<(&Arc<LoadLimits>, bool)>> {
+        let (named, word) = self.load_limits.get(pool)?.get()?;
+        let found = word
+            .as_ref()
+            .filter(|_| str_eq(named, model))
+            .map(|(load_limits, every)| (load_limits, *every));
+        Some(found)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -210,7 +144,7 @@ const NOT_LOAD_LIMITED: u8 = 2;
 pub(super) fn judge<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    (pools, booked_on): (&[&'m PoolMembers], u8),
+    (pools, booked_on): (Pools<'m, '_>, u8),
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -237,7 +171,7 @@ impl<'d> Loaded<'_, 'd> {
     pub(super) fn holding_limits<'m>(
         self,
         facts: &RequestFacts<'_>,
-        pools: &[&'m PoolMembers],
+        pools: Pools<'m, '_>,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
     ) -> Option<&'m Arc<LoadLimits>> {
@@ -260,7 +194,7 @@ impl<'d> Loaded<'_, 'd> {
         {
             return None;
         }
-        let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
+        let (admitted, limits) = self.worker_limits(facts, (pools, None), loads, now)?;
         let reserved = facts.attempt == 0 && self.reserved(limits.number());
         let band = (!reserved).then_some(facts.priority);
         let shut = first
@@ -274,7 +208,7 @@ impl<'d> Loaded<'_, 'd> {
     fn worker_limits<'m>(
         self,
         facts: &RequestFacts<'_>,
-        pools: &[&'m PoolMembers],
+        (pools, encoders): Pools<'m, '_>,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
     ) -> Option<(&'d Arc<Admitted>, &'m Arc<LoadLimits>)> {
@@ -284,14 +218,11 @@ impl<'d> Loaded<'_, 'd> {
         // Every list is asked: a list's first ask enters its workers.
         let found = match pools
             .first()
-            .filter(|_| pools.len() == 1)
-            .and_then(|p| p.load_limits[0].get())
+            .filter(|_| pools.len() == 1 && encoders.is_none())
+            .and_then(|p| p.cached_limits(0, place.0))
         {
-            Some((n, w)) => w
-                .as_ref()
-                .filter(|_| str_eq(n, place.0))
-                .map(|(l, e)| (l, *e)),
-            None => self.staff_pools((place, now), pools, loads),
+            Some(found) => found,
+            None => self.staff_pools((place, now), (pools, encoders), loads),
         };
         let (limits, every) = found?;
         if !every {
@@ -313,23 +244,113 @@ impl<'d> Loaded<'_, 'd> {
     fn staff_pools<'m>(
         self,
         (place, now): ((&str, Phase), Instant),
-        pools: &[&'m PoolMembers],
+        (pools, encoders): Pools<'m, '_>,
         loads: Option<&Arc<LoadSnapshot>>,
     ) -> Option<(&'m Arc<LoadLimits>, bool)> {
-        let loads = loads.map(|loads| &**loads);
+        let &first = pools.first()?;
         let mut found = None;
-        let mut staffed = None;
-        for (pool, members) in pools.iter().enumerate() {
-            if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
+        let mut uncached = false;
+        for (pool, &m) in pools.iter().enumerate() {
+            if pool == LoadLimits::ENCODERS && !first.may_gate_encoders() {
                 break;
             }
-            let word = members.load_limits(self, place, pool, loads, now, &mut staffed);
-            found = found.or(word);
+            match m.cached_limits(pool, place.0) {
+                Some(w) => found = found.or(w),
+                None => uncached = true,
+            }
         }
-        if let Some(drops) = staffed {
-            drops.finish(|| self.object.tickets.reported(self.document, now));
+        if let Some(lent) = encoders.filter(|_| first.may_gate_encoders()) {
+            match self
+                .members_kept(lent)
+                .and_then(|m| m.cached_limits(2, place.0))
+            {
+                Some(w) => found = found.or(w),
+                None => uncached = true,
+            }
+        }
+        if uncached {
+            return self.staff_pools_first((place, now), (pools, encoders), loads);
         }
         found
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn staff_pools_first<'m>(
+        self,
+        (place, now): ((&str, Phase), Instant),
+        (pools, encoders): Pools<'m, '_>,
+        loads: Option<&Arc<LoadSnapshot>>,
+    ) -> Option<(&'m Arc<LoadLimits>, bool)> {
+        let spec = &self.document.spec;
+        let engine = spec.engine();
+        let admitted = engine.admitted()?;
+        let &first = pools.first()?;
+        let adm = engine.admission_for(place.0, place.1);
+        let reads_enc = adm.is_some_and(|(a, _, _)| admitted.admission_reads_encoders(a));
+        let mut all = [first; admission::POOLS];
+        let mut n = pools.len().min(LoadLimits::ENCODERS);
+        all[..n].copy_from_slice(&pools[..n]);
+        if first.may_gate_encoders() && reads_enc {
+            if let Some(m2) = pools
+                .get(2)
+                .copied()
+                .or_else(|| encoders.map(|l| self.members_of(l)))
+            {
+                all[n] = m2;
+                n += 1;
+            }
+        }
+        let batch = &all[..n];
+        let Some((admission, every, labels)) = adm else {
+            for (pool, &m) in batch.iter().enumerate() {
+                if m.load_limits[pool].get().is_none() {
+                    if !m.workers.is_empty() {
+                        m.keep_encoders_load_limit(&None);
+                    }
+                    let _ = m.load_limits[pool].set((place.0.into(), None));
+                }
+            }
+            return None;
+        };
+        let schedules = admitted.schedules(admission);
+        let mut joins = [None; admission::POOLS];
+        for (pool, &m) in batch.iter().enumerate() {
+            if m.load_limits[pool].get().is_some() {
+                continue;
+            }
+            if m.workers.is_empty() && !schedules {
+                let _ = m.load_limits[pool].set((place.0.into(), None));
+                continue;
+            }
+            let r = m.records(spec, &self.clock);
+            let cut = (labels != 0).then_some(r.carrying(labels));
+            joins[pool] = Some((pool, (&m.workers, r.ids(), cut)));
+        }
+        if joins.iter().any(Option::is_some) {
+            let load_limits = admitted.load_limits(admission, place.0)?;
+            let mut wake = StaffWake(self, now, admission::DeferredDrops::default());
+            let check = |p: usize| batch[p].load_limits[p].get().is_none();
+            let commit = |p: usize| {
+                let word = Some((Arc::clone(&load_limits), every));
+                if !batch[p].workers.is_empty() {
+                    batch[p].keep_encoders_load_limit(&word);
+                }
+                let _ = batch[p].load_limits[p].set((place.0.into(), word));
+            };
+            admitted.staffed_into_pools(
+                &load_limits,
+                &joins,
+                loads.map(|l| &**l),
+                (&self.clock, now),
+                &mut wake.2,
+                (check, commit),
+            );
+        }
+        batch
+            .iter()
+            .enumerate()
+            .find_map(|(p, m)| m.cached_limits(p, place.0).flatten())
     }
 }
 
@@ -341,7 +362,7 @@ impl<'d> Loaded<'_, 'd> {
 pub(super) fn pair<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    (lists, encoders): (&PairLists<'m>, Option<&'m PoolMembers>),
+    (lists, encoders): (&PairLists<'m>, Option<LentList<'m>>),
     wires: WireModes,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -354,9 +375,9 @@ pub(super) fn pair<'m>(
         if let Some(refused) = charged_first(own, facts, late, None, now) {
             return Err(refused);
         }
-        let (pools, n) = pair_pools(sides, encoders);
-        let Some(sized) = hold::pair_inside(own, facts, &pools[..n], late, loads, now) else {
-            let _judged = judge(own, facts, (&pools[..n], FIRST | DECODES), late, loads, now);
+        let pools = (&sides[..], encoders);
+        let Some(sized) = hold::pair_inside(own, facts, pools, late, loads, now) else {
+            let _judged = judge(own, facts, (pools, FIRST | DECODES), late, loads, now);
             return Ok(None);
         };
         return Ok(Some(sized));
@@ -372,7 +393,7 @@ pub(super) fn pair<'m>(
 pub(super) fn pair_keeping<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    (lists, encoders): (&PairLists<'m>, Option<&'m PoolMembers>),
+    (lists, encoders): (&PairLists<'m>, Option<LentList<'m>>),
     wires: WireModes,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -383,10 +404,10 @@ pub(super) fn pair_keeping<'m>(
     };
     let (stated, pools) = (super::made::body_tokens(late), FIRST | DECODES);
     let word = charge_keeping(own, facts, stated, pools, late, None, now)?;
-    let (pools, n) = pair_pools(sides, encoders);
-    let Some(sized) = hold::pair_inside(own, facts, &pools[..n], late, loads, now) else {
+    let pools = (&sides[..], encoders);
+    let Some(sized) = hold::pair_inside(own, facts, pools, late, loads, now) else {
         if first_ask(late) {
-            let _judged = judge(own, facts, (&pools[..n], FIRST | DECODES), late, loads, now);
+            let _judged = judge(own, facts, (pools, FIRST | DECODES), late, loads, now);
         }
         return Ok((word, None));
     };
@@ -736,15 +757,14 @@ fn limited_at(
 pub(super) fn pair_unleased(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    (lists, encoders): (&PairLists<'_>, Option<&PoolMembers>),
+    (lists, encoders): (&PairLists<'_>, Option<LentList<'_>>),
     wires: WireModes,
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<Decision> {
     let sides = pair_sides(own, lists, wires)?;
-    let (pools, n) = pair_pools(sides, encoders);
-    let road = (&pools[..n], FIRST | DECODES);
+    let road = ((&sides[..], encoders), FIRST | DECODES);
     unleased(own, facts, road, (None, false), asker, loads, now)
 }
 
@@ -757,7 +777,7 @@ pub(super) fn pair_unleased(
 pub(super) fn pair_unleased_keeping(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    (lists, encoders): (&PairLists<'_>, Option<&PoolMembers>),
+    (lists, encoders): (&PairLists<'_>, Option<LentList<'_>>),
     wires: WireModes,
     asker: &Asker,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -768,8 +788,8 @@ pub(super) fn pair_unleased_keeping(
     };
     let stated = asker.body_tokens;
     let word = charge_keeping(own, facts, stated, FIRST | DECODES, None, Some(asker), now)?;
-    let (pools, n) = pair_pools(sides, encoders);
-    let load_limits = judge(own, facts, (&pools[..n], FIRST | DECODES), None, loads, now);
+    let road = ((&sides[..], encoders), FIRST | DECODES);
+    let load_limits = judge(own, facts, road, None, loads, now);
     if let Some(load_limits) = load_limits.filter(|load_limits| !load_limits.hold().enforce) {
         drop(hold::step(
             own,
@@ -800,7 +820,7 @@ fn pair_sides<'m>(
 fn judged<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    pools: (&[&'m PoolMembers], u8),
+    pools: (Pools<'m, '_>, u8),
     late: Option<&Made<'_, '_>>,
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -834,7 +854,7 @@ pub(super) fn charged_first(
 pub(super) fn unleased(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    pools: (&[&PoolMembers], u8),
+    pools: (Pools<'_, '_>, u8),
     (late, charged): (Option<&Made<'_, '_>>, bool),
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -865,7 +885,7 @@ pub(super) fn unleased(
 pub(super) fn leased<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    pools: (&[&'m PoolMembers], u8),
+    pools: (Pools<'m, '_>, u8),
     late: Option<&Made<'_, '_>>,
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
@@ -882,7 +902,7 @@ pub(super) fn leased<'m>(
 pub(super) fn leased_charged<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    pools: (&[&'m PoolMembers], u8),
+    pools: (Pools<'m, '_>, u8),
     late: Option<&Made<'_, '_>>,
     asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,

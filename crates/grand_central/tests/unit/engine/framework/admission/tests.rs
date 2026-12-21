@@ -42,7 +42,7 @@ use crate::{
 mod charged;
 mod drift;
 mod follows;
-mod index;
+pub(super) mod index;
 mod interleaved;
 mod limited;
 mod load_gates;
@@ -74,13 +74,13 @@ impl Admitted {
         now: Instant,
     ) -> bool {
         let mut deferred = super::DeferredDrops::default();
-        self.staffed_into(
+        self.staffed_into_pools(
             load_limits,
-            pool,
-            listed,
+            &[Some((pool, listed))],
             loads,
             (clock, now),
             &mut deferred,
+            (|_| true, |_| {}),
         )
     }
 

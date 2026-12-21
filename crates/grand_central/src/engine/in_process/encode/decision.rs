@@ -248,13 +248,13 @@ fn asked_or_sized<'m>(
     let (pair, entry) = ([prefill, decode], (late, asker, by));
     let gated = load_limited && prefill.may_gate_encoders();
     let item = !items.keys.is_empty();
-    let encoders = gated.then(|| own.members_of(lists.encoders));
-    let (pools, n) = admitted::pair_pools(pair, encoders);
+    let encoders = gated.then_some(lists.encoders);
     let booked_on = FIRST | DECODES | if gated && item { ENCODERS } else { 0 };
-    let pools = (&pools[..n], booked_on);
+    let pools = ((&pair[..], encoders), booked_on);
     if let Some(found) = sized {
         if own.document.sizes_encode {
-            let third = item && encoders.is_some_and(|e| e.may_size(2));
+            let third =
+                item && encoders.is_some_and(|e| own.members_kept(e).is_none_or(|m| m.may_size(2)));
             if prefill.may_size(0) || decode.may_size(1) || third {
                 if by != Entry::Settling {
                     if let Some(r) = admitted::charged_first(own, facts, late, None, now) {
@@ -292,7 +292,7 @@ pub(super) fn asks_its_admission(
 fn asked_over<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    pools: (&[&'m PoolMembers], u8),
+    pools: (super::super::admitted::Pools<'m, '_>, u8),
     (late, asker, by): (
         Option<&super::super::made::Made<'_, '_>>,
         Option<&super::super::hold::Asker>,
@@ -330,7 +330,7 @@ fn asked_over<'m>(
 fn asked_beside<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    pools: (&[&'m PoolMembers], u8),
+    pools: (super::super::admitted::Pools<'m, '_>, u8),
     (late, asker): (
         Option<&super::super::made::Made<'_, '_>>,
         Option<&super::super::hold::Asker>,
@@ -352,7 +352,7 @@ pub(super) type SizedRoad<'m> = (&'m Arc<LoadLimits>, u8);
 fn sized_over<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    (pools, booked_on): (&[&'m PoolMembers], u8),
+    (pools, booked_on): (super::super::admitted::Pools<'m, '_>, u8),
     late: Option<&super::super::made::Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,

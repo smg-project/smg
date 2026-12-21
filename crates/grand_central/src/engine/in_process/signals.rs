@@ -119,8 +119,8 @@ pub(super) fn decide<'a, 'k>(
                         return refused;
                     }
                 }
-                let judged =
-                    admitted::judge(own, &request.facts, (&[members], FIRST), late, loads, now);
+                let p = (&[members][..], None);
+                let judged = admitted::judge(own, &request.facts, (p, FIRST), late, loads, now);
                 if let Some(load_limits) = judged {
                     return hold::single(
                         own,
@@ -224,7 +224,8 @@ fn behind_charge<'a>(
     // with this thread for the filing, and the hold is handed none of it.
     let kept = if asker.is_some() { Charged::NONE } else { word };
     if super::made::first_ask(late) {
-        let judged = admitted::judge(own, &request.facts, (&[members], FIRST), late, loads, now);
+        let p = (&[members][..], None);
+        let judged = admitted::judge(own, &request.facts, (p, FIRST), late, loads, now);
         if let Some(load_limits) = judged {
             let decision = hold::single_charged(
                 own,
