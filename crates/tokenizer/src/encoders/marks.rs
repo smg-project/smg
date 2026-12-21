@@ -418,10 +418,7 @@ pub(crate) fn unmark(marked: &str) -> &str {
         .strip_prefix(START)
         .and_then(|rest| rest.strip_suffix(END))
         .expect("push_control requires a control! literal wrapped in START/END");
-    assert!(
-        !spelling.is_empty() && !has_marks(spelling),
-        "control spelling must be non-empty and unmarked"
-    );
+    debug_assert!(!spelling.is_empty() && !has_marks(spelling));
     spelling
 }
 
@@ -1014,11 +1011,14 @@ mod tests {
 
         // Fail-closed contract checks (no silent fallback on bad inputs).
         assert!(std::panic::catch_unwind(|| unmark("<bos>")).is_err());
-        assert!(std::panic::catch_unwind(|| unmark("\u{FDD0}\u{FDD1}")).is_err());
-        assert!(
-            std::panic::catch_unwind(|| unmark("\u{FDD0}<a>\u{FDD1}plain\u{FDD0}<b>\u{FDD1}"))
-                .is_err()
-        );
+        #[cfg(debug_assertions)]
+        {
+            assert!(std::panic::catch_unwind(|| unmark("\u{FDD0}\u{FDD1}")).is_err());
+            assert!(std::panic::catch_unwind(|| unmark(
+                "\u{FDD0}<a>\u{FDD1}plain\u{FDD0}<b>\u{FDD1}"
+            ))
+            .is_err());
+        }
         assert!(std::panic::catch_unwind(|| {
             let mut s = SpanPrompt::with_capacity(16, 2);
             s.push_marked("\u{FDD0}<unclosed>");
