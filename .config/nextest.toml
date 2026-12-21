@@ -1,6 +1,13 @@
-# Run each serial_tests case alone, including scheduler admission and ZMQ.
-# The #[serial] locks cannot coordinate separate nextest processes, and
-# ZMQ fixtures choose handshake ports before binding them.
+# Process-local locks cannot protect ports between selection and binding.
+# Run gateway scheduler and ZMQ cases and engine signal tests alone.
 [[profile.default.overrides]]
-filter = 'binary(=serial_tests)'
+filter = 'binary(=serial_tests) | binary(=sigterm) | binary(=signal_cleanup)'
 threads-required = 'num-test-threads'
+
+# Renderer tests share temporary files when populating the tokenizer cache.
+[test-groups.tokenizer-cache]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'binary(=render_tests)'
+test-group = 'tokenizer-cache'
