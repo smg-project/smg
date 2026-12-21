@@ -673,13 +673,6 @@ name = "has_room"
 harness = false
 path = "benches/decision/has_room.rs"
 
-# A registered scorer's read of a row's report through the view's
-# reading, beside the same scorer reading the row's field.
-[[bench]]
-name = "load_report_reader"
-harness = false
-path = "benches/decision/load_report_reader.rs"
-
 # The in-process engine over a host's worker objects: a binary with switches.
 [[bench]]
 name = "in_process"
