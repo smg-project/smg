@@ -56,18 +56,8 @@ type StepsF16Key = (u32, [u32; 3], [u32; 3]);
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
 ))]
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Llama4F16Road(OnceLock<(StepsF16Key, Option<StepsF16Formula>)>);
-
-#[cfg(all(
-    target_arch = "x86_64",
-    not(all(target_feature = "avx2", target_feature = "f16c"))
-))]
-impl std::fmt::Debug for Llama4F16Road {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Llama4F16Road").finish_non_exhaustive()
-    }
-}
 
 #[cfg(all(
     target_arch = "x86_64",
@@ -474,45 +464,6 @@ impl Llama4VisionProcessor {
         written
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(all(target_feature = "avx2", target_feature = "f16c"))
-    ))]
-    #[inline(never)]
-    fn preprocess_f16_formula_wire(
-        &self,
-        images: &[&DynamicImage],
-        formula: StepsF16Formula,
-    ) -> Result<PreprocessedEncoderInputs, TransformError> {
-        if images.is_empty() {
-            return Err(TransformError::EmptyBatch);
-        }
-        let plans = self.plans(images);
-        let tile = self.tile_size as usize;
-        let tiles: usize = plans.iter().map(Plan::tiles).sum();
-        let block_bytes = output_len(&[tile, tile, 2])?;
-        let len = output_len(&[tiles, 3, block_bytes])?;
-        let mut wire = buffer_pool::try_take(len).map_err(refused)?;
-        let written = self.write_batch_patches(
-            images,
-            &plans,
-            block_bytes,
-            &mut wire,
-            |dst, rgb, layout| {
-                formula.write_patches(dst, rgb, layout);
-            },
-        );
-        debug_assert_eq!(written, wire.len(), "the tiles cover the wire");
-        EncoderInput::wire(
-            wire,
-            EncoderDtype::Float16,
-            vec![tiles, 3, tile, tile],
-            self.norm(),
-        )
-        .map(|encoder_input| self.outputs(images, &plans, encoder_input))
-        .map_err(TransformError::ShapeError)
-    }
-
     fn outputs(
         &self,
         images: &[&DynamicImage],
@@ -716,16 +667,25 @@ impl VisionPreProcessor for Llama4VisionProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        let steps = self.steps();
         #[cfg(all(
             target_arch = "x86_64",
             not(all(target_feature = "avx2", target_feature = "f16c"))
         ))]
-        if dtype == EncoderDtype::Float16 {
-            if let Some(formula) = self.f16_road.get_or_init(&self.steps()) {
-                return Some(self.preprocess_f16_formula_wire(images, formula));
-            }
-        }
-        let writer = StepsWriter::new(&self.steps(), dtype)?;
+        let f16_formula = (dtype == EncoderDtype::Float16)
+            .then(|| self.f16_road.get_or_init(&steps))
+            .flatten();
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        )))]
+        let f16_formula: Option<std::convert::Infallible> = None;
+
+        let writer = if f16_formula.is_some() {
+            None
+        } else {
+            Some(StepsWriter::new(&steps, dtype)?)
+        };
         if images.is_empty() {
             return Some(Err(TransformError::EmptyBatch));
         }
@@ -733,9 +693,10 @@ impl VisionPreProcessor for Llama4VisionProcessor {
         let plans = self.plans(images);
         let tile = self.tile_size as usize;
         let tiles: usize = plans.iter().map(Plan::tiles).sum();
+        let element_size = writer.as_ref().map_or(2, StepsWriter::element_size);
         // A pooled buffer: its bytes are a previous request's until the tiles
         // are written, and the tiles cover it.
-        let reserved = output_len(&[tile, tile, writer.element_size()]).and_then(|block_bytes| {
+        let reserved = output_len(&[tile, tile, element_size]).and_then(|block_bytes| {
             let len = output_len(&[tiles, 3, block_bytes])?;
             Ok((block_bytes, buffer_pool::try_take(len).map_err(refused)?))
         });
@@ -743,7 +704,28 @@ impl VisionPreProcessor for Llama4VisionProcessor {
             Ok(reserved) => reserved,
             Err(error) => return Some(Err(error)),
         };
-        let written = if let Some(patch_writer) = writer.patch_writer() {
+        let written = if let Some(formula) = f16_formula {
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            {
+                self.write_batch_patches(
+                    images,
+                    &plans,
+                    block_bytes,
+                    &mut wire,
+                    |dst, rgb, layout| {
+                        formula.write_patches(dst, rgb, layout);
+                    },
+                )
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            )))]
+            match formula {}
+        } else if let Some(patch_writer) = writer.as_ref().and_then(StepsWriter::patch_writer) {
             self.write_batch_patches(
                 images,
                 &plans,
@@ -753,7 +735,7 @@ impl VisionPreProcessor for Llama4VisionProcessor {
                     patch_writer.write_patches(dst, rgb, layout);
                 },
             )
-        } else if let Some(patch_writer) = writer.f32_patch_writer() {
+        } else if let Some(patch_writer) = writer.as_ref().and_then(StepsWriter::f32_patch_writer) {
             self.write_batch_patches(
                 images,
                 &plans,
@@ -763,7 +745,7 @@ impl VisionPreProcessor for Llama4VisionProcessor {
                     patch_writer.write_patches(dst, rgb, layout);
                 },
             )
-        } else {
+        } else if let Some(writer) = writer.as_ref() {
             let mut written = 0;
             for (image, plan) in images.iter().zip(&plans) {
                 self.write_image(image, plan, |channel, bytes| {
@@ -772,6 +754,8 @@ impl VisionPreProcessor for Llama4VisionProcessor {
                 });
             }
             written
+        } else {
+            0
         };
         debug_assert_eq!(written, wire.len(), "the tiles cover the wire");
 
@@ -1044,8 +1028,6 @@ mod tests {
         };
         let expect_formula = f16c_kernel_runs();
 
-        // Sizes chosen to exercise 1x1 without global, multi-tile grids with global, and
-        // partial-tile margins over a 0xA5-poisoned buffer pool.
         let mut seen_grids = HashSet::new();
         #[cfg(all(
             target_arch = "x86_64",
@@ -1079,10 +1061,6 @@ mod tests {
                 oracle,
                 "{w}x{h}: two-pass write_as(Float16) mismatch"
             );
-            let dirty_len = plan.tiles() * 3 * 28 * 28 * 2;
-            let mut dirty = buffer_pool::take(dirty_len);
-            dirty.fill(0xA5);
-            buffer_pool::recycle(dirty);
             let hits_before = steps_f16_probe::count();
             let wire =
                 execution::on_caller(|| processor.preprocess_wire(&[&img], EncoderDtype::Float16))
@@ -1094,6 +1072,12 @@ mod tests {
                 hits,
                 if expect_formula { expected_calls } else { 0 },
                 "{w}x{h} grid={:?}: formula hit count",
+                plan.grid
+            );
+            assert_eq!(
+                wire.encoder_input.pixel_norm(),
+                Some(processor.norm()),
+                "{w}x{h} grid={:?}: pixel_norm mismatch",
                 plan.grid
             );
             assert_eq!(
@@ -1128,6 +1112,100 @@ mod tests {
                 2,
                 "cloning processor must reset cached verdict"
             );
+        }
+        // Full 336x336 tiles cross buffer_pool::SMALLEST so 0xA5 buffers genuinely enter the pool.
+        static DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let full_proc = Llama4VisionProcessor::new();
+        for (w, h) in [(200u32, 300u32), (300, 200), (500, 200)] {
+            let img = make_img(w, h);
+            let plan = full_proc.plan((w, h));
+            let dirty_len = plan.tiles() * 3 * TILE_SIZE as usize * TILE_SIZE as usize * 2;
+            assert!(
+                dirty_len >= buffer_pool::SMALLEST,
+                "{w}x{h}: must enter buffer_pool"
+            );
+            let expected_cap = dirty_len.next_power_of_two();
+            let two_pass = full_proc.preprocess(&[&img]).unwrap();
+            let oracle = f16_oracle(&two_pass.encoder_input);
+            buffer_pool::with_pool(&DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(dirty_len);
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                assert_eq!(
+                    DIRTY_POOL.held(),
+                    expected_cap,
+                    "{w}x{h}: 0xA5 buffer not pooled"
+                );
+                let hits_before = steps_f16_probe::count();
+                let wire = execution::on_caller(|| {
+                    full_proc.preprocess_wire(&[&img], EncoderDtype::Float16)
+                })
+                .unwrap()
+                .unwrap();
+                assert!(
+                    DIRTY_POOL.held() < expected_cap,
+                    "{w}x{h}: preprocess_wire must take the {expected_cap}-byte 0xA5 slot (held={})",
+                    DIRTY_POOL.held()
+                );
+                match &wire.encoder_input {
+                    EncoderInput::Wire { bytes, .. } => assert_eq!(
+                        bytes.as_ptr(),
+                        dirty_ptr,
+                        "{w}x{h}: wire must reuse the 0xA5-poisoned pooled buffer"
+                    ),
+                    other => panic!("{w}x{h}: expected EncoderInput::Wire, got {other:?}"),
+                }
+                let expected_calls = 1 + usize::from(plan.has_global());
+                assert_eq!(
+                    steps_f16_probe::count() - hits_before,
+                    if expect_formula { expected_calls } else { 0 },
+                    "{w}x{h}: pooled formula hit count"
+                );
+                assert_eq!(
+                    wire.encoder_input.pixel_norm(),
+                    Some(full_proc.norm()),
+                    "{w}x{h}: pooled pixel_norm mismatch"
+                );
+                let joined =
+                    EncoderInput::concat(&[&wire.encoder_input, &wire.encoder_input]).unwrap();
+                assert_eq!(
+                    joined.pixel_norm(),
+                    Some(full_proc.norm()),
+                    "{w}x{h}: concat pixel_norm mismatch"
+                );
+                assert_eq!(
+                    wire.encoder_input.write_as(EncoderDtype::Float16),
+                    oracle,
+                    "{w}x{h}: dirty pooled float16 wire mismatch"
+                );
+                drop(wire);
+                let overflow_proc = Llama4VisionProcessor {
+                    tile_size: u32::MAX,
+                    max_patches: 1,
+                    ..Llama4VisionProcessor::new()
+                };
+                let held_before = DIRTY_POOL.held();
+                let bf16_err = overflow_proc
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap_err();
+                let f16_err = overflow_proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float16)
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(
+                    format!("{f16_err:?}"),
+                    format!("{bf16_err:?}"),
+                    "{w}x{h}: overflow refusal must match BFloat16 in kind and text"
+                );
+                assert_eq!(
+                    DIRTY_POOL.held(),
+                    held_before,
+                    "{w}x{h}: overflow refusal must not take pooled buffer"
+                );
+                let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            });
         }
         assert!(matches!(
             processor.preprocess_wire(&[], EncoderDtype::Float16),
@@ -1204,20 +1282,56 @@ mod tests {
         }));
         let two_pass = imagenet.preprocess(&[&img]).unwrap();
         let oracle = f16_oracle(&two_pass.encoder_input);
-        let hits_before = steps_f16_probe::count();
-        let wire =
-            execution::on_caller(|| imagenet.preprocess_wire(&[&img], EncoderDtype::Float16))
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        let verdict_before = F16_VERDICT_CALLS.with(std::cell::Cell::get);
+        for other_dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let _ = imagenet
+                .preprocess_wire(&[&img], other_dtype)
                 .unwrap()
                 .unwrap();
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
         assert_eq!(
-            steps_f16_probe::count() - hits_before,
+            F16_VERDICT_CALLS.with(std::cell::Cell::get) - verdict_before,
             0,
-            "non-reproducing norm must not run StepsF16Formula"
+            "non-float16 wires must not evaluate float16 verdict"
         );
+        let hits_before = steps_f16_probe::count();
+        for call in 0..2 {
+            let wire =
+                execution::on_caller(|| imagenet.preprocess_wire(&[&img], EncoderDtype::Float16))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                steps_f16_probe::count() - hits_before,
+                0,
+                "call {call}: non-reproducing norm must not run StepsF16Formula"
+            );
+            assert_eq!(
+                wire.encoder_input.pixel_norm(),
+                Some(imagenet.norm()),
+                "call {call}: non-reproducing norm pixel_norm mismatch"
+            );
+            assert_eq!(
+                wire.encoder_input.write_as(EncoderDtype::Float16),
+                oracle,
+                "call {call}: non-reproducing norm float16 wire mismatch"
+            );
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
         assert_eq!(
-            wire.encoder_input.write_as(EncoderDtype::Float16),
-            oracle,
-            "non-reproducing norm float16 wire mismatch"
+            F16_VERDICT_CALLS.with(std::cell::Cell::get) - verdict_before,
+            1,
+            "declined verdict must be cached across repeated float16 requests"
         );
     }
 
