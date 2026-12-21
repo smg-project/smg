@@ -29,7 +29,7 @@ use smg_worker::{
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    release, slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
+    release_all, slot, Engine, ADMISSIONS, PHASES, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -1182,10 +1182,9 @@ const USAGE_WARNED: u8 = 1;
 const USAGE_FAILED: u8 = 2;
 const USAGE_READ: u8 = 4;
 
-#[derive(Clone, Copy)]
 enum ReadMode<'a> {
     Admit,
-    Restate,
+    Restate(&'a mut DeferredPayloads),
     Usage(&'a AtomicU8),
 }
 
@@ -1194,6 +1193,7 @@ fn read_live_load(
     worker: &dyn Worker,
     panicked: &AtomicBool,
     usage_state: Option<&AtomicU8>,
+    defer: Option<&mut DeferredPayloads>,
 ) -> Option<i64> {
     match catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
@@ -1204,7 +1204,7 @@ fn read_live_load(
         Err(panic) => {
             match usage_state {
                 Some(state) => worker::usage_unread(worker, state, panic),
-                None => worker::unread(worker, panicked, panic),
+                None => worker::unread(worker, panicked, panic, defer),
             }
             None
         }
@@ -1233,15 +1233,11 @@ impl WorkerLoad {
     }
 
     #[inline(always)]
-    fn read_in_flight(&self, mode: ReadMode<'_>) -> i64 {
+    fn read_in_flight(&self, mut mode: ReadMode<'_>) -> i64 {
         let Some(worker) = self.live_worker.as_ref().and_then(Weak::upgrade) else {
             return self.unsent_in_flight.load(SeqCst);
         };
-        let retry = matches!(mode, ReadMode::Restate);
-        let usage_state = match mode {
-            ReadMode::Usage(state) => Some(state),
-            ReadMode::Admit | ReadMode::Restate => None,
-        };
+        let retry = matches!(mode, ReadMode::Restate(_));
         let mut spins = 0_u32;
         loop {
             let was_panicked = self.load_panicked.load(SeqCst);
@@ -1250,7 +1246,13 @@ impl WorkerLoad {
             }
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let Some(guards) = read_live_load(&*worker, &self.load_panicked, usage_state)
+                let (usage_state, defer) = match &mut mode {
+                    ReadMode::Usage(state) => (Some(*state), None),
+                    ReadMode::Restate(payloads) => (None, Some(&mut **payloads)),
+                    ReadMode::Admit => (None, None),
+                };
+                let Some(guards) =
+                    read_live_load(&*worker, &self.load_panicked, usage_state, defer)
                 else {
                     return i64::MAX;
                 };
@@ -1535,28 +1537,26 @@ type Sizing = Mutex<FxHashMap<Key, Weak<WorkerLoad>>>;
 
 /// Panic payloads caught under `kept`; declare before the `kept` guard so destructors run unlocked.
 #[derive(Default)]
-pub(super) struct DeferredPayloads(pub(super) Vec<Box<dyn Any + Send>>);
-
-#[cold]
-#[inline(never)]
-fn drain_payloads(payloads: &mut Vec<Box<dyn Any + Send>>) {
-    for payload in payloads.drain(..) {
-        release(payload);
-    }
+pub(super) struct DeferredPayloads {
+    pub(super) payloads: Vec<Box<dyn Any + Send>>,
+    pub(super) faults: u64,
 }
 
 impl Drop for DeferredPayloads {
     #[inline]
     fn drop(&mut self) {
-        if !self.0.is_empty() {
-            drain_payloads(&mut self.0);
+        if !self.payloads.is_empty() {
+            release_all(self.payloads.drain(..));
         }
     }
 }
 
 fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayloads) -> Option<T> {
     catch_unwind(AssertUnwindSafe(read))
-        .map_err(|p| payloads.0.push(p))
+        .map_err(|p| {
+            payloads.payloads.push(p);
+            payloads.faults += 1;
+        })
         .ok()
 }
 
@@ -1637,7 +1637,6 @@ impl Held {
         self.report = None;
         self.samples.clear();
         self.cells = SignalCells::default();
-        self.valid_through = 0;
     }
 
     fn read(
@@ -1735,7 +1734,14 @@ impl Held {
             })
         });
         let window = if needs_window {
-            caught(|| running_window(&**worker, report.as_ref()), payloads)?
+            let Some(window) = caught(|| running_window(&**worker, report.as_ref()), payloads)
+            else {
+                if !ready {
+                    self.mark_not_ready();
+                }
+                return None;
+            };
+            window
         } else {
             None
         };
@@ -1757,7 +1763,7 @@ impl Held {
             let prev_on = load.on.read();
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
                 let mode = if try_live {
-                    ReadMode::Restate
+                    ReadMode::Restate(payloads)
                 } else {
                     ReadMode::Admit
                 };
@@ -1832,7 +1838,7 @@ impl Held {
                     0
                 } else {
                     let mode = if try_live {
-                        ReadMode::Restate
+                        ReadMode::Restate(payloads)
                     } else {
                         ReadMode::Admit
                     };
@@ -1921,6 +1927,17 @@ impl Held {
             }
         }
         Some(reopened_for_waiters)
+    }
+
+    #[cold]
+    fn mark_not_ready(&mut self) {
+        for m in &mut self.of {
+            m.parts.fill(None);
+            let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
+            if was & NOT_READY == 0 {
+                m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+            }
+        }
     }
 
     fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
@@ -2101,6 +2118,9 @@ struct Kept {
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
+    /// Keys whose last report read or restate failed; publications and sweeps force them, never
+    /// `Update::Refresh`. A continuing key leaves only when a pass that reread and restated it
+    /// ends, so an unwind keeps it (rebind and retirement remove it directly).
     retry: FxHashSet<Key>,
     share_changed: bool,
 }
@@ -2183,7 +2203,9 @@ impl DeferredDrops {
     #[cold]
     #[inline(never)]
     fn drain_drop(&mut self) {
-        drain_payloads(&mut self.1 .0);
+        if !self.1.payloads.is_empty() {
+            release_all(self.1.payloads.drain(..));
+        }
         let mut first = None;
         for w in self.0.drain(..) {
             if thread::panicking() || first.is_some() {
@@ -2734,6 +2756,7 @@ impl Admitted {
         expiries.clear();
         for (&key, held) in workers.iter_mut() {
             held.forget_report();
+            held.valid_through = 0;
             expiries.insert((0, key));
         }
         *last_cursor = LoadCursor::default();
@@ -2878,10 +2901,10 @@ impl Admitted {
         if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
             standing.push((listed, keys));
         }
-        let before = deferred.1 .0.len() as u64;
+        let before = deferred.1.faults;
         let (w, p) = (&mut deferred.0, &mut deferred.1);
         let ok = self.restated(&mut kept, Update::Join(loads), Some(w), p, clock, now);
-        (ok, deferred.1 .0.len() as u64 - before)
+        (ok, deferred.1.faults - before)
     }
 
     /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
@@ -2922,7 +2945,7 @@ impl Admitted {
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
         let _ = self.restated(&mut kept, Update::Publication, None, &mut p, clock, now);
         drop(kept);
-        p.0.len() as u64
+        p.faults
     }
 
     /// Once a second, refresh health and list membership. Sweep ended eviction
@@ -2938,7 +2961,7 @@ impl Admitted {
                 known.load_limits.sweep_put_out();
             }
         }
-        let faults = deferred.1 .0.len() as u64;
+        let faults = deferred.1.faults;
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -3183,9 +3206,7 @@ impl Admitted {
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
         let through = if let Some(changed_urls) = incremental {
-            let mut pending = (!retry.is_empty())
-                .then(|| retry.clone())
-                .unwrap_or_default();
+            let mut pending = retry.clone();
             let mut visit = |key: Key, pend: bool| {
                 let Some(held) = workers.get_mut(&key) else {
                     return;
@@ -3374,10 +3395,7 @@ impl Admitted {
         }
         self.latched(known);
         drop(kept);
-        (
-            reopened_for_waiters | self.takes_owed(),
-            payloads.0.len() as u64,
-        )
+        (reopened_for_waiters | self.takes_owed(), payloads.faults)
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep

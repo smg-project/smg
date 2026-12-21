@@ -974,31 +974,57 @@ pub(crate) fn contained(f: impl FnOnce()) {
 const RELEASE_DEPTH: usize = 4;
 
 /// A payload's own destructor can panic, so the drop runs under a catch; only a payload past
-/// [`RELEASE_DEPTH`] is forgotten.
+/// [`RELEASE_DEPTH`] is forgotten. Nested releases inside a payload's destructor share this
+/// thread's depth and aggregate budget (`RELEASE_DEPTH - 1` nested drops per outermost release or
+/// drain), so re-entrant destructors across many workers cannot fan out exponentially.
 #[cold]
 #[inline(never)]
 pub(crate) fn release(payload: Box<dyn Any + Send>) {
+    release_all(std::iter::once(payload));
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn release_all(payloads: impl IntoIterator<Item = Box<dyn Any + Send>>) {
     thread_local! {
-        static ACTIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static ACTIVE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     }
-    struct Reset(usize);
-    impl Drop for Reset {
+    struct Restore(usize, bool);
+    impl Drop for Restore {
         fn drop(&mut self) {
-            let _ = ACTIVE.try_with(|d| d.set(self.0));
+            let _ = ACTIVE.try_with(|s| {
+                s.set(if self.1 { (0, 0) } else { (self.0, s.get().1) });
+            });
         }
     }
-    let Ok(start) = ACTIVE.try_with(std::cell::Cell::get) else {
-        std::mem::forget(payload);
+    let Ok(outer) = ACTIVE.try_with(|s| s.get().0 == 0) else {
+        payloads.into_iter().for_each(std::mem::forget);
         return;
     };
-    let _reset = Reset(start);
-    let mut next = Some(payload);
-    for at in start..RELEASE_DEPTH {
-        let Some(payload) = next.take() else { return };
-        let _ = ACTIVE.try_with(|d| d.set(at + 1));
-        next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))).err();
+    let _outer = Restore(0, outer);
+    for payload in payloads {
+        let mut next = Some(payload);
+        let mut nested = !outer;
+        while let Some(payload) = next.take() {
+            let Ok((depth, used)) = ACTIVE.try_with(std::cell::Cell::get) else {
+                std::mem::forget(payload);
+                break;
+            };
+            let next_used = if nested {
+                if used >= RELEASE_DEPTH - 1 {
+                    std::mem::forget(payload);
+                    break;
+                }
+                used + 1
+            } else {
+                used
+            };
+            let _step = Restore(depth, false);
+            let _ = ACTIVE.try_with(|s| s.set((depth + 1, next_used)));
+            next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))).err();
+            nested = true;
+        }
     }
-    std::mem::forget(next);
 }
 
 /// Per-decision scratch the framework owns; kept by the host per thread so a decision allocates

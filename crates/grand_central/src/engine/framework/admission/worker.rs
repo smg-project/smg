@@ -90,7 +90,7 @@ impl Admitted {
         let reopened = (through == 0 || at > through)
             && self.restated(&mut kept, Update::Refresh, None, &mut payloads, clock, now);
         drop(kept);
-        (reopened, payloads.0.len() as u64)
+        (reopened, payloads.faults)
     }
 }
 
@@ -904,16 +904,27 @@ impl Drop for Turn<'_> {
 /// failure episode), releases the payload, and warns once with the worker's masked address.
 #[cold]
 #[inline(never)]
-pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
+pub(super) fn unread(
+    worker: &dyn Worker,
+    panicked: &AtomicBool,
+    panic: Box<dyn Any + Send>,
+    mut defer: Option<&mut super::DeferredPayloads>,
+) {
     let first = !panicked.swap(true, SeqCst);
-    release(panic);
+    let mut sink = |p| match &mut defer {
+        Some(d) => d.payloads.push(p),
+        None => release(p),
+    };
+    sink(panic);
     if first {
-        contained(|| {
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             warn!(
                 worker = %worker.redacted_url(),
                 "a worker's load read panicked: it reads as full"
             );
-        });
+        })) {
+            sink(p);
+        }
     }
 }
 
