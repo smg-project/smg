@@ -4807,17 +4807,18 @@ fn write_fresh_responses_field<T>(slot: &mut T, value: T) {
     std::mem::forget(std::mem::replace(slot, value));
 }
 
+// Every slot must stay heap-free: `write_fresh_responses_field` forgets the default it replaces.
 #[inline(always)]
-fn default_responses_request_with(input: ResponseInput, model: String) -> ResponsesRequest {
+fn wire_default_responses_request() -> ResponsesRequest {
     ResponsesRequest {
         include: None,
         background: None,
-        input,
+        input: ResponseInput::Text(String::new()),
         instructions: None,
         max_output_tokens: None,
         max_tool_calls: None,
         metadata: None,
-        model,
+        model: String::new(),
         conversation: None,
         parallel_tool_calls: None,
         previous_response_id: None,
@@ -4913,30 +4914,11 @@ macro_rules! responses_request_fields {
 
         #[inline(never)]
         fn finish_responses_request_with_optional_fields<'de, A: serde::de::MapAccess<'de>>(
+            req: &mut ResponsesRequest,
+            mut seen: u64,
             mut field: ResponsesRequestField,
             mut map: A,
-            model: Option<String>,
-            input: Option<ResponseInput>,
-        ) -> Result<ResponsesRequest, A::Error> {
-            const REQUIRED_MASK: u64 =
-                ResponsesRequestField::Input.bit() | ResponsesRequestField::Model.bit();
-
-            let mut seen = field.bit();
-            let input_val = match input {
-                Some(v) => {
-                    seen |= ResponsesRequestField::Input.bit();
-                    v
-                }
-                None => ResponseInput::Text(String::new()),
-            };
-            let model_val = match model {
-                Some(v) => {
-                    seen |= ResponsesRequestField::Model.bit();
-                    v
-                }
-                None => String::new(),
-            };
-            let mut req = default_responses_request_with(input_val, model_val);
+        ) -> Result<u64, A::Error> {
             loop {
                 match field {
                     $(
@@ -4945,8 +4927,8 @@ macro_rules! responses_request_fields {
                         }
                     )*
                 }
-                let Some(next) = map.next_key_seed(ResponsesRequestKeySeed)? else {
-                    break;
+                let Some(next) = map.next_key_seed(ResponsesRequestKeySeed::<false>)? else {
+                    return Ok(seen);
                 };
                 let bit = next.bit();
                 if seen & bit != 0 {
@@ -4955,10 +4937,6 @@ macro_rules! responses_request_fields {
                 seen |= bit;
                 field = next;
             }
-            if seen & REQUIRED_MASK != REQUIRED_MASK {
-                return Err(missing_required_responses_field(seen));
-            }
-            Ok(req)
         }
 
         #[cold]
@@ -5028,12 +5006,20 @@ responses_request_fields! {
     RepetitionPenalty => repetition_penalty : def,
 }
 
-struct ResponsesRequestKeySeed;
+#[inline(never)]
+fn lookup_optional_responses_key<E: serde::de::Error>(
+    key: &str,
+) -> Result<ResponsesRequestField, E> {
+    ResponsesRequestField::from_str(key)
+        .ok_or_else(|| serde::de::Error::unknown_field(key, RESPONSES_REQUEST_FIELDS))
+}
 
-impl<'de> serde::de::DeserializeSeed<'de> for ResponsesRequestKeySeed {
+struct ResponsesRequestKeySeed<const FAST: bool>;
+
+impl<'de, const FAST: bool> serde::de::DeserializeSeed<'de> for ResponsesRequestKeySeed<FAST> {
     type Value = ResponsesRequestField;
 
-    #[inline]
+    #[inline(always)]
     fn deserialize<D: serde::Deserializer<'de>>(
         self,
         deserializer: D,
@@ -5042,20 +5028,28 @@ impl<'de> serde::de::DeserializeSeed<'de> for ResponsesRequestKeySeed {
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for ResponsesRequestKeySeed {
+impl<'de, const FAST: bool> serde::de::Visitor<'de> for ResponsesRequestKeySeed<FAST> {
     type Value = ResponsesRequestField;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         formatter.write_str("field identifier")
     }
 
-    #[inline]
+    #[inline(always)]
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        ResponsesRequestField::from_str(value)
-            .ok_or_else(|| serde::de::Error::unknown_field(value, RESPONSES_REQUEST_FIELDS))
+        if FAST {
+            match value {
+                "model" => Ok(ResponsesRequestField::Model),
+                "input" => Ok(ResponsesRequestField::Input),
+                _ => lookup_optional_responses_key(value),
+            }
+        } else {
+            ResponsesRequestField::from_str(value)
+                .ok_or_else(|| serde::de::Error::unknown_field(value, RESPONSES_REQUEST_FIELDS))
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
         self.visit_str(value)
     }
@@ -5094,75 +5088,63 @@ fn missing_required_responses_field<E: serde::de::Error>(seen: u64) -> E {
 }
 
 impl<'de> Deserialize<'de> for ResponsesRequest {
+    #[inline(always)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ResponsesRequestVisitor;
+        struct ResponsesRequestVisitor<'a>(&'a mut ResponsesRequest);
 
-        impl<'de> serde::de::Visitor<'de> for ResponsesRequestVisitor {
-            type Value = ResponsesRequest;
+        impl<'de> serde::de::Visitor<'de> for ResponsesRequestVisitor<'_> {
+            type Value = ();
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
                 formatter.write_str("struct ResponsesRequest")
             }
 
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut req = default_responses_request_with(
-                    ResponseInput::Text(String::new()),
-                    String::new(),
-                );
-                read_responses_request_seq(seq, &mut req)?;
-                Ok(req)
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+                read_responses_request_seq(seq, self.0)
             }
 
+            // Keep the map loop out of `deserialize`'s inlined wrapper so callers stay small.
             #[inline(never)]
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut model: Option<String> = None;
-                let mut input: Option<ResponseInput> = None;
-                while let Some(field) = map.next_key_seed(ResponsesRequestKeySeed)? {
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                const REQUIRED_MASK: u64 =
+                    ResponsesRequestField::Input.bit() | ResponsesRequestField::Model.bit();
+
+                let mut seen: u64 = 0;
+                while let Some(field) = map.next_key_seed(ResponsesRequestKeySeed::<true>)? {
+                    let bit = field.bit();
+                    if seen & bit != 0 {
+                        return Err(serde::de::Error::duplicate_field(field.name()));
+                    }
+                    seen |= bit;
                     match field {
                         ResponsesRequestField::Model => {
-                            if model.is_some() {
-                                return Err(serde::de::Error::duplicate_field(field.name()));
-                            }
-                            model = Some(map.next_value()?);
+                            write_fresh_responses_field(&mut self.0.model, map.next_value()?);
                         }
                         ResponsesRequestField::Input => {
-                            if input.is_some() {
-                                return Err(serde::de::Error::duplicate_field(field.name()));
-                            }
-                            input = Some(map.next_value()?);
+                            write_fresh_responses_field(&mut self.0.input, map.next_value()?);
                         }
                         optional => {
-                            return finish_responses_request_with_optional_fields(
-                                optional, map, model, input,
-                            );
+                            seen = finish_responses_request_with_optional_fields(
+                                self.0, seen, optional, map,
+                            )?;
+                            break;
                         }
                     }
                 }
-                let Some(input) = input else {
-                    return Err(serde::de::Error::missing_field(
-                        ResponsesRequestField::Input.name(),
-                    ));
-                };
-                let Some(model) = model else {
-                    return Err(serde::de::Error::missing_field(
-                        ResponsesRequestField::Model.name(),
-                    ));
-                };
-                Ok(default_responses_request_with(input, model))
+                if seen & REQUIRED_MASK != REQUIRED_MASK {
+                    return Err(missing_required_responses_field(seen));
+                }
+                Ok(())
             }
         }
 
+        let mut req = wire_default_responses_request();
         deserializer.deserialize_struct(
             "ResponsesRequest",
             RESPONSES_REQUEST_FIELDS,
-            ResponsesRequestVisitor,
-        )
+            ResponsesRequestVisitor(&mut req),
+        )?;
+        Ok(req)
     }
 }
 
