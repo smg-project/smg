@@ -2189,3 +2189,65 @@ async fn startup_with_rejects_unmatched_ca_source_digest_before_prometheus_init(
         );
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn startup_with_rejects_mismatched_controller_client_key_before_prometheus_init() {
+    use crate::{
+        config::RouterConfig,
+        observability::metrics::PrometheusConfig,
+        server::{startup_with_metrics_handle, Extensions, ServerConfig},
+        test_certs::TestCertificates,
+    };
+
+    let certs = TestCertificates::generate().expect("certs");
+    let (cert1, _key1) = certs.node_identity("gw-1").expect("gw-1 identity");
+    let (_cert2, key2) = certs.node_identity("gw-2").expect("gw-2 identity");
+    let missing_ca = certs.temp_dir.path().join("missing-ca.pem");
+
+    let cases = [
+        (
+            RouterConfig {
+                grand_central: true,
+                grand_central_address: Some("127.0.0.1:30100".to_owned()),
+                grand_central_ca_cert_path: Some(certs.ca_cert_str().to_owned()),
+                grand_central_client_cert_path: Some(cert1.display().to_string()),
+                grand_central_client_key_path: Some(key2.display().to_string()),
+                ..RouterConfig::default()
+            },
+            "--grand-central-client-key-path",
+            "does not match",
+        ),
+        (
+            RouterConfig {
+                grand_central: true,
+                grand_central_address: Some("127.0.0.1:30100".to_owned()),
+                grand_central_ca_cert_path: Some(missing_ca.display().to_string()),
+                ..RouterConfig::default()
+            },
+            "--grand-central-ca-cert-path",
+            "missing-ca.pem",
+        ),
+    ];
+
+    for (router_config, expected_flag, expected_reason) in cases {
+        let make_config = || ServerConfig {
+            prometheus_config: Some(PrometheusConfig {
+                host: "127.0.0.1".to_string(),
+                port: 29002,
+                duration_buckets: None,
+            }),
+            ..ServerConfig::minimal(router_config.clone())
+        };
+        for attempt in 0..2 {
+            let err = startup_with_metrics_handle(make_config(), Extensions::new(), None)
+                .await
+                .expect_err("unusable controller TLS must fail startup");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_flag) && msg.contains(expected_reason),
+                "attempt {attempt}: expected {expected_flag} and {expected_reason}, got: {msg}"
+            );
+        }
+    }
+}

@@ -228,7 +228,9 @@ def test_servicer_push_methods_publish_unequal_per_rank_capacities(
     namespace = {
         "common_pb2": common_pb2,
         "vllm_engine_pb2": pb,
+        "dp_rank_mask": load_record_mod.dp_rank_mask,
         "engine_load_from": load_record_mod.engine_load_from,
+        "stamp_dp_ranks": load_record_mod.stamp_dp_ranks,
         "build_loads_response": scheduler_loads.build_loads_response,
         "load_record_lookup": scheduler_loads.load_record_lookup,
         "managed_ranks": scheduler_loads.managed_ranks,
