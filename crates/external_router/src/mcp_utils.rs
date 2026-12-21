@@ -43,6 +43,10 @@ pub struct McpServerInput {
     pub allowed_tools: Option<Vec<String>>,
 }
 
+fn is_http_server_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
 /// Connect each input's HTTP(S) URL, or bind a connected server by label when the URL is absent,
 /// and return the bindings that succeeded.
 pub async fn connect_mcp_servers(
@@ -59,7 +63,7 @@ pub async fn connect_mcp_servers(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            if !(server_url.starts_with("http://") || server_url.starts_with("https://")) {
+            if !is_http_server_url(server_url) {
                 warn!(
                     "Ignoring MCP server_url with unsupported scheme: {}",
                     redacted_url(server_url)
@@ -336,11 +340,18 @@ pub async fn ensure_request_mcp_routing(
             .any(|tool| matches!(tool, ResponseTool::Mcp(_))) =>
         {
             warn!("Failed to connect to MCP servers: the request names an mcp tool and none bound");
-            Err(error::failed_dependency(
+            let mut resp = error::failed_dependency(
                 "connect_mcp_server_failed",
                 "Failed to connect to MCP servers. Check server_url and authorization, or that \
                  a server_label without server_url names a configured server.",
-            ))
+            );
+            let attempted = tools.iter().any(|t| {
+                matches!(t, ResponseTool::Mcp(m) if m.server_url.as_deref().map(str::trim).is_some_and(is_http_server_url))
+            });
+            if !attempted {
+                error::mark_client_fault(&mut resp);
+            }
+            Err(resp)
         }
         None => Ok(None),
     }

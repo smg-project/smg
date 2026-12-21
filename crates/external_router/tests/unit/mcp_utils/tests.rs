@@ -1117,6 +1117,7 @@ async fn an_mcp_tool_that_binds_nothing_is_refused_before_the_forward() {
     let refused = ensure_request_mcp_routing(&orchestrator, &format_registry, &[mcp("conf")]).await;
     let response = refused.expect_err("a lone unknown label is refused");
     assert_eq!(response.status(), StatusCode::FAILED_DEPENDENCY);
+    assert!(error::is_client_fault(&response));
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("the refusal's body");

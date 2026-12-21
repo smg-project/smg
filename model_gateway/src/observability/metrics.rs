@@ -1368,6 +1368,8 @@ impl Metrics {
             streaming,
         );
     }
+    /// Records a terminal router duration. Inside a preemption watch the duration waits for the
+    /// watch to pick the answer, and a put-out discards it.
     pub fn record_router_duration(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1376,6 +1378,9 @@ impl Metrics {
         endpoint: &'static str,
         duration: Duration,
     ) {
+        if placement::defer_router_duration(duration) {
+            return;
+        }
         RouterMetrics::record_router_duration(
             router_type,
             backend_type,

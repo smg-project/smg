@@ -16,7 +16,7 @@ use crate::{
                 NO_PLAN_BOUND_CODE, PREEMPTED_CODE,
             },
         },
-        error::{extract_error_code_from_response, is_admission_refusal},
+        error::{extract_error_code_from_response, is_admission_refusal, is_client_fault},
         grpc::common::stages::SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
         PD_PREFILL_QUEUE_FULL, PD_PREFILL_QUEUE_TIMEOUT,
     },
@@ -80,7 +80,13 @@ pub(crate) fn error_type_for_response(response: &Response) -> &'static str {
     if code == CONSTRAINT_FAILED_CODE {
         return metrics_labels::ERROR_CONSTRAINT;
     }
-    if MediaErrorCode::parse(code).is_some() {
+    if MediaErrorCode::parse(code).is_some()
+        || is_client_fault(response)
+        || matches!(
+            code,
+            "previous_response_not_found" | "conversation_not_found" | "item_not_found"
+        )
+    {
         return metrics_labels::ERROR_VALIDATION;
     }
     error_type_from_status(response.status())

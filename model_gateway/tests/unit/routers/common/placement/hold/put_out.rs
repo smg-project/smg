@@ -891,3 +891,120 @@ async fn a_backend_500_racing_preemption_records_only_the_winning_response_error
     assert!(rows[0].contains(r#"reason="internal""#), "{rows:?}");
     assert!(rows[0].ends_with(" 1"), "{rows:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_completed_ok_racing_preemption_records_only_the_preemption_error_and_no_duration() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use tokio::sync::oneshot;
+
+    use crate::observability::metrics::{metrics_labels, Metrics};
+
+    let (registry, policies) = with_the_right();
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let (go, ready) = oneshot::channel::<()>();
+    let work = async {
+        Metrics::record_router_request(
+            metrics_labels::ROUTER_GRPC,
+            metrics_labels::BACKEND_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            "m",
+            metrics_labels::ENDPOINT_RESPONSES,
+            "false",
+        );
+        let hold = RequestHold::default();
+        let _placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        ready.await.expect("wake work");
+        Metrics::record_router_duration(
+            metrics_labels::ROUTER_GRPC,
+            metrics_labels::BACKEND_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            "m",
+            metrics_labels::ENDPOINT_RESPONSES,
+            Duration::from_millis(25),
+        );
+        head(StatusCode::OK)
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, _) = ::metrics::with_local_recorder(&recorder, || poll_noting(victim.as_mut()));
+    assert!(parked.is_pending());
+    let turning = arrival(&registry, &policies);
+    go.send(()).expect("signal work");
+    let (answer, _) = ::metrics::with_local_recorder(&recorder, || poll_noting(victim.as_mut()));
+    let Poll::Ready(refusal) = answer else {
+        panic!("the watch answers a request that was put out");
+    };
+    assert_put_out(&refusal);
+    placed_at_its_turn(turning, &registry, &policies).await;
+
+    let page = handle.render();
+    let rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{page}");
+    assert!(rows[0].contains(r#"endpoint="responses""#), "{rows:?}");
+    assert!(rows[0].contains(r#"error_type="unavailable""#), "{rows:?}");
+    assert!(rows[0].contains(r#"reason="overload_shed""#), "{rows:?}");
+    assert!(rows[0].ends_with(" 1"), "{rows:?}");
+    assert!(
+        !page.contains("smg_router_request_duration_seconds"),
+        "preempted request must record no success duration:\n{page}"
+    );
+
+    let (registry, policies) = with_the_right();
+    let ok_recorder = PrometheusBuilder::new().build_recorder();
+    let ok_handle = ok_recorder.handle();
+    let (go, ready) = oneshot::channel::<()>();
+    let work = async {
+        Metrics::record_router_request(
+            metrics_labels::ROUTER_GRPC,
+            metrics_labels::BACKEND_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            "m",
+            metrics_labels::ENDPOINT_RESPONSES,
+            "false",
+        );
+        let hold = RequestHold::default();
+        let _placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        ready.await.expect("wake work");
+        Metrics::record_router_duration(
+            metrics_labels::ROUTER_GRPC,
+            metrics_labels::BACKEND_REGULAR,
+            metrics_labels::CONNECTION_GRPC,
+            "m",
+            metrics_labels::ENDPOINT_RESPONSES,
+            Duration::from_millis(25),
+        );
+        head(StatusCode::OK)
+    };
+    let mut watched_ok = pin!(watched(&policies, work));
+    let (parked, _) =
+        ::metrics::with_local_recorder(&ok_recorder, || poll_noting(watched_ok.as_mut()));
+    assert!(parked.is_pending());
+    go.send(()).expect("signal work");
+    let (answer, _) =
+        ::metrics::with_local_recorder(&ok_recorder, || poll_noting(watched_ok.as_mut()));
+    let Poll::Ready(ok) = answer else {
+        panic!("the watch forwards the 200 when nobody put the request out");
+    };
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    let page = ok_handle.render();
+    assert!(
+        !page.contains("smg_router_request_errors_total{"),
+        "non-preempted ok must record no router error:\n{page}"
+    );
+    let durations: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_duration_seconds_count{"))
+        .collect();
+    assert_eq!(durations.len(), 1, "{durations:?}\n{page}");
+    assert!(
+        durations[0].contains(r#"endpoint="responses""#),
+        "{durations:?}"
+    );
+    assert!(durations[0].ends_with(" 1"), "{durations:?}");
+}

@@ -371,3 +371,156 @@ fn a_policy_preempted_response_counts_as_unavailable_and_overload_shed() {
         assert_eq!(error_type_for_status(response.status()), "server_error");
     }
 }
+
+#[tokio::test]
+async fn responses_client_faults_classify_as_validation_error_while_preserving_infra_failures() {
+    use std::sync::Arc;
+
+    use openai_protocol::responses::ResponseTool;
+    use serde_json::json;
+    use smg_data_connector::{MemoryResponseStorage, ResponseStorage};
+    use smg_mcp::{McpConfig, McpOrchestrator};
+    use tokio::net::TcpListener;
+
+    use crate::routers::{
+        common::openai_bridge::FormatRegistry,
+        error,
+        grpc::common::responses::{ensure_mcp_connection, previous_response_chain},
+    };
+
+    let storage: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
+    let missing_prev = previous_response_chain(&storage, "resp_missing", None)
+        .await
+        .expect_err("missing previous response returns 404");
+    assert_eq!(missing_prev.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        error_type_for_response(&missing_prev),
+        metrics_labels::ERROR_VALIDATION
+    );
+    assert_eq!(
+        error_reason_for_response(&missing_prev),
+        metrics_labels::REASON_INVALID_REQUEST
+    );
+
+    for (code, msg) in [
+        ("conversation_not_found", "Conversation 'c1' not found."),
+        ("item_not_found", "Item with id 'item_1' not found."),
+    ] {
+        let resp = error::not_found(code, msg);
+        assert_eq!(
+            error_type_for_response(&resp),
+            metrics_labels::ERROR_VALIDATION,
+            "{code}"
+        );
+        assert_eq!(
+            error_reason_for_response(&resp),
+            metrics_labels::REASON_INVALID_REQUEST,
+            "{code}"
+        );
+    }
+
+    let config = McpConfig {
+        servers: vec![],
+        pool: Default::default(),
+        proxy: None,
+        warmup: Vec::new(),
+        inventory: Default::default(),
+        policy: Default::default(),
+    };
+    let orchestrator = Arc::new(
+        McpOrchestrator::new(config)
+            .await
+            .expect("mcp orchestrator"),
+    );
+    let format_registry = FormatRegistry::new();
+
+    let unknown_label: ResponseTool =
+        serde_json::from_value(json!({"type": "mcp", "server_label": "typo"}))
+            .expect("mcp tool without server_url");
+    let unknown_resp =
+        ensure_mcp_connection(&orchestrator, &format_registry, Some(&[unknown_label]))
+            .await
+            .expect_err("unknown mcp server_label returns 424");
+    assert_eq!(unknown_resp.status(), StatusCode::FAILED_DEPENDENCY);
+    assert_eq!(
+        extract_error_code_from_response(&unknown_resp),
+        "connect_mcp_server_failed"
+    );
+    assert_eq!(
+        error_type_for_response(&unknown_resp),
+        metrics_labels::ERROR_VALIDATION
+    );
+    assert_eq!(
+        error_reason_for_response(&unknown_resp),
+        metrics_labels::REASON_INVALID_REQUEST
+    );
+
+    let bad_scheme: ResponseTool = serde_json::from_value(json!({
+        "type": "mcp",
+        "server_label": "ws",
+        "server_url": "wss://example.com/sse"
+    }))
+    .expect("mcp tool with unsupported scheme");
+    let scheme_resp = ensure_mcp_connection(&orchestrator, &format_registry, Some(&[bad_scheme]))
+        .await
+        .expect_err("unsupported server_url scheme returns 424");
+    assert_eq!(scheme_resp.status(), StatusCode::FAILED_DEPENDENCY);
+    assert_eq!(
+        error_type_for_response(&scheme_resp),
+        metrics_labels::ERROR_VALIDATION
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let unreachable_tool: ResponseTool = serde_json::from_value(json!({
+        "type": "mcp",
+        "server_label": "remote",
+        "server_url": format!("http://127.0.0.1:{port}/mcp")
+    }))
+    .expect("mcp tool with http server_url");
+    let unreachable_tools = [unreachable_tool];
+    let accept = async {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+        std::future::pending().await
+    };
+    let dep_resp = tokio::select! {
+        res = ensure_mcp_connection(&orchestrator, &format_registry, Some(&unreachable_tools)) => res,
+        res = accept => res,
+    }
+    .expect_err("failed dynamic server_url connection returns 424");
+    assert_eq!(dep_resp.status(), StatusCode::FAILED_DEPENDENCY);
+    assert_eq!(
+        extract_error_code_from_response(&dep_resp),
+        "connect_mcp_server_failed"
+    );
+    assert_eq!(
+        error_type_for_response(&dep_resp),
+        metrics_labels::ERROR_INTERNAL
+    );
+
+    let model_miss = error::model_not_found("missing-model");
+    assert_eq!(model_miss.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        error_type_for_response(&model_miss),
+        metrics_labels::ERROR_NO_WORKERS
+    );
+    assert_eq!(
+        error_reason_for_response(&model_miss),
+        metrics_labels::REASON_MODEL_NOT_FOUND
+    );
+
+    let backend_500 = error::internal_error("backend_failure", "boom");
+    assert_eq!(backend_500.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        error_type_for_response(&backend_500),
+        metrics_labels::ERROR_BACKEND
+    );
+    assert_eq!(
+        error_reason_for_response(&backend_500),
+        metrics_labels::REASON_INTERNAL
+    );
+}

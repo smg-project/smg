@@ -1733,13 +1733,18 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
     }
 }
 
+enum DeferredOutcome {
+    Duration(Duration),
+    Error(&'static str, &'static str),
+}
+
 struct WatchedRoute {
     router_type: &'static str,
     backend_type: &'static str,
     connection_mode: &'static str,
     model: Arc<str>,
     endpoint: &'static str,
-    deferred_error: Option<(&'static str, &'static str)>,
+    deferred: Option<DeferredOutcome>,
 }
 
 tokio::task_local! {
@@ -1763,54 +1768,74 @@ pub(crate) fn note_router_request(
             connection_mode,
             model: intern_model_label(model_id),
             endpoint,
-            deferred_error: None,
+            deferred: None,
         }));
     });
 }
 
-/// Holds a terminal error until the watch picks the request's answer. `true`: held, and the caller
-/// must not record it; `false`: no watched route, and the caller records it.
+/// Holds a terminal duration until the watch picks the answer. `true`: held, caller must not
+/// record it; `false`: no watched route, caller records it.
+pub(crate) fn defer_router_duration(duration: Duration) -> bool {
+    defer_outcome(DeferredOutcome::Duration(duration))
+}
+
+/// Holds a terminal error until the watch picks the answer. `true`: held, caller must not record
+/// it; `false`: no watched route, caller records it.
 pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str) -> bool {
+    defer_outcome(DeferredOutcome::Error(error_type, reason))
+}
+
+fn defer_outcome(outcome: DeferredOutcome) -> bool {
     WATCHED_ROUTE
         .try_with(|route| {
-            if let Some(mut r) = route.take() {
-                r.deferred_error = Some((error_type, reason));
-                route.set(Some(r));
-                true
-            } else {
-                false
-            }
+            let Some(mut r) = route.take() else {
+                return false;
+            };
+            r.deferred = Some(outcome);
+            route.set(Some(r));
+            true
         })
         .unwrap_or(false)
 }
 
-fn emit_deferred_error() {
-    if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
-        if let Some((error_type, reason)) = route.deferred_error {
-            Metrics::record_router_error(
-                route.router_type,
-                route.backend_type,
-                route.connection_mode,
-                &route.model,
-                route.endpoint,
-                error_type,
+impl WatchedRoute {
+    fn emit(self, outcome: DeferredOutcome) {
+        match outcome {
+            DeferredOutcome::Duration(d) => Metrics::record_router_duration(
+                self.router_type,
+                self.backend_type,
+                self.connection_mode,
+                &self.model,
+                self.endpoint,
+                d,
+            ),
+            DeferredOutcome::Error(kind, reason) => Metrics::record_router_error(
+                self.router_type,
+                self.backend_type,
+                self.connection_mode,
+                &self.model,
+                self.endpoint,
+                kind,
                 reason,
-            );
+            ),
+        }
+    }
+}
+
+fn emit_deferred_outcome() {
+    if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        if let Some(outcome) = route.deferred.take() {
+            route.emit(outcome);
         }
     }
 }
 
 fn record_preempted_error(answer: &Response) {
     if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
-        Metrics::record_router_error(
-            route.router_type,
-            route.backend_type,
-            route.connection_mode,
-            &route.model,
-            route.endpoint,
+        route.emit(DeferredOutcome::Error(
             error_type_for_response(answer),
             error_reason_for_response(answer),
-        );
+        ));
     }
 }
 
@@ -1916,7 +1941,7 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
                     if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
                         attach_preemptible(answer, wait);
                     }
-                    emit_deferred_error();
+                    emit_deferred_outcome();
                     Poll::Ready(ended)
                 }
                 (Poll::Pending, Poll::Pending) => {
