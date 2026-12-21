@@ -3,8 +3,12 @@ use smg_worker::kv_events::port::BatchOutcome;
 use super::{held::ticket_of, *};
 use crate::{
     service::controller::{
-        decision_slots::tests::hearing_events, lifecycle::tests::a_released, Controller,
+        decision_slots::tests::{hearing_events, taken_under, written_ready},
+        lifecycle::tests::a_released,
+        workers::worker_objects::WorkerObjects,
+        Controller,
     },
+    store::{Signals, WorkerFacts},
     worker_host::{
         tests::{stored_chain, stored_state_group},
         KvTables,
@@ -199,4 +203,103 @@ fn a_held_frame_finds_at_its_turn_the_binding_of_its_first_estimate() {
     let turned = held(Some(ticket));
     assert!(turned.pick().is_some(), "its turn came: {turned:?}");
     assert_eq!(turned.trace().made_under(), Some(PART), "by `part` again");
+}
+
+fn holding_a_head_as(document: AppliedSpec, role: Role) -> Bed {
+    let head: Vec<u64> = (1..=HEAD).collect();
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store.apply(document).expect("above the unbound start");
+    let key = "http://events:8000".to_owned();
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role,
+        wire_modes: WireModes::HTTP,
+        models: vec![BOOKED.to_owned()],
+        dp_size: 1,
+        signals: Signals {
+            events: true,
+            ..Signals::default()
+        },
+        ..WorkerFacts::default()
+    };
+    let worker = written_ready(&store, &objects, facts);
+    let stored = stored_chain(&tables, worker, 1, &head);
+    assert_eq!(stored, BatchOutcome::Applied);
+    store.set_term(1);
+    (store, objects, tables)
+}
+
+/// Hands back a ticket taken in 16-token blocks at size 64; `retaken` drops it via a lead take.
+fn handed_back_in_wider_blocks(role: Role, phase: proto::Phase, retaken: bool) -> String {
+    let (store, objects, _) = &holding_a_head_as(by_estimate(true), role);
+    let of_phase = |id: u8| {
+        let mut frame = prompt_of(id, 512);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.phase = phase.into();
+        frame
+    };
+    let asked = |frame: proto::DecideRequest, leased: bool, term: u64| {
+        let request = Checked::new(frame).expect("a frame the record holds");
+        let taken = taken_under(&request, GATEWAY, term, Instant::now());
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        store.deciding(|world| {
+            let decided = if phase == proto::Phase::Single {
+                decide(store, world, objects, &taken, &mut frames, &loads, &own)
+            } else {
+                decide_alone(store, world, objects, &taken, &mut frames, &loads, &own)
+            };
+            let (decision, booked) = decided.expect("the engine decides");
+            if leased {
+                let filed = issue(store, world, objects, &taken, term, &decision, booked);
+                filed.expect("the store files the lease").expect("a pick");
+            }
+            decision
+        })
+    };
+    // The first request takes the worker's one send under `part`; the second waits behind it.
+    let first = asked(of_phase(1), true, 1);
+    let under = first.trace().made_under();
+    let mut held = of_phase(2);
+    let waits = asked(held.clone(), false, 1);
+    let Decision::Queue(queue) = &waits else {
+        return format!("no ticket behind a first made under {under:?}: {waits:?}");
+    };
+    let ticket = queue.ticket;
+    let term = if retaken { 3 } else { 1 };
+    if retaken {
+        store.set_term(term);
+        store.with_snapshot(|world| world.front().lead_taken(term << LeaseId::MINTED_UNDER));
+    }
+    held.ticket = Some(ticket);
+    let facts = held.facts.as_mut().expect("the case's frame has facts");
+    facts.block_size = 4 * BLOCK;
+    facts.block_hashes = (9_001..=9_128).collect();
+    match asked(held, false, term) {
+        Decision::Queue(queue) if queue.ticket == ticket => "waits on its ticket".to_owned(),
+        other => {
+            let picked = other.pick().is_some();
+            let under = other.trace().made_under();
+            format!("left its ticket: picked {picked}, made under {under:?}")
+        }
+    }
+}
+
+#[test]
+fn a_ticket_handed_back_in_another_block_size_keeps_its_binding() {
+    let single = handed_back_in_wider_blocks(Role::Single, proto::Phase::Single, false);
+    let prefill = handed_back_in_wider_blocks(Role::Prefill, proto::Phase::Prefill, false);
+    let waits = "waits on its ticket";
+    assert_eq!([single.as_str(), prefill.as_str()], [waits, waits]);
+}
+
+#[test]
+fn a_dropped_tickets_request_asked_again_in_another_block_size_keeps_its_binding() {
+    let dropped = handed_back_in_wider_blocks(Role::Single, proto::Phase::Single, true);
+    assert_eq!(dropped, "waits on its ticket");
 }

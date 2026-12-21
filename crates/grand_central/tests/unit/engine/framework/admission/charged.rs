@@ -22,7 +22,7 @@ use crate::{
 const MINUTE: u64 = 60_000_000;
 
 fn limited(tokens: u32) -> Admitted {
-    let mut admitted = Admitted::new(1, u64::MAX);
+    let mut admitted = Admitted::new(1);
     let limit = Limit::new(RateLimitBy::Admission, None, Some(tokens), 1.0);
     admitted.limit("budget", vec![limit], [0]);
     admitted
@@ -305,7 +305,7 @@ fn a_word_ends_untrued_under_the_key_it_stands_under() {
 
 #[test]
 fn an_engine_with_no_limit_of_tokens_keeps_no_word() {
-    let mut admitted = Admitted::new(1, u64::MAX);
+    let mut admitted = Admitted::new(1);
     let requests = Limit::new(RateLimitBy::Admission, Some(10), None, 1.0);
     admitted.limit("budget", vec![requests], [0]);
     assert!(!admitted.trues_up());

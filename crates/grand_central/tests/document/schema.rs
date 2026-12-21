@@ -313,6 +313,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "AdmissionQueue",
         "AdmissionRateLimit",
         "RateLimitBy",
+        "TenantRateLimit",
         "TenantSpec",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
@@ -466,6 +467,33 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         let word = format!("{kind}_tokens_per_minute");
         assert_eq!(fields[&word]["$ref"], count, "{word}");
     }
+    // A limit's named tenants: 65,536 ids at the most and none of them `"*"`, each with one
+    // of the limit's six amounts at least and no other word.
+    let named = &fields["tenants"];
+    assert_eq!(named["maxProperties"], 65_536);
+    let ids = serde_json::json!({ "minLength": 1, "not": { "const": "*" } });
+    assert_eq!(named["propertyNames"], ids);
+    assert_eq!(
+        named["additionalProperties"]["$ref"],
+        "#/$defs/TenantRateLimit"
+    );
+    let entry = &defs["TenantRateLimit"];
+    assert_eq!(entry["minProperties"], 1);
+    let amounts: BTreeSet<&str> = entry["properties"]
+        .as_object()
+        .expect("an entry's amounts")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let stated = fields.as_object().expect("a limit's fields").keys();
+    let stated: BTreeSet<&str> = stated
+        .map(String::as_str)
+        .filter(|word| word.ends_with("_per_minute"))
+        .collect();
+    assert_eq!(amounts, stated, "an entry takes each amount of a limit");
+    for word in amounts {
+        assert_eq!(entry["properties"][word]["$ref"], count, "{word}");
+    }
     assert_eq!(field("AdmissionQueue", "timeout_ms")["minimum"], 1);
     assert_eq!(field("AdmissionQueue", "timeout_ms")["maximum"], 3_599_999);
     assert_eq!(field("AdmissionQueue", "size")["minimum"], 1);
@@ -530,13 +558,11 @@ fn the_schema_states_the_api_version() {
 #[test]
 fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
     let schema = serde_json::to_value(PolicySpec::schema()).expect("a JSON value");
-    for (def, list) in [("ViewSpec", "headers"), ("SessionsSpec", "headers")] {
-        assert_eq!(
-            property(&schema, def, list)["items"]["pattern"],
-            HEADER_NAME,
-            "{def}.{list}"
-        );
-    }
+    assert_eq!(
+        property(&schema, "ViewSpec", "headers")["items"]["pattern"],
+        HEADER_NAME,
+        "ViewSpec.headers"
+    );
     for (def, name) in [
         ("HeaderMatch", "name"),
         ("KeySourceSpec", "header"),
@@ -548,12 +574,9 @@ fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
             "{def}.{name}"
         );
     }
-    // A spec that names `view.routing_key` leaves the sticky header out, so
-    // the same characters are taken there with none at all.
-    assert_eq!(
-        property(&schema, "SessionsSpec", "sticky_header")["pattern"],
-        "^[a-z0-9!#$%&'*+.^_`|~-]*$"
-    );
+    let sessions = &schema["$defs"]["SessionsSpec"]["properties"];
+    assert!(sessions.get("sticky_header").is_none());
+    assert!(sessions.get("headers").is_none());
 }
 
 #[test]
@@ -582,7 +605,6 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("ViewSpec", "zones"),
         ("ViewSpec", "runtimes"),
         ("ViewSpec", "engines"),
-        ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
         ("BindingSpec", "labels"),
         ("HeaderMatch", "values"),

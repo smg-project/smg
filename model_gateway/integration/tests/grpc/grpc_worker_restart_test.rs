@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -56,7 +54,7 @@ impl MockEngine {
                   which the test sends before it returns"
     )]
     fn start(address: &RefusedAddress) -> Self {
-        let listener = address.listen_shared();
+        let listener = address.listen();
         let port = address.port();
         let cfg = Arc::new(mock_worker::config::Config {
             admin_port: None,
@@ -199,7 +197,7 @@ async fn build_router_with(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restarted_worker_is_routable_when_its_probes_pass_again() {
-    let address = RefusedAddress::reserve_shared();
+    let address = RefusedAddress::reserve();
     let port = address.port();
     let engine = MockEngine::start(&address);
     let (router, worker, mut manager) = build_router(port, 1, None).await;
@@ -270,7 +268,7 @@ async fn a_restarted_worker_is_routable_when_its_probes_pass_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_worker_returns_within_one_interval_under_a_success_threshold_of_two() {
     const INTERVAL: Duration = Duration::from_secs(3);
-    let address = RefusedAddress::reserve_shared();
+    let address = RefusedAddress::reserve();
     let port = address.port();
     let engine = MockEngine::start(&address);
     let (router, worker, mut manager) = build_router_with(port, 1, None, 2, INTERVAL).await;
@@ -357,7 +355,7 @@ impl ResettingPeer {
         reason = "test helper: the peer's accept loop is aborted by the test before it returns"
     )]
     fn start(address: &RefusedAddress) -> Self {
-        let listener = address.listen_shared();
+        let listener = address.listen();
         let connections = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connections);
         let served = tokio::spawn(async move {
@@ -422,7 +420,7 @@ async fn read_the_request(stream: &mut TcpStream) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transport_reset_on_the_last_attempt_is_answered_like_the_attempts_before_it() {
     const ATTEMPTS: u32 = 3;
-    let address = RefusedAddress::reserve_shared();
+    let address = RefusedAddress::reserve();
     let port = address.port();
     let engine = MockEngine::start(&address);
     let (router, worker, mut manager) = build_router(

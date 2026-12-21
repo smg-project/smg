@@ -81,10 +81,11 @@ quarter of its words to its class.
 
 **Lanes.** Events of one worker apply in the order the engine sent them, so the unit of
 scheduling is the worker. Each event lane keeps, for the workers it owns, a lane map
-(`src/lane_map.rs`): an open-addressing table from engine hash to (run, offset) with 16-byte slots
-and a tag byte per slot, a keyed home slot, linear probing over the tags, backward-shift deletion
-so steady churn never accumulates tombstones, and the home slots of the next keys prefetched a few
-keys ahead so one event's cache misses overlap. The lane pool (`src/lane_pool.rs`) gives every
+(`src/lane_map.rs`): an open-addressing table from engine hash to (run, offset) storing parallel
+`u64` mixed keys and packed `u32` values (12 bytes per slot in compact mode, widening to `BlockRef`
+at 16 bytes per slot when needed) with no tag array, a keyed home slot, linear probing over the
+keys, backward-shift deletion so steady churn never accumulates tombstones, and the home slots of
+the next keys prefetched a few keys ahead so one event's cache misses overlap. The lane pool (`src/lane_pool.rs`) gives every
 worker a bounded FIFO queue, puts a worker with queued events on exactly one lane's ready list, and
 lets any lane steal a whole ready worker from a lane busy with another one, or from a lane that has
 stopped running once a worker's backlog behind it is `steal_after` deep; `enqueue` never blocks
@@ -101,7 +102,8 @@ node removes every cache line the event lanes of different nodes would otherwise
 
 **Memory.** 16 bytes per distinct block on a chain (its content hash and its engine hash), shared
 by every worker that holds it, plus a run header, the coverage words and a child table per
-branching run, against the 16-byte lane-map slot each lane keeps per held block for removals. The
+branching run, against a 12-byte compact (16-byte wide) lane-map slot each lane keeps per held
+block for removals. The
 index holds exactly what the engines report and shrinks with their removals; nothing in it ages or
 is pruned.
 

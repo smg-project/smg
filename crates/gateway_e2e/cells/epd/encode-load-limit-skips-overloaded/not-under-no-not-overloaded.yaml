@@ -1,6 +1,6 @@
 # Without not-overloaded on encode_side, round-robin sends half the burst to the overloaded encoder.
 apiVersion: smg.policy/v1
-view: { headers: [x-setup], max_report_age_ms: 30000 }
+view: { headers: [x-setup] }
 admissions:
   worker_load:
     load_limits:

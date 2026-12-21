@@ -50,7 +50,7 @@ fn admitted_holding(pool: usize, hold: Hold) -> (Admitted, Arc<LoadLimits>) {
         signals: Box::default(),
         capacity: None,
     };
-    let mut admitted = Admitted::new(1, 15_000_000);
+    let mut admitted = Admitted::new(1);
     admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
     let load_limits = admitted.load_limits(0, MODEL).expect("the admission is on");
     (admitted, load_limits)

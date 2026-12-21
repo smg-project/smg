@@ -1,0 +1,25 @@
+# Over gRPC pd-pair, match.uncached_tokens opens KV-event streams on prefill workers without prefix-affinity.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_context_length=65536, max_context_length=32768]
+plans:
+  pd-pair: { pairing: lenient, decode: with-prefill }
+profiles:
+  warm:
+    filter: [healthy]
+    pick: round-robin
+  cold:
+    filter: [healthy]
+    pick: round-robin
+  decode_rr:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", uncached_tokens: { max: 32 } }
+    labels: [max_context_length=65536]
+    plan: pd-pair
+    profile: { prefill: warm, decode: decode_rr }
+  - match: { model: "*" }
+    labels: [max_context_length=32768]
+    plan: pd-pair
+    profile: { prefill: cold, decode: decode_rr }

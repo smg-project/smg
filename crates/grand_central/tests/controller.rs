@@ -10,6 +10,13 @@ mod client;
 mod engines;
 #[path = "common/net.rs"]
 mod net;
+#[expect(
+    dead_code,
+    clippy::expect_used,
+    reason = "this binary uses lease_dir alone; the replica helpers are the failover cases'"
+)]
+#[path = "common/replicas.rs"]
+mod replicas;
 #[path = "../examples/own_client/worker.rs"]
 mod worker;
 

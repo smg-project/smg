@@ -81,15 +81,8 @@ Two names work with no change to a worker: `kv_tokens_used` and `kv_tokens_capac
 
 ### Old reports
 
-Set `view.max_report_age_ms` to stop counting reports older than that many milliseconds.
-A report exactly at the limit still counts.
-For an older report, `least-load`, `resident-work`, `least-cost` and a `has-room` rule each treat the worker as unreported.
-`least-load` and `resident-work` then start it at the best reported worker's cost, and add the cost of its own requests in flight.
-`least-cost` follows its `unreported` setting, and a `has-room` rule finds no room.
-
-A [load limit](#the-overload-check-is-separate) that reads `load.` metrics also respects this age.
-Without an age limit the latest record counts until the worker replaces or withdraws it.
-[The age of a load report](policy-spec.md#the-age-of-a-load-report) lists every stage that reads it.
+A spec sets no age limit on a load report.
+A stage and a [load limit](#the-overload-check-is-separate) read the latest report a worker holds, at any age.
 
 ## Choose a scorer
 

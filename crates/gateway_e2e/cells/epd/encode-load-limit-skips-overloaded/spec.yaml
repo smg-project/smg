@@ -1,6 +1,6 @@
 # An encode worker is overloaded at 8 waiting requests and skipped by not-overloaded.
 apiVersion: smg.policy/v1
-view: { headers: [x-setup], max_report_age_ms: 30000 }
+view: { headers: [x-setup] }
 admissions:
   worker_load:
     load_limits:

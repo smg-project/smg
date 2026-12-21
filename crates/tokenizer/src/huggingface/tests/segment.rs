@@ -369,7 +369,7 @@ fn count(ids: &[u32], id: u32) -> usize {
 
 fn segment_ids(tok: &HuggingFaceTokenizer, messages: &[Value]) -> Vec<u32> {
     let marked = tok
-        .render_marked(messages, chat_params())
+        .render_marked(Cow::Borrowed(messages), chat_params())
         .map(|(marked, _)| marked)
         .expect("the marked rendering");
     tok.core
@@ -618,7 +618,7 @@ fn a_control_token_the_vocabulary_lacks_is_text_as_the_flat_encode_made_it() {
     // region between the controls the vocabulary has (the reminder
     // follows the user turn's assistant header and think token).
     let marked = tok
-        .render_marked(&messages, chat_params())
+        .render_marked(Cow::Borrowed(&messages), chat_params())
         .map(|(marked, _)| marked)
         .expect("the marked rendering");
     let segments = marks::segments(&marked).expect("paired marks");
@@ -838,7 +838,8 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         // fixture test checks the refusal and the case's recorded ids).
         if case.reasoning_effort.as_ref().is_some_and(Value::is_number) {
             assert!(
-                tok.render_marked(&case.messages, params).is_err(),
+                tok.render_marked(Cow::Borrowed(&case.messages), params)
+                    .is_err(),
                 "case {}",
                 case.name
             );
@@ -853,7 +854,7 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         let messages =
             developer_messages_as_system(&case.messages).unwrap_or_else(|| case.messages.clone());
         let marked = tok
-            .render_marked(&messages, params)
+            .render_marked(Cow::Owned(messages), params)
             .map(|(marked, _)| marked)
             .unwrap_or_else(|e| panic!("case {}: {e}", case.name));
         let segments = marks::segments(&marked).expect("paired marks");
@@ -1379,7 +1380,7 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
     assert!(err.contains("Invalid messages at 4:"), "{err}");
 
     let gap_with_injected_system = [ask.clone(), calls(&["a", "b"]), result("b", note(2))];
-    let err = v32
+    let raw_err = v32
         .apply_chat_template_with_encoding(
             &gap_with_injected_system,
             ChatTemplateParams {
@@ -1390,8 +1391,25 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
             },
             None,
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    let indexed =
+        crate::chat_template::IndexedMessageError::find(&raw_err).expect("structured index error");
+    assert_eq!(indexed.index(), 2);
+    assert!(
+        indexed
+            .format_with_index(Some(5))
+            .starts_with("DeepSeek V3.2 encode failed: Invalid messages at 5:"),
+        "{}",
+        indexed.format_with_index(Some(5))
+    );
+    assert!(
+        indexed
+            .format_with_index(None)
+            .starts_with("DeepSeek V3.2 encode failed: Invalid messages: "),
+        "{}",
+        indexed.format_with_index(None)
+    );
+    let err = raw_err.to_string();
     assert!(err.contains("Invalid messages at 2:"), "{err}");
 
     let gap_with_existing_system = [
@@ -1414,4 +1432,47 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("Invalid messages at 3:"), "{err}");
+}
+
+#[test]
+fn rstrip_control_on_native_renderer_forces_deferred_encoding() {
+    let mut alphabet: Vec<char> = ByteLevelPreTokenizer::alphabet().into_iter().collect();
+    alphabet.sort_unstable();
+    let mut vocab = Vocab::default();
+    for (id, ch) in alphabet.into_iter().enumerate() {
+        vocab.insert(ch.to_string(), id as u32);
+    }
+    let model = BPE::builder()
+        .vocab_and_merges(vocab, Merges::new())
+        .build()
+        .unwrap();
+    let mut tokenizer = HfTokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(
+        ByteLevelPreTokenizer::default().add_prefix_space(false),
+    ));
+    tokenizer.with_decoder(Some(ByteLevelDecoder::default()));
+    tokenizer
+        .add_special_tokens(SPECIAL.map(|token| AddedToken::from(token, true)))
+        .unwrap();
+    tokenizer
+        .add_tokens(ADDED.iter().map(|&token| {
+            let entry = AddedToken::from(token, false).normalized(true);
+            if token == "<｜User｜>" {
+                entry.rstrip(true)
+            } else {
+                entry
+            }
+        }))
+        .unwrap();
+    let mut tok = HuggingFaceTokenizer::from_tokenizer(tokenizer);
+    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled);
+    tok.profile = tok.renderer.profile();
+
+    let messages = [json!({"role": "user", "content": " hello"})];
+    let rendered = render(&tok, &messages);
+    assert!(
+        matches!(rendered.encoding, PromptEncoding::Deferred(_)),
+        "rstrip control on native renderer must force deferred encoding"
+    );
+    assert_eq!(ids_of(&tok, rendered), segment_ids(&tok, &messages));
 }

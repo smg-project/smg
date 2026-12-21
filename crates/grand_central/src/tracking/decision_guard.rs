@@ -79,6 +79,7 @@ struct Linked<D> {
     link: Link,
     /// Zero where the answer stated none.
     would_refuse: i32,
+    session: u64,
     host: Option<D>,
     out: bool,
 }
@@ -91,7 +92,7 @@ enum Owed {
         decided: Instant,
         /// `0` where no call stated one.
         #[cfg(feature = "in-process")]
-        held_blocks: u16,
+        held_tokens: u32,
     },
     Dispatch {
         lease: LeaseId,
@@ -103,6 +104,7 @@ enum Owed {
         side: Side,
         sent: Instant,
         worker: WorkerId,
+        index: u8,
     },
 }
 
@@ -211,7 +213,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     lease,
                     decided: now,
                     #[cfg(feature = "in-process")]
-                    held_blocks: 0,
+                    held_tokens: 0,
                 }
             } else {
                 Owed::Dispatch {
@@ -348,7 +350,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         };
         let first = answer.decision.pick().and_then(|pick| pick.targets.first());
         if let Some((leased, target)) = answer.lease.zip(first) {
-            self.decided.decision = answer.decision;
+            let mut decision = answer.decision;
+            // Only target 0 credited cached tokens at prefill dispatch; preserve that overlap for
+            // prefill send-end accounting across the decode pick replacement.
+            if let (Owed::Completion { index: 0, .. }, Some(prev), Decision::Pick(pick)) =
+                (self.owed, self.decided.decision.pick(), &mut decision)
+            {
+                pick.targets.keep_overlap(prev.overlap());
+            }
+            self.decided.decision = decision;
             self.decided.decode_session = answer.decode_session;
             self.stated = Stated::of(&leased.lease);
             (self.index, self.target) = (0, *target);
@@ -462,17 +472,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn keep_held_blocks(&mut self, blocks: u16) {
-        if let Owed::Later { held_blocks, .. } = &mut self.decode {
-            *held_blocks = blocks;
+    pub(crate) fn keep_held_tokens(&mut self, tokens: u32) {
+        if let Owed::Later { held_tokens, .. } = &mut self.decode {
+            *held_tokens = tokens;
         }
     }
 
     #[cfg(feature = "in-process")]
     #[must_use]
-    pub(crate) fn held_blocks(&self) -> u16 {
+    pub(crate) fn held_tokens(&self) -> u32 {
         match self.decode {
-            Owed::Later { held_blocks, .. } => held_blocks,
+            Owed::Later { held_tokens, .. } => held_tokens,
             _ => 0,
         }
     }
@@ -595,6 +605,22 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         matches!(self.owed, Owed::Dispatch { .. })
     }
 
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "follower"),
+        expect(
+            clippy::unused_self,
+            reason = "only a remote controller's lease carries a dispatch deadline"
+        )
+    )]
+    pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
+        #[cfg(feature = "follower")]
+        if matches!(self.arm, Arm::Link(_)) && self.owed.waits() {
+            return self.decided.lease.as_ref().map(|leased| leased.due);
+        }
+        None
+    }
+
     /// A dispatch said after the deadline ended the lease books it again only while the
     /// controller's file remembers that end (`REMEMBERED_FOR`, among its last `REMEMBERED` ends).
     pub fn dispatched(&mut self, now: Instant) {
@@ -653,6 +679,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             side,
             sent: now,
             worker,
+            index: self.index,
         }
     }
 
@@ -749,6 +776,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 side,
                 sent,
                 worker,
+                ..
             } => {
                 let cancelled = Outcome {
                     side,
@@ -959,7 +987,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[inline(always)]
     fn told(
         link: &Link,
-        (told, encode): (proto::Decision, Option<proto::EncodePlaced>),
+        (told, encode, session): (proto::Decision, Option<proto::EncodePlaced>, u64),
         now: Instant,
         asks: wire::Asks,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
@@ -972,6 +1000,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
                     would_refuse: told.would_refuse,
+                    session,
                     host: None,
                     out: false,
                 })),
@@ -985,6 +1014,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     unread.to_string(),
                 )))
             }
+        }
+    }
+
+    pub(crate) fn session(&self) -> Option<u64> {
+        match &self.arm {
+            Arm::Link(linked) => Some(linked.session),
+            Arm::Engine { .. } => None,
         }
     }
 
@@ -1140,7 +1176,7 @@ impl DecodeAnswer {
         queued: &mut bool,
     ) -> Self {
         let told = match link.ask_cut(asked, left_out, wait, queued).await {
-            Ok((told, _)) => told,
+            Ok((told, _, _)) => told,
             Err(DecisionUnavailable::Busy(_)) => return Self::Kept(None),
             Err(
                 DecisionUnavailable::InFlight

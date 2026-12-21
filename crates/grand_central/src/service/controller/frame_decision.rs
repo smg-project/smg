@@ -56,15 +56,57 @@ pub(crate) struct FrameBuffers {
 }
 
 #[derive(Debug, Default)]
+struct IndexModels([String; 2], u8);
+
+impl IndexModels {
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.1 = 0;
+        self.0[0].clear();
+        self.0[1].clear();
+    }
+
+    #[inline(always)]
+    fn note(&mut self, frame: &Checked, a: Option<&Arc<dyn Worker>>, b: Option<&Arc<dyn Worker>>) {
+        if frame.token_block_size() == 0 {
+            return;
+        }
+        let req = frame.model();
+        let first = a.map(|w| w.model_id());
+        let second = b.map(|w| w.model_id()).filter(|&m| Some(m) != first);
+        for model in first.into_iter().chain(second) {
+            if model != req {
+                self.0[usize::from(self.1)].push_str(model);
+            }
+            self.1 += 1;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 struct PlacementBuffers {
     places: GatewayPlaces,
     decode_places: GatewayPlaces,
     encoder_places: GatewayPlaces,
     joins: Joins,
     placed: EncodePlaced,
+    index_models: IndexModels,
 }
 
 impl FrameBuffers {
+    #[inline(always)]
+    pub(crate) fn index_models<'a>(&'a self, requested: &'a str) -> (&'a str, Option<&'a str>) {
+        let IndexModels(names, count) = &self.placement.index_models;
+        let at = |i: usize| {
+            if names[i].is_empty() {
+                requested
+            } else {
+                &names[i]
+            }
+        };
+        (at(0), (*count == 2).then(|| at(1)))
+    }
+
     #[inline(always)]
     fn deciding<'w>(
         &mut self,
@@ -74,6 +116,7 @@ impl FrameBuffers {
         phase: Phase,
         left: Duration,
     ) -> Option<(Loaded<'w, 'w>, &'w AppliedSpec)> {
+        self.placement.index_models.clear();
         let front = world.front();
         if !frame.names_profile() {
             return Some((front, world.spec()));
@@ -265,12 +308,18 @@ fn decide_at(
     }
     let role = phase.role();
     let (read, placement) = buffers.read(frame);
-    let PlacementBuffers { places, joins, .. } = placement;
+    let PlacementBuffers {
+        places,
+        joins,
+        index_models,
+        ..
+    } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let (decision, said) = match generation.as_ref() {
         Some(generation) => {
             let lent = objects.lent(generation, role);
+            index_models.note(frame, lent.workers.first(), None);
             let members = front.members_of(lent);
             let records = members.records(spec, front.clock());
             let reach = objects.reach(generation, role);
@@ -338,8 +387,8 @@ fn decide_at(
 }
 
 thread_local! {
-    /// `(0, 0)` where no [`decide_estimated`] took an estimate since the last [`estimate_taken`].
-    static ESTIMATED: Cell<(u16, u32)> = const { Cell::new((0, 0)) };
+    /// `0` where no [`decide_estimated`] took an estimate since the last [`estimate_taken`].
+    static HELD_TOKENS: Cell<u32> = const { Cell::new(0) };
 }
 
 #[cold]
@@ -357,15 +406,15 @@ fn decide_estimated(
     // A frame that states no block size reads the document's; the lookup counts by it, so it is
     // stated first.
     facts.block_size = facts.block_size_or(front.deciding_spec().block_size());
-    let held = front.held_blocks_of_frame(members, &facts, asker);
-    ESTIMATED.set((held, facts.block_size));
+    let held = front.held_tokens_of_frame(members, &facts, asker);
+    HELD_TOKENS.set(held);
     front.decide_without_lease_asked(&maker.estimated(held), asker, now)
 }
 
 /// A deciding thread that keeps a sample takes it twice: ahead of the decision, so nothing of an
 /// earlier frame waits, and behind it.
-pub(super) fn estimate_taken() -> (u16, u32) {
-    ESTIMATED.replace((0, 0))
+pub(super) fn estimate_taken() -> u32 {
+    HELD_TOKENS.replace(0)
 }
 
 #[cold]
@@ -731,6 +780,7 @@ fn decide_sides(
         encoder_places,
         joins,
         placed,
+        index_models,
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
@@ -744,6 +794,7 @@ fn decide_sides(
             };
             let (prefill, prefill_records, prefill_reach) = side(Role::Prefill);
             let (decode, decode_records, decode_reach) = side(Role::Decode);
+            index_models.note(frame, prefill.workers.first(), decode.workers.first());
             if prefill_records.is_empty() || decode_records.is_empty() {
                 front.decide_without_lease(&over_none(), now)?
             } else {
@@ -1182,6 +1233,7 @@ pub(crate) fn decide_decode(
     let PlacementBuffers {
         decode_places,
         joins,
+        index_models,
         ..
     } = placement;
     let (prefill, prefill_row) = (held_pair.prefill, held_pair.prefill_row);
@@ -1206,6 +1258,7 @@ pub(crate) fn decide_decode(
     let (leaving, generation) = leaving_then_generation((store, world), objects, model);
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
+        index_models.note(frame, lent.workers.first(), None);
         let records = front.members_of(lent).records(spec, front.clock());
         (generation, lent, records)
     });

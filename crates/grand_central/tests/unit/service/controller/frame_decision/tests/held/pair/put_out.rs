@@ -143,9 +143,9 @@ fn a_pair_whose_decode_sent_a_byte_is_put_out_by_nobody() {
     completed(store, &hand, &prefill).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the pair left the list before");
     assert_eq!(counted_out(store), None, "a byte of its answer went");
-    assert!(session.take().is_empty(), "the last word owes no turn");
-    pass(store);
     assert_eq!(session.take(), [ticket], "one prefill has room again");
+    pass(store);
+    assert!(session.take().is_empty());
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn a_pair_whose_decode_stands_chosen_ends_at_its_prefills_word() {
 }
 
 #[test]
-fn a_pair_given_up_a_side_at_a_time_hands_its_room_on_at_its_last_word() {
+fn a_pair_given_up_a_side_at_a_time_frees_its_prefill_first_and_counts_at_its_last_word() {
     let bed = full_at_two_pairs();
     let store = &bed.0;
     let hand = open(store, GATEWAY);
@@ -185,17 +185,16 @@ fn a_pair_given_up_a_side_at_a_time_hands_its_room_on_at_its_last_word() {
     let prefill = given_up(&named, proto::Side::Prefill, named.booked);
     completed(store, &hand, &prefill).expect("the frame reads");
     assert_eq!(counted_out(store), None, "its decode is in flight");
-    assert!(turned(store, GATEWAY).is_empty(), "the pair runs on");
+    assert_eq!(
+        turned(store, GATEWAY),
+        [ticket],
+        "ending the prefill frees its worker immediately"
+    );
 
     let last = given_up(&named, proto::Side::Decode, decode.booked);
     completed(store, &hand, &last).expect("the frame reads");
     assert_eq!(counted_out(store), Some(1), "the pair's last word");
     assert_eq!(tries(store), [0, 1, 0], "the try put the pair out");
-    assert_eq!(
-        turned(store, GATEWAY),
-        [ticket],
-        "the prefill's worker is restated at the decode's word"
-    );
 }
 
 fn call_decode((store, objects): &Bed, lease: LeaseId, tokens: u32) -> DecodeIssue {

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -13,7 +13,10 @@ use rustc_hash::FxBuildHasher;
 use smg_grpc_client::common_proto::{kv_cache_event, KvEventBatch};
 use smg_worker::{
     identity::endpoint::Endpoint,
-    kv_events::apply::{store_width, WorkerIndexCounters, WorkerIndexState},
+    kv_events::{
+        apply::{store_width, WorkerIndexCounters, WorkerIndexState},
+        MemberEnroll,
+    },
     metrics::writers::Metrics,
 };
 use tracing::{debug, error, info, warn};
@@ -29,7 +32,7 @@ use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
 pub(crate) struct RowId(u64);
 
 enum EngineRow {
-    Pending(Vec<(String, Option<usize>)>),
+    Pending(u64, Vec<(String, i32)>),
     Open(RowId),
 }
 
@@ -40,13 +43,36 @@ struct Row {
     engine_key: Option<String>,
     model_id: String,
     state: Mutex<WorkerStreamState>,
+    refused_members: Mutex<Vec<String>>,
 }
 
 pub(crate) struct IndexSink {
     rows: DashMap<RowId, Arc<Row>, FxBuildHasher>,
     engine_rows: Mutex<HashMap<String, EngineRow>>,
     next_row: AtomicU64,
+    next_pending: AtomicU64,
     block_sizes: Arc<DashMap<String, KvBlockSize>>,
+}
+
+/// Unopened shared-engine reservation; drop clears `EngineRow::Pending` only for a matching id.
+pub(super) struct PendingEngine {
+    sink: Arc<IndexSink>,
+    engine_key: Option<String>,
+    id: u64,
+}
+
+impl PendingEngine {
+    fn take(mut self) -> Option<(String, u64)> {
+        self.engine_key.take().map(|key| (key, self.id))
+    }
+}
+
+impl Drop for PendingEngine {
+    fn drop(&mut self) {
+        if let Some(engine_key) = self.engine_key.take() {
+            self.sink.take_pending(&engine_key, self.id, None);
+        }
+    }
 }
 
 /// Dropped without [`KvEventSink::removed`] (task panicked or aborted), it takes the row's state
@@ -85,6 +111,10 @@ impl KvEventSink for OpenRow {
 
     fn removed(&self, id: RowId) {
         self.sink.removed(id);
+    }
+
+    fn removed_count(&self, id: RowId) -> usize {
+        self.sink.removed_count(id)
     }
 
     fn block_size(&self, model: &str) -> Option<u32> {
@@ -156,14 +186,36 @@ impl IndexSink {
             rows: DashMap::with_hasher(FxBuildHasher),
             engine_rows: Mutex::new(HashMap::new()),
             next_row: AtomicU64::new(0),
+            next_pending: AtomicU64::new(0),
             block_sizes,
         }
     }
 
-    pub(super) fn prepare_engine(&self, engine_key: &str) {
-        self.engine_rows
-            .lock()
-            .insert(engine_key.to_string(), EngineRow::Pending(Vec::new()));
+    #[must_use]
+    pub(super) fn prepare_engine(self: &Arc<Self>, engine_key: &str) -> PendingEngine {
+        let id = self.next_pending.fetch_add(1, Ordering::Relaxed);
+        let mut engine_rows = self.engine_rows.lock();
+        match engine_rows.entry(engine_key.to_string()) {
+            Entry::Occupied(mut occupied) => match occupied.get_mut() {
+                EngineRow::Pending(prev_id, _) => *prev_id = id,
+                EngineRow::Open(row_id) => {
+                    warn!(
+                        engine = %Endpoint::redacted_str(engine_key),
+                        ?row_id,
+                        "Overwriting open engine row with pending reservation"
+                    );
+                    *occupied.get_mut() = EngineRow::Pending(id, Vec::new());
+                }
+            },
+            Entry::Vacant(vacant) => {
+                vacant.insert(EngineRow::Pending(id, Vec::new()));
+            }
+        }
+        PendingEngine {
+            sink: Arc::clone(self),
+            engine_key: Some(engine_key.to_string()),
+            id,
+        }
     }
 
     fn clear_engine_row(&self, engine_key: Option<&str>, id: RowId) {
@@ -174,37 +226,53 @@ impl IndexSink {
         }
     }
 
-    fn take_pending(&self, engine_key: &str) -> Vec<(String, Option<usize>)> {
+    /// Removes matching `Pending` when `promote_to` is `None`, or promotes it to `Open(row_id)`.
+    fn take_pending(
+        &self,
+        engine_key: &str,
+        pending_id: u64,
+        promote_to: Option<RowId>,
+    ) -> Option<Vec<(String, i32)>> {
         let mut engine_rows = self.engine_rows.lock();
-        if matches!(engine_rows.get(engine_key), Some(EngineRow::Pending(_))) {
-            if let Some(EngineRow::Pending(members)) = engine_rows.remove(engine_key) {
-                return members;
-            }
+        if !matches!(
+            engine_rows.get(engine_key),
+            Some(EngineRow::Pending(id, _)) if *id == pending_id
+        ) {
+            return None;
         }
-        Vec::new()
+        let prev = match promote_to {
+            Some(row_id) => engine_rows.insert(engine_key.to_string(), EngineRow::Open(row_id)),
+            None => engine_rows.remove(engine_key),
+        };
+        match prev {
+            Some(EngineRow::Pending(_, members)) => Some(members),
+            _ => None,
+        }
     }
 
     pub(super) fn open(
         self: &Arc<Self>,
         index: Arc<KvIndex>,
         model_id: &str,
-        engine_key: &str,
         worker_url: &str,
         rank: Option<usize>,
-        shared: bool,
+        pending: Option<PendingEngine>,
     ) -> Result<OpenRow, WorkerIdExhausted> {
+        debug_assert!(pending.as_ref().is_none_or(|p| Arc::ptr_eq(&p.sink, self)));
         let worker_id = match index.intern_worker(worker_url) {
             Ok(id) => id,
             Err(error) => {
-                for (url, _) in self.take_pending(engine_key) {
-                    warn!(worker_url = %Endpoint::redacted_str(&url), engine = %Endpoint::redacted_str(engine_key), %error, "Dropping queued KV-event member: carrier intern failed");
-                    Metrics::record_kv_event_subscription_failure(&url, "intern_failed");
+                if let Some((engine, id)) = pending.and_then(PendingEngine::take) {
+                    for (url, _) in self.take_pending(&engine, id, None).into_iter().flatten() {
+                        warn!(worker_url = %Endpoint::redacted_str(&url), engine = %Endpoint::redacted_str(&engine), %error, "Dropping queued KV-event member: carrier intern failed");
+                        Metrics::record_kv_event_subscription_failure(&url, "intern_failed");
+                    }
                 }
                 return Err(error);
             }
         };
         let mut state = WorkerStreamState::of_rank(rank);
-        if let Some(dp_rank) = state.rank.filter(|_| shared) {
+        if let Some(dp_rank) = state.rank.filter(|_| pending.is_some()) {
             state.targets = Some(HashMap::from([(
                 dp_rank,
                 RankTarget {
@@ -214,36 +282,45 @@ impl IndexSink {
                 },
             )]));
         }
-        let is_shared = state.targets.is_some();
+        let (engine_key, pending_id) = pending
+            .filter(|_| state.targets.is_some())
+            .and_then(PendingEngine::take)
+            .unzip();
         let id = RowId(self.next_row.fetch_add(1, Ordering::Relaxed));
         let row = Arc::new(Row {
             index,
             worker_id,
             worker_url: worker_url.to_string(),
-            engine_key: is_shared.then(|| engine_key.to_string()),
+            engine_key,
             model_id: model_id.to_string(),
             state: Mutex::new(state),
+            refused_members: Mutex::new(Vec::new()),
         });
         let mut replaced = Vec::new();
-        if is_shared {
+        if let (Some(engine_key), Some(pending_id)) = (row.engine_key.as_deref(), pending_id) {
             // Hold row.state across publishing Open(id) so a concurrent remove_member waits.
             let mut state = row.state.lock();
             self.rows.insert(id, Arc::clone(&row));
-            if let Some(EngineRow::Pending(members)) = self
-                .engine_rows
-                .lock()
-                .insert(engine_key.to_string(), EngineRow::Open(id))
-            {
+            if let Some(members) = self.take_pending(engine_key, pending_id, Some(id)) {
                 for (url, member_rank) in members {
-                    if let (_, Some(old)) = Self::attach_target(&row, &mut state, &url, member_rank)
-                    {
+                    let (outcome, old) = Self::attach_target(&row, &mut state, &url, member_rank);
+                    if outcome == MemberEnroll::Full {
+                        row.refused_members.lock().push(url);
+                    }
+                    if let Some(old) = old {
                         replaced.push(old);
                     }
                 }
+            } else {
+                state.targets = None;
+                warn!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    engine = %Endpoint::redacted_str(engine_key),
+                    "Shared engine reservation superseded before open; opening standalone row"
+                );
             }
         } else {
             self.rows.insert(id, Arc::clone(&row));
-            self.take_pending(engine_key);
         }
         for old in replaced {
             Self::purge_worker(&row.index, old.worker_id, &old.worker_url, old.index);
@@ -258,26 +335,22 @@ impl IndexSink {
         row: &Row,
         state: &mut WorkerStreamState,
         worker_url: &str,
-        rank: Option<usize>,
-    ) -> (bool, Option<RankTarget>) {
-        let Some(dp_rank) = rank.and_then(|r| i32::try_from(r).ok()) else {
-            warn!(worker_url = %Endpoint::redacted_str(worker_url), ?rank, "Ignoring KV-event member: missing DP rank");
-            return (false, None);
-        };
+        dp_rank: i32,
+    ) -> (MemberEnroll, Option<RankTarget>) {
         let Some(targets) = &mut state.targets else {
-            return (false, None);
+            return (MemberEnroll::Unavailable, None);
         };
         if targets
             .get(&dp_rank)
             .is_some_and(|e| e.worker_url == worker_url)
         {
-            return (false, None);
+            return (MemberEnroll::Attached, None);
         }
         let Ok(worker_id) = row.index.intern_worker(worker_url).inspect_err(|error| {
             error!(worker_url = %Endpoint::redacted_str(worker_url), %error, "Failed to intern KV-event member");
             Metrics::record_kv_event_subscription_failure(worker_url, "intern_failed");
         }) else {
-            return (false, None);
+            return (MemberEnroll::Full, None);
         };
         let seen = state.ranks.contains_key(&dp_rank);
         let old = targets.insert(
@@ -288,48 +361,88 @@ impl IndexSink {
                 index: WorkerIndexState::default(),
             },
         );
-        (seen, old)
+        let outcome = if seen {
+            MemberEnroll::Resync
+        } else {
+            MemberEnroll::Attached
+        };
+        (outcome, old)
     }
 
-    /// Returns `true` if batches for this rank already arrived on the open stream before it joined.
-    pub(super) fn enroll_member(
+    pub(super) fn enroll_member_checked(
         &self,
         engine_key: &str,
         worker_url: &str,
         rank: Option<usize>,
-    ) -> bool {
+    ) -> MemberEnroll {
+        let Some(dp_rank) = rank.and_then(|r| u16::try_from(r).ok()).map(i32::from) else {
+            warn!(worker_url = %Endpoint::redacted_str(worker_url), ?rank, "Ignoring KV-event member: missing or out-of-range DP rank");
+            return MemberEnroll::Unavailable;
+        };
         let open_id = match self.engine_rows.lock().get_mut(engine_key) {
-            Some(EngineRow::Pending(members)) => {
+            Some(EngineRow::Pending(_, members)) => {
                 if !members.iter().any(|(url, _)| url == worker_url) {
-                    members.push((worker_url.to_string(), rank));
+                    members.push((worker_url.to_string(), dp_rank));
                 }
-                return false;
+                return MemberEnroll::Attached;
             }
             Some(EngineRow::Open(id)) => Some(*id),
             None => None,
         };
         let Some(row) = open_id.and_then(|id| self.row(id)) else {
             warn!(engine = %Endpoint::redacted_str(engine_key), worker_url = %Endpoint::redacted_str(worker_url), "Cannot attach KV-event member: engine row unavailable");
-            return false;
+            return MemberEnroll::Unavailable;
         };
-        let (resync, replaced) = Self::attach_target(&row, &mut row.state.lock(), worker_url, rank);
+        let (outcome, replaced) =
+            Self::attach_target(&row, &mut row.state.lock(), worker_url, dp_rank);
+        if matches!(outcome, MemberEnroll::Attached | MemberEnroll::Resync) {
+            row.refused_members.lock().retain(|u| u != worker_url);
+        }
         if let Some(old) = replaced {
             Self::purge_worker(&row.index, old.worker_id, &old.worker_url, old.index);
         }
-        resync
+        outcome
     }
 
+    /// Returns `true` if batches for this rank already arrived on the open stream before it joined.
+    #[cfg(test)]
+    pub(super) fn enroll_member(
+        &self,
+        engine_key: &str,
+        worker_url: &str,
+        rank: Option<usize>,
+    ) -> bool {
+        self.enroll_member_checked(engine_key, worker_url, rank) == MemberEnroll::Resync
+    }
+
+    /// Drains queued members refused for capacity when `engine_key`'s carrier opened; a failed
+    /// carrier open drops the pending entry, so callers re-enroll members after reopen.
+    pub(super) fn take_refused_members(&self, engine_key: &str) -> Vec<String> {
+        let open_id = match self.engine_rows.lock().get(engine_key) {
+            Some(EngineRow::Open(id)) => *id,
+            _ => return Vec::new(),
+        };
+        self.row(open_id)
+            .map(|row| std::mem::take(&mut *row.refused_members.lock()))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub(super) fn remove_member(&self, engine_key: &str, worker_url: &str) {
+        let _ = self.remove_member_count(engine_key, worker_url);
+    }
+
+    pub(super) fn remove_member_count(&self, engine_key: &str, worker_url: &str) -> usize {
         let open_id = match self.engine_rows.lock().get_mut(engine_key) {
-            Some(EngineRow::Pending(members)) => {
+            Some(EngineRow::Pending(_, members)) => {
                 members.retain(|(url, _)| url != worker_url);
-                return;
+                return 0;
             }
             Some(EngineRow::Open(id)) => *id,
-            None => return,
+            None => return 0,
         };
         let Some(row) = self.row(open_id) else {
-            return;
+            return 0;
         };
         let removed = {
             let WorkerStreamState { ranks, targets, .. } = &mut *row.state.lock();
@@ -343,9 +456,12 @@ impl IndexSink {
                 targets.remove(&rank)
             })
         };
+        row.refused_members.lock().retain(|u| u != worker_url);
         if let Some(t) = removed {
             Self::purge_worker(&row.index, t.worker_id, &t.worker_url, t.index);
+            return 1;
         }
+        0
     }
 
     fn purge_worker(
@@ -460,17 +576,25 @@ impl KvEventSink for IndexSink {
     /// The caller runs this off the async runtime: the worker's blocks leave
     /// the index inside the call.
     fn removed(&self, id: RowId) {
+        let _ = self.removed_count(id);
+    }
+
+    fn removed_count(&self, id: RowId) -> usize {
         let Some((_, row)) = self.rows.remove(&id) else {
-            return;
+            return 0;
         };
         self.clear_engine_row(row.engine_key.as_deref(), id);
+        row.refused_members.lock().clear();
         let state = std::mem::take(&mut *row.state.lock());
         if let Some(targets) = state.targets {
+            let count = targets.len();
             for t in targets.into_values() {
                 Self::purge_worker(&row.index, t.worker_id, &t.worker_url, t.index);
             }
+            count
         } else {
             Self::purge_worker(&row.index, row.worker_id, &row.worker_url, state.index);
+            1
         }
     }
 

@@ -105,7 +105,7 @@ impl<'a> FrameRequest<'a> {
             request: self,
             depth,
             block,
-            held_blocks: 0,
+            held_tokens: 0,
         }
     }
 
@@ -210,8 +210,8 @@ pub(crate) struct EntryRequest<'a> {
     depth: usize,
     /// The spec's block size in tokens, the wire default when a token frame omits it.
     block: u32,
-    /// Estimated leading prompt blocks held by a worker on the list. Zero for none or no estimate.
-    held_blocks: u16,
+    /// Estimated prompt tokens held by a worker on the list. Zero for none or no estimate.
+    held_tokens: u32,
 }
 
 impl RequestMaker for EntryRequest<'_> {
@@ -221,10 +221,10 @@ impl RequestMaker for EntryRequest<'_> {
 
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
         let mut made = self.request.made(self.depth);
-        if self.held_blocks != 0 {
+        if self.held_tokens != 0 {
             let facts = &mut made.facts;
             facts.block_size = facts.block_size_or(self.block);
-            facts.held_blocks = self.held_blocks;
+            facts.held_tokens = self.held_tokens;
         }
         made
     }
@@ -256,9 +256,9 @@ impl LendsLists for EntryRequest<'_> {
 
 impl EntryRequest<'_> {
     #[must_use]
-    pub(crate) fn estimated(self, held_blocks: u16) -> Self {
+    pub(crate) fn estimated(self, held_tokens: u32) -> Self {
         Self {
-            held_blocks,
+            held_tokens,
             ..self
         }
     }

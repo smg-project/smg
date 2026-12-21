@@ -38,6 +38,7 @@ fn candidate_row() -> Candidate {
         }),
         load_sampled_at_micros: 99,
         decode_slot: std::num::NonZeroU32::new(28),
+        load_publication: 0,
         session_hit: true,
         session_in_flight: 19,
         pair_class: 20,
@@ -516,7 +517,7 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         ring_positions: &[],
         decode_ring_positions: None,
         session_key_from_rid: false,
-        held_blocks: 6,
+        held_tokens: 6,
         decode_kv: None,
     };
     let exposure = Exposure {

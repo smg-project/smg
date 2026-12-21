@@ -1,5 +1,7 @@
 use rustc_hash::FxHashMap;
 
+#[cfg(feature = "in-process")]
+use super::pair_classes::PartnerClasses;
 #[cfg(doc)]
 use super::Engine;
 use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
@@ -31,6 +33,8 @@ pub struct PairPools<'a> {
     pub(crate) prefill_places: Option<&'a FxHashMap<WorkerId, u32>>,
     /// `None` when duplicate ids exist.
     pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
+    #[cfg(feature = "in-process")]
+    pub(crate) classes: Option<&'a PartnerClasses>,
 }
 
 /// Maps each prefill class to its partner decode classes.
@@ -309,6 +313,18 @@ impl<'a> PairPools<'a> {
         } else {
             self.table.of(class)
         }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(super) fn partner_id(&self, class: u32, firsts: bool) -> u32 {
+        self.classes.map_or(
+            if !firsts && self.table.is_empty() {
+                class
+            } else {
+                0
+            },
+            |c| c.partner_id(class, firsts),
+        )
     }
 
     /// Returns `None` for a nonempty column of the wrong length.

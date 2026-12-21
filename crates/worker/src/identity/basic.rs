@@ -9,8 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
+use rustc_hash::FxHashMap;
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
     task::AbortHandle,
@@ -63,6 +64,8 @@ pub use crate::{
     runtime::{PdTry, RoutingState, StallReason, WorkerRuntime},
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
+
+pub(crate) const GRPC_CONNECT_FAILED: &str = "Failed to connect to gRPC server: ";
 
 async fn connect_zmq_backend(
     connector: Arc<dyn EngineConnector>,
@@ -923,30 +926,56 @@ pub(crate) enum ZmqRankDiscovery {
     },
 }
 
-pub(crate) struct CardProviders {
-    spec: HashMap<String, Option<ProviderType>>,
-    active: ArcSwap<HashMap<String, Option<ProviderType>>>,
+struct ActiveCards {
+    models: Arc<WorkerModels>,
+    index: FxHashMap<String, usize>,
+}
+
+pub(crate) struct CardIndex {
+    spec_index: FxHashMap<String, usize>,
+    active: ArcSwap<ActiveCards>,
     single_spec: Option<ProviderType>,
 }
 
-impl CardProviders {
+impl CardIndex {
     pub(crate) fn from_spec(cards: &[ModelCard]) -> Self {
         Self {
-            spec: index_card_providers(cards),
-            active: ArcSwap::from_pointee(HashMap::new()),
+            spec_index: index_card_names(cards),
+            active: ArcSwap::from_pointee(ActiveCards {
+                models: Arc::new(WorkerModels::Wildcard),
+                index: FxHashMap::default(),
+            }),
             single_spec: shared_card_provider(cards).cloned(),
         }
     }
 }
 
-fn index_card_providers(cards: &[ModelCard]) -> HashMap<String, Option<ProviderType>> {
-    let mut out: HashMap<String, Option<ProviderType>> = HashMap::with_capacity(cards.len());
-    for card in cards {
-        for name in std::iter::once(&card.id).chain(&card.aliases) {
-            let slot = out.entry(name.clone()).or_default();
-            if slot.is_none() {
-                slot.clone_from(&card.provider);
-            }
+fn card_by_name<'a>(
+    models: &'a WorkerModels,
+    index: &FxHashMap<String, usize>,
+    id: &str,
+) -> Option<&'a ModelCard> {
+    match models.all() {
+        [] => None,
+        [card] if card.aliases.is_empty() => (card.id == id).then_some(card),
+        cards => index.get(id).and_then(|&i| cards.get(i)),
+    }
+}
+
+fn index_card_names(cards: &[ModelCard]) -> FxHashMap<String, usize> {
+    match cards {
+        [] => return FxHashMap::default(),
+        [card] if card.aliases.is_empty() => return FxHashMap::default(),
+        _ => {}
+    }
+    let capacity = cards.iter().map(|c| 1 + c.aliases.len()).sum();
+    let mut out = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
+    for (idx, card) in cards.iter().enumerate() {
+        out.entry(card.id.clone()).or_insert(idx);
+    }
+    for (idx, card) in cards.iter().enumerate() {
+        for alias in &card.aliases {
+            out.entry(alias.clone()).or_insert(idx);
         }
     }
     out
@@ -989,8 +1018,7 @@ pub struct BasicWorker {
     /// for a worker built for a registry; `None` elsewhere (tests), where
     /// promotion stays poll-driven and no sink is told of the veto.
     pub connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
-    pub models_override: Arc<ArcSwap<WorkerModels>>,
-    pub(crate) card_providers: Arc<CardProviders>,
+    pub(crate) card_index: Arc<CardIndex>,
     pub kv_engine_id: Arc<ArcSwapOption<String>>,
     pub kv_engine_id_unconfirmed: Arc<AtomicBool>,
     pub http_client: Arc<LazyHttpClient>,
@@ -999,6 +1027,10 @@ pub struct BasicWorker {
     pub(crate) status_tables: StatusTables,
     pub completion_sink: Arc<std::sync::RwLock<Option<Arc<dyn RequestCompletionSink>>>>,
     pub metric_handles: Arc<WorkerHandles>,
+    /// Operator's raw card from registration (before labels completed it);
+    /// `card_for_worker_labels` keeps its overrides. Rebuilds must carry it
+    /// (`BasicWorkerBuilder::carrying`); registrations replace it.
+    pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 
 impl Clone for BasicWorker {
@@ -1019,8 +1051,7 @@ impl Clone for BasicWorker {
             zmq_connect_started: Arc::clone(&self.zmq_connect_started),
             zmq_connect_abort: Arc::clone(&self.zmq_connect_abort),
             connect_signal_tx: self.connect_signal_tx.clone(),
-            models_override: Arc::clone(&self.models_override),
-            card_providers: Arc::clone(&self.card_providers),
+            card_index: Arc::clone(&self.card_index),
             kv_engine_id: Arc::new(ArcSwapOption::new(self.kv_engine_id.load_full())),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
@@ -1031,6 +1062,7 @@ impl Clone for BasicWorker {
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
             status_tables: self.status_tables.clone(),
+            operator_card: self.operator_card.clone(),
         }
     }
 }
@@ -1162,12 +1194,44 @@ impl BasicWorker {
         }
     }
 
-    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
-        let allows = self.circuit_breaker.load().can_execute();
-        if allows && rt.published_state() & BREAKER_OPEN_BIT != 0 {
+    #[inline]
+    fn breaker_state(&self, rt: &WorkerRuntime) -> CircuitState {
+        let breaker = self.circuit_breaker.load();
+        let state = breaker.peek_state();
+        if state == CircuitState::Open {
+            return self.breaker_state_when_open(rt, breaker);
+        }
+        drop(breaker);
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
             self.publish_state_under(rt, false);
         }
-        allows
+        state
+    }
+
+    /// A read that moves the breaker publishes even with `BREAKER_OPEN_BIT` clear: a publish in
+    /// flight may have read `Open` before the move and set the bit only after this check.
+    #[cold]
+    #[inline(never)]
+    fn breaker_state_when_open(
+        &self,
+        rt: &WorkerRuntime,
+        breaker: Guard<Arc<CircuitBreaker>>,
+    ) -> CircuitState {
+        let (state, transitioned) = breaker.state_with_transition();
+        drop(breaker);
+        if transitioned
+            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+        {
+            self.publish_state_under(rt, false);
+        }
+        state
+    }
+
+    // Kept out of line so `routing_state` and `is_available` do not spill registers on the
+    // `AVAILABLE_CODE` fast path.
+    #[inline(never)]
+    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
+        self.breaker_state(rt) != CircuitState::Open
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
@@ -1228,13 +1292,20 @@ impl BasicWorker {
     /// URL alone does not say so: a host may key a worker by a URL of its own
     /// and state the engine's address beside it, and a replacement under that
     /// key whose address moved reads another engine. A gRPC channel also
-    /// retains its key and live policy, which can belong to another registry.
+    /// retains its key, live policy, and TLS connector (adopted only from the same `Arc`).
     ///
     /// `zmq_connect_started` is deliberately left cleared rather than copied:
     /// the shared cell already dedupes a handshake in flight, and a cleared
     /// guard lets the replacement retry (and signal under its own revision) if
     /// that handshake fails.
     fn adopt_backend_client_from(&self, other: &BasicWorker) {
+        let different_tls = match (&self.engine_connector, &other.engine_connector) {
+            // A channel keeps the CA, client identity and SNI it was dialled
+            // with, so only the same connector hands it on.
+            (Some(a), Some(b)) if a.supports_tls() || b.supports_tls() => !Arc::ptr_eq(a, b),
+            (Some(c), None) | (None, Some(c)) => c.supports_tls(),
+            _ => false,
+        };
         if self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
@@ -1242,6 +1313,7 @@ impl BasicWorker {
             || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
                 && (self.api_key() != other.api_key()
                     || self.http_client_policy_guard().is_some()
+                    || different_tls
                     || other.http_client_policy_guard().is_some()))
             || self.engine_connection.load_full().get().is_some()
         {
@@ -1268,13 +1340,18 @@ impl BasicWorker {
         None
     }
 
+    /// Active model-card override set by [`Worker::set_models`], or [`WorkerModels::Wildcard`] when
+    /// unset.
+    pub fn models_override(&self) -> Arc<WorkerModels> {
+        Arc::clone(&self.card_index.active.load().models)
+    }
+
     fn with_model_cards<R>(&self, read: impl FnOnce(&[ModelCard]) -> R) -> R {
-        let overridden = self.models_override.load();
-        if overridden.is_wildcard() {
-            read(self.metadata.spec.models.all())
-        } else {
-            read(overridden.all())
+        let active = self.card_index.active.load();
+        if !active.models.is_wildcard() {
+            return read(active.models.all());
         }
+        read(self.metadata.spec.models.all())
     }
 
     fn publish_state(&self) {
@@ -1670,7 +1747,7 @@ impl Worker for BasicWorker {
     }
 
     fn circuit_breaker_state(&self) -> CircuitState {
-        self.circuit_breaker.load().state()
+        self.breaker_state(&self.runtime.load())
     }
 
     fn circuit_breaker_can_execute(&self) -> bool {
@@ -1727,6 +1804,10 @@ impl Worker for BasicWorker {
             return true;
         }
         breaker.clear_failure_streak();
+        let rt = self.runtime.load();
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+            self.publish_state_under(&rt, false);
+        }
         false
     }
 
@@ -1888,12 +1969,28 @@ impl Worker for BasicWorker {
         self.engine_connector.clone()
     }
 
+    fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        card_by_name(
+            &self.metadata.spec.models,
+            &self.card_index.spec_index,
+            model_id,
+        )
+        .and_then(|c| c.provider.as_ref())
+        .or(self.metadata.spec.provider.as_ref())
+    }
+
     fn supports_model(&self, model_id: &str) -> bool {
-        let overridden = self.models_override.load();
-        if !overridden.is_wildcard() {
-            return overridden.supports(model_id);
+        let active = self.card_index.active.load();
+        if !active.models.is_wildcard() {
+            return card_by_name(&active.models, &active.index, model_id).is_some();
         }
-        self.metadata.supports_model(model_id)
+        self.metadata.spec.models.is_wildcard()
+            || card_by_name(
+                &self.metadata.spec.models,
+                &self.card_index.spec_index,
+                model_id,
+            )
+            .is_some()
     }
 
     fn models(&self) -> Vec<ModelCard> {
@@ -1905,24 +2002,35 @@ impl Worker for BasicWorker {
     }
 
     fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {
-        let active = self.card_providers.active.load();
-        match (active.get(model_id), self.card_providers.spec.get(model_id)) {
-            (Some(a), Some(s)) => Some(a.clone().or_else(|| s.clone())),
-            (a, s) => a.or(s).cloned(),
+        let active = self.card_index.active.load();
+        let active_provider =
+            card_by_name(&active.models, &active.index, model_id).map(|c| c.provider.clone());
+        let spec_provider = card_by_name(
+            &self.metadata.spec.models,
+            &self.card_index.spec_index,
+            model_id,
+        )
+        .map(|c| c.provider.clone());
+        match (active_provider, spec_provider) {
+            (Some(a), Some(s)) => Some(a.or(s)),
+            (a, s) => a.or(s),
         }
     }
 
     fn single_spec_provider(&self) -> Option<&ProviderType> {
-        self.card_providers.single_spec.as_ref()
+        self.card_index.single_spec.as_ref()
     }
 
     fn context_length(&self, model_id: &str) -> Option<u32> {
-        let overridden = self.models_override.load();
-        if overridden.is_wildcard() {
-            context_length_from(&self.metadata.spec.models, model_id)
+        let active = self.card_index.active.load();
+        let (models, index) = if active.models.is_wildcard() {
+            (&self.metadata.spec.models, &self.card_index.spec_index)
         } else {
-            context_length_from(&overridden, model_id)
-        }
+            (active.models.as_ref(), &active.index)
+        };
+        card_by_name(models, index, model_id)
+            .or_else(|| models.primary())
+            .and_then(|c| c.context_length)
     }
 
     fn set_models(&self, models: Vec<ModelCard>) {
@@ -1931,11 +2039,10 @@ impl Worker for BasicWorker {
             models.len(),
             self.metadata.redacted_url
         );
-        self.card_providers
-            .active
-            .store(Arc::new(index_card_providers(&models)));
-        self.models_override
-            .store(Arc::new(WorkerModels::from(models)));
+        self.card_index.active.store(Arc::new(ActiveCards {
+            index: index_card_names(&models),
+            models: Arc::new(WorkerModels::from(models)),
+        }));
     }
 
     async fn load_source(&self) -> Option<Arc<dyn LoadSource>> {
@@ -1978,7 +2085,7 @@ impl Worker for BasicWorker {
                             }
                             let failure = |e: &str| WorkerError::ConnectionFailed {
                                 url: self.metadata.spec.url.clone(),
-                                reason: format!("Failed to connect to gRPC server: {e}"),
+                                reason: format!("{GRPC_CONNECT_FAILED}{e}"),
                             };
                             if let Some(e) = self.engine_connection.failed.since(failed_before) {
                                 return Err(failure(&e));

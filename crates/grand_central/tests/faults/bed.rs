@@ -445,6 +445,26 @@ impl Fleet {
         (receipt.worker, receipt.entered)
     }
 
+    /// Waits until a request entered less than `age` ago is still held; callers must bound the wait.
+    pub async fn busy_within(&self, age: Duration) {
+        loop {
+            let mut arrived = pin!(self.requests.arrived.notified());
+            arrived.as_mut().enable();
+            let fresh = {
+                let rows = self.requests.rows.lock();
+                let now = time::Instant::now().into_std();
+                rows.iter()
+                    .rev()
+                    .take_while(|row| now.saturating_duration_since(row.entered) < age)
+                    .any(|row| row.left.is_none())
+            };
+            if fresh {
+                return;
+            }
+            arrived.await;
+        }
+    }
+
     pub async fn observe<T>(
         &self,
         kill_to_acquisition: Range<Instant>,
@@ -629,10 +649,27 @@ pub struct Usage {
 }
 
 impl Usage {
-    pub fn busy_through(&self, signal: RangeInclusive<Instant>) -> bool {
-        self.intervals
+    pub fn busy_through(&self, signal: RangeInclusive<Instant>) -> Result<(), String> {
+        let (sent, returned) = signal.into_inner();
+        let before = self
+            .intervals
             .iter()
-            .any(|request| request.entered < *signal.start() && *signal.end() < request.left)
+            .filter(|request| request.entered < sent);
+        match before.map(|request| request.left).max() {
+            Some(left) if returned < left => Ok(()),
+            Some(left) => {
+                let (sign, offset) = if left < sent {
+                    ("-", sent - left)
+                } else {
+                    ("+", left - sent)
+                };
+                Err(format!(
+                    "no worker request spanned SIGKILL, which took {:?}: the last one in before it left at SIGKILL{sign}{offset:?}",
+                    returned - sent
+                ))
+            }
+            None => Err("no worker request entered before SIGKILL".to_owned()),
+        }
     }
 
     pub fn peaks(&self, window: Range<Instant>, limit: usize) -> Result<(usize, usize), String> {
@@ -907,11 +944,37 @@ impl KillAt {
     }
 }
 
-const AHEAD_OF_RENEWAL: Duration = Duration::from_millis(50);
 const LEASE_LOOK: Duration = Duration::from_millis(1);
-const KILL_TOLERANCE: Duration = Duration::from_millis(20);
+pub const OUTLASTS_SIGNAL: Duration = Duration::from_millis(70);
+/// Covers a phase-locked fleet's empty gap (`OUTLASTS_SIGNAL` plus one load poll).
+const IN_FLIGHT_WAIT: Duration = OUTLASTS_SIGNAL.saturating_add(LOAD_POLL);
+/// Bounds lease read and wakeup so a stall retries on the next renewal.
+const KILL_TOLERANCE: Duration = Duration::from_millis(30);
+/// Bounds post-wait overload check, final lease read, and clock sample before `kill`.
+const SIGNAL_TOLERANCE: Duration = Duration::from_millis(35);
+/// Ends 50 ms before the next renewal.
+const AHEAD_OF_RENEWAL: Duration = KILL_TOLERANCE
+    .saturating_add(IN_FLIGHT_WAIT)
+    .saturating_add(SIGNAL_TOLERANCE)
+    .saturating_add(Duration::from_millis(50));
+const _: () = assert!(OUTLASTS_SIGNAL.as_micros() > SIGNAL_TOLERANCE.as_micros());
 /// Terms count whole seconds from 2026-01-01T00:00:00Z.
 const TERMS_FROM: Duration = Duration::from_secs(1_767_225_600);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KillSkip {
+    ReadLate,
+    Idle,
+    OverloadUnread,
+    SampledLate,
+}
+
+#[derive(Debug)]
+enum KillAttempt {
+    Unchanged,
+    Skipped(KillSkip),
+    Killed((RangeInclusive<Instant>, SystemTime, Duration)),
+}
 
 struct LeaseRead {
     started: time::Instant,
@@ -1000,50 +1063,65 @@ impl LeaseRead {
     }
 
     /// A renewal can land as the previous read starts, so the kill budget starts there.
+    /// Ends at `kill`: dying leader threads can delay its return past the budget.
     async fn try_kill(
         &mut self,
         delay: Duration,
         deadline: time::Instant,
         mut read: impl FnMut() -> Result<Self, String>,
-        overload: impl Future<Output = Result<(), String>>,
+        (overload, in_flight): (
+            impl Future<Output = Result<(), String>>,
+            impl Future<Output = ()>,
+        ),
         wall: impl Future<Output = SystemTime>,
         kill: impl Future<Output = Result<(), String>>,
-    ) -> Result<Option<(RangeInclusive<Instant>, SystemTime, Duration)>, String> {
+    ) -> Result<KillAttempt, String> {
+        // Keep rejected reads so a retry must see a fresh renewal.
         let previous = self.started;
         let renewed = self.advance(read()?)?;
+        if !renewed {
+            return Ok(KillAttempt::Unchanged);
+        }
         let due = time::Instant::now() + delay;
         let latest = deadline.min(previous + delay + KILL_TOLERANCE);
-        if !renewed || due > latest {
-            return Ok(None);
+        if due > latest {
+            return Ok(KillAttempt::Skipped(KillSkip::ReadLate));
         }
         if !delay.is_zero() {
             time::sleep_until(due).await;
         }
-        let Some(checked) = by_deadline(latest, overload).await else {
-            return Ok(None);
+        if time::Instant::now() > latest {
+            return Ok(KillAttempt::Skipped(KillSkip::ReadLate));
+        }
+        let latest_flight = deadline.min(latest + IN_FLIGHT_WAIT);
+        let Some(returned) = by_deadline(latest_flight, async {
+            in_flight.await;
+            time::Instant::now()
+        })
+        .await
+        else {
+            return Ok(KillAttempt::Skipped(KillSkip::Idle));
+        };
+        let latest_signal = deadline.min(returned + SIGNAL_TOLERANCE);
+        let Some(checked) = by_deadline(latest_signal, overload).await else {
+            return Ok(KillAttempt::Skipped(KillSkip::OverloadUnread));
         };
         checked?;
         // The next tick dates from the start of the last tick. A slow
         // write can leave less than a period between visible renewals.
         if self.advance(read()?)? {
-            return Ok(None);
+            return Ok(KillAttempt::Skipped(KillSkip::SampledLate));
         }
         // The log and Explain use wall time. Bound the conversion error before signaling.
         let before = time::Instant::now();
         let wall = wall.await;
         let killed = time::Instant::now();
-        if killed > latest || killed - before > DECISION_PRECISION {
-            return Ok(None);
+        if killed > latest_signal || killed - before > DECISION_PRECISION {
+            return Ok(KillAttempt::Skipped(KillSkip::SampledLate));
         }
         kill.await?;
         let sent = time::Instant::now();
-        if sent > latest {
-            return Err(format!(
-                "SIGKILL returned {:?} past the deadline",
-                sent - latest
-            ));
-        }
-        Ok(Some((
+        Ok(KillAttempt::Killed((
             killed.into_std()..=sent.into_std(),
             wall,
             killed - previous,
@@ -1087,6 +1165,7 @@ fn start_leader<T>(
 }
 
 const LOAD_POLL_MS: &str = "100";
+pub const LOAD_POLL: Duration = Duration::from_millis(100);
 
 impl Controllers {
     pub async fn start(spec: &Path, replication: Replication) -> Result<Self, String> {
@@ -1248,28 +1327,48 @@ impl Controllers {
         &mut self,
         at: KillAt,
         mut overload: impl AsyncFnMut(SocketAddr) -> Result<(), String>,
-    ) -> Result<(RangeInclusive<Instant>, SystemTime, Duration), String> {
+        mut in_flight: impl AsyncFnMut(),
+    ) -> Result<((RangeInclusive<Instant>, SystemTime, Duration), [u32; 4]), String> {
         let delay = at.delay(self.election);
         let mut read = || LeaseRead::read(&mut self.lease_file);
         let last = &mut self.latest;
         last.advance(read()?)?;
         let deadline = last.started + ROOM;
         let leader = &mut self.processes.replicas[0];
+        let admin = leader.admin;
+        let mut unused = [0_u32; 4];
         while time::Instant::now() < deadline {
             time::sleep(LEASE_LOOK).await;
-            let busy = overload(leader.admin);
+            let check = overload(admin);
+            let wait = in_flight();
             let wall = async { SystemTime::now() };
             let kill = async { leader.kill() };
-            if let Some(sample) = last
-                .try_kill(delay, deadline, &mut read, busy, wall, kill)
+            match last
+                .try_kill(delay, deadline, &mut read, (check, wait), wall, kill)
                 .await?
             {
-                check_exit(leader.exited()?, &last.record, &read()?.record)?;
-                return Ok(sample);
+                KillAttempt::Killed(sample) => {
+                    check_exit(leader.exited()?, &last.record, &read()?.record)?;
+                    return Ok((sample, unused));
+                }
+                KillAttempt::Skipped(why) => {
+                    let slot = match why {
+                        KillSkip::ReadLate => 0,
+                        KillSkip::Idle => 1,
+                        KillSkip::OverloadUnread => 2,
+                        KillSkip::SampledLate => 3,
+                    };
+                    unused[slot] += 1;
+                }
+                KillAttempt::Unchanged => {}
             }
         }
+        let [read_late, idle, overload_unread, sampled_late] = unused;
         Err(format!(
-            "no renewal in {ROOM:?} allowed a kill within {KILL_TOLERANCE:?} of {at:?}"
+            "no renewal in {ROOM:?} allowed a kill within {:?} of {at:?}: {read_late} were read late, \
+             {idle} with no worker request in flight, {overload_unread} passed with the leader's overload unread \
+             and {sampled_late} at the clock sample or a new renewal",
+            KILL_TOLERANCE + IN_FLIGHT_WAIT + SIGNAL_TOLERANCE
         ))
     }
 
@@ -1306,6 +1405,12 @@ impl Controllers {
             .ok_or_else(|| format!("invalid promotion time or took_unsynced for term {term}"))
     }
 
+    pub fn proven_after(&self, killed: SystemTime) -> Option<Duration> {
+        let log = self.processes.replicas[self.leads].log();
+        let (proven, _) = logged_after(&log, killed, |fields| fields["message"] == PROVEN)?;
+        Some(proven)
+    }
+
     pub async fn check(&mut self) -> Result<(), String> {
         let answers = self
             .record
@@ -1319,15 +1424,26 @@ impl Controllers {
     }
 }
 
-fn promotion_after(log: &str, term: u64, killed: SystemTime) -> Option<(Duration, bool)> {
-    let entry = log
+const PROVEN: &str = "the list of workers is proven: a held watch is told to start again";
+
+fn logged_after(
+    log: &str,
+    killed: SystemTime,
+    said: impl Fn(&Value) -> bool,
+) -> Option<(Duration, Value)> {
+    let mut entry = log
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|entry| entry["fields"]["message"] == "leading" && entry["fields"]["term"] == term)?;
+        .find(|entry| said(&entry["fields"]))?;
     let stamp = entry["timestamp"].as_str()?.parse::<Timestamp>().ok()?;
-    let led = SystemTime::try_from(stamp).ok()?;
-    let unsynced = entry["fields"]["took_unsynced"].as_bool()?;
-    Some((led.duration_since(killed).ok()?, unsynced))
+    let written = SystemTime::try_from(stamp).ok()?;
+    Some((written.duration_since(killed).ok()?, entry["fields"].take()))
+}
+
+fn promotion_after(log: &str, term: u64, killed: SystemTime) -> Option<(Duration, bool)> {
+    let leading = |fields: &Value| fields["message"] == "leading" && fields["term"] == term;
+    let (led, fields) = logged_after(log, killed, leading)?;
+    Some((led, fields["took_unsynced"].as_bool()?))
 }
 
 fn flags<'a>(spec: &'a Path, told: &'a str, extra: &[&'a OsStr]) -> Vec<&'a OsStr> {

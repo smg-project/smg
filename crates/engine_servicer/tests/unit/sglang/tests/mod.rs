@@ -4391,11 +4391,14 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     );
     assert_eq!(idle.loads[0].active_token_usage, None, "placeholder");
     assert_eq!(busy.loads[0].active_token_usage, None, "busy, no estimate");
-    assert_eq!(
-        h.server.state.rank_load(Some(0)),
-        Some(record_of(&busy.loads[0])),
-        "after the load tail"
+    let busy_record = h.server.state.rank_load(Some(0)).expect("busy relay rank");
+    assert!(
+        busy_record.age_ms >= 60,
+        "busy SGLang rank record must carry cache-window age: {busy_record:?}"
     );
+    let mut expected_busy = record_of(&busy.loads[0]);
+    expected_busy.age_ms = busy_record.age_ms;
+    assert_eq!(busy_record, expected_busy, "after the load tail");
     send(
         &mut h.engine_out,
         &batch("rl", vec![11], 2, Some("stop"), Some((0, 0, 950, 1000))),
@@ -4413,6 +4416,58 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(1)).is_none());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn sglang_lone_nonzero_rank_keeps_configured_running_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let mut model = model_info();
+    model.data_parallel_size = 1;
+    model.max_running_requests = 64;
+    let mut cfg = config(dir.path(), &handshake, model);
+    cfg.servicer.engine_count = 1;
+    let server = SglangServicerServer::start(cfg).expect("servicer starts");
+    let _engine = connect_to_frontend(
+        &handshake,
+        EngineId::from_engine_index(1),
+        EngineCoreReadyResponse {
+            data_parallel_rank: 1,
+            ..sglang_ready_response()
+        },
+    )
+    .await
+    .expect("rank 1 handshake");
+    wait_until(|| server.engine_ready()).await;
+
+    let mut client = SglangSchedulerClient::new(grpc_channel(server.address()).await);
+    let polled = client
+        .get_loads(sg::GetLoadsRequest::default())
+        .await
+        .expect("polled")
+        .into_inner();
+    assert_eq!(polled.loads.len(), 1);
+    assert_eq!(polled.loads[0].dp_rank, 1);
+    assert_eq!(polled.loads[0].max_running_requests, 64);
+
+    let mut stream = client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let batch = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("placeholder batch")
+        .expect("stream ok")
+        .expect("batch item");
+    assert_eq!(batch.dp_rank, Some(1));
+    let load = batch.load.expect("EngineLoad");
+    assert_eq!(load.max_running_requests, 64);
+    assert_eq!(load.dp_rank_mask, Some(0b10));
+    server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
 #[cfg(target_os = "linux")]
@@ -5923,4 +5978,151 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
         server.set_ready(true);
         server.stop(Duration::from_secs(5)).unwrap();
     }
+}
+
+#[tokio::test]
+async fn pushed_load_age_tracks_snapshot_staleness_and_idle_stays_fresh() {
+    let mut h = harness(model_info()).await;
+    let source = LoadFromState(Arc::downgrade(&h.server.state));
+    let mut loads_stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            load_records_before_first_batch: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only stream")
+        .into_inner();
+
+    let cold = loads_stream
+        .message()
+        .bounded()
+        .await
+        .unwrap()
+        .unwrap()
+        .load
+        .expect("initial cold load");
+    assert_eq!(
+        (cold.running_requests, cold.age_ms, cold.dp_rank_count),
+        (0, 0, Some(0))
+    );
+    assert_eq!(source.load(Some(0)).expect("initial cold source").age_ms, 0);
+
+    let mut wave1 = h
+        .client
+        .generate(generate_request("w1", true, Vec::new()))
+        .await
+        .expect("wave 1")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let cold_pending = source.load(Some(0)).expect("cold placeholder with request");
+    assert_eq!(
+        (
+            cold_pending.running_requests,
+            cold_pending.age_ms,
+            cold_pending.dp_rank_count
+        ),
+        (0, 0, Some(0)),
+        "unreported cold placeholder stays untouched: {cold_pending:?}"
+    );
+    assert!(
+        cold_pending.waiting_uncached_tokens.unwrap_or(0) > 0,
+        "unreported cold placeholder keeps LoadTracker queued work: {cold_pending:?}"
+    );
+
+    send(
+        &mut h.engine_out,
+        &batch("w1", vec![10], 1, None, Some((1, 0, 50, 1000))),
+    )
+    .await;
+    chunk(wave1.message().bounded().await.unwrap().unwrap());
+    let before_idle = Instant::now();
+    send(
+        &mut h.engine_out,
+        &batch("w1", vec![11], 2, Some("stop"), Some((0, 0, 50, 1000))),
+    )
+    .await;
+    while wave1.message().bounded().await.unwrap().is_some() {}
+    let wire_idle = async {
+        loop {
+            let batch = loads_stream.message().await.unwrap().unwrap();
+            let load = batch.load.expect("pushed load");
+            if load.running_requests == 0 && load.active_token_usage == Some(0.0) {
+                break load;
+            }
+        }
+    }
+    .bounded()
+    .await;
+    let idle_ceiling = u32::try_from(before_idle.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        wire_idle.age_ms < 60 && wire_idle.age_ms <= idle_ceiling,
+        "confirmed idle wire batch must exclude SGLang cache window (bound {idle_ceiling}): {wire_idle:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let idle = source.load(Some(0)).expect("confirmed idle load");
+    assert_eq!(
+        (idle.running_requests, idle.age_ms),
+        (0, 0),
+        "confirmed idle rank must stay fresh across idle pauses: {idle:?}"
+    );
+
+    let mut wave2 = h
+        .client
+        .generate(generate_request("w2", true, Vec::new()))
+        .await
+        .expect("wave 2")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let reemitted = source.load(Some(0)).expect("cached idle during wave 2");
+    assert_eq!(reemitted.running_requests, 0);
+    assert!(
+        reemitted.age_ms >= 100,
+        "cached running=0 snapshot during wave 2 must report real age: {reemitted:?}"
+    );
+
+    let pushed_wave2 = async {
+        loop {
+            let batch = loads_stream.message().await.unwrap().unwrap();
+            let load = batch.load.expect("pushed load");
+            if load.running_requests == 0 && load.prefill_pending_tokens.unwrap_or(0) > 0 {
+                break load;
+            }
+        }
+    }
+    .bounded()
+    .await;
+    assert!(
+        pushed_wave2.age_ms > 0,
+        "pushed wire EngineLoad during wave 2 must not report age_ms=0: {pushed_wave2:?}"
+    );
+
+    let before_wave2_out = Instant::now();
+    send(
+        &mut h.engine_out,
+        &batch("w2", vec![20], 1, None, Some((1, 0, 50, 1000))),
+    )
+    .await;
+    chunk(wave2.message().bounded().await.unwrap().unwrap());
+    let wave2_busy = source.load(Some(0)).expect("wave 2 busy load");
+    assert_eq!(wave2_busy.running_requests, 1);
+    let wave2_ceiling = u32::try_from(before_wave2_out.elapsed().as_millis()).unwrap() + 65;
+    assert!(
+        wave2_busy.age_ms >= 60 && wave2_busy.age_ms <= wave2_ceiling,
+        "wave 2 output must cover SGLang 50ms cache window (bound {wave2_ceiling}): {wave2_busy:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let wave2_stale = source.load(Some(0)).expect("stale wave 2 busy load");
+    assert!(
+        wave2_stale.age_ms >= wave2_busy.age_ms + 100,
+        "cached busy snapshot must age between engine batches: fresh={} stale={}",
+        wave2_busy.age_ms,
+        wave2_stale.age_ms
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }

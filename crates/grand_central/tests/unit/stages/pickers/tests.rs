@@ -1232,3 +1232,65 @@ fn count_first_shortlists_and_picks_as_it_did_when_it_read_each_count_twice() {
         }
     }
 }
+
+#[test]
+fn a_sampled_best_clamps_its_sample_to_one_through_max_sample() {
+    assert_eq!(SampledBest::new(0).needs().sample, 1);
+    assert_eq!(SampledBest::new(1).needs().sample, 1);
+    assert_eq!(SampledBest::new(MAX_SAMPLE).needs().sample, MAX_SAMPLE);
+    assert_eq!(SampledBest::new(10_000).needs().sample, MAX_SAMPLE);
+    assert_eq!(SampledBest::new(MAX_SAMPLE + 1).needs().sample, MAX_SAMPLE);
+    assert_eq!(SampledBest::new(u32::MAX).needs().sample, MAX_SAMPLE);
+
+    let max = MAX_SAMPLE as usize;
+    let wide_sample = 3 * MAX_SAMPLE;
+    let pool: Vec<Candidate> = (0..2 * wide_sample + 1).map(|i| candidate(i, 0)).collect();
+    let request = RequestFacts {
+        seed: 9,
+        ..RequestFacts::default()
+    };
+    let run = |picker: &SampledBest, rows: usize, keep: &mut dyn FnMut(&Candidate) -> bool| {
+        let (mut kept, mut draw) = (Vec::new(), Draw::new(request.seed));
+        let drew = picker.draw_first(
+            &request,
+            &PoolFacts::default(),
+            &pool[..rows],
+            keep,
+            &mut kept,
+            &mut draw,
+        );
+        (drew, kept, draw.state())
+    };
+
+    let over = SampledBest::new(10_000);
+    let capped = SampledBest::new(MAX_SAMPLE);
+    assert_eq!(
+        run(&over, 2 * max, &mut |_| true),
+        (false, Vec::new(), request.seed)
+    );
+    let got = run(&over, 2 * max + 1, &mut |_| true);
+    let want = run(&capped, 2 * max + 1, &mut |_| true);
+    assert!(got.0);
+    assert_eq!(got, want);
+    assert!(got.1.len() <= max);
+    let mut once = got.1.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once.len(), got.1.len());
+
+    let wide = SampledBest::new(wide_sample);
+    let wide_got = run(&wide, pool.len(), &mut |_| true);
+    let wide_want = run(&capped, pool.len(), &mut |_| true);
+    assert!(wide_got.0);
+    assert_eq!(wide_got, wide_want);
+    assert_eq!(wide_got.1.len(), max);
+
+    let mut asked = 0u32;
+    let refused = run(&wide, pool.len(), &mut |_| {
+        asked += 1;
+        false
+    });
+    assert!(!refused.0);
+    assert!(refused.1.is_empty());
+    assert_eq!(asked, 2 * MAX_SAMPLE);
+}

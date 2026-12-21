@@ -11,8 +11,8 @@ use crate::{
         Admission, AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit,
         AdmissionScheduler, BindingSpec, Bounds, Capacity, PlanName, PolicySpec, ProfileSpec,
         QueueOrder, QueuePreemptible, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT,
-        LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS,
-        MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES, MAX_ADMISSION_WAIT_MS, SIDES,
+        EVERY_OTHER_TENANT, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS,
+        MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES, MAX_ADMISSION_WAIT_MS, MAX_TENANTS, SIDES,
     },
     engine::framework::{Binding, OfOneModel, RequestMatch},
     load::signals::SignalColumn,
@@ -30,7 +30,7 @@ const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
     "`sent.in_flight`, under a host that does not count worker load";
 
 const IN_FLIGHT_ELSEWHERE: &str =
-    "a name this load limit takes: a load limit of the `single` role reads it";
+    "a name this load limit takes: a load limit of the `single` or `prefill` role reads it";
 
 const BOTH_ENDS: &str = "a range with both min and max";
 
@@ -55,9 +55,6 @@ const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host tha
 
 const TENANT_FAIR_WITH_NO_TENANT: &str = "an order by tenant, under a host that states no tenant";
 
-const NO_SCHEDULER: &str =
-    "a scheduler with one queue or more: an admission with a `sent.` metric states one";
-
 const SCHEDULER_WITH_NO_LOAD_LIMIT: &str =
     "left out: a scheduler holds requests for a load limit, and the admission states none";
 
@@ -70,6 +67,10 @@ const NO_PRIORITY_TWICE: &str =
 
 const SIZES_OVER_A_CAP: &str =
     "a cap for queues whose sizes sum over 65535: write one from 1 to 65535";
+
+const OVER_THE_QUEUE_ABOVE: &str = "a number at most the `limit_percent` of the queue above it";
+
+const RESERVED_SHARE_LEFT: &str = "left out: a queue states its own ceiling as `limit_percent`, which is not the same number: `reserved_share` was the part of each load limit that the bands under the queue left free, and `limit_percent` is the percent of it under which the queue's own requests pass";
 
 /// Refused in this order, ahead of every check of the new layout.
 const OLD_WORDS: [(&str, &str); 6] = [
@@ -134,6 +135,20 @@ const LIMIT_BURST: &str = "a whole number of seconds from 1 to 60";
 
 const NO_AMOUNT: &str =
     "a rate limit that states `requests_per_minute`, `tokens_per_minute` or a kind's `_tokens_per_minute`";
+
+const NAMED_UNDER_SHARED: &str =
+    "left out: a limit with `shared: true` is one budget for all tenants";
+
+const NAMED_COUNT: &str = "a map of at most 65536 tenants";
+
+const NAMED_EVERY_OTHER: &str =
+    "a tenant's id: the limit's own amounts stand for every tenant that it does not name";
+
+const NO_AMOUNT_OF_ITS_OWN: &str =
+    "an entry that states `requests_per_minute`, `tokens_per_minute` or a kind's `_tokens_per_minute`";
+
+const NAMED_UNSTATED: &str =
+    "left out while the limit leaves it out: state that amount on the limit itself";
 
 /// What two bindings of one plan state apart: each names another admission. Two names would
 /// keep two orders over one pool.
@@ -242,10 +257,11 @@ pub(super) fn check_admissions(
             amount.is_some_and(|amount| f64::from(amount) * admission.share < 1.0)
         };
         let starved = |limit: &AdmissionRateLimit| {
-            let amounts = limit.amounts();
+            let amounts = limit.amounts().map(|(_, amount)| amount);
+            let named = limit.tenants.values().map(|entry| entry.amounts());
             !follows
                 && limit.mode == AdmissionMode::Enforce
-                && amounts.iter().any(|(_, amount)| under_one(*amount))
+                && named.chain([amounts]).flatten().any(under_one)
         };
         if let Some(index) = admission.rate_limits.iter().position(starved) {
             let path = format!("{}.rate_limits[{index}].mode", at.0);
@@ -333,6 +349,13 @@ fn check_old_words(admission: &Admission, at: &At) -> Result<(), SpecError> {
             return Err(at.bad(word, written, reason));
         }
     }
+    let queues = admission.scheduler.iter().flat_map(|held| &held.queues);
+    for (index, queue) in queues.enumerate() {
+        if let Some(Written(written)) = &queue.reserved_share {
+            let at = At::new(format!("{}.scheduler.queues[{index}]", at.0));
+            return Err(at.bad("reserved_share", written, RESERVED_SHARE_LEFT));
+        }
+    }
     Ok(())
 }
 
@@ -377,9 +400,41 @@ fn check_limits(limits: &[AdmissionRateLimit], at: &At) -> Result<(), SpecError>
         if !(1..=AdmissionRateLimit::MOST_BURST_SECONDS).contains(&seconds) {
             return Err(at.bad(AdmissionRateLimit::BURST_SECONDS, seconds, LIMIT_BURST));
         }
+        check_named(limit, &at)?;
         check_refusal(&limit.refusal, &at)?;
     }
     check_one_block_an_amount(limits, at)
+}
+
+/// The entries of a limit's `tenants`. `check_tenants_listed` holds each id to the document's.
+fn check_named(limit: &AdmissionRateLimit, at: &At) -> Result<(), SpecError> {
+    let named = limit.tenants.len();
+    if named != 0 && limit.by == RateLimitBy::Admission {
+        return Err(at.bad("tenants", entries(named), NAMED_UNDER_SHARED));
+    }
+    if named > MAX_TENANTS {
+        return Err(at.bad("tenants", entries(named), NAMED_COUNT));
+    }
+    let within = at.sub("tenants");
+    for (id, entry) in &limit.tenants {
+        if id == EVERY_OTHER_TENANT {
+            return Err(at.bad("tenants", format!("{id:?}"), NAMED_EVERY_OTHER));
+        }
+        let amounts = entry.amounts();
+        if amounts.iter().all(Option::is_none) {
+            return Err(within.bad(id, "no amount", NO_AMOUNT_OF_ITS_OWN));
+        }
+        for ((name, own), amount) in limit.amounts().into_iter().zip(amounts) {
+            let Some(amount) = amount else { continue };
+            if own.is_none() {
+                return Err(within.sub(id).bad(name, amount, NAMED_UNSTATED));
+            }
+            if amount == 0 {
+                return Err(within.sub(id).bad(name, 0, LIMIT_AMOUNT));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_hold(
@@ -389,19 +444,33 @@ fn check_hold(
     at: &At,
     sizing: Sizing,
 ) -> Result<(), SpecError> {
-    let mut counts_sends = false;
-    for (role, index, load_limit) in admission.load_limits_listed() {
-        let at = At::new(format!("{}.load_limits.{role}[{index}]", at.0));
-        counts_sends |= check_load_limit(load_limit, role, spec, signals, &at, sizing)?;
+    let mut any_counts_sends = false;
+    let mut missing_send_role = None;
+    for role in SIDES {
+        let Some(listed) = admission.load_limits.get(role) else {
+            continue;
+        };
+        let mut role_counts_sends = false;
+        for (index, load_limit) in listed.iter().enumerate() {
+            let at = At::new(format!("{}.load_limits.{role}[{index}]", at.0));
+            role_counts_sends |= check_load_limit(load_limit, role, spec, signals, &at, sizing)?;
+        }
+        any_counts_sends |= role_counts_sends;
+        if role != "encode" && !role_counts_sends && missing_send_role.is_none() {
+            missing_send_role = Some(role);
+        }
     }
     let Some(scheduler) = &admission.scheduler else {
-        return if counts_sends {
-            Err(at.bad("scheduler", UNSET, NO_SCHEDULER))
-        } else {
-            Ok(())
-        };
+        return Ok(());
     };
-    if !counts_sends {
+    if let Some(role) = missing_send_role {
+        return Err(at.sub("load_limits").bad(
+            role,
+            "no `sent.` metric",
+            "valid with a scheduler: each listed non-`encode` role needs a `sent.` metric",
+        ));
+    }
+    if !any_counts_sends {
         return Err(at.bad(
             "load_limits",
             "no `sent.` metric",
@@ -424,6 +493,26 @@ fn check_hold(
         return Err(at.bad("size", 0, "a whole number from 1 to 65535"));
     }
     check_refusal(&scheduler.refusal, &at)?;
+    if admission.load_limits.get(SIDES[1]).is_some_and(|limits| {
+        limits
+            .iter()
+            .flat_map(|limit| &limit.metrics)
+            .any(|metric| metric.name == AdmissionLoadLimit::IN_FLIGHT)
+    }) {
+        for (index, queue) in scheduler.queues.iter().enumerate() {
+            let name = match queue.order {
+                Some(QueueOrder::FirstFit) => "first-fit",
+                Some(QueueOrder::BestFit) => "best-fit",
+                _ => continue,
+            };
+            let path = at.sub(&format!("queues[{index}]"));
+            return Err(path.bad(
+                "order",
+                name,
+                "an order supported with `prefill` `sent.in_flight` (not `first-fit` or `best-fit`)",
+            ));
+        }
+    }
     check_queues(scheduler, &at)
 }
 
@@ -472,8 +561,6 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
     if listed == 0 || listed > MAX_ADMISSION_QUEUES {
         return Err(at.bad("queues", entries(listed), QUEUES_LISTED));
     }
-    let lowest = queues.iter().map(|queue| bands_of(queues, queue).0);
-    let lowest = lowest.min().unwrap_or(i32::MIN);
     for (index, queue) in queues.iter().enumerate() {
         let at = At::new(format!("{}.queues[{index}]", at.0));
         match queue.priority {
@@ -511,13 +598,10 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
             Some(ms) => return Err(at.bad("timeout_ms", ms, reason)),
             None => return Err(at.bad("timeout_ms", UNSET, reason)),
         };
-        if !(0.0..1.0).contains(&queue.reserved_share) {
-            let reason = "a number from 0 to under 1";
-            return Err(at.bad("reserved_share", queue.reserved_share, reason));
-        }
-        if queue.reserved_share > 0.0 && least == lowest {
-            let reason = "above 0 only where a held band lies under the queue";
-            return Err(at.bad("reserved_share", queue.reserved_share, reason));
+        let percent = queue.limit_percent;
+        if !(1..=AdmissionQueue::WHOLE_LIMIT).contains(&percent) {
+            let reason = "a whole number from 1 to 100";
+            return Err(at.bad(AdmissionQueue::LIMIT_PERCENT, percent, reason));
         }
         let yields = |under: &AdmissionQueue| {
             bands_of(queues, under).1 < least && under.preemptible != QueuePreemptible::Never
@@ -539,17 +623,28 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
     if scheduler.size.is_none() && scheduler.cap() > u32::from(u16::MAX) {
         return Err(at.bad("size", UNSET, SIZES_OVER_A_CAP));
     }
-    // Summed as the hold sums them, the highest queue first, so the part the lowest band keeps is
-    // above zero.
-    let shares = queues.iter();
-    let mut shares: Vec<_> = shares
-        .map(|queue| (bands_of(queues, queue).0, queue.reserved_share))
-        .collect();
-    shares.sort_unstable_by_key(|&(least, _)| core::cmp::Reverse(least));
-    let reserved: f64 = shares.iter().map(|&(_, share)| share).sum();
-    if reserved >= 1.0 {
-        let reason = "queues whose `reserved_share` sum under 1";
-        return Err(at.bad("queues", reserved, reason));
+    let mut order = [(0_usize, 0_i32); MAX_ADMISSION_QUEUES];
+    let Some(ordered) = order.get_mut(..listed) else {
+        return Ok(());
+    };
+    for (slot, (index, queue)) in ordered.iter_mut().zip(queues.iter().enumerate()) {
+        *slot = (index, queue.priority.unwrap_or(i32::MAX));
+    }
+    ordered.sort_unstable_by_key(|&(_, top)| top);
+    for pair in ordered.windows(2) {
+        let [(under, _), (over, _)] = *pair else {
+            continue;
+        };
+        let (Some(own), Some(above)) = (
+            queues.get(under).map(|q| q.limit_percent),
+            queues.get(over).map(|q| q.limit_percent),
+        ) else {
+            continue;
+        };
+        if own > above {
+            let at = At::new(format!("{}.queues[{under}]", at.0));
+            return Err(at.bad(AdmissionQueue::LIMIT_PERCENT, own, OVER_THE_QUEUE_ABOVE));
+        }
     }
     Ok(())
 }
@@ -641,7 +736,7 @@ fn check_load_limit(
                 return Err(at.bad("name", name, UNCACHED_ELSEWHERE));
             }
         } else if name == AdmissionLoadLimit::IN_FLIGHT {
-            if role == SIDES[0] {
+            if SIDES[..2].contains(&role) {
                 None
             } else {
                 return Err(at.bad("name", name, IN_FLIGHT_ELSEWHERE));
@@ -768,6 +863,21 @@ pub(super) fn profile_of<'a>(binding: &'a BindingSpec, side: &str) -> Option<&'a
     binding.profile.as_ref()?.of(side)
 }
 
+fn metric_reads_sent_tally(name: &str) -> bool {
+    name == AdmissionLoadLimit::UNCACHED_TOKENS
+        || CostTerm::named(name).is_some_and(CostTerm::reads_sent)
+}
+
+pub(super) fn reads_sent_tally(admission: &Admission) -> bool {
+    admission.load_limits_listed().any(|(role, _, limit)| {
+        role != "encode"
+            && limit
+                .metrics
+                .iter()
+                .any(|metric| metric_reads_sent_tally(&metric.name))
+    })
+}
+
 pub(super) fn load_limit_reads_sent(spec: &PolicySpec, profile: &str) -> bool {
     spec.bindings.iter().any(|binding| {
         let Some(admission) = binding
@@ -783,10 +893,10 @@ pub(super) fn load_limit_reads_sent(spec: &PolicySpec, profile: &str) -> bool {
                 && profile_of(binding, side) == Some(profile)
                 && admission.load_limits.get(side).is_some_and(|limits| {
                     limits.iter().any(|limit| {
-                        limit.metrics.iter().any(|metric| {
-                            metric.name == AdmissionLoadLimit::UNCACHED_TOKENS
-                                || CostTerm::named(&metric.name).is_some_and(CostTerm::reads_sent)
-                        })
+                        limit
+                            .metrics
+                            .iter()
+                            .any(|metric| metric_reads_sent_tally(&metric.name))
                     })
                 })
         })
@@ -839,7 +949,7 @@ pub(super) fn check_admissions_alike(
                 one_plan.then_some(SECOND_ADMISSION)
             } else if held[first] != held[second] {
                 Some(OTHER_LABELS)
-            } else if admissions[name].scheduler.is_none()
+            } else if !reads_sent_tally(&admissions[name])
                 || keep_one_tally(earlier, later, profiles)
             {
                 None

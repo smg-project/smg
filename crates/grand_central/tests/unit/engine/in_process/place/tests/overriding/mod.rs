@@ -556,3 +556,163 @@ fn a_shadow_beside_a_canary_counts_every_request_the_canary_left() {
         "and one a request that named its profile"
     );
 }
+
+fn delay_load_limit_spec(generation: u64, delay_ms: Option<u32>) -> PolicySpec {
+    let delay = delay_ms
+        .map(|ms| format!(r#", "sent_report_delay_ms": {ms}"#))
+        .unwrap_or_default();
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": {generation},
+            "profiles": {{
+                "p1": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best"{delay} }},
+                "p2": {{ "filter": ["healthy"], "pick": "random" }}
+            }},
+            "admissions": {{
+                "adm": {{
+                    "share": 1.0,
+                    "load_limits": {{
+                        "single": [{{
+                            "metrics": [{{ "name": "sent.requests", "multiplier": 1.0 }}],
+                            "limit": 2.0
+                        }}]
+                    }},
+                    "scheduler": {{
+                        "mode": "enforce",
+                        "retry_after_s": {{ "min": 1, "max": 5 }},
+                        "queues": [{{ "size": 4, "timeout_ms": 100 }}]
+                    }}
+                }}
+            }},
+            "bindings": [{{
+                "match": {{ "model": "*" }},
+                "plan": "single",
+                "profile": "p1",
+                "admission": "adm",
+                "override": "allowed"
+            }}]
+        }}"#
+    );
+    serde_json::from_str(&text).expect("the spec parses")
+}
+
+fn delay_load_limit_catalog() -> StageRegistry {
+    StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts()
+}
+
+fn admission_used(engine: &InProcess) -> Vec<f64> {
+    let mut used = Vec::new();
+    engine.admission_load_limits(|row| used.push(row.used));
+    used
+}
+
+#[test]
+fn a_named_profile_is_kept_when_the_binding_profile_sets_sent_report_delay_ms_under_a_load_limit() {
+    use crate::tracking::lease::TransportClass;
+
+    let catalog = delay_load_limit_catalog();
+    let document = delay_load_limit_spec(1, Some(100));
+
+    let mut inspected =
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let named = inspected.take_named();
+    let names: Vec<&str> = named.iter().map(|entry| entry.name.as_ref()).collect();
+    assert_eq!(names, ["p1", "p2"]);
+    let p2_spec = named
+        .iter()
+        .find(|entry| entry.name.as_ref() == "p2")
+        .and_then(|entry| entry.spec.as_ref())
+        .expect("override p2 has its own variant spec");
+    assert!(
+        Arc::ptr_eq(
+            p2_spec.engine().admitted().expect("variant admission"),
+            inspected.engine().admitted().expect("base admission"),
+        ),
+        "override shares the base generation's admission"
+    );
+    let base_credits = &inspected.engine().sent_credits;
+    let variant_credits = &p2_spec.engine().sent_credits;
+    assert_eq!(variant_credits.len(), base_credits.len());
+    assert!(
+        variant_credits
+            .iter()
+            .zip(base_credits)
+            .all(|(variant, base)| Arc::ptr_eq(variant, base)),
+        "override shares the base generation's dispatch counters"
+    );
+
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+
+    let mut p1 = engine
+        .place_overriding(&req, b"p1")
+        .expect("base profile p1 places");
+    assert_eq!(p1.profile, "p1");
+    p1.sent(Side::Single);
+    assert_eq!(admission_used(engine), [1.0]);
+
+    let mut p2 = engine
+        .place_overriding(&req, b"p2")
+        .expect("valid override p2 places");
+    assert_eq!(p2.profile, "p2");
+    p2.sent(Side::Single);
+    assert_eq!(admission_used(engine), [2.0]);
+
+    assert_eq!(
+        engine.place_overriding(&req, b"nobody").err(),
+        Some(DECLINED)
+    );
+
+    p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p1);
+    p2.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(p2);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [0.0]);
+}
+
+#[test]
+fn a_named_profile_survives_hot_reload_raising_sent_report_delay_ms_under_a_load_limit() {
+    use crate::tracking::lease::TransportClass;
+
+    let catalog = delay_load_limit_catalog();
+    let gen1 = AppliedSpec::validate_in(&delay_load_limit_spec(1, None), &catalog, &[])
+        .expect("gen 1 validates");
+    let engine = hosted(InProcess::new(gen1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+
+    let mut first = engine
+        .place_overriding(&req, b"p2")
+        .expect("gen 1 override p2 places");
+    first.sent(Side::Single);
+    assert_eq!(admission_used(engine), [1.0]);
+
+    let gen2 = AppliedSpec::validate_in(&delay_load_limit_spec(2, Some(100)), &catalog, &[])
+        .expect("gen 2 validates");
+    engine.apply(gen2).expect("gen 2 applies");
+
+    let mut second = engine
+        .place_overriding(&req, b"p2")
+        .expect("gen 2 override p2 places after raising sent_report_delay_ms");
+    assert_eq!(second.profile, "p2");
+    second.sent(Side::Single);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [2.0]);
+
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(second);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [0.0]);
+}

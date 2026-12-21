@@ -338,15 +338,19 @@ mod tests {
                 let url = format!("{engine}@{rank}");
                 ids.push(f.new_slot(&url, None).await);
             }
-            for pair in ids.windows(2) {
-                assert!(
-                    pair[0] < pair[1],
-                    "expected ascending subscription ids by dp_rank, got {ids:?}"
-                );
-            }
+            // Rank zero's events stream is its own. The upper ranks share one
+            // stream of the engine's load records, started behind it.
+            assert!(
+                ids[0] < ids[1],
+                "expected rank zero's subscription first, got {ids:?}"
+            );
+            assert!(
+                ids[1..].iter().all(|id| *id == ids[1]),
+                "expected one subscription for the upper ranks, got {ids:?}"
+            );
         })
         .await
-        .expect("reconcile opens all 8 rank slots in dp_rank order");
+        .expect("reconcile opens rank zero's slot, then the upper ranks' one");
     }
 
     #[tokio::test]

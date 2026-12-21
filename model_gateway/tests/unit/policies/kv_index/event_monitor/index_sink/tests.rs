@@ -1,9 +1,18 @@
-use smg_grpc_client::common_proto::{KvBlock, KvBlocksStored, KvCacheEvent, KvSnapshotChunk};
-use smg_worker::kv_events::{batch_facts, batch_rank};
+use std::time::Duration;
 
-use super::*;
+use openai_protocol::worker::ConnectionMode;
+use smg_grpc_client::common_proto::{KvBlock, KvBlocksStored, KvCacheEvent, KvSnapshotChunk};
+use smg_worker::{
+    identity::basic::Worker,
+    kv_events::{batch_facts, batch_rank, KvEventCollector, SubscriptionKind},
+};
+
+use super::{super::IndexHost, *};
+use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
 mod connection_reset;
+mod memory_reclaim;
+mod stream_recovery;
 
 fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
     KvEventBatch {
@@ -29,14 +38,7 @@ fn opened(rank: Option<usize>) -> (Arc<KvIndex>, Arc<IndexSink>, OpenRow, RowId)
     let index = Arc::new(KvIndex::chain());
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
     let row = sink
-        .open(
-            Arc::clone(&index),
-            "m",
-            "grpc://w1:9000",
-            "grpc://w1:9000",
-            rank,
-            false,
-        )
+        .open(Arc::clone(&index), "m", "grpc://w1:9000", rank, None)
         .expect("the index interns the worker");
     let id = row.id;
     (index, sink, row, id)
@@ -78,14 +80,7 @@ fn a_removed_worker_leaves_no_cursor_and_starts_from_nothing_when_added_again() 
     assert_eq!(index.current_size(), 0);
 
     let again = sink
-        .open(
-            Arc::clone(&index),
-            "m",
-            "grpc://w1:9000",
-            "grpc://w1:9000",
-            None,
-            false,
-        )
+        .open(Arc::clone(&index), "m", "grpc://w1:9000", None, None)
         .expect("the index interns the worker again");
     let next = again.id;
     assert_ne!(next, id);
@@ -266,15 +261,11 @@ fn removing_a_degraded_row_resets_degraded_ranks_before_reopen() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let degraded_gauge = || {
-        handle
-            .render()
-            .lines()
-            .find(|line| {
-                line.starts_with("smg_kv_event_degraded_ranks{")
-                    && line.contains("worker=\"grpc://w1:9000\"")
-            })
-            .and_then(|line| line.rsplit(' ').next())
-            .and_then(|value| value.parse::<f64>().ok())
+        series_value(
+            &handle,
+            "smg_kv_event_degraded_ranks",
+            &["worker=\"grpc://w1:9000\""],
+        )
     };
 
     metrics::with_local_recorder(&recorder, || {
@@ -302,14 +293,7 @@ fn removing_a_degraded_row_resets_degraded_ranks_before_reopen() {
         // `init_kv_event_series`. Healthy sequential batches do not republish degraded_ranks.
         sink.removed(id);
         let reopened = sink
-            .open(
-                Arc::clone(&index),
-                "m",
-                "grpc://w1:9000",
-                "grpc://w1:9000",
-                None,
-                false,
-            )
+            .open(Arc::clone(&index), "m", "grpc://w1:9000", None, None)
             .expect("the index interns the worker again");
         assert_eq!(
             admit(&sink, reopened.id, &stored(1, 3_000, Some(0))),
@@ -335,10 +319,10 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
         let index = Arc::new(KvIndex::chain());
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
-        sink.prepare_engine(engine);
+        let pending = sink.prepare_engine(engine);
         assert!(!sink.enroll_member(engine, &urls[1], Some(1)));
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &urls[0], Some(0), true)
+            .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &urls[2], Some(2)));
@@ -443,9 +427,9 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
     let a1 = format!("{engine_a}@1");
     let index_a = Arc::new(KvIndex::chain());
     let sink_a = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    sink_a.prepare_engine(engine_a);
+    let pending_a = sink_a.prepare_engine(engine_a);
     let _row_a = sink_a
-        .open(Arc::clone(&index_a), "m", engine_a, &a1, Some(1), true)
+        .open(Arc::clone(&index_a), "m", &a1, Some(1), Some(pending_a))
         .expect("intern rank 1");
     assert_eq!(
         admit(&sink_a, _row_a.id, &stored(1, 1_000, None)),
@@ -467,9 +451,9 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
     let b1 = format!("{engine_b}@1");
     let index_b = Arc::new(KvIndex::chain());
     let sink_b = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-    sink_b.prepare_engine(engine_b);
+    let pending_b = sink_b.prepare_engine(engine_b);
     let _row_b = sink_b
-        .open(Arc::clone(&index_b), "m", engine_b, &b0, Some(0), true)
+        .open(Arc::clone(&index_b), "m", &b0, Some(0), Some(pending_b))
         .expect("intern rank 0");
     assert_eq!(
         admit(&sink_b, _row_b.id, &stored(1, 2_000, None)),
@@ -491,7 +475,7 @@ fn open_holds_row_state_before_publishing_open_so_concurrent_remove_member_canno
     let index = Arc::new(KvIndex::chain());
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
-    sink.prepare_engine(engine);
+    let pending = sink.prepare_engine(engine);
     assert!(!sink.enroll_member(engine, &rank1, Some(1)));
 
     let engine_guard = sink.engine_rows.lock();
@@ -499,7 +483,7 @@ fn open_holds_row_state_before_publishing_open_so_concurrent_remove_member_canno
         let sink = Arc::clone(&sink);
         let index = Arc::clone(&index);
         let rank0 = rank0.clone();
-        std::thread::spawn(move || sink.open(index, "m", engine, &rank0, Some(0), true))
+        std::thread::spawn(move || sink.open(index, "m", &rank0, Some(0), Some(pending)))
     };
 
     let row = loop {
@@ -560,9 +544,9 @@ fn an_unranked_restart_on_a_shared_row_routes_to_rank_zero_and_keeps_rank_ones_b
     let index = Arc::new(KvIndex::chain());
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
-    sink.prepare_engine(engine);
+    let pending = sink.prepare_engine(engine);
     let _row = sink
-        .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
+        .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
         .expect("intern rank 0");
     let id = _row.id;
     assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -628,9 +612,9 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
         let index = Arc::new(KvIndex::chain());
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
-        sink.prepare_engine(engine);
+        let pending = sink.prepare_engine(engine);
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
+            .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -705,9 +689,9 @@ fn an_unranked_gap_and_ranked_zero_recovery_leave_no_stuck_sibling_degraded_gaug
 
         let index = Arc::new(KvIndex::chain());
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-        sink.prepare_engine(engine);
+        let pending = sink.prepare_engine(engine);
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
+            .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -772,9 +756,9 @@ fn an_unranked_restart_does_not_charge_sibling_pending_gap_to_carrier() {
 
         let index = Arc::new(KvIndex::chain());
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-        sink.prepare_engine(engine);
+        let pending = sink.prepare_engine(engine);
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
+            .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -863,9 +847,9 @@ fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_
     let index = Arc::new(KvIndex::chain());
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
-    sink.prepare_engine(engine);
+    let pending = sink.prepare_engine(engine);
     let _row = sink
-        .open(Arc::clone(&index), "m", engine, &rank1, Some(1), true)
+        .open(Arc::clone(&index), "m", &rank1, Some(1), Some(pending))
         .expect("intern rank 1");
     assert_eq!(
         admit(&sink, _row.id, &stored(1, 1_000, None)),
@@ -895,9 +879,8 @@ fn a_shared_nonzero_carrier_ignores_unranked_batches_and_standalone_rows_do_not_
     let solo_engine = "grpc://solo-no-promote:9000";
     let solo1 = format!("{solo_engine}@1");
     let solo2 = format!("{solo_engine}@2");
-    sink.prepare_engine(solo_engine);
     let solo_row = sink
-        .open(Arc::clone(&index), "m", solo_engine, &solo1, Some(1), false)
+        .open(Arc::clone(&index), "m", &solo1, Some(1), None)
         .expect("intern standalone rank 1");
     assert!(!sink.enroll_member(solo_engine, &solo2, Some(2)));
     assert!(index.worker_id(&solo2).is_none());
@@ -927,9 +910,9 @@ fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_
         let index = Arc::new(KvIndex::chain());
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
-        sink.prepare_engine(engine);
+        let pending = sink.prepare_engine(engine);
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
+            .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
 
@@ -987,9 +970,9 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
         let index = Arc::new(KvIndex::chain());
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
-        sink.prepare_engine(engine);
+        let pending = sink.prepare_engine(engine);
         let _row = sink
-            .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
+            .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
             .expect("intern rank 0");
         let id = _row.id;
         assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -1042,9 +1025,9 @@ fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay(
     let index = Arc::new(KvIndex::chain());
     let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
 
-    sink.prepare_engine(engine);
+    let pending = sink.prepare_engine(engine);
     let row = sink
-        .open(Arc::clone(&index), "m", engine, &rank0, Some(0), true)
+        .open(Arc::clone(&index), "m", &rank0, Some(0), Some(pending))
         .expect("intern rank 0");
     let id = row.id;
     assert!(!sink.enroll_member(engine, &rank1, Some(1)));
@@ -1099,9 +1082,9 @@ fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor
 
         let index = Arc::new(KvIndex::chain());
         let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
-        sink.prepare_engine(engine);
+        let pending = sink.prepare_engine(engine);
         let row = sink
-            .open(Arc::clone(&index), "m", engine, &rank1, Some(1), true)
+            .open(Arc::clone(&index), "m", &rank1, Some(1), Some(pending))
             .expect("intern rank 1");
         let id = row.id;
         assert!(!sink.enroll_member(engine, &rank2, Some(2)));
@@ -1169,4 +1152,846 @@ fn unattached_rank_on_shared_row_skips_stale_duplicates_without_rewinding_cursor
             1
         );
     });
+}
+
+/// A stop or a drop that ends an add's task ahead of its first poll leaves no
+/// pending entry of the worker's engine, though no open is left to take it.
+#[tokio::test]
+async fn an_add_ended_ahead_of_its_open_leaves_no_pending_engine() {
+    let mut pending = Vec::new();
+    for stops in [true, false] {
+        let block_sizes = Arc::new(DashMap::new());
+        let host = Arc::new(IndexHost {
+            indexers: Arc::new(DashMap::new()),
+            sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+            block_sizes,
+            shared_engines: true,
+        });
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:2")
+                .connection_mode(ConnectionMode::Grpc)
+                .dp_config(0, 2)
+                .build(),
+        );
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        assert_eq!(host.sink.engine_rows.lock().len(), 1, "the add's enroll");
+        if stops {
+            collector.stop().await;
+            pending.push(host.sink.engine_rows.lock().len());
+        } else {
+            drop(collector);
+            let mut released = false;
+            for _ in 0..200 {
+                if Arc::strong_count(&host) == 1 {
+                    released = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                released,
+                "timed out waiting until the aborted task lets go of the host"
+            );
+            pending.push(host.sink.engine_rows.lock().len());
+        }
+        assert_eq!(
+            host.sink.next_row.load(Ordering::Relaxed),
+            0,
+            "the task ended ahead of any open"
+        );
+    }
+    assert_eq!(pending, [0, 0], "behind a stop, and behind a drop");
+}
+
+#[test]
+fn non_shared_enroll_leaves_engine_rows_empty_and_preserves_existing_engine_row() {
+    use smg_worker::kv_events::KvEventHost as _;
+
+    let block_sizes = Arc::new(DashMap::new());
+    let host = IndexHost {
+        indexers: Arc::new(DashMap::new()),
+        sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+        block_sizes,
+        shared_engines: false,
+    };
+    let engine = "grpc://non-shared-engine:9000";
+    let rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(engine)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(0, 2)
+            .build(),
+    );
+    let rank1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(engine)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(1, 2)
+            .build(),
+    );
+
+    let ticket = host.enroll(&rank0, "m");
+    assert_eq!(
+        host.sink.engine_rows.lock().len(),
+        0,
+        "non-shared enroll must not insert an EngineRow::Pending entry"
+    );
+    drop(ticket);
+    assert_eq!(host.sink.engine_rows.lock().len(), 0);
+
+    let shared_index = Arc::new(KvIndex::chain());
+    let pending = host.sink.prepare_engine(engine);
+    let shared_row = host
+        .sink
+        .open(
+            Arc::clone(&shared_index),
+            "m",
+            rank0.url(),
+            Some(0),
+            Some(pending),
+        )
+        .expect("intern rank 0");
+    let unopened = host.enroll(&rank1, "m");
+    drop(unopened);
+    assert!(
+        matches!(
+            host.sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Open(id)) if *id == shared_row.id
+        ),
+        "non-shared enroll/drop must not clobber an existing EngineRow::Open"
+    );
+    let opened = host.enroll(&rank1, "m");
+    let (feed, row_id) = host
+        .open(opened, &rank1, "m")
+        .expect("non-shared open succeeds");
+    assert!(
+        matches!(
+            host.sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Open(id)) if *id == shared_row.id
+        ),
+        "non-shared open must not clobber an existing EngineRow::Open"
+    );
+    assert_eq!(
+        admit(&host.sink, row_id, &stored(1, 1_000, Some(1))),
+        BatchOutcome::Applied
+    );
+    let model_index = host.indexers.get("m").map(|r| Arc::clone(&r)).unwrap();
+    let rank1_id = model_index.worker_id(rank1.url()).expect("rank 1 interned");
+    assert_eq!(model_index.worker_block_count(rank1_id), 1);
+    feed.removed(row_id);
+    assert_eq!(model_index.current_size(), 0);
+    assert!(matches!(
+        host.sink.engine_rows.lock().get(engine),
+        Some(EngineRow::Open(id)) if *id == shared_row.id
+    ));
+}
+
+#[test]
+fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_intact() {
+    use smg_worker::kv_events::KvEventHost as _;
+
+    let block_sizes = Arc::new(DashMap::new());
+    let host = IndexHost {
+        indexers: Arc::new(DashMap::new()),
+        sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+        block_sizes,
+        shared_engines: true,
+    };
+    let unranked: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://solo-shared-host:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let solo_ticket = host.enroll(&unranked, "solo");
+    assert_eq!(
+        host.sink.engine_rows.lock().len(),
+        0,
+        "unranked worker on a shared host needs no EngineRow::Pending"
+    );
+    let (solo_feed, solo_id) = host
+        .open(solo_ticket, &unranked, "solo")
+        .expect("unranked open succeeds");
+    solo_feed.removed(solo_id);
+
+    let engine = "grpc://stale-drop:9000";
+    let rank0: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(engine)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(0, 2)
+            .build(),
+    );
+    let rank1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(engine)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(1, 2)
+            .build(),
+    );
+
+    let stale_before_open = host.enroll(&rank0, "m");
+    let stale_after_open = host.enroll(&rank0, "m");
+    let current = host.enroll(&rank0, "m");
+    assert!(!host.enroll_member(engine, &rank1, "m"));
+
+    drop(stale_before_open);
+    assert_eq!(
+        host.sink.engine_rows.lock().len(),
+        1,
+        "dropping a stale ticket must not remove a newer enrollment's Pending entry"
+    );
+
+    let (feed, row_id) = host
+        .open(current, &rank0, "m")
+        .expect("open current shared row");
+    assert!(matches!(
+        host.sink.engine_rows.lock().get(engine),
+        Some(EngineRow::Open(id)) if *id == row_id
+    ));
+    drop(stale_after_open);
+    assert!(
+        matches!(
+            host.sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Open(id)) if *id == row_id
+        ),
+        "dropping a stale ticket after open must not remove EngineRow::Open"
+    );
+    let index = host.indexers.get("m").map(|r| Arc::clone(&r)).unwrap();
+    let id0 = index.worker_id(rank0.url()).expect("rank 0 interned");
+    let id1 = index.worker_id(rank1.url()).expect("rank 1 attached");
+    assert_eq!(
+        admit(&host.sink, row_id, &stored(1, 1_000, Some(0))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&host.sink, row_id, &stored(1, 2_000, Some(1))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(index.worker_block_count(id0), 1);
+    assert_eq!(index.worker_block_count(id1), 1);
+    host.remove_member(engine, rank1.url());
+    assert!(index.worker_id(rank1.url()).is_none());
+    assert!(host.enroll_member(engine, &rank1, "m"));
+    assert!(index.worker_id(rank1.url()).is_some());
+    feed.removed(row_id);
+    assert_eq!(host.sink.engine_rows.lock().len(), 0);
+    assert_eq!(index.current_size(), 0);
+}
+
+#[test]
+fn dropping_an_unopened_prepare_engine_leaves_no_pending_entry() {
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let engine = "grpc://prepare-drop:9000";
+    {
+        let _guard = sink.prepare_engine(engine);
+        assert!(!sink.enroll_member(engine, &format!("{engine}@1"), Some(1)));
+        assert_eq!(sink.engine_rows.lock().len(), 1);
+    }
+    assert_eq!(
+        sink.engine_rows.lock().len(),
+        0,
+        "dropping an unopened prepare_engine result must clear EngineRow::Pending"
+    );
+
+    let index = Arc::new(KvIndex::chain());
+    let pending = sink.prepare_engine(engine);
+    let _row = sink
+        .open(Arc::clone(&index), "m", engine, None, Some(pending))
+        .expect("unranked open clears its pending reservation");
+    assert_eq!(sink.engine_rows.lock().len(), 0);
+}
+
+#[test]
+fn stale_shared_open_does_not_steal_or_overwrite_newer_pending_enrollment() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let engine = "grpc://stale-open:9000";
+        let rank0 = format!("{engine}@0");
+        let rank1 = format!("{engine}@1");
+        let rank1_label = format!("worker=\"{rank1}\"");
+        let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+        let full_index = Arc::new(KvIndex::chain());
+        let mut filled = 0;
+        while full_index
+            .intern_worker(&format!("grpc://full:{filled}"))
+            .is_ok()
+        {
+            filled += 1;
+        }
+
+        let stale_err = sink.prepare_engine(engine);
+        let current_err = sink.prepare_engine(engine);
+        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+
+        assert!(sink
+            .open(
+                Arc::clone(&full_index),
+                "m",
+                &rank0,
+                Some(0),
+                Some(stale_err)
+            )
+            .is_err());
+        assert_eq!(
+            sink.engine_rows.lock().len(),
+            1,
+            "failed stale open must not take a newer enrollment's Pending entry"
+        );
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_subscription_failures_total",
+                &[&rank1_label, "reason=\"intern_failed\""],
+            ),
+            None,
+            "failed stale open must not charge intern_failed to the newer enrollment's member"
+        );
+
+        assert!(sink
+            .open(
+                Arc::clone(&full_index),
+                "m",
+                &rank0,
+                Some(0),
+                Some(current_err),
+            )
+            .is_err());
+        assert_eq!(sink.engine_rows.lock().len(), 0);
+        assert_eq!(
+            series_value(
+                &handle,
+                "smg_kv_event_subscription_failures_total",
+                &[&rank1_label, "reason=\"intern_failed\""],
+            ),
+            Some(1.0),
+            "matching failed open drops and counts its own queued member"
+        );
+
+        let index = Arc::new(KvIndex::chain());
+        let stale_ok = sink.prepare_engine(engine);
+        let stale_err_after_open = sink.prepare_engine(engine);
+        let stale_ok_after_open = sink.prepare_engine(engine);
+        let current_ok = sink.prepare_engine(engine);
+        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+
+        let stale_row = sink
+            .open(Arc::clone(&index), "m", &rank0, Some(0), Some(stale_ok))
+            .expect("stale row interns carrier");
+        assert!(
+            index.worker_id(&rank1).is_none(),
+            "stale open must not hijack queued members from a newer enrollment"
+        );
+        assert!(
+            matches!(
+                sink.engine_rows.lock().get(engine),
+                Some(EngineRow::Pending(..))
+            ),
+            "stale open must leave the newer Pending entry in place"
+        );
+
+        let current_row = sink
+            .open(Arc::clone(&index), "m", &rank0, Some(0), Some(current_ok))
+            .expect("current row interns carrier");
+        assert!(
+            index.worker_id(&rank1).is_some(),
+            "current open must attach its queued member"
+        );
+        assert!(matches!(
+            sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Open(id)) if *id == current_row.id
+        ));
+
+        assert!(sink
+            .open(
+                Arc::clone(&full_index),
+                "m",
+                &rank0,
+                Some(0),
+                Some(stale_err_after_open),
+            )
+            .is_err());
+        assert!(
+            matches!(
+                sink.engine_rows.lock().get(engine),
+                Some(EngineRow::Open(id)) if *id == current_row.id
+            ),
+            "failed stale open after current opened must not remove EngineRow::Open"
+        );
+
+        let stale_after_row = sink
+            .open(
+                Arc::clone(&index),
+                "m",
+                &rank0,
+                Some(0),
+                Some(stale_ok_after_open),
+            )
+            .expect("stale open after current opened returns standalone row");
+        assert!(
+            sink.row(stale_after_row.id)
+                .unwrap()
+                .state
+                .lock()
+                .targets
+                .is_none(),
+            "stale open after current opened falls back to standalone"
+        );
+        assert!(
+            matches!(
+                sink.engine_rows.lock().get(engine),
+                Some(EngineRow::Open(id)) if *id == current_row.id
+            ),
+            "successful stale open after current opened must not overwrite EngineRow::Open"
+        );
+
+        drop(stale_row);
+        drop(stale_after_row);
+        assert!(
+            matches!(
+                sink.engine_rows.lock().get(engine),
+                Some(EngineRow::Open(id)) if *id == current_row.id
+            ),
+            "dropping stale rows must not clear current row's EngineRow::Open"
+        );
+        drop(current_row);
+        assert_eq!(sink.engine_rows.lock().len(), 0);
+    });
+}
+
+#[test]
+fn re_preparing_a_pending_engine_carries_over_queued_members() {
+    let engine = "grpc://re-prepare:9000";
+    let rank0 = format!("{engine}@0");
+    let rank1 = format!("{engine}@1");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    let first = sink.prepare_engine(engine);
+    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    let second = sink.prepare_engine(engine);
+    drop(first);
+
+    let row = sink
+        .open(Arc::clone(&index), "m", &rank0, Some(0), Some(second))
+        .expect("open second reservation");
+    assert!(
+        index.worker_id(&rank1).is_some(),
+        "members queued before re-prepare must carry over to the new reservation"
+    );
+    drop(row);
+    assert_eq!(sink.engine_rows.lock().len(), 0);
+}
+
+#[test]
+fn preparing_over_an_open_row_warns_and_leaves_a_pending_reservation() {
+    use crate::observability::logging::test_support::every_line;
+
+    let logs = every_line();
+    let engine = "grpc://prepare-over-open:9000";
+    let rank0 = format!("{engine}@0");
+    let rank1 = format!("{engine}@1");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    let initial = sink.prepare_engine(engine);
+    let row = sink
+        .open(Arc::clone(&index), "m", &rank0, Some(0), Some(initial))
+        .expect("open initial shared row");
+
+    let replacement = sink.prepare_engine(engine);
+    assert!(
+        matches!(
+            sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Pending(..))
+        ),
+        "prepare_engine over an Open row must leave a Pending reservation"
+    );
+    assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+    assert!(
+        index.worker_id(&rank1).is_none(),
+        "member must queue on the new Pending reservation rather than attach to the displaced Open row"
+    );
+
+    drop(row);
+    assert!(
+        matches!(
+            sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Pending(..))
+        ),
+        "dropping the displaced row must not clear the newer Pending"
+    );
+
+    let replacement_index = Arc::new(KvIndex::chain());
+    let new_row = sink
+        .open(
+            Arc::clone(&replacement_index),
+            "m",
+            &rank0,
+            Some(0),
+            Some(replacement),
+        )
+        .expect("open replacement shared row");
+    assert!(
+        matches!(
+            sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Open(id)) if *id == new_row.id
+        ),
+        "replacement open must promote its Pending reservation to Open"
+    );
+    assert!(
+        replacement_index.worker_id(&rank1).is_some(),
+        "queued member must attach to the replacement row"
+    );
+
+    let unopened = sink.prepare_engine(engine);
+    drop(new_row);
+    assert!(
+        matches!(
+            sink.engine_rows.lock().get(engine),
+            Some(EngineRow::Pending(..))
+        ),
+        "dropping the displaced replacement row must not clear the unopened Pending"
+    );
+    drop(unopened);
+    assert_eq!(sink.engine_rows.lock().len(), 0);
+
+    logs.assert(|lines: &[&str]| {
+        if lines
+            .iter()
+            .any(|line| line.contains("WARN") && line.contains("Overwriting open engine row"))
+        {
+            Ok(())
+        } else {
+            Err("expected warning when prepare_engine overwrites an Open row".to_string())
+        }
+    });
+}
+
+#[test]
+fn superseded_shared_open_falls_back_to_standalone_row() {
+    use crate::observability::logging::test_support::every_line;
+
+    let logs = every_line();
+    let engine = "grpc://superseded-standalone:9000";
+    let rank1 = format!("{engine}@1");
+    let rank2 = format!("{engine}@2");
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    let stale = sink.prepare_engine(engine);
+    let current = sink.prepare_engine(engine);
+    assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+
+    let stale_row = sink
+        .open(Arc::clone(&index), "m", &rank1, Some(1), Some(stale))
+        .expect("stale open returns standalone row");
+    assert!(
+        sink.row(stale_row.id)
+            .unwrap()
+            .state
+            .lock()
+            .targets
+            .is_none(),
+        "superseded shared open must fall back to standalone admission"
+    );
+    assert_eq!(
+        admit(&sink, stale_row.id, &stored(1, 1_000, None)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        index.worker_block_count(index.worker_id(&rank1).unwrap()),
+        1,
+        "standalone fallback indexes unranked batches on a nonzero rank"
+    );
+    drop(current);
+    assert_eq!(sink.engine_rows.lock().len(), 0);
+    logs.assert(|lines: &[&str]| {
+        if lines.iter().any(|line| {
+            line.contains("WARN") && line.contains("Shared engine reservation superseded")
+        }) {
+            Ok(())
+        } else {
+            Err("expected warning when a superseded shared open falls back".to_string())
+        }
+    });
+}
+
+#[test]
+fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() {
+    let index = Arc::new(KvIndex::chain());
+    // Fill 1022 of 1024 worker IDs, leaving space for only carrier rank 0 + rank 1.
+    let mut fillers = Vec::new();
+    for i in 0..1022 {
+        let url = format!("grpc://filler-{i}:9000");
+        let id = index.intern_worker(&url).expect("within cap");
+        fillers.push((url, id));
+    }
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let engine = "grpc://cap-engine:9000";
+    let urls: Vec<_> = (0..5).map(|r| format!("{engine}@{r}")).collect();
+
+    let pending = sink.prepare_engine(engine);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(1)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[3], Some(3)),
+        MemberEnroll::Attached
+    );
+    let row = sink
+        .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(pending))
+        .expect("carrier takes slot 1023, rank 1 takes slot 1024");
+    assert!(index.worker_id(&urls[0]).is_some());
+    assert!(index.worker_id(&urls[1]).is_some());
+    assert!(index.worker_id(&urls[2]).is_none());
+    assert!(index.worker_id(&urls[3]).is_none());
+
+    assert_eq!(sink.remove_member_count(engine, &urls[2]), 0);
+    assert_eq!(
+        sink.take_refused_members(engine),
+        vec![urls[3].clone()],
+        "removing a refused member before draining clears only that URL"
+    );
+    assert!(sink.take_refused_members(engine).is_empty());
+
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[4], Some(4)),
+        MemberEnroll::Full,
+        "live join on full index returns Full"
+    );
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 2_000, Some(2))),
+        BatchOutcome::Applied
+    );
+    index.remove_worker(fillers[0].1, Default::default());
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Resync,
+        "retry succeeds with Resync after batches passed"
+    );
+    index.remove_worker(fillers[1].1, Default::default());
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[4], Some(4)),
+        MemberEnroll::Attached,
+        "retry succeeds with Attached when no batches passed"
+    );
+    assert_eq!(row.removed_count(row.id), 4);
+}
+
+#[test]
+fn enroll_member_checked_unavailable_and_refused_member_cleanups() {
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    assert_eq!(
+        sink.enroll_member_checked("grpc://missing:9000", "grpc://missing:9000@1", Some(1)),
+        MemberEnroll::Unavailable
+    );
+
+    let engine = "grpc://unavail-engine:9000";
+    let urls: Vec<_> = (0..4).map(|r| format!("{engine}@{r}")).collect();
+    let pending = sink.prepare_engine(engine);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], None),
+        MemberEnroll::Unavailable
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(usize::MAX)),
+        MemberEnroll::Unavailable
+    );
+
+    let index = Arc::new(KvIndex::chain());
+    let mut fillers = Vec::new();
+    for i in 0..1022 {
+        let id = index
+            .intern_worker(&format!("grpc://u-filler-{i}:9000"))
+            .expect("within cap");
+        fillers.push(id);
+    }
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(1)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[3], Some(3)),
+        MemberEnroll::Attached
+    );
+    let row = sink
+        .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(pending))
+        .expect("carrier and rank 1 fill index");
+
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Full
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], None),
+        MemberEnroll::Unavailable
+    );
+    assert_eq!(
+        sink.row(row.id)
+            .expect("open row")
+            .refused_members
+            .lock()
+            .as_slice(),
+        [urls[2].as_str(), urls[3].as_str()],
+        "Full and Unavailable must not clear pending refusals"
+    );
+
+    index.remove_worker(fillers[0], Default::default());
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.take_refused_members(engine),
+        vec![urls[3].clone()],
+        "successful re-enroll clears only the attached URL"
+    );
+    assert_eq!(row.removed_count(row.id), 3);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(1)),
+        MemberEnroll::Unavailable
+    );
+
+    let index_b = Arc::new(KvIndex::chain());
+    for i in 0..1023 {
+        index_b
+            .intern_worker(&format!("grpc://b-filler-{i}:9000"))
+            .expect("within cap");
+    }
+    let engine_b = "grpc://clear-engine:9000";
+    let b0 = format!("{engine_b}@0");
+    let b1 = format!("{engine_b}@1");
+    let pending_b = sink.prepare_engine(engine_b);
+    assert_eq!(
+        sink.enroll_member_checked(engine_b, &b1, Some(1)),
+        MemberEnroll::Attached
+    );
+    let row_b = sink
+        .open(Arc::clone(&index_b), "m", &b0, Some(0), Some(pending_b))
+        .expect("carrier takes final slot");
+    let raw_row_b = sink.row(row_b.id).expect("open row");
+
+    let saved_targets = raw_row_b.state.lock().targets.take();
+    assert_eq!(
+        sink.enroll_member_checked(engine_b, &b1, Some(1)),
+        MemberEnroll::Unavailable
+    );
+    assert_eq!(
+        raw_row_b.refused_members.lock().as_slice(),
+        [b1.as_str()],
+        "missing target map must not clear pending refusal"
+    );
+    raw_row_b.state.lock().targets = saved_targets;
+
+    assert_eq!(row_b.removed_count(row_b.id), 1);
+    assert!(
+        raw_row_b.refused_members.lock().is_empty(),
+        "removed_count clears undrained refusals"
+    );
+}
+
+#[test]
+fn remove_member_count_and_removed_count_report_exact_freed_ids() {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+
+    // Pending-only removal releases 0 IDs and drops the queued entry.
+    let pending_engine = "grpc://pending-count:9000";
+    let pending = sink.prepare_engine(pending_engine);
+    let p_url = format!("{pending_engine}@1");
+    assert_eq!(
+        sink.enroll_member_checked(pending_engine, &p_url, Some(1)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(sink.remove_member_count(pending_engine, &p_url), 0);
+    drop(pending);
+
+    // Shared row with 3 targets: remove_member_count returns 1 once, 0 on repeat, removed_count returns 2.
+    let engine = "grpc://shared-count:9000";
+    let urls: Vec<_> = (0..3).map(|r| format!("{engine}@{r}")).collect();
+    let res = sink.prepare_engine(engine);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[1], Some(1)),
+        MemberEnroll::Attached
+    );
+    assert_eq!(
+        sink.enroll_member_checked(engine, &urls[2], Some(2)),
+        MemberEnroll::Attached
+    );
+    let row = sink
+        .open(Arc::clone(&index), "m", &urls[0], Some(0), Some(res))
+        .expect("shared row opens");
+    assert_eq!(sink.remove_member_count(engine, &urls[1]), 1);
+    assert_eq!(sink.remove_member_count(engine, &urls[1]), 0);
+    assert_eq!(sink.remove_member_count(engine, "grpc://nobody:9000@9"), 0);
+    assert_eq!(row.removed_count(row.id), 2);
+    assert_eq!(row.removed_count(row.id), 0);
+
+    // Standalone row returns 1 on removed_count, 0 on repeat.
+    let solo = sink
+        .open(
+            Arc::clone(&index),
+            "m",
+            "grpc://solo-count:9000",
+            None,
+            None,
+        )
+        .expect("standalone row opens");
+    assert_eq!(solo.removed_count(solo.id), 1);
+    assert_eq!(solo.removed_count(solo.id), 0);
+}
+
+#[test]
+fn enroll_member_checked_validates_u16_dp_rank_bounds() {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let engine = "grpc://rank-bounds:9000";
+    let carrier_url = format!("{engine}@0");
+    let max_url = format!("{engine}@65535");
+    let over_url = format!("{engine}@65536");
+
+    let pending = sink.prepare_engine(engine);
+    assert_eq!(
+        sink.enroll_member_checked(engine, &over_url, Some(65_536)),
+        MemberEnroll::Unavailable
+    );
+    let row = sink
+        .open(
+            Arc::clone(&index),
+            "m",
+            &carrier_url,
+            Some(0),
+            Some(pending),
+        )
+        .expect("shared row opens");
+
+    assert_eq!(
+        sink.enroll_member_checked(engine, &over_url, Some(65_536)),
+        MemberEnroll::Unavailable
+    );
+    assert!(index.worker_id(&over_url).is_none());
+
+    assert_eq!(
+        sink.enroll_member_checked(engine, &max_url, Some(65_535)),
+        MemberEnroll::Attached
+    );
+    let max_id = index.worker_id(&max_url).expect("rank 65_535 interned");
+    assert_eq!(
+        admit(&sink, row.id, &stored(1, 2_000, Some(65_535))),
+        BatchOutcome::Applied
+    );
+    assert_eq!(applied(&sink, row.id, u16::MAX), Some(1));
+    assert_eq!(index.worker_block_count(max_id), 1);
+    assert_eq!(row.removed_count(row.id), 2);
 }

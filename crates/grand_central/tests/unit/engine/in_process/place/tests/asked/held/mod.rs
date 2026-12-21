@@ -22,6 +22,7 @@ mod own_counts;
 mod own_ticket;
 mod pauses;
 mod refusal_block;
+mod resized;
 mod room;
 mod waits;
 mod would_refuse;
@@ -278,6 +279,7 @@ async fn a_ticket_given_up_is_said_to_its_controller_once() {
 }
 
 /// On host timeout use the bound admission's retry range, or one second without an admission.
+/// The word to the controller is `Expired`: only this reason tells it that the wait ran out.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_past_its_longest_wait_is_refused_and_given_up() {
     for (own, hint) in [(true, HINT), (false, 1)] {
@@ -290,7 +292,7 @@ async fn a_ticket_past_its_longest_wait_is_refused_and_given_up() {
             retry_after_secs: hint,
         };
         assert_eq!(host.engine.turn(ticket).await, waited);
-        assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+        assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
     }
 }
 
@@ -315,7 +317,7 @@ async fn a_queue_under_another_number_waits_no_longer_than_the_first() {
     assert!(began.elapsed() < 2 * LEFT, "the first ticket's wait");
     assert_eq!(
         report(&mut peer).await,
-        given_up(TICKET + 1, Reason::Abandoned)
+        given_up(TICKET + 1, Reason::Expired)
     );
     assert_eq!(host.engine.turn(first).await, Turn::Now, "on file no more");
 }
@@ -527,6 +529,174 @@ async fn the_close_ends_a_controllers_ticket_and_gives_it_up() {
         report(&mut peer).await,
         given_up(TICKET + 2, Reason::Abandoned)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_follower_waker_in_asked_closed_does_not_strand_releases_wakes_or_minted_accounting(
+) {
+    use std::{
+        future::Future,
+        panic::{catch_unwind, AssertUnwindSafe},
+        pin::pin,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct CountedPanicWaker(Arc<AtomicUsize>);
+
+    impl Wake for CountedPanicWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => panic!("first follower waker"),
+                1 => panic!("second follower waker"),
+                _ => {}
+            }
+        }
+    }
+
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+    let t1 = held(&host, &mut peer, &request, queued(TICKET)).await;
+    let t2 = held(&host, &mut peer, &request, queued(TICKET + 1)).await;
+    let t3 = held(&host, &mut peer, &request, queued(TICKET + 2)).await;
+    let own = own_ticket(&host, &mut peer, &request).await;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(CountedPanicWaker(Arc::clone(&calls))));
+    let mut cx = Context::from_waker(&waker);
+    let mut f1 = pin!(host.engine.turn(t1));
+    let mut f2 = pin!(host.engine.turn(t2));
+    let mut f3 = pin!(host.engine.turn(t3));
+    let mut f4 = pin!(host.engine.turn(own));
+    assert!(f1.as_mut().poll(&mut cx).is_pending());
+    assert!(f2.as_mut().poll(&mut cx).is_pending());
+    assert!(f3.as_mut().poll(&mut cx).is_pending());
+    assert!(f4.as_mut().poll(&mut cx).is_pending());
+
+    let err = catch_unwind(AssertUnwindSafe(|| host.engine.close_admission()))
+        .expect_err("first waker panic must resume");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"first follower waker"));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        4,
+        "every closed waiter must be notified without stranding or aborting"
+    );
+
+    let said = [
+        report(&mut peer).await,
+        report(&mut peer).await,
+        report(&mut peer).await,
+    ];
+    for id in [TICKET, TICKET + 1, TICKET + 2] {
+        let gone = given_up(id, Reason::Abandoned);
+        assert!(
+            said.contains(&gone),
+            "ticket {id} must be released: {said:?}"
+        );
+    }
+
+    let mut page = String::new();
+    host.engine.render_series(&mut page);
+    assert!(
+        page.contains(
+            r#"smg_policy_admission_tickets_total{admission="batch",band="0",end="closed"} 1"#
+        ),
+        "minted ticket accounting must complete before notifying waiters: {page}"
+    );
+    for fut in [
+        f1.as_mut().poll(&mut cx),
+        f2.as_mut().poll(&mut cx),
+        f3.as_mut().poll(&mut cx),
+        f4.as_mut().poll(&mut cx),
+    ] {
+        assert!(matches!(fut, Poll::Ready(Turn::Closed { .. })));
+    }
+}
+
+#[tokio::test]
+async fn asked_closed_synchronous_waker_reenters_asked_file_without_deadlocking() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+        task::{Context, Poll, Wake, Waker},
+        thread,
+    };
+
+    use tokio::runtime::Handle;
+
+    struct ReenterAsked {
+        engine: &'static InProcess,
+        other: Ticket,
+        woke: AtomicBool,
+    }
+
+    impl Wake for ReenterAsked {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            self.engine.give_up(self.other, ReleaseReason::ClientGone);
+        }
+    }
+
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(true), 2, &peer);
+    let request = host.request();
+    let t1 = held(&host, &mut peer, &request, queued(TICKET)).await;
+    let t2 = held(&host, &mut peer, &request, queued(TICKET + 1)).await;
+
+    let engine = host.engine;
+    let rt = Handle::current();
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let _enter = rt.enter();
+        let reenter = Arc::new(ReenterAsked {
+            engine,
+            other: t2,
+            woke: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&reenter));
+        let mut cx = Context::from_waker(&waker);
+        let mut f1 = pin!(engine.turn(t1));
+        assert!(f1.as_mut().poll(&mut cx).is_pending());
+
+        engine.close_admission();
+        assert!(
+            reenter.woke.load(Ordering::SeqCst),
+            "asked_closed waker ran"
+        );
+        assert!(matches!(
+            f1.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Closed { .. })
+        ));
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2)).expect(
+        "asked_closed must not deadlock when a synchronous waker re-enters AskedTickets::file",
+    );
+    worker.join().expect("worker thread exits cleanly");
+
+    let said = [report(&mut peer).await, report(&mut peer).await];
+    for id in [TICKET, TICKET + 1] {
+        let gone = given_up(id, Reason::Abandoned);
+        assert!(said.contains(&gone), "{id}: {said:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

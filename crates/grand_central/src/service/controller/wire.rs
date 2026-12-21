@@ -265,6 +265,13 @@ impl Checked {
         spec.block_hashes_read(self.hash_kind, self.facts.block_size)
     }
 
+    pub(crate) const fn token_block_size(&self) -> u32 {
+        match self.hash_kind {
+            HashKind::Token => self.facts.block_size,
+            HashKind::Text => 0,
+        }
+    }
+
     /// Invariants: a token frame's first page is its partition's seed, and a text frame's is that
     /// seed with every bit turned, so text and token entries share no head in one tree.
     #[inline(always)]
@@ -377,7 +384,7 @@ impl Checked {
             decode_ring_positions: None,
             // A host older than the field states nothing: its frame reads false.
             session_key_from_rid: facts.session_key_from_rid,
-            held_blocks: 0,
+            held_tokens: 0,
             decode_kv: None,
         }
     }

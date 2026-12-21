@@ -515,6 +515,7 @@ struct RankAccounting {
     kv_pinned_by_transfer: bool,
     idle: Idle,
     last_idle_report: Option<(Instant, bool)>,
+    idle_until: Option<std::time::Instant>,
 }
 
 impl RankAccounting {
@@ -524,6 +525,10 @@ impl RankAccounting {
     }
 
     fn reserve(&mut self, request_id: &str, retention: KvRetention) -> u64 {
+        if self.idle == Idle::Confirmed && self.inflight.is_empty() {
+            self.idle_until
+                .get_or_insert_with(|| Instant::now().into_std());
+        }
         let seq = self.next_seq();
         self.inflight.insert(
             request_id.to_string(),
@@ -769,6 +774,7 @@ impl RankAccounting {
         }
         if self.inflight.is_empty() {
             self.idle = Idle::Confirmed;
+            self.idle_until = None;
             true
         } else {
             self.idle = Idle::AwaitingReservation;
@@ -836,6 +842,26 @@ enum InputAck {
 struct ReceivedLoad {
     load: EngineLoad,
     received_at: std::time::Instant,
+}
+
+/// How [`Client::engine_load_sample`] ages a confirmed-idle rank's cached snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleAging {
+    /// For a wire with no idle heartbeat: a confirmed-idle rank with nothing in flight reads zero
+    /// age, and a rank leaving idle ages from when idle ended until its next load batch.
+    ZeroWhileIdle,
+    /// For a wire with an idle heartbeat: age from the last batch plus the stats cache window.
+    FromLastBatch,
+}
+
+/// Reported load for one rank with its receipt time, sample age, and measurement instant.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct EngineLoadSample {
+    pub load: EngineLoad,
+    pub received_at: std::time::Instant,
+    pub age: Duration,
+    pub measured_at: Instant,
 }
 
 struct InputFrame {
@@ -1215,6 +1241,8 @@ impl<P: EngineProtocol> ClientInner<P> {
         if rank.inflight.is_empty() {
             if progress.is_none() && rank.idle == Idle::AwaitingReservation {
                 rank.confirm_idle();
+            } else if progress.is_none() && rank.idle == Idle::Confirmed {
+                rank.idle_until = None;
             }
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
                 zero_queue_counts(load);
@@ -2020,6 +2048,34 @@ impl<P: EngineProtocol> Client<P> {
         Some((load, received_at))
     }
 
+    /// Latest reported load, receipt time, sample age, and measurement instant (`None` if cold).
+    pub fn engine_load_sample(&self, index: u32, aging: IdleAging) -> Option<EngineLoadSample> {
+        let routing = self.inner.routing.lock();
+        let mut received = *routing.load.get(&index)?;
+        let measured_at = Instant::now();
+        let now = measured_at.into_std();
+        let rank = routing.ranks.get(&index);
+        let idle = rank.is_some_and(|r| r.idle == Idle::Confirmed);
+        if idle {
+            received.load.active_kv_usage = Some(0.0);
+        }
+        let zero_while_idle = aging == IdleAging::ZeroWhileIdle;
+        let age = if zero_while_idle && idle && rank.is_some_and(|r| r.inflight.is_empty()) {
+            Duration::ZERO
+        } else if let Some(since) = rank.filter(|_| zero_while_idle).and_then(|r| r.idle_until) {
+            now.saturating_duration_since(since.max(received.received_at))
+        } else {
+            now.saturating_duration_since(received.received_at)
+                .saturating_add(P::load_stats_cache_window())
+        };
+        Some(EngineLoadSample {
+            load: received.load,
+            received_at: received.received_at,
+            age,
+            measured_at,
+        })
+    }
+
     /// The KV-transfer samples each rank reported since the last call, sorted by engine index, with
     /// no entry for a rank that reported none.
     pub fn take_kv_transfer(&self) -> Vec<(u32, KvTransferStats)> {
@@ -2587,6 +2643,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 let mut routing = inner.routing.lock();
                 if let Some(load) = batch.load {
                     if let Some(rank) = routing.ranks.get_mut(&batch.engine_index) {
+                        rank.idle_until = None;
                         if load.num_running > 0 || load.num_waiting > 0 {
                             rank.idle = Idle::Unknown;
                             rank.last_idle_report = None;
@@ -2959,6 +3016,11 @@ impl<P: EngineProtocol> RequestStream<P> {
     /// [`EngineId::engine_index`]); `None` for an engine whose identity names no index.
     pub fn engine_index(&self) -> Option<u32> {
         self.engine_id.engine_index()
+    }
+
+    /// The ZMQ identity of the engine serving this request.
+    pub fn engine_id(&self) -> &EngineId {
+        &self.engine_id
     }
 }
 

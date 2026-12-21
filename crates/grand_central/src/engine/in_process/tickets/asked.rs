@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 
-use super::{unanswered, Terms, Wait, Waiter, CLOSED, UNANSWERED};
+use super::{unanswered, Terms, Wait, Waiter, Wakes, UNANSWERED};
 use crate::{
     engine::{
         decision::{Queue, ShedReason, ADMISSION, ADMISSION_CLOSED},
@@ -438,10 +438,12 @@ impl InProcess {
         let held = self.tickets.asked.file.lock().leave(id);
         let follows_own = held.as_ref().is_some_and(|held| held.follows_own);
         if let Some(held) = held {
-            let_go(&held.link, id);
             let closed = matches!(held.waiter.read(), Some(Wait::Closed { .. }));
             if let Some(reason) = said.filter(|_| !closed && wired(id)) {
-                held.link.queue_frame(wire::ticket_released(id, reason));
+                held.link
+                    .lets_go_with(id, wire::ticket_released(id, reason));
+            } else {
+                let_go(&held.link, id);
             }
             if let Some(mine) = &held.own {
                 let at = if end == TicketEnd::Waited {
@@ -515,10 +517,10 @@ impl InProcess {
     /// ended as `ended`. `None` for a ticket of the engine's own file. At its turn the ticket stays
     /// on file: the ask that follows states it, and that ask's answer ends it. A wait that ended by
     /// the clock ahead of the ticket's longest one ended for an ask ([`Self::asked_kept`]): it
-    /// reads as a turn, and its waiter is told so. Where its longest wait passes, or the wait is
-    /// dropped (the wait's guard), it is given up by name. The close gave it up already: it leaves
-    /// the file where its host reads that end. A ticket the file minted itself waits by the same
-    /// rule, and no word of it is said to a controller.
+    /// reads as a turn, and its waiter is told so. Where its longest wait passes it is given up as
+    /// expired (counted `waited`); where dropped, as abandoned. The close gave it up already: it
+    /// leaves the file where its host reads that end. A ticket the file minted itself waits by the
+    /// same rule, and no word of it is said to a controller.
     pub(super) fn asked_turned(&self, id: u64, waiter: &Waiter, ended: Wait) -> Option<Turn> {
         if !asked(id) {
             return None;
@@ -541,7 +543,7 @@ impl InProcess {
                     return Some(Turn::Now);
                 }
                 // One the file minted itself is counted as `waited` here.
-                self.asked_ended_as(id, Some(ReleaseReason::Abandoned), TicketEnd::Waited);
+                self.asked_ended_as(id, Some(ReleaseReason::Expired), TicketEnd::Waited);
                 Turn::Waited {
                     retry_after_secs: waiter.hint(),
                 }
@@ -554,7 +556,7 @@ impl InProcess {
     pub(super) fn asked_closed(&self) -> usize {
         let now = Instant::now();
         let mut minted = Vec::new();
-        let closed: Vec<(u64, Arc<Waiter>, Link)> = {
+        let closed: Vec<(u64, Link, Arc<Waiter>)> = {
             let mut file = self.tickets.asked.file.lock();
             file.closed = true;
             let File { held, own, .. } = &mut *file;
@@ -563,18 +565,21 @@ impl InProcess {
                 minted.extend(ticket.own.take());
             }
             let waits = |(id, held): (&u64, &Held)| {
-                let waiting = held.waiter.read().is_none();
-                waiting.then(|| (*id, Arc::clone(&held.waiter), held.link.clone()))
+                held.waiter
+                    .mark_closed()
+                    .then(|| (*id, held.link.clone(), Arc::clone(&held.waiter)))
             };
             held.iter().filter_map(waits).collect()
         };
         let count = closed.len();
-        for (id, waiter, link) in closed {
-            let_go(&link, id);
-            waiter.end(CLOSED | u32::from(waiter.hint()) << 8);
+        let mut wakes = Wakes::default();
+        for (id, link, waiter) in closed {
             if wired(id) {
-                link.queue_frame(wire::ticket_released(id, ReleaseReason::Abandoned));
+                link.lets_go_with(id, wire::ticket_released(id, ReleaseReason::Abandoned));
+            } else {
+                let_go(&link, id);
             }
+            wakes.push_waiter(waiter);
         }
         if !minted.is_empty() {
             let document = self.in_force();
@@ -582,6 +587,7 @@ impl InProcess {
                 ended(document.spec.engine(), mine, TicketEnd::Closed, now);
             }
         }
+        drop(wakes);
         count
     }
 

@@ -552,6 +552,11 @@ message ControllerFrame {
     // Welcome chose protocol 3 or later, by a controller that issues
     // tickets.
     Turns turns = 7;
+    // Each model's block size of record, told again where one moved behind
+    // the session's Welcome. Told only on a session whose Hello says that
+    // its gateway reads its counts (Hello.reads_counts): such a gateway
+    // reads its frames.
+    HashingPush hashing = 9;
   }
   // How many gateways are present at the leading controller, the reader
   // among them: each from its Welcome until its grace period ends with no
@@ -693,6 +698,19 @@ message ModelHashing {
   HashKind kind = 3;
   // How the namespace seed is derived (salt, adapter, extra key order).
   string seed_rule = 4;
+}
+
+// What Welcome.hashing lists, told again whole (ControllerFrame.hashing).
+// The leading controller tells it where a model's block size of record
+// was learned, corrected or dropped behind the session's Welcome, within a
+// tenth of the grace period, one frame for all that moved meanwhile. The
+// list takes the place of the one its reader held: a model it omits is
+// told no size from there on, and an empty list tells none at all. Like a
+// Welcome's, the list is cut where its frame would pass the transport's
+// limit of 4 MiB a message. A reader that knows no such member reads the
+// known envelope fields (term, gateways) and ignores the member.
+message HashingPush {
+  repeated ModelHashing models = 1;
 }
 
 // An empty address means fenced, no leader known: re-resolve through Leader.

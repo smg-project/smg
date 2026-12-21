@@ -284,6 +284,27 @@ impl Shared {
         Metrics::observing(self.mismatches.clone(), self.restores.clone())
     }
 
+    fn spec_only_checker(
+        &self,
+        received: &[u8],
+        replica_flags: Vec<u8>,
+    ) -> impl Fn() -> bool + Send + 'static {
+        let received = received.to_vec();
+        let generations = Arc::clone(&self.generations);
+        let breaker = self.objects.breaker_settings();
+        move || {
+            let matches = |state| settings_digest(state, &breaker, &replica_flags) == received;
+            if matches(SpecState::Unapplied) || matches(SpecState::Running(None)) {
+                return true;
+            }
+            generations
+                .known_digests()
+                .into_iter()
+                .rev()
+                .any(|digest| matches(SpecState::Running(Some(digest))))
+        }
+    }
+
     pub(super) fn compare_gateway(&self, hello: &proto::Hello) -> (u64, Option<Mismatch>) {
         let (generation, spec) = self.generations.standing();
         let breaker = self.objects.breaker_settings();
@@ -300,6 +321,7 @@ impl Shared {
             &hello.gateway_id,
             &hello.settings_digest,
             &digest,
+            || self.spec_only_checker(&hello.settings_digest, Vec::new()),
         );
         (generation, mismatch)
     }
@@ -318,6 +340,7 @@ impl Shared {
             &hello.replica_id,
             &hello.settings_digest,
             &self.replica_digest(hello.last_applied_seq),
+            || self.spec_only_checker(&hello.settings_digest, self.replica_flags.clone()),
         )
     }
 
@@ -614,7 +637,8 @@ impl LeaseHand {
     /// Gives up `ticket`, which an answer to the hand's gateway minted
     /// and which did not leave ([`lifecycle::ticket_given_up`]).
     pub(crate) fn unheard(&self, ticket: u64) {
-        lifecycle::ticket_given_up(&self.store, self.hand.gateway(), ticket);
+        let abandoned = ReleaseReason::Abandoned;
+        lifecycle::ticket_given_up(&self.store, self.hand.gateway(), ticket, abandoned);
     }
 
     /// Asked ahead of the restore's first step, until it answers a step that was not whole.
@@ -866,6 +890,15 @@ impl Service {
                 Routes::new(ByCall {
                     decide: InterceptedService::new(decide, told),
                     rest: InterceptedService::new(rest, told),
+                })
+            }
+            Layer::Mtls => {
+                let verified = |request: Request<()>| -> Result<Request<()>, Status> {
+                    Ok(principal::mtls(request))
+                };
+                Routes::new(ByCall {
+                    decide: InterceptedService::new(decide, verified),
+                    rest: InterceptedService::new(rest, verified),
                 })
             }
         }

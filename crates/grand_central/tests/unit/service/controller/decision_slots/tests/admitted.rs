@@ -12,7 +12,6 @@ pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> Applied
         r#"{{
               "apiVersion": "smg.policy/v1",
               "generation": 1,
-              "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
                 "load_limits": {{ "{role}": [{load_limit}] }},
@@ -148,7 +147,6 @@ fn limiting_pairs() -> AppliedSpec {
     let document = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
-          "view": { "max_report_age_ms": 60000 },
           "profiles": { "p": { "pick": "random" } },
           "admissions": { "batch": {
             "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]

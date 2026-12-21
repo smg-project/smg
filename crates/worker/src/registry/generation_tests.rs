@@ -1777,3 +1777,338 @@ fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
     assert_eq!(c2.aliases, expected);
     assert_eq!(collections() - start, 1, "one, at registration");
 }
+
+#[test]
+fn external_readiness_generation_tracks_external_readiness_edges_only() {
+    let all_scope = ExternalReadinessScope::new(None, None, false, |_| true, true);
+    let realtime_scope = ExternalReadinessScope::new(
+        Some(WorkerType::Regular),
+        Some(ConnectionMode::Http),
+        true,
+        |_| true,
+        true,
+    );
+    let anthropic_scope = ExternalReadinessScope::new(
+        None,
+        None,
+        false,
+        |p| matches!(p, Some(ProviderType::Anthropic)),
+        false,
+    );
+    let make_external = || -> Arc<dyn Worker> {
+        Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("declared-model"))
+                .health_config(crate::worker::HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let local_id = registry
+        .register(ready_worker("http://127.0.0.1:19101", "local-model"))
+        .expect("register local");
+    let external = make_external();
+    let external_id = registry
+        .register(Arc::clone(&external))
+        .expect("register external");
+
+    let g0 = registry.external_readiness_generation(all_scope);
+    assert_eq!(g0, Some(0));
+
+    registry.transition_status(&local_id, WorkerStatus::NotReady);
+    registry.transition_status(&local_id, WorkerStatus::Ready);
+    assert_eq!(registry.external_readiness_generation(all_scope), g0);
+
+    assert!(registry.refresh_models(&external, vec![ModelCard::new("listed-model")]));
+    assert_eq!(registry.external_readiness_generation(all_scope), g0);
+
+    registry.transition_status(&external_id, WorkerStatus::NotReady);
+    let g1 = registry.external_readiness_generation(all_scope);
+    assert!(g1 > g0);
+    assert_eq!(
+        registry.external_readiness_generation(realtime_scope),
+        Some(0)
+    );
+    assert_eq!(
+        registry.external_readiness_generation(anthropic_scope),
+        Some(0)
+    );
+
+    registry.transition_status(&external_id, WorkerStatus::Failed);
+    assert_eq!(registry.external_readiness_generation(all_scope), g1);
+
+    registry.transition_status(&external_id, WorkerStatus::Ready);
+    let g2 = registry.external_readiness_generation(all_scope);
+    assert!(g2 > g1);
+
+    registry.register_or_replace_starting_anew(make_external(), false);
+    let g3 = registry.external_readiness_generation(all_scope);
+    assert!(g3 > g2);
+    let rev = registry.get(&external_id).expect("present").revision();
+    assert!(registry.replace_claiming_local(&external_id, make_external(), rev));
+    let g4 = registry.external_readiness_generation(all_scope);
+    assert!(g4 > g3);
+
+    registry.remove(&external_id).expect("remove external");
+    assert!(registry.external_readiness_generation(all_scope) > g4);
+}
+
+#[test]
+fn cross_runtime_replacement_demoting_external_worker_bumps_token_before_publish() {
+    use std::time::Duration;
+
+    let ext_scope = ExternalReadinessScope::new(
+        Some(WorkerType::Regular),
+        Some(ConnectionMode::Http),
+        true,
+        |_| true,
+        true,
+    );
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    let old: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .label("realtime", "true")
+            .model(ModelCard::new("declared-model"))
+            .health_config(crate::worker::HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    registry.register(Arc::clone(&old)).expect("register old");
+    let before = registry.global_generation();
+    let g0 = registry.external_readiness_generation(ext_scope);
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+
+    let reg = Arc::clone(&registry);
+    let handle = std::thread::spawn(move || {
+        let local: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new("local-model"))
+                .build(),
+        );
+        reg.register_or_replace_starting_anew(local, false);
+    });
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused before publish");
+    assert!(Arc::ptr_eq(
+        before.members(),
+        registry.global_generation().members()
+    ));
+    assert!(!old.is_healthy());
+    assert!(registry.external_readiness_generation(ext_scope) > g0);
+
+    resume_tx.send(()).expect("resume replacement");
+    handle.join().expect("replacement thread finished");
+}
+
+#[test]
+fn cross_runtime_replacement_promoting_local_worker_keeps_external_token() {
+    use crate::{test_support::BasicWorkerBuilder, worker::HealthCheckConfig};
+
+    let ext_scope = ExternalReadinessScope::new(
+        Some(WorkerType::Regular),
+        Some(ConnectionMode::Http),
+        true,
+        |_| true,
+        true,
+    );
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .label("realtime", "true")
+            .model(ModelCard::new("declared-model"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let id = registry.register(old).expect("register old");
+    registry.transition_status(&id, WorkerStatus::Failed);
+    let g_before = registry
+        .external_readiness_generation(ext_scope)
+        .expect("settled readiness token");
+
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("local-model"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    registry.register_or_replace_clearing_drain(local);
+
+    let current = registry.get(&id).expect("replaced worker");
+    assert_eq!(current.metadata().spec.runtime_type, RuntimeType::Sglang);
+    assert!(current.is_healthy());
+    assert_eq!(
+        registry.external_readiness_generation(ext_scope),
+        Some(g_before)
+    );
+}
+
+#[test]
+fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flight() {
+    use std::time::Duration;
+
+    use crate::identity::basic::BasicWorker;
+
+    #[derive(Debug)]
+    struct PausedStatusWorker {
+        inner: BasicWorker,
+        entered: mpsc::Sender<()>,
+        release: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl Worker for PausedStatusWorker {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            let _ = self.entered.send(());
+            if let Some(rx) = self.release.lock().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("release paused status write");
+            }
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let make = |url: &str| {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let inner = crate::test_support::BasicWorkerBuilder::new(url)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("m"))
+            .health_config(crate::worker::HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        let worker: Arc<dyn Worker> = Arc::new(PausedStatusWorker {
+            inner,
+            entered: entered_tx,
+            release: parking_lot::Mutex::new(Some(release_rx)),
+        });
+        (worker, entered_rx, release_tx)
+    };
+
+    let scope = ExternalReadinessScope::new(None, None, false, |_| true, true);
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    let (w1, entered1, release1) = make("https://ext-1.example.com");
+    let (w2, entered2, release2) = make("https://ext-2.example.com");
+    let id1 = registry.register(w1).expect("register w1");
+    let id2 = registry.register(w2).expect("register w2");
+    let g0 = registry.external_readiness_generation(scope);
+    assert_eq!(g0, Some(0));
+
+    let t1 = {
+        let registry = Arc::clone(&registry);
+        std::thread::spawn(move || registry.transition_status(&id1, WorkerStatus::NotReady))
+    };
+    let t2 = {
+        let registry = Arc::clone(&registry);
+        std::thread::spawn(move || registry.transition_status(&id2, WorkerStatus::NotReady))
+    };
+
+    entered1
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer 1 entered set_status");
+    entered2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer 2 entered set_status");
+    assert_eq!(registry.external_readiness_generation(scope), None);
+
+    release1.send(()).expect("release writer 1");
+    t1.join().expect("writer 1 finished");
+    assert_eq!(registry.external_readiness_generation(scope), None);
+
+    release2.send(()).expect("release writer 2");
+    t2.join().expect("writer 2 finished");
+    let g_after = registry.external_readiness_generation(scope);
+    assert!(g_after > g0);
+}

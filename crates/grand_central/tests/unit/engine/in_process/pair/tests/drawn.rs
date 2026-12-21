@@ -1035,6 +1035,105 @@ fn a_drawn_decode_pair_prices_active_kv_before_and_after_conversion() {
 }
 
 #[test]
+fn pinned_dp_decode_ranks_price_active_kv_in_grand_central() {
+    let prefills: Arc<[Arc<dyn Worker>]> = [worker(
+        "grpc://prefill-0:9000".to_owned(),
+        WorkerType::Prefill,
+    )]
+    .into_iter()
+    .collect();
+    let pinned_decodes = || -> Vec<Arc<dyn Worker>> {
+        (0..4)
+            .map(|rank| -> Arc<dyn Worker> {
+                Arc::new(
+                    <BasicWorkerBuilder>::new("grpc://decode:9000")
+                        .worker_type(WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .health_config(no_health_check())
+                        .dp_config(rank, 4)
+                        .build(),
+                )
+            })
+            .collect()
+    };
+    let rank_load = |rank: usize, verified: bool| {
+        let mut load = one_rank_load(0, if rank == 0 { 0.65 } else { 0.03 }, 0.0);
+        load.loads[0].dp_rank = rank as i32;
+        load.loads[0].num_running_reqs = if rank == 0 { 3 } else { 8 };
+        load.loads[0].max_total_num_tokens = 128_000;
+        load.loads[0].active_token_usage = Some(if rank == 0 { 0.65 } else { 0.03 });
+        load.dp_rank_count_unverified = rank == 0 && !verified;
+        load
+    };
+
+    for verified in [false, true] {
+        let host = Host::over(
+            (presets("least_load", "least_load"), Arc::default()),
+            Arc::clone(&prefills),
+            pinned_decodes().into(),
+        );
+        let classes = every(1, 4);
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            host.decodes
+                .iter()
+                .enumerate()
+                .map(|(rank, worker)| (worker.url().to_owned(), rank_load(rank, verified)))
+                .collect(),
+            |url| host.decodes.iter().find(|w| w.url() == url).cloned(),
+        );
+        assert_eq!(loads.all_decodes_measured(), verified);
+        let asks = host.asks_by(&classes, (7, false), Some(loads));
+        assert_eq!(
+            host.first(&asks).1 != 0,
+            verified,
+            "verified={verified} must control active-KV steering away from rank 0"
+        );
+    }
+
+    // Mixing a grouped DP decode peer disables active KV across the comparison.
+    let mut grouped_spec = WorkerSpec::new("grpc://grouped-decode:9000");
+    grouped_spec.worker_type = WorkerType::Decode;
+    grouped_spec.connection_mode = ConnectionMode::Grpc;
+    grouped_spec.dp_size = Some(4);
+    let grouped: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::from_spec(grouped_spec)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let mut mixed_decodes = pinned_decodes();
+    mixed_decodes.push(Arc::clone(&grouped));
+    let mixed_host = Host::over(
+        (presets("least_load", "least_load"), Arc::default()),
+        prefills,
+        mixed_decodes.into(),
+    );
+    let mut grouped_load = rank_load(1, true);
+    grouped_load.dp_rank_count = 4;
+    for extra in 2..=4 {
+        let mut row = grouped_load.loads[0].clone();
+        row.dp_rank = extra;
+        grouped_load.loads.push(row);
+    }
+    let mut entries: Vec<_> = mixed_host.decodes[..4]
+        .iter()
+        .enumerate()
+        .map(|(rank, worker)| (worker.url().to_owned(), rank_load(rank, true)))
+        .collect();
+    entries.push((grouped.url().to_owned(), grouped_load));
+    let mixed_loads = LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+        mixed_host.decodes.iter().find(|w| w.url() == url).cloned()
+    });
+    assert!(!mixed_loads.all_decodes_measured());
+    let mixed_classes = every(1, 5);
+    let mixed_asks = mixed_host.asks_by(&mixed_classes, (7, false), Some(mixed_loads));
+    assert_eq!(
+        mixed_host.first(&mixed_asks).1,
+        0,
+        "mixed pool with grouped DP peer must fall back to count scoring"
+    );
+}
+
+#[test]
 fn each_side_of_a_drawn_pair_pays_toward_its_own_lists_conversion() {
     for lengths in [[8_u32, 16], [16, 8]] {
         let host = drawing(lengths[0] as usize, lengths[1] as usize);
@@ -1227,20 +1326,30 @@ fn a_pair_decided_by_its_draws_asks_of_a_place_ahead_of_the_rows_it_writes_later
 }
 
 #[test]
-fn a_pair_with_a_worker_that_is_not_available_asks_its_places_behind_its_rows() {
-    // A worker whose published state is not available sends the pair to the whole pass before the
-    // host is asked, which writes every row and asks behind them.
+fn a_pair_with_a_worker_that_is_not_available_takes_the_whole_pass_before_asking_the_host() {
+    use crate::engine::records::RECORDS_WRITTEN;
+
     let host = drawing(8, 8);
     host.decodes[7].set_status(WorkerStatus::Draining);
+    let mut moved = false;
     for seed in 0..256 {
+        let counted = Counted::default();
+        RECORDS_WRITTEN.with(|written| written.set(0));
         let level = host.decide_vetoed(
-            &Counted::default(),
+            &counted,
             (seed, None),
             Constraints::default(),
             [None, None],
             UNMASKED,
         );
-        let (prefill, _) = host.picked(&level);
+        assert_eq!(counted.asked(), (8, 8), "seed {seed}: whole pass asks all");
+        assert_eq!(
+            RECORDS_WRITTEN.with(Cell::get),
+            16,
+            "seed {seed}: whole pass reads all rows once"
+        );
+        let (prefill, decode) = host.picked(&level);
+        assert_ne!(decode, 7, "seed {seed}: draining decode excluded");
         let loading = Loading {
             worker: Arc::clone(&host.prefills[prefill]),
             asked: AtomicU32::new(0),
@@ -1253,12 +1362,17 @@ fn a_pair_with_a_worker_that_is_not_available_asks_its_places_behind_its_rows() 
             UNMASKED,
         );
         host.prefills[prefill].decrement_load();
-        assert_eq!(
-            host.picked(&whole).0,
-            prefill,
-            "seed {seed}: the prefill loaded as its gates were read lost its pick"
+        assert_ne!(
+            host.picked(&whole).1,
+            7,
+            "seed {seed}: draining decode excluded"
         );
+        moved |= host.picked(&whole).0 != prefill;
     }
+    assert!(
+        moved,
+        "whole pass reads live worker state after admission gates"
+    );
 }
 
 #[test]
@@ -1695,4 +1809,775 @@ fn a_prefill_draw_past_a_full_prefill_counts_no_survivors() {
     let (written, decision) = written_by(&host, &first_full, 6);
     assert!(written < 32, "{written} records written");
     assert_eq!(decision.trace().survivors.get(), None, "{decision:?}");
+}
+
+struct RevalidationGates<F: Fn() + Send + Sync> {
+    prefill_calls: Vec<AtomicU32>,
+    decode_calls: Vec<AtomicU32>,
+    prefill_total: AtomicU32,
+    refuse_prefill: Option<usize>,
+    fire_at_prefill_ask: u32,
+    turn_on_decode: bool,
+    fired: AtomicBool,
+    on_turn: F,
+}
+
+impl<F: Fn() + Send + Sync> fmt::Debug for RevalidationGates<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevalidationGates")
+            .field("refuse_prefill", &self.refuse_prefill)
+            .field("fire_at_prefill_ask", &self.fire_at_prefill_ask)
+            .field("turn_on_decode", &self.turn_on_decode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F: Fn() + Send + Sync> RevalidationGates<F> {
+    fn new(prefills: usize, decodes: usize, turn_on_decode: bool, on_turn: F) -> Self {
+        Self {
+            prefill_calls: (0..prefills).map(|_| AtomicU32::new(0)).collect(),
+            decode_calls: (0..decodes).map(|_| AtomicU32::new(0)).collect(),
+            prefill_total: AtomicU32::new(0),
+            refuse_prefill: None,
+            fire_at_prefill_ask: 1,
+            turn_on_decode,
+            fired: AtomicBool::new(false),
+            on_turn,
+        }
+    }
+
+    fn fire_once(&self) {
+        if !self.fired.swap(true, Ordering::AcqRel) {
+            (self.on_turn)();
+        }
+    }
+
+    fn prefill_counts(&self) -> Vec<u32> {
+        self.prefill_calls
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    fn decode_counts(&self) -> Vec<u32> {
+        self.decode_calls
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect()
+    }
+}
+
+impl<F: Fn() + Send + Sync> PairAdmission for RevalidationGates<F> {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        self.prefill_calls[prefill].fetch_add(1, Ordering::Relaxed);
+        let asked = self.prefill_total.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.refuse_prefill == Some(prefill) {
+            return false;
+        }
+        if !self.turn_on_decode && asked >= self.fire_at_prefill_ask {
+            self.fire_once();
+        }
+        true
+    }
+
+    fn has_room(&self, decode: usize) -> bool {
+        self.decode_calls[decode].fetch_add(1, Ordering::Relaxed);
+        if self.turn_on_decode {
+            self.fire_once();
+        }
+        true
+    }
+}
+
+fn with_optional_summary(host: &mut Host, summed: bool) {
+    use smg_worker::runtime::PoolRoutingSummary;
+
+    host.lists = [&host.prefills, &host.decodes].map(|list| {
+        if summed {
+            let summary = PoolRoutingSummary::from_workers(list);
+            PublishedList::with_summary(Arc::clone(list), summary)
+        } else {
+            PublishedList::new(Arc::clone(list))
+        }
+    });
+}
+
+#[test]
+fn a_worker_that_turns_not_ready_inside_admission_takes_no_part_of_a_non_standing_whole_pass() {
+    for summed in [false, true] {
+        for turn_on_decode in [false, true] {
+            for preset in [
+                "random",
+                "passthrough",
+                "power_of_two",
+                "least_load",
+                "round_robin",
+            ] {
+                let mut host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+                with_optional_summary(&mut host, summed);
+                host.decodes[0].set_status(WorkerStatus::NotReady);
+                let to_turn: Vec<Arc<dyn Worker>> = host.prefills[..7]
+                    .iter()
+                    .chain(&host.decodes[1..7])
+                    .cloned()
+                    .collect();
+                for seed in 0..16 {
+                    for worker in &to_turn {
+                        worker.set_status(WorkerStatus::Ready);
+                    }
+                    let gates = RevalidationGates::new(8, 8, turn_on_decode, || {
+                        for worker in &to_turn {
+                            worker.set_status(WorkerStatus::NotReady);
+                        }
+                    });
+                    let decision = host.decide(&gates, seed, None);
+                    let case = format!(
+                        "{preset}, summed={summed}, on_decode={turn_on_decode}, seed={seed}"
+                    );
+                    assert_eq!(host.picked(&decision), (7, 7), "{case}");
+                    assert_eq!(gates.prefill_counts(), vec![1; 8], "{case}: prefill gates");
+                    assert_eq!(gates.decode_counts(), vec![1; 8], "{case}: decode gates");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_resting_whole_pass_revalidates_after_admission_and_recovers() {
+    for summed in [false, true] {
+        for (preset, count, forced_places) in [
+            ("round_robin", 8, false),
+            ("random", 4, false),
+            ("passthrough", 4, false),
+            ("random", 8, true),
+        ] {
+            let mut host = Host::under((presets(preset, preset), Arc::default()), count, count);
+            with_optional_summary(&mut host, summed);
+            let every_prefill: Vec<u32> = (0..count as u32).collect();
+            let places = [forced_places.then_some(every_prefill.as_slice()), None];
+            let last = count - 1;
+            let to_turn: Vec<Arc<dyn Worker>> = host.prefills[..last]
+                .iter()
+                .chain(&host.decodes[..last])
+                .cloned()
+                .collect();
+            let case = format!("{preset}, count={count}, forced={forced_places}, summed={summed}");
+            assert!(host
+                .decide_vetoed(&OPEN, (0, None), Constraints::default(), places, UNMASKED)
+                .pick()
+                .is_some());
+            assert!(host
+                .decide_vetoed(&OPEN, (1, None), Constraints::default(), places, UNMASKED)
+                .pick()
+                .is_some());
+
+            let gates = RevalidationGates::new(count, count, false, || {
+                for worker in &to_turn {
+                    worker.set_status(WorkerStatus::NotReady);
+                }
+            });
+            let decision =
+                host.decide_vetoed(&gates, (2, None), Constraints::default(), places, UNMASKED);
+            assert_eq!(host.picked(&decision), (last, last), "{case}");
+            assert_eq!(gates.prefill_counts(), vec![1; count], "{case}: prefills");
+            assert_eq!(gates.decode_counts(), vec![1; count], "{case}: decodes");
+
+            for worker in &to_turn {
+                worker.set_status(WorkerStatus::Ready);
+            }
+            let mut saw_other_prefill = false;
+            let mut saw_other_decode = false;
+            for seed in 0..32 {
+                let recovered = host.decide_vetoed(
+                    &OPEN,
+                    (seed, None),
+                    Constraints::default(),
+                    places,
+                    UNMASKED,
+                );
+                let (prefill, decode) = host.picked(&recovered);
+                saw_other_prefill |= prefill < last;
+                saw_other_decode |= decode < last;
+            }
+            assert!(
+                saw_other_prefill && saw_other_decode,
+                "{case}: kept resting rows must recover after workers turn ready again"
+            );
+        }
+    }
+}
+
+#[test]
+fn workers_removed_from_registry_inside_admission_take_no_part_of_a_whole_pass() {
+    use smg_worker::registry::{RoutingSnapshot, WorkerRegistry};
+
+    for summed in [false, true] {
+        for preset in ["random", "power_of_two", "round_robin"] {
+            let registry = WorkerRegistry::<RoutingSnapshot>::new();
+            let mut host = Host::under((presets(preset, preset), Arc::default()), 4, 4);
+            let prefill_ids: Vec<_> = host
+                .prefills
+                .iter()
+                .map(|w| registry.register(Arc::clone(w)).expect("register prefill"))
+                .collect();
+            let decode_ids: Vec<_> = host
+                .decodes
+                .iter()
+                .map(|w| registry.register(Arc::clone(w)).expect("register decode"))
+                .collect();
+            with_optional_summary(&mut host, summed);
+            let case = format!("{preset}, summed={summed}");
+
+            let gates = RevalidationGates::new(4, 4, false, || {
+                for id in &prefill_ids[..3] {
+                    assert!(registry.remove(id).is_some());
+                }
+                for id in &decode_ids[..3] {
+                    assert!(registry.remove(id).is_some());
+                }
+            });
+            let decision = host.decide(&gates, 5, None);
+            assert_eq!(host.picked(&decision), (3, 3), "{case}: partial removal");
+            assert_eq!(gates.prefill_counts(), vec![1; 4], "{case}: prefill gates");
+            assert_eq!(gates.decode_counts(), vec![1; 4], "{case}: decode gates");
+
+            let remove_last = RevalidationGates::new(4, 4, false, || {
+                assert!(registry.remove(&prefill_ids[3]).is_some());
+            });
+            let shed = host.decide(&remove_last, 6, None);
+            assert_eq!(
+                shed_for(&shed),
+                (ShedReason::NoEndpoints, "healthy"),
+                "{case}: removing the last prefill sheds"
+            );
+            assert_eq!(remove_last.prefill_counts(), vec![1; 4], "{case}: shed");
+            assert_eq!(remove_last.decode_counts(), vec![1; 4], "{case}: shed");
+        }
+    }
+}
+
+#[test]
+fn a_worker_that_turns_not_ready_during_fallback_stamp_takes_no_part_of_the_pair() {
+    for summed in [false, true] {
+        for preset in ["random", "power_of_two"] {
+            let mut host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+            with_optional_summary(&mut host, summed);
+            let start = Instant::now();
+            for seed in 0..8_u64 {
+                for worker in host.prefills.iter().chain(host.decodes.iter()) {
+                    worker.set_status(WorkerStatus::Ready);
+                }
+                stamped_at(&host, start, (seed * 2) * WINDOW_MICROS);
+                assert!(host.decide(&OPEN, seed, None).pick().is_some());
+                let (first_prefill, _) = named_first(&host, seed);
+                let survivor = if first_prefill == 7 { 6 } else { 7 };
+                let to_turn: Vec<Arc<dyn Worker>> = host
+                    .prefills
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != survivor)
+                    .map(|(_, w)| Arc::clone(w))
+                    .chain(host.decodes[..7].iter().cloned())
+                    .collect();
+                stamped_at(&host, start, (seed * 2 + 1) * WINDOW_MICROS);
+                let mut gates = RevalidationGates::new(8, 8, false, || {
+                    for worker in &to_turn {
+                        worker.set_status(WorkerStatus::NotReady);
+                    }
+                });
+                gates.refuse_prefill = Some(first_prefill);
+                gates.fire_at_prefill_ask = 5;
+                let decision = host.decide(&gates, seed, None);
+                let case =
+                    format!("{preset}, summed={summed}, seed={seed}, refused={first_prefill}");
+                assert!(gates.fired.load(Ordering::Acquire), "{case}: must fire");
+                assert_eq!(host.picked(&decision), (survivor, 7), "{case}");
+                assert_eq!(gates.prefill_counts(), vec![1; 8], "{case}: prefill gates");
+                assert_eq!(gates.decode_counts(), vec![1; 8], "{case}: decode gates");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_decode_that_turns_not_ready_inside_admission_takes_no_part_of_decode_again() {
+    for preset in ["round_robin", "least_load"] {
+        let host = Host::under((presets(preset, preset), Arc::default()), 4, 4);
+        let held = first_target(&host.decide(&OPEN, 0, None));
+        let held_prefill = held.position as usize;
+        let to_turn: Vec<Arc<dyn Worker>> = host.decodes[..3].to_vec();
+        let gates = RevalidationGates::new(4, 4, true, || {
+            for worker in &to_turn {
+                worker.set_status(WorkerStatus::NotReady);
+            }
+        });
+        let cx = Constraints {
+            counted_on_decode: true,
+            ..Constraints::default()
+        };
+        let again = host.decide_vetoed(&gates, (1, Some(&held)), cx, [None, None], UNMASKED);
+        assert_eq!(host.picked(&again), (held_prefill, 3), "{preset}");
+        let mut expected_prefills = vec![0; 4];
+        expected_prefills[held_prefill] = 1;
+        assert_eq!(gates.prefill_counts(), expected_prefills, "{preset}");
+        assert_eq!(gates.decode_counts(), vec![1; 4], "{preset}");
+    }
+
+    let host = Host::under((presets("least_load", "least_load"), Arc::default()), 2, 4);
+    let held = Target {
+        id: worker_id(host.prefills[0].as_ref()),
+        position: 0,
+        pair: Some(Pair {
+            decode_id: worker_id(host.decodes[0].as_ref()),
+            decode_position: 0,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    host.decodes[0].increment_load();
+    host.decodes[1].increment_load();
+    host.decodes[2].set_status(WorkerStatus::NotReady);
+    let turn_third = Arc::clone(&host.decodes[3]);
+    let make_gates = || {
+        turn_third.set_status(WorkerStatus::Ready);
+        RevalidationGates::new(2, 4, true, || {
+            turn_third.set_status(WorkerStatus::NotReady);
+        })
+    };
+    let uncounted_gates = make_gates();
+    let uncounted = host.decide_vetoed(
+        &uncounted_gates,
+        (2, Some(&held)),
+        Constraints::default(),
+        [None, None],
+        UNMASKED,
+    );
+    assert_eq!(
+        host.picked(&uncounted),
+        (0, 1),
+        "seed 2 must select decode 1 when loads tie without the counted-decode decrement"
+    );
+    let gates = make_gates();
+    let cx = Constraints {
+        counted_on_decode: true,
+        ..Constraints::default()
+    };
+    let again = host.decide_vetoed(&gates, (2, Some(&held)), cx, [None, None], UNMASKED);
+    assert_eq!(
+        host.picked(&again),
+        (0, 0),
+        "revalidation must keep the counted decode's decremented in-flight count"
+    );
+    assert_eq!(gates.decode_counts(), vec![1; 4]);
+}
+
+#[test]
+fn revalidation_after_admission_preserves_admission_overload_verdicts() {
+    use serde_json::json;
+
+    use crate::document::spec::Admission;
+
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 3;
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let spec = AppliedSpec::validate(&document).expect("valid spec");
+    let host = Host::under((spec, Arc::default()), 3, 2);
+    let classes = every(3, 2);
+    let now = Instant::now();
+
+    let mut first_asks = host.asks(&classes, false);
+    first_asks.0.facts = RequestFacts {
+        priority: 0,
+        ..facts()
+    };
+    let first = host
+        .engine
+        .decide_under(GatewayId::LOCAL, &first_asks, now)
+        .expect("first decision")
+        .whole()
+        .expect("whole first decision")
+        .0;
+    let overloaded_prefill = host.picked(&first.decision).0;
+    let lease = first.lease.expect("first lease").lease;
+    let first_target = first_target(&first.decision);
+    let held = HeldDecision {
+        decision: &first.decision,
+        lease: &lease,
+        index: 0,
+        target: &first_target,
+        decode: HeldDecode {
+            session: first.decode_session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: true,
+        },
+    };
+    host.engine
+        .say(GatewayId::LOCAL, &held, dispatched(Side::Prefill, 0), now);
+
+    let to_turn = (overloaded_prefill + 1) % 3;
+    let expected = (overloaded_prefill + 2) % 3;
+    let turned = Arc::clone(&host.prefills[to_turn]);
+    for seed in 0..8 {
+        turned.set_status(WorkerStatus::Ready);
+        let gates = RevalidationGates::new(3, 2, false, || {
+            turned.set_status(WorkerStatus::NotReady);
+        });
+        let mut asks = host.asks(&classes, false);
+        asks.0.facts = RequestFacts {
+            seed,
+            priority: 0,
+            ..facts()
+        };
+        asks.1.admission = &gates;
+        let second = host
+            .engine
+            .decide_under(GatewayId::LOCAL, &asks, now)
+            .expect("second decision")
+            .whole()
+            .expect("whole second decision")
+            .0;
+        assert_eq!(
+            host.picked(&second.decision).0,
+            expected,
+            "seed {seed}: must avoid both load-limit-overloaded {overloaded_prefill} and turned {to_turn}"
+        );
+        assert_eq!(gates.prefill_counts(), vec![1; 3], "seed {seed}");
+        assert_eq!(gates.decode_counts(), vec![1; 2], "seed {seed}");
+    }
+}
+
+#[test]
+fn a_resting_pair_breaking_rest_into_liveness_fallback_uses_live_counts_on_both_sides() {
+    use smg_worker::runtime::StallReason;
+
+    for summed in [false, true] {
+        let mut host = Host::under(
+            (presets("round_robin", "round_robin"), Arc::default()),
+            2,
+            2,
+        );
+        with_optional_summary(&mut host, summed);
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        host.prefills[0].increment_load();
+        let prefills: Vec<Arc<dyn Worker>> = host.prefills.to_vec();
+        let gates = RevalidationGates::new(2, 2, false, || {
+            for worker in &prefills {
+                worker.set_stall(Some(StallReason::Unreachable));
+            }
+        });
+        let decision = host.decide(&gates, 0, None);
+        assert_eq!(
+            host.picked(&decision).0,
+            1,
+            "summed={summed}: prefill liveness fallback must use live in-flight counts"
+        );
+        assert_eq!(gates.prefill_counts(), vec![1, 1], "summed={summed}");
+        assert_eq!(gates.decode_counts(), vec![1, 1], "summed={summed}");
+
+        let mut host = Host::under(
+            (presets("round_robin", "round_robin"), Arc::default()),
+            2,
+            2,
+        );
+        with_optional_summary(&mut host, summed);
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        host.decodes[0].increment_load();
+        let prefills: Vec<Arc<dyn Worker>> = host.prefills.to_vec();
+        let gates = RevalidationGates::new(2, 2, false, || {
+            for worker in &prefills {
+                worker.set_stall(Some(StallReason::Unreachable));
+            }
+        });
+        let decision = host.decide(&gates, 0, None);
+        assert_eq!(
+            host.picked(&decision).1,
+            1,
+            "summed={summed}: standing decode side must also receive live counts on liveness fallback"
+        );
+        assert_eq!(gates.prefill_counts(), vec![1, 1], "summed={summed}");
+        assert_eq!(gates.decode_counts(), vec![1, 1], "summed={summed}");
+
+        let mut host = Host::under(
+            (presets("round_robin", "round_robin"), Arc::default()),
+            2,
+            2,
+        );
+        with_optional_summary(&mut host, summed);
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        host.decodes[0].increment_load();
+        host.decodes[1].increment_load();
+        let held = Target {
+            id: worker_id(host.prefills[0].as_ref()),
+            position: 0,
+            pair: Some(Pair {
+                decode_id: worker_id(host.decodes[0].as_ref()),
+                decode_position: 0,
+                ..Pair::default()
+            }),
+            ..Target::default()
+        };
+        let decodes: Vec<Arc<dyn Worker>> = host.decodes.to_vec();
+        let stall_decodes = || {
+            for worker in &decodes {
+                worker.set_stall(None);
+            }
+            RevalidationGates::new(2, 2, true, || {
+                for worker in &decodes {
+                    worker.set_stall(Some(StallReason::Unreachable));
+                }
+            })
+        };
+        let uncounted_gates = stall_decodes();
+        let uncounted = host.decide_vetoed(
+            &uncounted_gates,
+            (2, Some(&held)),
+            Constraints::default(),
+            [None, None],
+            UNMASKED,
+        );
+        assert_eq!(
+            host.picked(&uncounted),
+            (0, 1),
+            "summed={summed}: seed 2 uncounted tie picks decode 1"
+        );
+        let counted_gates = stall_decodes();
+        let cx = Constraints {
+            counted_on_decode: true,
+            ..Constraints::default()
+        };
+        let counted =
+            host.decide_vetoed(&counted_gates, (2, Some(&held)), cx, [None, None], UNMASKED);
+        assert_eq!(
+            host.picked(&counted),
+            (0, 0),
+            "summed={summed}: counted decode decrement must apply once when breaking rest"
+        );
+        host.decodes[0].increment_load();
+        let counted_two_gates = stall_decodes();
+        let counted_two = host.decide_vetoed(
+            &counted_two_gates,
+            (2, Some(&held)),
+            cx,
+            [None, None],
+            UNMASKED,
+        );
+        assert_eq!(
+            host.picked(&counted_two),
+            (0, 1),
+            "summed={summed}: [2, 1] with one decrement ties and picks decode 1, not 0"
+        );
+    }
+}
+
+#[test]
+fn an_overloaded_decode_that_stalls_during_admission_is_excluded_when_overload_lifts() {
+    use smg_worker::runtime::StallReason;
+
+    for summed in [false, true] {
+        let mut host = Host::under((presets("least_load", "least_load"), Arc::default()), 2, 2);
+        with_optional_summary(&mut host, summed);
+        host.decodes[0].set_overloaded(true);
+        host.decodes[1].set_overloaded(true);
+        host.decodes[1].increment_load();
+        host.decodes[1].increment_load();
+        let stalled = Arc::clone(&host.decodes[0]);
+        let gates = RevalidationGates::new(2, 2, true, || {
+            stalled.set_stall(Some(StallReason::Unreachable));
+        });
+        let decision = host.decide(&gates, 0, None);
+        assert_eq!(
+            host.picked(&decision).1,
+            1,
+            "summed={summed}: overloaded decode that stalled during has_room must be excluded"
+        );
+        assert_eq!(gates.prefill_counts(), vec![1, 1], "summed={summed}");
+        assert_eq!(gates.decode_counts(), vec![1, 1], "summed={summed}");
+    }
+}
+
+#[test]
+fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan() {
+    use std::{cell::Cell, sync::atomic::AtomicUsize};
+
+    use smg_worker::test_support::{count_worker_reads, ready_worker};
+
+    use crate::engine::records::{AVAILABILITY_PROBED, RECORDS_WRITTEN};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut host = Host::under((presets("least_load", "least_load"), Arc::default()), 8, 8);
+    let wrapped_prefills: Arc<[Arc<dyn Worker>]> = host
+        .prefills
+        .iter()
+        .map(|w| count_worker_reads(Arc::clone(w), Arc::clone(&reads)))
+        .collect();
+    let wrapped_decodes: Arc<[Arc<dyn Worker>]> = host
+        .decodes
+        .iter()
+        .map(|w| count_worker_reads(Arc::clone(w), Arc::clone(&reads)))
+        .collect();
+    host.lists = [
+        PublishedList::new(wrapped_prefills),
+        PublishedList::new(wrapped_decodes),
+    ];
+    let unrelated = ready_worker("http://unrelated-a:8000", "other");
+    let gates = RevalidationGates::new(8, 8, false, || {
+        unrelated.set_status(WorkerStatus::NotReady);
+    });
+    reads.store(0, Ordering::Relaxed);
+    assert!(host.decide(&gates, 0, None).pick().is_some());
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        16,
+        "non-resting whole pass must read each worker once even when an unrelated pool publishes"
+    );
+
+    let mut rested = Host::under(
+        (presets("round_robin", "round_robin"), Arc::default()),
+        8,
+        8,
+    );
+    with_optional_summary(&mut rested, true);
+    assert!(rested.decide(&OPEN, 0, None).pick().is_some());
+    let unrelated = ready_worker("http://unrelated-b:8000", "other");
+    let gates = RevalidationGates::new(8, 8, false, || {
+        unrelated.set_status(WorkerStatus::NotReady);
+    });
+    AVAILABILITY_PROBED.with(|probed| probed.set(0));
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    assert!(rested.decide(&gates, 1, None).pick().is_some());
+    assert_eq!(
+        AVAILABILITY_PROBED.with(Cell::get),
+        0,
+        "resting summed pair must probe no worker availability when an unrelated pool publishes"
+    );
+    assert_eq!(
+        RECORDS_WRITTEN.with(Cell::get),
+        0,
+        "resting summed pair must keep standing in O(1) when an unrelated pool publishes"
+    );
+
+    let mut drawn = Host::under(
+        (presets("power_of_two", "power_of_two"), Arc::default()),
+        8,
+        8,
+    );
+    with_optional_summary(&mut drawn, false);
+    drawn.decodes[7].set_status(WorkerStatus::Draining);
+    let unrelated = ready_worker("http://unrelated-c:8000", "other");
+    let gates = RevalidationGates::new(8, 8, false, || {
+        unrelated.set_status(WorkerStatus::NotReady);
+    });
+    AVAILABILITY_PROBED.with(|probed| probed.set(0));
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    assert!(drawn.decide(&gates, 0, None).pick().is_some());
+    assert_eq!(
+        AVAILABILITY_PROBED.with(Cell::get),
+        16,
+        "unsummarized power_of_two draw fallback must not repeat availability scans after admission"
+    );
+    assert_eq!(
+        RECORDS_WRITTEN.with(Cell::get),
+        16,
+        "unsummarized power_of_two draw fallback must write each worker once"
+    );
+}
+
+#[test]
+fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at_rest() {
+    use std::cell::Cell;
+
+    use crate::engine::records::{AVAILABILITY_PROBED, RECORDS_WRITTEN};
+
+    let places = [0u32, 1, 2, 3, 4, 5, 6, 7];
+    let mut host = Host::under((presets("random", "random"), Arc::default()), 8, 8);
+    with_optional_summary(&mut host, true);
+    assert!(host
+        .decide_among(
+            &OPEN,
+            0,
+            None,
+            Constraints::default(),
+            [Some(&places), None]
+        )
+        .pick()
+        .is_some());
+
+    for (seed, prefill_places) in [(1, Some(&places[..])), (2, None)] {
+        host.decodes[7].set_status(WorkerStatus::NotReady);
+        let restore = Arc::clone(&host.decodes[7]);
+        let gates = RevalidationGates::new(8, 8, true, || {
+            restore.set_status(WorkerStatus::Ready);
+        });
+        AVAILABILITY_PROBED.with(|probed| probed.set(0));
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let decision = host.decide_among(
+            &gates,
+            seed,
+            None,
+            Constraints::default(),
+            [prefill_places, None],
+        );
+        assert!(decision.pick().is_some(), "seed={seed}");
+        assert_eq!(
+            AVAILABILITY_PROBED.with(Cell::get),
+            0,
+            "seed={seed}: summary-backed recovery must not scan worker availability"
+        );
+        assert_eq!(
+            RECORDS_WRITTEN.with(Cell::get),
+            0,
+            "seed={seed}: summary-backed recovery after failed draw probe must stay at rest"
+        );
+    }
+
+    for (prefill_summed, expected_probes) in [(false, 16), (true, 8)] {
+        let mut fallback = Host::under((presets("random", "random"), Arc::default()), 8, 8);
+        with_optional_summary(&mut fallback, false);
+        if prefill_summed {
+            let summary = smg_worker::runtime::PoolRoutingSummary::from_workers(&fallback.prefills);
+            fallback.lists[0] =
+                PublishedList::with_summary(Arc::clone(&fallback.prefills), summary);
+        }
+        fallback.decodes[7].set_status(WorkerStatus::NotReady);
+        let restore = Arc::clone(&fallback.decodes[7]);
+        let gates = RevalidationGates::new(8, 8, true, || {
+            restore.set_status(WorkerStatus::Ready);
+        });
+        AVAILABILITY_PROBED.with(|probed| probed.set(0));
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        assert!(fallback
+            .decide_among(
+                &gates,
+                0,
+                None,
+                Constraints::default(),
+                [Some(&places), None]
+            )
+            .pick()
+            .is_some());
+        assert_eq!(
+            AVAILABILITY_PROBED.with(Cell::get),
+            expected_probes,
+            "prefill_summed={prefill_summed}: failed draw probe must not repeat availability scans after admission"
+        );
+        assert_eq!(
+            RECORDS_WRITTEN.with(Cell::get),
+            16,
+            "prefill_summed={prefill_summed}: failed draw probe must write each worker once"
+        );
+    }
 }

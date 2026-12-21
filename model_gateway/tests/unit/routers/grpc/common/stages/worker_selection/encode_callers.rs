@@ -689,13 +689,11 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
-           {{"match":{{"model":"*"}},{rest}}}"#,
+           {{"match":{{"model":"*"}},"plan":"epd","profile":{{"encode":"items","prefill":"first","decode":"later"}}}}"#,
         own = sides("talk"),
-        rest = sides("chat"),
     );
-    let fields = r#""view":{"headers":["x-talk","x-chat"]},
-        "sessions":{"talk":{"sticky_header":"x-talk","inflight_cap":65535},
-                    "chat":{"sticky_header":"x-chat","inflight_cap":65535}},"#;
+    let fields = r#""view":{"headers":["x-talk","x-chat"],"routing_key":{"sources":[{"header":"x-talk"}]}},
+        "sessions":{"talk":{"inflight_cap":65535}},"#;
     let turns = ["items", "first", "later"];
     let (stage, registry, _) = stage_over(registry, fields, &[], &turns, &bindings);
     (stage, registry)
@@ -731,21 +729,57 @@ async fn an_encode_requests_pair_follows_the_key_of_its_own_binding() {
         took.dedup();
         took.len()
     };
-    let callers = [
-        (OWN_TENANT, "x-talk", "x-chat"),
-        ("auth:other", "x-chat", "x-talk"),
-    ];
-    for (tenant, own, other) in callers {
-        let key = if own == "x-talk" { "talk-1" } else { "chat-1" };
-        let pinned = placed_four(&stage, &registry, tenant, (own, key), other).await;
-        assert_eq!(taken(&pinned, 1), 1, "{tenant}, the prefills: {pinned:?}");
-        assert_eq!(taken(&pinned, 2), 1, "{tenant}, the decodes: {pinned:?}");
-        assert_eq!(taken(&pinned, 0), 2, "{tenant}, the encoders: {pinned:?}");
-        let fresh = if own == "x-talk" { "talk-2" } else { "chat-2" };
-        let turned = placed_four(&stage, &registry, tenant, (other, fresh), own).await;
-        assert_eq!(taken(&turned, 1), 2, "{tenant}, four keys: {turned:?}");
-        assert_eq!(taken(&turned, 2), 2, "{tenant}, four keys: {turned:?}");
-    }
+    let pinned = placed_four(
+        &stage,
+        &registry,
+        OWN_TENANT,
+        ("x-talk", "talk-1"),
+        "x-chat",
+    )
+    .await;
+    assert_eq!(
+        taken(&pinned, 1),
+        1,
+        "{OWN_TENANT}, the prefills: {pinned:?}"
+    );
+    assert_eq!(
+        taken(&pinned, 2),
+        1,
+        "{OWN_TENANT}, the decodes: {pinned:?}"
+    );
+    assert_eq!(
+        taken(&pinned, 0),
+        2,
+        "{OWN_TENANT}, the encoders: {pinned:?}"
+    );
+    let turned = placed_four(
+        &stage,
+        &registry,
+        OWN_TENANT,
+        ("x-chat", "talk-2"),
+        "x-talk",
+    )
+    .await;
+    assert_eq!(taken(&turned, 1), 2, "{OWN_TENANT}, four keys: {turned:?}");
+    assert_eq!(taken(&turned, 2), 2, "{OWN_TENANT}, four keys: {turned:?}");
+    let unruled = placed_four(
+        &stage,
+        &registry,
+        "auth:other",
+        ("x-talk", "talk-1"),
+        "x-chat",
+    )
+    .await;
+    assert_eq!(
+        taken(&unruled, 1),
+        2,
+        "auth:other, unruled prefills: {unruled:?}"
+    );
+    assert_eq!(
+        taken(&unruled, 2),
+        2,
+        "auth:other, unruled decodes: {unruled:?}"
+    );
 }
 
 const ENCODER: &str = "grpc://127.0.0.1:9190";

@@ -45,6 +45,7 @@ const EVERY: Duration = Duration::from_secs(2);
 #[derive(Debug, Default)]
 struct Engine {
     polls: AtomicUsize,
+    answers: AtomicUsize,
     asked: Notify,
     fail: AtomicBool,
     waiting: AtomicI32,
@@ -106,6 +107,7 @@ impl EngineConnection for Engine {
         };
         time::sleep(Duration::from_millis(self.late.load(SeqCst))).await;
         poll.answered = true;
+        self.answers.fetch_add(1, SeqCst);
         if self.fail.load(SeqCst) {
             return Err(tonic::Status::unavailable("no load report"));
         }
@@ -410,18 +412,15 @@ async fn a_poll_counts_only_if_a_polled_rank_survives_the_push() {
         replica.push_rank(A, rank, 0);
         assert!(!replica.overloaded(A));
         let raised = replica.log.head();
-        let poll = replica
-            .loads
-            .wait_for(|_| (replica.counts)().polls.rows > 0);
-        time::timeout(EVERY, poll)
-            .await
-            .expect("the poll published its reconciled report")
-            .expect("the monitor is running");
+        // The paused clock moves on only once the poll's answer, due after 100 ms, is merged.
+        time::sleep(EVERY / 2).await;
+        let answers = replica.engine.answers.load(SeqCst);
+        let counted = (replica.counts)().polls.rows > 0;
         let holder = replica.workers.holder();
         let veto = holder.checkpoint(&replica.store).rows[0].overloaded;
         assert_eq!(
-            (replica.overloaded(A), veto),
-            (local, published),
+            (answers, counted, replica.overloaded(A), veto),
+            (1, rank == 1, local, published),
             "rank {rank} pushed during a poll reporting {waiting} waiting"
         );
         if rank == 0 {
@@ -578,13 +577,13 @@ async fn an_older_reading_cannot_erase_a_newer_push_of_the_same_rank() {
         };
         if poll {
             current();
-            let done = replica
-                .loads
-                .wait_for(|_| (replica.counts)().polls.rows > 0);
-            time::timeout(EVERY, done)
-                .await
-                .expect("the first poll finished")
-                .expect("the monitor is running");
+            time::sleep(EVERY / 2).await;
+            let (answers, rows) = (&replica.engine.answers, (replica.counts)().polls.rows);
+            assert_eq!(
+                (answers.load(SeqCst), rows),
+                (1, 0),
+                "the older reading came and published nothing"
+            );
         } else {
             push_during(&replica, 0, current);
         }

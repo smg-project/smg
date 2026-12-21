@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use serde::{
-    de::{self, value::SeqAccessDeserializer, SeqAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
+    de::{self, SeqAccess, Visitor},
+    ser::SerializeStruct,
+    Deserialize, Deserializer, Serialize, Serializer,
 };
 use serde_json::{Map, Value};
-use validator::Validate;
+use validator::{Validate, ValidateArgs, ValidationErrors};
 
 use super::{
     common::*,
@@ -20,19 +21,19 @@ use crate::{
 /// token ids or lists of them) and the sampling and streaming parameters,
 /// validated together before dispatch.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, Validate, schemars::JsonSchema)]
-#[validate(schema(function = "validate_completion_cross_parameters"))]
+// Hand-written `Deserialize` and `Validate` below mirror field attributes and
+// `#[schemars(range(...))]` preserves OpenAPI bounds (kept out of `///`).
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct CompletionRequest {
     /// ID of the model to use (required for OpenAI, optional for some serving engines)
     pub model: String,
 
     /// The prompt(s) to generate completions for: a string, an array of
     /// strings, an array of token ids, or an array of token id arrays
-    #[validate(custom(function = "validate_completion_prompt"))]
     pub prompt: CompletionPrompt,
 
     /// Generates `best_of` completions server-side and returns the "best"
-    #[validate(range(min = 0, max = 20))]
+    #[schemars(range(min = 0, max = 20))]
     pub best_of: Option<u32>,
 
     /// Echo back the prompt in addition to the completion. A `null` reads as
@@ -41,18 +42,17 @@ pub struct CompletionRequest {
     pub echo: bool,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on their existing frequency in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub frequency_penalty: Option<f32>,
 
     /// Modify the likelihood of specified tokens appearing in the completion:
     /// token id to a bias in -100..=100, applied by the engine's sampler
-    #[validate(custom(function = "validate_logit_bias"))]
     #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub logit_bias: Option<HashMap<String, f32>>,
 
     /// Include the log probabilities on the `logprobs` most likely tokens
     /// (0 to 20, as chat's `top_logprobs`)
-    #[validate(range(min = 0, max = 20))]
+    #[schemars(range(min = 0, max = 20))]
     pub logprobs: Option<u32>,
 
     /// The maximum number of tokens to generate. A zero is a request in its
@@ -61,22 +61,21 @@ pub struct CompletionRequest {
     /// harnesses send), a prefill-only turn for the engines that take one.
     /// The bound starts at zero for that reason, where the chat route's
     /// starts at one.
-    #[validate(range(min = 0))]
+    #[schemars(range(min = 0))]
     pub max_tokens: Option<u32>,
 
     /// How many completions to generate for each prompt
-    #[validate(range(min = 1, max = 128))]
+    #[schemars(range(min = 1, max = 128))]
     pub n: Option<u32>,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on whether they appear in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub presence_penalty: Option<f32>,
 
     /// If specified, our system will make a best effort to sample deterministically
     pub seed: Option<i64>,
 
     /// Up to 4 sequences where the API will stop generating further tokens
-    #[validate(custom(function = "validate_stop"))]
     pub stop: Option<StringOrArray>,
 
     /// Whether to stream back partial progress
@@ -90,30 +89,28 @@ pub struct CompletionRequest {
     pub suffix: Option<String>,
 
     /// What sampling temperature to use, between 0 and 2
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub temperature: Option<f32>,
 
     /// An alternative to sampling with temperature (nucleus sampling)
-    #[validate(custom(function = "validate_top_p_value"))]
     pub top_p: Option<f32>,
 
     /// A unique identifier representing your end-user
     pub user: Option<String>,
 
     /// Top-k sampling parameter (-1 to disable)
-    #[validate(custom(function = "validate_top_k_value"))]
     pub top_k: Option<i32>,
 
     /// Min-p nucleus sampling parameter
-    #[validate(range(min = 0.0, max = 1.0))]
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub min_p: Option<f32>,
 
     /// Minimum number of tokens to generate
-    #[validate(range(min = 0))]
+    #[schemars(range(min = 0))]
     pub min_tokens: Option<u32>,
 
     /// Repetition penalty for reducing repetitive text
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub repetition_penalty: Option<f32>,
 
     /// Regex constraint for output generation
@@ -181,7 +178,543 @@ pub struct CompletionRequest {
 
 impl Normalizable for CompletionRequest {}
 
+#[inline(always)]
+fn write_fresh_field<T>(slot: &mut T, value: T) {
+    std::mem::forget(std::mem::replace(slot, value));
+}
+
+struct NullBoolSeed(bool);
+
+impl<'de> de::DeserializeSeed<'de> for NullBoolSeed {
+    type Value = bool;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        if self.0 {
+            deserialize_null_as_true(d)
+        } else {
+            deserialize_null_as_false(d)
+        }
+    }
+}
+
+macro_rules! completion_request_fields {
+    (@read plain, $map:expr) => { $map.next_value() };
+    (@read null_false, $map:expr) => { $map.next_value_seed(NullBoolSeed(false)) };
+    (@read null_true, $map:expr) => { $map.next_value_seed(NullBoolSeed(true)) };
+    (@init plain) => { None };
+    (@init null_false) => { false };
+    (@init null_true) => { default_true() };
+    ($( $variant:ident => $field:ident : $kind:ident ),* $(,)?) => {
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        enum CompletionRequestField {
+            Model = 0, Prompt = 1,
+            $( $variant, )*
+        }
+
+        impl CompletionRequestField {
+            const COUNT: usize = 2 + [$( stringify!($field) ),*].len();
+            #[cold]
+            const fn name(self) -> &'static str {
+                match self {
+                    Self::Model => "model",
+                    Self::Prompt => "prompt",
+                    $( Self::$variant => stringify!($field), )*
+                }
+            }
+            #[inline]
+            fn from_str(key: &str) -> Option<Self> {
+                match key {
+                    "model" => Some(Self::Model),
+                    "prompt" => Some(Self::Prompt),
+                    "max_tokens" => Some(Self::MaxTokens),
+                    "temperature" => Some(Self::Temperature),
+                    _ => Self::optional_from_str(key),
+                }
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn optional_from_str(key: &str) -> Option<Self> {
+                match key {
+                    $( stringify!($field) => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+
+        const _: () = assert!(CompletionRequestField::COUNT <= u64::BITS as usize);
+
+        #[inline(always)]
+        fn empty_completion_request() -> CompletionRequest {
+            CompletionRequest {
+                model: String::new(),
+                prompt: CompletionPrompt::Text(String::new()),
+                $( $field: completion_request_fields!(@init $kind), )*
+                other: Map::new(),
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_prompt<'de, A: de::MapAccess<'de>>(map: &mut A, slot: &mut CompletionPrompt) -> Result<(), A::Error> {
+            write_fresh_field(slot, map.next_value()?);
+            Ok(())
+        }
+
+        #[inline(never)]
+        fn finish_completion_optional<'de, A: de::MapAccess<'de>>(
+            mut field: CompletionRequestField,
+            map: &mut A,
+            req: &mut CompletionRequest,
+            mut seen: u64,
+        ) -> Result<u64, A::Error> {
+            let mut unknown_key: Option<String> = None;
+            loop {
+                match field {
+                    CompletionRequestField::Model => {
+                        write_fresh_field(&mut req.model, map.next_value()?);
+                    }
+                    CompletionRequestField::Prompt => read_prompt(map, &mut req.prompt)?,
+                    $(
+                        CompletionRequestField::$variant => {
+                            write_fresh_field(&mut req.$field, completion_request_fields!(@read $kind, map)?);
+                        }
+                    )*
+                }
+                loop {
+                    let Some(next) = map.next_key_seed(CompletionRequestKeySeed(&mut unknown_key))? else {
+                        return Ok(seen);
+                    };
+                    match next {
+                        Some(known) => {
+                            let bit = 1u64 << (known as u8);
+                            if seen & bit != 0 {
+                                return Err(de::Error::duplicate_field(known.name()));
+                            }
+                            seen |= bit;
+                            field = known;
+                            break;
+                        }
+                        None => insert_unknown_completion_field(&mut req.other, &mut unknown_key, map)?,
+                    }
+                }
+            }
+        }
+
+        // Compile-time exhaustiveness guard for field additions, renames, or removals.
+        const _: fn(&CompletionRequest) = |req| {
+            let CompletionRequest { model: _, prompt: _, $( $field: _, )* other: _ } = req;
+        };
+    };
+}
+
+completion_request_fields! {
+    MaxTokens => max_tokens : plain, Temperature => temperature : plain, BestOf => best_of : plain, Echo => echo : null_false,
+    FrequencyPenalty => frequency_penalty : plain, LogitBias => logit_bias : plain, Logprobs => logprobs : plain, N => n : plain,
+    PresencePenalty => presence_penalty : plain, Seed => seed : plain, Stop => stop : plain, Stream => stream : null_false,
+    StreamOptions => stream_options : plain, Suffix => suffix : plain, TopP => top_p : plain, User => user : plain,
+    TopK => top_k : plain, MinP => min_p : plain, MinTokens => min_tokens : plain, RepetitionPenalty => repetition_penalty : plain,
+    Regex => regex : plain, Ebnf => ebnf : plain, JsonSchema => json_schema : plain, StopTokenIds => stop_token_ids : plain,
+    NoStopTrim => no_stop_trim : null_false, IgnoreEos => ignore_eos : null_false, SkipSpecialTokens => skip_special_tokens : null_true, LoraPath => lora_path : plain,
+    SessionParams => session_params : plain, ReturnHiddenStates => return_hidden_states : null_false, SamplingSeed => sampling_seed : plain, Rid => rid : plain,
+}
+
+#[cold]
+#[inline(never)]
+fn store_unknown_completion_key(slot: &mut Option<String>, key: &str) {
+    *slot = Some(key.to_owned());
+}
+
+struct CompletionRequestKeySeed<'a>(&'a mut Option<String>);
+
+impl<'de> de::DeserializeSeed<'de> for CompletionRequestKeySeed<'_> {
+    type Value = Option<CompletionRequestField>;
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CompletionRequestKeySeed<'_> {
+    type Value = Option<CompletionRequestField>;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("field identifier")
+    }
+    #[inline]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if let Some(field) = CompletionRequestField::from_str(value) {
+            return Ok(Some(field));
+        }
+        store_unknown_completion_key(self.0, value);
+        Ok(None)
+    }
+    #[inline]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        if let Some(field) = CompletionRequestField::from_str(&value) {
+            return Ok(Some(field));
+        }
+        *self.0 = Some(value);
+        Ok(None)
+    }
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => Err(de::Error::invalid_value(
+                de::Unexpected::Bytes(value),
+                &self,
+            )),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn insert_unknown_completion_field<'de, A: de::MapAccess<'de>>(
+    other: &mut Map<String, Value>,
+    unknown_key: &mut Option<String>,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    let key = unknown_key.take().unwrap_or_default();
+    other.insert(key, map.next_value()?);
+    Ok(())
+}
+
+#[inline(always)]
+fn read_completion_map<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    req: &mut CompletionRequest,
+) -> Result<(), A::Error> {
+    let mut seen: u64 = 0;
+    let mut unknown_key: Option<String> = None;
+    while let Some(field) = map.next_key_seed(CompletionRequestKeySeed(&mut unknown_key))? {
+        let Some(known) = field else {
+            insert_unknown_completion_field(&mut req.other, &mut unknown_key, map)?;
+            continue;
+        };
+        let bit = 1u64 << (known as u8);
+        if seen & bit != 0 {
+            return Err(de::Error::duplicate_field(known.name()));
+        }
+        seen |= bit;
+        match known {
+            CompletionRequestField::Model => write_fresh_field(&mut req.model, map.next_value()?),
+            CompletionRequestField::Prompt => write_fresh_field(&mut req.prompt, map.next_value()?),
+            CompletionRequestField::MaxTokens => {
+                write_fresh_field(&mut req.max_tokens, map.next_value()?);
+            }
+            CompletionRequestField::Temperature => {
+                write_fresh_field(&mut req.temperature, map.next_value()?);
+            }
+            optional => {
+                seen = finish_completion_optional(optional, map, req, seen)?;
+                break;
+            }
+        }
+    }
+    if seen & (1u64 << (CompletionRequestField::Model as u8)) == 0 {
+        return Err(de::Error::missing_field("model"));
+    }
+    if seen & (1u64 << (CompletionRequestField::Prompt as u8)) == 0 {
+        return Err(de::Error::missing_field("prompt"));
+    }
+    Ok(())
+}
+
+struct CompletionRequestVisitor;
+
+impl<'de> Visitor<'de> for CompletionRequestVisitor {
+    type Value = CompletionRequest;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("struct CompletionRequest")
+    }
+
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out: Result<CompletionRequest, A::Error> = Ok(empty_completion_request());
+        if let Ok(req) = &mut out {
+            if let Err(err) = read_completion_map(&mut map, req) {
+                out = Err(err);
+            }
+        }
+        out
+    }
+}
+
+impl<'de> Deserialize<'de> for CompletionRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(CompletionRequestVisitor)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_range_error<T: Serialize + Copy>(
+    e: &mut Option<ValidationErrors>,
+    field: &'static str,
+    val: T,
+    min: T,
+    max: T,
+) {
+    let mut err = validator::ValidationError::new("range");
+    err.add_param(Cow::Borrowed("min"), &min);
+    err.add_param(Cow::Borrowed("max"), &max);
+    err.add_param(Cow::Borrowed("value"), &val);
+    e.get_or_insert_with(ValidationErrors::new).add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+fn push_custom_error<T: Serialize + ?Sized>(
+    e: &mut Option<ValidationErrors>,
+    field: &'static str,
+    val: &T,
+    mut err: validator::ValidationError,
+) {
+    err.add_param(Cow::Borrowed("value"), &val);
+    e.get_or_insert_with(ValidationErrors::new).add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+fn schema_error(err: validator::ValidationError) -> ValidationErrors {
+    let mut errors = ValidationErrors::new();
+    errors.add("__all__", err);
+    errors
+}
+
+struct LazyErrors(Option<ValidationErrors>);
+
+impl LazyErrors {
+    #[inline(always)]
+    fn r<T: PartialOrd + Serialize + Copy>(
+        &mut self,
+        f: &'static str,
+        val: Option<T>,
+        min: T,
+        max: T,
+    ) {
+        if let Some(v) = val {
+            if v < min || v > max {
+                push_range_error(&mut self.0, f, v, min, max);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn c<T: Serialize + ?Sized>(
+        &mut self,
+        f: &'static str,
+        val: Option<&T>,
+        check: impl FnOnce(&T) -> Result<(), validator::ValidationError>,
+    ) {
+        if let Some(v) = val {
+            if let Err(err) = check(v) {
+                push_custom_error(&mut self.0, f, v, err);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn is_valid_logit_bias(bias: &HashMap<String, f32>) -> bool {
+    const SMALL_BIAS_KEYS: usize = 16;
+    if bias.len() <= SMALL_BIAS_KEYS {
+        let mut seen = [0i32; SMALL_BIAS_KEYS];
+        for (len, (key, &val)) in bias.iter().enumerate() {
+            let Some(id) = key.parse::<i32>().ok().filter(|&id| id >= 0) else {
+                return false;
+            };
+            if val > 100.0 || val < -100.0 || seen[..len].contains(&id) {
+                return false;
+            }
+            seen[len] = id;
+        }
+        return true;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(bias.len());
+    for (key, &val) in bias {
+        let Some(id) = key.parse::<i32>().ok().filter(|&id| id >= 0) else {
+            return false;
+        };
+        if val > 100.0 || val < -100.0 || !seen.insert(id) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(never)]
+fn is_valid_stop(stop: &StringOrArray) -> bool {
+    match stop {
+        StringOrArray::String(s) => !s.is_empty() && s.len() <= MAX_STOP_SEQUENCE_BYTES,
+        StringOrArray::Array(arr) => {
+            arr.len() <= 4
+                && arr
+                    .iter()
+                    .all(|s| !s.is_empty() && s.len() <= MAX_STOP_SEQUENCE_BYTES)
+        }
+    }
+}
+
+#[inline(always)]
+fn completion_request_is_valid(req: &CompletionRequest) -> bool {
+    if !matches!(req.prompt, CompletionPrompt::Text(_)) && !is_valid_prompt_batch(&req.prompt) {
+        return false;
+    }
+    if let Some(best_of) = req.best_of {
+        if best_of > 20
+            || req.n.is_some_and(|n| best_of < n)
+            || (req.stream && best_of > req.choices())
+        {
+            return false;
+        }
+    }
+    if let Some(v) = req.frequency_penalty {
+        if v < -2.0 || v > 2.0 {
+            return false;
+        }
+    }
+    if let Some(bias) = &req.logit_bias {
+        if !is_valid_logit_bias(bias) {
+            return false;
+        }
+    }
+    if let Some(v) = req.logprobs {
+        if v > 20 {
+            return false;
+        }
+    }
+    if let Some(v) = req.n {
+        if v == 0 || v > 128 {
+            return false;
+        }
+    }
+    if let Some(v) = req.presence_penalty {
+        if v < -2.0 || v > 2.0 {
+            return false;
+        }
+    }
+    if let Some(stop) = &req.stop {
+        if !is_valid_stop(stop) {
+            return false;
+        }
+    }
+    if let Some(v) = req.temperature {
+        if v < 0.0 || v > 2.0 {
+            return false;
+        }
+    }
+    if let Some(v) = req.top_p {
+        if !(v > 0.0 && v <= 1.0) {
+            return false;
+        }
+    }
+    if let Some(v) = req.top_k {
+        if v != -1 && v < 1 {
+            return false;
+        }
+    }
+    if let Some(v) = req.min_p {
+        if v < 0.0 || v > 1.0 {
+            return false;
+        }
+    }
+    if let Some(v) = req.repetition_penalty {
+        if v < 0.0 || v > 2.0 {
+            return false;
+        }
+    }
+    if req.stream_options.is_some() && !req.stream {
+        return false;
+    }
+    if let Some(min) = req.min_tokens {
+        if req.max_tokens.is_some_and(|max| min > max) {
+            return false;
+        }
+    }
+    let constraint_count =
+        req.regex.is_some() as u8 + req.ebnf.is_some() as u8 + req.json_schema.is_some() as u8;
+    constraint_count <= 1
+}
+
+#[cold]
+#[inline(never)]
+fn collect_completion_errors(req: &CompletionRequest) -> ValidationErrors {
+    let mut e = LazyErrors(None);
+    e.c("prompt", Some(&req.prompt), validate_completion_prompt);
+    e.r("best_of", req.best_of, 0, 20);
+    e.r("frequency_penalty", req.frequency_penalty, -2.0, 2.0);
+    e.c("logit_bias", req.logit_bias.as_ref(), validate_logit_bias);
+    e.r("logprobs", req.logprobs, 0, 20);
+    e.r("n", req.n, 1, 128);
+    e.r("presence_penalty", req.presence_penalty, -2.0, 2.0);
+    e.c("stop", req.stop.as_ref(), validate_stop);
+    e.r("temperature", req.temperature, 0.0, 2.0);
+    e.c("top_p", req.top_p.as_ref(), |&v| validate_top_p_value(v));
+    e.c("top_k", req.top_k.as_ref(), |&v| validate_top_k_value(v));
+    e.r("min_p", req.min_p, 0.0, 1.0);
+    e.r("repetition_penalty", req.repetition_penalty, 0.0, 2.0);
+    if let Some(errors) = e.0 {
+        return errors;
+    }
+    match validate_completion_cross_parameters(req) {
+        Err(err) => schema_error(err),
+        Ok(()) => ValidationErrors::new(),
+    }
+}
+
+impl Validate for CompletionRequest {
+    #[inline]
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        if completion_request_is_valid(self) {
+            return Ok(());
+        }
+        Err(collect_completion_errors(self))
+    }
+}
+
+impl<'v_a> ValidateArgs<'v_a> for CompletionRequest {
+    type Args = ();
+    #[inline]
+    fn validate_with_args(&self, (): Self::Args) -> Result<(), ValidationErrors> {
+        <Self as Validate>::validate(self)
+    }
+}
+
+#[inline(never)]
+fn is_valid_prompt_batch(prompt: &CompletionPrompt) -> bool {
+    if prompt.len() > MAX_BATCH_PROMPTS {
+        return false;
+    }
+    match prompt {
+        CompletionPrompt::Text(_) => true,
+        CompletionPrompt::Texts(texts) => !texts.is_empty(),
+        CompletionPrompt::TokenIds(ids) => !ids.is_empty(),
+        CompletionPrompt::TokenIdBatches(batches) => {
+            !batches.is_empty() && !batches.iter().any(Vec::is_empty)
+        }
+    }
+}
+
+#[inline]
 fn validate_completion_prompt(prompt: &CompletionPrompt) -> Result<(), validator::ValidationError> {
+    if matches!(prompt, CompletionPrompt::Text(_)) {
+        return Ok(());
+    }
+    validate_completion_prompt_batch(prompt)
+}
+
+#[cold]
+#[inline(never)]
+fn validate_completion_prompt_batch(
+    prompt: &CompletionPrompt,
+) -> Result<(), validator::ValidationError> {
     validate_batch_len("prompt", prompt.len())?;
     let message = match prompt {
         CompletionPrompt::Text(_) => None,
@@ -205,6 +738,8 @@ fn validate_completion_prompt(prompt: &CompletionPrompt) -> Result<(), validator
     }
 }
 
+#[cold]
+#[inline(never)]
 fn validate_completion_cross_parameters(
     req: &CompletionRequest,
 ) -> Result<(), validator::ValidationError> {
@@ -328,6 +863,61 @@ impl CompletionPrompt {
     }
 }
 
+#[inline]
+fn prompt_capacity<T>(size_hint: Option<usize>, extra: usize) -> usize {
+    const MAX_PREALLOC_BYTES: usize = 4096;
+    const {
+        assert!(size_of::<T>() > 0 && size_of::<T>() <= MAX_PREALLOC_BYTES);
+    }
+    let max_elems = 1usize << (MAX_PREALLOC_BYTES / size_of::<T>()).ilog2();
+    size_hint.map_or(extra, |hint| hint.saturating_add(extra).min(max_elems))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_token_id_unsigned<E: de::Error>(v: u64) -> E {
+    E::invalid_value(de::Unexpected::Unsigned(v), &"a token id")
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_token_id_signed<E: de::Error>(v: i64) -> E {
+    E::invalid_value(de::Unexpected::Signed(v), &"a token id")
+}
+
+fn read_token_id_vec<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Vec<u32>, A::Error> {
+    let mut ids = Vec::with_capacity(prompt_capacity::<u32>(seq.size_hint(), 0));
+    while let Some(id) = seq.next_element()? {
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+struct TokenIdVecSeed;
+
+impl<'de> de::DeserializeSeed<'de> for TokenIdVecSeed {
+    type Value = Vec<u32>;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct TokenIdVecVisitor;
+
+        impl<'de> Visitor<'de> for TokenIdVecVisitor {
+            type Value = Vec<u32>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                read_token_id_vec(seq)
+            }
+        }
+
+        deserializer.deserialize_seq(TokenIdVecVisitor)
+    }
+}
+
 /// Shape probe for the first element of an array `prompt`: it alone picks
 /// the variant, so the rest parses in place (as `InputIds` does) and a mixed
 /// array is refused with the element that breaks it.
@@ -351,28 +941,37 @@ impl<'de> Deserialize<'de> for FirstPromptItem {
                 f.write_str("a string, a token id or an array of token ids")
             }
 
+            #[inline]
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(FirstPromptItem::Text(v.to_owned()))
             }
 
+            #[inline]
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(FirstPromptItem::Text(v.to_owned()))
+            }
+
+            #[inline]
             fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
                 Ok(FirstPromptItem::Text(v))
             }
 
+            #[inline]
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
                 u32::try_from(v)
                     .map(FirstPromptItem::Id)
-                    .map_err(|_| E::invalid_value(de::Unexpected::Unsigned(v), &"a token id"))
+                    .map_err(|_| invalid_token_id_unsigned(v))
             }
 
+            #[inline]
             fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
                 u32::try_from(v)
                     .map(FirstPromptItem::Id)
-                    .map_err(|_| E::invalid_value(de::Unexpected::Signed(v), &"a token id"))
+                    .map_err(|_| invalid_token_id_signed(v))
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-                Deserialize::deserialize(SeqAccessDeserializer::new(seq)).map(FirstPromptItem::Ids)
+                read_token_id_vec(seq).map(FirstPromptItem::Ids)
             }
         }
 
@@ -380,7 +979,45 @@ impl<'de> Deserialize<'de> for FirstPromptItem {
     }
 }
 
+#[inline(never)]
+fn read_completion_prompt_seq<'de, A: SeqAccess<'de>>(
+    mut seq: A,
+) -> Result<CompletionPrompt, A::Error> {
+    // An empty array parses; validation refuses it by name.
+    let Some(first) = seq.next_element::<FirstPromptItem>()? else {
+        return Ok(CompletionPrompt::Texts(Vec::new()));
+    };
+    let hint = seq.size_hint();
+    match first {
+        FirstPromptItem::Text(text) => {
+            let mut texts = Vec::with_capacity(prompt_capacity::<String>(hint, 1));
+            texts.push(text);
+            while let Some(text) = seq.next_element()? {
+                texts.push(text);
+            }
+            Ok(CompletionPrompt::Texts(texts))
+        }
+        FirstPromptItem::Id(id) => {
+            let mut ids = Vec::with_capacity(prompt_capacity::<u32>(hint, 1));
+            ids.push(id);
+            while let Some(id) = seq.next_element()? {
+                ids.push(id);
+            }
+            Ok(CompletionPrompt::TokenIds(ids))
+        }
+        FirstPromptItem::Ids(head) => {
+            let mut batches = Vec::with_capacity(prompt_capacity::<Vec<u32>>(hint, 1));
+            batches.push(head);
+            while let Some(ids) = seq.next_element_seed(TokenIdVecSeed)? {
+                batches.push(ids);
+            }
+            Ok(CompletionPrompt::TokenIdBatches(batches))
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for CompletionPrompt {
+    #[inline]
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -396,46 +1033,24 @@ impl<'de> Deserialize<'de> for CompletionPrompt {
                 )
             }
 
+            #[inline(always)]
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(CompletionPrompt::Text(v.to_owned()))
             }
 
+            #[inline(always)]
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(CompletionPrompt::Text(v.to_owned()))
+            }
+
+            #[inline(always)]
             fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
                 Ok(CompletionPrompt::Text(v))
             }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                // An empty array parses; validation refuses it by name.
-                let Some(first) = seq.next_element::<FirstPromptItem>()? else {
-                    return Ok(CompletionPrompt::Texts(Vec::new()));
-                };
-                let capacity = seq.size_hint().unwrap_or(0).saturating_add(1);
-                match first {
-                    FirstPromptItem::Text(text) => {
-                        let mut texts = Vec::with_capacity(capacity);
-                        texts.push(text);
-                        while let Some(text) = seq.next_element()? {
-                            texts.push(text);
-                        }
-                        Ok(CompletionPrompt::Texts(texts))
-                    }
-                    FirstPromptItem::Id(id) => {
-                        let mut ids = Vec::with_capacity(capacity);
-                        ids.push(id);
-                        while let Some(id) = seq.next_element()? {
-                            ids.push(id);
-                        }
-                        Ok(CompletionPrompt::TokenIds(ids))
-                    }
-                    FirstPromptItem::Ids(head) => {
-                        let mut batches = Vec::with_capacity(capacity);
-                        batches.push(head);
-                        while let Some(ids) = seq.next_element()? {
-                            batches.push(ids);
-                        }
-                        Ok(CompletionPrompt::TokenIdBatches(batches))
-                    }
-                }
+            #[inline]
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                read_completion_prompt_seq(seq)
             }
         }
 
@@ -446,7 +1061,7 @@ impl<'de> Deserialize<'de> for CompletionPrompt {
 /// The complete (non-streamed) answer of the completions route, object
 /// `text_completion`: the choices with their texts, and the usage.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct CompletionResponse {
     pub id: String,
     pub object: String, // "text_completion"
@@ -460,7 +1075,7 @@ pub struct CompletionResponse {
 /// One generated alternative of a completion: its text, its index, the log
 /// probabilities when requested, the reason generation stopped and the stop
 /// condition it matched.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct CompletionChoice {
     pub text: String,
     pub index: u32,
@@ -475,7 +1090,7 @@ pub struct CompletionChoice {
 
 /// One chunk of a streamed completion, object `text_completion`: the choices'
 /// text pieces and, on the last chunk when requested, the usage.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct CompletionStreamResponse {
     pub id: String,
     pub object: String, // "text_completion"
@@ -491,7 +1106,7 @@ pub struct CompletionStreamResponse {
 /// One alternative's part of a streamed completion chunk: the text since the
 /// previous chunk, its index, the log probabilities when requested, and the
 /// finish reason once it stops.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct CompletionStreamChoice {
     pub text: String,
     pub index: u32,
@@ -499,6 +1114,177 @@ pub struct CompletionStreamChoice {
     /// the OpenAI API sends it.
     pub logprobs: Option<LogProbs>,
     pub finish_reason: Option<String>,
+}
+
+// Distinct `const SLOT` wrappers give each hot `SerializeStruct::serialize_field`
+// call its own single-caller monomorphization so LLVM inlines field framing and
+// folds `State::First`/`State::Rest` away without touching `serde_json`.
+struct InlineStr<'a, const SLOT: u8>(&'a str);
+
+impl<const SLOT: u8> Serialize for InlineStr<'_, SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0)
+    }
+}
+
+struct InlineU64<const SLOT: u8>(u64);
+
+impl<const SLOT: u8> Serialize for InlineU64<SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.0)
+    }
+}
+
+struct InlineU32<const SLOT: u8>(u32);
+
+impl<const SLOT: u8> Serialize for InlineU32<SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.0)
+    }
+}
+
+struct InlineNone<const SLOT: u8>;
+
+impl<const SLOT: u8> Serialize for InlineNone<SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_none()
+    }
+}
+
+struct InlineSome<'a, T: Serialize + ?Sized, const SLOT: u8>(&'a T);
+
+impl<T: Serialize + ?Sized, const SLOT: u8> Serialize for InlineSome<'_, T, SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(self.0)
+    }
+}
+
+impl Serialize for CompletionResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            object,
+            created,
+            model,
+            choices,
+            usage,
+            system_fingerprint,
+        } = self;
+        let len = 5 + usize::from(usage.is_some()) + usize::from(system_fingerprint.is_some());
+        let mut s = serializer.serialize_struct("CompletionResponse", len)?;
+        s.serialize_field("id", &InlineStr::<0>(id.as_str()))?;
+        s.serialize_field("object", &InlineStr::<1>(object.as_str()))?;
+        s.serialize_field("created", &InlineU64::<2>(*created))?;
+        s.serialize_field("model", &InlineStr::<3>(model.as_str()))?;
+        s.serialize_field("choices", choices.as_slice())?;
+        if let Some(usage) = usage {
+            s.serialize_field("usage", &InlineSome::<_, 5>(usage))?;
+        } else {
+            s.skip_field("usage")?;
+        }
+        if let Some(fp) = system_fingerprint {
+            s.serialize_field("system_fingerprint", &InlineSome::<_, 4>(fp.as_str()))?;
+        } else {
+            s.skip_field("system_fingerprint")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for CompletionChoice {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            text,
+            index,
+            logprobs,
+            finish_reason,
+            matched_stop,
+        } = self;
+        let len = 4 + usize::from(matched_stop.is_some());
+        let mut s = serializer.serialize_struct("CompletionChoice", len)?;
+        s.serialize_field("text", &InlineStr::<10>(text.as_str()))?;
+        s.serialize_field("index", &InlineU32::<11>(*index))?;
+        match logprobs {
+            Some(lp) => s.serialize_field("logprobs", &InlineSome::<_, 12>(lp))?,
+            None => s.serialize_field("logprobs", &InlineNone::<12>)?,
+        }
+        match finish_reason {
+            Some(reason) => {
+                s.serialize_field("finish_reason", &InlineSome::<_, 13>(reason.as_str()))?;
+            }
+            None => s.serialize_field("finish_reason", &InlineNone::<14>)?,
+        }
+        if let Some(stop) = matched_stop {
+            s.serialize_field("matched_stop", &InlineSome::<_, 15>(stop))?;
+        } else {
+            s.skip_field("matched_stop")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for CompletionStreamResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            object,
+            created,
+            choices,
+            model,
+            system_fingerprint,
+            usage,
+        } = self;
+        let len = 5 + usize::from(system_fingerprint.is_some()) + usize::from(usage.is_some());
+        let mut s = serializer.serialize_struct("CompletionStreamResponse", len)?;
+        s.serialize_field("id", &InlineStr::<20>(id.as_str()))?;
+        s.serialize_field("object", &InlineStr::<21>(object.as_str()))?;
+        s.serialize_field("created", &InlineU64::<22>(*created))?;
+        s.serialize_field("choices", choices.as_slice())?;
+        s.serialize_field("model", &InlineStr::<23>(model.as_str()))?;
+        if let Some(fp) = system_fingerprint {
+            s.serialize_field("system_fingerprint", &InlineSome::<_, 24>(fp.as_str()))?;
+        } else {
+            s.skip_field("system_fingerprint")?;
+        }
+        if let Some(usage) = usage {
+            s.serialize_field("usage", &InlineSome::<_, 25>(usage))?;
+        } else {
+            s.skip_field("usage")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for CompletionStreamChoice {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            text,
+            index,
+            logprobs,
+            finish_reason,
+        } = self;
+        let mut s = serializer.serialize_struct("CompletionStreamChoice", 4)?;
+        s.serialize_field("text", &InlineStr::<30>(text.as_str()))?;
+        s.serialize_field("index", &InlineU32::<31>(*index))?;
+        match logprobs {
+            Some(lp) => s.serialize_field("logprobs", &InlineSome::<_, 32>(lp))?,
+            None => s.serialize_field("logprobs", &InlineNone::<32>)?,
+        }
+        match finish_reason {
+            Some(reason) => {
+                s.serialize_field("finish_reason", &InlineSome::<_, 33>(reason.as_str()))?;
+            }
+            None => s.serialize_field("finish_reason", &InlineNone::<34>)?,
+        }
+        s.end()
+    }
 }
 
 #[cfg(test)]
@@ -894,5 +1680,252 @@ mod tests {
         assert_eq!(req(serde_json::json!({})).choices(), 1);
         assert_eq!(req(serde_json::json!({"n": 0})).choices(), 1);
         assert_eq!(req(serde_json::json!({"n": 2})).choices(), 2);
+    }
+
+    #[test]
+    fn completion_prompt_caps_forged_size_hint_and_grows_by_powers_of_two() {
+        use serde::de::value::{Error as ValError, StrDeserializer, U64Deserializer};
+
+        struct ForgedSeq<I> {
+            items: I,
+        }
+
+        impl<'de, I: Iterator<Item = &'static str>> SeqAccess<'de> for ForgedSeq<I> {
+            type Error = ValError;
+            fn size_hint(&self) -> Option<usize> {
+                Some(usize::MAX)
+            }
+            fn next_element_seed<T: de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, Self::Error> {
+                match self.items.next() {
+                    Some(s) => seed.deserialize(StrDeserializer::new(s)).map(Some),
+                    None => Ok(None),
+                }
+            }
+        }
+
+        struct ForgedIdSeq<I> {
+            items: I,
+        }
+
+        impl<'de, I: Iterator<Item = u64>> SeqAccess<'de> for ForgedIdSeq<I> {
+            type Error = ValError;
+            fn size_hint(&self) -> Option<usize> {
+                Some(usize::MAX)
+            }
+            fn next_element_seed<T: de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, Self::Error> {
+                match self.items.next() {
+                    Some(v) => seed.deserialize(U64Deserializer::new(v)).map(Some),
+                    None => Ok(None),
+                }
+            }
+        }
+
+        struct ForgedBatchSeq {
+            remaining: usize,
+        }
+
+        struct ForgedInnerSeqDeserializer;
+
+        impl<'de> Deserializer<'de> for ForgedInnerSeqDeserializer {
+            type Error = ValError;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_seq(ForgedIdSeq {
+                    items: [11u64, 22].into_iter(),
+                })
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        impl<'de> SeqAccess<'de> for ForgedBatchSeq {
+            type Error = ValError;
+            fn size_hint(&self) -> Option<usize> {
+                Some(usize::MAX)
+            }
+            fn next_element_seed<T: de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, Self::Error> {
+                if self.remaining == 0 {
+                    return Ok(None);
+                }
+                self.remaining -= 1;
+                seed.deserialize(ForgedInnerSeqDeserializer).map(Some)
+            }
+        }
+
+        let texts = read_completion_prompt_seq(ForgedSeq {
+            items: ["a", "b"].into_iter(),
+        })
+        .expect("forged texts size_hint must be capped");
+        let CompletionPrompt::Texts(v) = texts else {
+            panic!("expected Texts");
+        };
+        assert_eq!(v, vec!["a", "b"]);
+        assert_eq!(v.capacity(), 128);
+        assert!(v.capacity() * size_of::<String>() <= 4096);
+
+        let ids = read_completion_prompt_seq(ForgedIdSeq {
+            items: [1u64, 2, 3].into_iter(),
+        })
+        .expect("forged token ids size_hint must be capped");
+        let CompletionPrompt::TokenIds(v) = ids else {
+            panic!("expected TokenIds");
+        };
+        assert_eq!(v, vec![1, 2, 3]);
+        assert_eq!(v.capacity(), 1024);
+        assert!(v.capacity() * size_of::<u32>() <= 4096);
+
+        let batches = read_completion_prompt_seq(ForgedBatchSeq { remaining: 2 })
+            .expect("forged batches size_hint must be capped");
+        let CompletionPrompt::TokenIdBatches(v) = batches else {
+            panic!("expected TokenIdBatches");
+        };
+        assert_eq!(v, vec![vec![11, 22], vec![11, 22]]);
+        assert_eq!(v.capacity(), 128);
+        assert_eq!(v[0].capacity(), 1024);
+        assert_eq!(v[1].capacity(), 1024);
+
+        for len in [1usize, 16, 128, 129, 256] {
+            let val = serde_json::json!(vec!["x"; len]);
+            let CompletionPrompt::Texts(parsed) = serde_json::from_value(val).unwrap() else {
+                panic!("expected Texts");
+            };
+            let want_cap = if len <= 128 {
+                len
+            } else {
+                len.next_power_of_two()
+            };
+            assert_eq!(parsed.capacity(), want_cap, "texts len={len}");
+        }
+    }
+
+    #[test]
+    fn completion_validate_preserves_nan_boundaries_and_multi_error_collection() {
+        let mut nan_ok = req(serde_json::json!({}));
+        nan_ok.temperature = Some(f32::NAN);
+        nan_ok.frequency_penalty = Some(f32::NAN);
+        nan_ok.presence_penalty = Some(f32::NAN);
+        nan_ok.min_p = Some(f32::NAN);
+        nan_ok.repetition_penalty = Some(f32::NAN);
+        assert!(nan_ok.validate().is_ok());
+
+        let mut nan_top_p = req(serde_json::json!({}));
+        nan_top_p.top_p = Some(f32::NAN);
+        let errs = nan_top_p.validate().expect_err("NaN top_p must fail");
+        assert_eq!(
+            errs.field_errors()["top_p"][0].code,
+            "decimal_below_min_value"
+        );
+
+        let multi = req(serde_json::json!({
+            "prompt": [],
+            "best_of": 21,
+            "frequency_penalty": -2.5,
+            "logprobs": 21,
+            "n": 0,
+            "presence_penalty": 2.5,
+            "temperature": 2.5,
+            "top_p": 0.0,
+            "top_k": 0,
+            "min_p": 1.5,
+            "repetition_penalty": -0.1
+        }));
+        let errs = multi.validate().expect_err("multi-error request must fail");
+        let fields = errs.field_errors();
+        for key in [
+            "prompt",
+            "best_of",
+            "frequency_penalty",
+            "logprobs",
+            "n",
+            "presence_penalty",
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+        ] {
+            assert!(fields.contains_key(key), "missing error for {key}");
+        }
+        assert!(!fields.contains_key("__all__"));
+
+        for (extra, code) in [
+            (
+                serde_json::json!({"stream_options": {"include_usage": true}}),
+                "stream_options_requires_stream",
+            ),
+            (
+                serde_json::json!({"min_tokens": 10, "max_tokens": 5}),
+                "min_tokens_exceeds_max",
+            ),
+            (
+                serde_json::json!({"regex": "a", "ebnf": "b"}),
+                "multiple_constraints",
+            ),
+            (
+                serde_json::json!({"best_of": 1, "n": 2}),
+                "best_of_less_than_n",
+            ),
+            (
+                serde_json::json!({"stream": true, "best_of": 2}),
+                "best_of_not_supported_with_stream",
+            ),
+        ] {
+            let errs = req(extra.clone()).validate().expect_err("cross must fail");
+            assert_eq!(errs.field_errors()["__all__"][0].code, code, "{extra}");
+        }
+
+        let mut bias16: HashMap<String, f32> = (0..16).map(|i| (i.to_string(), 1.0)).collect();
+        let mut r16 = req(serde_json::json!({}));
+        r16.logit_bias = Some(bias16.clone());
+        assert!(r16.validate().is_ok());
+
+        bias16.insert("16".into(), f32::NAN);
+        r16.logit_bias = Some(bias16.clone());
+        assert!(r16.validate().is_ok());
+
+        bias16.insert("05".into(), 2.0);
+        r16.logit_bias = Some(bias16);
+        let dup17 = r16.validate().expect_err("duplicate token id at len 18");
+        assert_eq!(
+            dup17.field_errors()["logit_bias"][0].code,
+            "logit_bias_duplicate_key"
+        );
+
+        let max_stop = "x".repeat(MAX_STOP_SEQUENCE_BYTES);
+        assert!(req(serde_json::json!({"stop": max_stop}))
+            .validate()
+            .is_ok());
+        let long_stop = "x".repeat(MAX_STOP_SEQUENCE_BYTES + 1);
+        assert_eq!(
+            req(serde_json::json!({"stop": long_stop}))
+                .validate()
+                .expect_err("oversized stop")
+                .field_errors()["stop"][0]
+                .code,
+            "stop_sequence_too_long"
+        );
+        assert!(req(serde_json::json!({"stop": ["a", "b", "c", "d"]}))
+            .validate()
+            .is_ok());
+        assert_eq!(
+            req(serde_json::json!({"stop": ["a", "b", "c", "d", "e"]}))
+                .validate()
+                .expect_err("5 stops")
+                .field_errors()["stop"][0]
+                .code,
+            "array_above_max_length"
+        );
+        assert!(req(serde_json::json!({"stop": ""})).validate().is_err());
     }
 }

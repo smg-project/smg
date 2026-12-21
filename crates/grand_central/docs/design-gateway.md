@@ -773,12 +773,12 @@ A gateway under a controller restates a request's id on the request while the do
 While the document keeps none and issues no session id, a client's own value under that header stays as it came.
 A request that crossed the gateway's edge ahead of a push is decided with what stood under the header then.
 
-The gateway states one name to its controller, made once at the start: its host's name, a dash and its listen port, as `gateway-7c9f4-30000`.
-With no `HOSTNAME`, under port 0, or where the whole is no name a controller takes, it states a random one.
+The gateway states one name to its controller, made once at the start: under mutual TLS (`--grand-central-client-cert-path`), its verified client certificate subject; otherwise its host's name, a dash and its listen port, as `gateway-7c9f4-30000`.
+Without mutual TLS, with no `HOSTNAME`, under port 0, or where the whole is no name a controller takes, it states a random one.
 Two gateways that state one name end each other's session in turn, each with `ABORTED`, "a newer session of this gateway took this one's place".
-That is one host name and one port on two machines, or on two processes of one host that overlap.
+That is one certificate subject shared by two replicas under mutual TLS, or one host name and one port on two machines or two overlapping processes of one host.
 Each gateway's retry warning says so, with its name.
-No option names a gateway ([Run as a service](run-as-a-service.md#3-point-a-gateway-at-the-controller) says how to keep one live gateway under a name).
+No dedicated flag names a gateway outside its client certificate ([Run as a service](run-as-a-service.md#3-point-a-gateway-at-the-controller) says how to keep one live gateway under a name).
 
 The list is the controller's.
 Under the option the gateway's admin routes refuse a worker write: `POST`, `PUT`, `PATCH` and `DELETE` on `/workers` answer 409 `WORKER_CONTROLLER_OWNED`.
@@ -795,8 +795,9 @@ The dial is plain by default.
 Under a root file (`--grand-central-ca-cert-path`) it is TLS and never plain: the gateway trusts that root alone and holds the controller's certificate to the address's host.
 Its start reads the file as the dial does, by the crate's own call (`PemFile::check_as_root`).
 A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start.
-Of the list itself one thing is not built: the gateway presents no certificate of its own.
-Under mutual TLS the contract holds the name to the certificate's subject, and the change that brings the gateway's certificate settles the name there.
+
+With `--grand-central-client-cert-path` and `--grand-central-client-key-path`, the gateway checks its certificate chain, key match and subject at startup (`ClientIdentity::check`) and dials over mutual TLS.
+Its gateway name is the certificate subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN), and the link requires a matching `METHOD_MTLS` welcome.
 
 A followed worker's breaker takes the gateway's own settings, as the breaker of a worker the gateway registers does: the four breaker options, their defaults where none is stated, and the switch that turns the breaker off.
 The gateway hands them to the holder of worker objects (`Objects::with_circuit_breaker`), and each object is built with them.

@@ -22,6 +22,7 @@ use crate::{
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
         metadata::{parse_bootstrap_port_label, DISAGGREGATION_BOOTSTRAP_PORT_LABEL},
+        running_window::first_count,
     },
     jobs::WorkerRegistrationMode,
     labels::{has_control_character, SUPPORTS_VISION_LABEL},
@@ -96,6 +97,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         };
 
         let model_card = build_model_card(model_id, config, &labels, &settings.model_aliases);
+        let operator_card = config.models.find(model_id).cloned().map(Arc::new);
         let runtime_type = match context.data.detected_runtime_type.as_deref() {
             Some(s) => s.parse::<RuntimeType>().unwrap_or(config.runtime_type),
             None => config.runtime_type,
@@ -267,6 +269,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                 if let Some(ref slot) = zmq_rank_connection {
                     builder = builder.shared_engine_connection(Arc::clone(slot));
                 }
+                builder.operator_card.clone_from(&operator_card);
                 builder = builder.connect_signal_tx(registry.connect_signal_sender());
 
                 Arc::new(builder.build()) as Arc<dyn Worker>
@@ -495,7 +498,8 @@ pub fn build_model_card(
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
-    let mut card = card_from_labels(config.models.find(model_id), model_id, labels);
+    let name = config.redacted_url();
+    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, Some(&name));
 
     // Attach each new alias once. The map names an alias once, so only the card's own
     // aliases (searched here) can repeat one.
@@ -509,15 +513,17 @@ pub fn build_model_card(
     card
 }
 
-/// `card` with each field that still matches `labels_before` derived again from `labels_now`, and
-/// the names of the fields that changed.
+/// Re-derives label-backed fields of a model card by value alone: any field
+/// matching `labels_before` follows `labels_now`, even if set by hand. Call
+/// [`card_for_worker_labels`] on a live worker to keep operator-card overrides.
+/// Keeps `card.id` and returns the names of the fields that changed.
 pub fn model_card_for_labels(
     card: &ModelCard,
     labels_before: &HashMap<String, String>,
     labels_now: &HashMap<String, String>,
 ) -> (ModelCard, Vec<&'static str>) {
-    let before = card_from_labels(None, &card.id, labels_before);
-    let now = card_from_labels(None, &card.id, labels_now);
+    let before = card_from_labels(None, &card.id, labels_before, None);
+    let now = card_from_labels(None, &card.id, labels_now, None);
     let mut next = card.clone();
     let mut changed = Vec::new();
     macro_rules! follow {
@@ -542,11 +548,40 @@ pub fn model_card_for_labels(
     (next, changed)
 }
 
+/// As [`model_card_for_labels`], keeping fields registration took from the operator's card.
+pub fn card_for_worker_labels(
+    worker: &dyn Worker,
+    card: &ModelCard,
+    before: &HashMap<String, String>,
+    now: &HashMap<String, String>,
+) -> (ModelCard, Vec<&'static str>) {
+    let (mut next, mut changed) = model_card_for_labels(card, before, now);
+    if let Some(own) = worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .and_then(|w| w.operator_card.as_deref())
+        .filter(|own| own.id == card.id)
+    {
+        macro_rules! keep {
+            ($($f:ident),+) => {$(
+                if own.$f.is_some() {
+                    next.$f.clone_from(&card.$f);
+                    changed.retain(|&n| n != stringify!($f));
+                }
+            )+};
+        }
+        keep!(context_length, tokenizer_path);
+        keep!(tool_parser, reasoning_parser);
+    }
+    (next, changed)
+}
+
 /// `operator_card` completed from the labels, or a card from the labels alone.
 fn card_from_labels(
     operator_card: Option<&ModelCard>,
     model_id: &str,
     labels: &HashMap<String, String>,
+    worker: Option<&str>,
 ) -> ModelCard {
     let user_provided = operator_card.is_some();
     let mut card = operator_card
@@ -582,11 +617,7 @@ fn card_from_labels(
     }
 
     if card.context_length.is_none() {
-        card.context_length = CONTEXT_WINDOW_LABELS
-            .iter()
-            .find_map(|k| labels.get(*k))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&n| n > 0);
+        card.context_length = first_count(labels, &CONTEXT_WINDOW_LABELS, worker);
     }
 
     if card.tokenizer_path.is_none() {

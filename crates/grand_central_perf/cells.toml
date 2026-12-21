@@ -660,6 +660,20 @@ args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} 
 control = "plain"
 
 [[cell]]
+name = "listed-tenants-1024"
+part = "A tenant limit in `count-only` over 1,024 tenants that the spec lists by id, each request stating one by its id's fingerprint, with every counter populated before timing."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --listed-tenants 1024'
+control = "plain"
+
+[[cell]]
+name = "named-tenants-1024"
+part = "That limit, naming each of the 1,024 tenants with an amount of its own: one lookup of the tenant's fingerprint finds the budget that judges its counter."
+program = "in_process"
+args = '--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --limit tenant --listed-tenants 1024 --limit-named 1'
+control = "listed-tenants-1024"
+
+[[cell]]
 name = "tenants-new"
 part = "A tenant limit in `count-only`. Each request between the two run lengths adds one counter. Both runs replay the warm-up seeds and stay within 65,536 counters."
 program = "in_process"

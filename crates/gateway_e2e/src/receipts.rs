@@ -38,13 +38,11 @@ impl Sent {
         self.echoed_id.as_deref().unwrap_or(&self.id)
     }
 
-    /// The base key SMG's gRPC routers stamp on wire receipts: non-empty `body.rid`,
-    /// else the effective request ID.
-    pub(crate) fn wire_key(&self) -> &str {
+    /// The wire key this request owns: `body.rid` (even empty), else a non-empty effective ID.
+    pub(crate) fn wire_key(&self) -> Option<&str> {
         self.rid
             .as_deref()
-            .filter(|rid| !rid.is_empty())
-            .unwrap_or_else(|| self.effective_id())
+            .or_else(|| Some(self.effective_id()).filter(|id| !id.is_empty()))
     }
 }
 
@@ -74,6 +72,8 @@ pub struct Receipts {
     ambiguous_notes: Vec<String>,
     #[serde(skip)]
     ambiguous_by_sent: Vec<Option<usize>>,
+    #[serde(skip)]
+    unowned: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent: Vec<Sent>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -82,6 +82,8 @@ pub struct Receipts {
     pub unmatched: Vec<Receipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ambiguous: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grpc: bool,
 }
 
 #[derive(Deserialize)]
@@ -94,6 +96,8 @@ struct ReceiptsRepr {
     unmatched: Vec<Receipt>,
     #[serde(default)]
     ambiguous: BTreeMap<String, String>,
+    #[serde(default)]
+    grpc: bool,
 }
 
 impl From<ReceiptsRepr> for Receipts {
@@ -103,13 +107,20 @@ impl From<ReceiptsRepr> for Receipts {
             by_id: raw.by_id,
             unmatched: raw.unmatched,
             ambiguous: raw.ambiguous,
+            grpc: raw.grpc,
             ..Self::default()
         };
         let owners = owner_maps(&receipts.sent);
-        let (notes, by_sent) =
-            classify_ambiguity(&receipts.sent, &owners, &receipts.unmatched, None);
+        let (notes, by_sent, unowned) = classify_ambiguity(
+            &receipts.sent,
+            &owners,
+            &receipts.unmatched,
+            receipts.grpc,
+            None,
+        );
         receipts.ambiguous_notes = notes;
         receipts.ambiguous_by_sent = by_sent;
+        receipts.unowned = unowned;
         receipts
     }
 }
@@ -155,6 +166,7 @@ impl Receipts {
             self.reserve(rid);
         }
         self.ambiguous_by_sent.clear();
+        self.unowned.clear();
         self.sent.push(Sent {
             id: id.clone(),
             echoed_id: None,
@@ -187,6 +199,7 @@ impl Receipts {
             .find(|entry| entry.send == send && entry.number == number)
         {
             self.ambiguous_by_sent.clear();
+            self.unowned.clear();
             if entry.id == echoed_id {
                 entry.echoed_id = None;
             } else {
@@ -207,7 +220,13 @@ impl Receipts {
 
         let owners = owner_maps(&self.sent);
         for receipt in receipts {
-            match resolve(&receipt, &owners.http, &owners.effective, &owners.wire) {
+            match resolve(
+                &receipt,
+                &owners.http,
+                &owners.effective,
+                &owners.wire,
+                self.grpc,
+            ) {
                 Resolved::Matched(idx) => self.by_sent[idx].push(receipt),
                 Resolved::AmbiguousKey(..)
                 | Resolved::AmbiguousOverlap { .. }
@@ -216,14 +235,16 @@ impl Receipts {
         }
         self.unmatched
             .sort_by_key(|receipt| (receipt.arrived_unix_ns, receipt.seq));
-        let (notes, by_sent) = classify_ambiguity(
+        let (notes, by_sent, unowned) = classify_ambiguity(
             &self.sent,
             &owners,
             &self.unmatched,
+            self.grpc,
             Some(&mut self.ambiguous),
         );
         self.ambiguous_notes = notes;
         self.ambiguous_by_sent = by_sent;
+        self.unowned = unowned;
         for (idx, group) in self.by_sent.iter_mut().enumerate() {
             if group.is_empty() {
                 continue;
@@ -295,6 +316,14 @@ impl Receipts {
         self.by_id.get(id).map_or(&[], Vec::as_slice)
     }
 
+    /// Unowned receipts that could belong to `id`; empty if `id` already has one.
+    pub fn unowned_for(&self, id: &str) -> impl Iterator<Item = &Receipt> {
+        let idx = self.of(id).is_empty().then_some(self.unowned.as_slice());
+        idx.into_iter()
+            .flatten()
+            .filter_map(|&i| self.unmatched.get(i))
+    }
+
     pub fn attempts(&self, id: &str) -> usize {
         self.of(id).len()
     }
@@ -304,6 +333,32 @@ impl Receipts {
             .iter()
             .map(|receipt| receipt.worker.as_str())
             .collect()
+    }
+
+    /// A request's receipts, or an error when they cannot be correlated (stale index,
+    /// ambiguity, empty gRPC `body.rid`, or an ID the gateway replaces).
+    pub(crate) fn correlation_of(&self, send: &str, number: u32) -> Result<&[Receipt], String> {
+        let n = self.sent.len();
+        if self.by_sent.len() != n || self.ambiguous_by_sent.len() != n {
+            return Err("receipts are not indexed".into());
+        }
+        let i = self
+            .sent
+            .iter()
+            .position(|e| e.send == send && e.number == number)
+            .ok_or_else(|| format!("request {} was not recorded", number + 1))?;
+        if let Some(note) = self.ambiguous_by_sent[i] {
+            return Err(self.ambiguous_notes[note].clone());
+        }
+        let entry = &self.sent[i];
+        let id = entry.effective_id();
+        if self.grpc && entry.rid.as_deref() == Some("") {
+            return Err("empty `body.rid`".into());
+        }
+        if !is_acceptable_inbound_id(id) {
+            return Err(format!("request id `{id}` is replaced by the gateway"));
+        }
+        Ok(self.by_sent[i].as_slice())
     }
 
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {
@@ -380,8 +435,7 @@ fn owner_maps(sent: &[Sent]) -> OwnerMaps<'_> {
                 record_owner(&mut owners.http, echoed, idx);
             }
         }
-        let wire_key = entry.wire_key();
-        if !wire_key.is_empty() {
+        if let Some(wire_key) = entry.wire_key() {
             record_owner(&mut owners.wire, wire_key, idx);
         }
     }
@@ -392,10 +446,12 @@ fn classify_ambiguity(
     sent: &[Sent],
     owners: &OwnerMaps<'_>,
     unmatched: &[Receipt],
+    grpc: bool,
     mut public_map: Option<&mut BTreeMap<String, String>>,
-) -> (Vec<String>, Vec<Option<usize>>) {
+) -> (Vec<String>, Vec<Option<usize>>, Vec<usize>) {
     let mut notes = Vec::new();
     let mut by_sent = vec![None; sent.len()];
+    let mut unowned = Vec::new();
     let mut ambiguous_sent_keys: HashMap<&str, usize> = HashMap::new();
     let mut ambiguous_effective_keys: HashMap<&str, usize> = HashMap::new();
     let mut ambiguous_http_keys: HashMap<&str, usize> = HashMap::new();
@@ -437,8 +493,8 @@ fn classify_ambiguity(
         }
     }
 
-    for receipt in unmatched {
-        match resolve(receipt, &owners.http, &owners.effective, &owners.wire) {
+    for (idx, receipt) in unmatched.iter().enumerate() {
+        match resolve(receipt, &owners.http, &owners.effective, &owners.wire, grpc) {
             Resolved::AmbiguousKey(key, ownership, kind) => {
                 let target = match kind {
                     AmbiguousKind::Http => &mut ambiguous_http_keys,
@@ -507,7 +563,8 @@ fn classify_ambiguity(
                     }
                 }
             }
-            Resolved::Matched(_) | Resolved::Unmatched => {}
+            Resolved::Unmatched => unowned.push(idx),
+            Resolved::Matched(_) => {}
         }
     }
 
@@ -526,17 +583,16 @@ fn classify_ambiguity(
                     .and_then(|echoed| ambiguous_http_keys.get(echoed))
             })
             .or_else(|| {
-                let wire_key = entry.wire_key();
-                (!wire_key.is_empty())
-                    .then(|| ambiguous_wire_keys.get(wire_key))
-                    .flatten()
+                entry
+                    .wire_key()
+                    .and_then(|key| ambiguous_wire_keys.get(key))
             });
         if let Some(&note_idx) = note_idx {
             by_sent[idx] = Some(note_idx);
         }
     }
 
-    (notes, by_sent)
+    (notes, by_sent, unowned)
 }
 
 #[derive(Clone, Copy)]
@@ -713,6 +769,7 @@ fn resolve<'s, 'r>(
     http_owners: &HashMap<&'s str, Ownership>,
     effective_id_owners: &HashMap<&'s str, Ownership>,
     wire_owners: &HashMap<&'s str, Ownership>,
+    grpc: bool,
 ) -> Resolved<'s, 'r> {
     if let Some(id) = receipt.x_request_id.as_deref() {
         if let Some((&key, &ownership)) = http_owners.get_key_value(id) {
@@ -732,7 +789,7 @@ fn resolve<'s, 'r>(
             };
         }
     }
-    if receipt.request_id.is_empty() {
+    if !grpc && receipt.request_id.is_empty() {
         return Resolved::Unmatched;
     }
     resolve_wire_id(&receipt.request_id, wire_owners)
@@ -745,7 +802,7 @@ fn resolve_wire_id<'s, 'r>(
 ) -> Resolved<'s, 'r> {
     let mut uniques = Vec::new();
     let mut shared = Vec::new();
-    for candidate in std::iter::once(wire).chain(derived_bases(wire)) {
+    for candidate in std::iter::once(wire).chain(wire_bases(wire, true)) {
         if let Some((&key, &ownership)) = wire_owners.get_key_value(candidate) {
             match ownership {
                 Ownership::Unique(idx) => {
@@ -786,12 +843,16 @@ fn resolve_wire_id<'s, 'r>(
     }
 }
 
-/// Base IDs that SMG's gRPC routers turn into `text` by appending pair, sub-request, UUID, encode
-/// or batch suffixes.
-pub(crate) fn derived_bases<'a>(text: &'a str) -> Vec<&'a str> {
+/// Non-empty base IDs that SMG's gRPC routers turn into `text` by appending pair, sub-request,
+/// UUID, encode or batch suffixes; `resolve_wire_id` also tries the empty base.
+pub(crate) fn derived_bases(text: &str) -> Vec<&str> {
+    wire_bases(text, false)
+}
+
+fn wire_bases<'a>(text: &'a str, empty: bool) -> Vec<&'a str> {
     let mut bases = Vec::new();
     let mut push = |candidate: &'a str| {
-        if !candidate.is_empty() && candidate != text && !bases.contains(&candidate) {
+        if (empty || !candidate.is_empty()) && candidate != text && !bases.contains(&candidate) {
             bases.push(candidate);
         }
     };

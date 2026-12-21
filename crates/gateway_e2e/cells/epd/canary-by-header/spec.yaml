@@ -3,7 +3,6 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-setup, x-canary]
-  max_report_age_ms: 30000
 admissions:
   setup:
     load_limits:
