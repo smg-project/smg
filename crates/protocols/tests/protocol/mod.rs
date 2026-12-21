@@ -6,6 +6,7 @@ mod completion;
 mod decisions;
 mod deepseek_profile;
 mod embedding;
+mod generate;
 mod interactions;
 mod kimi_endless;
 mod messages;

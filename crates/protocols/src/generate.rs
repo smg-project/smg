@@ -1,6 +1,10 @@
 use std::{collections::HashMap, fmt, sync::Arc};
 
-use serde::{de, Deserialize, Deserializer, Serialize};
+use serde::{
+    de,
+    ser::{SerializeSeq, SerializeStruct},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::{Map, Value};
 use validator::{Validate, ValidateArgs, ValidationError, ValidationErrors};
 
@@ -785,7 +789,7 @@ impl GenerationRequest for GenerateRequest {
 ///   {"text": "...", "output_ids": [...], "meta_info": {...}}
 /// ]
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct GenerateResponse {
     pub text: String,
     pub output_ids: Vec<u32>,
@@ -799,7 +803,7 @@ pub struct GenerateResponse {
 
 /// Metadata for a single generate completion
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct GenerateMetaInfo {
     pub id: String,
     pub finish_reason: GenerateFinishReason,
@@ -815,7 +819,7 @@ pub struct GenerateMetaInfo {
 }
 
 /// Finish reason for generate endpoint
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum GenerateFinishReason {
     Length {
@@ -837,6 +841,145 @@ pub enum GenerateFinishReason {
 pub enum GenerateFinishType {
     Length,
     Stop,
+}
+
+// Distinct const slots give each hot `SerializeStruct::serialize_field` and
+// `SerializeSeq::serialize_element` call a single monomorphized site so LLVM
+// inlines field framing without altering wire JSON or Serde data-model events.
+#[repr(transparent)]
+struct SerSlot<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for SerSlot<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+#[repr(transparent)]
+struct SerSome<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for SerSome<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(&self.0)
+    }
+}
+
+#[repr(transparent)]
+struct InlineU32Slice<'a, const SLOT: u8>(&'a [u32]);
+
+impl<const SLOT: u8> Serialize for InlineU32Slice<'_, SLOT> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for &id in self.0 {
+            seq.serialize_element(&SerSlot::<SLOT, _>(id))?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for GenerateResponse {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            text,
+            output_ids,
+            prompt_token_ids,
+            meta_info,
+        } = self;
+        let len = 3 + usize::from(prompt_token_ids.is_some());
+        let mut s = serializer.serialize_struct("GenerateResponse", len)?;
+        s.serialize_field("text", &SerSlot::<0, _>(text.as_str()))?;
+        s.serialize_field("output_ids", &InlineU32Slice::<1>(output_ids.as_slice()))?;
+        if let Some(ids) = prompt_token_ids {
+            s.serialize_field(
+                "prompt_token_ids",
+                &SerSome::<2, _>(InlineU32Slice::<3>(ids.as_ref())),
+            )?;
+        } else {
+            s.skip_field("prompt_token_ids")?;
+        }
+        s.serialize_field("meta_info", &SerSlot::<4, _>(meta_info))?;
+        s.end()
+    }
+}
+
+impl Serialize for GenerateMetaInfo {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            finish_reason,
+            prompt_tokens,
+            weight_version,
+            input_token_logprobs,
+            output_token_logprobs,
+            completion_tokens,
+            cached_tokens,
+            reasoning_tokens,
+            e2e_latency,
+            matched_stop,
+        } = self;
+        let len = 7
+            + usize::from(input_token_logprobs.is_some())
+            + usize::from(output_token_logprobs.is_some())
+            + usize::from(reasoning_tokens.is_some())
+            + usize::from(matched_stop.is_some());
+        let mut s = serializer.serialize_struct("GenerateMetaInfo", len)?;
+        s.serialize_field("id", &SerSlot::<5, _>(id.as_str()))?;
+        s.serialize_field("finish_reason", &SerSlot::<6, _>(finish_reason))?;
+        s.serialize_field("prompt_tokens", &SerSlot::<7, _>(*prompt_tokens))?;
+        s.serialize_field("weight_version", &SerSlot::<8, _>(weight_version.as_str()))?;
+        if let Some(lp) = input_token_logprobs {
+            s.serialize_field("input_token_logprobs", &SerSome::<9, _>(lp))?;
+        } else {
+            s.skip_field("input_token_logprobs")?;
+        }
+        if let Some(lp) = output_token_logprobs {
+            s.serialize_field("output_token_logprobs", &SerSome::<10, _>(lp))?;
+        } else {
+            s.skip_field("output_token_logprobs")?;
+        }
+        s.serialize_field("completion_tokens", &SerSlot::<11, _>(*completion_tokens))?;
+        s.serialize_field("cached_tokens", &SerSlot::<12, _>(*cached_tokens))?;
+        if let Some(v) = *reasoning_tokens {
+            s.serialize_field("reasoning_tokens", &SerSome::<13, _>(v))?;
+        } else {
+            s.skip_field("reasoning_tokens")?;
+        }
+        s.serialize_field("e2e_latency", &SerSlot::<14, _>(*e2e_latency))?;
+        if let Some(stop) = matched_stop {
+            s.serialize_field("matched_stop", &SerSome::<15, _>(stop))?;
+        } else {
+            s.skip_field("matched_stop")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for GenerateFinishReason {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Length {
+                finish_type,
+                length,
+            } => {
+                let mut s = serializer.serialize_struct("GenerateFinishReason", 2)?;
+                s.serialize_field("type", &SerSlot::<16, _>(finish_type))?;
+                s.serialize_field("length", &SerSlot::<17, _>(*length))?;
+                s.end()
+            }
+            Self::Stop { finish_type } => {
+                let mut s = serializer.serialize_struct("GenerateFinishReason", 1)?;
+                s.serialize_field("type", &SerSlot::<18, _>(finish_type))?;
+                s.end()
+            }
+            Self::Other(value) => value.serialize(serializer),
+        }
+    }
 }
 
 #[cfg(test)]
