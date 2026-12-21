@@ -350,7 +350,7 @@ impl EncodeLists<'_> {
         };
         let encoders = encoders.unwrap_or_else(|| engine.members_of(self.encoders));
         let pools = [prefill, decode, encoders];
-        let read = || engine.worker_verdicts(&request.facts, &pools, loads, now);
+        let read = || engine.worker_verdicts(&request.facts, &pools, loads, now, true);
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref());

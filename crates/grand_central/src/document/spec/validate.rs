@@ -1186,10 +1186,7 @@ fn check_estimated_alike(
         let own = sources.of_binding(earlier);
         let (first_ring, first_encode) = (binding_ring(earlier), encode_ring(earlier));
         if most != u32::MAX && beside.leaves_to_none(first) {
-            let key = own.as_ref().map(|_| match document.view.routing_key {
-                Some(_) => "view.routing_key".to_owned(),
-                None => format!("bindings[{first}].sessions"),
-            });
+            let key = own.as_ref().map(|_| "view.routing_key".to_owned());
             check_estimated_alone(first, key, first_ring.is_some() || first_encode.is_some())?;
         }
         let last = beside.reach_of_a_request(first).min(specs.len() - 1);
@@ -1409,9 +1406,8 @@ fn check_binding_rules(
             let reason = "a rule the document lists under `sessions`";
             return Err(at.bad("sessions", format!("{name:?}"), reason));
         };
-        check_sessions(sessions, name, cx.view, cx.index)?;
+        let routing_key = check_sessions(name, cx.view, at)?;
         if sessions.issue_session_id {
-            let routing_key = cx.view.routing_key.as_ref();
             let issued =
                 check_issued_id(sessions, name, cx.index, cx.issues_session_ids, routing_key);
             if let Some((path, what)) = issued? {
@@ -1726,7 +1722,7 @@ impl PolicySpec {
         check_tenants(self, stated.tenants, &mut deferred)?;
         check_tenants_listed(self)?;
         // The sticky rules, each by its own shape, ahead of the bindings that name them.
-        check_session_rules(&self.sessions, &self.view, denied_headers)?;
+        check_session_rules(&self.sessions)?;
         // A binding addresses its profile by position in the built vector, which holds every
         // profile only once the deferred check has passed; the bound keeps the position in a u16.
         let mut positions: BTreeMap<&str, u16> = BTreeMap::new();
