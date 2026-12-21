@@ -408,7 +408,42 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
         ),
         (Value::from(",abc"), "split", vec![Value::from(",")], true),
         (Value::from("abc,"), "split", vec![Value::from(",")], true),
+        (Value::from(",abc,"), "split", vec![Value::from(",")], true),
+        (Value::from("a,,b"), "split", vec![Value::from(",")], true),
         (Value::from(","), "split", vec![Value::from(",")], true),
+        (Value::from(",,"), "split", vec![Value::from(",")], true),
+        (Value::from(",,a,,"), "split", vec![Value::from(",")], true),
+        (
+            Value::from("αβaαβbαβ"),
+            "split",
+            vec![Value::from("αβ")],
+            true,
+        ),
+        (Value::from("αβ"), "split", vec![Value::from("αβ")], true),
+        (
+            Value::from("a,b,c"),
+            "split",
+            vec![Value::from(","), Value::from(2)],
+            true,
+        ),
+        (
+            Value::from("a,b,c"),
+            "split",
+            vec![Value::from(","), Value::from(5)],
+            true,
+        ),
+        (
+            Value::from("a,b,c"),
+            "split",
+            vec![Value::from(","), Value::from(i64::MAX)],
+            true,
+        ),
+        (
+            Value::from_safe_string("<b>a</b><b>b</b>".to_owned()),
+            "split",
+            vec![Value::from("</b>")],
+            true,
+        ),
         (Value::from(""), "split", vec![Value::from(",")], true),
         (Value::from("ab"), "split", vec![Value::from("")], true),
         (
@@ -705,9 +740,81 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
             true,
         ),
         (
+            Value::from("aaa"),
+            "replace",
+            vec![Value::from("aa"), Value::from("b")],
+            true,
+        ),
+        (
+            Value::from("aaaa"),
+            "replace",
+            vec![Value::from("aa"), Value::from("b")],
+            true,
+        ),
+        (
+            Value::from("aaaa"),
+            "replace",
+            vec![Value::from("aa"), Value::from("b"), Value::from(1)],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X")],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X"), Value::from(2)],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X"), Value::from(5)],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X"), Value::from(-5)],
+            true,
+        ),
+        (
+            Value::from("abab"),
+            "replace",
+            vec![Value::from("ab"), Value::from("X"), Value::from(i32::MIN)],
+            true,
+        ),
+        (
+            Value::from("aXbX"),
+            "replace",
+            vec![Value::from("X"), Value::from("")],
+            true,
+        ),
+        (
+            Value::from("x"),
+            "replace",
+            vec![Value::from("x"), Value::from("yyyyy")],
+            true,
+        ),
+        (
+            Value::from("αβγ"),
+            "replace",
+            vec![Value::from("β"), Value::from("Β")],
+            true,
+        ),
+        (
             safe.clone(),
             "replace",
             vec![Value::from("z"), Value::from("Z")],
+            true,
+        ),
+        (
+            safe.clone(),
+            "replace",
+            vec![Value::from("hello"), Value::from("HI")],
             true,
         ),
         (
@@ -801,6 +908,7 @@ fn python_string_methods_seeded_sweep_matches_pycompat() {
 
     let alphabet = [
         "a",
+        "aa",
         "b",
         ",",
         " ",
@@ -811,11 +919,13 @@ fn python_string_methods_seeded_sweep_matches_pycompat() {
         "\u{0085}",
         "\u{200b}",
         "α",
+        "αβ",
         "日",
         "\u{fdd0}",
         "\u{fdd1}",
         "<channel|>",
     ];
+    let hit_patterns = ["a", "aa", ",", "α", "αβ", "<channel|>", ""];
     let methods = ["split", "strip", "lstrip", "rstrip", "replace"];
     let mut rng = 0x5EED_CAFE_1234_5678u64;
     let next = |r: &mut u64| {
@@ -834,9 +944,23 @@ fn python_string_methods_seeded_sweep_matches_pycompat() {
     };
     let kw = Value::from(Kwargs::from_iter([("k", Value::from(1))]));
 
-    for step in 0..4000usize {
+    for step in 0..300_000usize {
+        let method = methods[(next(&mut rng) as usize) % methods.len()];
+        let mut seeded_hit: Option<&str> = None;
         let recv = match (next(&mut rng) as usize) % 10 {
-            0..=5 => Value::from(rand_str(&mut rng, 8)),
+            0..=3 => Value::from(rand_str(&mut rng, 8)),
+            4..=5 => {
+                let pat = hit_patterns[(next(&mut rng) as usize) % hit_patterns.len()];
+                seeded_hit = Some(pat);
+                let base = rand_str(&mut rng, 5);
+                let s = match (next(&mut rng) as usize) % 4 {
+                    0 => format!("{pat}{base}"),
+                    1 => format!("{base}{pat}{pat}"),
+                    2 => format!("{base}{pat}"),
+                    _ => format!("{pat}{base}{pat}"),
+                };
+                Value::from(s)
+            }
             6 => Value::from_safe_string(rand_str(&mut rng, 6)),
             7 => Value::from(format!("{}{}", "x".repeat(26), rand_str(&mut rng, 4))),
             8 => Value::from_bytes(rand_str(&mut rng, 4).into_bytes()),
@@ -847,35 +971,65 @@ fn python_string_methods_seeded_sweep_matches_pycompat() {
                 _ => Value::from(vec!["a"]),
             },
         };
-        let method = methods[(next(&mut rng) as usize) % methods.len()];
-        let arity = (next(&mut rng) as usize) % 4;
+        let arity = if seeded_hit.is_some() && matches!(method, "split" | "replace") {
+            match method {
+                "split" => 1 + ((next(&mut rng) as usize) % 2),
+                _ => 2 + ((next(&mut rng) as usize) % 2),
+            }
+        } else {
+            (next(&mut rng) as usize) % 4
+        };
         let mut args = Vec::with_capacity(arity);
-        for _ in 0..arity {
-            let v = match (next(&mut rng) as usize) % 14 {
-                0..=4 => Value::from(rand_str(&mut rng, 4)),
-                5 => Value::from(()),
-                6 => Value::UNDEFINED,
-                7 => Value::from(0i64),
-                8 => Value::from(-1i64),
-                9 => Value::from(2i64),
-                10 => Value::from((next(&mut rng) & 1) == 0),
-                11 => Value::from(0.0f64),
-                12 => Value::from(u64::MAX),
-                _ => kw.clone(),
+        for arg_idx in 0..arity {
+            let v = if arg_idx == 0 {
+                if let Some(pat) = seeded_hit {
+                    Value::from(pat)
+                } else {
+                    Value::from(rand_str(&mut rng, 4))
+                }
+            } else {
+                match (next(&mut rng) as usize) % 14 {
+                    0..=4 => Value::from(rand_str(&mut rng, 4)),
+                    5 => Value::from(()),
+                    6 => Value::UNDEFINED,
+                    7 => Value::from(0i64),
+                    8 => Value::from(-1i64),
+                    9 => Value::from(2i64),
+                    10 => Value::from((next(&mut rng) & 1) == 0),
+                    11 => Value::from(0.0f64),
+                    12 => Value::from(u64::MAX),
+                    _ => kw.clone(),
+                }
             };
             args.push(v);
         }
-        let label = format!("step={step} {method}({args:?}) on {recv:?}");
         let ours = python_method_callback(state, &recv, method, &args);
         let fallback =
             minijinja_contrib::pycompat::unknown_method_callback(state, &recv, method, &args);
         match (ours, fallback) {
-            (Ok(a), Ok(b)) => assert_value_eq_strict(&a, &b, &label),
-            (Err(a), Err(b)) => {
-                assert_eq!(a.kind(), b.kind(), "err kind: {label}");
-                assert_eq!(a.to_string(), b.to_string(), "err msg: {label}");
+            (Ok(a), Ok(b)) => {
+                if a != b || a.kind() != b.kind() || a.is_safe() != b.is_safe() {
+                    let label = format!("step={step} {method}({args:?}) on {recv:?}");
+                    assert_value_eq_strict(&a, &b, &label);
+                } else if a.kind() == ValueKind::Seq {
+                    assert_value_eq_strict(&a, &b, "seq item kind/safe");
+                }
             }
-            (a, b) => panic!("mismatch on {label}: ours={a:?} fallback={b:?}"),
+            (Err(a), Err(b)) => {
+                assert_eq!(
+                    a.kind(),
+                    b.kind(),
+                    "step={step} {method}({args:?}) on {recv:?}"
+                );
+                assert_eq!(
+                    a.to_string(),
+                    b.to_string(),
+                    "step={step} {method}({args:?}) on {recv:?}"
+                );
+            }
+            (a, b) => panic!(
+                "mismatch step={step} {method}({args:?}) on {recv:?}: ours={a:?} fallback={b:?}"
+            ),
         }
     }
 }
@@ -978,6 +1132,7 @@ fn marked_strings_keep_control_marks_through_python_string_methods() {
     let tmpl = concat!(
         "{% set m = '<|ctrl|>' ~ messages[0].content %}",
         "{{ m.split('<channel|>')[0] }}|",
+        "{{ m.split('h')[0] }}|",
         "{{ m.strip() }}|{{ m.lstrip() }}|{{ m.rstrip() }}|",
         "{{ m.replace('missing', 'X') }}|",
         "{{ m.replace('hi', 'HI') }}|",
@@ -990,7 +1145,7 @@ fn marked_strings_keep_control_marks_through_python_string_methods() {
     let rendered = state.apply(&msg, ChatTemplateParams::default()).unwrap();
     let marked = format!("{}<|ctrl|>{}", marks::START, marks::END);
     let expected = format!(
-        "{marked}hi|{marked}hi|{marked}hi|{marked}hi|{marked}hi|{marked}HI|REPLhi|<|CTRL|>hi"
+        "{marked}hi|{marked}|{marked}hi|{marked}hi|{marked}hi|{marked}hi|{marked}HI|REPLhi|<|CTRL|>hi"
     );
     assert_eq!(rendered, expected);
 }
