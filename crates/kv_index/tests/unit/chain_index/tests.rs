@@ -2380,7 +2380,13 @@ fn split_run_and_writer_arrays_index_across_chunks_and_dir_blocks() {
     let _ = slab.chunk(dir_block + 5);
     assert_eq!(
         slab.chunk_bytes(),
-        4 * slab_chunk_bytes(1) + slab_chunk_bytes(4)
+        4 * slab_chunk_bytes(1) + slab_chunk_bytes(2)
+    );
+    slab.live_words.store(8, Ordering::Release);
+    let _ = slab.chunk(dir_block + 6);
+    assert_eq!(
+        slab.chunk_bytes(),
+        4 * slab_chunk_bytes(1) + slab_chunk_bytes(2) + slab_chunk_bytes(4)
     );
 }
 
@@ -2591,7 +2597,7 @@ fn a_chunk_made_at_a_wider_pool_lays_its_words_side_by_side() {
     }
     let stats = index.stats();
     assert!(stats.runs_allocated > RUN_CHUNK && stats.runs_allocated <= 2 * RUN_CHUNK);
-    let laid = slab_chunk_bytes(1) + slab_chunk_bytes(MAX_WORDS);
+    let laid = slab_chunk_bytes(1) + slab_chunk_bytes(2);
     assert_eq!(stats.slab_bytes, laid);
     let newest = [content(7_000 + chains - 1, 0)];
     let mut far = ChainBlockMap::default();
@@ -2603,6 +2609,437 @@ fn a_chunk_made_at_a_wider_pool_lays_its_words_side_by_side() {
     holders.sort_unstable();
     assert_eq!(holders, vec![(first, 1), (last, 1)]);
     assert_eq!(scores(&index, &[content(7_000, 0)]), vec![(first, 1)]);
+}
+
+#[test]
+fn a_worker_of_a_later_word_joins_a_run_laid_short() {
+    let index = ChainIndex::with_max_workers(MAX_WORDS * 64);
+    let ids: Vec<u32> = (0..128)
+        .map(|name| index.intern_worker(&format!("w{name}")).expect("id"))
+        .collect();
+    let (first, last) = (ids[0], ids[127]);
+    let mut map = ChainBlockMap::default();
+    let chains = RUN_CHUNK as u64 + 8;
+    for chain in 0..chains {
+        let blocks = blocks_of(&[content(7_000 + chain, 0)]);
+        index
+            .apply_stored(first, &blocks, None, &mut map)
+            .expect("stored");
+    }
+    let laid = slab_chunk_bytes(1) + slab_chunk_bytes(2);
+    assert_eq!(index.stats().slab_bytes, laid);
+    let newest = [content(7_000 + chains - 1, 0)];
+    let beside = [content(7_000 + chains - 2, 0)];
+    let before = [content(7_000 + chains - 3, 0)];
+    let mut last_map = ChainBlockMap::default();
+    index
+        .apply_stored(last, &blocks_of(&newest), None, &mut last_map)
+        .expect("stored");
+    assert_eq!(index.stats().slab_bytes, laid);
+    let high = index.intern_worker("w128").expect("id");
+    assert_eq!(high, 128);
+    let mut high_map = ChainBlockMap::default();
+    index
+        .apply_stored(high, &blocks_of(&newest), None, &mut high_map)
+        .expect("stored");
+    let joined = slab_chunk_bytes(1) + slab_chunk_bytes(MAX_WORDS);
+    assert_eq!(index.stats().slab_bytes, joined);
+    index
+        .apply_stored(high, &blocks_of(&before), None, &mut high_map)
+        .expect("stored");
+    assert_eq!(
+        index.stats().slab_bytes,
+        joined,
+        "one further block a chunk"
+    );
+    let held = |blocks: &[ContentHash]| scores(&index, blocks);
+    assert_eq!(held(&newest), vec![(first, 1), (last, 1), (high, 1)]);
+    assert_eq!(held(&beside), vec![(first, 1)]);
+    assert_eq!(held(&before), vec![(first, 1), (high, 1)]);
+    index.remove_worker(high, high_map);
+    assert_eq!(held(&newest), vec![(first, 1), (last, 1)]);
+    assert_eq!(held(&beside), vec![(first, 1)]);
+    assert_eq!(held(&before), vec![(first, 1)]);
+    assert_eq!(index.stats().slab_bytes, joined);
+}
+
+struct Twin {
+    index: ChainIndex,
+    reference: ReferenceIndexer,
+    maps: std::collections::BTreeMap<u32, ChainBlockMap>,
+    names: usize,
+}
+
+impl Twin {
+    const NEWEST: u64 = (RUN_CHUNK - ROOT_SHARDS as usize + 7) as u64;
+
+    fn with_a_second_chunk_made_at(workers: usize) -> Self {
+        let mut twin = Self {
+            index: ChainIndex::with_max_workers(MAX_WORDS * 64),
+            reference: ReferenceIndexer::new(),
+            maps: std::collections::BTreeMap::new(),
+            names: 0,
+        };
+        for id in 0..workers as u32 {
+            assert_eq!(twin.intern(), id, "dense ids");
+        }
+        for chain in 0..=Self::NEWEST {
+            twin.store(0, &Self::one_block(chain));
+        }
+        assert_eq!(twin.index.stats().runs_allocated, RUN_CHUNK + 8);
+        twin
+    }
+
+    fn one_block(chain: u64) -> [ContentHash; 1] {
+        [content(7_000 + chain, 0)]
+    }
+
+    fn intern(&mut self) -> u32 {
+        self.names += 1;
+        let name = format!("w{}", self.names);
+        let id = self.index.intern_worker(&name).expect("id");
+        assert!(self.maps.insert(id, ChainBlockMap::default()).is_none());
+        id
+    }
+
+    fn store(&mut self, worker: u32, held: &[ContentHash]) {
+        self.grow(worker, held, 0);
+    }
+
+    fn grow(&mut self, worker: u32, held: &[ContentHash], from: usize) {
+        let blocks = blocks_of(held);
+        let parent = from.checked_sub(1).map(|before| blocks[before].seq_hash);
+        let map = self.maps.get_mut(&worker).expect("lane map");
+        self.index
+            .apply_stored(worker, &blocks[from..], parent, map)
+            .expect("stored");
+        self.reference
+            .apply_stored(worker, &blocks[from..], parent)
+            .expect("reference stored");
+    }
+
+    fn remove_range(&mut self, worker: u32, held: &[ContentHash], range: std::ops::Range<usize>) {
+        let hashes: Vec<SequenceHash> = blocks_of(held)[range]
+            .iter()
+            .map(|block| block.seq_hash)
+            .collect();
+        let map = self.maps.get_mut(&worker).expect("lane map");
+        self.index.apply_removed(worker, &hashes, map);
+        self.reference.apply_removed(worker, &hashes);
+    }
+
+    fn remove(&mut self, worker: u32, held: &[ContentHash], from: usize) {
+        self.remove_range(worker, held, from..held.len());
+    }
+
+    fn clear(&mut self, worker: u32) {
+        let map = self.maps.get_mut(&worker).expect("lane map");
+        self.index.apply_cleared(worker, map);
+        self.reference.apply_cleared(worker);
+    }
+
+    fn leave(&mut self, worker: u32) {
+        let map = self.maps.remove(&worker).expect("lane map");
+        self.index.remove_worker(worker, map);
+        self.reference.remove_worker(worker);
+    }
+
+    fn holders(&self, query: &[ContentHash]) -> Vec<(u32, u32)> {
+        for cut in 1..=query.len() {
+            let expected: Vec<(u32, u32)> = self
+                .reference
+                .find_matches(&query[..cut])
+                .into_iter()
+                .collect();
+            assert_eq!(scores(&self.index, &query[..cut]), expected, "cut {cut}");
+        }
+        scores(&self.index, query)
+    }
+
+    fn words_laid(&self) -> usize {
+        let stats = self.index.stats();
+        let chunks = stats.runs_allocated.div_ceil(RUN_CHUNK);
+        (stats.slab_bytes - chunks * slab_chunk_bytes(0)) / (RUN_CHUNK * size_of::<AtomicU64>())
+    }
+
+    fn assert_blocks(&self) {
+        assert_eq!(self.index.debug_blocks(), self.reference.blocks());
+    }
+
+    fn chunk_of(&self, head: ContentHash) -> usize {
+        let (run_id, _) = self.index.head_entry(head.0).expect("head run");
+        run_id as usize >> RUN_CHUNK_BITS
+    }
+
+    fn suffix_chunk_of(&self, chain: &[ContentHash], at: usize) -> usize {
+        let (prefix_id, _) = self.index.head_entry(chain[0].0).expect("prefix run");
+        let children = self
+            .index
+            .slab
+            .run(prefix_id)
+            .children
+            .load(Ordering::Relaxed);
+        let key = self.index.child_key(at, chain[at].0);
+        let (suffix_id, _) = self
+            .index
+            .arena
+            .table_find(children, key)
+            .expect("suffix child");
+        suffix_id as usize >> RUN_CHUNK_BITS
+    }
+}
+
+fn chain_of(stream: u64, len: usize) -> Vec<ContentHash> {
+    (0..len).map(|position| content(stream, position)).collect()
+}
+
+#[test]
+fn a_holder_of_a_later_word_leaves_a_run_laid_short_and_returns() {
+    let mut twin = Twin::with_a_second_chunk_made_at(128);
+    assert_eq!(twin.words_laid(), 1 + 2, "the second chunk lays two words");
+    let short = Twin::one_block(Twin::NEWEST);
+    let long = chain_of(81, 5);
+    twin.store(9, &long);
+    let mut high = twin.intern();
+    assert_eq!(high, 128);
+    for way in 0..3 {
+        twin.store(high, &short);
+        twin.store(high, &long);
+        assert_eq!(twin.words_laid(), 1 + MAX_WORDS, "one further block");
+        assert_eq!(twin.holders(&short), vec![(0, 1), (high, 1)], "way {way}");
+        assert_eq!(twin.holders(&long), vec![(9, 5), (high, 5)], "way {way}");
+        match way {
+            0 => {
+                twin.remove(high, &long, 2);
+                assert_eq!(twin.holders(&long), vec![(9, 5), (high, 2)]);
+                twin.remove(high, &long, 0);
+                twin.remove(high, &short, 0);
+            }
+            1 => twin.clear(high),
+            _ => {
+                twin.leave(high);
+                assert_eq!(twin.holders(&long), vec![(9, 5)]);
+                high = twin.intern();
+                assert_eq!(high, 128, "the freed id is taken first");
+            }
+        }
+        assert_eq!(twin.holders(&short), vec![(0, 1)], "way {way}");
+        assert_eq!(twin.holders(&long), vec![(9, 5)], "way {way}");
+    }
+    twin.store(high, &long[..2]);
+    twin.store(high, &short);
+    assert_eq!(twin.holders(&short), vec![(0, 1), (high, 1)]);
+    assert_eq!(twin.holders(&long), vec![(9, 5), (high, 2)]);
+    assert_eq!(twin.words_laid(), 1 + MAX_WORDS);
+    twin.assert_blocks();
+}
+
+#[test]
+fn a_run_laid_short_is_held_from_a_later_word_alone() {
+    let mut twin = Twin::with_a_second_chunk_made_at(128);
+    assert_eq!(twin.words_laid(), 1 + 2, "the second chunk lays two words");
+    let high = twin.intern();
+    let higher = (0..80).map(|_| twin.intern()).last().expect("id");
+    assert_eq!((high, higher), (128, 208));
+    let own = chain_of(91, 7);
+    twin.store(high, &own[..4]);
+    assert_eq!(twin.words_laid(), 1 + MAX_WORDS, "its first holder");
+    assert_eq!(twin.holders(&own), vec![(high, 4)]);
+    let live = twin.index.stats().runs_live;
+    twin.grow(high, &own, 4);
+    assert_eq!(twin.index.stats().runs_live, live, "grown in place");
+    assert_eq!(twin.holders(&own), vec![(high, 7)]);
+    twin.store(higher, &own[..5]);
+    assert_eq!(twin.holders(&own), vec![(high, 7), (higher, 5)]);
+    twin.store(higher, &own);
+    assert_eq!(twin.holders(&own), vec![(high, 7), (higher, 7)]);
+    twin.remove(high, &own, 0);
+    assert_eq!(twin.holders(&own), vec![(higher, 7)]);
+    twin.remove(higher, &own, 0);
+    assert_eq!(twin.holders(&own), vec![]);
+    let stats = twin.index.stats();
+    assert_eq!((stats.runs_live, stats.runs_free), (live - 1, 1));
+    let fresh = chain_of(93, 2);
+    twin.store(3, &fresh);
+    assert_eq!(
+        twin.index.stats().runs_free,
+        0,
+        "the dead run's id is taken"
+    );
+    assert_eq!(twin.holders(&fresh), vec![(3, 2)]);
+    twin.store(higher, &fresh);
+    assert_eq!(twin.holders(&fresh), vec![(3, 2), (higher, 2)]);
+    assert_eq!(twin.words_laid(), 1 + MAX_WORDS);
+    twin.assert_blocks();
+}
+
+#[test]
+fn chunks_laid_for_a_narrower_and_a_wider_pool_serve_one_index() {
+    let mut twin = Twin::with_a_second_chunk_made_at(70);
+    assert_eq!(twin.words_laid(), 1 + 2, "chunk 1 lays two words");
+    let (narrow, narrow_b, dies_narrow) = (chain_of(101, 6), chain_of(102, 6), chain_of(103, 2));
+    twin.store(1, &narrow);
+    twin.store(1, &narrow_b);
+    twin.store(2, &dies_narrow);
+    assert_eq!(twin.chunk_of(narrow[0]), 1);
+    assert_eq!(twin.chunk_of(narrow_b[0]), 1);
+    assert_eq!(twin.chunk_of(dies_narrow[0]), 1);
+
+    while twin.names < 200 {
+        twin.intern();
+    }
+    let made = twin.index.stats().runs_allocated;
+    for chain in 0..(2 * RUN_CHUNK + 4 - made) as u64 {
+        twin.store(0, &[content(10_000 + chain, 0)]);
+    }
+    assert_eq!(twin.words_laid(), 1 + 2 + 4, "chunk 2 lays four words");
+    let (mid, dies_mid_a, dies_mid_b) = (chain_of(104, 6), chain_of(105, 2), chain_of(106, 2));
+    twin.store(3, &mid);
+    twin.store(4, &dies_mid_a);
+    twin.store(4, &dies_mid_b);
+    assert_eq!(twin.chunk_of(mid[0]), 2);
+    assert_eq!(twin.chunk_of(dies_mid_a[0]), 2);
+    assert_eq!(twin.chunk_of(dies_mid_b[0]), 2);
+
+    while twin.names < MAX_WORDS * 64 {
+        twin.intern();
+    }
+    let made = twin.index.stats().runs_allocated;
+    for chain in 0..(3 * RUN_CHUNK + 4 - made) as u64 {
+        twin.store(0, &[content(20_000 + chain, 0)]);
+    }
+    assert_eq!(
+        twin.words_laid(),
+        1 + 2 + 4 + MAX_WORDS,
+        "chunk 3 lays the ceiling"
+    );
+    let (wide, dies_wide) = (chain_of(107, 6), chain_of(108, 2));
+    twin.store(6, &wide);
+    twin.store(7, &dies_wide);
+    assert_eq!(twin.chunk_of(wide[0]), 3);
+    assert_eq!(twin.chunk_of(dies_wide[0]), 3);
+
+    // Words 0, 1, 3, 10, and 15 span base and side blocks across chunks of widths 2, 4, and 16.
+    let shared = [5, 64, 199, 640, 1023];
+    let alloc_before = twin.index.stats().runs_allocated;
+
+    // Wider to narrower (ceiling -> 4 words): copy_into makes chunk 2's further block.
+    for worker in shared {
+        twin.store(worker, &wide);
+    }
+    assert_eq!(twin.words_laid(), 1 + 2 + 4 + MAX_WORDS);
+    twin.remove(4, &dies_mid_a, 0);
+    assert_eq!(twin.index.stats().runs_free, 1);
+    twin.remove_range(6, &wide, 2..3);
+    let stats = twin.index.stats();
+    assert_eq!(
+        (stats.splits_by_hole, stats.runs_free, stats.runs_allocated),
+        (1, 0, alloc_before),
+        "hole split took chunk 2's freed id"
+    );
+    assert_eq!(twin.suffix_chunk_of(&wide, 3), 2);
+    assert_eq!(
+        twin.words_laid(),
+        1 + 2 + 2 * MAX_WORDS,
+        "copy_into made chunk 2's further block"
+    );
+    assert_eq!(
+        twin.holders(&wide),
+        vec![(5, 6), (6, 2), (64, 6), (199, 6), (640, 6), (1023, 6)]
+    );
+    twin.assert_blocks();
+
+    // Wider to narrower (4 words -> 2 words): copy_into makes chunk 1's further block.
+    for worker in shared {
+        twin.store(worker, &mid);
+    }
+    assert_eq!(twin.words_laid(), 1 + 2 + 2 * MAX_WORDS);
+    twin.remove(2, &dies_narrow, 0);
+    assert_eq!(twin.index.stats().runs_free, 1);
+    twin.remove_range(3, &mid, 2..3);
+    let stats = twin.index.stats();
+    assert_eq!(
+        (stats.splits_by_hole, stats.runs_free, stats.runs_allocated),
+        (2, 0, alloc_before),
+        "hole split took chunk 1's freed id"
+    );
+    assert_eq!(twin.suffix_chunk_of(&mid, 3), 1);
+    assert_eq!(
+        twin.words_laid(),
+        1 + 3 * MAX_WORDS,
+        "copy_into made chunk 1's further block"
+    );
+    assert_eq!(
+        twin.holders(&mid),
+        vec![(3, 2), (5, 6), (64, 6), (199, 6), (640, 6), (1023, 6)]
+    );
+    twin.assert_blocks();
+
+    // Narrower to wider (2 words -> ceiling): copies base and side into chunk 3's base.
+    for worker in shared {
+        twin.store(worker, &narrow);
+    }
+    twin.remove(7, &dies_wide, 0);
+    assert_eq!(twin.index.stats().runs_free, 1);
+    twin.remove_range(1, &narrow, 2..3);
+    let stats = twin.index.stats();
+    assert_eq!(
+        (stats.splits_by_hole, stats.runs_free, stats.runs_allocated),
+        (3, 0, alloc_before),
+        "hole split took chunk 3's freed id"
+    );
+    assert_eq!(twin.suffix_chunk_of(&narrow, 3), 3);
+    assert_eq!(
+        twin.holders(&narrow),
+        vec![(1, 2), (5, 6), (64, 6), (199, 6), (640, 6), (1023, 6)]
+    );
+    twin.assert_blocks();
+
+    // Narrower to wider (2 words -> 4 words): copies across mismatched base and side widths.
+    for worker in shared {
+        twin.store(worker, &narrow_b);
+    }
+    twin.remove(4, &dies_mid_b, 0);
+    assert_eq!(twin.index.stats().runs_free, 1);
+    twin.remove_range(1, &narrow_b, 2..3);
+    let stats = twin.index.stats();
+    assert_eq!(
+        (stats.splits_by_hole, stats.runs_free, stats.runs_allocated),
+        (4, 0, alloc_before),
+        "hole split took chunk 2's freed id"
+    );
+    assert_eq!(twin.suffix_chunk_of(&narrow_b, 3), 2);
+    assert_eq!(
+        twin.holders(&narrow_b),
+        vec![(1, 2), (5, 6), (64, 6), (199, 6), (640, 6), (1023, 6)]
+    );
+    twin.assert_blocks();
+
+    twin.remove(1023, &wide, 4);
+    assert_eq!(
+        twin.holders(&wide),
+        vec![(5, 6), (6, 2), (64, 6), (199, 6), (640, 6), (1023, 4)]
+    );
+    twin.assert_blocks();
+
+    for worker in 64..(MAX_WORDS * 64) as u32 {
+        twin.leave(worker);
+    }
+    assert_eq!(twin.holders(&wide), vec![(5, 6), (6, 2)]);
+    assert_eq!(twin.holders(&mid), vec![(3, 2), (5, 6)]);
+    assert_eq!(twin.holders(&narrow), vec![(1, 2), (5, 6)]);
+    assert_eq!(twin.holders(&narrow_b), vec![(1, 2), (5, 6)]);
+
+    let back = twin.intern();
+    assert!(back >= 256, "a freed id past the first four words: {back}");
+    for chain in [&wide, &mid, &narrow, &narrow_b] {
+        twin.store(back, chain);
+    }
+    assert_eq!(twin.holders(&wide), vec![(5, 6), (6, 2), (back, 6)]);
+    assert_eq!(twin.holders(&mid), vec![(3, 2), (5, 6), (back, 6)]);
+    assert_eq!(twin.holders(&narrow), vec![(1, 2), (5, 6), (back, 6)]);
+    assert_eq!(twin.holders(&narrow_b), vec![(1, 2), (5, 6), (back, 6)]);
+    twin.assert_blocks();
 }
 
 #[test]
