@@ -47,10 +47,15 @@ fn held_miss(unplaced: Unplaced, unsent: Option<PairSide>) -> Unplaced {
     match unplaced {
         Unplaced::NoWorkers => missed(unsent),
         Unplaced::Shed {
-            reason: ShedReason::NoEndpoints | ShedReason::Saturated,
+            reason: reason @ (ShedReason::NoEndpoints | ShedReason::Saturated),
             side,
             ..
-        } => missed(side),
+        } => {
+            if reason == ShedReason::Saturated {
+                let _ = super::super::refusal::take_overload_block();
+            }
+            missed(side)
+        }
         other => other,
     }
 }

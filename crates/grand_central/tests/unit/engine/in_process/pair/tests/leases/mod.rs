@@ -677,7 +677,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         SessionCountedUnder::default,
         None,
     );
-    let issued = decided_again(
+    let issued = decided_again::<false>(
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
@@ -740,7 +740,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
                 );
                 outcome
             }
-            Some(held) => decided_again(
+            Some(held) => decided_again::<false>(
                 own,
                 lists,
                 request,

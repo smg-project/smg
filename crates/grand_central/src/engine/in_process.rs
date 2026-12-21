@@ -2279,7 +2279,7 @@ impl Loaded<'_, '_> {
         let cx = super::view::Constraints::default();
         let engine = document.spec.engine();
         let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
-        let pick = place::picked(&decision)?;
+        let pick = place::picked_local(self, &decision)?;
         let target = pick.targets.first().ok_or(unplaced::Unplaced::NoWorkers)?;
         Ok((*target, pick.trace.lifted))
     }
@@ -2646,13 +2646,14 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        self.decode_decided(&self.in_force(), maker, (held, None), now)
+        let doc = self.in_force_for(held.lease.generation);
+        self.decode_decided::<false>(&doc, maker, (held, None), now)
     }
 }
 
 impl InProcess {
     #[cfg_attr(not(test), inline(always))]
-    fn decode_decided(
+    fn decode_decided<const DEFER: bool>(
         &self,
         document: &InForce,
         #[cfg(not(test))] maker: &impl LendsLists,
@@ -2682,7 +2683,7 @@ impl InProcess {
                         }
                         None => first,
                     };
-                    pair::decided_again(
+                    pair::decided_again::<DEFER>(
                         own,
                         &lists,
                         &mut request,
