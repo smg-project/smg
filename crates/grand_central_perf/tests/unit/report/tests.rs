@@ -1212,3 +1212,77 @@ fn report_preserves_legacy_full_pass_for_an_unselected_custom_cell() {
     .unwrap();
     assert_eq!(custom_ok.code, 0);
 }
+
+#[test]
+fn growth_rule_512_over_8_fails_report_even_when_512_over_64_is_within() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let mut run = results(
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_390.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_400.0]),
+        ],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_390.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_400.0]),
+        ],
+    );
+    run.base.binary = "base".to_string();
+    run.pr.binary = "head".to_string();
+    let out = pages(
+        &run,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(out.code, 1, "{}", out.failures);
+    assert!(
+        out.failures.contains(
+            "- `plain` (flat, 512/8): 8 workers 2,300.0, 512 workers 2,400.0, ratio 1.0435 over bound 1.02 (valgrind_instructions_per_decision)"
+        ),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.scaling.contains("### Growth gate: FAIL"),
+        "{}",
+        out.scaling
+    );
+    assert!(
+        out.scaling.contains("| plain | valgrind_instructions_per_decision | 512/8 | flat | 2,300.0 | 2,400.0 | 1.0435 | - | <= 1.02 | FAIL over |"),
+        "{}",
+        out.scaling
+    );
+
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(
+        &bad_growth,
+        "[[growth]]\ncell = \"unknown-cell\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let err = format!(
+        "{:#}",
+        pages(
+            &run,
+            &["plain"],
+            &[],
+            None,
+            Some(&no_bars),
+            Some(&bad_growth),
+            &FailingMetrics::default(),
+        )
+        .err()
+        .unwrap()
+    );
+    assert!(
+        err.contains("growth") && err.contains("unknown-cell"),
+        "{err}"
+    );
+}

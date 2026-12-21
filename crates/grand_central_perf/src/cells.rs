@@ -25,7 +25,7 @@ use crate::{
     programs::{lock, Side},
     report::{self, FailingMetrics},
     run::{self, Counter, Memory, Ran},
-    scaling::{Growth, Scaling, SIZES as SCALING_SIZES},
+    scaling::{Growth, Scaling},
     table::{distinct, Cell, Plan, Table},
 };
 
@@ -678,7 +678,7 @@ fn confirm_targets(
     }
     for row in Scaling::of(results).judge(growth) {
         if row.fails() {
-            for workers in SCALING_SIZES {
+            for workers in [row.from, row.to] {
                 targets.insert(("pr".to_string(), row.cell.clone(), workers));
             }
         }

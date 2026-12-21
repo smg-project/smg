@@ -1916,3 +1916,78 @@ fn failed_initial_head_cells_write_does_not_publish_results_json() {
     assert!(!out.join(CELLS_FILE).exists());
     assert!(!out.join(RESULTS_FILE).exists());
 }
+
+#[test]
+fn confirm_targets_selects_explicit_growth_from_and_to_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let base_side = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head_side = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let plan = head_side.table.plan(&base_side.table, &[]).unwrap();
+    let growth = Growth::builtin().unwrap();
+    let gates = report::gates_of(None).unwrap();
+    let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
+    let run = report::tests::results(
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_390.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_400.0]),
+        ],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_390.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_400.0]),
+        ],
+    );
+    let targets = confirm_targets(&run, &gates, &growth, &failing, &plan).unwrap();
+    let expected: BTreeSet<(String, String, u32)> = [("pr", "plain", 8), ("pr", "plain", 512)]
+        .into_iter()
+        .map(|(s, c, w)| (s.to_string(), c.to_string(), w))
+        .collect();
+    assert_eq!(targets, expected);
+}
+
+#[test]
+fn a_run_refuses_an_explicit_growth_rule_with_unknown_cell_or_out_of_range_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [
+        cell("plain", "", ""),
+        cell("ticket", "", "smallest_size = 2"),
+        cell("cache-aware-held", "", "largest_size = 1024"),
+    ]
+    .concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let cases = [
+        (
+            "[[growth]]\ncell = \"unknown-cell\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+            "unknown-cell",
+        ),
+        (
+            "[[growth]]\ncell = \"ticket\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 1\nto = 512\nunder = 1.02\n",
+            "2 workers at the least",
+        ),
+        (
+            "[[growth]]\ncell = \"cache-aware-held\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 64\nto = 4096\nunder = 1.12\n",
+            "1024 workers at the most",
+        ),
+    ];
+    for (index, (text, word)) in cases.into_iter().enumerate() {
+        let file = dir.path().join(format!("bad-growth-{index}.toml"));
+        fs::write(&file, text).unwrap();
+        let asked = Settings {
+            cells: vec!["plain".to_string()],
+            repeats: 1,
+            ..settings(&out, base.clone(), head.clone())
+        };
+        let err = format!(
+            "{:#}",
+            run_cells(&asked, None, None, Some(&file)).unwrap_err()
+        );
+        assert!(err.contains(word), "{text:?} -> {err:?} lacks {word:?}");
+        assert!(!out.exists());
+    }
+}

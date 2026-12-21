@@ -147,6 +147,31 @@ fn the_harness_own_growth_file_names_cells_of_its_table() {
     assert_eq!(growth.per_candidate_under, Some(1.02));
     assert_eq!(growth.bound.len(), 1);
     assert_eq!(growth.allow.len(), 12);
+    assert_eq!(growth.growth.len(), 40);
+    for entry in &growth.growth {
+        let cell = table
+            .cell(&entry.cell)
+            .unwrap_or_else(|| panic!("growth cell {:?} not in cells.toml", entry.cell));
+        cell.runs_at(&[entry.from, entry.to]).unwrap();
+        assert!(
+            table.sizes.contains(&entry.from) && table.sizes.contains(&entry.to),
+            "growth {} sizes {}/{} must be in table.sizes {:?}",
+            entry.cell,
+            entry.to,
+            entry.from,
+            table.sizes
+        );
+        assert!(
+            !growth.full_pass.iter().any(|c| c == &entry.cell),
+            "growth cell {} must not also be full_pass",
+            entry.cell
+        );
+        assert!(
+            growth.allow_for(&entry.cell, &entry.metric).is_none(),
+            "growth cell {} must not also be allowlisted",
+            entry.cell
+        );
+    }
     for cell in &growth.full_pass {
         assert!(
             table.cell(cell).is_some(),
@@ -651,4 +676,324 @@ fn a_bound_judges_its_cell_alone_and_replaces_a_full_pass_cells_per_candidate_bo
     assert_eq!(full_rows[0].kind, GrowthKind::PerCandidate);
     assert_eq!(full_rows[0].under, 1.05);
     assert_eq!(full_rows[0].verdict, GrowthVerdict::Within);
+}
+
+#[test]
+fn growth_rules_parse_validate_and_reject_invalid_configs() {
+    let valid = Growth::parse(
+        "[[growth]]\n\
+         cell = \"plain\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 8\n\
+         to = 512\n\
+         under = 1.02\n\
+         [[growth]]\n\
+         cell = \"all-overloaded\"\n\
+         metric = \"user_instructions_per_decision\"\n\
+         from = 64\n\
+         to = 512\n\
+         under = 1.02\n\
+         kind = \"per-candidate\"\n\
+         note = \"full pass per row\"\n",
+    )
+    .unwrap();
+    assert!(valid.is_enabled());
+
+    let bad_cases = [
+        (
+            "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\ncolour = 1\n",
+            "unknown field",
+        ),
+        (
+            "[[growth]]\ncell = \"\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+            "invalid cell",
+        ),
+        (
+            "[[growth]]\ncell = \"plain \"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+            "invalid cell",
+        ),
+        (
+            "[[growth]]\ncell = \"plain\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+            "missing field `metric`",
+        ),
+        (
+            "[[growth]]\ncell = \"plain\"\nmetric = \"ns_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+            "unknown instruction metric",
+        ),
+        (
+            "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 0\nto = 512\nunder = 1.02\n",
+            "`from` must be over zero",
+        ),
+        (
+            "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 64\nto = 64\nunder = 1.02\n",
+            "must be over `from`",
+        ),
+        (
+            "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 512\nto = 64\nunder = 1.02\n",
+            "must be over `from`",
+        ),
+        (
+            "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 0\n",
+            "over zero",
+        ),
+        (
+            "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = nan\n",
+            "over zero",
+        ),
+        (
+            "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\nkind = \"quadratic\"\n",
+            "unknown variant",
+        ),
+        (
+            "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n\
+             [[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.05\n",
+            "stands twice",
+        ),
+        (
+            "[[bound]]\ncell = \"plain\"\nunder = 1.12\n\
+             [[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 64\nto = 512\nunder = 1.05\n",
+            "also stands in `bound`",
+        ),
+        (
+            "flat_under = 1.02\n[[allow]]\ncell = \"plain\"\nissue = \"#1\"\n\
+             [[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 64\nto = 512\nunder = 1.05\n",
+            "also stands in `allow`",
+        ),
+    ];
+    for (text, word) in bad_cases {
+        let error = format!("{:#}", Growth::parse(text).unwrap_err());
+        assert!(error.contains(word), "{text:?} -> {error:?} lacks {word:?}");
+    }
+}
+
+#[test]
+fn growth_rules_judge_flat_and_per_candidate_ratios_across_repeats() {
+    let config = Growth::parse(
+        "[[growth]]\n\
+         cell = \"plain\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 8\n\
+         to = 512\n\
+         under = 1.02\n\
+         [[growth]]\n\
+         cell = \"admitted\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 8\n\
+         to = 512\n\
+         under = 1.02\n\
+         [[growth]]\n\
+         cell = \"ticket\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 8\n\
+         to = 512\n\
+         under = 1.02\n\
+         [[growth]]\n\
+         cell = \"all-overloaded\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 64\n\
+         to = 512\n\
+         under = 1.02\n\
+         kind = \"per-candidate\"\n\
+         [[growth]]\n\
+         cell = \"least-load\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 16\n\
+         to = 256\n\
+         under = 1.02\n\
+         kind = \"per-candidate\"\n",
+    )
+    .unwrap();
+    let head: &[(&str, &[f64])] = &[
+        (
+            "plain/8/valgrind_instructions_per_decision",
+            &[2_300.0, 2_300.0],
+        ),
+        (
+            "plain/512/valgrind_instructions_per_decision",
+            &[2_323.0, 2_346.0],
+        ),
+        (
+            "admitted/8/valgrind_instructions_per_decision",
+            &[2_000.0, 2_000.0],
+        ),
+        (
+            "admitted/512/valgrind_instructions_per_decision",
+            &[2_100.0, 2_100.0],
+        ),
+        (
+            "ticket/8/valgrind_instructions_per_decision",
+            &[4_000.0, 4_000.0],
+        ),
+        (
+            "ticket/512/valgrind_instructions_per_decision",
+            &[4_040.0, 4_200.0],
+        ),
+        (
+            "all-overloaded/64/valgrind_instructions_per_decision",
+            &[30_000.0, 30_000.0],
+        ),
+        (
+            "all-overloaded/512/valgrind_instructions_per_decision",
+            &[244_800.0, 244_800.0],
+        ),
+        (
+            "least-load/16/valgrind_instructions_per_decision",
+            &[1_000.0, 1_000.0],
+        ),
+        (
+            "least-load/256/valgrind_instructions_per_decision",
+            &[17_000.0, 17_000.0],
+        ),
+    ];
+    let rows = Scaling::of(&results(&[], head)).judge(&config);
+    let by_cell = |name: &str| rows.iter().find(|row| row.cell == name).unwrap();
+    assert_eq!(by_cell("plain").verdict, GrowthVerdict::Within);
+    assert_eq!(by_cell("admitted").verdict, GrowthVerdict::Over);
+    assert_eq!(by_cell("ticket").verdict, GrowthVerdict::Suspect);
+    assert_eq!(by_cell("all-overloaded").verdict, GrowthVerdict::Within);
+    assert_eq!(by_cell("least-load").verdict, GrowthVerdict::Over);
+
+    let line = by_cell("admitted").failure_line();
+    assert!(
+        line.contains("`admitted` (flat, 512/8): 8 workers 2,000.0, 512 workers 2,100.0, ratio 1.0500 over bound 1.02 (valgrind_instructions_per_decision)"),
+        "{line}"
+    );
+    let linear_line = by_cell("least-load").failure_line();
+    assert!(
+        linear_line.contains("`least-load` (per-candidate, 256/16): 16 workers 1,000.0, 256 workers 17,000.0, ratio 1.0625 over bound 1.02 (valgrind_instructions_per_decision)"),
+        "{linear_line}"
+    );
+    let md = growth_markdown(&rows);
+    assert!(md.starts_with("### Growth gate: FAIL"), "{md}");
+    assert!(
+        md.contains(
+            "| cell | metric | sizes | kind | from | to | ratio | spread | bound | verdict |"
+        ),
+        "{md}"
+    );
+    assert!(
+        md.contains("| admitted | valgrind_instructions_per_decision | 512/8 | flat | 2,000.0 | 2,100.0 | 1.0500 | 0.0000 | <= 1.02 | FAIL over |"),
+        "{md}"
+    );
+}
+
+#[test]
+fn builtin_growth_catches_512_over_8_regression_when_512_over_64_stays_flat() {
+    let growth = Growth::builtin().unwrap();
+    let regressed: &[(&str, &[f64])] = &[
+        ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+        ("plain/64/valgrind_instructions_per_decision", &[2_390.0]),
+        ("plain/512/valgrind_instructions_per_decision", &[2_400.0]),
+    ];
+    let rows = Scaling::of(&results(&[], regressed)).judge(&growth);
+    assert_eq!(
+        rows.len(),
+        2,
+        "expected both 512/64 and 512/8 rows: {rows:?}"
+    );
+    let failing: Vec<&GrowthRow> = rows.iter().filter(|r| r.fails()).collect();
+    assert_eq!(failing.len(), 1, "expected 512/8 failure: {rows:?}");
+    assert!(
+        failing[0]
+            .failure_line()
+            .contains("- `plain` (flat, 512/8): 8 workers 2,300.0, 512 workers 2,400.0, ratio 1.0435 over bound 1.02 (valgrind_instructions_per_decision)"),
+        "{}",
+        failing[0].failure_line()
+    );
+    let md = growth_markdown(&rows);
+    assert!(
+        md.contains("2 checks across 1 cells judged, 1 over, 0 allowed, 0 suspect."),
+        "{md}"
+    );
+
+    let flat_main: &[(&str, &[f64])] = &[
+        ("plain/8/valgrind_instructions_per_decision", &[2_319.1]),
+        ("plain/64/valgrind_instructions_per_decision", &[2_337.1]),
+        ("plain/512/valgrind_instructions_per_decision", &[2_341.6]),
+    ];
+    let ok_rows = Scaling::of(&results(&[], flat_main)).judge(&growth);
+    assert_eq!(ok_rows.len(), 2);
+    assert!(ok_rows.iter().all(|r| r.verdict == GrowthVerdict::Within));
+}
+
+#[test]
+fn growth_rules_scope_by_metric_supersede_default_pair_and_share_both_sides_spread() {
+    let config = Growth::parse(
+        "flat_under = 1.02\n\
+         [[growth]]\n\
+         cell = \"plain\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 64\n\
+         to = 512\n\
+         under = 1.05\n\
+         [[growth]]\n\
+         cell = \"admitted\"\n\
+         metric = \"user_instructions_per_decision\"\n\
+         from = 8\n\
+         to = 512\n\
+         under = 1.02\n",
+    )
+    .unwrap();
+    let head: &[(&str, &[f64])] = &[
+        ("plain/64/valgrind_instructions_per_decision", &[1_000.0]),
+        ("plain/512/valgrind_instructions_per_decision", &[1_040.0]),
+        ("admitted/8/valgrind_instructions_per_decision", &[1_000.0]),
+        (
+            "admitted/512/valgrind_instructions_per_decision",
+            &[1_500.0],
+        ),
+        ("admitted/8/user_instructions_per_decision", &[1_000.0]),
+        ("admitted/512/user_instructions_per_decision", &[1_010.0]),
+    ];
+    let base: &[(&str, &[f64])] = &[
+        ("admitted/8/user_instructions_per_decision", &[1_000.0]),
+        ("admitted/512/user_instructions_per_decision", &[1_030.0]),
+    ];
+    let mut run = results(base, head);
+    run.base.binary = "same".to_string();
+    run.pr.binary = "same".to_string();
+    let rows = Scaling::of(&run).judge(&config);
+    assert_eq!(rows.len(), 2, "no duplicate 512/64 row: {rows:?}");
+    let plain = rows.iter().find(|r| r.cell == "plain").unwrap();
+    assert_eq!((plain.from, plain.to, plain.under), (64, 512, 1.05));
+    assert_eq!(plain.verdict, GrowthVerdict::Within);
+    let admitted = rows.iter().find(|r| r.cell == "admitted").unwrap();
+    assert_eq!(admitted.metric, "user_instructions_per_decision");
+    assert_eq!(admitted.verdict, GrowthVerdict::Within);
+    assert!(
+        (admitted.spread.unwrap() - 0.02).abs() < 1e-9,
+        "{admitted:?}"
+    );
+
+    let exact_and_over = Growth::parse(
+        "[[growth]]\n\
+         cell = \"plain\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 8\n\
+         to = 512\n\
+         under = 1.02\n\
+         [[growth]]\n\
+         cell = \"admitted\"\n\
+         metric = \"valgrind_instructions_per_decision\"\n\
+         from = 8\n\
+         to = 512\n\
+         under = 1.02\n",
+    )
+    .unwrap();
+    let boundary = results(
+        &[],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[3_010.7]),
+            ("plain/512/valgrind_instructions_per_decision", &[3_070.914]),
+            ("admitted/8/valgrind_instructions_per_decision", &[3_010.7]),
+            (
+                "admitted/512/valgrind_instructions_per_decision",
+                &[3_070.914_025],
+            ),
+        ],
+    );
+    let b_rows = Scaling::of(&boundary).judge(&exact_and_over);
+    let b_verdict = |cell: &str| b_rows.iter().find(|r| r.cell == cell).unwrap().verdict;
+    assert_eq!(b_verdict("plain"), GrowthVerdict::Within);
+    assert_eq!(b_verdict("admitted"), GrowthVerdict::Over);
 }
