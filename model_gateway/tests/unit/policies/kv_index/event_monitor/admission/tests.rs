@@ -13,6 +13,8 @@ use crate::{
     routers::common::snapshot::test_support::kv_cache_cleared,
 };
 
+mod memory_returned;
+
 fn tokens_for(id: i64) -> Vec<u32> {
     (0..4u32).map(|i| (id as u32) * 16 + i).collect()
 }

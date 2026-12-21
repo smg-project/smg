@@ -2338,3 +2338,78 @@ async fn a_rebuild_carries_the_card_record_and_a_replacement_drops_it() {
         Some(8192)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_update_failure_retires_already_replaced_rank_stalls() {
+    use smg_worker::{identity::basic::StallReason, kv_events::SubscriptionKind};
+
+    use crate::policies::kv_index::event_monitor::KvEventMonitor;
+
+    let make = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m"))
+                .dp_config(rank, 2)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let rank0 = make(0);
+    let rank1 = make(1);
+    let base = make_app_context(&[Arc::clone(&rank0), Arc::clone(&rank1)]);
+    let mut ctx = AppContext::clone(&base);
+    let monitor = Arc::new(KvEventMonitor::new());
+    monitor.set_worker_registry(&ctx.worker_registry);
+    ctx.kv_event_monitor = Some(Arc::clone(&monitor));
+    let app_context = Arc::new(ctx);
+
+    monitor
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    assert!(rank0.set_stall(Some(StallReason::Wedged)));
+    rank0.runtime_state().unwrap().note_engine_stall(true);
+
+    let mut snapshot = snapshot_of(&app_context, &[Arc::clone(&rank0), Arc::clone(&rank1)]);
+    snapshot[1].1 += 1;
+    let data = WorkerUpdateWorkflowData {
+        asker: WorkerJobAsker::Api,
+        config: WorkerUpdateRequest {
+            priority: None,
+            cost: None,
+            labels: Some(labels_of(&[("k", "v")])),
+            api_key: None,
+            health: None,
+        },
+        worker_url: rank0.base_url().to_string(),
+        app_context: Some(Arc::clone(&app_context)),
+        workers_to_update: Some(vec![Arc::clone(&rank0), Arc::clone(&rank1)]),
+        updated_workers: None,
+        refresh_discovered_labels: false,
+        fresh_engine_labels: None,
+        expanded_zmq_source: None,
+        snapshot: Some(snapshot),
+    };
+    let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert!(UpdateWorkerPropertiesStep
+        .execute(&mut context)
+        .await
+        .is_err());
+
+    let replaced0 = app_context
+        .worker_registry
+        .get_by_url(rank0.url())
+        .expect("rank0 was replaced before rank1 failed");
+    assert_eq!(
+        replaced0.stall_reason(),
+        None,
+        "partial failure in UpdateWorkerPropertiesStep must retire already-replaced rank's engine wedge"
+    );
+    assert!(!replaced0.runtime_state().unwrap().engine_stalled());
+    monitor.stop().await;
+}
