@@ -1584,7 +1584,7 @@ pub(crate) mod tests {
             }
         }
 
-        // Finding 5: render_into itself disables drop_thinking when request_tools is Some.
+        // `render_into` itself disables `drop_thinking` when `request_tools` is `Some`.
         let keep_msgs = vec![
             json!({"role": "developer", "content": "Keep dev."}),
             user("u1"),
@@ -1603,7 +1603,7 @@ pub(crate) mod tests {
         assert!(keep_spans.text().contains("Keep dev."));
         assert!(keep_spans.text().contains("keep-thought"));
 
-        // Finding 14 Diff A: invalid colliding leading turn omits server-injected tools from error.
+        // An invalid colliding leading turn omits server-injected tools from the error dump.
         let diff_a_msgs = vec![
             json!({"role": "system", "ro\u{FDD0}le": "developer", "content": ""}),
             user("u"),
@@ -1622,7 +1622,7 @@ pub(crate) mod tests {
             "error dump must not include server-injected tools: {msg}"
         );
 
-        // Finding 14 Diff B: request_tools overrides a colliding marked "to\u{FDD0}ols" key.
+        // `request_tools` overrides a colliding marked `"to\u{FDD0}ols"` key.
         let diff_b_msgs = vec![
             json!({
                 "role": "system",
