@@ -16,7 +16,8 @@ use crate::{
 
 struct Places {
     places: usize,
-    taken: parking_lot::Mutex<HashMap<usize, (String, String)>>,
+    taken: parking_lot::Mutex<HashMap<usize, (String, String, usize)>>,
+    weights: parking_lot::Mutex<HashMap<String, usize>>,
     next_id: AtomicUsize,
     removal_held: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
     removing: Notify,
@@ -25,7 +26,7 @@ struct Places {
 impl Places {
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
         let taken = self.taken.lock();
-        taken.values().any(|(_, url)| url == worker.url())
+        taken.values().any(|(_, url, _)| url == worker.url())
     }
 
     fn hold_removal(&self) -> mpsc::Sender<()> {
@@ -52,12 +53,16 @@ impl KvEventSink for Places {
     }
 
     fn removed(&self, id: usize) {
+        let _ = self.removed_count(id);
+    }
+
+    fn removed_count(&self, id: usize) -> usize {
         let held = self.removal_held.lock().take();
         if let Some(held) = held {
             self.removing.notify_one();
             let _ = held.recv();
         }
-        self.taken.lock().remove(&id);
+        self.taken.lock().remove(&id).map_or(0, |(_, _, w)| w)
     }
 
     fn block_size(&self, _: &str) -> Option<u32> {
@@ -113,12 +118,23 @@ impl KvEventHost for PlacesHost {
 
     fn open(&self, (): (), worker: &Arc<dyn Worker>, model: &str) -> Option<KvEventFeed<Places>> {
         let refuses = self.refuses_next.swap(false, Ordering::Relaxed);
+        let weight = self
+            .sink
+            .weights
+            .lock()
+            .get(worker.url())
+            .copied()
+            .unwrap_or(1);
         let place = {
             let mut taken = self.sink.taken.lock();
-            let of_model = taken.values().filter(|(taker, _)| taker == model).count();
-            (!refuses && of_model < self.sink.places).then(|| {
+            let of_model: usize = taken
+                .values()
+                .filter(|(taker, _, _)| taker == model)
+                .map(|(_, _, w)| *w)
+                .sum();
+            (!refuses && of_model + weight <= self.sink.places).then(|| {
                 let id = self.sink.next_id.fetch_add(1, Ordering::Relaxed);
-                taken.insert(id, (model.to_string(), worker.url().to_string()));
+                taken.insert(id, (model.to_string(), worker.url().to_string(), weight));
                 id
             })
         };
@@ -148,11 +164,12 @@ impl KvEventHost for PlacesHost {
     }
 }
 
-fn one_place_a_model() -> (Arc<PlacesHost>, Arc<KvEventCollector<PlacesHost>>) {
+fn places_a_model(places: usize) -> (Arc<PlacesHost>, Arc<KvEventCollector<PlacesHost>>) {
     let host = Arc::new(PlacesHost {
         sink: Arc::new(Places {
-            places: 1,
+            places,
             taken: parking_lot::Mutex::default(),
+            weights: parking_lot::Mutex::default(),
             next_id: AtomicUsize::new(0),
             removal_held: parking_lot::Mutex::default(),
             removing: Notify::new(),
@@ -166,6 +183,10 @@ fn one_place_a_model() -> (Arc<PlacesHost>, Arc<KvEventCollector<PlacesHost>>) {
     });
     let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
     (host, collector)
+}
+
+fn one_place_a_model() -> (Arc<PlacesHost>, Arc<KvEventCollector<PlacesHost>>) {
+    places_a_model(1)
 }
 
 async fn placed(
@@ -660,5 +681,28 @@ async fn a_freed_place_asks_for_no_worker_of_another_model_again() {
         1,
         "the place of the first model asked nothing for the other model's worker"
     );
+    collector.stop().await;
+}
+
+#[tokio::test]
+async fn a_multi_place_removal_wakes_all_freed_waiters() {
+    let (host, collector) = places_a_model(3);
+    let holder = unconnected_grpc_worker_at("grpc://127.0.0.1:60");
+    host.sink.weights.lock().insert(holder.url().to_string(), 3);
+    let waiters = [
+        unconnected_grpc_worker_at("grpc://127.0.0.1:61"),
+        unconnected_grpc_worker_at("grpc://127.0.0.1:62"),
+        unconnected_grpc_worker_at("grpc://127.0.0.1:63"),
+    ];
+    placed(&host, &collector, &holder).await;
+    for w in &waiters {
+        refused(&host, &collector, w).await;
+    }
+
+    collector.on_worker_removed(holder.url()).await;
+    wait_until("all three waiters take the three freed places", || {
+        waiters.iter().all(|w| host.sink.holds(w))
+    })
+    .await;
     collector.stop().await;
 }

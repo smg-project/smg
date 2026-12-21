@@ -15,12 +15,15 @@ const WORDS: [&str; 8] = [
     "time", "year", "people", "way", "day", "thing", "life", "world",
 ];
 
+pub const DEFAULT_ANSWER_TOKENS: u32 = 8;
+
 #[derive(Debug, Clone, Default)]
 pub struct Measurements {
     pub prefill: Vec<(f64, f64)>,
     pub batched_prefill: Vec<(f64, f64)>,
     pub decode: Vec<(f64, f64)>,
     pub kv_capacity_tokens: Option<u64>,
+    pub prefill_answer_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +42,9 @@ pub struct CalibrateConfig {
     pub lengths: Vec<usize>,
     #[arg(long, default_value_t = 3)]
     pub repeats: usize,
+    /// Output tokens requested per prefill sweep request (must be >= 1).
+    #[arg(long, default_value_t = DEFAULT_ANSWER_TOKENS, value_parser = parse_answer_tokens)]
+    pub answer_tokens: u32,
     #[arg(long)]
     pub kv_capacity_tokens: Option<u64>,
     #[arg(long, default_value_t = 120)]
@@ -47,6 +53,16 @@ pub struct CalibrateConfig {
     pub chat_template_kwargs: Option<Value>,
     #[arg(long)]
     pub seed: Option<u64>,
+}
+
+pub fn parse_answer_tokens(raw: &str) -> Result<u32, String> {
+    match raw.trim().parse::<u32>() {
+        Ok(0) => Err("answer-tokens must be at least 1, got 0".into()),
+        Ok(v) => Ok(v),
+        Err(_) => Err(format!(
+            "answer-tokens must be a positive integer, got {raw}"
+        )),
+    }
 }
 
 pub fn parse_json_object(raw: &str) -> Result<Value, String> {
@@ -204,6 +220,9 @@ pub fn fit_calibration(input: &Measurements) -> Result<FitOutput> {
     }
     if let Some(cap) = input.kv_capacity_tokens {
         json["kv_capacity_tokens"] = json!(cap);
+    }
+    if let Some(n) = input.prefill_answer_tokens {
+        json["prefill_answer_tokens"] = json!(n);
     }
     Ok(FitOutput { json, notes })
 }
@@ -371,14 +390,16 @@ impl SseStream {
         }
         self.flush()?;
         ensure!(self.saw_done, "SSE stream truncated before [DONE]");
-        let first = self
-            .first_token
-            .or_else(|| {
-                self.completion_tokens
-                    .filter(|&c| c > 0)
-                    .and(self.finish_signal)
-            })
-            .ok_or_else(|| anyhow!("stream produced no tokens"))?;
+        let first = match (self.first_token, self.completion_tokens) {
+            (Some(t), _) => t,
+            (None, Some(1)) => self
+                .finish_signal
+                .ok_or_else(|| anyhow!("stream produced no tokens"))?,
+            (None, Some(n)) if n > 1 => bail!(
+                "no visible token in {n} completion tokens, so the first token cannot be timed; rerun with --answer-tokens 1"
+            ),
+            _ => bail!("stream produced no tokens"),
+        };
         Ok((self.usage, (first - started).as_secs_f64() * 1000.0))
     }
 }
@@ -433,8 +454,12 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
     let valid = !cfg.lengths.is_empty()
         && !cfg.lengths.contains(&0)
         && cfg.repeats > 0
+        && cfg.answer_tokens > 0
         && cfg.kv_capacity_tokens != Some(0);
-    ensure!(valid, "positive lengths, repeats, kv_capacity_tokens");
+    ensure!(
+        valid,
+        "positive lengths, repeats, answer_tokens, kv_capacity_tokens"
+    );
     let seed = cfg.seed.unwrap_or_else(fresh_seed);
     let _ = writeln!(log, "seed={seed}");
     let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
@@ -448,7 +473,7 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
             let prompt = unique_prompt(seed, nonce, len);
             let mut body = json!({
                 "model": cfg.model, "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 1, "temperature": 0, "stream": true,
+                "max_tokens": cfg.answer_tokens, "temperature": 0, "stream": true,
                 "stream_options": {"include_usage": true},
             });
             if let Some(kwargs) = &cfg.chat_template_kwargs {
@@ -479,6 +504,7 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
     let fit = fit_calibration(&Measurements {
         prefill,
         kv_capacity_tokens: cfg.kv_capacity_tokens,
+        prefill_answer_tokens: Some(cfg.answer_tokens),
         ..Default::default()
     })?;
     for note in &fit.notes {
@@ -489,9 +515,14 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    use tokio::{net::TcpListener, sync::oneshot};
+    use clap::Parser;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+    };
 
     use super::*;
     use crate::{
@@ -499,6 +530,46 @@ mod tests {
         engine::{Calibration, EngineParams},
         http,
     };
+
+    #[derive(Parser, Debug)]
+    struct TestCli {
+        #[command(flatten)]
+        cfg: CalibrateConfig,
+    }
+
+    async fn read_http_json_body(sock: &mut TcpStream) -> Option<Value> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf.get(header_end..header_end + content_len)?;
+        serde_json::from_slice(body).ok()
+    }
 
     #[test]
     fn fits_recover_synthetic_table_line_and_quadratic_and_load_into_timing_model() {
@@ -516,10 +587,24 @@ mod tests {
                 .map(|u| (u, want_dec[0] + want_dec[1] * u + want_dec[2] * u * u))
                 .to_vec(),
             kv_capacity_tokens: Some(cap),
+            prefill_answer_tokens: Some(DEFAULT_ANSWER_TOKENS),
         })
         .expect("fit succeeds");
         assert!(fit.notes.is_empty(), "{:?}", fit.notes);
+        assert_eq!(
+            fit.json["prefill_answer_tokens"],
+            json!(DEFAULT_ANSWER_TOKENS)
+        );
         let cal = Calibration::from_value(&fit.json).expect("Calibration::from_value loads output");
+        let mut without_meta = fit.json.clone();
+        without_meta
+            .as_object_mut()
+            .expect("json object")
+            .remove("prefill_answer_tokens");
+        assert_eq!(
+            Calibration::from_value(&without_meta).expect("loads without prefill_answer_tokens"),
+            cal
+        );
         assert_eq!(cal.kv_capacity_tokens, Some(cap));
         let TimingModel::Calibrated {
             table,
@@ -547,6 +632,7 @@ mod tests {
             batched_prefill: vec![(2048.0, 75.0)],
             decode: vec![(0.2, 12.0)],
             kv_capacity_tokens: Some(4096),
+            ..Default::default()
         })
         .expect("single-point fit");
         let TimingModel::Polynomial { prefill, decode } =
@@ -669,6 +755,28 @@ mod tests {
             "\n",
         ])
         .is_err());
+        for (reason, count) in [("stop", 2), ("length", 8)] {
+            let err = feed(&[
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n",
+                "\n",
+                &format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"\"}},\"finish_reason\":\"{reason}\"}}]}}\n"
+                ),
+                "\n",
+                &format!(
+                    "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":{count}}}}}\n"
+                ),
+                "\n",
+                "data: [DONE]\n",
+                "\n",
+            ])
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("--answer-tokens 1")
+                    && err.to_string().contains(&count.to_string()),
+                "{err:#}"
+            );
+        }
 
         for reason in ["error", "abort"] {
             assert!(feed(&[
@@ -712,13 +820,18 @@ mod tests {
     async fn driver_round_trips_against_in_process_realistic_http_worker() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
+        let worker_timing = TimingModel::fitted(
+            &Calibration::from_value(&json!({
+                "prefill_table_ms": [[32, 10], [256, 130], [1024, 250]],
+                "prefill_pass_ms": {"intercept_ms": 10.0, "ms_per_token": 0.25},
+                "decode_ms": [1.0, 0.0, 0.0],
+            }))
+            .expect("valid worker calibration"),
+        );
         let worker_cfg = Arc::new(Config {
             realistic: true,
             engine: EngineParams {
-                timing: TimingModel::Polynomial {
-                    prefill: [5.0, 0.12, 0.0],
-                    decode: TimingModel::POLY_DECODE,
-                },
+                timing: worker_timing,
                 kv_capacity_tokens: 4096,
                 ..EngineParams::default()
             },
@@ -732,7 +845,8 @@ mod tests {
             endpoint: format!("http://127.0.0.1:{port}"),
             model: "mock-model".into(),
             lengths: vec![32, 256, 1024],
-            repeats: 2,
+            repeats: 3,
+            answer_tokens: DEFAULT_ANSWER_TOKENS,
             kv_capacity_tokens: Some(4096),
             timeout_secs: 30,
             chat_template_kwargs: None,
@@ -755,12 +869,13 @@ mod tests {
         );
         let dir = tempfile::tempdir().expect("tempdir");
         for (i, fit) in [fit1, fit2].into_iter().enumerate() {
+            let fit = fit.expect("sweep");
+            assert_eq!(
+                fit.json["prefill_answer_tokens"],
+                json!(DEFAULT_ANSWER_TOKENS)
+            );
             let path = dir.path().join(format!("cal{i}.json"));
-            std::fs::write(
-                &path,
-                serde_json::to_string_pretty(&fit.expect("sweep").json).unwrap(),
-            )
-            .unwrap();
+            std::fs::write(&path, serde_json::to_string_pretty(&fit.json).unwrap()).unwrap();
             let cal =
                 Calibration::load(path.to_str().unwrap()).expect("Calibration::load succeeds");
             let TimingModel::Calibrated { table, .. } = TimingModel::fitted(&cal) else {
@@ -778,8 +893,6 @@ mod tests {
 
     #[tokio::test]
     async fn no_usage_stream_warns_once_per_sweep_and_uses_requested_lengths() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
@@ -805,6 +918,7 @@ mod tests {
             model: "m".into(),
             lengths: vec![16, 64],
             repeats: 2,
+            answer_tokens: DEFAULT_ANSWER_TOKENS,
             kv_capacity_tokens: None,
             timeout_secs: 10,
             chat_template_kwargs: None,
@@ -830,5 +944,280 @@ mod tests {
             panic!("expected Calibrated");
         };
         assert_eq!((table[0].0, table[1].0), (16.0, 64.0));
+    }
+
+    fn prompt_word_count(body: &Value) -> usize {
+        body.pointer("/messages/0/content")
+            .and_then(Value::as_str)
+            .map_or(0, |s| s.split_whitespace().count())
+    }
+
+    fn sse_parts(count: u64, finish_reason: &str, usage: &str) -> (String, String) {
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"t0\"}}]}\n\n".to_string();
+        let mut rest = String::new();
+        for i in 1..count {
+            rest.push_str(&format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{i}\"}}}}]}}\n\n"
+            ));
+        }
+        rest.push_str(&format!(
+            "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
+             data: {{\"choices\":[],\"usage\":{usage}}}\n\n\
+             data: [DONE]\n\n"
+        ));
+        (first, rest)
+    }
+
+    async fn serve_sse_stub<F>(
+        listener: TcpListener,
+        mut stop_rx: oneshot::Receiver<()>,
+        mut reply: F,
+    ) where
+        F: FnMut(&Value) -> (String, String, Duration, Duration),
+    {
+        loop {
+            let (mut sock, _) = tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => accepted.expect("accept"),
+            };
+            let _ = sock.set_nodelay(true);
+            let body = read_http_json_body(&mut sock).await.expect("json body");
+            let (first, rest, before_first, before_rest) = reply(&body);
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                first.len() + rest.len()
+            );
+            let _ = sock.write_all(headers.as_bytes()).await;
+            if !before_first.is_zero() {
+                tokio::time::sleep(before_first).await;
+            }
+            let _ = sock.write_all(first.as_bytes()).await;
+            let _ = sock.flush().await;
+            if !before_rest.is_zero() {
+                tokio::time::sleep(before_rest).await;
+            }
+            let _ = sock.write_all(rest.as_bytes()).await;
+            let _ = sock.flush().await;
+        }
+    }
+
+    async fn run_with_sse_stub<F, C, Fut, T>(reply: F, client: C) -> T
+    where
+        F: FnMut(&Value) -> (String, String, Duration, Duration),
+        C: FnOnce(u16) -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let ((), out) = tokio::join!(serve_sse_stub(listener, stop_rx, reply), async {
+            let res = client(port).await;
+            let _ = stop_tx.send(());
+            res
+        });
+        out
+    }
+
+    fn parse_cli(endpoint: &str, extra: &[&str]) -> Result<CalibrateConfig, clap::Error> {
+        let mut argv = vec!["calibrate", "--endpoint", endpoint];
+        argv.extend_from_slice(extra);
+        TestCli::try_parse_from(argv).map(|cli| cli.cfg)
+    }
+
+    fn stub_cfg(
+        port: u16,
+        lengths: Vec<usize>,
+        repeats: usize,
+        answer_tokens: u32,
+    ) -> CalibrateConfig {
+        CalibrateConfig {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            model: "m".into(),
+            lengths,
+            repeats,
+            answer_tokens,
+            kv_capacity_tokens: None,
+            timeout_secs: 15,
+            chat_template_kwargs: None,
+            seed: Some(7),
+        }
+    }
+
+    fn calibrated_table(fit: FitOutput) -> Vec<(f64, f64)> {
+        let cal = Calibration::from_value(&fit.json).expect("loads");
+        let TimingModel::Calibrated { table, .. } = TimingModel::fitted(&cal) else {
+            panic!("expected Calibrated");
+        };
+        table
+    }
+
+    #[tokio::test]
+    async fn answer_tokens_flag_defaults_to_eight_accepts_one_and_refuses_zero() {
+        let mut cfg = parse_cli("http://127.0.0.1:1", &[]).expect("default parses");
+        assert_eq!(cfg.answer_tokens, 8);
+        assert_eq!(
+            parse_cli("http://127.0.0.1:1", &["--answer-tokens", "1"])
+                .expect("1 parses")
+                .answer_tokens,
+            1
+        );
+        let zero_err = parse_cli("http://127.0.0.1:1", &["--answer-tokens", "0"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            zero_err.contains("answer-tokens") && zero_err.contains('1'),
+            "unexpected error for --answer-tokens 0: {zero_err}"
+        );
+        cfg.answer_tokens = 0;
+        let run_err = run(&cfg, &mut Vec::new()).await.unwrap_err().to_string();
+        assert!(
+            run_err.contains("answer_tokens"),
+            "run() should refuse answer_tokens=0: {run_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_sends_requested_answer_tokens_and_records_in_output() {
+        let seen = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let (fit_default, fit_explicit) = run_with_sse_stub(
+            move |body| {
+                let asked = body.get("max_tokens").and_then(Value::as_u64);
+                seen_srv.lock().expect("lock").push(asked);
+                let prompt_tokens = prompt_word_count(body) + 12;
+                let count = asked.unwrap_or(1).max(1);
+                let usage = format!(
+                    "{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{count},\"prompt_tokens_details\":{{\"cached_tokens\":4}}}}"
+                );
+                let (first, rest) = sse_parts(count, "length", &usage);
+                (first, rest, Duration::ZERO, Duration::ZERO)
+            },
+            |port| async move {
+                let endpoint = format!("http://127.0.0.1:{port}");
+                let default_cfg =
+                    parse_cli(&endpoint, &["--lengths", "16,48", "--repeats", "2"]).expect("cli");
+                let explicit_cfg = parse_cli(
+                    &endpoint,
+                    &["--lengths", "16,48", "--repeats", "2", "--answer-tokens", "3"],
+                )
+                .expect("cli");
+                (
+                    run(&default_cfg, &mut Vec::new()).await,
+                    run(&explicit_cfg, &mut Vec::new()).await,
+                )
+            },
+        )
+        .await;
+        let (fit_default, fit_explicit) = (
+            fit_default.expect("default"),
+            fit_explicit.expect("explicit"),
+        );
+        assert_eq!(fit_default.json["prefill_answer_tokens"], json!(8));
+        assert_eq!(fit_explicit.json["prefill_answer_tokens"], json!(3));
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            [Some(8); 4]
+                .into_iter()
+                .chain([Some(3); 4])
+                .collect::<Vec<_>>()
+        );
+        let table = calibrated_table(fit_default);
+        assert_eq!((table[0].0, table[1].0), (24.0, 56.0));
+    }
+
+    #[tokio::test]
+    async fn one_token_first_token_delay_appears_only_when_answer_tokens_is_one() {
+        const ONE_TOKEN_DELAY: Duration = Duration::from_millis(300);
+        const LATER_TOKENS_DELAY: Duration = ONE_TOKEN_DELAY;
+
+        let (fit_default, fit_one) = run_with_sse_stub(
+            |body| {
+                let asked = body
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .max(1);
+                let words = prompt_word_count(body);
+                let usage = format!("{{\"prompt_tokens\":{words},\"completion_tokens\":{asked}}}");
+                let (first, rest) = sse_parts(asked, "length", &usage);
+                let before_first = if asked == 1 {
+                    ONE_TOKEN_DELAY
+                } else {
+                    Duration::ZERO
+                };
+                let before_rest = if asked > 1 {
+                    LATER_TOKENS_DELAY
+                } else {
+                    Duration::ZERO
+                };
+                (first, rest, before_first, before_rest)
+            },
+            |port| async move {
+                let default_cfg = stub_cfg(port, vec![32, 128], 3, DEFAULT_ANSWER_TOKENS);
+                let one_cfg = stub_cfg(port, vec![32, 128], 3, 1);
+                (
+                    run(&default_cfg, &mut Vec::new()).await,
+                    run(&one_cfg, &mut Vec::new()).await,
+                )
+            },
+        )
+        .await;
+        let t_def = calibrated_table(fit_default.expect("default sweep"));
+        let t_one = calibrated_table(fit_one.expect("1-token sweep"));
+        assert_eq!(t_def.len(), 2);
+        assert_eq!(t_one.len(), 2);
+        for (&(x_def, y_def), &(x_one, y_one)) in t_def.iter().zip(&t_one) {
+            assert_eq!(x_def, x_one);
+            assert!(
+                y_one >= 250.0,
+                "1-token sweep missed 300ms delay at x={x_one}: {y_one:.1}ms"
+            );
+            assert!(
+                y_def < 150.0,
+                "default sweep TTFT too high at x={x_def}: {y_def:.1}ms (1-token delay hit, or a later token timed)"
+            );
+            assert!(
+                y_one - y_def >= 150.0,
+                "1-token delay gap too small at x={x_def}: one={y_one:.1}ms default={y_def:.1}ms"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn early_eos_before_answer_tokens_keeps_first_token_time_and_point() {
+        let started = Instant::now();
+        let mut sse = SseStream::default();
+        let (first_evt, rest_evts) =
+            sse_parts(2, "stop", "{\"prompt_tokens\":80,\"completion_tokens\":2}");
+        sse.feed_bytes(first_evt.as_bytes()).unwrap();
+        let first = sse.first_token.expect("first token stamped");
+        sse.feed_bytes(rest_evts.as_bytes()).unwrap();
+        assert_eq!(sse.first_token, Some(first));
+        assert_eq!(
+            sse.finish(started).expect("early EOS succeeds").0,
+            Some((80, 0))
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let fit = run_with_sse_stub(
+            move |body| {
+                seen_srv
+                    .lock()
+                    .expect("lock")
+                    .push(body.get("max_tokens").and_then(Value::as_u64));
+                let (first, rest) =
+                    sse_parts(2, "stop", "{\"prompt_tokens\":96,\"completion_tokens\":2}");
+                (first, rest, Duration::ZERO, Duration::ZERO)
+            },
+            |port| async move {
+                let cfg = stub_cfg(port, vec![32], 2, DEFAULT_ANSWER_TOKENS);
+                run(&cfg, &mut Vec::new()).await
+            },
+        )
+        .await
+        .expect("early-EOS sweep succeeds");
+        assert_eq!(*seen.lock().expect("lock"), vec![Some(8), Some(8)]);
+        assert_eq!(fit.json["prefill_table_ms"][0][0], json!(96.0));
     }
 }

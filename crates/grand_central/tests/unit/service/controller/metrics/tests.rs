@@ -1119,6 +1119,7 @@ mod worker_loads {
         metrics::writers::{describe_series, registered_engine_role, Metrics as WorkerSeries},
         model_card::ModelCard,
         registry::WorkerRegistry,
+        runtime::StallReason,
         test_support::BasicWorkerBuilder,
         worker::{
             ConnectionMode, SchedulerLoadSnapshot, WorkerGroupKey, WorkerLoadResponse,
@@ -1531,7 +1532,7 @@ mod worker_loads {
                 loads: watch::channel(loads).1,
             };
             let mut keys = BTreeSet::new();
-            held.for_each_sample(|key, _| {
+            held.for_each_sample(true, |key, _| {
                 assert!(
                     keys.insert(key),
                     "a gauge was written twice for {rows} rows and {ranks} ranks"
@@ -2000,6 +2001,196 @@ mod worker_loads {
             matches!(state, Some(CircuitState::Open)),
             "a scrape puts no breaker on trial"
         );
+    }
+
+    fn stalled_lines(page: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = page
+            .lines()
+            .filter(|line| line.starts_with("smg_worker_stalled{"))
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    #[test]
+    fn a_stalled_worker_exports_worker_stalled_without_a_load_report_and_clears_on_recovery_and_removal(
+    ) {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let dead = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        let stuck = worker("grpc://w:2", WorkerType::Decode, &["m"]);
+        let calm = worker("grpc://w:3", WorkerType::Regular, &["m"]);
+        registry
+            .register(Arc::clone(&dead))
+            .expect("dead worker registration");
+        let stuck_id = registry
+            .register(Arc::clone(&stuck))
+            .expect("stuck worker registration");
+        registry.register(calm).expect("calm worker registration");
+        let metrics = metrics_for(&registry, Arc::new(LoadSnapshot::default()));
+
+        let before = scrape(&metrics);
+        assert!(
+            !before.contains("smg_worker_stalled"),
+            "healthy workers export no stall series:\n{before}"
+        );
+
+        assert!(dead.set_stall(Some(StallReason::Unreachable)));
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        let stalled = scrape(&metrics);
+        assert_eq!(
+            stalled_lines(&stalled),
+            [
+                r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+                r#"smg_worker_stalled{worker="grpc://w:2",reason="wedged"} 1"#,
+            ]
+        );
+
+        assert!(stuck.set_stall(Some(StallReason::Unreachable)));
+        let switched = scrape(&metrics);
+        assert_eq!(
+            stalled_lines(&switched),
+            [
+                r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+                r#"smg_worker_stalled{worker="grpc://w:2",reason="unreachable"} 1"#,
+            ]
+        );
+
+        assert!(dead.set_stall(None));
+        let recovered = scrape(&metrics);
+        assert_eq!(
+            stalled_lines(&recovered),
+            [r#"smg_worker_stalled{worker="grpc://w:2",reason="unreachable"} 1"#]
+        );
+
+        registry.remove(&stuck_id).expect("stuck worker");
+        let removed = scrape(&metrics);
+        assert!(
+            !removed.contains("smg_worker_stalled"),
+            "removed worker leaves no stall series:\n{removed}"
+        );
+    }
+
+    #[test]
+    fn the_worker_stalled_series_reads_as_the_worker_crates_own_writes() {
+        let stalled = worker("grpc://w:2", WorkerType::Regular, &["m"]);
+        assert!(stalled.set_stall(Some(StallReason::Unreachable)));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            describe_series();
+            WorkerSeries::set_worker_stalled(
+                stalled.url(),
+                StallReason::Unreachable.as_str(),
+                true,
+            );
+        });
+        let rendered = page(vec![stalled], Vec::new());
+        let of = |text: &str| {
+            let mut lines: Vec<String> = text
+                .lines()
+                .filter(|line| {
+                    line.contains("smg_worker_stalled ") || line.contains("smg_worker_stalled{")
+                })
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines
+        };
+        let own = of(&recorder.handle().render());
+        assert_eq!(own.len(), 3, "help, type and sample: {own:?}");
+        assert_eq!(of(&rendered), own);
+    }
+
+    #[test]
+    fn stalled_workers_redact_credentials_disambiguate_collisions_and_escape_backslashes() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let one = worker(
+            "http://private-user:private-pass@w:1/v1",
+            WorkerType::Regular,
+            &["m"],
+        );
+        let two = worker("http://private-token@w:1/v1", WorkerType::Regular, &["m"]);
+        let three = worker(r"http://w:1/a\b", WorkerType::Regular, &["m"]);
+        assert!(one.set_stall(Some(StallReason::Unreachable)));
+        assert!(two.set_stall(Some(StallReason::Wedged)));
+        assert!(three.set_stall(Some(StallReason::Unreachable)));
+        let first = registry.register(one).expect("first registration");
+        let second = registry.register(two).expect("second registration");
+        registry.register(three).expect("third registration");
+
+        let rendered = scrape(&metrics_for(&registry, Arc::new(LoadSnapshot::default())));
+        assert!(
+            !rendered.contains("private"),
+            "credentials leaked:\n{rendered}"
+        );
+        let mut expected = vec![
+            format!(
+                r#"smg_worker_stalled{{worker="http://***@w:1/v1 [{}]",reason="unreachable"}} 1"#,
+                first.as_str()
+            ),
+            format!(
+                r#"smg_worker_stalled{{worker="http://***@w:1/v1 [{}]",reason="wedged"}} 1"#,
+                second.as_str()
+            ),
+            r#"smg_worker_stalled{worker="http://w:1/a\\b",reason="unreachable"} 1"#.to_owned(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(stalled_lines(&rendered), expected);
+    }
+
+    #[test]
+    fn a_wedged_worker_with_a_load_report_exports_both_load_and_stalled_gauges() {
+        let stuck = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        let rendered = page(vec![stuck], vec![("grpc://w:1".to_owned(), report(3, 5))]);
+        assert_eq!(
+            stalled_lines(&rendered),
+            [r#"smg_worker_stalled{worker="grpc://w:1",reason="wedged"} 1"#]
+        );
+        let mut expected = Vec::from(requests("grpc://w:1", "m", 0, 3, 5));
+        expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+        expected.sort_unstable();
+        assert_eq!(samples(&rendered), expected);
+    }
+
+    fn scrape_as(metrics: &Metrics, state: State) -> String {
+        metrics.render(
+            || state,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        )
+    }
+
+    #[test]
+    fn a_stalled_worker_exports_worker_stalled_only_while_leading() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let dead = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        let stuck = worker("grpc://w:2", WorkerType::Decode, &["m"]);
+        assert!(dead.set_stall(Some(StallReason::Unreachable)));
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        registry.register(dead).expect("dead worker registration");
+        registry.register(stuck).expect("stuck worker registration");
+        let loads = snapshot(&registry, vec![("grpc://w:2".to_owned(), report(3, 5))]);
+        let metrics = metrics_for(&registry, loads);
+
+        let expected = [
+            r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+            r#"smg_worker_stalled{worker="grpc://w:2",reason="wedged"} 1"#,
+        ];
+        assert_eq!(stalled_lines(&scrape_as(&metrics, State::Leader)), expected);
+        for state in [
+            State::Follower,
+            State::Draining,
+            State::Syncing,
+            State::Starting,
+        ] {
+            let page = scrape_as(&metrics, state);
+            assert!(
+                !page.contains("smg_worker_stalled"),
+                "{state:?} replica exported smg_worker_stalled:\n{page}"
+            );
+        }
+        assert_eq!(stalled_lines(&scrape_as(&metrics, State::Leader)), expected);
     }
 }
 
