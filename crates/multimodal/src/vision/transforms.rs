@@ -8163,6 +8163,28 @@ impl InterAreaPixelNorm {
     }
 }
 
+/// Refuses a `src` -> `dst` `INTER_AREA` resize whose integer-area cell holds more than 2^24 / 255
+/// samples: its `f32` sum rounds there, and OpenCV's scalar loop adds groups of four
+/// (`CV_ENABLE_UNROLLED`) where [`resize_inter_area_f32_rgb_into_chw`] adds one at a time. The
+/// token count calls it too, so the size is refused before any image is decoded.
+pub(crate) fn check_inter_area_cell(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<()> {
+    let inv_scale_x = f64::from(dst_w) / f64::from(src_w);
+    let inv_scale_y = f64::from(dst_h) / f64::from(src_h);
+    if inv_scale_x > 1.0 || inv_scale_y > 1.0 {
+        return Ok(());
+    }
+    let (scale_x, scale_y) = (1.0 / inv_scale_x, 1.0 / inv_scale_y);
+    let (iscale_x, iscale_y) = (scale_x.round_ties_even(), scale_y.round_ties_even());
+    let is_area_fast =
+        (scale_x - iscale_x).abs() < f64::EPSILON && (scale_y - iscale_y).abs() < f64::EPSILON;
+    if is_area_fast && iscale_x * iscale_y > 65_793.0 {
+        return Err(TransformError::ShapeError(format!(
+            "INTER_AREA integer downscale cell {iscale_x}x{iscale_y} is too large to sum exactly"
+        )));
+    }
+    Ok(())
+}
+
 /// Resizes 8-bit RGB with OpenCV `cv2.INTER_AREA` on `float32` and writes rescaled/normalized
 /// `f32` values into three contiguous CHW planes (`plane_len` floats each, stride `dst_stride`).
 /// Under [`InterAreaRescale::Div255`] + `Some((mean, std))`, matches `mistral_common` bit-for-bit
@@ -8259,14 +8281,7 @@ pub(crate) fn resize_inter_area_f32_rgb_into_chw(
         let is_area_fast = (scale_x - iscale_x as f64).abs() < f64::EPSILON
             && (scale_y - iscale_y as f64).abs() < f64::EPSILON;
         if is_area_fast {
-            // Past 2^24 / 255 samples an `f32` cell sum rounds, so the order of the adds shows.
-            // OpenCV's scalar loop adds groups of four (`CV_ENABLE_UNROLLED`) where this loop adds
-            // one at a time: refuse rather than diverge from the reference.
-            if iscale_x * iscale_y > 65_793 {
-                return Err(TransformError::ShapeError(format!(
-                    "INTER_AREA integer downscale cell {iscale_x}x{iscale_y} is too large to sum exactly"
-                )));
-            }
+            check_inter_area_cell(src_w, src_h, dst_w, dst_h)?;
             let area_scale = (1.0_f64 / (iscale_x * iscale_y) as f64) as f32;
             for dy in 0..dh {
                 let dst_off = dy * dst_stride;

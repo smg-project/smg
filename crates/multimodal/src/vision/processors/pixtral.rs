@@ -26,8 +26,9 @@ use crate::{
         rgb_runs::RgbSplitter,
         scratch,
         transforms::{
-            plain_buffer, resize_bicubic_torch_aa_rgb, resize_inter_area_f32_rgb_into_chw,
-            rgb_bytes, InterAreaPixelNorm, InterAreaRescale, TransformError,
+            check_inter_area_cell, plain_buffer, resize_bicubic_torch_aa_rgb,
+            resize_inter_area_f32_rgb_into_chw, rgb_bytes, InterAreaPixelNorm, InterAreaRescale,
+            TransformError,
         },
     },
 };
@@ -1014,6 +1015,9 @@ impl VisionPreProcessor for PixtralProcessor {
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         let (target_h, target_w) = self.get_resize_output_size(height, width)?;
+        if self.backend == PixtralBackend::MistralCommon {
+            check_inter_area_cell(width, height, target_w, target_h)?;
+        }
         let patch_size = self.patch_size;
 
         // Number of tokens = num_patches_h * num_patches_w
@@ -2367,6 +2371,12 @@ mod tests {
         };
         let proc = PixtralProcessor::from_preprocessor_config(&cfg);
         let white = |side| DynamicImage::ImageRgb8(RgbImage::from_pixel(side, side, Rgb([255; 3])));
+        // The token count refuses the same size, so the router refuses it before decoding.
+        assert_eq!(proc.calculate_num_tokens(256, 256).unwrap(), 1);
+        assert!(matches!(
+            proc.calculate_num_tokens(257, 257),
+            Err(TransformError::ShapeError(_))
+        ));
 
         let out = proc
             .preprocess(&[&white(256)])
