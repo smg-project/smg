@@ -1584,35 +1584,36 @@ mod tests {
         let collector = Arc::new(new_collector());
         let registry = Arc::new(WorkerRegistry::new());
         collector.set_worker_registry(&registry);
-        let worker = unconnected_grpc_worker();
-        let url = worker.url().to_string();
+        let url = "grpc://127.0.0.1:36";
+        let worker = unconnected_grpc_worker_at(url);
         registry.register(Arc::clone(&worker)).expect("register");
 
         collector
             .restart_worker_stream(&worker, SubscriptionKind::Events)
             .await;
-        let started = collector.slot_ids(&url).await.0.expect("started stream");
+        let started = collector.slot_ids(url).await.0.expect("started stream");
         assert!(!logs_contain("for a fresh snapshot"));
-
-        let other = unconnected_grpc_worker();
-        collector
-            .restart_worker_stream(&other, SubscriptionKind::Events)
-            .await;
-        assert_eq!(
-            collector.slot_ids(&url).await.0,
-            Some(started),
-            "unregistered worker does not restart active stream"
-        );
 
         collector
             .restart_worker_stream(&worker, SubscriptionKind::Events)
             .await;
-        let restarted = collector.slot_ids(&url).await.0.expect("restarted stream");
+        let restarted = collector.slot_ids(url).await.0.expect("restarted stream");
         assert_ne!(restarted, started);
         assert!(logs_contain(
             "Restarting KV event subscription for a fresh snapshot"
         ));
         assert!(!logs_contain("whose stream was turned off"));
+
+        let replacement = unconnected_grpc_worker_at(url);
+        registry.register_or_replace(replacement);
+        collector
+            .restart_worker_stream(&worker, SubscriptionKind::Events)
+            .await;
+        assert_eq!(
+            collector.slot_ids(url).await.0,
+            Some(restarted),
+            "stale worker replaced in registry must not leave or restart active stream"
+        );
         collector.stop().await;
     }
 

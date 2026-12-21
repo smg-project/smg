@@ -31,6 +31,18 @@ impl KvAdapter {
     fn new(tables: Arc<KvTables>) -> Self {
         Self::over(tables, None)
     }
+
+    #[cfg(feature = "discovery")]
+    pub(crate) fn has_feed(&self, row: WorkerId) -> bool {
+        self.feeds.lock().contains_key(&row)
+    }
+}
+
+#[cfg(feature = "discovery")]
+impl<G: Generation> KvHost<G> {
+    pub(crate) fn sink(&self) -> &Arc<KvAdapter> {
+        &self.sink
+    }
 }
 
 struct Fixture {

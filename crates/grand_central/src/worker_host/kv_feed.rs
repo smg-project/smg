@@ -72,7 +72,7 @@ impl<G: Generation> KvFeed<G> {
                 }
             };
             let Some(event) = event else {
-                self.reconcile_signals(&mut told).await;
+                self.reconcile_signals(&mut told, &mut removals).await;
                 continue;
             };
             match event {
@@ -116,9 +116,19 @@ impl<G: Generation> KvFeed<G> {
         *told = present;
     }
 
-    async fn reconcile_signals(&self, told: &mut HashSet<String>) {
+    async fn reconcile_signals(&self, told: &mut HashSet<String>, removals: &mut JoinSet<()>) {
         let reset = self.objects.take_signals_reset();
         let mut workers = self.registry.get_all_with_ids();
+        if !reset.is_empty() {
+            let present: HashSet<&str> = workers.iter().map(|(_, w)| w.url()).collect();
+            for url in told.iter().filter(|u| !present.contains(u.as_str())) {
+                self.leave(url, removals);
+            }
+            told.retain(|u| present.contains(u.as_str()));
+            while let Some(ended) = removals.join_next().await {
+                reaped(ended);
+            }
+        }
         workers.retain(|(_, w)| *w.connection_mode() == ConnectionMode::Grpc);
         workers.sort_by_key(|(_, w)| w.dp_rank());
         for (id, worker) in workers {

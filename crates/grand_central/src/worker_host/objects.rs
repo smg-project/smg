@@ -241,15 +241,17 @@ pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
 }
 
-fn rank0_streaming(held: &Held, engine: &str) -> Option<ObjectId> {
-    let rows = held.ranks.get(engine)?;
-    let r0 = |&(r, id): &(u16, WorkerId)| (r == 0).then(|| held.objects.get(&id)).flatten();
-    let (oid, laid) = rows
-        .iter()
-        .filter_map(r0)
-        .find(|(_, l)| l.object.url() != engine)
-        .or_else(|| rows.iter().filter_map(r0).next())?;
-    laid.remainder.signals.events.then(|| oid.clone())
+fn rank0_streaming(held: &Held, engine: &str, need_upper: bool) -> Option<ObjectId> {
+    let (mut r0, mut upper) = (None, !need_upper);
+    for &(r, id) in held.tables.as_ref().and_then(|_| held.ranks.get(engine))? {
+        match held.objects.get(&id) {
+            Some((_, l)) if !l.remainder.signals.events => {}
+            Some(_) if r > 0 => upper = true,
+            Some((o, _)) if r0.replace(o).is_some() => return None,
+            _ => {}
+        }
+    }
+    upper.then_some(r0).flatten().cloned()
 }
 
 #[cfg(feature = "controller")]
@@ -539,6 +541,13 @@ impl<G: Generation> Objects<G> {
         std::mem::take(&mut *self.signals_reset.lock())
     }
 
+    fn queue_signal_reset(&self, oid: Option<ObjectId>) {
+        if let Some(r0) = oid {
+            self.signals_reset.lock().insert(r0);
+            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
     /// Reconciles discovery gRPC workers' cache-event signal and KV-index lanes in place under the
     /// active spec, without rewriting membership rows or rebuilding registry objects.
     #[cfg(feature = "controller")]
@@ -584,13 +593,15 @@ impl<G: Generation> Objects<G> {
             if let Some(e) = held.objects.get_mut(&row_id) {
                 e.1 = laid.clone();
             }
+            let engine = engine_of(laid.object.as_ref());
             if !wanted && rank == 0 {
                 reset.push(oid.clone());
+                reset.extend(rank0_streaming(&held, engine, true));
             }
             if let Some(t) = held.tables.as_ref().filter(|_| dialed) {
                 let row = laid.remainder.row(laid.object.as_ref());
                 if t.member(&row).is_some() && rank > 0 {
-                    reset.extend(rank0_streaming(&held, engine_of(laid.object.as_ref())));
+                    reset.extend(rank0_streaming(&held, engine, false));
                 }
             }
             held.rows.insert(oid, laid);
@@ -893,8 +904,15 @@ impl<G: Generation> Objects<G> {
                 self.registry.release_reservation(&url);
             }
         }
-        let stood = self.held.write().end(id);
+        let mut held = self.held.write();
+        let stood = held.end(id);
+        let r0 = stood
+            .as_ref()
+            .filter(|l| l.remainder.dp_rank == 0 && l.remainder.signals.events)
+            .and_then(|l| rank0_streaming(&held, engine_of(l.object.as_ref()), true));
+        drop(held);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
+        self.queue_signal_reset(r0);
     }
 
     fn lay(&self, row: &WorkerRow, old: OldLife) {
@@ -1072,7 +1090,7 @@ impl<G: Generation> Objects<G> {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
             if entries.state(row).is_some() && row.facts.dp_rank > 0 {
-                restart_r0 = rank0_streaming(&entries, dial_address(&row.facts));
+                restart_r0 = rank0_streaming(&entries, dial_address(&row.facts), false);
             }
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
@@ -1126,10 +1144,7 @@ impl<G: Generation> Objects<G> {
         if standing.is_some() || left.is_some() {
             self.held.write().replace(row.id, Some((id, laid)));
         }
-        if let Some(r0) = restart_r0 {
-            self.signals_reset.lock().insert(r0);
-            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
-        }
+        self.queue_signal_reset(restart_r0);
     }
 
     fn put_alone(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {
