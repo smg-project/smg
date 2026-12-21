@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
@@ -771,12 +771,26 @@ impl Standing {
     }
 }
 
+pub(in crate::engine) type KeptBookings = Vec<(u64, Arc<Bookings>)>;
+
+/// Living documents' booking tables by generation, published whole so readers take no lock.
+/// Unset until a document keeps a booking, and again behind an apply that finds none.
+/// Single writer: the in-process engine's `keep_bookings`, under `telling`.
 #[derive(Debug, Default)]
 pub(crate) struct ActiveBookings {
-    pub(in crate::engine) documents: ArcSwapOption<Vec<(u64, Arc<Bookings>)>>,
+    documents: ArcSwapOption<KeptBookings>,
 }
 
 impl ActiveBookings {
+    pub(in crate::engine) fn load(&self) -> Guard<Option<Arc<KeptBookings>>> {
+        self.documents.load()
+    }
+
+    pub(in crate::engine) fn keep(&self, next: KeptBookings) {
+        self.documents
+            .store((!next.is_empty()).then(|| Arc::new(next)));
+    }
+
     #[cold]
     #[inline(never)]
     pub(in crate::engine) fn of(&self, generation: u64) -> Option<Arc<Bookings>> {

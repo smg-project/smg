@@ -197,7 +197,7 @@ pub struct InProcess {
     /// The count and the single pass before it survive changes of document.
     hosts: AtomicU32,
     first: FirstPass,
-    /// Shared booking tables across documents; unset until an admission is taken.
+    /// Shared booking tables across documents; set when a document with an admission is installed.
     bookings: OnceLock<Arc<booked::ActiveBookings>>,
     /// Pairs reserve one ID each. Threads reserve 64 at a time for singles. The gateway bit
     /// [`LeaseId::OWN`] lasts until the counter advances by 2^63 (at least 2^57 runs of 64).
@@ -707,7 +707,7 @@ impl InProcess {
         let Some(active) = self.bookings.get() else {
             return;
         };
-        let kept = active.documents.load();
+        let kept = active.load();
         if admitted.is_none() && kept.is_none() {
             return;
         }
@@ -728,8 +728,7 @@ impl InProcess {
         let added = admitted.map(|on| (document.spec.generation(), on.shared_bookings()));
         let next: Vec<_> = live.chain(added).collect();
         drop(kept);
-        let next = (!next.is_empty()).then(|| Arc::new(next));
-        active.documents.store(next);
+        active.keep(next);
     }
 
     /// The booking table of `generation` while its document lives or still holds a booking.
@@ -978,6 +977,8 @@ impl InProcess {
                 }
             }
             let sends = document.spec.engine();
+            // Under a send-reading document the counts' `sent_booked` ends the earlier booking
+            // through `ActiveBookings`; the fallback ends it only where no count asks.
             let converts = matches!(said, Said::Dispatched(..))
                 && sends.admitted().is_some_and(|a| a.reads_sends());
             if let Some(end) = lease_events::ends_behind(held, said).filter(|_| !converts) {

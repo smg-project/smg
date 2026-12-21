@@ -227,7 +227,7 @@ fn kept_documents(engine: &InProcess) -> usize {
     engine
         .bookings
         .get()
-        .and_then(|active| active.documents.load().as_deref().map(Vec::len))
+        .and_then(|active| active.load().as_deref().map(Vec::len))
         .unwrap_or(0)
 }
 
@@ -271,7 +271,7 @@ fn the_engine_keeps_the_admissions_of_no_document_that_is_gone() {
         engine
             .bookings
             .get()
-            .is_none_or(|active| active.documents.load().is_none()),
+            .is_none_or(|active| active.load().is_none()),
         "unset once no living document keeps a booking"
     );
 }
