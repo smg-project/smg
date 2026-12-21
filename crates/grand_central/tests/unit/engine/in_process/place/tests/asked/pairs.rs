@@ -149,7 +149,7 @@ async fn a_pair_no_target_of_which_holds_is_given_up_and_the_host_decides() {
 
 #[tokio::test(start_paused = true)]
 async fn each_word_of_a_pairs_host_refuses_a_target_by_itself() {
-    let mut peer = Peer::new(6);
+    let mut peer = Peer::new(5);
     peer.read_hello().await;
     let pair = PairHost::new(2, &peer);
     let gate = |full, no_room| Gate {
@@ -157,7 +157,7 @@ async fn each_word_of_a_pairs_host_refuses_a_target_by_itself() {
         no_room,
         asked: RefCell::default(),
     };
-    let (open, full, no_room) = (gate(9, 9), gate(1, 9), gate(9, 1));
+    let (open, full) = (gate(9, 9), gate(1, 9));
     let lists = pair.lists(&open);
     let words = [
         PairLists {
@@ -177,9 +177,8 @@ async fn each_word_of_a_pairs_host_refuses_a_target_by_itself() {
             ..lists
         },
         pair.lists(&full),
-        pair.lists(&no_room),
     ];
-    let ids = ["\u{1}", "\u{2}", "\u{3}", "\u{4}", "\u{5}", "\u{6}"];
+    let ids = ["\u{1}", "\u{2}", "\u{3}", "\u{4}", "\u{5}"];
     for (id, lists) in ids.into_iter().zip(words) {
         let stated = PairHost::request(id, lists);
         let told = pairs_of(&[pair.rows(1)]);
@@ -219,5 +218,176 @@ async fn an_answer_of_another_kind_than_its_request_is_given_up() {
     let own = host.engine.place(&stated).map(|placed| placed.profile);
     assert_eq!(asked.place(&stated).map(|placed| placed.profile), own);
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
+    assert!(silent(&mut peer));
+}
+
+#[derive(Debug)]
+struct AllDecodesFull;
+
+impl PairAdmission for AllDecodesFull {
+    fn has_capacity(&self, _: usize) -> bool {
+        true
+    }
+
+    fn has_room(&self, _: usize) -> bool {
+        false
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pair_keeps_its_controller_pick_when_decode_has_no_room_and_prefers_an_open_alternate() {
+    let mut peer = Peer::new(6);
+    peer.read_hello().await;
+    let pair = PairHost::of(paired(), 2, 0, &peer).paired_with_all();
+    let no_room_one = Gate {
+        full: 9,
+        no_room: 1,
+        asked: RefCell::default(),
+    };
+
+    // Single target whose decode has no free local room: keep controller decision and lease.
+    let stated = PairHost::request("\u{1}", pair.lists(&no_room_one));
+    let (_, asked) = pair
+        .host
+        .asked(&mut peer, &stated, pairs_of(&[pair.rows(1)]))
+        .await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, None, "full local decode window is backpressure");
+    let mut placement = placed.expect("controller pair kept");
+    assert_eq!(
+        (placement.profile, placement.decode_profile),
+        ("controller", Some("controller"))
+    );
+    assert!(Arc::ptr_eq(&placement.worker, pair.workers(1).0));
+    assert!(placement
+        .decode
+        .as_ref()
+        .is_some_and(|decode| Arc::ptr_eq(decode, pair.workers(1).1)));
+    assert!(silent(&mut peer));
+    placement.sent(Side::Prefill);
+    placement.sent(Side::Decode);
+    let Frame::Dispatched(prefill_sent) = report(&mut peer).await else {
+        panic!("prefill dispatch");
+    };
+    let Frame::Dispatched(decode_sent) = report(&mut peer).await else {
+        panic!("decode dispatch");
+    };
+    assert_eq!(
+        (prefill_sent.target_index, decode_sent.target_index),
+        (0, 0)
+    );
+    placement.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+    placement.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+
+    // Two targets, primary decode full and alternate open: take the open alternate under the lease.
+    let stated = PairHost::request("\u{2}", pair.lists(&no_room_one));
+    let told = pairs_of(&[(pair.rows(0).0, pair.rows(1).1), pair.rows(0)]);
+    let (_, asked) = pair.host.asked(&mut peer, &stated, told).await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, None);
+    let mut placement = placed.expect("open alternate kept");
+    assert_eq!(placement.profile, "controller");
+    assert!(Arc::ptr_eq(&placement.worker, pair.workers(0).0));
+    assert!(placement
+        .decode
+        .as_ref()
+        .is_some_and(|decode| Arc::ptr_eq(decode, pair.workers(0).1)));
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("alternate dispatch");
+    };
+    assert_eq!(sent.target_index, 1);
+    drop(placement);
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+    assert_eq!(
+        report(&mut peer).await,
+        Frame::Released(proto::Released {
+            what: Some(proto::released::What::LeaseId(LEASE)),
+            reason: Reason::Abandoned.into(),
+            side: proto::Side::Decode.into(),
+        })
+    );
+
+    // Every target full: keep primary controller pick, and release cleanly if dropped unsent.
+    let stated = PairHost::request("\u{3}", pair.lists(&AllDecodesFull));
+    let told = pairs_of(&[(pair.rows(0).0, pair.rows(1).1), pair.rows(0)]);
+    let (_, asked) = pair.host.asked(&mut peer, &stated, told).await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, None);
+    let placement = placed.expect("primary kept when all decodes full");
+    assert_eq!(placement.profile, "controller");
+    assert!(placement
+        .decode
+        .as_ref()
+        .is_some_and(|decode| Arc::ptr_eq(decode, pair.workers(1).1)));
+    drop(placement);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+
+    // Unusable primary (incompatible via `admits`) is still skipped even when all decodes are full.
+    let blocked = pair.workers(1).1.url().to_owned();
+    let admits = |worker: &dyn Worker| worker.url() != blocked;
+    let stated = PlaceRequest {
+        admits: Some(&admits),
+        ..PairHost::request("\u{4}", pair.lists(&AllDecodesFull))
+    };
+    let told = pairs_of(&[(pair.rows(0).0, pair.rows(1).1), pair.rows(0)]);
+    let (_, asked) = pair.host.asked(&mut peer, &stated, told).await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, None);
+    let mut placement = placed.expect("compatible full alternate kept");
+    assert_eq!(placement.profile, "controller");
+    assert!(placement
+        .decode
+        .as_ref()
+        .is_some_and(|decode| Arc::ptr_eq(decode, pair.workers(0).1)));
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("compatible alternate dispatch");
+    };
+    assert_eq!(sent.target_index, 1);
+    drop(placement);
+    assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+    assert_eq!(
+        report(&mut peer).await,
+        Frame::Released(proto::Released {
+            what: Some(proto::released::What::LeaseId(LEASE)),
+            reason: Reason::Abandoned.into(),
+            side: proto::Side::Decode.into(),
+        })
+    );
+
+    // Genuinely incompatible single target still fails commit and falls back locally.
+    let stated = PlaceRequest {
+        admits: Some(&admits),
+        ..PairHost::request("\u{5}", pair.lists(&AllDecodesFull))
+    };
+    let (_, asked) = pair
+        .host
+        .asked(&mut peer, &stated, pairs_of(&[pair.rows(1)]))
+        .await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    assert_ne!(placed.expect("local fallback").profile, "controller");
+    assert_eq!(
+        report(&mut peer).await,
+        released_whole(Reason::CommitFailed)
+    );
+
+    // Tripped decode still fails commit even when decode admission has no room.
+    trip(pair.workers(1).1);
+    let stated = PairHost::request("\u{6}", pair.lists(&AllDecodesFull));
+    let (_, asked) = pair
+        .host
+        .asked(&mut peer, &stated, pairs_of(&[pair.rows(1)]))
+        .await;
+    let (placed, gave_up) = asked.place_saying(&stated);
+    assert_eq!(gave_up, Some(GivenUp::NoTargetHeld));
+    assert_ne!(placed.expect("local fallback").profile, "controller");
+    assert_eq!(
+        report(&mut peer).await,
+        released_whole(Reason::CommitFailed)
+    );
     assert!(silent(&mut peer));
 }
