@@ -3634,7 +3634,7 @@ async fn stop_worker_stream_after_rejoin_restores_forget_loads_on_older_draining
         events: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 5))])),
         loads: Box::new(Script::Open),
     });
-    let collector = Arc::new(new_collector());
+    let collector = new_collector();
     collector.set_worker_registry(&registry);
     collector.set_load_sink(&sink);
 
@@ -3673,41 +3673,162 @@ async fn stop_worker_stream_after_rejoin_restores_forget_loads_on_older_draining
         Some(Slot::Removing(_))
     ));
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "drives second stop while older Events slot R1 is paused in push_load"
-    )]
-    let stop2 = tokio::spawn({
-        let collector = Arc::clone(&collector);
-        let rank = Arc::clone(&rank);
-        async move {
-            collector.stop_worker_stream(&rank).await;
-        }
-    });
-    wait_until("rejoined Loads slot R2 exited and lifted", || {
-        collector
-            .worker_handles
-            .try_lock()
-            .is_ok_and(|h| h.key_of(&url).is_none() && h.get(&loads_key).is_none())
-    })
-    .await;
+    let mut stop2 = Box::pin(collector.stop_worker_stream(&rank));
+    tokio::select! {
+        biased;
+        () = &mut stop2 => panic!("second stop must wait for older draining Events slot R1"),
+        () = async {
+            wait_until("rejoined Loads slot R2 exited and lifted", || {
+                collector
+                    .worker_handles
+                    .try_lock()
+                    .is_ok_and(|h| h.key_of(&url).is_none() && h.get(&loads_key).is_none())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        } => {}
+    }
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    assert!(
+        stop2.as_mut().poll(&mut cx).is_pending(),
+        "second stop must remain pending while older draining Events slot R1 is gated"
+    );
+    assert!(
+        collector.slot_ids(&url).await.1.is_some(),
+        "older draining Events slot R1 stays gated until released"
+    );
 
     let _ = release_tx.send(());
-    tokio::time::timeout(Duration::from_secs(5), stop2)
+    tokio::time::timeout(Duration::from_secs(5), &mut stop2)
         .await
-        .expect("second stop finishes after older R1 exits")
-        .expect("stop2 task");
-    wait_until("older draining Events slot R1 lifted", || {
-        collector
-            .worker_handles
-            .try_lock()
-            .is_ok_and(|h| h.get(&url).is_none())
-    })
-    .await;
-
+        .expect("second stop finishes after older R1 exits");
+    assert_eq!(
+        collector.slot_ids(&url).await,
+        (None, None),
+        "second stop returns only after older draining Events slot R1 lifts"
+    );
     assert!(
         !rt.pushes_load_records(),
         "stop_worker_stream after rejoin must restore forget_loads on older draining slot R1"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canceled_duplicate_add_deferred_retire_keeps_wedged_veto_across_kind_switch() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://cancel-dup-switch:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (entered_tx, release_rx), |r| {
+        r.engine_silence_ms.is_some()
+    });
+    let stalled_batch = KvEventBatch {
+        dp_rank: Some(1),
+        load: Some(EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(5_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::Open),
+        loads: Box::new(Script::StreamOpen(vec![
+            Ok(load_of(1, 1)),
+            Ok(stalled_batch),
+        ])),
+    });
+    let collector = new_collector();
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank = engine.rank_worker(base, 1, 4);
+    let url = rank.url().to_string();
+    let loads_key = KvEventCollector::<RecordingHost>::slot_key(&rank, SubscriptionKind::Loads);
+    registry.register(Arc::clone(&rank)).expect("register rank");
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("stalled push_load entered")
+        .expect("entered channel");
+    let rt = rank.runtime_state().expect("runtime");
+    assert!(rt.pushes_load_records());
+    assert_eq!(rank.stall_reason(), None);
+
+    let mut deferred_done = collector.deferred_retires.subscribe();
+    let slot_guard = collector.worker_handles.lock().await;
+    let mut dup_add = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            dup_add.as_mut().poll(cx).is_pending(),
+            "duplicate add suspends on contended slot lock"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    let mut switch = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Events));
+    poll_fn(|cx| {
+        assert!(
+            switch.as_mut().poll(cx).is_pending(),
+            "switch queues behind contended slot lock"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    drop(dup_add);
+    drop(slot_guard);
+
+    tokio::select! {
+        biased;
+        () = &mut switch => panic!("Loads->Events switch must wait on gated Loads slot R1"),
+        res = tokio::time::timeout(Duration::from_secs(5), deferred_done.changed()) => {
+            res.expect("deferred cleanup ran after switch left Loads")
+                .expect("deferred retire channel open");
+        }
+    }
+    assert!(
+        collector.worker_handles.lock().await.key_of(&url).is_none(),
+        "switch left Loads before deferred cleanup ran"
+    );
+    assert!(
+        collector.slot_ids(&loads_key).await.1.is_some(),
+        "draining Loads slot R1 is still paused in push_load"
+    );
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), &mut switch)
+        .await
+        .expect("Loads->Events switch finishes after R1 exits");
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("Events stream opens");
+
+    assert!(collector.slot_ids(&url).await.0.is_some());
+    assert_eq!(
+        (
+            rank.stall_reason(),
+            rt.engine_stalled(),
+            rt.pushes_load_records(),
+        ),
+        (Some(StallReason::Wedged), true, true),
+        "canceled duplicate add deferred cleanup must not erase fresh Wedged veto across Loads->Events switch"
     );
     collector.stop().await;
 }
