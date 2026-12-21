@@ -1281,7 +1281,7 @@ fn decode_call(
     caught: &mut bool,
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
     let held = store.held_pair(taken.gateway, lease).map_err(busy_of)?;
-    if frame_decision::names_decode(world, objects, taken, frames) {
+    if frame_decision::names_decode(world, objects, taken, held.held_tokens, frames) {
         return Err(busy_of(DecodeRefused::NotChosen));
     }
     let decided =

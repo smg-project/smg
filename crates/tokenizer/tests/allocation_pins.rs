@@ -2499,8 +2499,8 @@ fn marked_jinja_owned_entry_skips_message_clone() {
     );
 }
 
-/// On a warm thread, a DeepSeek V3.2 continuation prefix appends in place into the held
-/// scratch buffer and adds 0 allocations over a non-continuation render (2 KB and 100 KB).
+/// DeepSeek V3.2 direct-span rendering reserves `assistant_prefix` capacity in
+/// `SpanPrompt`, so a continuation appends in place with 2 allocations total (2 KB and 100 KB).
 #[test]
 fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
     use serde_json::json;
@@ -2525,6 +2525,28 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
         HuggingFaceTokenizer::from_file(tok_path.to_str().expect("utf8 path"))
             .expect("load deepseek v3.2 tokenizer"),
     );
+
+    // A single user turn emits 4 controls (BOS + User + Assistant + </think>), so
+    // dropping BOS from `controls` capacity triggers a `Vec` reallocation (3 allocs).
+    let tok_one = Arc::clone(&tok);
+    std::thread::spawn(move || {
+        let one_turn = vec![json!({ "role": "user", "content": "Hello" })];
+        let _ = tok_one
+            .apply_chat_template_with_encoding(&one_turn, ChatTemplateParams::default(), None)
+            .expect("warm 1-turn render");
+        let (out, calls) = allocations_during(|| {
+            tok_one
+                .apply_chat_template_with_encoding(&one_turn, ChatTemplateParams::default(), None)
+                .expect("1-turn render")
+        });
+        assert!(out.text.ends_with("</think>"));
+        assert_eq!(
+            calls, 2,
+            "1-turn V3.2 render made {calls} allocs (SpanPrompt text + controls)"
+        );
+    })
+    .join()
+    .expect("1-turn worker thread");
 
     for (label, body_len) in [("2kb", 2_000usize), ("100kb", 100_000usize)] {
         let tok = Arc::clone(&tok);
@@ -2567,7 +2589,7 @@ fn deepseek_v32_continuation_appends_in_place_without_prompt_realloc() {
             assert_eq!(c100_out.text, format!("{}{p100}", base_out.text));
             assert_eq!(
                 base_calls, 2,
-                "warm V3.2 {label} base render made {base_calls} allocs (flatten text + controls)"
+                "warm V3.2 {label} base render made {base_calls} allocs (SpanPrompt text + controls)"
             );
             assert_eq!(
                 c1_calls, base_calls,

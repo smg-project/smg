@@ -1029,8 +1029,7 @@ struct WorkerLoad {
     /// Below all thresholds, additions cannot reach the lowest mark (see [`LoadLimitRule::nears`]).
     /// Thresholds start above all counts because the member is uncounted until first restate.
     near: Tally,
-    /// Odd while the worker's restate holds its sends in neither [`Self::on`]
-    /// nor what it states: a look for a request to put out says no there.
+    /// Odd while a restate holds sends in neither [`Self::on`] nor what it states.
     restating: AtomicU32,
     /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
@@ -1038,8 +1037,7 @@ struct WorkerLoad {
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
     tx_epoch: AtomicU64,
-    /// Set by a recheck that met a restate under way and left the worker
-    /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
+    /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
     worker: (WorkerId, u16, u16),
     report_at: AtomicU64,
@@ -1294,6 +1292,13 @@ impl WorkerLoad {
     #[inline(always)]
     pub(super) fn in_flight_past_near(&self) -> bool {
         self.live_worker.is_some() && self.in_flight() >= self.near.requests.load(SeqCst)
+    }
+
+    /// Returns true while `turn` is still under way and will recheck on exit: the ask is stored
+    /// before rereading `restating`, which the restate bumps before taking the ask.
+    pub(super) fn leave_to_restate(&self, turn: u32) -> bool {
+        self.rejudge.store(true, SeqCst);
+        self.restating.load(SeqCst) == turn
     }
 }
 
@@ -3740,7 +3745,13 @@ impl Engine {
         admissions.any(|of| of.hold.entries.by_tenant())
     }
 
-    pub(crate) fn admission_for(&self, model: &str, phase: Phase) -> Option<(usize, bool, u64)> {
+    /// `every`: each binding that can take the model's requests names an admission.
+    /// `catches`: one of them asks nothing of the request, so every request finds a binding.
+    pub(crate) fn admission_for(
+        &self,
+        model: &str,
+        phase: Phase,
+    ) -> Option<(usize, bool, bool, u64)> {
         let admitted = self.admitted.as_ref()?;
         let named = |at: usize| admitted.of_binding(u32::try_from(at).ok()?);
         let at_of = |taker: &super::Entry| {
@@ -3748,10 +3759,11 @@ impl Engine {
             bindings.position(|entry| std::ptr::eq(entry, taker))
         };
         let takers = self.takers(model, phase);
-        let (mut admission, mut every, mut any) = (None, true, false);
-        for (taker, _) in takers {
+        let (mut admission, mut every, mut any, mut catches) = (None, true, false, false);
+        for (taker, asks) in takers {
             let name = at_of(taker).and_then(named);
             let held = name.map(|name| (name, taker.labels));
+            catches |= asks.is_none();
             (admission, every, any) = (admission.or(held), every && name.is_some(), true);
         }
         if !any {
@@ -3759,7 +3771,7 @@ impl Engine {
             admission = named(at as usize).map(|name| (name, self.labels_at(at)));
         }
         let (admission, labels) = admission?;
-        Some((admission, every, labels))
+        Some((admission, every, !any || catches, labels))
     }
 }
 

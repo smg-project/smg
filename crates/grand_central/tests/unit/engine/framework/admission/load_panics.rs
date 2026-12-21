@@ -1002,7 +1002,10 @@ fn dirty_slot_retry_panic_on_unbound_running_window_marks_finite_in_flight_full(
         saw_odd_lookup.load(SeqCst),
         "look hook must run during restate"
     );
-    assert!(odd_fit.load(SeqCst), "worker fits before retry panic");
+    assert!(
+        !odd_fit.load(SeqCst),
+        "odd-turn fit defers until post-restate"
+    );
     assert!(
         rejudge_requested.load(SeqCst),
         "odd-turn lookup must request dirty-slot retry"
