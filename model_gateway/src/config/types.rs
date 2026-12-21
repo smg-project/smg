@@ -17,7 +17,9 @@ pub use smg_service_discovery::{
 pub use smg_worker::settings::{
     PdPairingMode, RetryConfig, UnhealthyRemovalScope, DEFAULT_CB_FAILURE_THRESHOLD,
     DEFAULT_CB_SUCCESS_THRESHOLD, DEFAULT_CB_TIMEOUT_DURATION_SECS,
-    DEFAULT_CB_WINDOW_DURATION_SECS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+    DEFAULT_CB_WINDOW_DURATION_SECS, DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+    DEFAULT_HEALTH_CHECK_TIMEOUT_SECS, DEFAULT_HEALTH_FAILURE_THRESHOLD,
+    DEFAULT_HEALTH_SUCCESS_THRESHOLD, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
 };
 use smg_worker::{
     health::overload::{DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
@@ -1941,7 +1943,7 @@ pub struct HealthCheckConfig {
 }
 
 fn default_drain_settle_secs() -> u64 {
-    5
+    DEFAULT_DRAIN_SETTLE_SECS
 }
 
 /// Resolve `--worker-auto-recovery` into the removal scope. An explicit
@@ -1968,10 +1970,10 @@ pub fn resolve_worker_auto_recovery(
 impl Default for HealthCheckConfig {
     fn default() -> Self {
         Self {
-            failure_threshold: 3,
-            success_threshold: 2,
-            timeout_secs: 5,
-            check_interval_secs: 60,
+            failure_threshold: DEFAULT_HEALTH_FAILURE_THRESHOLD,
+            success_threshold: DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+            timeout_secs: DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+            check_interval_secs: DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
             endpoint: "/health".to_string(),
             disable_health_check: false,
             remove_unhealthy_workers: None,

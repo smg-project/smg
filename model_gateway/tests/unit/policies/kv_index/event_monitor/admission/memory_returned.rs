@@ -457,6 +457,17 @@ fn data_loss_resync_reclaims_index_memory_and_reuses_arena() {
     assert_eq!(rebuilt.runs_allocated, first_runs);
     assert_eq!(rebuilt.arena_bytes, first_arena);
 
+    let mut branch_path = snap_root[..4].to_vec();
+    branch_path.extend_from_slice(&snap_branch);
+    assert_eq!(
+        index
+            .find_matches(&content_hashes(&branch_path), false)
+            .scores
+            .get(&worker_id)
+            .copied(),
+        Some((4 + CHAIN_LEN) as u32)
+    );
+
     feed.resync(id, Some(0), ResyncReason::DataLoss);
     assert_empty_reclaimed(&index, &empty, "data_loss post-snapshot");
 }
