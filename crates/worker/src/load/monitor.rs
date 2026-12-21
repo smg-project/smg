@@ -828,6 +828,10 @@ impl PushedFile {
         {
             return;
         }
+        let asked = match self.coverage.reading {
+            Some((v, t)) if v == ver => asked.max(t),
+            _ => asked,
+        };
         let rows = &mut self.report.loads;
         for polled in &load.loads {
             let bit = rank_bit(polled.dp_rank);
@@ -1012,6 +1016,12 @@ impl RankSample {
         let older =
             self.received.is_some_and(|t| t > at) || (masked && self.asked.is_some_and(|t| t > at));
         self.keeps_rank(version, older) || self.excluded.is_some_and(|ex| ex > (version, at))
+    }
+
+    fn same_version_poll(&self, version: Option<(u64, u64)>, asked: Instant) -> Instant {
+        let prev = self.belongs_to(version).then_some(self.asked).flatten();
+        let excl = self.excluded.and_then(|(v, t)| (v == version).then_some(t));
+        prev.max(excl).map_or(asked, |t| t.max(asked))
     }
 
     fn polled(
@@ -1309,7 +1319,8 @@ impl<G: Generation> WorkerMonitor<G> {
             .filter(|_| file.pusher.dp_rank().is_none());
         let reset_width =
             pushed_set.is_some_and(|ranks| ranks.is_some() || advertised.is_some_and(|w| w > 0));
-        if pushed_set.is_some_and(|set| file.outdates(set, (version, received_at), reset_width)) {
+        let stamp = (version, received_at);
+        if pushed_set.is_some_and(|set| file.outdates(set, stamp, reset_width)) {
             return;
         }
         let restarting = pushed_set.is_some_and(|set| file.rank_set() != set);
@@ -1341,7 +1352,11 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             Err(_)
                 if file.set.is_some_and(|s| s.version > version)
-                    || file.coverage.blocks_missing((version, received_at), masked) =>
+                    || file.coverage.blocks_missing(stamp, masked)
+                    || self
+                        .classic
+                        .as_ref()
+                        .is_some_and(|c| c.newer_receipt(url, dp_rank, stamp)) =>
             {
                 return;
             }
@@ -1666,6 +1681,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         sample.pushed_width
                     };
                     let verification = sample.verification.on_poll(polled_verified_width);
+                    let asked = sample.same_version_poll(version, asked);
                     *sample = RankSample::polled((at, asked), version, pushed_width, verification);
                     return true;
                 }
@@ -11855,7 +11871,7 @@ mod native_loads_tests {
 
     #[tokio::test]
     async fn dp_rank_mask_same_generation_poll_clears_newer_asked_exclusion() {
-        let (reg, _gen, mon) = versioned_monitor();
+        let (reg, gen, mon) = versioned_monitor();
         let t0 = Instant::now();
         let ov_vllm = |b: BasicWorkerBuilder| {
             b.connection_mode(ConnectionMode::Grpc)
@@ -11888,7 +11904,7 @@ mod native_loads_tests {
             &w,
             0,
             &masked_record(10, 64, Some(2), Some(0b0011)),
-            t0 + Duration::from_millis(500),
+            t0 + Duration::from_millis(1500),
         );
         mon.flush_pushed();
         assert!(w.is_overloaded());
@@ -11901,6 +11917,85 @@ mod native_loads_tests {
         );
         mon.flush_pushed();
         assert!(!w.is_overloaded());
+
+        let w2 = reg_worker(
+            &reg,
+            "grpc://mask-poll-floor-restore.invalid:50051",
+            ov_vllm,
+        );
+        mon.apply_pushed_load(&w2, 0, &masked_record(10, 64, Some(3), Some(0b0111)), t0);
+        mon.flush_pushed();
+        let _ = publish_poll_under(
+            &mon,
+            &w2,
+            polled_with_load(3, &[1], 10, 64, 1000),
+            t0 + Duration::from_secs(2),
+            Some((1, 1)),
+        );
+        let mut hot3 = polled_with_load(3, &[0, 1, 2], 10, 64, 1000);
+        hot3.loads[1].num_waiting_reqs = 20;
+        hot3.loads[2].num_waiting_reqs = 20;
+        let _ = publish_poll_under(&mon, &w2, hot3, t0 + Duration::from_secs(1), Some((1, 1)));
+        assert!(w2.is_overloaded());
+        for rank in [1, 2] {
+            mon.apply_pushed_load(
+                &w2,
+                rank,
+                &masked_record(10, 64, Some(3), Some(0b0111)),
+                t0 + Duration::from_millis(1500),
+            );
+        }
+        mon.flush_pushed();
+        assert!(w2.is_overloaded());
+        let kept2 = mon.load_state.snapshot().get(w2.url()).unwrap().clone();
+        assert_eq!(kept2.loads[1].num_waiting_reqs, 20);
+        assert_eq!(kept2.loads[2].num_waiting_reqs, 20);
+        for rank in [1, 2] {
+            mon.apply_pushed_load(
+                &w2,
+                rank,
+                &masked_record(10, 64, Some(3), Some(0b0111)),
+                t0 + Duration::from_secs(3),
+            );
+        }
+        mon.flush_pushed();
+        assert!(!w2.is_overloaded());
+
+        let w3 = reg_worker(
+            &reg,
+            "grpc://mask-cross-gen-excl-completion.invalid:50051",
+            ov_vllm,
+        );
+        mon.apply_pushed_load(&w3, 0, &masked_record(10, 64, Some(2), Some(0b0011)), t0);
+        mon.flush_pushed();
+        gen.store(2, Ordering::Relaxed);
+        let _ = publish_poll_under(
+            &mon,
+            &w3,
+            polled_with_load(2, &[1], 10, 64, 1000),
+            t0 + Duration::from_secs(2),
+            Some((2, 1)),
+        );
+        let mut hot_v2 = polled_with_load(2, &[0, 1], 10, 64, 1000);
+        hot_v2.loads[0].num_waiting_reqs = 20;
+        let _ = publish_poll_under(&mon, &w3, hot_v2, t0 + Duration::from_secs(1), Some((2, 1)));
+        assert!(w3.is_overloaded());
+        mon.apply_pushed_load(
+            &w3,
+            0,
+            &masked_record(10, 64, Some(2), Some(0b0011)),
+            t0 + Duration::from_millis(1500),
+        );
+        mon.flush_pushed();
+        assert!(w3.is_overloaded());
+        mon.apply_pushed_load(
+            &w3,
+            0,
+            &masked_record(10, 64, Some(2), Some(0b0011)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.flush_pushed();
+        assert!(!w3.is_overloaded());
     }
 
     #[tokio::test]
@@ -11996,12 +12091,11 @@ mod native_loads_tests {
         mon.flush_pushed();
         assert!(w.is_overloaded());
 
-        let mut hot_poll = polled_with_load(1, &[0], 10, 64, 1000);
-        hot_poll.loads[0].num_waiting_reqs = 20;
+        let idle_poll = polled_with_load(1, &[0], 10, 64, 1000);
         let _ = publish_poll_under(
             &mon,
             &w,
-            hot_poll,
+            idle_poll,
             t0 + Duration::from_secs(2),
             Some((1, 1)),
         );
@@ -12015,6 +12109,66 @@ mod native_loads_tests {
         );
         mon.flush_pushed();
         assert!(!w.is_overloaded());
+    }
+
+    #[tokio::test]
+    async fn dp_rank_mask_missing_row_push_older_than_retained_receipt_is_rejected() {
+        let (reg, gen, mon) = versioned_monitor();
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .overload(OverloadUpdate {
+                    waiting_requests: Some(8),
+                    token_usage: None,
+                })
+        };
+
+        let w = reg_worker(
+            &reg,
+            "grpc://mask-missing-row-stale-rcpt.invalid:50051",
+            ov_vllm,
+        );
+        gen.store(2, Ordering::Relaxed);
+        mon.apply_pushed_load(
+            &w,
+            2,
+            &masked_record(10, 64, Some(2), Some(0b1100)),
+            t0 + Duration::from_secs(2),
+        );
+        mon.apply_pushed_load(
+            &w,
+            1,
+            &masked_record(10, 64, Some(2), Some(0b0110)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.flush_pushed();
+        assert!(mon.has_receipt(w.url(), 2));
+
+        mon.apply_pushed_load(&w, 2, &masked_record(10, 64, Some(2), Some(0b0110)), t0);
+        mon.flush_pushed();
+        let mut stale_fb = polled_with_load(2, &[1, 2], 10, 64, 1000);
+        stale_fb.loads[1].num_waiting_reqs = 20;
+        let _ = publish_poll_under(
+            &mon,
+            &w,
+            stale_fb,
+            t0 + Duration::from_secs(1),
+            Some((2, 1)),
+        );
+        assert!(!w.is_overloaded());
+
+        gen.store(1, Ordering::Relaxed);
+        let mut hot = masked_record(10, 64, Some(2), Some(0b0110));
+        hot.waiting_requests = 20;
+        mon.apply_pushed_load(&w, 2, &hot, t0 + Duration::from_secs(5));
+        mon.flush_pushed();
+        assert!(!w.is_overloaded());
+
+        gen.store(3, Ordering::Relaxed);
+        mon.apply_pushed_load(&w, 2, &hot, t0);
+        mon.flush_pushed();
+        assert!(w.is_overloaded());
     }
 }
 

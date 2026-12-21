@@ -214,6 +214,14 @@ impl<G: Generation> ClassicLoadSink<G> {
         })
     }
 
+    pub(super) fn newer_receipt(&self, url: &str, rank: i32, stamp: PollStamp) -> bool {
+        let pushed = self.pushed_at.lock();
+        pushed
+            .get(url)
+            .and_then(|m| m.get(&rank))
+            .is_some_and(|&kept| kept > stamp)
+    }
+
     #[cfg(test)]
     pub(super) fn has_receipt(&self, url: &str, rank: i32) -> bool {
         self.pushed_at
