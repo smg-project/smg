@@ -28,8 +28,8 @@ use tracing::warn;
 
 use super::{
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Open, Queued, State, Waiting, DECIDE_ENDED, ENTRY_MAX,
-    LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
+    states_demand, DecisionUnavailable, Open, Queued, State, Waiting, Wakes, DECIDE_ENDED,
+    ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
     engine::{
@@ -429,6 +429,7 @@ impl Shared {
         controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
         decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
     ) -> Option<[JoinHandle<()>; 2]> {
+        let mut wakes = Wakes::default();
         let (stopped, line, welcome) = {
             let mut state = self.state.lock();
             if state.session != session {
@@ -459,7 +460,7 @@ impl Shared {
             state.welcome = Arc::clone(&welcome);
             state.open = Some(open);
             state.ended = None;
-            state.asks_again();
+            state.asks_again(&mut wakes);
             (state.stopped.clone(), line, welcome)
         };
         // The line's buffer is freed outside the lock.
@@ -980,6 +981,7 @@ impl Shared {
             Some(controller_frame::Frame::Hashing(push)) => hashing_of(&push.models),
             _ => None,
         };
+        let mut wakes = Wakes::default();
         let mut state = self.state.lock();
         // A frame its reader held across its session's end.
         if state.session != session {
@@ -1013,7 +1015,8 @@ impl Shared {
             // kept here go with this one.
             Some(controller_frame::Frame::Turns(turns)) => {
                 let now = Instant::now();
-                if !turns.tickets.into_iter().all(|id| state.turn(id, now)) {
+                let mut turn = |id| state.turn(id, now, &mut wakes);
+                if !turns.tickets.into_iter().all(&mut turn) {
                     state.turned.clear();
                     Self::end(state, session, Error::FrameQueueFull);
                 }
@@ -1034,6 +1037,7 @@ impl Shared {
     }
 
     pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {
+        let mut wakes = Wakes::default();
         let mut state = self.state.lock();
         if state.session != session {
             return;
@@ -1046,7 +1050,7 @@ impl Shared {
         let answer = match frame.answer {
             Some(decide_answer::Answer::Credit(credit)) => {
                 open.credit = open.credit.saturating_add(credit.window);
-                state.has_room();
+                state.has_room(&mut wakes);
                 return;
             }
             Some(decide_answer::Answer::Decision(decision)) => {
@@ -1138,19 +1142,23 @@ impl Shared {
     pub(super) fn file_waiter(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
         state.unfiled.retain(|(read, _)| *read != id);
-        state.files(id, waiter);
+        let turned = state.files(id, waiter);
         state.roomless.remove(&id);
+        drop(state);
+        Wakes::notify_if(turned, waiter);
     }
 
     pub(super) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
-        state.files(id, waiter);
+        let mut turned = state.files(id, waiter);
         if state.open.as_ref().is_some_and(|open| open.credit > 0) {
             state.roomless.remove(&id);
-            waiter.turned();
+            turned = turned || waiter.mark_turned();
         } else {
             state.roomless.insert(id);
         }
+        drop(state);
+        Wakes::notify_if(turned, waiter);
     }
 
     pub(super) fn forgets(&self, id: u64) {

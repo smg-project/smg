@@ -1,6 +1,10 @@
 use std::{
     collections::{hash_map::Entry, BTreeSet, VecDeque},
+    iter::once,
+    mem,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::Arc,
+    thread::panicking,
     time::Duration,
 };
 
@@ -23,7 +27,7 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::admission::put_out::Mark,
+        framework::{admission::put_out::Mark, contained},
         in_process::{overlap::ToldBlockSizes, DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
@@ -501,6 +505,69 @@ struct State {
     roomless: BTreeSet<u64>,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct Wakes {
+    one: Option<Arc<Waiter>>,
+    many: Vec<Arc<Waiter>>,
+}
+
+impl Wakes {
+    fn mark(&mut self, waiter: &Arc<Waiter>) -> bool {
+        if !waiter.mark_turned() {
+            return false;
+        }
+        let waiter = Arc::clone(waiter);
+        if self.one.is_none() {
+            self.one = Some(waiter);
+        } else {
+            self.many.push(waiter);
+        }
+        true
+    }
+
+    pub(super) fn notify_if(turned: bool, waiter: &Waiter) {
+        if turned {
+            if panicking() {
+                contained(|| waiter.notify());
+            } else {
+                waiter.notify();
+            }
+        }
+    }
+
+    #[cold]
+    fn notify_cold(&mut self) {
+        let Some(one) = self.one.take() else {
+            return;
+        };
+        let many = mem::take(&mut self.many);
+        if many.is_empty() {
+            Self::notify_if(true, &one);
+            return;
+        }
+        let mut first = None;
+        for waiter in once(one).chain(many) {
+            if panicking() || first.is_some() {
+                contained(|| waiter.notify());
+            } else {
+                first = catch_unwind(AssertUnwindSafe(|| waiter.notify())).err();
+            }
+        }
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
+    }
+}
+
+impl Drop for Wakes {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.one.is_some() {
+            self.notify_cold();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Filed {
     waiter: Arc<Waiter>,
@@ -534,9 +601,9 @@ impl State {
     }
 
     /// Returns `false` where [`TURNS`] are kept already: the reader then ends the session.
-    fn turn(&mut self, id: u64, now: Instant) -> bool {
+    fn turn(&mut self, id: u64, now: Instant, wakes: &mut Wakes) -> bool {
         if let Some(filed) = self.tickets.get_mut(&id) {
-            filed.turned |= !filed.waiter.turned();
+            filed.turned |= !wakes.mark(&filed.waiter);
             return true;
         }
         if self.gone.contains(&id) {
@@ -553,16 +620,16 @@ impl State {
     }
 
     /// Lowest ticket first, as a new leader holds no ticket until asked.
-    fn asks_again(&mut self) {
+    fn asks_again(&mut self, wakes: &mut Wakes) {
         let mut tickets: Vec<_> = self.tickets.iter_mut().collect();
         tickets.sort_unstable_by_key(|(id, _)| **id);
         for (_, filed) in tickets {
-            filed.turned |= !filed.waiter.turned();
+            filed.turned |= !wakes.mark(&filed.waiter);
         }
         self.roomless.clear();
     }
 
-    fn files(&mut self, id: u64, waiter: &Arc<Waiter>) {
+    fn files(&mut self, id: u64, waiter: &Arc<Waiter>) -> bool {
         let early = self.turned.iter().position(|(turn, _)| *turn == id);
         if let Some(early) = early {
             self.turned.swap_remove(early);
@@ -572,18 +639,16 @@ impl State {
             turned: false,
         };
         let before = self.tickets.insert(id, filed);
-        if early.is_some() || before.is_some_and(|before| before.turned) {
-            waiter.turned();
-        }
+        (early.is_some() || before.is_some_and(|before| before.turned)) && waiter.mark_turned()
     }
 
-    fn has_room(&mut self) {
+    fn has_room(&mut self, wakes: &mut Wakes) {
         let mut room = self.open.as_ref().map_or(0, |open| open.credit);
         while room > 0 {
             let Some(id) = self.roomless.pop_first() else {
                 return;
             };
-            let notify = |filed: &Filed| filed.waiter.turned();
+            let notify = |filed: &Filed| wakes.mark(&filed.waiter);
             room -= u32::from(self.tickets.get(&id).is_some_and(notify));
         }
     }

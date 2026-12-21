@@ -24,6 +24,7 @@ mod pauses;
 mod refusal_block;
 mod resized;
 mod room;
+mod turn_wakes;
 mod waits;
 mod would_refuse;
 
