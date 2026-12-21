@@ -7,7 +7,7 @@
 //! Reference: <https://api.typesafe.ai/openapi.json>
 
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use validator::{Validate, ValidationErrors};
 
@@ -167,7 +167,7 @@ impl Validate for SystemOneRequest {
 }
 
 /// Answers keyed by the names in the request, with model and token usage.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct SystemOneResponse {
     pub model: String,
     #[schemars(with = "std::collections::BTreeMap<String, SystemOneAnswer>")]
@@ -181,7 +181,7 @@ pub struct SystemOneResponse {
 /// (`noul`), a choice with its confidence and each option's probability, or a
 /// score with its confidence, legend and probabilities; the backend's extra
 /// fields ride along in each.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SystemOneAnswer {
     Noul {
@@ -212,10 +212,141 @@ pub enum SystemOneAnswer {
 
 /// The token usage of a System One response: input and output tokens, with the
 /// backend's extra fields kept as they came.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct SystemOneUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+// Single-caller `f64` slots let LLVM inline `SerializeMap::serialize_value`
+// for `noul`, `confidence`, `score`, and `probabilities` entries.
+struct InlineF64<const SLOT: u8>(f64);
+
+impl<const SLOT: u8> Serialize for InlineF64<SLOT> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.0)
+    }
+}
+
+struct ProbabilitiesMap<'a>(&'a IndexMap<String, f64>);
+
+impl Serialize for ProbabilitiesMap<'_> {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.0 {
+            write_entry(&mut map, key.as_str(), &InlineF64::<4>(*value))?;
+        }
+        map.end()
+    }
+}
+
+#[inline(always)]
+fn write_entry<M: SerializeMap, V: Serialize + ?Sized>(
+    map: &mut M,
+    key: &str,
+    value: &V,
+) -> Result<(), M::Error> {
+    map.serialize_key(key)?;
+    map.serialize_value(value)
+}
+
+#[cold]
+#[inline(never)]
+fn write_other<M: SerializeMap>(map: &mut M, other: &Map<String, Value>) -> Result<(), M::Error> {
+    for (key, value) in other {
+        write_entry(map, key.as_str(), value)?;
+    }
+    Ok(())
+}
+
+impl Serialize for SystemOneResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            model,
+            answers,
+            usage,
+            other,
+        } = self;
+        let mut map = serializer.serialize_map(Some(3 + other.len()))?;
+        write_entry(&mut map, "model", model.as_str())?;
+        write_entry(&mut map, "answers", answers)?;
+        write_entry(&mut map, "usage", usage)?;
+        if !other.is_empty() {
+            write_other(&mut map, other)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for SystemOneAnswer {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Noul { noul, other } => {
+                let mut map = serializer.serialize_map(Some(2 + other.len()))?;
+                write_entry(&mut map, "type", "noul")?;
+                write_entry(&mut map, "noul", &InlineF64::<0>(*noul))?;
+                if !other.is_empty() {
+                    write_other(&mut map, other)?;
+                }
+                map.end()
+            }
+            Self::Choice {
+                choice,
+                confidence,
+                probabilities,
+                other,
+            } => {
+                let mut map = serializer.serialize_map(Some(4 + other.len()))?;
+                write_entry(&mut map, "type", "choice")?;
+                write_entry(&mut map, "choice", choice.as_str())?;
+                write_entry(&mut map, "confidence", &InlineF64::<1>(*confidence))?;
+                write_entry(&mut map, "probabilities", &ProbabilitiesMap(probabilities))?;
+                if !other.is_empty() {
+                    write_other(&mut map, other)?;
+                }
+                map.end()
+            }
+            Self::Score {
+                score,
+                confidence,
+                legend,
+                probabilities,
+                other,
+            } => {
+                let mut map = serializer.serialize_map(Some(5 + other.len()))?;
+                write_entry(&mut map, "type", "score")?;
+                write_entry(&mut map, "score", &InlineF64::<2>(*score))?;
+                write_entry(&mut map, "confidence", &InlineF64::<3>(*confidence))?;
+                write_entry(&mut map, "legend", legend)?;
+                write_entry(&mut map, "probabilities", &ProbabilitiesMap(probabilities))?;
+                if !other.is_empty() {
+                    write_other(&mut map, other)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl Serialize for SystemOneUsage {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            input_tokens,
+            output_tokens,
+            other,
+        } = self;
+        let mut map = serializer.serialize_map(Some(2 + other.len()))?;
+        write_entry(&mut map, "input_tokens", input_tokens)?;
+        write_entry(&mut map, "output_tokens", output_tokens)?;
+        if !other.is_empty() {
+            write_other(&mut map, other)?;
+        }
+        map.end()
+    }
 }
