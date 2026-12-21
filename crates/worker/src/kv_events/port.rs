@@ -97,6 +97,13 @@ pub trait KvEventSink: Send + Sync {
     /// A same-key successor is interned only after this returns.
     fn removed(&self, id: Self::Id);
 
+    /// Like [`Self::removed`], returning freed index worker IDs. Default calls `removed` and
+    /// returns `1`; override this rather than delegating `removed` to an inherited default.
+    fn removed_count(&self, id: Self::Id) -> usize {
+        self.removed(id);
+        1
+    }
+
     /// The block size of record for a model, once a stored block or a registration named it.
     fn block_size(&self, model: &str) -> Option<u32>;
 

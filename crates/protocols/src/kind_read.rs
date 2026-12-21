@@ -1,11 +1,10 @@
-//! Direct reads of tagged object lists: `ChatCompletionRequest` messages by
-//! `role`, `ResponsesRequest` content parts and reasoning elements by `type`,
-//! and `InputContent`/`DocumentContent` blocks by `type`. Inside [`direct`] an
-//! object item reads straight into its variant (keeping pre-tag values until
-//! the kind is known), and sequence items read their leading tag directly.
-//! Reads outside [`direct`] use the derived read; both accept and refuse the
-//! same bodies, parse ignored values before dropping them, and let the derived
-//! read word every refusal.
+//! Direct reads of tagged lists: `ChatCompletionRequest` messages by `role`,
+//! `ResponsesRequest` content parts and reasoning elements by `type`, and
+//! `InputContent`/`DocumentContent` blocks by `type`. While a [`DirectGuard`]
+//! from [`enter_direct`] is live, object items read straight into their variant
+//! (buffering pre-tag keys) and sequence items read their leading tag directly.
+//! Reads outside a guard use the derived read; both accept and refuse the same
+//! bodies, parse ignored values before dropping them, and keep derived errors.
 
 use std::{borrow::Cow, cell::Cell, fmt, marker::PhantomData};
 
@@ -26,28 +25,40 @@ thread_local! {
     static DIRECT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `f` with the direct read on when `T` is `ChatCompletionRequest`,
-/// `ResponsesRequest`, `CreateMessageRequest`, or `CountMessageTokensRequest`.
-/// The caller parses again outside on refusal so errors keep derived paths and
-/// wording; every other type turns the switch off, keeping nested requests
-/// derived.
+/// Restores the direct-read switch on drop, including on unwind. Not `Send`:
+/// the switch is per thread, so the guard drops on the thread that set it.
 #[cfg(feature = "axum")]
-pub(crate) fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the switch back when the direct read ends, also by a panic.
-    struct Restore(bool);
+#[must_use = "the direct read is switched back as soon as the guard drops"]
+pub(crate) struct DirectGuard(bool, PhantomData<*const ()>);
 
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DIRECT.set(self.0);
-        }
+#[cfg(feature = "axum")]
+impl Drop for DirectGuard {
+    #[inline]
+    fn drop(&mut self) {
+        DIRECT.set(self.0);
     }
+}
 
+/// Enables direct reading for `ChatCompletionRequest`, `ResponsesRequest`,
+/// `CreateMessageRequest`, and `CountMessageTokensRequest` (off for other
+/// types), restoring the prior state on drop without moving `T` across a
+/// closure. On refusal, re-parse outside the guard for full error paths; other
+/// types disable it because nested requests may not retry.
+#[cfg(feature = "axum")]
+#[inline]
+pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
     let id = std::any::TypeId::of::<T>();
     let on = id == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
         || id == std::any::TypeId::of::<crate::responses::ResponsesRequest>()
         || id == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
         || id == std::any::TypeId::of::<crate::messages::CountMessageTokensRequest>();
-    let _restore = Restore(DIRECT.replace(on));
+    DirectGuard(DIRECT.replace(on), PhantomData)
+}
+
+/// The closure form of [`enter_direct`], for the tests that compare the two reads.
+#[cfg(all(feature = "axum", test))]
+fn direct<T: 'static, R>(f: impl FnOnce() -> R) -> R {
+    let _restore = enter_direct::<T>();
     f()
 }
 
@@ -1278,9 +1289,45 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Fitted<T> {
     }
 }
 
-/// Wraps an internally tagged enum (`#[serde(tag = "...")]`, optional `rename_all`) for named-field
-/// or single-field tuple variants. Field attributes may not stand behind `cfg_attr` or come from
-/// another macro as a fragment; `Self` in a field's type would mean the per-variant struct.
+pub(crate) struct MapOnly<T>(pub(crate) T);
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for MapOnly<D> {
+    type Error = D::Error;
+
+    #[inline]
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(MapOnly(visitor))
+    }
+
+    #[inline]
+    fn is_human_readable(&self) -> bool {
+        self.0.is_human_readable()
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for MapOnly<V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+
+    #[inline]
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<V::Value, A::Error> {
+        self.0.visit_map(map)
+    }
+}
+
+/// Wraps an internally tagged enum (`#[serde(tag = "...")]`, optional `rename_all`) for named or
+/// single-field tuple variants. Field attributes may not stand behind `cfg_attr` or come from
+/// another macro; `Self` in a field type means the per-variant struct. `#[kind_read(via = <fn>)]`
+/// (at most one) dispatches [`ByKind::of_kind`] to `<fn>(MapOnly(rest))` (map form only).
 macro_rules! by_kind {
     (@key #[serde(tag = $key:literal $(, rename_all = $rename_all:literal)?)] $($more:tt)*) => { $key };
     (@key #[$($other:tt)*] $($more:tt)*) => { $crate::kind_read::by_kind!(@key $($more)*) };
@@ -1347,25 +1394,86 @@ macro_rules! by_kind {
         let fields = <__ByKindFields as serde::Deserialize>::deserialize($rest)?;
         Ok($name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* })
     }};
-    (
-        $(#[$($emeta:tt)*])*
-        $vis:vis enum $name:ident {
-            $( $(#[$($vmeta:tt)*])* $variant:ident { $($body:tt)* } ),* $(,)?
-        }
+    (@v $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+    ) => {
+        $crate::kind_read::by_kind!(@emit $emeta $vis $name [$($ev)*] [$($kv)*] [$($vcheck)*] [$($arms)*]);
+    };
+    (@v $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+        $(#[$($vmeta:tt)*])* $variant:ident { $($body:tt)* } $(, $($more:tt)*)?
+    ) => {
+        $crate::kind_read::by_kind!(@vm $emeta $vis $name
+            [$($ev)*] [$($kv)*] [$($vcheck)*] [$($arms)*]
+            $variant { $($body)* } [] [] [$(#[$($vmeta)*])*] [$($($more)*)?]
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        $ev:tt $kv:tt $vcheck:tt $arms:tt
+        $variant:ident $body:tt [$($kept:tt)*] []
+        [#[kind_read(via = $reader:path)] $($rest:tt)*] $more:tt
+    ) => {
+        $crate::kind_read::by_kind!(@vm $emeta $vis $name
+            $ev $kv $vcheck $arms
+            $variant $body [$($kept)*] [$reader] [$($rest)*] $more
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        $ev:tt $kv:tt $vcheck:tt $arms:tt
+        $variant:ident $body:tt [$($kept:tt)*] $via:tt
+        [#[$($attr:tt)*] $($rest:tt)*] $more:tt
+    ) => {
+        $crate::kind_read::by_kind!(@vm $emeta $vis $name
+            $ev $kv $vcheck $arms
+            $variant $body [$($kept)* #[$($attr)*]] $via [$($rest)*] $more
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+        $variant:ident { $($body:tt)* } [$($kept:tt)*] [$reader:path] [] [$($more:tt)*]
+    ) => {
+        $crate::kind_read::by_kind!(@v $emeta $vis $name
+            [$($ev)* $($kept)* $variant { $($body)* },]
+            [$($kv)* $($kept)* $variant,]
+            [$($vcheck)* [$($kept)*]]
+            [$($arms)* (via $variant $reader)]
+            $($more)*
+        );
+    };
+    (@vm $emeta:tt $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
+        $variant:ident { $($body:tt)* } [$($kept:tt)*] [] [] [$($more:tt)*]
+    ) => {
+        $crate::kind_read::by_kind!(@v $emeta $vis $name
+            [$($ev)* $($kept)* $variant { $($body)* },]
+            [$($kv)* $($kept)* $variant,]
+            [$($vcheck)* [$($kept)*]]
+            [$($arms)* (gen $variant { $($body)* })]
+            $($more)*
+        );
+    };
+    (@arm $name:ident $rest:ident (via $variant:ident $reader:path)) => {
+        $reader($crate::kind_read::MapOnly($rest))
+    };
+    (@arm $name:ident $rest:ident (gen $variant:ident { $($body:tt)* })) => {
+        $crate::kind_read::by_kind!(@f ($name $variant $rest) [] [] [] $($body)*)
+    };
+    (@emit [$(#[$($emeta:tt)*])*] $vis:vis $name:ident
+        [$($ev:tt)*] [$($kv:tt)*] [$([$($vcheck:tt)*])*] [$(($kind:ident $av:ident $($adata:tt)*))*]
     ) => {
         #[derive(serde::Deserialize)]
         $(#[$($emeta)*])*
         $vis enum $name {
-            $( $(#[$($vmeta)*])* $variant { $($body)* } ),*
+            $($ev)*
         }
 
         const _: () = {
             $crate::kind_read::by_kind!(@known $(#[$($emeta)*])*);
-            $( $crate::kind_read::by_kind!(@vknown $(#[$($vmeta)*])*); )*
+            $( $crate::kind_read::by_kind!(@vknown $($vcheck)*); )*
 
             // A field's type is named again inside `of_kind`, where these items
             // are in scope too: they carry names no type of a caller has.
-            $crate::kind_read::by_kind!(@kind [] [$( $(#[$($vmeta)*])* $variant ),*] $(#[$($emeta)*])*);
+            $crate::kind_read::by_kind!(@kind [] [$($kv)*] $(#[$($emeta)*])*);
 
             impl $crate::kind_read::ByKind for $name {
                 const KEY: &'static str = $crate::kind_read::by_kind!(@key $(#[$($emeta)*])*);
@@ -1377,7 +1485,7 @@ macro_rules! by_kind {
                     rest: __D,
                 ) -> ::std::result::Result<Self, __D::Error> {
                     match kind {
-                        $( __ByKindKind::$variant => $crate::kind_read::by_kind!(@f ($name $variant rest) [] [] [] $($body)*), )*
+                        $( __ByKindKind::$av => $crate::kind_read::by_kind!(@arm $name rest ($kind $av $($adata)*)), )*
                     }
                 }
             }
@@ -1398,6 +1506,14 @@ macro_rules! by_kind {
                 }
             }
         };
+    };
+    (
+        $(#[$($emeta:tt)*])*
+        $vis:vis enum $name:ident {
+            $($variants:tt)*
+        }
+    ) => {
+        $crate::kind_read::by_kind!(@v [$(#[$($emeta)*])*] $vis $name [] [] [] [] $($variants)*);
     };
 }
 pub(crate) use by_kind;
@@ -1456,6 +1572,22 @@ mod tests {
             r#"["tool","result","c1"]"#,
             r#"["function","text","f"]"#,
             r#"["root","r","n"]"#,
+            r#"{"role":"system","content":"x","tools":[{"type":"function","function":{"name":"f"}}],"zz":1}"#,
+            r#"{"tools":[{"type":"function","function":{"name":"f"}}],"role":"system","content":"x"}"#,
+            r#"{"role":"system","content":"x","tools":null}"#,
+            r#"{"role":"user","content":"x","tools":null,"zz":1}"#,
+            r#"{"role":"developer","content":"rules","tools":[{"type":"function","function":{"name":"f"}}]}"#,
+            r#"{"tools":7,"role":"developer","content":"rules"}"#,
+            r#"{"role":"developer","content":"rules","tools":null}"#,
+            r#"{"role":"assistant","reasoning_content":"why"}"#,
+            r#"{"role":"assistant","reasoning":"why"}"#,
+            r#"{"role":"assistant","reasoning_content":"","reasoning":"why"}"#,
+            r#"{"role":"assistant","reasoning_content":"why","reasoning":""}"#,
+            r#"{"role":"assistant","reasoning_content":null,"reasoning":"why"}"#,
+            r#"{"role":"assistant","reasoning_content":"why","reasoning":null}"#,
+            r#"{"role":"assistant","reasoning_content":"","reasoning":""}"#,
+            r#"{"role":"assistant","reasoning_content":null,"reasoning":null,"tools":null}"#,
+            r#"{"reasoning_content":"why","tools":{"k":1},"zz":2,"role":"assistant","content":"a"}"#,
         ];
         let bad = [
             r#"{"role":"nobody","content":"x"}"#,
@@ -1503,6 +1635,35 @@ mod tests {
             r#"{"role":"assistant","tool_calls":[],"tool_calls":[]}"#,
             r#"{"tool_calls":5,"role":"assistant"}"#,
             r#"{"tool_calls":[7],"role":"assistant"}"#,
+            r#"{"role":"system","content":"x","tools":1,"tools":2}"#,
+            r#"{"role":"user","content":"x","tools":1,"tools":2}"#,
+            r#"{"role":"user","content":"x","tools":null,"tools":1}"#,
+            r#"{"role":"developer","content":"x","tools":1,"tools":2}"#,
+            r#"{"role":"assistant","tools":1,"tools":2}"#,
+            r#"{"role":"assistant","reasoning_content":"a","reasoning_content":"a"}"#,
+            r#"{"role":"assistant","reasoning_content":null,"reasoning_content":"a"}"#,
+            r#"{"role":"assistant","reasoning":"a","reasoning":"a"}"#,
+            r#"{"role":"assistant","reasoning_content":5}"#,
+            r#"{"role":"assistant","reasoning":5}"#,
+            r#"{"role":"user","content":"x","zz":"\udc00"}"#,
+            r#"{"role":"system","content":"x","zz":"\udc00"}"#,
+            r#"{"role":"assistant","content":"x","zz":"\udc00"}"#,
+            r#"["system","x"]"#,
+            r#"["system","hi",null]"#,
+            r#"["system","hi",null,null]"#,
+            r#"["system","",null,[{"type":"function","function":{"name":"f"}}]]"#,
+            r#"["user","hi",null,null]"#,
+            r#"["assistant","x"]"#,
+            r#"["assistant","hi",null,null,null,null]"#,
+            r#"["assistant","hi",null,null,null,null,null,null,null,null]"#,
+            r#"["developer","x"]"#,
+            r#"["developer","hi",null]"#,
+            r#"["developer","hi",null,null]"#,
+            r#"{"role":"assistant","content":"a","content":"b"}"#,
+            r#"{"role":"assistant","refusal":"a","refusal":null}"#,
+            r#"{"name":"a","role":"assistant","name":"b"}"#,
+            r#"{"role":"assistant","audio":{"id":"a"},"audio":{"id":"b"}}"#,
+            r#"{"function_call":{"name":"f","arguments":"{}"},"role":"assistant","function_call":null}"#,
         ];
         let read = |message: &str, direct_road: bool| {
             let body = format!(
@@ -1803,6 +1964,65 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{block}: {envelope}");
             assert!(code.is_some(), "expected RejectionCode for {block}");
             assert_eq!(direct, derived, "{block}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_via_array_forms_are_refused_as_the_derive_refuses_them() {
+        use axum::{body::Body, extract::FromRequest, http::Request};
+
+        use crate::validated::ValidatedJson;
+
+        let array_messages = [
+            r#"["system","hi",null]"#,
+            r#"["system","hi",null,null]"#,
+            r#"["system","",null,[{"type":"function","function":{"name":"f"}}]]"#,
+            r#"["user","hi",null,null]"#,
+            r#"["developer","hi",null]"#,
+            r#"["developer","hi",null,null]"#,
+            r#"["assistant","hi",null,null,null,null]"#,
+            r#"["assistant","hi",null,null,null,null,null,null,null,null]"#,
+        ];
+
+        let extract = |body: String, content_type: &'static str| async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .expect("request builds");
+            match ValidatedJson::<ChatCompletionRequest>::from_request(request, &()).await {
+                Ok(_) => Ok(()),
+                Err(response) => {
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .expect("error body reads");
+                    Err((status, bytes.to_vec()))
+                }
+            }
+        };
+
+        for message in array_messages {
+            let body = format!(r#"{{"model":"m","messages":[{message}]}}"#);
+            assert!(
+                serde_json::from_str::<ChatCompletionRequest>(&body).is_err(),
+                "derived ChatMessage should refuse {message}"
+            );
+            assert!(
+                direct::<ChatCompletionRequest, _>(|| {
+                    serde_json::from_str::<ChatCompletionRequest>(&body)
+                })
+                .is_err(),
+                "direct road should refuse {message}"
+            );
+            let via_direct = extract(body.clone(), "application/json").await;
+            let via_stock = extract(body.clone(), "application/problem+json").await;
+            assert!(via_stock.is_err(), "stock road should refuse {message}");
+            assert_eq!(
+                via_direct, via_stock,
+                "entry-check refusal differs: {message}"
+            );
         }
     }
 
@@ -2129,5 +2349,56 @@ mod tests {
                 .deserialize(&mut serde_json::Deserializer::from_str(wrong_case));
         assert!(direct_wrong.is_err());
         assert!(serde_json::from_str::<WrappedNamed>(wrong_case).is_err());
+    }
+
+    /// `DirectGuard` turns direct reading on for `ChatCompletionRequest` and
+    /// `ResponsesRequest`, turns it off for nested other types, and restores
+    /// the prior setting on both normal drop and panic unwind.
+    #[test]
+    fn direct_guard_restores_switch_on_drop_nesting_and_unwind() {
+        assert!(!super::DIRECT.get());
+        {
+            let guard = super::enter_direct::<crate::responses::ResponsesRequest>();
+            assert!(super::DIRECT.get());
+            drop(guard);
+        }
+        assert!(!super::DIRECT.get());
+        {
+            let outer = super::enter_direct::<ChatCompletionRequest>();
+            assert!(super::DIRECT.get());
+            {
+                let inner = super::enter_direct::<String>();
+                assert!(!super::DIRECT.get());
+                drop(inner);
+            }
+            assert!(super::DIRECT.get());
+            let nested_unwind = std::panic::catch_unwind(|| {
+                let _inner = super::enter_direct::<String>();
+                assert!(!super::DIRECT.get());
+                panic!("unwind inside nested guard");
+            });
+            let Err(payload) = nested_unwind;
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"unwind inside nested guard"),
+                "closure must reach its planned panic so the inner assertion held"
+            );
+            assert!(super::DIRECT.get());
+            drop(outer);
+        }
+        assert!(!super::DIRECT.get());
+
+        let unwind = std::panic::catch_unwind(|| {
+            let _guard = super::enter_direct::<ChatCompletionRequest>();
+            assert!(super::DIRECT.get());
+            panic!("unwind inside chat guard");
+        });
+        let Err(payload) = unwind;
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"unwind inside chat guard"),
+            "closure must reach its planned panic so the inner assertion held"
+        );
+        assert!(!super::DIRECT.get());
     }
 }
