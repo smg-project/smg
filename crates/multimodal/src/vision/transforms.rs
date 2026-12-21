@@ -6081,6 +6081,7 @@ impl TorchAaBicubicWeights {
             full,
             out,
             scratch: Some(&mut scratch.work),
+            identity_band: true,
         };
         scratch.out = torch_aa_resize(data, in_w, &x, y, |_, byte| f32::from(byte));
         Ok(())
@@ -6176,6 +6177,7 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
         },
         out: Vec::new(),
         scratch: None,
+        identity_band: false,
     };
     torch_aa_resize(data, in_w, &x, y, |channel, byte| {
         table[channel][usize::from(byte)]
@@ -6230,6 +6232,8 @@ struct TorchAaRows<'a, F> {
     full: F,
     out: Vec<f32>,
     scratch: Option<&'a mut TorchAaWork>,
+    /// Set only when `sample` is `|_, byte| f32::from(byte)`; the AVX2 width pass then skips `sample`.
+    identity_band: bool,
 }
 
 /// Inlined into its callers so that the fused taps compile to the caller's instruction set.
@@ -6242,6 +6246,285 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     sample: impl Fn(usize, u8) -> f32 + Copy,
 ) -> Vec<f32> {
     torch_aa_passes_of::<F, false>(data, in_w, x, y, sample)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn band_fill_checked_rows(
+    src_len: usize,
+    in_w: usize,
+    band_rows: usize,
+    band_len: usize,
+) -> Option<(usize, usize)> {
+    const BAND: usize = 8;
+    let rows = band_rows.min(BAND);
+    if rows == 0 || band_len < in_w {
+        return None;
+    }
+    let row_bytes = in_w.checked_mul(3)?;
+    let needed = rows.checked_mul(row_bytes)?;
+    (src_len >= needed).then_some((rows, row_bytes))
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline]
+fn band_fill_avx2_available() -> bool {
+    #[cfg(test)]
+    if torch_aa_test::band_avx2_hidden() {
+        return false;
+    }
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
+// Static-AVX2 and non-x86 builds use the inline loop in `torch_aa_passes_of`: safe `std::arch`
+// intrinsics require `#[target_feature]` even when AVX2 is enabled statically.
+#[cfg(any(not(target_arch = "x86_64"), target_feature = "avx2"))]
+#[inline(always)]
+fn band_fill_avx2_available() -> bool {
+    false
+}
+
+#[cfg(any(not(target_arch = "x86_64"), target_feature = "avx2"))]
+#[inline(always)]
+fn fill_band_u8_f32(
+    _src: &[u8],
+    _in_w: usize,
+    _band_rows: usize,
+    _band: &mut [[[f32; 4]; 8]],
+) -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn fill_band_u8_f32_avx2_kernel(
+    src: &[u8],
+    in_w: usize,
+    rows: usize,
+    row_bytes: usize,
+    band: &mut [[[f32; 4]; 8]],
+) {
+    use std::arch::x86_64::{
+        __m128i, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32, _mm_alignr_epi8, _mm_shuffle_epi8,
+        _mm_srli_si128, _mm_unpackhi_epi32, _mm_unpacklo_epi32,
+    };
+    const BAND: usize = 8;
+    // Width pass keeps lanes apart and drops lane 3 at `let [r, g, b, _] = sum[row];`.
+    let shuf_lo: __m128i = bytemuck::must_cast([
+        0_u8, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80,
+    ]);
+    let shuf_hi: __m128i = bytemuck::must_cast([
+        4_u8, 5, 6, 0x80, 7, 8, 9, 0x80, 10, 11, 12, 0x80, 13, 14, 15, 0x80,
+    ]);
+    #[inline(always)]
+    fn load16<const OFF: usize>(block: &[u8; 48]) -> __m128i {
+        let mut raw = [0_u8; 16];
+        raw.copy_from_slice(&block[OFF..OFF + 16]);
+        bytemuck::must_cast(raw)
+    }
+    macro_rules! store_quad_pair {
+        ($qa:expr, $qb:expr, $dst16:expr, $base:expr, $pair:expr) => {{
+            let lo = _mm_unpacklo_epi32($qa, $qb);
+            let hi = _mm_unpackhi_epi32($qa, $qb);
+            bytemuck::must_cast_mut::<_, [[f32; 8]; 4]>(&mut $dst16[$base])[$pair] =
+                bytemuck::must_cast(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)));
+            bytemuck::must_cast_mut::<_, [[f32; 8]; 4]>(&mut $dst16[$base + 1])[$pair] =
+                bytemuck::must_cast(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                    _mm_srli_si128::<8>(lo),
+                )));
+            bytemuck::must_cast_mut::<_, [[f32; 8]; 4]>(&mut $dst16[$base + 2])[$pair] =
+                bytemuck::must_cast(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)));
+            bytemuck::must_cast_mut::<_, [[f32; 8]; 4]>(&mut $dst16[$base + 3])[$pair] =
+                bytemuck::must_cast(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+                    _mm_srli_si128::<8>(hi),
+                )));
+        }};
+    }
+    macro_rules! store_quad_row {
+        ($q:expr, $dst:expr, $base:expr, $row:expr) => {{
+            let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32($q));
+            let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>($q)));
+            let [a0, a1]: [[f32; 4]; 2] = bytemuck::must_cast(lo);
+            let [a2, a3]: [[f32; 4]; 2] = bytemuck::must_cast(hi);
+            $dst[$base][$row] = a0;
+            $dst[$base + 1][$row] = a1;
+            $dst[$base + 2][$row] = a2;
+            $dst[$base + 3][$row] = a3;
+        }};
+    }
+    macro_rules! store_quad_all8 {
+        ($off:expr, $mask:expr, $dst16:expr, $base:expr, $s0:expr, $s1:expr, $s2:expr, $s3:expr, $s4:expr, $s5:expr, $s6:expr, $s7:expr) => {{
+            store_quad_pair!(
+                _mm_shuffle_epi8(load16::<$off>($s0), $mask),
+                _mm_shuffle_epi8(load16::<$off>($s1), $mask),
+                $dst16,
+                $base,
+                0
+            );
+            store_quad_pair!(
+                _mm_shuffle_epi8(load16::<$off>($s2), $mask),
+                _mm_shuffle_epi8(load16::<$off>($s3), $mask),
+                $dst16,
+                $base,
+                1
+            );
+            store_quad_pair!(
+                _mm_shuffle_epi8(load16::<$off>($s4), $mask),
+                _mm_shuffle_epi8(load16::<$off>($s5), $mask),
+                $dst16,
+                $base,
+                2
+            );
+            store_quad_pair!(
+                _mm_shuffle_epi8(load16::<$off>($s6), $mask),
+                _mm_shuffle_epi8(load16::<$off>($s7), $mask),
+                $dst16,
+                $base,
+                3
+            );
+        }};
+    }
+    #[cfg(test)]
+    let (mut full_quads, mut vec_quads, mut scalar_px) = (0_usize, 0_usize, 0_usize);
+    macro_rules! fill_rem_row {
+        ($row:expr, $rem_bytes:expr, $rem_dst:expr) => {{
+            let mut rem_bytes = $rem_bytes;
+            let mut dst_off = 0_usize;
+            while let Some((raw16, _)) = rem_bytes.split_first_chunk::<16>() {
+                let Some(dst4) = $rem_dst.get_mut(dst_off..dst_off + 4) else {
+                    break;
+                };
+                let q = _mm_shuffle_epi8(bytemuck::must_cast(*raw16), shuf_lo);
+                store_quad_row!(q, dst4, 0, $row);
+                rem_bytes = &rem_bytes[12..];
+                dst_off += 4;
+                #[cfg(test)]
+                {
+                    vec_quads += 1;
+                }
+            }
+            let (tail_px, _) = rem_bytes.as_chunks::<3>();
+            for (dst, &[r, g, b]) in $rem_dst[dst_off..].iter_mut().zip(tail_px) {
+                dst[$row] = [f32::from(r), f32::from(g), f32::from(b), 0.0];
+                #[cfg(test)]
+                {
+                    scalar_px += 1;
+                }
+            }
+        }};
+    }
+
+    if rows == BAND {
+        let [r0, r1, r2, r3, r4, r5, r6, r7]: [&[u8]; BAND] =
+            std::array::from_fn(|r| &src[r * row_bytes..(r + 1) * row_bytes]);
+        let blocks = in_w / 16;
+        let (b0, b1, b2, b3, b4, b5, b6, b7) = (
+            &r0.as_chunks::<48>().0[..blocks],
+            &r1.as_chunks::<48>().0[..blocks],
+            &r2.as_chunks::<48>().0[..blocks],
+            &r3.as_chunks::<48>().0[..blocks],
+            &r4.as_chunks::<48>().0[..blocks],
+            &r5.as_chunks::<48>().0[..blocks],
+            &r6.as_chunks::<48>().0[..blocks],
+            &r7.as_chunks::<48>().0[..blocks],
+        );
+        let (dst16s, rem_dst) = band[..in_w].as_chunks_mut::<16>();
+        for ((((((((dst16, s0), s1), s2), s3), s4), s5), s6), s7) in dst16s[..blocks]
+            .iter_mut()
+            .zip(b0)
+            .zip(b1)
+            .zip(b2)
+            .zip(b3)
+            .zip(b4)
+            .zip(b5)
+            .zip(b6)
+            .zip(b7)
+        {
+            store_quad_all8!(0, shuf_lo, dst16, 0, s0, s1, s2, s3, s4, s5, s6, s7);
+            store_quad_all8!(12, shuf_lo, dst16, 4, s0, s1, s2, s3, s4, s5, s6, s7);
+            store_quad_all8!(24, shuf_lo, dst16, 8, s0, s1, s2, s3, s4, s5, s6, s7);
+            store_quad_all8!(32, shuf_hi, dst16, 12, s0, s1, s2, s3, s4, s5, s6, s7);
+        }
+        #[cfg(test)]
+        {
+            full_quads += blocks * 4 * BAND;
+            vec_quads += blocks * 4 * BAND;
+        }
+        let rem_start = blocks * 48;
+        if !rem_dst.is_empty() {
+            for (row, &src_row) in [r0, r1, r2, r3, r4, r5, r6, r7].iter().enumerate() {
+                fill_rem_row!(row, &src_row[rem_start..], rem_dst);
+            }
+        }
+    } else {
+        let (dst16s, rem_dst) = band[..in_w].as_chunks_mut::<16>();
+        for row in 0..rows {
+            let src_row = &src[row * row_bytes..(row + 1) * row_bytes];
+            let (blocks48, rem_bytes) = src_row.as_chunks::<48>();
+            for (dst16, block48) in dst16s.iter_mut().zip(blocks48) {
+                let [w0, w1, w2]: [__m128i; 3] = bytemuck::must_cast(*block48);
+                for (q_idx, q) in [
+                    _mm_shuffle_epi8(w0, shuf_lo),
+                    _mm_shuffle_epi8(_mm_alignr_epi8::<12>(w1, w0), shuf_lo),
+                    _mm_shuffle_epi8(_mm_alignr_epi8::<8>(w2, w1), shuf_lo),
+                    _mm_shuffle_epi8(w2, shuf_hi),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    store_quad_row!(q, dst16, q_idx * 4, row);
+                }
+            }
+            #[cfg(test)]
+            {
+                vec_quads += blocks48.len() * 4;
+            }
+            fill_rem_row!(row, rem_bytes, rem_dst);
+        }
+    }
+    #[cfg(test)]
+    torch_aa_test::record_band_fill(full_quads, vec_quads, scalar_px, 0);
+}
+
+/// Fills `band[..in_w]` for rows `0..band_rows.min(8)` on the runtime-AVX2 road.
+/// Returns `true` only when the AVX2 kernel wrote every row; `false` delegates to the inline loop.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
+fn fill_band_u8_f32_checked(
+    src: &[u8],
+    in_w: usize,
+    band_rows: usize,
+    band: &mut [[[f32; 4]; 8]],
+) -> bool {
+    #[cfg(test)]
+    if torch_aa_test::band_avx2_hidden() {
+        return false;
+    }
+    let Some((rows, row_bytes)) = band_fill_checked_rows(src.len(), in_w, band_rows, band.len())
+    else {
+        return false;
+    };
+    multiversion::target::match_target! {
+        "x86_64+avx2" => {
+            fill_band_u8_f32_avx2_kernel(src, in_w, rows, row_bytes, band);
+            true
+        }
+        _ => {
+            let _ = (src, in_w, rows, row_bytes, band);
+            false
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn fill_band_u8_f32(src: &[u8], in_w: usize, band_rows: usize, band: &mut [[[f32; 4]; 8]]) -> bool {
+    debug_assert!(
+        band_rows == 0 || band_fill_checked_rows(src.len(), in_w, band_rows, band.len()).is_some(),
+        "a band is whole source rows with one slot per column"
+    );
+    fill_band_u8_f32_checked(src, in_w, band_rows, band)
 }
 
 fn ensure_f32_scratch(buf: &mut Vec<f32>, len: usize) {
@@ -6270,7 +6553,14 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
         ref mut full,
         ref mut out,
         ref mut scratch,
+        identity_band,
     } = y;
+    debug_assert!(
+        !identity_band
+            || (0..=u8::MAX)
+                .all(|b| (0..3).all(|c| sample(c, b).to_bits() == f32::from(b).to_bits())),
+        "identity_band requires the identity sample"
+    );
     let mut local = TorchAaWork::default();
     let scratch = scratch.as_deref_mut().unwrap_or(&mut local);
     let (out_w, out_h) = (x.bounds.len(), y.bounds.len());
@@ -6311,6 +6601,7 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
         out.reserve_exact(strip_len);
     }
     let (mut written, mut in_strip) = (0, 0);
+    let use_avx2_band = identity_band && band_fill_avx2_available();
     for (index, src) in data.chunks(BAND * in_w * 3).enumerate() {
         let band_rows = src.len() / (in_w * 3);
         let (at, len) = ((index * BAND % kept) * row, band_rows * row);
@@ -6327,37 +6618,46 @@ fn torch_aa_passes_of<F: FnMut(&[f32]), const WIDTH_KEPT: bool>(
                 *out = sample(k % 3, byte);
             }
         } else {
-            let (all, _) = src.as_chunks::<3>();
-            if all.len() == BAND * in_w {
-                let lines: [&[[u8; 3]]; BAND] =
-                    std::array::from_fn(|row| &all[row * in_w..][..in_w]);
-                for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
-                    for (values, pixels) in values.iter_mut().zip(&lines) {
-                        let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
-                        *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
-                    }
+            let ran_avx2_band = use_avx2_band && fill_band_u8_f32(src, in_w, band_rows, band);
+            if !ran_avx2_band {
+                #[cfg(test)]
+                if identity_band {
+                    torch_aa_test::record_band_fill(0, 0, 0, band_rows.min(BAND) * in_w);
                 }
-            } else {
-                for first in (0..in_w).step_by(BAND_TILE) {
-                    let tile = first..(first + BAND_TILE).min(in_w);
-                    for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-                        let (pixels, _) = src.as_chunks::<3>();
-                        let nexts = pixels.get(first + 1..).unwrap_or_default();
-                        for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
-                            .iter_mut()
-                            .zip(&pixels[tile.clone()])
-                            .zip(nexts)
-                        {
-                            values[row] =
-                                [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                let (all, _) = src.as_chunks::<3>();
+                if all.len() == BAND * in_w {
+                    let lines: [&[[u8; 3]]; BAND] =
+                        std::array::from_fn(|row| &all[row * in_w..][..in_w]);
+                    for (at, values) in band[..in_w - 1].iter_mut().enumerate() {
+                        for (values, pixels) in values.iter_mut().zip(&lines) {
+                            let ([r, g, b], [next, _, _]) = (pixels[at], pixels[at + 1]);
+                            *values = [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                        }
+                    }
+                } else {
+                    for first in (0..in_w).step_by(BAND_TILE) {
+                        let tile = first..(first + BAND_TILE).min(in_w);
+                        for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                            let (pixels, _) = src.as_chunks::<3>();
+                            let nexts = pixels.get(first + 1..).unwrap_or_default();
+                            for ((values, &[r, g, b]), &[next, _, _]) in band[tile.clone()]
+                                .iter_mut()
+                                .zip(&pixels[tile.clone()])
+                                .zip(nexts)
+                            {
+                                values[row] =
+                                    [sample(0, r), sample(1, g), sample(2, b), sample(0, next)];
+                            }
                         }
                     }
                 }
-            }
-            for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
-                let (pixels, _) = src.as_chunks::<3>();
-                if let (Some(values), Some(&[r, g, b])) = (band.get_mut(in_w - 1), pixels.last()) {
-                    values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
+                for (src, row) in src.chunks_exact(in_w * 3).zip(0..BAND) {
+                    let (pixels, _) = src.as_chunks::<3>();
+                    if let (Some(values), Some(&[r, g, b])) =
+                        (band.get_mut(in_w - 1), pixels.last())
+                    {
+                        values[row] = [sample(0, r), sample(1, g), sample(2, b), 0.0];
+                    }
                 }
             }
             for (sum, (&(start, count), weights)) in
@@ -7640,7 +7940,49 @@ mod torch_aa_test {
         static RAN: Cell<Option<bool>> = const { Cell::new(None) };
         static FMA_HIDDEN: Cell<bool> = const { Cell::new(false) };
         static TOOK_FMA: Cell<bool> = const { Cell::new(false) };
+        static BAND_AVX2_HIDDEN: Cell<bool> = const { Cell::new(false) };
+        static BAND_AVX2_FULL_QUADS: Cell<usize> = const { Cell::new(0) };
+        static BAND_AVX2_QUADS: Cell<usize> = const { Cell::new(0) };
+        static BAND_SCALAR_PX: Cell<usize> = const { Cell::new(0) };
+        static BAND_MAIN_LOOP_PX: Cell<usize> = const { Cell::new(0) };
         static SLOTS: RefCell<Vec<(Range<usize>, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    pub(super) fn band_avx2_hidden() -> bool {
+        BAND_AVX2_HIDDEN.get()
+    }
+
+    pub(super) fn record_band_fill(
+        full_quads: usize,
+        quads: usize,
+        scalar_px: usize,
+        main_loop_px: usize,
+    ) {
+        BAND_AVX2_FULL_QUADS.set(BAND_AVX2_FULL_QUADS.get() + full_quads);
+        BAND_AVX2_QUADS.set(BAND_AVX2_QUADS.get() + quads);
+        BAND_SCALAR_PX.set(BAND_SCALAR_PX.get() + scalar_px);
+        BAND_MAIN_LOOP_PX.set(BAND_MAIN_LOOP_PX.get() + main_loop_px);
+    }
+
+    pub(super) fn take_band_fill() -> (usize, usize, usize, usize) {
+        (
+            BAND_AVX2_FULL_QUADS.replace(0),
+            BAND_AVX2_QUADS.replace(0),
+            BAND_SCALAR_PX.replace(0),
+            BAND_MAIN_LOOP_PX.replace(0),
+        )
+    }
+
+    pub(super) fn without_band_avx2<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BAND_AVX2_HIDDEN.set(self.0);
+            }
+        }
+        let _reset = Reset(BAND_AVX2_HIDDEN.replace(true));
+        run()
     }
 
     pub(super) fn ran(width_kept: bool) {
@@ -12225,6 +12567,7 @@ mod tests {
                 weights: &x_weights,
             };
             let mut y = TorchAaRows {
+                identity_band: false,
                 axis: TorchAaAxis {
                     bounds: &y_bounds,
                     weights: &y_weights,
@@ -12343,6 +12686,310 @@ mod tests {
     }
 
     #[test]
+    fn torch_aa_band_fill_four_pixels_matches_scalar_across_widths_short_bands_and_nan_scratch() {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        let (expect_avx2, road_note) = (
+            std::arch::is_x86_feature_detected!("avx2"),
+            "runtime AVX2 dispatch",
+        );
+        #[cfg(any(not(target_arch = "x86_64"), target_feature = "avx2"))]
+        let (expect_avx2, road_note) = (false, "inline band-fill loop");
+
+        let mut shapes: Vec<(u32, u32, u32, u32)> = vec![(1919, 13, 64, 6)];
+        shapes.extend((1_u32..=40).map(|w| (w, 1 + (w % 15), if w == 7 { 5 } else { 7 }, 5)));
+        shapes.extend([
+            (1, 1, 3, 2),
+            (1, 9, 4, 3),
+            (1, 11, 4, 3),
+            (2, 8, 7, 5),
+            (3, 8, 7, 5),
+            (4, 8, 7, 5),
+            (16, 16, 7, 5),
+            (18, 8, 7, 5),
+            (19, 8, 7, 5),
+            (20, 8, 7, 5),
+            (64, 16, 32, 4),
+            (113, 1, 32, 3),
+            (113, 9, 32, 5),
+            (113, 15, 32, 7),
+            (64, 10, 32, 4),
+            (65, 11, 32, 4),
+        ]);
+        for rem in 1_u32..=7 {
+            shapes.push((23, 8 + rem, 11, 5));
+        }
+        let max_in_w = shapes.iter().map(|&(w, ..)| w as usize).max().unwrap();
+        let max_out_w = shapes
+            .iter()
+            .map(|&(_, _, ow, _)| ow as usize)
+            .max()
+            .unwrap();
+        let max_kept = shapes
+            .iter()
+            .map(|&(_, h, _, _)| (h as usize).next_multiple_of(8))
+            .max()
+            .unwrap();
+        // Pre-sized and refilled with NaN each iteration so `ensure_f32_scratch` never zero-grows.
+        let mut scratch = TorchAaScratch::default();
+        scratch.work.band.resize(max_in_w * 8 * 4, f32::NAN);
+        scratch.work.sums.resize(max_out_w * 8 * 4, f32::NAN);
+        scratch.work.rows.resize(max_kept * max_out_w * 3, f32::NAN);
+        let pre_rows_len = scratch.work.rows.len();
+
+        let _ = torch_aa_test::take_band_fill();
+        for (w, h, ow, oh) in shapes {
+            let mut raw: Vec<u8> = (0..(w as usize) * (h as usize) * 3)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 3)) & 0xff) as u8)
+                .collect();
+            if w > 1 || h == 9 {
+                // Zero the right-edge column so a missed tail write fails only if band starts at NaN.
+                for row in 0..h as usize {
+                    let off = (row * w as usize + (w as usize - 1)) * 3;
+                    raw[off..off + 3].fill(0);
+                }
+            }
+            let weights = TorchAaBicubicWeights::new(w, h, ow, oh).unwrap();
+            let want = torch_aa_test::without_band_avx2(|| weights.resize(&raw).unwrap());
+            let (sc_full, sc_q, sc_tail, sc_main) = torch_aa_test::take_band_fill();
+            assert_eq!(
+                (sc_full, sc_q, sc_tail, sc_main),
+                (0, 0, 0, w as usize * h as usize),
+                "main inline loop reference counts for {w}x{h}->{ow}x{oh}"
+            );
+
+            scratch.work.band.fill(f32::NAN);
+            scratch.work.sums.fill(f32::NAN);
+            scratch.work.rows.fill(f32::NAN);
+            let mut got = Vec::new();
+            weights
+                .resize_strips_with_scratch(&raw, oh as usize, &mut scratch, |strip| {
+                    got.extend_from_slice(strip);
+                })
+                .unwrap();
+            assert_eq!(
+                scratch.work.rows.len(),
+                pre_rows_len,
+                "{w}x{h}->{ow}x{oh} must not grow pre-poisoned scratch"
+            );
+            let (full_q, vec_q, tail_px, main_px) = torch_aa_test::take_band_fill();
+            let (wu, hu) = (w as usize, h as usize);
+            let (exp_full_q, exp_q, exp_tail, exp_main) = if expect_avx2 {
+                let row_q = (wu / 16) * 4 + (wu % 16).saturating_sub(2) / 4;
+                (
+                    (wu / 16) * 4 * ((hu / 8) * 8),
+                    row_q * hu,
+                    (wu - row_q * 4) * hu,
+                    0,
+                )
+            } else {
+                (0, 0, 0, wu * hu)
+            };
+            assert_eq!(
+                full_q, exp_full_q,
+                "{w}x{h}->{ow}x{oh} full-band AVX2 quad count ({road_note})"
+            );
+            assert_eq!(
+                vec_q, exp_q,
+                "{w}x{h}->{ow}x{oh} AVX2 quad count ({road_note})"
+            );
+            assert_eq!(
+                tail_px, exp_tail,
+                "{w}x{h}->{ow}x{oh} AVX2 tail pixel count ({road_note})"
+            );
+            assert_eq!(
+                main_px, exp_main,
+                "{w}x{h}->{ow}x{oh} main inline loop pixel count ({road_note})"
+            );
+            assert_eq!(got.len(), want.len(), "{w}x{h}->{ow}x{oh}");
+            for (idx, (&g, &e)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    e.to_bits(),
+                    "{w}x{h}->{ow}x{oh} mismatch at {idx}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(debug_assertions, target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[test]
+    #[should_panic(expected = "a band is whole source rows with one slot per column")]
+    fn fill_band_u8_f32_debug_panics_on_short_band() {
+        let src = vec![7_u8; 16 * 8 * 3];
+        let mut band = vec![[[f32::NAN; 4]; 8]; 15];
+        let _ = fill_band_u8_f32(&src, 16, 8, &mut band);
+    }
+
+    #[cfg(all(debug_assertions, target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[test]
+    #[should_panic(expected = "a band is whole source rows with one slot per column")]
+    fn fill_band_u8_f32_debug_panics_on_short_src() {
+        let src = vec![7_u8; 16 * 8 * 3 - 1];
+        let mut band = vec![[[f32::NAN; 4]; 8]; 16];
+        let _ = fill_band_u8_f32(&src, 16, 8, &mut band);
+    }
+
+    #[test]
+    fn fill_band_u8_f32_checked_refuses_invalid_bounds_and_delegates_fallback() {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            assert!(
+                !torch_aa_test::without_band_avx2(band_fill_avx2_available),
+                "without_band_avx2 must report AVX2 unavailable"
+            );
+            let ok_src = vec![7_u8; 16 * 8 * 3];
+            let short_src = vec![7_u8; 16 * 8 * 3 - 1];
+            let cases: &[(&str, &[u8], usize, usize, usize)] = &[
+                ("short_band", &ok_src, 16, 8, 15),
+                ("short_src", &short_src, 16, 8, 16),
+                ("zero_rows", &ok_src, 16, 0, 16),
+                ("in_w_past_band", &ok_src, usize::MAX / 2, 8, 16),
+            ];
+            for hidden in [false, true] {
+                for &(label, src, in_w, band_rows, band_len) in cases {
+                    let mut band = vec![[[-1.0_f32; 4]; 8]; band_len];
+                    let _ = torch_aa_test::take_band_fill();
+                    let ran = if hidden {
+                        torch_aa_test::without_band_avx2(|| {
+                            fill_band_u8_f32_checked(src, in_w, band_rows, &mut band)
+                        })
+                    } else {
+                        fill_band_u8_f32_checked(src, in_w, band_rows, &mut band)
+                    };
+                    assert!(
+                        !ran,
+                        "{label} (hidden={hidden}): declined band must return false so caller runs inline loop"
+                    );
+                    assert_eq!(
+                        torch_aa_test::take_band_fill(),
+                        (0, 0, 0, 0),
+                        "{label} (hidden={hidden}): counters must stay zero"
+                    );
+                    assert!(
+                        band.as_flattened()
+                            .as_flattened()
+                            .iter()
+                            .all(|&v| v.to_bits() == (-1.0_f32).to_bits()),
+                        "{label} (hidden={hidden}): band must remain untouched"
+                    );
+                }
+            }
+            let mut band = vec![[[-1.0_f32; 4]; 8]; 16];
+            let _ = torch_aa_test::take_band_fill();
+            assert!(
+                !fill_band_u8_f32(&ok_src, 16, 0, &mut band),
+                "zero_rows via fill_band_u8_f32 must not panic and must return false"
+            );
+            assert_eq!(torch_aa_test::take_band_fill(), (0, 0, 0, 0));
+            assert!(band
+                .as_flattened()
+                .as_flattened()
+                .iter()
+                .all(|&v| v.to_bits() == (-1.0_f32).to_bits()));
+
+            let mut band = vec![[[-1.0_f32; 4]; 8]; 16];
+            let _ = torch_aa_test::take_band_fill();
+            let ran = torch_aa_test::without_band_avx2(|| {
+                fill_band_u8_f32_checked(&ok_src, 16, 8, &mut band)
+            });
+            assert!(
+                !ran,
+                "hidden AVX2 must return false so caller runs inline loop"
+            );
+            assert_eq!(torch_aa_test::take_band_fill(), (0, 0, 0, 0));
+            assert!(band
+                .as_flattened()
+                .as_flattened()
+                .iter()
+                .all(|&v| v.to_bits() == (-1.0_f32).to_bits()));
+
+            let mut band = vec![[[-1.0_f32; 4]; 8]; 16];
+            let _ = torch_aa_test::take_band_fill();
+            let expect_avx2 = band_fill_avx2_available();
+            let ran = fill_band_u8_f32_checked(&ok_src, 16, 8, &mut band);
+            assert_eq!(
+                ran, expect_avx2,
+                "direct valid-bounds call must match band_fill_avx2_available()"
+            );
+            if expect_avx2 {
+                assert_eq!(
+                    torch_aa_test::take_band_fill(),
+                    (32, 32, 0, 0),
+                    "AVX2 clone must record 32 full-band quads on 16x8"
+                );
+                assert!(band
+                    .as_flattened()
+                    .as_flattened()
+                    .iter()
+                    .all(|&v| v.to_bits() != (-1.0_f32).to_bits()));
+            } else {
+                assert_eq!(
+                    torch_aa_test::take_band_fill(),
+                    (0, 0, 0, 0),
+                    "default clone must record zero counters on 16x8"
+                );
+                assert!(band
+                    .as_flattened()
+                    .as_flattened()
+                    .iter()
+                    .all(|&v| v.to_bits() == (-1.0_f32).to_bits()));
+            }
+            assert_eq!(
+                band_fill_checked_rows(usize::MAX, usize::MAX / 2, 1, usize::MAX),
+                None,
+                "in_w * 3 overflow must return None"
+            );
+            assert_eq!(
+                band_fill_checked_rows(usize::MAX, usize::MAX / 4, 8, usize::MAX),
+                None,
+                "rows * row_bytes overflow must return None"
+            );
+        }
+        #[cfg(any(not(target_arch = "x86_64"), target_feature = "avx2"))]
+        {
+            assert!(
+                !band_fill_avx2_available(),
+                "static-AVX2 and non-x86 builds must use the inline loop"
+            );
+            let ok_src = vec![7_u8; 16 * 8 * 3];
+            let mut band = vec![[[-1.0_f32; 4]; 8]; 16];
+            assert!(
+                !fill_band_u8_f32(&ok_src, 16, 8, &mut band),
+                "static-AVX2 and non-x86 stub must return false"
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "identity_band requires the identity sample")]
+    fn torch_aa_identity_band_debug_assert_rejects_scaling_sample() {
+        let w = TorchAaBicubicWeights::new(8, 8, 4, 4).unwrap();
+        let src = vec![12_u8; 8 * 8 * 3];
+        let mut rows = TorchAaRows {
+            axis: TorchAaAxis {
+                bounds: &w.y.0,
+                weights: &w.y.1,
+            },
+            strip: 4,
+            full: |_: &[f32]| {},
+            out: Vec::new(),
+            scratch: None,
+            identity_band: true,
+        };
+        let _ = torch_aa_passes(
+            &src,
+            8,
+            &TorchAaAxis {
+                bounds: &w.x.0,
+                weights: &w.x.1,
+            },
+            &mut rows,
+            |_, b| f32::from(b) * 0.5,
+        );
+    }
+
+    #[test]
     fn the_torch_passes_read_every_byte_through_its_own_channel() {
         fn reference(taps: &[f32], values: impl Iterator<Item = f32>) -> f32 {
             let plain = torch_aa_plain_until(taps.len());
@@ -12401,6 +13048,7 @@ mod tests {
                     weights: &x_weights,
                 };
                 let rows = || TorchAaRows {
+                    identity_band: false,
                     axis: TorchAaAxis {
                         bounds: &y_bounds,
                         weights: &y_weights,
@@ -12507,6 +13155,7 @@ mod tests {
                             got.extend_from_slice(rows);
                         };
                         let last = run(TorchAaRows {
+                            identity_band: false,
                             axis: TorchAaAxis {
                                 bounds: &y_bounds,
                                 weights: &y_weights,
@@ -12571,6 +13220,7 @@ mod tests {
             weights: &weights.x.1,
         };
         let mut rows = TorchAaRows {
+            identity_band: false,
             axis: TorchAaAxis {
                 bounds: &weights.y.0,
                 weights: &weights.y.1,
@@ -12601,6 +13251,7 @@ mod tests {
             weights: &x_weights,
         };
         let rows = TorchAaRows {
+            identity_band: false,
             axis: TorchAaAxis {
                 bounds: &y_bounds,
                 weights: &y_weights,
@@ -13080,6 +13731,7 @@ mod tests {
                 weights: &x_weights,
             };
             let mut y = TorchAaRows {
+                identity_band: false,
                 axis: TorchAaAxis {
                     bounds: &y_bounds,
                     weights: &y_weights,

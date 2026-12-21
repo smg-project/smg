@@ -540,11 +540,7 @@ fn no_other_place_of_a_ring_is_one_picks() {
     let mut second = preset("consistent_hashing");
     ring_of(&mut second).score = vec!["consistent-hash".into(), "least-load".into()];
     let mut ruled = preset("consistent_hashing");
-    let mut rule = preset("manual").rule(0).cloned();
-    if let Some(rule) = rule.as_mut() {
-        rule.sticky_header = String::new();
-        rule.headers = Vec::new();
-    }
+    let rule = preset("manual").rule(0).cloned();
     assert!(rule.is_some(), "the preset's rule");
     ruled.set_rule(0, rule);
     let mut drawn = preset("consistent_hashing");
