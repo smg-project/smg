@@ -216,6 +216,67 @@ mod followed_here {
         };
         ConfigValidator::validate(&rooted).expect("the validator reads no file");
     }
+
+    #[test]
+    fn controller_client_cert_and_key_require_each_other_and_ca_under_an_address() {
+        let cert = "/etc/smg/controller/client.crt";
+        let key = "/etc/smg/controller/client.key";
+        for (config, expected_field, expected_flag) in [
+            (
+                RouterConfig {
+                    grand_central_ca_cert_path: Some(ROOT.to_owned()),
+                    grand_central_client_cert_path: Some(cert.to_owned()),
+                    ..under(ADDRESS)
+                },
+                "grand_central_client_cert_path",
+                "--grand-central-client-key-path",
+            ),
+            (
+                RouterConfig {
+                    grand_central_ca_cert_path: Some(ROOT.to_owned()),
+                    grand_central_client_key_path: Some(key.to_owned()),
+                    ..under(ADDRESS)
+                },
+                "grand_central_client_key_path",
+                "--grand-central-client-cert-path",
+            ),
+            (
+                RouterConfig {
+                    grand_central_client_cert_path: Some(cert.to_owned()),
+                    grand_central_client_key_path: Some(key.to_owned()),
+                    ..under(ADDRESS)
+                },
+                "grand_central_client_cert_path",
+                "--grand-central-ca-cert-path",
+            ),
+        ] {
+            match ConfigValidator::validate_grand_central_address(&config) {
+                Err(ConfigError::InvalidValue { field, reason, .. }) => {
+                    assert_eq!(field, expected_field);
+                    assert!(reason.contains(expected_flag), "{reason}");
+                }
+                other => panic!("expected invalid_value for {expected_field}, got {other:?}"),
+            }
+        }
+
+        let full = RouterConfig::builder()
+            .grand_central(true)
+            .maybe_grand_central_address(Some(ADDRESS))
+            .maybe_grand_central_ca_cert_path(Some(ROOT))
+            .maybe_grand_central_client_cert_path(Some(cert))
+            .maybe_grand_central_client_key_path(Some(key))
+            .build()
+            .expect("complete mTLS config validates without reading files");
+        let form = serde_json::to_value(&full).expect("serializes");
+        assert_eq!(form["grand_central_client_cert_path"], cert);
+        assert_eq!(form["grand_central_client_key_path"], key);
+        let restored: RouterConfig = serde_json::from_value(form).expect("reads back");
+        assert_eq!(
+            restored.grand_central_client_cert_path.as_deref(),
+            Some(cert)
+        );
+        assert_eq!(restored.grand_central_client_key_path.as_deref(), Some(key));
+    }
 }
 
 #[test]
@@ -279,6 +340,38 @@ fn a_root_is_serialized_where_it_is_set_and_reads_back() {
     assert_eq!(form["grand_central_ca_cert_path"], ROOT);
     let restored: RouterConfig = serde_json::from_value(form).expect("it reads back");
     assert_eq!(restored.grand_central_ca_cert_path.as_deref(), Some(ROOT));
+}
+
+#[test]
+fn controller_client_cert_and_key_require_address() {
+    let cert = "/etc/smg/controller/client.crt";
+    let key = "/etc/smg/controller/client.key";
+    for (config, expected_field, expected_flag) in [
+        (
+            RouterConfig {
+                grand_central_client_cert_path: Some(cert.to_owned()),
+                ..RouterConfig::default()
+            },
+            "grand_central_client_cert_path",
+            "--grand-central-address",
+        ),
+        (
+            RouterConfig {
+                grand_central_client_key_path: Some(key.to_owned()),
+                ..RouterConfig::default()
+            },
+            "grand_central_client_key_path",
+            "--grand-central-address",
+        ),
+    ] {
+        match ConfigValidator::validate_grand_central_address(&config) {
+            Err(ConfigError::InvalidValue { field, reason, .. }) => {
+                assert_eq!(field, expected_field);
+                assert!(reason.contains(expected_flag), "{reason}");
+            }
+            other => panic!("expected invalid_value for {expected_field}, got {other:?}"),
+        }
+    }
 }
 
 #[test]
