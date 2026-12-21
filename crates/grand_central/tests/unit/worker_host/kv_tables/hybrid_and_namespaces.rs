@@ -10,7 +10,8 @@ use smg_worker::{
         KvCacheEvent, KvEventBatch, KvSnapshotChunk,
     },
     kv_events::{
-        port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason, SnapshotChunk},
+        batch_facts,
+        port::{BatchOutcome, KvCursor, KvEventSink, ResyncReason},
         KvEventHost,
     },
     registry::WorkerRegistry,
@@ -142,19 +143,6 @@ fn make_batch(
     }
 }
 
-fn facts_of(batch: &KvEventBatch) -> BatchFacts {
-    let clears = batch.events.iter().any(
-        |event| matches!(&event.data, Some(Data::Cleared(cleared)) if cleared.ownership.is_none()),
-    );
-    BatchFacts {
-        sequence: batch.sequence_number,
-        clears,
-        snapshot: batch.snapshot.as_ref().map(|chunk| SnapshotChunk {
-            unknown_before: chunk.unknown_before > 0,
-        }),
-    }
-}
-
 fn snapshot_meta(index: u32, count: u32, blocks: u64) -> KvSnapshotChunk {
     KvSnapshotChunk {
         index,
@@ -231,7 +219,8 @@ impl Rig {
     }
 
     fn admit(&self, rank: u16, batch: &KvEventBatch) -> BatchOutcome {
-        self.sink.admit(self.stream, rank, facts_of(batch), batch)
+        self.sink
+            .admit(self.stream, rank, batch_facts(batch), batch)
     }
 
     fn cursor(&self, rank: u16) -> Option<KvCursor> {
@@ -274,37 +263,37 @@ impl Rig {
     fn capped_overlap(&self, row: WorkerId, hashes: &[u64]) -> Cap {
         let raw = self.raw_overlaps(hashes).get(&row).copied().unwrap_or(0);
         let prefixes = chain_prefixes(hashes);
-        let cap = self.worker_view(row).map_or(
-            Cap {
-                depth: raw,
-                by: None,
-            },
-            |view| view.cap(&prefixes, raw, BLOCK_SIZE),
-        );
+        let view = self
+            .worker_view(row)
+            .expect("hybrid group view should exist for worker");
+        assert!(view.is_complete(), "hybrid group view should be complete");
+        let cap = view.cap(&prefixes, raw, BLOCK_SIZE);
         #[cfg(feature = "controller")]
-        if let Some(lent) = self.tables.lend(MODEL) {
+        {
+            let lent = self.tables.lend(MODEL).expect("model index should be lent");
             let (chain, groups) = lent.chain();
-            if let Some(worker) = lent.number_of(row) {
-                let word = (worker as usize) / 64;
-                let mut within = vec![0u64; word + 1];
-                within[word] = 1u64 << (worker % 64);
-                let mut kept = Vec::new();
-                deepest_within_groups(
-                    chain,
-                    groups,
-                    hashes,
-                    BLOCK_SIZE as u32,
-                    &within,
-                    8,
-                    &mut |_| 0,
-                    &mut kept,
-                );
-                let routed = kept
-                    .iter()
-                    .find_map(|&(id, depth)| (id == worker).then_some(depth))
-                    .unwrap_or(0);
-                assert_eq!(routed, cap.depth);
-            }
+            let worker = lent
+                .number_of(row)
+                .expect("worker should have an index number");
+            let word = (worker as usize) / 64;
+            let mut within = vec![0u64; word + 1];
+            within[word] = 1u64 << (worker % 64);
+            let mut kept = Vec::new();
+            deepest_within_groups(
+                chain,
+                groups,
+                hashes,
+                BLOCK_SIZE as u32,
+                &within,
+                8,
+                &mut |_| 0,
+                &mut kept,
+            );
+            let routed = kept
+                .iter()
+                .find_map(|&(id, depth)| (id == worker).then_some(depth))
+                .unwrap_or(0);
+            assert_eq!(routed, cap.depth);
         }
         cap
     }
@@ -440,7 +429,10 @@ fn hybrid_group_views_recover_across_gap_replay_and_duplicate_skip() {
     assert_eq!(rig.indexed_blocks(0), 5);
     assert_eq!(rig.raw_overlaps(&p6), BTreeMap::from([(row, 5)]));
     assert_eq!(rig.raw_overlaps(&phantom), BTreeMap::new());
+    assert_eq!(rig.capped_overlap(row, &p4), Cap { depth: 4, by: None });
     assert_eq!(rig.capped_overlap(row, &p5), Cap { depth: 5, by: None });
+    assert_eq!(view.pending_blocks(), 0);
+    assert_eq!((view.retained_blocks(), view.named_blocks()), (5, 5));
     assert_eq!(
         rig.cursor(0),
         Some(KvCursor {
@@ -633,7 +625,7 @@ fn hybrid_group_views_recover_after_abandoned_snapshot_and_two_chunk_replacement
     let abandoned_chunk0 = make_batch(
         40,
         0,
-        Some(snapshot_meta(0, 2, 4)),
+        Some(snapshot_meta(0, 2, 12)),
         [
             cleared(),
             full_store(None, &[(601, 50), (602, 51)], NS_PLAIN),
@@ -682,7 +674,7 @@ fn hybrid_group_views_recover_after_abandoned_snapshot_and_two_chunk_replacement
     let repl_chunk0 = make_batch(
         70,
         0,
-        Some(snapshot_meta(0, 2, 4)),
+        Some(snapshot_meta(0, 2, 11)),
         [
             cleared(),
             full_store(None, &[(701, 60), (702, 61)], NS_PLAIN),
@@ -693,7 +685,7 @@ fn hybrid_group_views_recover_after_abandoned_snapshot_and_two_chunk_replacement
     let repl_chunk1 = make_batch(
         71,
         0,
-        Some(snapshot_meta(1, 2, 4)),
+        Some(snapshot_meta(1, 2, 11)),
         [
             full_store(Some(702), &[(703, 62), (704, 63)], NS_PLAIN),
             window_store(1, WINDOW_TOKENS, &[703]),
@@ -747,6 +739,95 @@ fn hybrid_group_views_recover_after_abandoned_snapshot_and_two_chunk_replacement
         })
     );
     assert_eq!(rig.capped_overlap(row, &repl_h), Cap { depth: 4, by: None });
+}
+
+#[test]
+fn hybrid_group_views_respect_lora_and_salted_namespace_isolation_across_restart() {
+    let rig = Rig::single();
+    let row = rig.ranks[0];
+    let pre_blocks = [70, 71, 72, 73];
+    let post_blocks = [80, 81, 82];
+    let pre_a = prompt_hashes(&pre_blocks, NS_A);
+    let pre_b = prompt_hashes(&pre_blocks, NS_B);
+    let pre_plain = prompt_hashes(&pre_blocks, NS_PLAIN);
+    let post_a = prompt_hashes(&post_blocks, NS_A);
+    let post_b = prompt_hashes(&post_blocks, NS_B);
+    let post_plain = prompt_hashes(&post_blocks, NS_PLAIN);
+
+    let b1 = make_batch(
+        1,
+        0,
+        None,
+        [
+            full_store(None, &[(801, 70), (802, 71), (803, 72), (804, 73)], NS_A),
+            window_store(1, WINDOW_TOKENS, &[801, 802, 803]),
+            state_store(2, &[801, 802, 803, 804]),
+        ],
+    );
+    assert_eq!(rig.admit(0, &b1), BatchOutcome::Applied);
+    let view = rig.worker_view(row).expect("hybrid group view");
+    assert!(view.is_complete());
+    assert_eq!(rig.raw_overlaps(&pre_a), BTreeMap::from([(row, 4)]));
+    assert_eq!(
+        rig.capped_overlap(row, &pre_a),
+        Cap {
+            depth: 3,
+            by: Some(1)
+        }
+    );
+    assert_eq!(rig.raw_overlaps(&pre_b), BTreeMap::new());
+    assert_eq!(rig.capped_overlap(row, &pre_b), Cap { depth: 0, by: None });
+    assert_eq!(view.cap(&chain_prefixes(&pre_b), 4, BLOCK_SIZE).depth, 0);
+    assert_eq!(rig.raw_overlaps(&pre_plain), BTreeMap::new());
+    assert_eq!(
+        view.cap(&chain_prefixes(&pre_plain), 4, BLOCK_SIZE).depth,
+        0
+    );
+
+    let b2 = make_batch(2, 0, None, [window_store(1, WINDOW_TOKENS, &[804])]);
+    assert_eq!(rig.admit(0, &b2), BatchOutcome::Applied);
+    assert_eq!(rig.capped_overlap(row, &pre_a), Cap { depth: 4, by: None });
+    assert_eq!(view.cap(&chain_prefixes(&pre_b), 4, BLOCK_SIZE).depth, 0);
+
+    let restart = make_batch(
+        0,
+        0,
+        None,
+        [
+            full_store(None, &[(901, 80), (902, 81), (903, 82)], NS_A),
+            window_store(1, WINDOW_TOKENS, &[901, 902, 903]),
+            state_store(2, &[901, 902]),
+        ],
+    );
+    assert_eq!(rig.admit(0, &restart), BatchOutcome::Applied);
+    assert_eq!(rig.tables.resyncs(ResyncReason::PublisherRestart), 1);
+    assert_eq!(rig.raw_overlaps(&pre_a), BTreeMap::new());
+    assert_eq!(view.cap(&chain_prefixes(&pre_a), 4, BLOCK_SIZE).depth, 0);
+    assert_eq!(rig.raw_overlaps(&post_a), BTreeMap::from([(row, 3)]));
+    assert_eq!(
+        rig.capped_overlap(row, &post_a),
+        Cap {
+            depth: 2,
+            by: Some(2)
+        }
+    );
+    assert_eq!(rig.raw_overlaps(&post_b), BTreeMap::new());
+    assert_eq!(rig.capped_overlap(row, &post_b), Cap { depth: 0, by: None });
+    assert_eq!(view.cap(&chain_prefixes(&post_b), 3, BLOCK_SIZE).depth, 0);
+    assert_eq!(rig.raw_overlaps(&post_plain), BTreeMap::new());
+    assert_eq!(
+        view.cap(&chain_prefixes(&post_plain), 3, BLOCK_SIZE).depth,
+        0
+    );
+    assert_eq!(
+        (
+            rig.indexed_blocks(0),
+            view.retained_blocks(),
+            view.named_blocks(),
+            view.pending_blocks()
+        ),
+        (3, 3, 3, 0)
+    );
 }
 
 #[test]
