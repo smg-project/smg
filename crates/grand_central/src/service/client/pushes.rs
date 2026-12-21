@@ -19,8 +19,9 @@ use crate::{
     store::StaleGeneration,
 };
 
-/// Use one reader per link to avoid duplicate replies. `put` must apply the engine's next
-/// generation as given and return [`InProcess::apply`]'s result.
+/// Use one reader per link to avoid duplicate replies. Of the readers bound to one engine, only
+/// the last states gateway counts or applies pushes; earlier ones stay muted even after it ends.
+/// `put` must apply the engine's next generation as given and return [`InProcess::apply`]'s result.
 pub async fn apply_pushes(
     link: &Link,
     engine: &InProcess,
@@ -40,6 +41,7 @@ pub async fn apply_pushes(
     .await;
 }
 
+#[must_use = "dropping the guard retires the reader's generation, so it ignores later counts and pushes"]
 struct HostsWriter<'a> {
     engine: &'a InProcess,
     generation: u64,
@@ -53,10 +55,9 @@ impl Drop for HostsWriter<'_> {
 
 fn bind_engine<'a>(link: &Link, engine: &'a InProcess) -> HostsWriter<'a> {
     engine.asks_a_controller();
-    engine.affinity().set_told_block_sizes(link.hashing());
     HostsWriter {
         engine,
-        generation: engine.claim_hosts_writer(),
+        generation: engine.claim_hosts_writer(link.hashing()),
     }
 }
 
@@ -70,14 +71,15 @@ async fn read_pushes(
 ) {
     let mut pushes = link.spec_pushes();
     let mut counts = link.gateways();
-    state_hosts(engine, reader_generation, *counts.borrow_and_update());
-    link.read_spec_from(engine.digest_in_force());
+    if state_hosts(engine, reader_generation, *counts.borrow_and_update()) {
+        link.read_spec_from(engine.digest_in_force());
+    }
     loop {
         let push = tokio::select! {
             biased;
             push = pushes.next_in_session() => push,
             Ok(()) = counts.changed() => {
-                state_hosts(engine, reader_generation, *counts.borrow_and_update());
+                let _ = state_hosts(engine, reader_generation, *counts.borrow_and_update());
                 continue;
             }
         };
@@ -86,7 +88,10 @@ async fn read_pushes(
         };
         // The link records any count update before the frame's push. Read again
         // to include that update or a newer one, whichever arm ran first.
-        state_hosts(engine, reader_generation, *counts.borrow_and_update());
+        if !state_hosts(engine, reader_generation, *counts.borrow_and_update()) {
+            task::yield_now().await;
+            continue;
+        }
         let generation = push.generation;
         let answer = match taken(&push, engine, catalog, denied_headers, &mut put) {
             Ok(applied) => {
@@ -105,11 +110,9 @@ async fn read_pushes(
     }
 }
 
-/// Zero means the link has no count yet. Keep the engine's count.
-fn state_hosts(engine: &InProcess, reader_generation: u64, gateways: u32) {
-    if let Some(hosts) = NonZeroU32::new(gateways) {
-        engine.set_hosts_for(reader_generation, hosts);
-    }
+/// Zero means the link has no count yet. Keeps the engine's count while this reader is active.
+fn state_hosts(engine: &InProcess, reader_generation: u64, gateways: u32) -> bool {
+    engine.set_hosts_for(reader_generation, NonZeroU32::new(gateways))
 }
 
 fn taken(

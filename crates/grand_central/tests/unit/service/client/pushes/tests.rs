@@ -700,7 +700,8 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
                 ..ModelHashing::default()
             }]
         };
-        let old_peer = Peer::hashing(1, hashing(256));
+        let mut old_peer = Peer::hashing(1, hashing(256));
+        old_peer.read_hello().await;
         let new_peer = Peer::hashing(1, hashing(64));
         old_peer.counting(TERM, 1, Some(member(7, &with_line(RANDOM, 3), "yaml")));
         new_peer.counting(TERM, 4, None);
@@ -731,14 +732,15 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
             .recv_timeout(WAIT)
             .expect("blocker occupies the blocking thread");
 
-        let (ran_tx, ran_rx) = mpsc::channel();
+        let old_puts = Arc::new(AtomicUsize::new(0));
+        let puts_in_old = Arc::clone(&old_puts);
         let old_reader = PushReader::start(
             old_peer.link.clone(),
             engine,
             StageRegistry::builtin(),
             Vec::new(),
             move |_, _| {
-                let _ = ran_tx.send(());
+                puts_in_old.fetch_add(1, Relaxed);
                 Ok(())
             },
         );
@@ -757,9 +759,12 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
         // Release the blocking thread without yielding so the retired reader runs its first poll
         // before the supervisor signals shutdown.
         let _ = release_tx.send(());
-        ran_rx
-            .recv_timeout(WAIT)
-            .expect("the retired reader polled its loop");
+        let deadline = Instant::now() + WAIT;
+        while !blocker.is_finished() {
+            assert!(Instant::now() < deadline, "blocker exits");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(20));
         assert_eq!(
             engine.affinity().block_size("model-a"),
             Some(64),
@@ -769,6 +774,11 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
             hosts(engine),
             0,
             "a delayed retired push reader must not write its gateway count after replacement"
+        );
+        assert_eq!(
+            old_puts.load(Relaxed),
+            0,
+            "a delayed retired push reader must not apply its stale push after replacement"
         );
 
         blocker.await.expect("blocker exits");
@@ -782,6 +792,17 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
             hosts(engine),
             4,
             "a replacement push reader must restore its gateway count after a retired reader runs"
+        );
+        assert_eq!(
+            old_puts.load(Relaxed),
+            0,
+            "a delayed retired push reader must not apply a push during shutdown"
+        );
+        assert!(
+            timeout(Duration::from_millis(20), old_peer.reports.next())
+                .await
+                .is_err(),
+            "a delayed retired push reader must not acknowledge a skipped push"
         );
         new_reader.stop().await;
     });
@@ -798,6 +819,20 @@ async fn wait_count(link: &Link, wanted: u32) {
     .expect("the link reads its gateway count");
 }
 
+async fn recv_frame_without_yielding(peer: &mut Peer) -> Option<gateway_frame::Frame> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        tokio::select! {
+            biased;
+            said = peer.reports.next() => return said.and_then(|said| said.frame),
+            () = ready(()) => {
+                assert!(Instant::now() < deadline, "the in-hand push is acknowledged");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
 #[test]
 fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_count() {
     let runtime = Builder::new_current_thread()
@@ -806,7 +841,8 @@ fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_co
         .build()
         .expect("a two-blocking-thread runtime");
     runtime.block_on(async {
-        let old_peer = Peer::patient(1);
+        let mut old_peer = Peer::patient(1);
+        old_peer.read_hello().await;
         let new_peer = Peer::patient(1);
         old_peer.counting(TERM, 1, Some(member(7, RANDOM.as_bytes(), "yaml")));
         new_peer.counting(TERM, 4, None);
@@ -830,7 +866,7 @@ fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_co
             engine,
             StageRegistry::builtin(),
             Vec::new(),
-            move |_, _| {
+            move |_, spec| {
                 calls += 1;
                 if calls == 1 {
                     let _ = entered_tx.send(());
@@ -838,7 +874,7 @@ fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_co
                 } else {
                     let _ = second_tx.send(());
                 }
-                Ok(())
+                engine.apply(spec)
             },
         );
         entered_rx
@@ -874,13 +910,23 @@ fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_co
         }
 
         let _ = release_tx.send(());
-        second_rx
-            .recv_timeout(WAIT)
-            .expect("the retired reader polled its second push on the first blocking thread");
+        assert_eq!(
+            recv_frame_without_yielding(&mut old_peer).await,
+            Some(gateway_frame::Frame::SpecAck(taken(7)))
+        );
+        assert!(
+            second_rx.recv_timeout(Duration::from_millis(30)).is_err(),
+            "a retired push reader must not apply a queued stale push on its blocking thread"
+        );
         assert_eq!(
             hosts(engine),
             4,
             "a retired push reader must not overwrite the replacement reader's gateway count"
+        );
+        assert_eq!(
+            runs(engine),
+            (2, digest_of(RANDOM)),
+            "only the push admitted before retirement may be in force"
         );
 
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -888,6 +934,12 @@ fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_co
             hosts(engine),
             4,
             "the replacement reader's gateway count must stand without another push"
+        );
+        assert!(
+            timeout(Duration::from_millis(20), old_peer.reports.next())
+                .await
+                .is_err(),
+            "a retired push reader must not acknowledge a skipped stale push"
         );
 
         new_peer.counting(TERM, 6, None);
@@ -910,8 +962,9 @@ fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_co
 async fn a_superseded_push_reader_ignores_count_changes_and_dropping_it_keeps_the_replacement_active(
 ) {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
-    let catalog = stock();
-    let old_peer = Peer::patient(1);
+    let catalog = StageRegistry::builtin().stating_hosts();
+    let mut old_peer = Peer::patient(1);
+    old_peer.read_hello().await;
     let new_peer = Peer::patient(1);
     let old_link = old_peer.link.clone();
     let new_link = new_peer.link.clone();
@@ -941,16 +994,214 @@ async fn a_superseded_push_reader_ignores_count_changes_and_dropping_it_keeps_th
     polled(&mut new_reading).await;
     assert_eq!(hosts(&engine), 4);
 
-    old_peer.counting(TERM, 2, None);
+    let mut old_seen = old_link.spec_pushes();
+    old_peer.counting(TERM, 2, Some(member(7, AUTO.as_bytes(), "yaml")));
     wait_count(&old_link, 2).await;
+    timeout(WAIT, old_seen.next())
+        .await
+        .expect("the stale push arrives in time")
+        .expect("the old link holds the stale push");
     polled(&mut old_reading).await;
     assert_eq!(
         hosts(&engine),
         4,
         "a superseded reader must not overwrite the gateway count on a count change"
     );
+    assert_eq!(
+        runs(&engine),
+        (1, digest_of(LEAST_LOAD)),
+        "a superseded reader must not apply a stale push"
+    );
+    assert!(!engine.awaits_hosts());
+    assert!(
+        timeout(Duration::from_millis(20), old_peer.reports.next())
+            .await
+            .is_err(),
+        "a superseded reader must not acknowledge a skipped push"
+    );
 
     drop(old_reading);
     new_peer.counting(TERM, 5, None);
     stated(&engine, 5, &mut new_reading).await;
+}
+
+#[test]
+fn a_stopped_push_reader_without_replacement_skips_stale_push_and_its_count() {
+    let runtime = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("a single-blocking-thread runtime");
+    runtime.block_on(async {
+        let mut peer = Peer::patient(1);
+        peer.read_hello().await;
+        push(&peer, 7, RANDOM.as_bytes(), "yaml");
+
+        let mut seen = peer.link.spec_pushes();
+        timeout(WAIT, seen.next())
+            .await
+            .expect("the first push arrives in time")
+            .expect("the link holds the first push");
+
+        let engine: &'static InProcess =
+            Box::leak(Box::new(InProcess::new(validated(LEAST_LOAD, 1))));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let stale_puts = Arc::new(AtomicUsize::new(0));
+        let puts_in_reader = Arc::clone(&stale_puts);
+        let mut calls = 0usize;
+        let reader = PushReader::start(
+            peer.link.clone(),
+            engine,
+            StageRegistry::builtin(),
+            Vec::new(),
+            move |_, spec| {
+                calls += 1;
+                if calls == 1 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                } else {
+                    puts_in_reader.fetch_add(1, Relaxed);
+                }
+                engine.apply(spec)
+            },
+        );
+        entered_rx
+            .recv_timeout(WAIT)
+            .expect("an active reader still admits a valid push with no gateway count");
+        assert_eq!(hosts(engine), 0, "the first push carried no gateway count");
+
+        peer.counting(TERM, 2, Some(member(8, AUTO.as_bytes(), "yaml")));
+        wait_count(&peer.link, 2).await;
+        timeout(WAIT, seen.next())
+            .await
+            .expect("the second push arrives in time")
+            .expect("the link holds the second push");
+
+        let mut stopping = pin!(reader.stop());
+        polled(&mut stopping).await;
+
+        let _ = release_tx.send(());
+        assert_eq!(
+            recv_frame_without_yielding(&mut peer).await,
+            Some(gateway_frame::Frame::SpecAck(taken(7)))
+        );
+
+        thread::sleep(Duration::from_millis(20));
+
+        timeout(WAIT, stopping).await.expect("stop completes");
+        assert_eq!(
+            stale_puts.load(Relaxed),
+            0,
+            "a stopped push reader without a replacement must not apply a stale push"
+        );
+        assert_eq!(
+            runs(engine),
+            (2, digest_of(RANDOM)),
+            "only the push admitted before stop may be in force"
+        );
+        assert_eq!(
+            hosts(engine),
+            0,
+            "a stopped push reader must not store its stale gateway count"
+        );
+        assert!(
+            !engine.awaits_hosts(),
+            "a stopped push reader must not install share: auto without its gateway count"
+        );
+        assert!(
+            timeout(Duration::from_millis(20), peer.reports.next())
+                .await
+                .is_err(),
+            "a stopped push reader must not acknowledge a skipped stale push"
+        );
+    });
+}
+
+#[tokio::test]
+async fn concurrent_bind_engine_keeps_hashing_and_count_ownership_on_the_same_link() {
+    use std::sync::{
+        atomic::{
+            AtomicU64,
+            Ordering::{Acquire, Release},
+        },
+        Barrier,
+    };
+
+    let hashing = |block_size| {
+        vec![ModelHashing {
+            model: "model-a".to_owned(),
+            block_size,
+            ..ModelHashing::default()
+        }]
+    };
+    let peer_a = Peer::hashing(1, hashing(256));
+    let peer_b = Peer::hashing(1, hashing(64));
+    let engine = InProcess::new(validated(LEAST_LOAD, 1));
+    let rounds = 4_000;
+    let go = Barrier::new(2);
+    let bound = Barrier::new(2);
+    let checked = Barrier::new(2);
+    let gen_a = AtomicU64::new(0);
+    let gen_b = AtomicU64::new(0);
+    let mut mismatch = None;
+    let mut final_ownership = None;
+
+    thread::scope(|scope| {
+        let link_a = &peer_a.link;
+        let link_b = &peer_b.link;
+        let engine = &engine;
+        let (go, bound, checked) = (&go, &bound, &checked);
+        let (gen_a, gen_b) = (&gen_a, &gen_b);
+
+        scope.spawn(move || {
+            for _ in 0..rounds {
+                go.wait();
+                let writer = super::bind_engine(link_b, engine);
+                gen_b.store(writer.generation, Release);
+                bound.wait();
+                checked.wait();
+                drop(writer);
+            }
+        });
+
+        for round in 0..rounds {
+            go.wait();
+            let writer = super::bind_engine(link_a, engine);
+            gen_a.store(writer.generation, Release);
+            bound.wait();
+            let (ga, gb) = (gen_a.load(Acquire), gen_b.load(Acquire));
+            let expected = if ga > gb { 256 } else { 64 };
+            let actual = engine.affinity().block_size("model-a");
+            if mismatch.is_none() && (ga == gb || actual != Some(expected)) {
+                mismatch = Some((round, ga, gb, actual, expected));
+            }
+            if round + 1 == rounds {
+                let (winner, loser, winner_hosts, loser_hosts) = if ga > gb {
+                    (ga, gb, 11, 22)
+                } else {
+                    (gb, ga, 22, 11)
+                };
+                let winner_ok = super::state_hosts(engine, winner, winner_hosts);
+                let loser_ok = super::state_hosts(engine, loser, loser_hosts);
+                final_ownership =
+                    Some((winner_ok, loser_ok, hosts(engine), u64::from(winner_hosts)));
+            }
+            checked.wait();
+            drop(writer);
+        }
+    });
+
+    assert_eq!(
+        mismatch, None,
+        "hashing cell and gateway-count writer generation must belong to the same link"
+    );
+    let (winner_ok, loser_ok, stated_hosts, expected_hosts) =
+        final_ownership.expect("final round checked ownership");
+    assert!(winner_ok, "the active writer generation must be accepted");
+    assert!(
+        !loser_ok,
+        "the superseded writer generation must be rejected"
+    );
+    assert_eq!(stated_hosts, expected_hosts);
 }
