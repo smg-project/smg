@@ -60,8 +60,10 @@ pub trait PushedLoadSink: Send + Sync {
     /// attestations when the load stream connects; one that drops them does nothing.
     fn stream_connected(&self, worker: &Arc<dyn Worker>);
 
-    /// The worker's pushed-load stream was intentionally retired while the worker stays
-    /// registered; a sink that forwards records to a monitor withdraws its pushed loads here.
+    /// A reconcile found that the registered worker needs no stream, whether it had one or not; a
+    /// sink that forwards records to a monitor withdraws its pushed loads here. Runs under the
+    /// collector's slot lock, which every worker's stream shares, so it must not block or call the
+    /// collector.
     fn stream_retired(&self, _worker: &Arc<dyn Worker>) {}
 }
 

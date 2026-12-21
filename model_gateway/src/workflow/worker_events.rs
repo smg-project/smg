@@ -117,18 +117,12 @@ fn spawn_kv_stream_reconciler(app_context: &Arc<AppContext>, monitor: Arc<KvEven
                 {
                     reconcile_kv_stream(&context, &worker).await;
                 }
-                Some(WorkerEvent::Replaced {
-                    worker_id,
-                    old,
-                    new,
-                }) => {
+                Some(WorkerEvent::Replaced { old, new, .. }) => {
                     if old.url() != new.url() {
                         let url = old.url().to_owned();
                         leave_kv_stream(&monitor, url, Some(old), &mut removals);
                     }
-                    if registered_by_no_workflow(&context, &worker_id) {
-                        reconcile_kv_stream(&context, &new).await;
-                    }
+                    reconcile_kv_stream(&context, &new).await;
                 }
                 Some(WorkerEvent::Removed { worker, .. }) => {
                     let url = worker.url().to_owned();

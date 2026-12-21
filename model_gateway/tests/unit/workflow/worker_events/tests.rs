@@ -26,6 +26,7 @@ use smg_worker::{
 };
 use tokio::task::JoinHandle;
 use tonic::{transport::Server, Request, Response, Status};
+use tracing_test::traced_test;
 
 use super::spawn_worker_event_reactions;
 use crate::{
@@ -674,9 +675,83 @@ async fn local_registration_skips_reconciler_until_policy_step_applies_hint() {
 }
 
 #[tokio::test]
+#[traced_test]
 async fn reap_removal_logs_panic_without_unwinding_reconciler() {
     let mut set = tokio::task::JoinSet::new();
     set.spawn(async { panic!("boom") });
     let ended = set.join_next().await.expect("task joins");
     super::reap_removal(ended);
+    assert!(logs_contain("KV stream removal task failed"));
+}
+
+#[tokio::test]
+async fn local_replacement_reconciles_after_timed_out_policy_step() {
+    let (addr, seen, server) =
+        serve_scheduler_script(vec![vec![Ok(load_batch(3))], vec![Ok(load_batch(13))]]).await;
+    let app = standalone_app(
+        PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096),
+        false,
+        true,
+    )
+    .await;
+    spawn_and_await_reconciler_ready(&app).await;
+
+    let worker_url = format!("grpc://{addr}");
+    let mut loads = app
+        .worker_monitor
+        .as_ref()
+        .expect("worker monitor")
+        .subscribe();
+
+    let worker_id = WorkerId::from_string("peer-claimed-local".to_owned());
+    app.worker_registry
+        .on_remote_worker_state(&remote_grpc_state(worker_id.as_str(), addr, 1));
+    wait_until("initial mesh worker opens events stream", || {
+        !seen.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        loads.wait_for(|snap| {
+            snap.get(&worker_url)
+                .is_some_and(|r| r.loads[0].num_running_reqs == 3)
+        }),
+    )
+    .await
+    .expect("initial pushed load arrives")
+    .expect("watch stays open");
+    let expected_revision = app
+        .worker_registry
+        .get(&worker_id)
+        .expect("mesh worker present")
+        .revision();
+
+    let replacement = local_grpc_worker(addr);
+    assert!(app.worker_registry.replace_claiming_local(
+        &worker_id,
+        Arc::clone(&replacement),
+        expected_revision,
+    ));
+
+    wait_until(
+        "reconciler restarts local replacement stream without UpdatePoliciesForWorkerStep",
+        || seen.lock().unwrap().len() >= 2,
+    )
+    .await;
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1].loads_only, "{requests:?}");
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        loads.wait_for(|snap| {
+            snap.get(&worker_url)
+                .is_some_and(|r| r.loads[0].num_running_reqs == 13)
+        }),
+    )
+    .await
+    .expect("replacement stream delivers loads for the new worker object")
+    .expect("watch stays open");
+
+    app.kv_event_monitor.as_ref().unwrap().stop().await;
+    server.abort();
 }

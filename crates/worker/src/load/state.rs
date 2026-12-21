@@ -904,7 +904,11 @@ impl<G: Generation> LoadState<G> {
         let publication = next_publication();
         let mut skipped = 0;
         for (worker, outcome) in outcomes {
-            if !self.is_current_incarnation(&worker) {
+            if !self.is_current_incarnation(&worker)
+                && !(matches!(outcome, LoadOutcome::Empty)
+                    && self.registry.is_current_handle(&worker)
+                    && snapshot.sample_for(&worker).is_some())
+            {
                 continue;
             }
             let url = worker.url();

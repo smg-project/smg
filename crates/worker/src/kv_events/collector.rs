@@ -364,7 +364,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// Reconciles `worker`'s stream against `desired(worker)`, restarting or ending an active
     /// stream when its kind changes. `desired` runs under the slot lock on each turn and must not
     /// wait or call the collector. Unlike [`Self::on_worker_added`], an unsupported kind counts
-    /// as `None` and retires any active stream, clearing the push marker and notifying the sink.
+    /// as `None`; whenever desired is `None`, any active stream ends, the push marker and engine
+    /// stall evidence clear, and `stream_retired` runs whether or not a stream was active.
     pub async fn reconcile_worker(
         &self,
         worker: &Arc<dyn Worker>,
@@ -3497,5 +3498,76 @@ mod tests {
                 collector.stop().await;
             });
         });
+    }
+
+    #[tokio::test]
+    async fn reconcile_worker_retirement_clears_engine_stall_so_drained_worker_readmits() {
+        use std::time::Instant;
+
+        use crate::{
+            common_proto::EngineLoad, health::liveness, load::monitor::WorkerMonitor,
+            runtime::StallReason, test_support::LoadReaders, worker::WorkerStatus,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::new(RecordingHost::default()));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:46");
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &stalled_load, Instant::now());
+        let runtime = worker.runtime_state().expect("runtime");
+        assert!(runtime.engine_stalled());
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(
+            !runtime.engine_stalled(),
+            "retiring the stream must clear engine-stall evidence"
+        );
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "drained worker must readmit after load-stream retirement"
+        );
+
+        let successor = unconnected_grpc_worker_at("grpc://127.0.0.1:46");
+        successor.set_status(WorkerStatus::Ready);
+        registry.register_or_replace(Arc::clone(&successor));
+        monitor.apply_pushed_load(&successor, 0, &stalled_load, Instant::now());
+        let successor_rt = successor.runtime_state().expect("successor runtime");
+        assert!(successor_rt.engine_stalled());
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(
+            successor_rt.engine_stalled(),
+            "stale retire for replaced worker must not clear successor engine stall"
+        );
+        collector.stop().await;
     }
 }

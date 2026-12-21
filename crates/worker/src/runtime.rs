@@ -1330,6 +1330,7 @@ impl WorkerRuntime {
     /// record ([`Self::note_load_record`]).
     pub(crate) fn forget_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
+        self.engine_stalled.store(false, Ordering::Relaxed);
     }
 
     pub fn pushes_load_records(&self) -> bool {
