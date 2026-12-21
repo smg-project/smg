@@ -1,9 +1,13 @@
 use super::*;
 
-const BY_SESSION: &str = r#"{"sticky_header":"x-session-id"}"#;
+const BY_SESSION: &str = "{}";
 
 fn spec_with_spare(name: &str, rule: &str) -> PolicySpec {
     let mut spec = spec_with_binding(r#"{"profile":"p"}"#);
+    spec.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-session-id".into()),
+        ..KeySourceSpec::default()
+    }]));
     let rule = serde_json::from_str(rule).expect("a well-formed rule");
     spec.sessions.insert(name.to_owned(), rule);
     spec
@@ -45,28 +49,12 @@ fn a_rules_name_is_written_as_a_signals() {
 
 #[test]
 fn a_rule_no_binding_names_is_checked_for_its_shape_and_pins_nothing() {
-    let unswept = spec_with_spare("spare", r#"{"sticky_header":"x-session-id","ttl_s":0}"#);
+    let unswept = spec_with_spare("spare", r#"{"ttl_s":0}"#);
     assert_eq!(bad_field(&unswept), "sessions.spare.ttl_s");
-    let unread = spec_with_spare("spare", r#"{"sticky_header":"x-other"}"#);
-    assert_eq!(
-        unread.validate().err(),
-        Some(SpecError::HeaderNotAllowed {
-            path: "sessions.spare.sticky_header".into(),
-            name: "x-other".into()
-        })
-    );
 
     for (rule, field) in [
-        (
-            r#"{"sticky_header":"x-session-id","sweep_s":4294967295}"#,
-            "sweep_s",
-        ),
-        (
-            r#"{"sticky_header":"x-session-id","sides":["encode"]}"#,
-            "sides",
-        ),
-        (r#"{"headers":["Bad Header"]}"#, "headers[0]"),
-        (r#"{"headers":["x-session-id"]}"#, "headers"),
+        (r#"{"sweep_s":4294967295}"#, "sweep_s"),
+        (r#"{"sides":["encode"]}"#, "sides"),
     ] {
         let refused = bad_field(&spec_with_spare("spare", rule));
         assert_eq!(refused, format!("sessions.spare.{field}"), "{rule}");
@@ -83,8 +71,8 @@ fn a_rule_no_binding_names_is_checked_for_its_shape_and_pins_nothing() {
 #[test]
 fn two_bindings_follow_the_one_rule_they_name() {
     let both = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"]},"profiles":{"p":{"pick":"best"}},
-            "sessions":{"sticky":{"sticky_header":"x-session-id","ttl_s":600}},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"],"routing_key":{"sources":[{"header":"x-session-id"}]}},"profiles":{"p":{"pick":"best"}},
+            "sessions":{"sticky":{"ttl_s":600}},
             "bindings":[{"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                         {"match":{"model":"*"},"profile":"p","sessions":"sticky"}]}"#,
     );
@@ -98,11 +86,11 @@ fn two_bindings_follow_the_one_rule_they_name() {
 fn a_rule_written_inside_a_binding_is_refused_by_the_reader() {
     let wrong = "invalid type: map, expected a string";
     let json = parse_error(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},"bindings":[{"profile":"p","sessions":{"sticky_header":"x-session-id"}}]}"#,
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},"bindings":[{"profile":"p","sessions":{"ttl_s":600}}]}"#,
     );
     assert!(json.contains(wrong), "{json}");
     let yaml = serde_yaml::from_str::<PolicySpec>(
-        "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: best}\nbindings:\n  - profile: p\n    sessions: {sticky_header: x-session-id}\n",
+        "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: best}\nbindings:\n  - profile: p\n    sessions: {ttl_s: 600}\n",
     );
     let yaml = yaml.expect_err("a rule inside a binding").to_string();
     assert!(yaml.contains(wrong), "{yaml}");
@@ -131,4 +119,58 @@ fn a_digest_moves_with_a_rule_and_with_each_field_of_it() {
     let mut longer = spare.clone();
     longer.sessions.get_mut("spare").expect("the rule").ttl_s += 1;
     assert_ne!(longer.digest(), spare.digest());
+}
+
+#[test]
+fn sessions_spec_rejects_retired_sticky_header_and_headers_keys() {
+    for (key, value) in [
+        ("sticky_header", r#""x-session-id""#),
+        ("headers", r#"["x-session-id"]"#),
+    ] {
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"sessions":{{"sticky":{{"{key}":{value}}}}}}}"#
+        );
+        let refused = parse_error(&json);
+        assert!(
+            refused.contains(&format!("unknown field `{key}`")),
+            "{key}: {refused}"
+        );
+    }
+}
+
+#[test]
+fn a_binding_with_sessions_requires_view_routing_key() {
+    let mut spec = doc(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"ttl_s":600}},"bindings":[{"profile":"p","sessions":"sticky"}]}"#,
+    );
+    assert_eq!(
+        spec.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].sessions".into(),
+            value: r#""sticky""#.into(),
+            reason: "left out while the spec names no view.routing_key",
+        })
+    );
+    spec.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-session-id".into()),
+        ..KeySourceSpec::default()
+    }]));
+    assert!(spec.validate().is_ok());
+}
+
+#[test]
+fn the_manual_preset_places_its_key_in_view_routing_key() {
+    let manual = PolicySpec::preset("manual").expect("a built-in preset");
+    let routing_key = manual
+        .view
+        .routing_key
+        .as_ref()
+        .expect("manual preset defines view.routing_key");
+    assert_eq!(
+        routing_key.sources,
+        vec![KeySourceSpec {
+            header: Some(MANUAL_SESSION_HEADER.into()),
+            ..KeySourceSpec::default()
+        }]
+    );
 }

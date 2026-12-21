@@ -937,10 +937,11 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
 async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("policy.yaml");
-    let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\n\
+    let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\n  \
+        routing_key:\n    sources:\n      - header: x-session-id\n\
         profiles:\n  q:\n    pick: random\nbindings:\n  \
         - plan: pd-pair\n    profile:\n      prefill: q\n      decode: q\n";
-    let rule = "sessions:\n  sticky:\n    sticky_header: x-session-id\n    inflight_cap: 65535\n";
+    let rule = "sessions:\n  sticky:\n    inflight_cap: 65535\n";
     let untold = format!("{rule}    rule_placed: untold\n");
     let start = |document: String| {
         std::fs::write(&path, document).expect("the file");
@@ -1206,8 +1207,8 @@ fn the_listener_help_distinguishes_plaintext_replication_from_mutual_tls() {
     );
     assert!(listen.contains("--replication-client-ca"), "{listen}");
     let identity = help("identity_as_told");
-    assert!(identity.contains("Replicate"), "{identity}");
     assert!(identity.contains("client certificate"), "{identity}");
+    assert!(identity.contains("client CA"), "{identity}");
     let ca = help("replication_client_ca");
     assert!(
         ca.contains("--tls-cert") && ca.contains("--tls-key"),
@@ -1465,7 +1466,7 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let started = start(SpecSource::Store(store)).await;
     assert!(started.is_ok(), "the store: {:?}", started.err());
     let file = dir.path().join("spec.yaml");
-    let rule = "sessions:\n  sticky:\n    sticky_header: x-session-id\n    inflight_cap: 65535\n";
+    let rule = "sessions:\n  sticky:\n    inflight_cap: 65535\n";
     let (tenant, band) = (
         "      tenant: acme\n",
         "      priority:\n        min: 100\n",
@@ -1482,7 +1483,7 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         format!("{keyed}{named}{estimated}"),
         paired,
         format!("{keyed}{long}    {pair}  - {pair}{named}"),
-        format!("{head}{long}    {pair}    sessions: sticky\n  - {pair}{rule}"),
+        format!("{keyed}{long}    {pair}    sessions: sticky\n  - {pair}{rule}"),
         format!("{head}{long}{tenant}    {pair}  - {pair}"),
         format!("{head}{long}{band}    {pair}  - {pair}"),
         format!("{head}{long}    {pair}{canary}  - {pair}"),

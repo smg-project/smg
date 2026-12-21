@@ -76,7 +76,9 @@ fn glm53_level(effort: &str) -> Option<&'static str> {
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     let flash = is_glm53_flash(&req.model);
-    if flash || is_series(&req.model, &DEFAULTS_MARKERS) {
+    if (req.temperature.is_none() || req.top_p.is_none())
+        && (flash || is_series(&req.model, &DEFAULTS_MARKERS))
+    {
         req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
         req.top_p.get_or_insert(DEFAULT_TOP_P);
     }
@@ -91,7 +93,9 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
             req.top_k = Some(1);
         }
     }
-    if is_glm53(&req.model) {
+    if (req.reasoning_effort.is_some() || req.thinking.as_ref().is_some_and(|t| t.effort.is_some()))
+        && (flash || is_glm53(&req.model))
+    {
         for effort in super::effort_fields(req) {
             if let Some(level) = glm53_level(effort) {
                 *effort = level.into();
@@ -104,7 +108,9 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
             .entry(CLEAR_THINKING.to_string())
             .or_insert(Value::Bool(clear));
     }
-    req.other.remove(TOOL_STREAM);
+    if !req.other.is_empty() {
+        req.other.remove(TOOL_STREAM);
+    }
 }
 
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {

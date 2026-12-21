@@ -400,6 +400,44 @@ fn a_pick_that_is_filed_no_lease_ends_its_booking() {
 }
 
 #[test]
+fn a_waiting_ticket_has_its_turn_when_a_single_filing_rolls_back_on_term_ahead() {
+    let bed = holding();
+    let (store, objects) = (&bed.0, &bed.1);
+    let _first = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("first pick");
+    let request = Checked::new(frame_of(2, None)).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let (refused, ticket) = store.deciding(|world| {
+        let (decision, booked) = decide(store, world, objects, &taken, &mut frames, &loads, &own)
+            .expect("the engine decides");
+        assert!(decision.pick().is_some(), "second request fills the pool");
+        let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+        assert!(
+            put_out::turned(store, GATEWAY).is_empty(),
+            "ticket waits while request 2 holds the booking"
+        );
+        let refused = issue(store, world, objects, &taken, 9, &decision, booked);
+        (refused, ticket)
+    });
+    assert!(
+        matches!(refused, Err(LeaseRefused::TermAhead { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(booked_on(store), (vec![1.0], 1));
+    assert_eq!(
+        put_out::turned(store, GATEWAY),
+        [ticket],
+        "waiting ticket receives its turn when TermAhead rolls back the single booking"
+    );
+    let placed = asked(&bed, (3, GATEWAY), Some(ticket), false);
+    assert!(placed.pick().is_some(), "its turn came: {placed:?}");
+}
+
+#[test]
 fn a_seed_that_reads_as_a_leases_number_keeps_its_own_booking() {
     let first = filed(&holding(), 1, 1).expect("the store files the lease");
     let number = first.expect("a pick").id.0;
@@ -623,4 +661,45 @@ fn controller_for_ticket_keeps_aged_reserved_headroom_after_close_admission() {
         turned.pick().is_some(),
         "already-granted aged turn must pick reserved headroom after close_admission: {turned:?}"
     );
+}
+
+#[test]
+fn a_controller_single_dispatch_converts_its_booking_in_place_without_closing_the_worker() {
+    let mut document = PolicySpec::preset("round_robin").expect("preset of this build");
+    document.generation = 1;
+    let load_limits = serde_json::json!({
+        "single": [{
+            "limit": 3,
+            "reopen_at_percent": 50,
+            "metrics": [{ "name": "sent.requests" }],
+        }]
+    });
+    let spec = holding_with(document, load_limits, StageRegistry::builtin());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(spec).expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed = (store, objects);
+    let hand = open(&bed.0, GATEWAY);
+
+    let first = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("1/3 fits");
+    let second = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("2/3 fits");
+    assert_eq!(booked_on(&bed.0), (vec![2.0], 2));
+
+    let now = Instant::now();
+    lifecycle::dispatched(&bed.0, &hand, &a_dispatched(first.id.0), now).expect("the frame reads");
+    assert_eq!(booked_on(&bed.0), (vec![2.0], 1));
+
+    let third = asked(&bed, (3, GATEWAY), None, false);
+    assert!(
+        third.pick().is_some(),
+        "dispatch converted in place without closing the worker: {third:?}"
+    );
+    lifecycle::released(&bed.0, &hand, &a_released(first.id.0)).expect("the frame reads");
+    lifecycle::released(&bed.0, &hand, &a_released(second.id.0)).expect("the frame reads");
 }

@@ -1,8 +1,14 @@
 use super::*;
 
-struct Reference<'a> {
+pub(super) struct Reference<'a> {
     index: &'a mut ReferenceIndexer,
     worker: u32,
+}
+
+impl<'a> Reference<'a> {
+    pub(super) fn new(index: &'a mut ReferenceIndexer, worker: u32) -> Self {
+        Self { index, worker }
+    }
 }
 
 impl Blocks for Reference<'_> {

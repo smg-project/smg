@@ -12,7 +12,8 @@ fn ruled(word: spec::RulePlaced) -> Engine {
     let mut rule = stock.rule(0).cloned();
     let sessions = rule.as_mut().expect("the stock rule");
     (sessions.assignment, sessions.rule_placed) = (spec::Assignment::Delegate, word);
-    spec.view.headers.push(sessions.sticky_header.clone());
+    spec.view.headers = stock.view.headers;
+    spec.view.routing_key = stock.view.routing_key;
     spec.set_rule(0, rule);
     spec.validate().expect("a rule under the three-sided plan")
 }
