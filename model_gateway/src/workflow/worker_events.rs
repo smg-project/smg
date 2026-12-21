@@ -7,6 +7,7 @@ use std::sync::Arc;
 use smg_worker::{
     identity::basic::Worker,
     registry::{event::WorkerEvent, worker_model_ids, WorkerId, WorkerOrigin},
+    worker::WorkerStatus,
 };
 use tokio::sync::broadcast::error::RecvError;
 
@@ -47,22 +48,25 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 _ if !manages_tokenizers => {}
                 None => {
                     for (worker_id, worker) in context.worker_registry.get_all_with_ids() {
-                        load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                        load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
                     }
-                    // A removal that had no reader left its model's tokenizer.
+                    // A removal that had no reader left its model's tokenizer or failure state.
                     for entry in context.tokenizer_registry.list() {
                         ReleaseTokenizerStep::release_if_unserved(&context, &entry.name);
                     }
+                    for model_id in context.tokenizer_load_failures.failed_models() {
+                        ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
+                    }
                 }
                 Some(WorkerEvent::Registered { worker_id, worker }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &worker).await;
+                    load_tokenizer_of_import(&context, &worker_id, &worker, false).await;
                 }
                 Some(WorkerEvent::Replaced {
                     worker_id,
                     old,
                     new,
                 }) => {
-                    load_tokenizer_of_import(&context, &worker_id, &new).await;
+                    load_tokenizer_of_import(&context, &worker_id, &new, false).await;
                     for model_id in WorkerRegistry::policy_model_ids(&old) {
                         ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
                     }
@@ -72,6 +76,23 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 Some(WorkerEvent::Removed { worker, .. }) => {
                     for model_id in WorkerRegistry::policy_model_ids(&worker) {
                         ReleaseTokenizerStep::release_if_unserved(&context, &model_id);
+                    }
+                }
+                Some(WorkerEvent::StatusChanged {
+                    worker_id,
+                    worker,
+                    new_status: WorkerStatus::Ready,
+                    ..
+                }) => {
+                    if context
+                        .worker_registry
+                        .get(&worker_id)
+                        .is_some_and(|standing| {
+                            Arc::ptr_eq(&standing, &worker)
+                                && standing.status() == WorkerStatus::Ready
+                        })
+                    {
+                        load_tokenizer_of_import(&context, &worker_id, &worker, true).await;
                     }
                 }
                 Some(WorkerEvent::StatusChanged { .. }) => {}
@@ -101,6 +122,7 @@ async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
     worker: &Arc<dyn Worker>,
+    skip_active_or_removed: bool,
 ) {
     if !worker.connection_mode().uses_grpc_pipeline()
         || !registered_by_no_workflow(context, worker_id)
@@ -115,7 +137,12 @@ async fn load_tokenizer_of_import(
     // where the file stands here too; where not, this node's template is first.
     let cards = worker.models();
     for model_id in worker_model_ids(worker) {
-        if context.tokenizer_registry.contains(&model_id) {
+        if context.tokenizer_registry.contains(&model_id)
+            || (skip_active_or_removed
+                && context
+                    .tokenizer_load_failures
+                    .blocks_auto_reload(&model_id))
+        {
             continue;
         }
         let card = cards.iter().find(|c| c.id == model_id);

@@ -22,6 +22,7 @@ use crate::{
     workflow::{
         data::WorkerRemovalWorkflowData,
         steps::local::{create_worker_removal_workflow_data, RemoveFromPolicyRegistryStep},
+        TokenizerLoadFailure,
     },
 };
 
@@ -217,12 +218,23 @@ async fn removing_a_multi_model_worker_releases_every_unserved_model_tokenizer()
             .build(),
     );
     app_context.worker_registry.register(Arc::clone(&endpoint));
-    app_context.worker_registry.register(peer);
     for model in ["a", "b", "c", "d"] {
         worker_tokenizer(&app_context, model, "/tok/shared").await;
     }
 
-    remove(&app_context, endpoint).await;
+    let mut context = remove_from_registries(&app_context, endpoint).await;
+    app_context.worker_registry.register(peer);
+    assert_eq!(
+        app_context
+            .worker_registry
+            .resolve_model_alias("d")
+            .as_deref(),
+        Some("c")
+    );
+    assert!(app_context.worker_registry.contains_model("d"));
+    assert!(!app_context.worker_registry.contains_canonical_model("d"));
+
+    ReleaseTokenizerStep.execute(&mut context).await.unwrap();
     assert!(
         !app_context.tokenizer_registry.contains("a"),
         "primary model is no longer served"
@@ -239,6 +251,57 @@ async fn removing_a_multi_model_worker_releases_every_unserved_model_tokenizer()
         !app_context.tokenizer_registry.contains("d"),
         "secondary model left only as an alias is released"
     );
+}
+
+#[tokio::test]
+async fn removing_last_canonical_worker_clears_terminal_failure_and_keeps_in_flight() {
+    let app_context = app_context();
+    let endpoint: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://e:8000")
+            .models(vec![
+                ModelCard::new("a"),
+                ModelCard::new("b"),
+                ModelCard::new("c"),
+            ])
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let peer: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://p:8000")
+            .model(ModelCard::new("c").with_alias("d"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    app_context.worker_registry.register(Arc::clone(&endpoint));
+    app_context.worker_registry.register(peer);
+    app_context.tokenizer_load_failures.load_started("a");
+    app_context.tokenizer_load_failures.load_started("a");
+    assert!(app_context
+        .tokenizer_load_failures
+        .record("b", TokenizerLoadFailure::Failed("load failed".to_owned())));
+    assert!(app_context
+        .tokenizer_load_failures
+        .record("c", TokenizerLoadFailure::Failed("still served".to_owned())));
+    assert!(app_context
+        .tokenizer_load_failures
+        .record("d", TokenizerLoadFailure::Failed("alias only".to_owned())));
+
+    remove(&app_context, endpoint).await;
+    assert_eq!(app_context.tokenizer_load_failures.get("b"), None);
+    assert!(matches!(
+        app_context.tokenizer_load_failures.get("c"),
+        Some(TokenizerLoadFailure::Failed(_))
+    ));
+    assert!(!app_context.tokenizer_load_failures.load_ended("a"));
+    assert!(app_context.tokenizer_load_failures.load_ended("a"));
+
+    ReleaseTokenizerStep::release_if_unserved(&app_context, "d");
+    ReleaseTokenizerStep::release_if_unserved(&app_context, "c");
+    assert_eq!(app_context.tokenizer_load_failures.get("d"), None);
+    assert!(matches!(
+        app_context.tokenizer_load_failures.get("c"),
+        Some(TokenizerLoadFailure::Failed(_))
+    ));
 }
 
 #[tokio::test]

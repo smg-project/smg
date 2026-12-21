@@ -62,11 +62,15 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
         for worker in workers {
             let cards = worker.models();
             for model_id in worker_model_ids(worker) {
-                let card = cfg_models
+                let tpl = cfg_models
                     .find(&model_id)
-                    .or_else(|| cards.iter().find(|m| m.id == model_id));
-                let tpl = card
                     .and_then(|m| m.chat_template.as_deref())
+                    .or_else(|| {
+                        cards
+                            .iter()
+                            .find(|m| m.id == model_id)
+                            .and_then(|m| m.chat_template.as_deref())
+                    })
                     .or(default_tpl)
                     .map(str::to_owned);
                 submit_tokenizer_job(app_context, job_queue, &model_id, labels, tpl, None).await;

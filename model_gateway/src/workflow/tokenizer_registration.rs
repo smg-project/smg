@@ -170,6 +170,22 @@ impl TokenizerLoadFailures {
             .and_then(|state| state.failure.clone())
     }
 
+    /// Whether an automatic reload must skip `model`: a load is in flight or it was removed.
+    pub(crate) fn blocks_auto_reload(&self, model: &str) -> bool {
+        self.by_model.get(model).is_some_and(|state| {
+            state.in_flight > 0 || matches!(state.failure, Some(TokenizerLoadFailure::Removed))
+        })
+    }
+
+    /// Models holding a terminal failure with no load in flight.
+    pub(crate) fn failed_models(&self) -> Vec<String> {
+        self.by_model
+            .iter()
+            .filter(|entry| entry.value().in_flight == 0 && entry.value().failure.is_some())
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
     fn forget_if_blank(&self, model: &str) {
         self.by_model.remove_if(model, |_, state| {
             state.in_flight == 0 && state.failure.is_none()

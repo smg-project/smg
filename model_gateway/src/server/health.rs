@@ -149,9 +149,9 @@ pub struct ReadinessSnapshot {
     pub workers_ready: bool,
     /// SGLang EPD has a text pair but no complete pipeline.
     pub text_only: bool,
-    /// Tokenizer-autoload gate: every healthy gRPC/ZMQ worker's advertised
-    /// models are registered (`true` when autoload is disabled — the gateway
-    /// does not manage tokenizers at all then).
+    /// Tokenizer-autoload gate: every advertised model of every healthy
+    /// gRPC/ZMQ worker has a registered tokenizer (`true` when autoload is
+    /// disabled — the gateway does not manage tokenizers at all then).
     pub tokenizers_ready: bool,
     /// Number of healthy workers (reported in the ready response body).
     pub healthy_workers: usize,
@@ -440,11 +440,11 @@ impl ProbeState {
         // 503 `tokenizer_not_ready` (503 `tokenizer_load_failed` once a load
         // was skipped or failed for good, or the tokenizer was removed), so
         // `/readiness` must not report ready yet.
-        // Hold readiness until every healthy gRPC and ZMQ worker's tokenizer
-        // is registered — both ride the gRPC pipeline and speak tokens on the
-        // wire. HTTP/proxy workers never autoload a local tokenizer and are
-        // exempt; when autoload is disabled the gateway does not manage
-        // tokenizers at all.
+        // Hold readiness until every advertised model of every healthy gRPC
+        // and ZMQ worker has a registered tokenizer — both ride the gRPC
+        // pipeline and speak tokens on the wire. HTTP/proxy workers never
+        // autoload a local tokenizer and are exempt; when autoload is disabled
+        // the gateway does not manage tokenizers at all.
         let tokenizers_ready = router_config.disable_tokenizer_autoload
             || healthy_workers
                 .iter()
