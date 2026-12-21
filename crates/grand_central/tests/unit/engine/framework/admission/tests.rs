@@ -3167,3 +3167,74 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
         restates
     );
 }
+
+#[test]
+fn repeated_staffing_of_same_list_and_keys_deduplicates_standing_lists() {
+    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)], 2);
+    let now = Instant::now();
+    let list_len = |pool: usize| room.admitted.kept.lock().known[0].lists[pool].len();
+
+    for _ in 0..5 {
+        room.admitted.staffed(
+            &room.load_limits,
+            0,
+            (&room.workers, &room.ids, None),
+            None,
+            &room.clock,
+            now,
+        );
+    }
+    assert_eq!(
+        list_len(0),
+        1,
+        "repeated staffing of a shared live pool Arc must not accumulate duplicate lists"
+    );
+
+    for _ in 0..3 {
+        room.admitted.staffed(
+            &room.load_limits,
+            0,
+            (&room.workers, &room.ids, Some(&[0])),
+            None,
+            &room.clock,
+            now,
+        );
+    }
+    assert_eq!(
+        list_len(0),
+        2,
+        "distinct cuts on the same list stay distinct without duplicating"
+    );
+
+    for _ in 0..3 {
+        room.admitted.staffed(
+            &room.load_limits,
+            0,
+            (&room.workers, &room.ids, Some(&[])),
+            None,
+            &room.clock,
+            now,
+        );
+    }
+    assert_eq!(
+        list_len(0),
+        2,
+        "empty cut over an already listed pool Arc must not add a redundant entry"
+    );
+
+    for _ in 0..3 {
+        room.admitted.staffed(
+            &room.load_limits,
+            1,
+            (&room.workers, &room.ids, Some(&[])),
+            None,
+            &room.clock,
+            now,
+        );
+    }
+    assert_eq!(
+        list_len(1),
+        1,
+        "empty cuts on an unlisted pool still record one entry"
+    );
+}

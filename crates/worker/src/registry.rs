@@ -314,6 +314,7 @@ struct FleetUpdate {
     batch: Option<ThreadId>,
     changed: bool,
     cards_changed: bool,
+    index_skewed: bool,
     cards_in_flight: usize,
     shown: FxHashSet<String>,
     events: Vec<MonitorEvent>,
@@ -1714,6 +1715,7 @@ impl<G: Generation> WorkerRegistry<G> {
         };
         let (left, mut update) =
             self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
+        let was_skewed = std::mem::replace(&mut update.index_skewed, true);
         self.note_entering(&mut update, new_worker.as_ref(), left.is_some());
 
         Metrics::worker_replaced(old_worker.url(), Arc::downgrade(&old_worker));
@@ -1763,6 +1765,7 @@ impl<G: Generation> WorkerRegistry<G> {
         for (alias, canonical_id) in added_claims {
             self.activate_model_alias(&mut update, &alias, &canonical_id, true);
         }
+        update.index_skewed = was_skewed;
         self.membership_changed(update, left.is_some());
 
         self.warn_on_sampling_defaults_divergence_for_worker(&new_worker);
@@ -2121,6 +2124,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 if self.1 {
                     let mut update = self.0.global_routing_update.lock();
                     update.cards_in_flight = update.cards_in_flight.saturating_sub(1);
+                    update.index_skewed = true;
                 }
             }
         }
@@ -2302,6 +2306,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             });
         if let Some(worker) = removed {
+            let was_skewed = std::mem::replace(&mut update.index_skewed, true);
             #[cfg(test)]
             self.pause_at_hook(|h| &mut h.after_worker_leave);
             // Retire the URL's series while the URL still maps to this id, so a same-URL
@@ -2329,6 +2334,7 @@ impl<G: Generation> WorkerRegistry<G> {
             for (alias, canonical_id) in update.alias_claims.remove_worker(worker_id) {
                 self.reconcile_alias_after_release(&mut update, &alias, &canonical_id);
             }
+            update.index_skewed = was_skewed;
             self.membership_changed(update, false);
             if let Some(mut type_workers) = self.type_workers.get_mut(worker.worker_type()) {
                 type_workers.remove(worker_id);
@@ -2530,6 +2536,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Record origin before the worker becomes visible: a visible worker with no origin would be
         // treated as mesh-imported.
+        let was_skewed = std::mem::replace(&mut update.index_skewed, true);
         self.worker_origins.insert(worker_id.clone(), origin);
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         self.note_entering(&mut update, worker.as_ref(), left.is_some());
@@ -2556,6 +2563,7 @@ impl<G: Generation> WorkerRegistry<G> {
         for (alias, canonical_id) in added_claims {
             self.activate_model_alias(&mut update, &alias, &canonical_id, true);
         }
+        update.index_skewed = was_skewed;
         self.membership_changed(update, left.is_some());
         self.warn_on_sampling_defaults_divergence_for_worker(&worker);
 
@@ -2770,7 +2778,11 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn sole_model_generation(&self, update: &FleetUpdate, member_count: usize) -> Option<Arc<G>> {
-        if update.cards_in_flight > 0 || member_count == 0 || update.shown.len() != 1 {
+        if update.index_skewed
+            || update.cards_in_flight > 0
+            || member_count == 0
+            || update.shown.len() != 1
+        {
             return None;
         }
         let model_id = update.shown.iter().next()?;
@@ -2782,6 +2794,15 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
+        if update.index_skewed
+            && update.cards_in_flight == 0
+            && self.workers.is_empty()
+            && self.model_index.is_empty()
+        {
+            update.index_skewed = false;
+        }
+        // `shown` is not recomputed here: it may keep a model no worker shows any more but never
+        // misses one, since every join adds to it and a card write sets `cards_changed`.
         let sole = if update.cards_changed {
             None
         } else {
@@ -2798,7 +2819,7 @@ impl<G: Generation> WorkerRegistry<G> {
             let members = Arc::clone(sole.members());
             (Some(sole), members)
         } else {
-            let members: Arc<[Arc<dyn Worker>]> = if update.changed {
+            let members: Arc<[Arc<dyn Worker>]> = if update.changed || update.index_skewed {
                 self.workers
                     .iter()
                     .map(|entry| Arc::clone(entry.value()))

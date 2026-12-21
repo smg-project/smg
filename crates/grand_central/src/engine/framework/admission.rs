@@ -2598,7 +2598,10 @@ impl Admitted {
         self.list(keys.iter().map(|(_, (id, _))| *id));
         let listed = Arc::downgrade(workers);
         let standing = &mut known.lists[pool];
-        if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
+        if !standing
+            .iter()
+            .any(|(list, kept)| list.ptr_eq(&listed) && (keys.is_empty() || **kept == *keys))
+        {
             standing.push((listed, keys));
         }
         self.restated(&mut kept, Update::Join(loads), Some(deferred), clock, now)

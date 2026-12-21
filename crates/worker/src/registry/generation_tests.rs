@@ -2185,30 +2185,161 @@ fn single_model_fleet_shares_routing_snapshot_across_lifecycle() {
     ));
     assert_eq!(rt1.live_routing_summary_count(), 1);
 
-    // Concurrent publish_again during refresh_models pause must not reuse stale model generation.
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m"), ModelCard::new("extra")]));
+    assert!(registry.global_generation().several_models());
+
+    // Pause the shrink after set_models so model_index["m"] still holds stale several_models=true.
+    let before_shrink = registry.global_generation();
     let (reached, at_pause) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
     registry.transition_test_hooks.lock().after_card_write = Some((reached, paused));
     thread::scope(|scope| {
-        let refresh = scope.spawn(|| {
-            registry.refresh_models(&w1, vec![ModelCard::new("m"), ModelCard::new("extra")])
-        });
+        let refresh = scope.spawn(|| registry.refresh_models(&w1, vec![ModelCard::new("m")]));
         at_pause
             .recv_timeout(Duration::from_secs(10))
             .expect("refresh paused");
         registry.publish_again();
         let mid = registry.global_generation();
-        assert!(mid.several_models());
-        assert_eq!(registry.model_count(), 2);
+        assert_eq!(registry.model_count(), 1);
+        assert!(
+            !mid.several_models(),
+            "publish_again during paused shrink must not reuse stale multi-model generation"
+        );
         resume.send(()).expect("resume refresh");
         assert!(refresh.join().expect("refresh join"));
     });
-    assert!(registry.global_generation().several_models());
-
-    // Shrinking cards back to one model without a membership change keeps fleet member slice Arc.
-    let before_shrink = registry.global_generation();
-    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m")]));
     let after_shrink = registry.global_generation();
     assert!(Arc::ptr_eq(before_shrink.members(), after_shrink.members()));
     assert!(!after_shrink.several_models());
+    assert!(Arc::ptr_eq(
+        &registry.model_generation("m").expect("model shrunk"),
+        &after_shrink
+    ));
+}
+
+#[test]
+fn multi_card_join_prevents_single_model_fleet_sharing() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let w1 = ready_worker("http://mc-1:8000", "m");
+    registry.register(w1).expect("register w1");
+    assert!(Arc::ptr_eq(
+        &registry.model_generation("m").expect("model m"),
+        &registry.global_generation()
+    ));
+    assert_eq!(registry.model_count(), 1);
+    assert!(!registry.global_generation().several_models());
+
+    let w2: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://mc-2:8000")
+            .models(vec![ModelCard::new("m"), ModelCard::new("n")])
+            .build(),
+    );
+    w2.set_status(WorkerStatus::Ready);
+    let id2 = registry.register(w2).expect("register w2");
+
+    let fleet = registry.global_generation();
+    let model_m = registry.model_generation("m").expect("model m");
+    assert!(fleet.several_models());
+    assert_eq!(registry.model_count(), 2);
+    assert!(
+        !Arc::ptr_eq(&model_m, &fleet),
+        "fleet with [m] + [m, n] must not share the m model generation"
+    );
+
+    registry.remove(&id2).expect("remove w2");
+    assert!(!registry.global_generation().several_models());
+    assert_eq!(registry.model_count(), 1);
+    assert!(Arc::ptr_eq(
+        &registry.model_generation("m").expect("model m back"),
+        &registry.global_generation()
+    ));
+}
+
+#[test]
+fn interrupted_index_mutation_disables_single_model_fleet_reuse_until_reconciled() {
+    thread_local! {
+        static PANIC_ONCE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[derive(Debug)]
+    struct FaultyRouting(RoutingSnapshot);
+
+    impl Generation for FaultyRouting {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            assert!(
+                !PANIC_ONCE.replace(false),
+                "injected generation build failure"
+            );
+            Self(RoutingSnapshot::of(members))
+        }
+
+        fn of_single_model_fleet(
+            sole: &Arc<Self>,
+            _aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+        ) -> Option<Arc<Self>> {
+            Some(Arc::clone(sole))
+        }
+
+        fn again(&self) -> Self {
+            Self(self.0.again())
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            self.0.members()
+        }
+    }
+
+    let registry = WorkerRegistry::<FaultyRouting>::new();
+    let w1 = ready_worker("http://unwind-1:8000", "m");
+    let id1 = registry.register(Arc::clone(&w1)).expect("register w1");
+
+    // Unwinding G::of during same-model replace leaves w1 in model_index while workers holds w1_new.
+    let w1_new = ready_worker("http://unwind-1:8000", "m");
+    PANIC_ONCE.set(true);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.replace(&id1, Arc::clone(&w1_new))
+    }));
+    assert!(res.is_err(), "injected panic must unwind replace");
+
+    let w2 = ready_worker("http://unwind-2:8000", "m");
+    let id2 = registry.register(Arc::clone(&w2)).expect("register w2");
+    let fleet = registry.global_generation();
+    assert_eq!(fleet.members().len(), 2);
+    assert!(
+        fleet.members().iter().any(|w| Arc::ptr_eq(w, &w1_new)),
+        "fleet must publish the replacement handle, not the stale model_index entry"
+    );
+    assert!(
+        !fleet.members().iter().any(|w| Arc::ptr_eq(w, &w1)),
+        "fleet must not publish the retired handle"
+    );
+
+    // Reconcile the index by succeeding a replacement and emptying the registry.
+    let w1_clean = ready_worker("http://unwind-1:8000", "m");
+    assert!(registry.replace(&id1, w1_clean));
+    registry.remove(&id1).expect("remove id1");
+    registry.remove(&id2).expect("remove id2");
+
+    let w3 = ready_worker("http://unwind-3:8000", "m");
+    registry.register(Arc::clone(&w3)).expect("register w3");
+    assert!(
+        Arc::ptr_eq(
+            &registry.model_generation("m").expect("model m after empty"),
+            &registry.global_generation()
+        ),
+        "single-model sharing resumes once workers and model_index are both empty"
+    );
+
+    // Unwinding G::of during refresh_models shrink leaves stale several_models in model_index.
+    assert!(registry.refresh_models(&w3, vec![ModelCard::new("m"), ModelCard::new("extra")]));
+    PANIC_ONCE.set(true);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.refresh_models(&w3, vec![ModelCard::new("m")])
+    }));
+    assert!(res.is_err(), "injected panic must unwind refresh_models");
+    registry.publish_again();
+    assert!(
+        !registry.global_generation().0.several_models(),
+        "fleet must not share stale model_index generation after unwound refresh_models"
+    );
 }

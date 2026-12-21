@@ -436,6 +436,20 @@ fn measure_by_worker_type_for_valgrind() {
     );
 }
 
+#[inline(never)]
+fn run_single_model_write_rounds(
+    registry: &WorkerRegistry<RoutingSnapshot>,
+    measured: &mut Vec<Arc<dyn Worker>>,
+    retired: &mut Vec<Arc<dyn Worker>>,
+) -> Result<(), &'static str> {
+    for worker in measured.drain(..) {
+        let id = registry.register(worker).ok_or("join")?;
+        let _ = black_box(registry.global_generation());
+        retired.push(registry.remove(&id).ok_or("leave")?);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "valgrind instruction-count driver"]
 fn measure_single_model_membership_write_for_valgrind() {
@@ -450,20 +464,25 @@ fn measure_single_model_membership_write_for_valgrind() {
         );
         registry.register(w).expect("register standing worker");
     }
-    let churn = build_worker("grpc://10.0.0.3:40000", vec![ModelCard::new("m")]);
+    let warm: Vec<_> = (0..4)
+        .map(|_| build_worker("grpc://10.0.0.3:40000", vec![ModelCard::new("m")]))
+        .collect();
+    let mut measured: Vec<_> = (0..rounds)
+        .map(|_| build_worker("grpc://10.0.0.3:40000", vec![ModelCard::new("m")]))
+        .collect();
 
-    for _ in 0..4 {
-        let id = registry.register(Arc::clone(&churn)).expect("warm join");
+    for worker in warm {
+        let id = registry.register(worker).expect("warm join");
         registry.remove(&id).expect("warm leave");
     }
 
+    let mut retired = Vec::with_capacity(rounds);
     let before_calls = CALLS.with(Cell::get);
-    for _ in 0..rounds {
-        let id = registry.register(Arc::clone(&churn)).expect("join");
-        let _ = black_box(registry.global_generation());
-        registry.remove(&id).expect("leave");
-    }
+    run_single_model_write_rounds(&registry, &mut measured, &mut retired)
+        .expect("measured membership write rounds");
     let total_calls = CALLS.with(Cell::get) - before_calls;
+    drop(black_box(measured));
+    drop(black_box(retired));
 
     eprintln!(
         "valgrind_single_model_write workers={size} rounds={rounds} allocs_per_pair={:.2}",
