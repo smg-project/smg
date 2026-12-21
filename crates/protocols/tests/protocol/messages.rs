@@ -869,11 +869,58 @@ fn messages_direct_serialize_preserves_non_json_option_and_enum_data_model() {
         serde_json::to_string(&full_usage).unwrap()
     );
 
-    // 2. Sparse Usage (mask 0) emits SkipField for omitted Option fields.
-    let mut rec_sparse = Rec(Vec::new());
-    Usage::from_counts(1, 2).serialize(&mut rec_sparse).unwrap();
-    assert!(rec_sparse.0.contains(&Tok::SkipField("server_tool_use")));
-    assert!(rec_sparse
+    // 2. All-None Usage (mask 0) emits five Tok::None markers plus two SkipField markers;
+    //    Usage::from_counts (mask 55) emits five Some markers plus the same two SkipField markers.
+    let all_none_usage = Usage {
+        input_tokens: 1,
+        output_tokens: 2,
+        cache_creation_input_tokens: None,
+        cache_read_input_tokens: None,
+        cache_creation: None,
+        server_tool_use: None,
+        service_tier: None,
+        inference_geo: None,
+        output_tokens_details: None,
+    };
+    let mut rec_none = Rec(Vec::new());
+    all_none_usage.serialize(&mut rec_none).unwrap();
+    for field in [
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation",
+        "service_tier",
+        "inference_geo",
+    ] {
+        assert!(
+            rec_none
+                .0
+                .windows(2)
+                .any(|w| w == [Tok::Field(field), Tok::None]),
+            "expected None marker for {field}"
+        );
+    }
+    assert_eq!(rec_none.0.iter().filter(|t| **t == Tok::None).count(), 5);
+    assert!(rec_none.0.contains(&Tok::SkipField("server_tool_use")));
+    assert!(rec_none
+        .0
+        .contains(&Tok::SkipField("output_tokens_details")));
+
+    let mut rec_from_counts = Rec(Vec::new());
+    Usage::from_counts(1, 2)
+        .serialize(&mut rec_from_counts)
+        .unwrap();
+    assert_eq!(
+        rec_from_counts
+            .0
+            .iter()
+            .filter(|t| **t == Tok::Some)
+            .count(),
+        5
+    );
+    assert!(rec_from_counts
+        .0
+        .contains(&Tok::SkipField("server_tool_use")));
+    assert!(rec_from_counts
         .0
         .contains(&Tok::SkipField("output_tokens_details")));
 
