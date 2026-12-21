@@ -2149,6 +2149,13 @@ mod tests {
         g3.update(|g| g.released = true);
         assert!(g3.wait_start().is_ok());
         assert!(g3.failure().is_none());
+
+        let g4 = RaceGate::new(2, GATE_TIMEOUT, "g4");
+        let released = g4.run(|idx, gate| {
+            gate.wait_start().unwrap();
+            idx
+        });
+        assert_eq!(released, vec![0, 1]);
     }
 
     #[test]
