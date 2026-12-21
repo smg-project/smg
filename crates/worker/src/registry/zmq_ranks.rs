@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use super::{Generation, WorkerId, WorkerOrigin, WorkerRegistry};
+use super::{FleetUpdate, Generation, WorkerId, WorkerOrigin, WorkerRegistry};
 use crate::{
     identity::{
         basic::{BasicWorker, Worker, ZmqRankDiscovery},
@@ -93,7 +93,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Test the ID as well as the URL: a removal must leave a newer registration alone.
-    pub(super) fn release_empty_zmq_group(&self, rank: &Arc<dyn Worker>) {
+    pub(super) fn release_empty_zmq_group(&self, rank: &Arc<dyn Worker>, update: &FleetUpdate) {
         let Some(basic) = rank.as_any().downcast_ref::<BasicWorker>() else {
             return;
         };
@@ -116,13 +116,7 @@ impl<G: Generation> WorkerRegistry<G> {
             matches!(&basic.zmq_rank_discovery, ZmqRankDiscovery::Expanded { id: parent, .. } if parent == id)
         });
         if !has_ranks {
-            let released = self.url_to_id.remove_if(base, |_, bound| {
-                bound == id && !self.workers.contains_key(bound)
-            });
-            if released.is_some() {
-                self.worker_mutation_locks
-                    .remove_if(id, |_, lock| Arc::strong_count(lock) == 1);
-            }
+            self.drop_unused_reservation(base, id, update);
         }
     }
 }
@@ -199,5 +193,112 @@ mod tests {
         assert!(registry.get_by_url(&rank_url(source.url(), 0)).is_none());
         assert!(registry.get(&occupied).is_some());
         assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &source));
+    }
+
+    #[test]
+    fn releasing_expanded_zmq_base_reservation_leaves_no_mutation_lock_residue() {
+        let (registry, id, source) = pending_group();
+        let ranks = registry
+            .expand_connected_zmq_ranks(&id, source.revision(), &source)
+            .unwrap();
+        assert_eq!(
+            registry.get_id_by_url_or_reservation(source.url()),
+            Some(id.clone()),
+            "expansion keeps the base URL reservation"
+        );
+        assert!(
+            registry.worker_mutation_locks.contains_key(&id),
+            "expansion leaves the base worker's mutation lock present while reserved"
+        );
+
+        let adopted = registry.reserve_id_for_url(source.url());
+        assert_eq!(adopted, id);
+        registry.release_reservation_if_id(source.url(), &adopted);
+        assert!(
+            registry
+                .get_id_by_url_or_reservation(source.url())
+                .is_none(),
+            "release_reservation_if_id drops the kept base reservation"
+        );
+        assert!(
+            registry.worker_mutation_locks.get(&id).is_none(),
+            "release_reservation_if_id cleans up the base worker's mutation lock"
+        );
+
+        for (rank_id, _) in &ranks {
+            registry.remove(rank_id).unwrap();
+        }
+        assert!(
+            registry.worker_mutation_locks.is_empty(),
+            "no mutation locks remain after every expanded rank is removed"
+        );
+
+        let (registry, id, source) = pending_group();
+        let ranks = registry
+            .expand_connected_zmq_ranks(&id, source.revision(), &source)
+            .unwrap();
+        registry.release_reservation(source.url());
+        assert!(
+            registry
+                .get_id_by_url_or_reservation(source.url())
+                .is_none(),
+            "release_reservation drops the kept base reservation"
+        );
+        assert!(
+            registry.worker_mutation_locks.get(&id).is_none(),
+            "release_reservation cleans up the base worker's mutation lock"
+        );
+        for (rank_id, _) in &ranks {
+            registry.remove(rank_id).unwrap();
+        }
+        assert!(
+            registry.worker_mutation_locks.is_empty(),
+            "no mutation locks remain after ranks leave following release_reservation"
+        );
+    }
+
+    #[test]
+    fn releasing_base_reservation_during_zmq_expansion_teardown_leaves_no_mutation_lock_residue() {
+        use std::time::Duration;
+
+        let (registry, id, source) = pending_group();
+        let (reached_rx, resume_tx) = registry.arm_after_removal_publish_pause();
+
+        let ranks =
+            std::thread::scope(|scope| {
+                let expand = scope
+                    .spawn(|| registry.expand_connected_zmq_ranks(&id, source.revision(), &source));
+                reached_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("remove_inner pauses after releasing global_routing_update");
+
+                registry.release_reservation(source.url());
+                assert!(
+                registry.get_id_by_url_or_reservation(source.url()).is_none(),
+                "release_reservation drops the unused base reservation after membership_changed"
+            );
+                assert!(
+                    registry.worker_mutation_locks.contains_key(&id),
+                    "the lock stays in the map while remove_inner still holds its Arc"
+                );
+
+                resume_tx.send(()).expect("resume remove_inner");
+                expand
+                    .join()
+                    .expect("expand thread finishes")
+                    .expect("expand succeeds")
+            });
+
+        assert!(
+            registry.worker_mutation_locks.get(&id).is_none(),
+            "remove_inner reaps the base lock when its kept reservation was dropped mid-teardown"
+        );
+        for (rank_id, _) in &ranks {
+            registry.remove(rank_id).unwrap();
+        }
+        assert!(
+            registry.worker_mutation_locks.is_empty(),
+            "no mutation locks remain after all ranks are removed"
+        );
     }
 }
