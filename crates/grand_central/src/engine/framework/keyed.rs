@@ -5,6 +5,7 @@ use std::cell::Cell;
 
 use super::{
     places, shadow_index, slot, trace_ordered, vetoed, Engine, Entry, Filter, Marks, Plan, Profile,
+    Scorer,
 };
 #[cfg(feature = "in-process")]
 use super::{profile_index, PHASES};
@@ -59,7 +60,7 @@ impl Engine {
         rows: &R,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
-        self.decide_keyed_among(facts, rows, cx, || None, true, || false)
+        self.decide_keyed_among(facts, rows, cx, |_, _| None, true, || false)
     }
 
     pub(crate) fn decide_keyed_among<'a, R: PoolRows>(
@@ -67,7 +68,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
-        own_ring: impl FnOnce() -> Option<&'a Ring>,
+        own_ring: impl FnOnce((u16, usize), &dyn Scorer) -> Option<&'a Ring>,
         regular: bool,
         first_alone: impl FnOnce() -> bool,
     ) -> Option<Decision> {
@@ -121,38 +122,22 @@ impl Engine {
             return None;
         }
         let ring = if unplaced {
-            if facts.ring_key() == 0
-                || !profile
-                    .scorers
-                    .first()
-                    .is_some_and(|w| w.scorer.places_by_key_text())
-            {
-                return None;
-            }
-            Some(own_ring()?)
+            let stage = (facts.ring_key() != 0)
+                .then(|| profile.scorers.first())
+                .flatten()
+                .filter(|w| w.scorer.places_by_key_text())?;
+            Some(own_ring((index, self.profiles.len()), &*stage.scorer)?)
         } else {
             None
         };
         let kept =
             marks.keyed() && regular && vetoed::keeps_its_key(binding, *placing, *vetoed, facts);
+        let p = (index, profile);
         match (ring, first_alone()) {
-            (None, true) => {
-                self.walk_ring::<R, true, false>((index, profile), facts, rows, cx, None, kept)
-            }
-            (None, false) => {
-                self.walk_ring::<R, false, false>((index, profile), facts, rows, cx, None, kept)
-            }
-            (Some(ring), true) => {
-                self.walk_ring::<R, true, true>((index, profile), facts, rows, cx, Some(ring), kept)
-            }
-            (Some(ring), false) => self.walk_ring::<R, false, true>(
-                (index, profile),
-                facts,
-                rows,
-                cx,
-                Some(ring),
-                kept,
-            ),
+            (None, true) => self.walk_ring::<R, true, false>(p, facts, rows, cx, None, kept),
+            (None, false) => self.walk_ring::<R, false, false>(p, facts, rows, cx, None, kept),
+            (Some(r), true) => self.walk_ring::<R, true, true>(p, facts, rows, cx, Some(r), kept),
+            (Some(r), false) => self.walk_ring::<R, false, true>(p, facts, rows, cx, Some(r), kept),
         }
     }
 
@@ -163,33 +148,41 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn owns_key_ring(&self) -> bool {
+    pub(crate) fn for_each_key_ring_profile(
+        &self,
+        model: &str,
+        mut visit: impl FnMut((u16, usize), &dyn Scorer),
+    ) {
         let drawn = Marks::DRAWS_FIRST | Marks::JOINED | Marks::EVERY_HOLDER | Marks::ENGINES;
-        self.bindings
-            .iter()
-            .filter(|entry| entry.binding.plan == Plan::Single)
-            .any(|entry| {
-                PHASES.iter().any(|&phase| {
-                    entry.binding.covers(phase)
-                        && shadow_index(&entry.binding, phase).is_none()
-                        && profile_index(&entry.binding, phase)
-                            .and_then(|i| self.marks.get(usize::from(i)))
-                            .is_some_and(|m| {
-                                !m.scoped()
-                                    && !m.by_assignment()
-                                    && m.owns()
-                                    && m.key_place()
-                                    && m.first() & drawn == 0
-                            })
-                })
-            })
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) fn note_ring_members(&self, ids: &[WorkerId]) {
-        for profile in &self.profiles {
-            for w in &profile.scorers {
-                w.scorer.note_ring_members(ids);
+        let profiles = self.profiles.len();
+        let mut offer = |entry: &Entry, phase: Phase| {
+            if entry.binding.plan != Plan::Single || shadow_index(&entry.binding, phase).is_some() {
+                return;
+            }
+            let canary = entry.canary.as_ref().and_then(|c| match phase {
+                Phase::Single | Phase::Prefill => Some(c.profile),
+                Phase::Decode => Some(c.sides()[1]),
+                Phase::Encode => c.encode,
+            });
+            for i in [profile_index(&entry.binding, phase), canary]
+                .into_iter()
+                .flatten()
+            {
+                let ok = self.marks.get(usize::from(i)).is_some_and(|m| {
+                    !m.scoped() && m.owns() && m.key_place() && m.first() & drawn == 0
+                });
+                if ok {
+                    if let Some(w) = self.profiles[usize::from(i)].scorers.first() {
+                        visit((i, profiles), &*w.scorer);
+                    }
+                }
+            }
+        };
+        for phase in PHASES.into_iter().filter(|&p| self.keyed[slot(p)]) {
+            if self.matches_requests() {
+                self.takers(model, phase).for_each(|(e, _)| offer(e, phase));
+            } else if let Some(e) = self.first_taker(model, phase) {
+                offer(e, phase);
             }
         }
     }

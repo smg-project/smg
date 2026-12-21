@@ -107,7 +107,8 @@ pub struct Ring {
     buckets: Vec<u32>,
     bucket_shift: u8,
     fence: RetiredWorkers,
-    /// Ids seen in per-list rings, updated before list publication and pruned on snapshots under `ConsistentHash::ring`.
+    /// Ids walked on per-list rings, noted before each scorer's first walk (or upkeep fill) and
+    /// pruned into `fence` on snapshots under `ConsistentHash::ring`.
     listed: FxHashSet<WorkerId>,
     shown: Vec<(u32, bool)>,
     shown_epoch: u64,
@@ -353,15 +354,17 @@ impl Ring {
 
     /// Lift the fence on `id`: the feed named it as a member again.
     pub fn admit(&mut self, id: WorkerId) {
-        self.fence.admit(id);
+        if self.fence.holds(id) {
+            self.fence.admit(id);
+            self.listed.insert(id);
+        }
         self.forget_shown();
     }
 
     pub(crate) fn note_members(&mut self, ids: &[WorkerId], now: Instant) {
         self.fence.expire(now);
-        let fence = &self.fence;
         self.listed
-            .extend(ids.iter().copied().filter(|&id| !fence.holds(id)));
+            .extend(ids.iter().copied().filter(|&id| !self.fence.holds(id)));
     }
 
     /// Fence `id` for [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL) from `now` and
@@ -401,24 +404,18 @@ impl Ring {
             if !self.members.is_empty() {
                 self.prune(&keep, now);
             }
-            self.prune_listed(&keep, now);
+            self.listed.retain(|&id| {
+                keep.contains(&id) || {
+                    self.fence.retire(id, now);
+                    false
+                }
+            });
         }
         if fenced {
             for &id in ids {
                 self.admit(id);
             }
         }
-    }
-
-    fn prune_listed(&mut self, keep: &FxHashSet<WorkerId>, now: Instant) {
-        self.listed.retain(|&id| {
-            if keep.contains(&id) {
-                true
-            } else {
-                self.fence.retire(id, now);
-                false
-            }
-        });
     }
 
     fn prune(&mut self, keep: &FxHashSet<WorkerId>, now: Instant) {
@@ -519,10 +516,8 @@ impl Ring {
             if met[..asked].contains(&m) {
                 continue;
             }
-            let Some(id) = self.member_id(m) else {
-                return 0;
-            };
-            let Some(place) = place_of(id) else {
+            let Some((id, place)) = self.member_id(m).and_then(|id| Some((id, place_of(id)?)))
+            else {
                 return 0;
             };
             met[asked] = m;
@@ -1050,12 +1045,10 @@ impl Scorer for ConsistentHash {
         if Self::lent(facts).is_some() {
             return self.own_by_place_most(facts, rows, most, place_of, keep);
         }
-        let (Some(list_ring), key) = (ring, self.own_key(facts)) else {
+        let key = self.own_key(facts);
+        let Some(list_ring) = ring.filter(|_| key != 0) else {
             return 0;
         };
-        if key == 0 {
-            return 0;
-        }
         let mut seen = ([WorkerId(0); MAX_TARGETS + DRAW_BOUND as usize], 0);
         let handed = list_ring.walk_places(key, (rows, most), place_of, keep, &mut seen);
         if handed != 0
@@ -1068,10 +1061,9 @@ impl Scorer for ConsistentHash {
     }
 
     fn note_ring_members(&self, ids: &[WorkerId]) {
-        if ids.is_empty() || self.bounded.is_some() || self.prefix.is_some() {
-            return;
+        if !ids.is_empty() && self.bounded.is_none() && self.prefix.is_none() {
+            self.ring.write().note_members(ids, Instant::now());
         }
-        self.ring.write().note_members(ids, Instant::now());
     }
 
     fn fences_worker(&self, id: WorkerId) -> bool {

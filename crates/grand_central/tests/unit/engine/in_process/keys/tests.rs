@@ -1183,6 +1183,7 @@ fn three_consistent_hash_profiles_walk_many_pools_and_fence_dropped_list_snapsho
         });
     }
     let engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+    let reference_engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
     let worker_lists: Vec<Arc<[Arc<dyn Worker>]>> = (0..65)
         .map(|p| {
             (0..4)
@@ -1194,6 +1195,10 @@ fn three_consistent_hash_profiles_walk_many_pools_and_fence_dropped_list_snapsho
         .iter()
         .map(|list| PublishedList::new(Arc::clone(list)))
         .collect();
+    let reference_pools: Vec<PublishedList> = worker_lists
+        .iter()
+        .map(|list| PublishedList::new(Arc::clone(list)))
+        .collect();
     let stale_pool0 = PublishedList::new(Arc::clone(&worker_lists[0]));
     let all = [0u32, 1, 2, 3];
 
@@ -1202,16 +1207,16 @@ fn three_consistent_hash_profiles_walk_many_pools_and_fence_dropped_list_snapsho
         ask.request.facts.model = model;
         ask
     }
-    for (p, list) in pools.iter().enumerate() {
+    for (p, (list, ref_list)) in pools.iter().zip(&reference_pools).enumerate() {
         for &model in &models {
             let decision = decided(&engine, &ask_model(model, 7 + p as u64, list)).decision;
             assert!(
                 decision.pick().expect("a pick").trace.drew_first(),
                 "{model} pool {p}: must walk on demand"
             );
-            let mut forced = ask_model(model, 7 + p as u64, list);
+            let mut forced = ask_model(model, 7 + p as u64, ref_list);
             forced.request.constraints.places = Some(&all);
-            let reference = decided(&engine, &forced).decision;
+            let reference = decided(&reference_engine, &forced).decision;
             assert!(!reference.pick().expect("a pick").trace.drew_first());
             assert_eq!(targets(&decision), targets(&reference), "{model} pool {p}");
         }
@@ -1312,4 +1317,260 @@ fn overloaded_owner_place_probes_beside_without_writing_the_pool() {
     let placed = engine.place(&make_req()).expect("falls back to full pass");
     assert!(Arc::ptr_eq(&placed.worker, &list[owner]));
     assert_eq!(RECORDS_WRITTEN.with(Cell::get), 4 + 8);
+}
+
+#[test]
+fn a_readmitted_worker_dropped_by_a_second_snapshot_is_still_fenced() {
+    use crate::tracking::Membership;
+
+    let engine = preset("consistent_hashing");
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let warm = decided(&engine, &keyed(1, &members)).decision;
+    assert!(warm.pick().expect("a pick").trace.drew_first());
+    let owner = targets(&warm)[0].1;
+    let other = list
+        .iter()
+        .map(|w| WorkerId::from_address(w.url()))
+        .find(|&id| id != owner)
+        .expect("other worker");
+
+    engine.on_membership(&Membership::Snapshot(&[other]));
+    engine.on_membership(&Membership::Snapshot(&[owner, other]));
+    engine.on_membership(&Membership::Snapshot(&[other]));
+
+    let after = decided(&engine, &keyed(1, &members)).decision;
+    assert_ne!(
+        targets(&after)[0].1,
+        owner,
+        "readmitted worker dropped by a second snapshot must stay fenced"
+    );
+
+    engine.on_membership(&Membership::Added(owner));
+    engine.on_membership(&Membership::Snapshot(&[other]));
+    let after_added = decided(&engine, &keyed(1, &members)).decision;
+    assert_ne!(
+        targets(&after_added)[0].1,
+        owner,
+        "worker readmitted via Added then dropped by Snapshot must stay fenced"
+    );
+}
+
+#[test]
+fn lent_ring_and_unrelated_model_lists_do_not_build_list_rings() {
+    use crate::document::spec::{BindingSpec, Match, ProfileNames};
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let rr = PolicySpec::preset("round_robin")
+        .expect("round_robin preset")
+        .profiles
+        .remove("round_robin")
+        .expect("round_robin profile");
+    document.profiles.insert("round_robin".into(), rr);
+    document.bindings = vec![
+        BindingSpec {
+            matcher: Match {
+                model: "m-ch".into(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One("consistent_hashing".into())),
+            ..BindingSpec::default()
+        },
+        BindingSpec {
+            matcher: Match {
+                model: "m-rr".into(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One("round_robin".into())),
+            ..BindingSpec::default()
+        },
+    ];
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+
+    let rr_list = PublishedList::new(pool(4));
+    let mut rr_ask = keyed(1, &rr_list);
+    rr_ask.request.facts.model = "m-rr";
+    let _ = decided(&engine, &rr_ask);
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(rr_list.lent())
+            .expect("rr list filled");
+        assert!(
+            members.records(&doc.spec, engine.clock()).ring().is_none(),
+            "unrelated round-robin model list must not build a list ring"
+        );
+    }
+
+    let lent_workers = pool(4);
+    let lent_list = PublishedList::new(Arc::clone(&lent_workers));
+    let host_ring = InOrder(lent_workers.iter().map(|w| w.url().to_owned()).collect());
+    let pos = [host_ring.position("talk-1")];
+    let mut lent_ask = keyed(1, &lent_list);
+    lent_ask.request.facts.model = "m-ch";
+    lent_ask.request.facts.ring = Some(&host_ring);
+    lent_ask.request.facts.ring_positions = &pos;
+    let lent_pick = decided(&engine, &lent_ask).decision;
+    assert!(lent_pick.pick().expect("a pick").trace.drew_first());
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(lent_list.lent())
+            .expect("lent list filled");
+        assert!(
+            members.records(&doc.spec, engine.clock()).ring().is_none(),
+            "host that lends its own ring must not build a list ring"
+        );
+    }
+
+    let unlent_list = PublishedList::new(pool(4));
+    let mut unlent_ask = keyed(1, &unlent_list);
+    unlent_ask.request.facts.model = "m-ch";
+    let unlent_pick = decided(&engine, &unlent_ask).decision;
+    assert!(unlent_pick.pick().expect("a pick").trace.drew_first());
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(unlent_list.lent())
+            .expect("unlent list filled");
+        assert!(
+            members.records(&doc.spec, engine.clock()).ring().is_some(),
+            "unlent consistent-hashing list builds and caches its ring"
+        );
+    }
+}
+
+#[test]
+fn disjoint_consistent_hash_profiles_keep_listed_ids_isolated() {
+    use crate::{
+        document::spec::{BindingSpec, Match, ProfileNames},
+        tracking::Membership,
+    };
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let base = document.profiles["consistent_hashing"].clone();
+    document.bindings.clear();
+    for (idx, model) in ["m-0", "m-1"].iter().enumerate() {
+        let name = format!("ch-{idx}");
+        document.profiles.insert(name.clone(), base.clone());
+        document.bindings.push(BindingSpec {
+            matcher: Match {
+                model: (*model).into(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One(name)),
+            ..BindingSpec::default()
+        });
+    }
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+    let workers0: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|at| ready_worker(&format!("http://iso0-{at}:8000"), "m-0"))
+        .collect();
+    let workers1: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|at| ready_worker(&format!("http://iso1-{at}:8000"), "m-1"))
+        .collect();
+    let list0 = PublishedList::new(Arc::clone(&workers0));
+    let stale0 = PublishedList::new(Arc::clone(&workers0));
+    let list1 = PublishedList::new(Arc::clone(&workers1));
+
+    let mut ask0 = keyed(7, &list0);
+    ask0.request.facts.model = "m-0";
+    let pick0 = decided(&engine, &ask0).decision;
+    assert!(pick0.pick().expect("a pick").trace.drew_first());
+    let owner0 = targets(&pick0)[0].1;
+
+    let mut ask1 = keyed(7, &list1);
+    ask1.request.facts.model = "m-1";
+    let pick1 = decided(&engine, &ask1).decision;
+    assert!(pick1.pick().expect("a pick").trace.drew_first());
+
+    drop(list0);
+    let stay: Vec<WorkerId> = workers0
+        .iter()
+        .chain(workers1.iter())
+        .map(|w| WorkerId::from_address(w.url()))
+        .filter(|&id| id != owner0)
+        .collect();
+    engine.on_membership(&Membership::Snapshot(&stay));
+
+    let mut after0 = keyed(7, &stale0);
+    after0.request.facts.model = "m-0";
+    let decided0 = decided(&engine, &after0).decision;
+    assert_ne!(
+        targets(&decided0)[0].1,
+        owner0,
+        "m-0 scorer must fence its own departed owner"
+    );
+
+    let mut after1 = keyed(7, &stale0);
+    after1.request.facts.model = "m-1";
+    let decided1 = decided(&engine, &after1).decision;
+    assert!(
+        decided1.pick().expect("a pick").trace.drew_first(),
+        "m-1 scorer must not have tracked m-0's pool ids or set its fenced flag"
+    );
+    assert_eq!(
+        targets(&decided1)[0].1,
+        owner0,
+        "m-1 scorer must not fence an unrelated model's snapshot-omitted worker"
+    );
+}
+
+#[test]
+fn profile_above_sixty_four_notes_list_members_for_snapshot_fencing() {
+    use crate::{
+        document::spec::{BindingSpec, Match, ProfileNames},
+        tracking::Membership,
+    };
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let base = document.profiles["consistent_hashing"].clone();
+    document.bindings.clear();
+    for idx in 0..66 {
+        let name = format!("ch-{idx:02}");
+        document.profiles.insert(name.clone(), base.clone());
+        document.bindings.push(BindingSpec {
+            matcher: Match {
+                model: format!("m-{idx:02}"),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One(name)),
+            ..BindingSpec::default()
+        });
+    }
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+    let workers = pool(4);
+    let list_a = PublishedList::new(Arc::clone(&workers));
+    let list_b = PublishedList::new(Arc::clone(&workers));
+
+    let mut warm = keyed(1, &list_a);
+    warm.request.facts.model = "m-65";
+    let pick = decided(&engine, &warm).decision;
+    assert!(pick.pick().expect("a pick").trace.drew_first());
+    let owner = targets(&pick)[0].1;
+    let second = decided(&engine, &warm).decision;
+    assert!(second.pick().expect("a pick").trace.drew_first());
+    drop(list_a);
+
+    let stay: Vec<WorkerId> = workers
+        .iter()
+        .map(|w| WorkerId::from_address(w.url()))
+        .filter(|&id| id != owner)
+        .collect();
+    engine.on_membership(&Membership::Snapshot(&stay));
+
+    let mut after = keyed(1, &list_b);
+    after.request.facts.model = "m-65";
+    let decided_after = decided(&engine, &after).decision;
+    assert_ne!(
+        targets(&decided_after)[0].1,
+        owner,
+        "profile index >= 64 must record listed members and fence dropped-list snapshots"
+    );
 }
