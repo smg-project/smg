@@ -44,9 +44,22 @@ pub(super) enum LoadOutcome {
 }
 
 impl LoadOutcome {
+    #[cfg(test)]
     pub(super) fn report(load: Arc<WorkerLoadResponse>) -> Self {
+        Self::report_with_observe(load, &[])
+    }
+
+    pub(super) fn report_with_observe(
+        load: Arc<WorkerLoadResponse>,
+        placeholder_observe: &[(i32, Instant)],
+    ) -> Self {
         let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
-        Self::Report(Reading::new(load, sampled_at, SampleState::Live))
+        Self::Report(Reading::with_observe(
+            load,
+            sampled_at,
+            SampleState::Live,
+            placeholder_observe,
+        ))
     }
 
     pub(super) fn replayed(mut self) -> Self {
@@ -93,6 +106,15 @@ pub(super) struct Reading {
 
 impl Reading {
     fn new(load: Arc<WorkerLoadResponse>, sampled_at: Instant, state: SampleState) -> Self {
+        Self::with_observe(load, sampled_at, state, &[])
+    }
+
+    fn with_observe(
+        load: Arc<WorkerLoadResponse>,
+        sampled_at: Instant,
+        state: SampleState,
+        placeholder_observe: &[(i32, Instant)],
+    ) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
         let busy = state == SampleState::Live
             && load
@@ -103,23 +125,27 @@ impl Reading {
                 r.num_waiting_uncached_tokens > 0 || (!r.is_placeholder && r.num_waiting_reqs > 0)
             });
         let overlap = placeholder_waiting.then(|| {
-            let mut ranks = Vec::with_capacity(load.loads.len());
-            for row in &load.loads {
-                let s_at = row.sampled_at.unwrap_or(sampled_at);
-                let observe_at = if row.is_placeholder && load.source == LoadReportSource::Events {
-                    s_at + crate::load::monitor::PUSHED_ONE_WAY_MARGIN
-                } else {
-                    s_at
-                };
-                ranks.push(OverlapRank {
-                    observe_at,
-                    sampled_at: s_at,
-                    waiting_tokens: row.num_waiting_uncached_tokens.max(0) as u32,
-                    waiting_reqs: row.num_waiting_reqs.max(0) as u32,
-                    is_placeholder: row.is_placeholder,
-                });
-            }
-            ranks.into_boxed_slice()
+            load.current_ranks()
+                .map(|row| {
+                    let s_at = row.sampled_at.unwrap_or(sampled_at);
+                    let observe_at = if row.is_placeholder {
+                        placeholder_observe
+                            .iter()
+                            .find_map(|&(rank, at)| (rank == row.dp_rank).then_some(at))
+                            .unwrap_or(s_at)
+                    } else {
+                        s_at
+                    };
+                    OverlapRank {
+                        observe_at,
+                        sampled_at: s_at,
+                        waiting_tokens: row.num_waiting_uncached_tokens.max(0) as u32,
+                        waiting_reqs: row.num_waiting_reqs.max(0) as u32,
+                        is_placeholder: row.is_placeholder,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
         });
         Self {
             load,
@@ -266,15 +292,25 @@ pub struct LoadSample<'a> {
     pub publication: u64,
     /// A starting record says the worker is idle, but not which sends its engine has seen.
     pub starting: bool,
+    /// Current-rank overlap metadata when the sample mixes a placeholder with waiting work.
+    /// Kept on `AdmissionOnly` samples too; scoring gates on [`LoadSnapshot::overlap_ranks_for`].
     pub overlap: Option<&'a [OverlapRank]>,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Current-rank overlap metadata for a report mixing a placeholder with waiting work
+/// ([`LoadSnapshot::has_placeholder_waiting`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlapRank {
+    /// Gateway-clock observation instant: un-margined receipt minus age for pushed
+    /// non-ZMQ placeholders, and `sampled_at` for reported, ZMQ, and polled ranks.
     pub observe_at: Instant,
+    /// Row sample instant on the gateway clock (`SchedulerLoadSnapshot::sampled_at`), margin included.
     pub sampled_at: Instant,
+    /// Queued uncached tokens clamped at zero (`SchedulerLoadSnapshot::num_waiting_uncached_tokens`).
     pub waiting_tokens: u32,
+    /// Queued request count clamped at zero (`SchedulerLoadSnapshot::num_waiting_reqs`).
     pub waiting_reqs: u32,
+    /// Whether this row is a servicer placeholder (`SchedulerLoadSnapshot::is_placeholder`).
     pub is_placeholder: bool,
 }
 
@@ -514,7 +550,7 @@ impl LoadSnapshot {
         self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
     }
 
-    /// Whether any scored report mixes a placeholder rank with waiting queue work.
+    /// Whether any scored report mixes a current placeholder rank with waiting queue work.
     #[inline]
     pub fn has_placeholder_waiting(&self) -> bool {
         self.placeholder_waiting > 0
@@ -557,9 +593,9 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
-    /// Overlap evaluation states of this worker's ranks, exposing un-margined
-    /// observation instants for gRPC placeholders. `None` when `!has_placeholder_waiting()`
-    /// or when no placeholder is waiting on this specific worker.
+    /// Authoritative scored-sample gate for current-rank overlap metadata: `Some` only when
+    /// `worker` holds a scored report mixing a placeholder with waiting work (`None` for
+    /// `AdmissionOnly` samples, even though [`LoadSample::overlap`] remains populated).
     #[inline]
     pub fn overlap_ranks_for(&self, worker: &dyn Worker) -> Option<&[OverlapRank]> {
         self.scored_for(worker)?.0.overlap
@@ -1268,6 +1304,7 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
     old.state == SampleState::Live
         && new.state == SampleState::Live
         && old.sampled_at == new.sampled_at
+        && old.overlap == new.overlap
         && ol.source == nl.source
         && ol.dp_rank_count == nl.dp_rank_count
         && ol.dp_rank_count_unverified == nl.dp_rank_count_unverified

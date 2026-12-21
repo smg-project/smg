@@ -620,12 +620,14 @@ struct MergedPoll {
     pushed: usize,
     dropped_from_verdict: bool,
     replayed_push: bool,
+    placeholder_observe: Vec<(i32, Instant)>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PollMerge {
     carries_capacity: bool,
     replayed_push: bool,
+    placeholder_observe: Vec<(i32, Instant)>,
 }
 
 struct PolledWidth {
@@ -870,11 +872,17 @@ impl PushedFile {
         }
         self.sync_rank_count();
         let mut load = self.report.clone();
+        let mut observe = Vec::new();
         for (row, sample) in load.loads.iter_mut().zip(&self.samples) {
             row.verdict_excluded = sample.is_excluded();
+            if !row.verdict_excluded && row.is_placeholder {
+                if let Some(obs) = sample.observe_at {
+                    observe.push((row.dp_rank, obs));
+                }
+            }
         }
         self.stamp(&mut load, timestamp);
-        Some(LoadOutcome::report(Arc::new(load)))
+        Some(LoadOutcome::report_with_observe(Arc::new(load), &observe))
     }
 
     fn stamp(&mut self, load: &mut WorkerLoadResponse, timestamp: &mut Option<String>) {
@@ -1006,6 +1014,7 @@ struct RankSample {
     unpublished: bool,
     used: Option<Instant>,
     total: Option<Instant>,
+    observe_at: Option<Instant>,
     excluded: Option<PollStamp>,
     pushed_width: usize,
     verification: RankVerification,
@@ -1056,6 +1065,7 @@ impl RankSample {
             unpublished: false,
             used: Some(at),
             total: Some(at),
+            observe_at: None,
             excluded: None,
             pushed_width,
             verification,
@@ -1158,7 +1168,7 @@ fn keep_telemetry(
 
 /// A pushed record is sampled this much before its receipt on top of its own
 /// `age_ms`: the servicer-to-gateway one-way latency.
-pub(crate) const PUSHED_ONE_WAY_MARGIN: Duration = Duration::from_millis(20);
+const PUSHED_ONE_WAY_MARGIN: Duration = Duration::from_millis(20);
 const PUSHED_PUBLISH_WINDOW: Duration = Duration::from_millis(20);
 const POLLED_PUBLISH_WINDOW: Duration = PUSHED_PUBLISH_WINDOW;
 
@@ -1295,6 +1305,10 @@ impl<G: Generation> WorkerMonitor<G> {
             .checked_add(margin)
             .and_then(|age| received_at.checked_sub(age))
             .unwrap_or(received_at);
+        let observe_at = received_at
+            .checked_sub(record.age())
+            .unwrap_or(received_at)
+            .max(sampled_at);
         let url = worker.url();
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
@@ -1391,6 +1405,10 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(width) = advertised {
                 report.loads[at].is_placeholder = width == 0;
             }
+            stated.observe_at = report.loads[at]
+                .is_placeholder
+                .then_some(observe_at)
+                .filter(|&obs| obs != sampled_at);
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
@@ -1674,6 +1692,8 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut replayed_push = true;
         let mut excluded = false;
+        let (mut retained_rep, mut retained_ph) = (None, None);
+        let mut placeholder_observe = Vec::new();
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
@@ -1721,6 +1741,21 @@ impl<G: Generation> WorkerMonitor<G> {
             replayed_push &= sample.received.is_some() && !sample.unpublished;
             sample.unpublished = false;
             row.verdict_excluded = sample.is_excluded();
+            if !row.verdict_excluded {
+                if let Some(at) = row.sampled_at {
+                    let slot = if row.is_placeholder {
+                        &mut retained_ph
+                    } else {
+                        &mut retained_rep
+                    };
+                    *slot = Some(slot.map_or(at, |prev: Instant| prev.min(at)));
+                }
+                if row.is_placeholder {
+                    if let Some(obs) = sample.observe_at {
+                        placeholder_observe.push((row.dp_rank, obs));
+                    }
+                }
+            }
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
             } else {
@@ -1798,8 +1833,9 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         if pushed > 0 {
+            let retained_cutoff = retained_rep.or(retained_ph);
             load.dp_rank_count_unverified = true;
-            load.sampled_at = Some(report.sampled_at.map_or(received, |at| at.min(received)));
+            load.sampled_at = Some(retained_cutoff.map_or(received, |at| at.min(received)));
             for row in &mut load.loads {
                 row.sampled_at.get_or_insert(received);
             }
@@ -1815,6 +1851,7 @@ impl<G: Generation> WorkerMonitor<G> {
             pushed,
             dropped_from_verdict: excluded || departed,
             replayed_push,
+            placeholder_observe,
         }
     }
 
@@ -1946,7 +1983,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     continue;
                 }
                 let load = Arc::new(load);
-                let mut report = LoadOutcome::report(Arc::clone(&load));
+                let mut report =
+                    LoadOutcome::report_with_observe(Arc::clone(&load), &merge.placeholder_observe);
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
                 } else if merge.replayed_push {
@@ -2097,6 +2135,7 @@ impl<G: Generation> WorkerMonitor<G> {
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
+                placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {

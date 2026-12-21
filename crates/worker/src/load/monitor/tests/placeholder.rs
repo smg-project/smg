@@ -1,9 +1,42 @@
 use super::*;
+use crate::test_support::no_health_check;
+
+fn worker_with_mode(url: &str, model: &str, mode: ConnectionMode) -> Arc<dyn Worker> {
+    let worker = BasicWorkerBuilder::new(url)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(mode)
+        .model(ModelCard::new(model))
+        .health_config(no_health_check())
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+fn publish_poll_at(
+    monitor: &WorkerMonitor,
+    worker: &Arc<dyn Worker>,
+    asked: Instant,
+    answer: WorkerLoadResponse,
+) {
+    let run = monitor.polls.lock().run;
+    let engine = vec![(Arc::clone(worker), Some(answer))];
+    let members = std::slice::from_ref(worker);
+    assert!(monitor.publish_polled(
+        run,
+        worker.model_id(),
+        members,
+        vec![PollAnswer::new(asked, None, engine)],
+    ));
+}
 
 #[tokio::test]
 async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
     let (registry, monitor) = build_monitor();
-    let worker = ready_worker("grpc://mixed-cutoff.invalid:50051", "llama-3");
+    let worker = worker_with_mode(
+        "grpc://mixed-cutoff.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
     registry.register(Arc::clone(&worker)).expect("register");
 
     let t0 = Instant::now() + Duration::from_secs(10);
@@ -43,6 +76,27 @@ async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
         report.loads[1].sampled_at,
         Some(t_aged_recv - Duration::from_millis(2_000) - PUSHED_ONE_WAY_MARGIN)
     );
+    assert!(snap.has_placeholder_waiting());
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks for mixed report");
+    assert_eq!(ranks.len(), 2);
+    assert!(!ranks[0].is_placeholder);
+    assert_eq!(ranks[0].sampled_at, expected_rep);
+    assert_eq!(ranks[0].observe_at, expected_rep);
+    assert_eq!(ranks[0].waiting_tokens, 4_000);
+    assert_eq!(ranks[0].waiting_reqs, 1);
+    assert!(ranks[1].is_placeholder);
+    assert_eq!(
+        ranks[1].sampled_at,
+        t_aged_recv - Duration::from_millis(2_000) - PUSHED_ONE_WAY_MARGIN
+    );
+    assert_eq!(
+        ranks[1].observe_at,
+        t_aged_recv - Duration::from_millis(2_000)
+    );
+    assert_eq!(ranks[1].waiting_tokens, 1_000);
+    assert_eq!(ranks[1].waiting_reqs, 0);
 
     let fresh_placeholder = common::EngineLoad {
         waiting_uncached_tokens: Some(2_500),
@@ -63,12 +117,24 @@ async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
     );
     assert_eq!(at, expected_rep);
     assert_eq!(report.loads[1].num_waiting_uncached_tokens, 2_500);
+    assert!(snap.has_placeholder_waiting());
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks for refreshed mixed report");
+    assert_eq!(ranks[0].observe_at, expected_rep);
+    assert_eq!(ranks[1].sampled_at, t_fresh_recv - PUSHED_ONE_WAY_MARGIN);
+    assert_eq!(ranks[1].observe_at, t_fresh_recv);
+    assert_eq!(ranks[1].waiting_tokens, 2_500);
 }
 
 #[tokio::test]
 async fn placeholder_push_derives_sampled_at_from_remaining_reported_ranks() {
     let (registry, monitor) = build_monitor();
-    let worker = ready_worker("grpc://superseded-ts.invalid:50051", "llama-3");
+    let worker = worker_with_mode(
+        "grpc://superseded-ts.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
     registry.register(Arc::clone(&worker)).expect("register");
 
     let t_fresh = Instant::now();
@@ -96,12 +162,8 @@ async fn placeholder_push_derives_sampled_at_from_remaining_reported_ranks() {
         age_ms: 0,
         ..Default::default()
     };
-    monitor.apply_pushed_load(
-        &worker,
-        1,
-        &placeholder_rank1,
-        t_fresh + Duration::from_millis(2),
-    );
+    let t_ph_recv = t_fresh + Duration::from_millis(2);
+    monitor.apply_pushed_load(&worker, 1, &placeholder_rank1, t_ph_recv);
     monitor.flush_pushed();
 
     let snap = monitor.load_snapshot();
@@ -112,15 +174,439 @@ async fn placeholder_push_derives_sampled_at_from_remaining_reported_ranks() {
         "placeholder push must not preserve superseded rank's 31s-old timestamp"
     );
     assert_eq!(at, expected_fresh);
+    assert!(snap.has_placeholder_waiting());
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks for mixed report");
+    assert_eq!(ranks[0].observe_at, ranks[0].sampled_at);
+    assert_eq!(ranks[0].sampled_at, expected_fresh);
+    assert_eq!(ranks[1].sampled_at, t_ph_recv - PUSHED_ONE_WAY_MARGIN);
+    assert_eq!(ranks[1].observe_at, t_ph_recv);
 
     monitor
         .load_state
         .publish(vec![(Arc::clone(&worker), LoadOutcome::Failed)]);
+    let kept = monitor.load_snapshot();
     assert!(
-        monitor
-            .load_snapshot()
-            .scored_for(worker.as_ref())
-            .is_some(),
+        kept.scored_for(worker.as_ref()).is_some(),
         "fresh busy rank 0 must remain scored after a failed poll"
     );
+    assert!(
+        kept.has_placeholder_waiting(),
+        "placeholder_waiting must survive retention in KeptForScoring"
+    );
+    assert!(kept.overlap_ranks_for(worker.as_ref()).is_some());
+
+    monitor.load_state.recover(vec![]);
+    let demoted = monitor.load_snapshot();
+    assert!(
+        !demoted.has_placeholder_waiting(),
+        "demotion to AdmissionOnly must clear placeholder_waiting"
+    );
+    assert!(demoted.overlap_ranks_for(worker.as_ref()).is_none());
+    assert!(
+        demoted
+            .sample_for(&worker)
+            .and_then(|s| s.overlap)
+            .is_some(),
+        "AdmissionOnly sample keeps overlap slice while scored gate returns None"
+    );
+
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), LoadOutcome::Empty)]);
+    let withdrawn = monitor.load_snapshot();
+    assert!(!withdrawn.has_placeholder_waiting());
+    assert!(withdrawn.overlap_ranks_for(worker.as_ref()).is_none());
+}
+
+#[tokio::test]
+async fn mixed_poll_preserves_retained_push_sampled_at_cutoff() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://mixed-poll-cutoff.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = Instant::now();
+    let t_push0 = t0 + Duration::from_millis(100);
+    let expected_push0 = t_push0 - PUSHED_ONE_WAY_MARGIN;
+    let rep = common::EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(1_000),
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &rep, t_push0);
+    monitor.apply_pushed_load(&worker, 1, &rep, t0);
+    monitor.flush_pushed();
+
+    let poll_late = t0 + Duration::from_millis(500);
+    let answer = WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(poll_late),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_waiting_reqs: 0,
+                sampled_at: Some(poll_late),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_waiting_reqs: 2,
+                sampled_at: Some(poll_late),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    publish_poll_at(&monitor, &worker, t0 + Duration::from_millis(50), answer);
+
+    let snap = monitor.load_snapshot();
+    let (report, at) = snap.report(worker.url()).expect("mixed poll published");
+    assert_eq!(report.source, LoadReportSource::Poll);
+    assert_eq!(
+        report.sampled_at,
+        Some(expected_push0),
+        "fallback poll must not advance report.sampled_at past retained push"
+    );
+    assert_eq!(at, expected_push0);
+
+    let worker2 = worker_with_mode(
+        "grpc://mixed-poll-early.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker2)).expect("register");
+    let t_push_late = t0 + Duration::from_millis(300);
+    monitor.apply_pushed_load(&worker2, 0, &rep, t_push_late);
+    monitor.apply_pushed_load(&worker2, 1, &rep, t0);
+    monitor.flush_pushed();
+
+    let poll_early = t0 + Duration::from_millis(200);
+    let early_answer = WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(poll_early),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(poll_early),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                sampled_at: Some(poll_early),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    publish_poll_at(
+        &monitor,
+        &worker2,
+        t0 + Duration::from_millis(50),
+        early_answer,
+    );
+
+    let snap = monitor.load_snapshot();
+    let (report, at) = snap
+        .report(worker2.url())
+        .expect("early mixed poll published");
+    assert_eq!(report.source, LoadReportSource::Poll);
+    assert_eq!(
+        report.sampled_at,
+        Some(poll_early),
+        "mixed poll must preserve min(retained_push_cutoff, poll_received)"
+    );
+    assert_eq!(at, poll_early);
+}
+
+#[tokio::test]
+async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+
+    let grpc_poll_mix = worker_with_mode(
+        "grpc://mixed-poll-ph.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry
+        .register(Arc::clone(&grpc_poll_mix))
+        .expect("register");
+    let rep = common::EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(2_000),
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let ph = common::EngineLoad {
+        waiting_uncached_tokens: Some(1_000),
+        dp_rank_count: Some(0),
+        age_ms: 50,
+        ..Default::default()
+    };
+    let t_ph = t0 + Duration::from_millis(100);
+    monitor.apply_pushed_load(&grpc_poll_mix, 0, &rep, t0);
+    monitor.apply_pushed_load(&grpc_poll_mix, 1, &ph, t_ph);
+    monitor.flush_pushed();
+
+    let poll_at = t0 + Duration::from_millis(500);
+    let poll_answer = WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(poll_at),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 2_000,
+                sampled_at: Some(poll_at),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                sampled_at: Some(poll_at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    publish_poll_at(
+        &monitor,
+        &grpc_poll_mix,
+        t0 + Duration::from_millis(50),
+        poll_answer,
+    );
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap
+        .report(grpc_poll_mix.url())
+        .expect("mixed poll with retained placeholder");
+    assert_eq!(report.source, LoadReportSource::Poll);
+    assert!(snap.has_placeholder_waiting());
+    let ranks = snap
+        .overlap_ranks_for(grpc_poll_mix.as_ref())
+        .expect("overlap ranks in mixed Poll publication");
+    assert_eq!(ranks.len(), 2);
+    assert!(!ranks[0].is_placeholder);
+    assert_eq!(ranks[0].sampled_at, poll_at);
+    assert_eq!(ranks[0].observe_at, poll_at);
+    assert!(ranks[1].is_placeholder);
+    assert_eq!(
+        ranks[1].sampled_at,
+        t_ph - Duration::from_millis(50) - PUSHED_ONE_WAY_MARGIN
+    );
+    assert_eq!(
+        ranks[1].observe_at,
+        t_ph - Duration::from_millis(50),
+        "retained pushed gRPC placeholder must keep un-margined observe_at inside a Poll report"
+    );
+
+    let grpc_events_mix = worker_with_mode(
+        "grpc://polled-ph-events.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry
+        .register(Arc::clone(&grpc_events_mix))
+        .expect("register");
+    monitor.apply_pushed_load(&grpc_events_mix, 0, &rep, t0);
+    monitor.apply_pushed_load(&grpc_events_mix, 1, &rep, t0);
+    monitor.flush_pushed();
+
+    let poll_ph_at = t0 + Duration::from_millis(200);
+    let polled_ph = WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(poll_ph_at),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 3_000,
+                sampled_at: Some(poll_ph_at),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                is_placeholder: true,
+                num_waiting_uncached_tokens: 1_500,
+                sampled_at: Some(poll_ph_at),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    publish_poll_at(
+        &monitor,
+        &grpc_events_mix,
+        t0 + Duration::from_millis(50),
+        polled_ph,
+    );
+
+    let t_next = t0 + Duration::from_millis(300);
+    monitor.apply_pushed_load(&grpc_events_mix, 0, &rep, t_next);
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap
+        .report(grpc_events_mix.url())
+        .expect("events publication with polled placeholder");
+    assert_eq!(report.source, LoadReportSource::Events);
+    assert!(snap.has_placeholder_waiting());
+    let ranks = snap
+        .overlap_ranks_for(grpc_events_mix.as_ref())
+        .expect("overlap ranks in mixed Events publication");
+    assert_eq!(ranks.len(), 2);
+    assert_eq!(ranks[0].sampled_at, t_next - PUSHED_ONE_WAY_MARGIN);
+    assert_eq!(ranks[0].observe_at, t_next - PUSHED_ONE_WAY_MARGIN);
+    assert!(ranks[1].is_placeholder);
+    assert_eq!(ranks[1].sampled_at, poll_ph_at);
+    assert_eq!(
+        ranks[1].observe_at, poll_ph_at,
+        "polled placeholder must not gain a spurious +20ms margin inside an Events report"
+    );
+
+    let zmq = worker_with_mode("tcp://zmq-ph.invalid:31000", "llama-3", ConnectionMode::Zmq);
+    registry.register(Arc::clone(&zmq)).expect("register");
+    let t_zmq = t0 + Duration::from_millis(20);
+    let zmq_ph = common::EngineLoad {
+        waiting_uncached_tokens: Some(800),
+        dp_rank_count: Some(0),
+        age_ms: 5,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&zmq, 0, &rep, t0);
+    monitor.apply_pushed_load(&zmq, 1, &zmq_ph, t_zmq);
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap.report(zmq.url()).expect("zmq events publication");
+    assert_eq!(report.source, LoadReportSource::Events);
+    assert!(snap.has_placeholder_waiting());
+    let ranks = snap
+        .overlap_ranks_for(zmq.as_ref())
+        .expect("overlap ranks for ZMQ worker");
+    assert_eq!(ranks.len(), 2);
+    assert_eq!(ranks[0].sampled_at, t0);
+    assert_eq!(ranks[0].observe_at, t0);
+    assert!(ranks[1].is_placeholder);
+    assert_eq!(ranks[1].sampled_at, t_zmq - Duration::from_millis(5));
+    assert_eq!(
+        ranks[1].observe_at,
+        t_zmq - Duration::from_millis(5),
+        "ZMQ pushed placeholder must not gain a spurious +20ms margin"
+    );
+}
+
+#[tokio::test]
+async fn overlap_ranks_exclude_verdict_excluded_busy_rank() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://excluded-busy.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t0 = Instant::now();
+    let busy_rank0 = common::EngineLoad {
+        waiting_requests: 3,
+        waiting_uncached_tokens: Some(6_000),
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let ph_rank1 = common::EngineLoad {
+        waiting_uncached_tokens: Some(1_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &busy_rank0, t0);
+    monitor.apply_pushed_load(&worker, 1, &ph_rank1, t0 + Duration::from_millis(10));
+    monitor.flush_pushed();
+
+    let updated_busy = common::EngineLoad {
+        waiting_requests: 4,
+        waiting_uncached_tokens: Some(7_000),
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &updated_busy, t0 + Duration::from_millis(20));
+
+    let poll_at = t0 + Duration::from_millis(60);
+    let partial_poll = WorkerLoadResponse {
+        dp_rank_count: 2,
+        source: LoadReportSource::Poll,
+        sampled_at: Some(poll_at),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 1,
+            is_placeholder: true,
+            num_waiting_uncached_tokens: 1_000,
+            sampled_at: Some(poll_at),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    publish_poll_at(
+        &monitor,
+        &worker,
+        t0 + Duration::from_millis(50),
+        partial_poll,
+    );
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap
+        .report(worker.url())
+        .expect("partial poll with excluded busy rank");
+    assert_eq!(report.loads.len(), 2);
+    assert!(report.loads[0].verdict_excluded);
+    assert!(!report.loads[1].verdict_excluded);
+    assert!(snap.has_placeholder_waiting());
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks for current waiting placeholder");
+    assert_eq!(
+        ranks.len(),
+        1,
+        "verdict_excluded busy rank must not appear in overlap_ranks_for"
+    );
+    assert!(ranks[0].is_placeholder);
+    assert_eq!(ranks[0].waiting_tokens, 1_000);
+    assert_eq!(ranks[0].waiting_reqs, 0);
+    assert_eq!(ranks[0].observe_at, poll_at);
+
+    let t_next = t0 + Duration::from_millis(100);
+    let next_ph = common::EngineLoad {
+        waiting_uncached_tokens: Some(1_500),
+        dp_rank_count: Some(0),
+        age_ms: 10,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 1, &next_ph, t_next);
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, _) = snap
+        .report(worker.url())
+        .expect("pushed events with excluded busy rank");
+    assert_eq!(report.loads.len(), 2);
+    assert!(report.loads[0].verdict_excluded);
+    let ranks = snap
+        .overlap_ranks_for(worker.as_ref())
+        .expect("overlap ranks after follow-up placeholder push");
+    assert_eq!(
+        ranks.len(),
+        1,
+        "verdict_excluded busy rank must remain excluded after Events republish"
+    );
+    assert!(ranks[0].is_placeholder);
+    assert_eq!(ranks[0].waiting_tokens, 1_500);
+    assert_eq!(ranks[0].observe_at, t_next - Duration::from_millis(10));
 }
