@@ -15,7 +15,7 @@ use crate::{
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
         lease::{EventKind, EventSet, Lease, Membership, Side},
-        rank_credit::SentCredit,
+        rank_credit::{RankCredit, SentCredit},
     },
 };
 
@@ -112,6 +112,8 @@ impl LeastLoad {
         default_throughput: f32,
         sent: Arc<DispatchCredit>,
     ) -> Self {
+        #[cfg(feature = "in-process")]
+        sent.count_ended();
         Self {
             kv_pressure_weight,
             mean_prefill_tokens: mean_prefill_tokens.max(1),
@@ -300,14 +302,67 @@ impl LeastLoad {
         sends: &impl ReportedSends,
         kv: Option<&DecodeKv<'_>>,
     ) -> f32 {
-        let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-        self.owed_row(
-            r,
-            facts.in_flight(c),
-            sends.reported(c),
-            running_mean,
-            Self::decode_tokens(c, kv),
-        )
+        let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        let active = Self::decode_tokens(c, kv);
+        self.owed_for(facts, (c, r), sends.entry(c), mean, active)
+            .unwrap_or_else(|owed| owed)
+    }
+
+    #[inline(always)]
+    fn owed_for(
+        &self,
+        facts: &RequestFacts<'_>,
+        (c, r): (&Candidate, &LoadRow),
+        entry: Option<(&RankCredit, u64)>,
+        mean: f32,
+        active: Option<u32>,
+    ) -> Result<f32, f32> {
+        let sent = if active.is_some() {
+            entry.map_or_else(SentCredit::default, |(since, at)| since.sent_through(at))
+        } else if let Some((since, at)) = entry {
+            if since.reaches(at) {
+                if let Some(owed) = self.reached(facts, (c, r), since, at) {
+                    return Err(owed);
+                }
+            }
+            since.sent_now()
+        } else {
+            SentCredit::default()
+        };
+        Ok(self.owed_row(r, facts.in_flight(c), sent, mean, active))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reached(
+        &self,
+        facts: &RequestFacts<'_>,
+        (c, r): (&Candidate, &LoadRow),
+        since: &RankCredit,
+        at: u64,
+    ) -> Option<f32> {
+        let ended = since.release_counting(at, c.load_publication, self.sent.report_delay_micros);
+        if ended == 0 || !Self::uses_default_rate(c.role) {
+            return None;
+        }
+        let (in_flight, sent) = (facts.in_flight(c), since.sent_now());
+        // Deducting past the report's and sends' excess over `in_flight` would move a running
+        // request (priced at its share) into `owed_row`'s unaccounted floor (priced whole).
+        let cap = (u64::from(r.running) + u64::from(r.queued) + u64::from(sent.requests))
+            .saturating_sub(u64::from(in_flight));
+        let (drop_run, drop_q) = if c.role == Role::Decode && r.waiting_uncached_tokens == 0 {
+            let e = u64::from(ended).min(cap) as u32;
+            (e.saturating_sub(r.queued), e.min(r.queued))
+        } else {
+            (u64::from(ended.saturating_sub(r.queued)).min(cap) as u32, 0)
+        };
+        let less = LoadRow {
+            running: r.running.saturating_sub(drop_run),
+            queued: r.queued - drop_q,
+            ..*r
+        };
+        let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
+        Some(self.owed_row(&less, in_flight, sent, mean, None))
     }
 
     #[inline(always)]
@@ -346,23 +401,30 @@ impl LeastLoad {
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match load(c) {
-                Some(report) => {
+                Some(report) => 'row: {
                     let running_mean = if c.role == Role::Single {
                         single_mean
                     } else {
                         prefill_mean
                     };
-                    let sent = sends.reported(c);
-                    let price = |active| {
-                        self.owed_row(report, facts.in_flight(c), sent, running_mean, active)
+                    let entry = sends.entry(c);
+                    let price =
+                        |active| self.owed_for(facts, (c, report), entry, running_mean, active);
+                    let owed = match price(Self::decode_tokens(c, kv)) {
+                        Ok(owed) => owed,
+                        Err(owed) => {
+                            if mixed && c.role == Role::Decode && c.decode_slot.is_none() {
+                                kv = None;
+                            }
+                            break 'row self.wait_of(report, owed, self.default_throughput);
+                        }
                     };
-                    let owed = price(Self::decode_tokens(c, kv));
                     if mixed && kv.is_some() && c.role == Role::Decode {
                         let waits = fallback.get_or_insert_with(|| COUNT_WAITS.take());
                         if c.decode_slot.is_none() {
                             kv = None;
                         } else {
-                            let base = price(None);
+                            let base = price(None).unwrap_or_else(|owed| owed);
                             if base != owed {
                                 let wait = self.wait_of(report, base, self.default_throughput);
                                 waits.push((at as u32, wait));

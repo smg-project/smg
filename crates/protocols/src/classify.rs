@@ -176,7 +176,7 @@ impl Serialize for ClassifyResponse {
         state.serialize_field("created", &SerSlot::<6, u64>(created))?;
         state.serialize_field("model", &SerSlot::<7, str>(model.as_str()))?;
         state.serialize_field("data", &SerSlot::<8, [ClassifyData]>(data.as_slice()))?;
-        state.serialize_field("usage", &SerSlot::<9, UsageInfo>(usage))?;
+        state.serialize_field("usage", &crate::common::UsageInfoSlot::<13>(usage))?;
         state.end()
     }
 }

@@ -1,12 +1,13 @@
 use std::{
     array,
+    cell::Cell,
     sync::{
         atomic::{AtomicU64, Ordering},
         OnceLock,
     },
 };
 
-use super::{unplaced::Unplaced, InProcess, Loaded};
+use super::{refusal::RefusalBlock, unplaced::Unplaced, InProcess, Loaded};
 #[cfg(feature = "controller")]
 use crate::engine::decision::Decision;
 use crate::engine::decision::ShedReason;
@@ -140,11 +141,15 @@ pub(super) struct Owed<'e> {
     pub(super) engine: &'e InProcess,
     pub(super) reason: ShedReason,
     pub(super) name: &'static str,
+    pub(super) kept: Option<&'e Cell<Option<RefusalBlock>>>,
 }
 
 impl Drop for Owed<'_> {
     fn drop(&mut self) {
         self.engine.count_shed(self.reason, self.name);
+        if self.reason == ShedReason::Saturated {
+            super::refusal::told_overload(self.kept);
+        }
     }
 }
 
