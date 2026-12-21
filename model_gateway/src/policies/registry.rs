@@ -4125,6 +4125,100 @@ mod tests {
     }
 
     #[test]
+    fn request_prompt_tokens_load_limit_asks_single_and_pair_gateways_for_request_text() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let single_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" } },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "request.prompt_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "cap" }]
+        }))
+        .expect("single spec");
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        engine_on(
+            &reg,
+            AppliedSpec::validate(&single_doc).expect("valid single"),
+        );
+        assert!(reg.any_policy_needs_request_text(None));
+        assert!(reg.any_policy_needs_request_body(None));
+        assert!(reg.pair_needs_request_text());
+
+        let output_only_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" } },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "request.max_output_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "cap" }]
+        }))
+        .expect("output-only spec");
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        engine_on(
+            &reg,
+            AppliedSpec::validate(&output_only_doc).expect("valid output-only"),
+        );
+        assert!(!reg.any_policy_needs_request_text(None));
+        assert!(!reg.pair_needs_request_text());
+
+        let pair_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "p": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" },
+                "d": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" }
+            },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "prefill": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "load.running" },
+                                { "name": "request.prompt_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "d" },
+                "admission": "cap"
+            }]
+        }))
+        .expect("pair spec");
+        let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());
+        engine_on(&reg, AppliedSpec::validate(&pair_doc).expect("valid pair"));
+        assert!(reg.any_policy_needs_request_text(None));
+        assert!(reg.pair_needs_request_text());
+    }
+
+    #[test]
     fn the_settings_name_each_side_of_a_pair() {
         let sides = [Side::Prefill, Side::Decode, Side::Encode];
         let names = |reg: &PolicyRegistry| sides.map(|side| reg.side_policy_name(side));

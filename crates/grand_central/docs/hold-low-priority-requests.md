@@ -467,7 +467,7 @@ The roles are `single`, `prefill`, `decode` and, under the `epd` plan, `encode`.
 |---|---|---|
 | `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
-| `metrics[].name` | The name of a `load.` or `sent.` value, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
+| `metrics[].name` | The name of a `load.` or `sent.` value, `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No `candidate.` name, and no name twice in one load limit. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. A number above zero, at most 1e15. | `1` |
 | `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
 | `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |

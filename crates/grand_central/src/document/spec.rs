@@ -1714,18 +1714,11 @@ pub enum AdmissionMode {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LoadLimitMetric {
-    /// The value's name: a field of a worker's load report (`load.`), a
-    /// count of the engine's own sends (`sent.`), or a signal the document
-    /// declares, written `signal.<name>`. A load limit names a value once.
-    /// A load limit of the `single` role takes two names more:
-    /// `sent.uncached_tokens` (a send counts at the prompt left to prefill,
-    /// and a request at its estimate of that) and `sent.in_flight` (every
-    /// worker load guard the host holds on that worker, under a host that
-    /// says `counting_worker_load`). A load limit of the `prefill` or
-    /// `decode` role takes `sent.uncached_tokens` too in a host's own
-    /// process, where `pd-pair` and `epd` bindings alone name its admission:
-    /// the standalone service refuses it there. A decode worker prefills
-    /// nothing, so `sent.uncached_tokens` reads whole tokens in that role.
+    /// Metric name: a `load.` field, `sent.` count, declared `signal.<name>`,
+    /// or `request.prompt_tokens` / `request.max_output_tokens` (beside a
+    /// worker metric or signal limit). Each name appears once per load limit.
+    /// `single` also accepts `sent.in_flight` and `sent.uncached_tokens`;
+    /// `prefill` and `decode` accept `sent.uncached_tokens` in-process.
     pub name: String,
     /// What one unit of the value counts: a number above zero, at most
     /// 1e15 (default 1).
@@ -1834,7 +1827,7 @@ pub struct AdmissionLoadLimit {
     pub limit: Option<Capacity>,
     /// What is measured against the limit: one metric or more, summed as
     /// `has-room` sums its values, whatever the order of the list. No value
-    /// of a request or of a candidate is read, and no value is named twice.
+    /// of a candidate is read, and no value is named twice.
     #[serde(default = "AdmissionLoadLimit::no_metrics")]
     #[schemars(extend("minItems" = 1))]
     pub metrics: Vec<LoadLimitMetric>,
@@ -1925,6 +1918,10 @@ impl AdmissionLoadLimit {
 
     /// The worker's own running window, as a load limit's `limit`.
     pub(crate) const RUNNING_WINDOW: &'static str = "load.max_running";
+
+    pub(crate) const REQUEST_PROMPT_TOKENS: &'static str = "request.prompt_tokens";
+
+    pub(crate) const REQUEST_MAX_OUTPUT_TOKENS: &'static str = "request.max_output_tokens";
 
     const fn default_reopen() -> f64 {
         Self::REOPEN_AT_PERCENT

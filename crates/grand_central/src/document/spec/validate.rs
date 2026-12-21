@@ -1749,11 +1749,6 @@ impl PolicySpec {
             let share = load_limits::HostShare::of(catalog.reads_share(), catalog.states_hosts());
             load_limits::admitted_of(self, &signal_columns, sent, share, &mut deferred)?
         };
-        #[cfg(feature = "in-process")]
-        if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {
-            needs.loads |= loads;
-            needs.prompt_size |= sizes;
-        }
         let mut bindings = Vec::with_capacity(self.bindings.len());
         let mut live_profiles = BTreeSet::new();
         if has_shadows {

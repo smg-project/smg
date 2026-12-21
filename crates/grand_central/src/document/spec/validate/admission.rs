@@ -679,6 +679,7 @@ fn check_load_limit(
     }
     let own = sizing.takes(role);
     let mut counts_sends = false;
+    let mut reads_worker = false;
     for (index, metric) in load_limit.metrics.iter().enumerate() {
         let (name, multiplier) = (metric.name.as_str(), metric.multiplier);
         let at = At::new(format!("{}.metrics[{index}]", at.0));
@@ -687,12 +688,19 @@ fn check_load_limit(
             let reason = "a name that the load limit's metrics state once";
             return Err(at.bad("name", name, reason));
         }
-        if name.starts_with("request.") || name.starts_with("candidate.") {
-            let reason =
-                "a value of the role's workers: a load limit reads none of a request or of a candidate";
+        if name.starts_with("candidate.") {
+            let reason = "a value of the role's workers: a load limit reads none of a candidate";
             return Err(at.bad("name", name, reason));
         }
-        let term = if name == AdmissionLoadLimit::UNCACHED_TOKENS {
+        let is_request = name == AdmissionLoadLimit::REQUEST_PROMPT_TOKENS
+            || name == AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS;
+        let term = if is_request {
+            None
+        } else if name.starts_with("request.") {
+            let reason =
+                "a value of the role's workers, `request.prompt_tokens` or `request.max_output_tokens`";
+            return Err(at.bad("name", name, reason));
+        } else if name == AdmissionLoadLimit::UNCACHED_TOKENS {
             if own {
                 None
             } else {
@@ -707,10 +715,15 @@ fn check_load_limit(
         } else {
             Some(named_term(signals, &at, "name", name)?)
         };
-        let sends = match &term {
-            None => true,
-            Some(Named::Field(field)) => field.reads_sent(),
-            Some(Named::Signal(_)) => false,
+        let sends = if is_request {
+            false
+        } else {
+            reads_worker = true;
+            match &term {
+                None => true,
+                Some(Named::Field(field)) => field.reads_sent(),
+                Some(Named::Signal(_)) => false,
+            }
         };
         if !(multiplier > 0.0 && multiplier <= COST_PARAMETER_LIMIT) {
             return Err(at.bad("multiplier", multiplier, ABOVE_ZERO));
@@ -724,6 +737,14 @@ fn check_load_limit(
         return Err(at.bad("limit", UNSET, LIMIT_FORMS));
     };
     limit_of(limit, signals, at)?;
+    let by_signal = matches!(limit, Capacity::Field(name) if signal_named(name).is_some());
+    if !reads_worker && !by_signal {
+        return Err(at.bad(
+            "metrics",
+            &load_limit.metrics[0].name,
+            "at least one field or signal of the worker beside the request's own values",
+        ));
+    }
     if let Capacity::Fixed(limit) = limit {
         if !(LOAD_LIMIT_MIN..=LOAD_LIMIT_MAX).contains(limit) {
             return Err(at.bad("limit", limit, LIMIT_BOUNDS));

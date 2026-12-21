@@ -27,7 +27,7 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts,
+                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, WorkerVerdicts,
                 DECODES, ENCODERS, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
@@ -278,7 +278,7 @@ impl<'d> Loaded<'_, 'd> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         first: bool,
-    ) -> Option<Verdicts<'m>> {
+    ) -> Option<WorkerVerdicts<'m>> {
         let spec = &self.document.spec;
         if spec.engine().seat_flags() & ADMISSIONS == 0
             || !pools.first()?.admits_ahead(spec, facts.model, facts.phase)
@@ -293,7 +293,16 @@ impl<'d> Loaded<'_, 'd> {
             && !limits.scheduled()
             && limits.before_count()
             && !limits.open();
-        Some(admitted.verdicts(limits, band).shut(shut))
+        let verdicts = admitted.verdicts(limits, band).shut(shut);
+        Some(if limits.reads_request() {
+            WorkerVerdicts::Sized(verdicts.for_request(
+                limits.request_pools(),
+                facts.prompt_size(),
+                facts.max_output_tokens,
+            ))
+        } else {
+            WorkerVerdicts::Plain(verdicts)
+        })
     }
 
     fn worker_limits<'m>(

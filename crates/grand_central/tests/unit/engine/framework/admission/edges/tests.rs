@@ -49,6 +49,7 @@ fn admitted_holding(pool: usize, hold: Hold) -> (Admitted, Arc<LoadLimits>) {
         left: None,
         signals: Box::default(),
         capacity: None,
+        request_terms: super::super::RequestTerms::default(),
     };
     let mut admitted = Admitted::new(1);
     admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);

@@ -1,0 +1,26 @@
+# Each worker carries 100 per running request plus the incoming request's prompt
+# tokens and max output tokens against a limit of 1000. Among workers with room,
+# the shorter queue wins; when no worker has room, the filter refuses with 503.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          refuse_when_all_overloaded: true
+    score: [{ least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero } }]
+    pick: best
+admissions:
+  token_room:
+    load_limits:
+      single:
+        - limit: 1000
+          metrics:
+            - name: load.running
+              multiplier: 100
+            - name: request.prompt_tokens
+            - name: request.max_output_tokens
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: token_room

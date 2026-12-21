@@ -40,10 +40,71 @@ pub(crate) struct Verdicts<'a> {
     shut: bool,
 }
 
-impl Verdicts<'_> {
+#[derive(Debug)]
+pub(crate) struct RequestVerdicts<'a> {
+    inner: Verdicts<'a>,
+    request_pools: u8,
+    prompt_tokens: u32,
+    max_output_tokens: u32,
+}
+
+#[derive(Debug)]
+pub(crate) enum WorkerVerdicts<'a> {
+    Plain(Verdicts<'a>),
+    Sized(RequestVerdicts<'a>),
+}
+
+impl WorkerVerdicts<'_> {
+    #[inline(always)]
+    pub(crate) fn as_dyn(&self) -> &dyn WorkerVerdict {
+        match self {
+            Self::Plain(verdicts) => verdicts,
+            Self::Sized(verdicts) => verdicts,
+        }
+    }
+}
+
+impl<'a> Verdicts<'a> {
     pub(crate) const fn shut(mut self, shut: bool) -> Self {
         self.shut = shut;
         self
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) const fn for_request(
+        self,
+        request_pools: u8,
+        prompt_tokens: u32,
+        max_output_tokens: u32,
+    ) -> RequestVerdicts<'a> {
+        RequestVerdicts {
+            inner: self,
+            request_pools,
+            prompt_tokens,
+            max_output_tokens,
+        }
+    }
+}
+
+impl RequestVerdicts<'_> {
+    fn over_for_request(&self, member: &Since, pool: usize, word: u64) -> bool {
+        let entries = &self.inner.limits.hold.entries;
+        let unreported = word & UNREPORTED != 0;
+        let asked = (self.prompt_tokens, self.max_output_tokens);
+        for (rule, stated) in self.inner.limits.readings(&member.load) {
+            if rule.pool != pool
+                || !rule.reads_request()
+                || self.inner.limits.counts_nothing(rule)
+                || (unreported && rule.reads_report())
+            {
+                continue;
+            }
+            if !rule.room_for(entries, self.inner.level, &member.load, stated, asked) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -109,13 +170,17 @@ impl Held {
     }
 }
 
+const fn pool_of_role(role: Role) -> usize {
+    match role {
+        Role::Single | Role::Prefill => 0,
+        Role::Decode => 1,
+        Role::Encode => LoadLimits::ENCODERS,
+    }
+}
+
 impl WorkerVerdict for Verdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        let pool = match role {
-            Role::Single | Role::Prefill => 0,
-            Role::Decode => 1,
-            Role::Encode => LoadLimits::ENCODERS,
-        };
+        let pool = pool_of_role(role);
         if self.pools & (1 << pool) == 0 {
             return None;
         }
@@ -131,6 +196,33 @@ impl WorkerVerdict for Verdicts<'_> {
             word &= !self.limits.report_rules;
         }
         Some(!has_room(word, self.level))
+    }
+}
+
+impl WorkerVerdict for RequestVerdicts<'_> {
+    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
+        let pool = pool_of_role(role);
+        if self.inner.pools & (1 << pool) == 0 {
+            return None;
+        }
+        let member = member_among(&self.inner.senders, self.inner.limits, pool, key)?;
+        if member.memberships(key) == 0 {
+            return None;
+        }
+        if self.inner.shut && self.inner.limits.queue_pools & (1 << pool) != 0 {
+            return Some(true);
+        }
+        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
+        if word & UNREPORTED != 0 {
+            word &= !self.inner.limits.report_rules;
+        }
+        if !has_room(word, self.inner.level) {
+            return Some(true);
+        }
+        if self.request_pools & (1 << pool) != 0 {
+            return Some(self.over_for_request(member, pool, word));
+        }
+        Some(false)
     }
 }
 

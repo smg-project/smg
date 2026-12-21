@@ -58,7 +58,7 @@ mod worker;
 
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
-pub(crate) use worker::Verdicts;
+pub(crate) use worker::WorkerVerdicts;
 
 /// Highest level (full mark). Bands under a reserve use their own bit in [`crossed_for`].
 const CROSSED: u64 = 1;
@@ -187,6 +187,30 @@ fn running_window(worker: &dyn Worker, report: Option<&(LoadRow, u64)>) -> Optio
         .or_else(|| worker.metadata().running_window.map(u32::from))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RequestTerms {
+    pub(crate) prompt_tokens: f64,
+    pub(crate) max_output_tokens: f64,
+}
+
+impl RequestTerms {
+    #[inline(always)]
+    pub(crate) fn any(self) -> bool {
+        self.prompt_tokens != 0.0 || self.max_output_tokens != 0.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn sizes_prompt(self) -> bool {
+        self.prompt_tokens != 0.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn load_of(self, prompt_tokens: u32, max_output_tokens: u32) -> f64 {
+        f64::from(prompt_tokens) * self.prompt_tokens
+            + f64::from(max_output_tokens) * self.max_output_tokens
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LoadLimitRule {
     pub(crate) role: &'static str,
@@ -203,6 +227,7 @@ pub(crate) struct LoadLimitRule {
     pub(crate) left: Option<Arc<DispatchCredit>>,
     pub(crate) signals: Box<[SignalTerm]>,
     pub(crate) capacity: Option<OwnLimit>,
+    pub(crate) request_terms: RequestTerms,
 }
 
 impl LoadLimitRule {
@@ -354,6 +379,47 @@ impl LoadLimitRule {
             || self.terms.sent_tokens != 0.0
             || self.terms.in_flight != 0.0
             || self.uncached != 0.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn reads_request(&self) -> bool {
+        self.request_terms.any()
+    }
+
+    fn room_for(
+        &self,
+        entries: &BandEntries,
+        level: usize,
+        load: &WorkerLoad,
+        stated: &Stated,
+        (prompt_tokens, max_output_tokens): (u32, u32),
+    ) -> bool {
+        let asked = self.request_terms.load_of(prompt_tokens, max_output_tokens);
+        if asked == 0.0 {
+            return true;
+        }
+        let (mut used, mut added, mut cap) = (0.0, 0.0, f64::INFINITY);
+        for attempt in 0..3 {
+            let turn = load.restating.load(SeqCst);
+            let (held, read_cap) = stated.read();
+            cap = read_cap;
+            if !cap.is_infinite() {
+                let ((u, _), a) = if self.reads_sends() {
+                    self.live(load, turn, held, stated)
+                } else {
+                    (held, 0.0)
+                };
+                (used, added) = (u, a);
+            }
+            if turn & 1 != 0 || load.restating.load(SeqCst) == turn || attempt == 2 {
+                break;
+            }
+        }
+        if cap.is_infinite() {
+            return true;
+        }
+        let mark = entries.ceiling_of(level, cap);
+        !reaches(used + added + asked, mark, 0.0)
     }
 
     #[inline(always)]
@@ -581,6 +647,7 @@ pub(crate) struct LoadLimits {
     filtered_pools: u8,
     local_pools: u8,
     queue_pools: u8,
+    request_pools: u8,
     queue_rules: u64,
     report_rules: u64,
     counted: Box<[AtomicU32]>,
@@ -622,10 +689,13 @@ impl LoadLimits {
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
-        let mut report_rules = 0;
+        let (mut request_pools, mut report_rules) = (0, 0);
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
+            if rule.reads_request() {
+                request_pools |= pool;
+            }
             if rule.reads_report() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
             }
@@ -652,6 +722,7 @@ impl LoadLimits {
             filtered_pools,
             local_pools,
             queue_pools,
+            request_pools,
             queue_rules,
             report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
@@ -762,6 +833,16 @@ impl LoadLimits {
 
     pub(crate) const fn scheduled(&self) -> bool {
         self.bands.0 <= self.bands.1
+    }
+
+    #[inline(always)]
+    pub(crate) const fn reads_request(&self) -> bool {
+        self.request_pools != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn request_pools(&self) -> u8 {
+        self.request_pools
     }
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
@@ -2109,6 +2190,14 @@ struct Admission {
     counts: ArcSwap<Counts>,
 }
 
+impl Admission {
+    fn sizes_prompts(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.terms.sizes_sends() || rule.left.is_some() || rule.request_terms.sizes_prompt()
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Limited {
     name: Box<str>,
@@ -2448,13 +2537,20 @@ impl Admitted {
     }
 
     pub(crate) fn needs(&self) -> (bool, bool) {
-        let mut rules = self.admissions.iter().flat_map(|a| a.rules.iter());
-        let sizes = rules.any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
+        let sizes = self.admissions.iter().any(Admission::sizes_prompts);
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
         (
             self.has_load_limits(),
             sizes || limits.any(Limit::counts_tokens),
         )
+    }
+
+    pub(crate) fn sizes_prompts_at(&self, at: u32) -> bool {
+        let load_sized = self
+            .of_binding(at)
+            .and_then(|admission| self.admissions.get(admission))
+            .is_some_and(Admission::sizes_prompts);
+        load_sized || self.trues_at(at)
     }
 
     #[cfg(feature = "follower")]
@@ -3464,6 +3560,20 @@ impl Kept {
 
 impl Engine {
     pub(crate) fn admit(&mut self, admitted: Admitted) {
+        let (loads, sizes) = admitted.needs();
+        self.needs.loads |= loads;
+        self.needs.prompt_size |= sizes;
+        for (at, entry) in self.bindings.iter().enumerate() {
+            let Ok(at) = u32::try_from(at) else { break };
+            if !admitted.sizes_prompts_at(at) {
+                continue;
+            }
+            for phase in super::PHASES {
+                if entry.binding.covers(phase) {
+                    self.phase_needs[super::slot(phase)].prompt_size = true;
+                }
+            }
+        }
         if admitted.has_load_limits() {
             self.seat_flags |= ADMISSIONS;
         }
