@@ -1815,7 +1815,7 @@ impl Held {
                 let panicked = load.load_panicked.load(SeqCst);
                 cleared |= since.rejudged();
                 if !panicked && load.load_panicked.load(SeqCst) {
-                    // Rejudge once so earlier finite rules see the latched panic before clearing.
+                    // Rejudge once so rules read before the latched panic see the worker as full.
                     cleared |= since.rejudged();
                 }
             }

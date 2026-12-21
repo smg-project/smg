@@ -1040,3 +1040,68 @@ fn dirty_slot_retry_panic_on_unbound_running_window_marks_finite_in_flight_full(
     assert!(room.load_limits.open());
     assert!(room.load_limits.fits(Part::default(), FIRST));
 }
+
+#[test]
+fn unsized_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
+    let finite = live(0, 10.0);
+    let unbound = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..live(1, 10.0)
+    };
+    let (room, member, start) = single(COUNT_ONLY, vec![finite, unbound], 0);
+    assert!(!room.overloaded(0));
+    assert!(room.load_limits.open());
+
+    let member_look = Arc::clone(&member);
+    let member_load = Arc::clone(&member);
+    let saw_look = Arc::new(AtomicBool::new(false));
+    let retry_reads = Arc::new(AtomicUsize::new(0));
+    let saw_hook = Arc::clone(&saw_look);
+    look::at_the_look(move || {
+        member_look.load.rejudge.store(true, SeqCst);
+        saw_hook.store(true, SeqCst);
+    });
+
+    let saw_cb = Arc::clone(&saw_look);
+    let reads_cb = Arc::clone(&retry_reads);
+    let _hook = on_worker_load(move |_| {
+        if saw_cb.load(SeqCst)
+            && member_load.load.restating.load(SeqCst) & 1 == 0
+            && reads_cb.fetch_add(1, SeqCst) == 1
+        {
+            panic_any("unsized retry running-window panic");
+        }
+    });
+
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert!(saw_look.load(SeqCst), "look hook must run during restate");
+    assert_eq!(
+        retry_reads.load(SeqCst),
+        2,
+        "finite rule must succeed and unbound rule panic during post-turn retry"
+    );
+    assert!(
+        member.load.load_panicked.load(SeqCst),
+        "retry panic must latch load_panicked"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "finite sent.in_flight rule must be marked overloaded after unsized retry panic"
+    );
+    assert!(
+        room.overloaded(0),
+        "worker must not remain available after unsized retry panic"
+    );
+    assert!(!room.load_limits.open());
+
+    saw_look.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(2));
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(!room.overloaded(0));
+    assert!(room.load_limits.open());
+}
