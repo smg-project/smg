@@ -181,13 +181,34 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
     }
 
-    pub(super) fn missing_receipt(&self, url: &str, report: &WorkerLoadResponse) -> bool {
+    pub(super) fn missing_receipt(
+        &self,
+        url: &str,
+        report: &WorkerLoadResponse,
+        mut set: u64,
+    ) -> bool {
         let pushed = self.pushed_at.lock();
         let times = pushed.get(url);
-        report
-            .loads
-            .iter()
-            .any(|r| times.is_none_or(|m| !m.contains_key(&r.dp_rank)))
+        let missing = |r| times.is_none_or(|m| !m.contains_key(&r));
+        if report.loads.iter().any(|r| missing(r.dp_rank)) {
+            return true;
+        }
+        while set != 0 {
+            if missing(set.trailing_zeros() as i32) {
+                return true;
+            }
+            set &= set - 1;
+        }
+        false
+    }
+
+    pub(super) fn receipts_since(&self, url: &str, since: Instant) -> u64 {
+        self.pushed_at.lock().get(url).map_or(0, |times| {
+            times
+                .iter()
+                .filter(|(_, &at)| at >= since)
+                .fold(0, |mask, (&rank, _)| mask | super::rank_bit(rank))
+        })
     }
 
     #[cfg(test)]
