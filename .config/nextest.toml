@@ -1,0 +1,5 @@
+# The ZMQ fixtures pick a port before binding it. Their #[serial] lock
+# only covers one process, so give each case the runner to itself.
+[[profile.default.overrides]]
+filter = 'binary(=serial_tests)'
+threads-required = 'num-test-threads'

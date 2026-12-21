@@ -558,6 +558,31 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           bash scripts/ci_apt_install.sh $sudo -y --no-install-recommends libturbojpeg
 
+      # These shards have slow tests spread over many binaries. Run them
+      # together under one thread limit. A runner without the download
+      # still runs the same tests with Cargo.
+      - name: Install cargo-nextest
+        if: matrix.shard == 'gateway-integration' || matrix.shard == 'symphony'
+        run: |
+          version=0.9.150
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) sha=b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f ;;
+            aarch64) sha=9164568e9840c6509177086828ac7d3178c2d8feb0658b4d2bff62fa620e98c8 ;;
+            *) echo "::warning::No nextest binary for $arch, using cargo test"; exit 0 ;;
+          esac
+          dir=$(mktemp -d)
+          asset="cargo-nextest-$version-$arch-unknown-linux-gnu.tar.gz"
+          if ! curl -fsSL --max-time 30 -o "$dir/$asset" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/$asset"; then
+            echo "::warning::Could not download nextest, using cargo test"
+            exit 0
+          fi
+          echo "$sha  $dir/$asset" | sha256sum -c -
+          tar -xzf "$dir/$asset" -C "$dir" cargo-nextest
+          echo "$dir" >> "$GITHUB_PATH"
+          echo "SMG_CI_NEXTEST=1" >> "$GITHUB_ENV"
+
       - name: Build the Rust tests
         id: build-rust-tests
         timeout-minutes: 40
@@ -1032,6 +1057,7 @@ jobs:
             # read from disk: OpenAPI routes, metric names, and the Helm dashboard.
             rust-gateway: &rust-gateway
               - *rust-infra
+              - '.config/nextest.toml'
               - 'model_gateway/**'
               - 'crates/**'
               - 'clients/openapi-gen/**'
@@ -1056,6 +1082,7 @@ jobs:
               - 'crates/multimodal/**'
             rust-symphony:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/symphony/**'
               - 'crates/response_template/**'
               - 'crates/protocols/**'
@@ -1360,6 +1387,7 @@ jobs:
               ("Cargo.toml",                                     FULL),
               ("Cargo.lock",                                     FULL),
               ("rust-toolchain.toml",                            FULL),
+              (".config/nextest.toml",                          NONE),
               (".cargo/audit.toml",                              NONE),
               (".cargo/**",                                      FULL),
               # this workflow, the GPU job and the actions the lanes run; an engine's

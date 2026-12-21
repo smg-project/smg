@@ -196,6 +196,16 @@ run_commands() {
         elif [ -n "$test_args" ]; then
             # shellcheck disable=SC2086
             (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) || status=$?
+        elif [[ ${SMG_CI_NEXTEST:-} == 1 && " $cargo_args " != *" --doc "* &&
+                ( $shard == gateway-integration || $shard == symphony ) ]]; then
+            # nextest schedules across binaries and needs the runner's thread cap explicitly.
+            # shellcheck disable=SC2086
+            (set -x; cargo nextest run --no-fail-fast --test-threads="${RUST_TEST_THREADS:-num-cpus}" $cargo_args) || status=$?
+            # Cargo normally includes Symphony's doctests. The gateway has its own --doc invocation.
+            if [ "$shard" = symphony ]; then
+                # shellcheck disable=SC2086
+                (set -x; cargo test --no-fail-fast --doc $cargo_args) || status=$?
+            fi
         else
             # shellcheck disable=SC2086
             (set -x; cargo test --no-fail-fast $cargo_args) || status=$?

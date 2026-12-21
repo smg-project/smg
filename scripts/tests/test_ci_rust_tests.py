@@ -225,6 +225,11 @@ class ShardTableTests(unittest.TestCase):
         missing = sorted(set(filters["rust-infra"]) - set(filters["rust-ci"]))
         self.assertEqual(missing, [], f"rust-ci misses rust-infra patterns: {missing}")
 
+    def test_nextest_config_selects_the_shards_that_use_it(self):
+        filters = path_filters()
+        for name in ("rust-gateway", "rust-symphony"):
+            self.assertTrue(filter_matches(filters[name], ".config/nextest.toml"))
+
     def test_shard_filters_exclude_unrelated_crates(self):
         filters = path_filters()
         self.assertFalse(filter_matches(filters["rust-tokenizer"], "model_gateway/src/lib.rs"))
@@ -647,10 +652,10 @@ class ShardTableTests(unittest.TestCase):
 class RunModeTests(unittest.TestCase):
     """`run <shard>` runs every invocation of the shard and fails at the end if any did."""
 
-    def run_tokenizer(
-        self, failing_calls: set[int]
+    def run_shard(
+        self, failing_calls: set[int], shard: str = "tokenizer", **env: str
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-        """The tokenizer shard (two invocations, no metadata read) under a cargo stub on PATH that
+        """Run a shard without metadata reads under a cargo stub on PATH that
         records each call's arguments and exits 101 on the calls numbered in ``failing_calls``."""
         with tempfile.TemporaryDirectory() as tmp:
             stubs = Path(tmp) / "bin"
@@ -667,7 +672,7 @@ class RunModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             done = subprocess.run(
-                ["bash", str(SCRIPT), "run", "tokenizer"],
+                ["bash", str(SCRIPT), "run", shard],
                 capture_output=True,
                 text=True,
                 cwd=REPO,
@@ -675,12 +680,13 @@ class RunModeTests(unittest.TestCase):
                     "PATH": f"{stubs}:/usr/bin:/bin",
                     "CARGO_STUB_CALLS": str(calls),
                     "CARGO_STUB_FAIL": " ".join(str(n) for n in sorted(failing_calls)),
+                    **env,
                 },
             )
             return done, calls.read_text().splitlines()
 
     def test_a_red_invocation_does_not_stop_the_ones_after_it_and_the_shard_still_fails(self):
-        done, calls = self.run_tokenizer(failing_calls={1})
+        done, calls = self.run_shard(failing_calls={1}, SMG_CI_NEXTEST="1")
         self.assertEqual(
             calls,
             [
@@ -690,8 +696,26 @@ class RunModeTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 101, done.stderr)
 
+    def test_symphony_runs_doctests_even_if_nextest_fails(self):
+        args = script("commands", "symphony").strip()
+        done, calls = self.run_shard(set(), "symphony")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(calls, [f"test --no-fail-fast {args}"])
+        for failing in ({1}, {2}):
+            done, calls = self.run_shard(
+                failing, "symphony", SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
+            )
+            self.assertEqual(
+                calls,
+                [
+                    f"nextest run --no-fail-fast --test-threads=4 {args}",
+                    f"test --no-fail-fast --doc {args}",
+                ],
+            )
+            self.assertEqual(done.returncode, 101, done.stderr)
+
     def test_a_shard_whose_invocations_all_pass_exits_0(self):
-        done, calls = self.run_tokenizer(failing_calls=set())
+        done, calls = self.run_shard(failing_calls=set())
         self.assertEqual(len(calls), 2, done.stderr)
         self.assertEqual(done.returncode, 0, done.stderr)
 
@@ -712,45 +736,37 @@ class RunModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             base_env = {
-                **{k: v for k, v in os.environ.items() if k != "SMG_TEST_GRAND_CENTRAL"},
+                **os.environ,
                 "PATH": f"{stubs}:{os.environ['PATH']}",
                 "REAL_CARGO": real_cargo,
+                "RUST_TEST_THREADS": "4",
                 "CARGO_STUB_CALLS": str(calls),
             }
-            plain = subprocess.run(
-                ["bash", str(SCRIPT), "run", "gateway-integration"],
-                capture_output=True,
-                text=True,
-                cwd=REPO,
-                env=base_env,
-            )
-            self.assertEqual(plain.returncode, 0, plain.stderr)
-            plain_calls = calls.read_text().splitlines()
-            self.assertTrue(any(" --doc " in f" {c} " for c in plain_calls), plain_calls)
-
-            calls.write_text("")
-            gc_off = subprocess.run(
-                ["bash", str(SCRIPT), "run", "gateway-integration"],
-                capture_output=True,
-                text=True,
-                cwd=REPO,
-                env={**base_env, "SMG_TEST_GRAND_CENTRAL": "off"},
-            )
-            self.assertEqual(gc_off.returncode, 0, gc_off.stderr)
-            self.assertEqual(calls.read_text().splitlines(), plain_calls)
-
-            calls.write_text("")
-            gc = subprocess.run(
-                ["bash", str(SCRIPT), "run", "gateway-integration"],
-                capture_output=True,
-                text=True,
-                cwd=REPO,
-                env={**base_env, "SMG_TEST_GRAND_CENTRAL": "on"},
-            )
-            self.assertEqual(gc.returncode, 0, gc.stderr)
-            gc_calls = calls.read_text().splitlines()
-            self.assertEqual(len(gc_calls), len(plain_calls) - 1, gc_calls)
-            self.assertFalse(any(" --doc " in f" {c} " for c in gc_calls), gc_calls)
+            base_env.pop("SMG_TEST_GRAND_CENTRAL", None)
+            base_env.pop("SMG_CI_NEXTEST", None)
+            targets, docs = script("commands", "gateway-integration").splitlines()
+            for runner, command in (
+                ({}, "test --no-fail-fast"),
+                ({"SMG_CI_NEXTEST": "1"}, "nextest run --no-fail-fast --test-threads=4"),
+            ):
+                for mode in (None, "off", "on"):
+                    with self.subTest(command=command, mode=mode):
+                        env = {**base_env, **runner}
+                        if mode is not None:
+                            env["SMG_TEST_GRAND_CENTRAL"] = mode
+                        calls.write_text("")
+                        done = subprocess.run(
+                            ["bash", str(SCRIPT), "run", "gateway-integration"],
+                            capture_output=True,
+                            text=True,
+                            cwd=REPO,
+                            env=env,
+                        )
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        expected = [f"{command} {targets}"]
+                        if mode != "on":
+                            expected.append(f"test --no-fail-fast {docs}")
+                        self.assertEqual(calls.read_text().splitlines(), expected)
 
 
 class LintModeTests(unittest.TestCase):
