@@ -566,3 +566,264 @@ fn the_engine_over_worker_lists_reads_the_count_at_its_next_decision() {
     replica.end(2);
     assert_eq!(taken(), a, "one lease books the second yet");
 }
+
+fn assert_fast_rows_parity(objects: &Objects<Members>) {
+    let held = objects.held.read();
+    let fast = objects.fast_rows.load();
+    assert_eq!(fast.len(), held.objects.len());
+    for (&row, (_, laid)) in &held.objects {
+        let entry = fast.get(&row).expect("fast_rows entry");
+        assert!(Arc::ptr_eq(&entry.object, &laid.object));
+        assert!(Arc::ptr_eq(&entry.count, &laid.count));
+        assert_eq!(entry.dp_rank, laid.remainder.dp_rank);
+        assert!(objects.lists_rank(row, laid.remainder.dp_rank));
+        assert!(!objects.lists_rank(row, laid.remainder.dp_rank.wrapping_add(1)));
+        let found_object = objects.object_of(row).expect("object_of");
+        assert!(Arc::ptr_eq(&found_object, &laid.object));
+        let found_count = objects.count_of(row).expect("count_of");
+        assert!(Arc::ptr_eq(&found_count, &laid.count));
+    }
+}
+
+#[test]
+fn fast_rows_matches_held_across_add_replace_drain_and_remove_transitions() {
+    use smg_worker::worker::WorkerStatus as ObjectStatus;
+
+    use crate::store::{Reachability, WorkerStatus};
+
+    let replica = Replica::new();
+    assert_fast_rows_parity(&replica.objects);
+    assert!(replica.objects.count_of(WorkerId(999)).is_none());
+    assert!(replica.objects.object_of(WorkerId(999)).is_none());
+    assert!(!replica.objects.lists_rank(WorkerId(999), 0));
+
+    let a_facts = WorkerFacts {
+        dp_rank: 0,
+        dp_size: 2,
+        ..Replica::facts(A, 1)
+    };
+    let b_facts = WorkerFacts {
+        engine: A.to_string(),
+        dp_rank: 1,
+        dp_size: 2,
+        ..Replica::facts(B, 1)
+    };
+    let a = replica
+        .objects
+        .upsert(&replica.store, a_facts, Registrant::Control)
+        .expect("add a")
+        .id();
+    let b = replica
+        .objects
+        .upsert(&replica.store, b_facts, Registrant::Control)
+        .expect("add b")
+        .id();
+    assert_fast_rows_parity(&replica.objects);
+
+    {
+        let _write_guard = replica.objects.held.write();
+        assert!(replica.objects.count_of(a).is_some());
+        assert!(replica.objects.object_of(a).is_some());
+        assert!(replica.objects.lists_rank(a, 0));
+        assert!(!replica.objects.lists_rank(a, 1));
+        assert!(replica.objects.count_of(b).is_some());
+        assert!(replica.objects.object_of(b).is_some());
+        assert!(replica.objects.lists_rank(b, 1));
+        assert!(!replica.objects.lists_rank(b, 0));
+    }
+
+    let before_a = replica.at(A);
+    replica.inside_a_lay(A, &before_a, || {
+        assert_fast_rows_parity(&replica.objects);
+        let mid_count = replica.objects.count_of(a).expect("mid-lay count");
+        mid_count.booked();
+        assert_eq!(before_a.load(), 1);
+        mid_count.freed();
+    });
+    assert_fast_rows_parity(&replica.objects);
+    let after_a = replica.at(A);
+    assert!(!Arc::ptr_eq(&before_a, &after_a));
+    assert!(Arc::ptr_eq(
+        &replica.objects.object_of(a).expect("after relabel"),
+        &after_a
+    ));
+
+    let row_a = replica.objects.read_row(a).expect("row a");
+    replica
+        .objects
+        .connect_row(&replica.store, row_a.id, row_a.revision);
+    assert!(replica
+        .objects
+        .drain_row(&replica.store, row_a.id, row_a.revision));
+    assert_eq!(
+        replica.objects.object_of(a).expect("drained a").status(),
+        ObjectStatus::Draining
+    );
+    assert_fast_rows_parity(&replica.objects);
+
+    let new_a = replica.life(A, 2);
+    assert_ne!(new_a, a);
+    assert!(replica.objects.count_of(a).is_none());
+    assert!(replica.objects.object_of(a).is_none());
+    assert!(!replica.objects.lists_rank(a, 0));
+    assert_fast_rows_parity(&replica.objects);
+
+    let moved_b = replica
+        .objects
+        .upsert(
+            &replica.store,
+            WorkerFacts {
+                engine: A.to_string(),
+                dp_rank: 2,
+                dp_size: 3,
+                ..Replica::facts(B, 1)
+            },
+            Registrant::Control,
+        )
+        .expect("update rank")
+        .id();
+    assert_eq!(moved_b, b);
+    assert!(!replica.objects.lists_rank(b, 1));
+    assert!(replica.objects.lists_rank(b, 2));
+    assert_fast_rows_parity(&replica.objects);
+
+    replica.objects.follow_as(GatewayId(9));
+    let alone_facts = WorkerFacts {
+        reachable_from: Reachability::Gateway(GatewayId(10)),
+        dp_rank: 3,
+        dp_size: 4,
+        ..Replica::facts("http://c:8000", 1)
+    };
+    let c = replica
+        .objects
+        .upsert(&replica.store, alone_facts, Registrant::Control)
+        .expect("add alone")
+        .id();
+    assert!(replica.objects.lists_rank(c, 3));
+    assert_fast_rows_parity(&replica.objects);
+    let before_c = replica.objects.object_of(c).expect("alone object");
+    let row_c = replica.objects.read_row(c).expect("row c");
+    replica.store.status_told(
+        c,
+        WorkerStatus::Draining,
+        row_c.revision,
+        crate::store::LeadWord::FREE,
+        None,
+    );
+    replica.objects.copy_status(&replica.store, c);
+    let after_c = replica.objects.object_of(c).expect("rebuilt alone object");
+    assert!(!Arc::ptr_eq(&before_c, &after_c));
+    assert_eq!(after_c.status(), ObjectStatus::Draining);
+    assert_fast_rows_parity(&replica.objects);
+
+    for id in [new_a, b, c] {
+        let row = replica.objects.read_row(id).expect("standing row");
+        assert!(replica
+            .objects
+            .remove(&replica.store, row.id, row.revision)
+            .is_some());
+        assert!(replica.objects.count_of(id).is_none());
+        assert!(replica.objects.object_of(id).is_none());
+        assert!(!replica.objects.lists_rank(id, row.facts.dp_rank));
+        assert_fast_rows_parity(&replica.objects);
+    }
+    assert!(replica.objects.fast_rows.load().is_empty());
+}
+
+#[test]
+fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    let replica = Replica::new();
+    let urls: Vec<String> = (0..4).map(|i| format!("http://w{i}:8000")).collect();
+    let start = Barrier::new(5);
+    let done = AtomicBool::new(false);
+    let lookups = AtomicUsize::new(0);
+
+    thread::scope(|scope| {
+        for reader in 0..4usize {
+            let objects = &replica.objects;
+            let start = &start;
+            let done = &done;
+            let lookups = &lookups;
+            scope.spawn(move || {
+                start.wait();
+                let mut seen = 0usize;
+                let mut id = (reader as u64) + 1;
+                while !done.load(Ordering::Acquire) || seen < 2_000 {
+                    let row = WorkerId(id);
+                    if let Some(count) = objects.count_of(row) {
+                        count.booked();
+                        count.freed();
+                    }
+                    if let Some(worker) = objects.object_of(row) {
+                        assert!(worker.url().starts_with("http://w"));
+                    }
+                    let _ = objects.lists_rank(row, (id % 4) as u16);
+                    seen += 1;
+                    id = if id >= 360 { 1 } else { id + 1 };
+                }
+                lookups.fetch_add(seen, Ordering::Relaxed);
+            });
+        }
+
+        start.wait();
+        for round in 0..25u64 {
+            let inc = round * 2 + 1;
+            let mut ids = Vec::with_capacity(urls.len());
+            for (rank, url) in urls.iter().enumerate() {
+                let facts = WorkerFacts {
+                    dp_rank: rank as u16,
+                    dp_size: urls.len() as u16,
+                    ..Replica::facts(url, inc)
+                };
+                let id = replica
+                    .objects
+                    .upsert(&replica.store, facts, Registrant::Control)
+                    .expect("add")
+                    .id();
+                ids.push(id);
+            }
+            for url in &urls {
+                replica.relabel(url);
+            }
+            for &id in &ids[..2] {
+                let row = replica.objects.read_row(id).expect("row to drain");
+                replica
+                    .objects
+                    .connect_row(&replica.store, row.id, row.revision);
+                assert!(replica
+                    .objects
+                    .drain_row(&replica.store, row.id, row.revision));
+            }
+            for (rank, url) in urls[..2].iter().enumerate() {
+                let facts = WorkerFacts {
+                    dp_rank: rank as u16,
+                    dp_size: urls.len() as u16,
+                    ..Replica::facts(url, inc + 1)
+                };
+                let replaced = replica
+                    .objects
+                    .upsert(&replica.store, facts, Registrant::Control)
+                    .expect("replace")
+                    .id();
+                ids[rank] = replaced;
+            }
+            for id in ids {
+                let row = replica.objects.read_row(id).expect("row to remove");
+                assert!(replica
+                    .objects
+                    .remove(&replica.store, row.id, row.revision)
+                    .is_some());
+            }
+        }
+        done.store(true, Ordering::Release);
+    });
+
+    assert!(lookups.load(Ordering::Relaxed) >= 8_000);
+    assert_fast_rows_parity(&replica.objects);
+    assert!(replica.objects.fast_rows.load().is_empty());
+}

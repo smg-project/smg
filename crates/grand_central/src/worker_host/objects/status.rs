@@ -400,7 +400,10 @@ impl<G: Generation> Objects<G> {
             stated,
             ..standing
         };
-        let displaced = self.held.write().replace(row, Some((id.clone(), laid)));
+        let displaced = self
+            .held
+            .write()
+            .replace(row, Some((id.clone(), laid)), &self.fast_rows);
         self.unstage(displaced.as_ref().map(|old| place_of(&old.object)));
     }
 

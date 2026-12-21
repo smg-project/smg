@@ -17,6 +17,7 @@ use std::{
     time::Instant,
 };
 
+use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use smg_worker::{
@@ -133,6 +134,15 @@ enum OldLife {
     HandsOnAnew,
 }
 
+#[derive(Clone)]
+pub(super) struct FastRow {
+    pub(super) count: Arc<dyn HostCount>,
+    pub(super) object: Arc<dyn Worker>,
+    pub(super) dp_rank: u16,
+}
+
+pub(super) type FastRows = ArcSwap<FxHashMap<WorkerId, FastRow>>;
+
 #[derive(Default)]
 struct Held {
     objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
@@ -175,23 +185,23 @@ impl Held {
     }
 
     /// The trees are not notified here: `Self::end` and `Self::tell_a_list_left` do.
-    fn leave(&mut self, id: WorkerId) -> Option<Laid> {
+    fn leave(&mut self, id: WorkerId, fast_rows: &FastRows) -> Option<Laid> {
         // The rank first: it is found by the row's object.
         self.unrank(id);
-        let stood = self.replace(id, None);
+        let stood = self.replace(id, None, fast_rows);
         if let Some(tables) = &self.tables {
             tables.forget(id);
         }
         stood
     }
 
-    fn end(&mut self, id: WorkerId) -> Option<Laid> {
+    fn end(&mut self, id: WorkerId, fast_rows: &FastRows) -> Option<Laid> {
         // The trees first: the address is the standing object's.
         #[cfg(feature = "controller")]
         if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
             sent.left(laid.object.url());
         }
-        self.leave(id)
+        self.leave(id, fast_rows)
     }
 
     #[cfg(feature = "controller")]
@@ -222,11 +232,24 @@ impl Held {
 
     /// The old object's `by_object` entry leaves before the new one's is written, so a lay that
     /// writes one object twice keeps its entry.
-    fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
+    fn replace(
+        &mut self,
+        row: WorkerId,
+        laid: Option<(ObjectId, Laid)>,
+        fast_rows: &FastRows,
+    ) -> Option<Laid> {
         let Some((id, laid)) = laid else {
             let (id, stood) = self.objects.remove(&row)?;
             self.by_object.remove(&place_of(&stood.object));
+            let mut next = (**fast_rows.load()).clone();
+            next.remove(&row);
+            fast_rows.store(Arc::new(next));
             return self.rows.remove(&id);
+        };
+        let fast = FastRow {
+            count: Arc::clone(&laid.count),
+            object: Arc::clone(&laid.object),
+            dp_rank: laid.remainder.dp_rank,
         };
         let stood = self.objects.insert(row, (id.clone(), laid.clone()));
         if let Some((_, stood)) = &stood {
@@ -234,6 +257,9 @@ impl Held {
         }
         let other = self.by_object.insert(place_of(&laid.object), row);
         debug_assert!(other.is_none(), "one object stands for one row");
+        let mut next = (**fast_rows.load()).clone();
+        next.insert(row, fast);
+        fast_rows.store(Arc::new(next));
         self.rows.insert(id, laid)
     }
 }
@@ -271,6 +297,7 @@ pub struct Objects<G> {
     turn: Mutex<()>,
     /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
     held: RwLock<Held>,
+    fast_rows: FastRows,
     leaving: AtomicU32,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
@@ -344,6 +371,7 @@ impl<G: Generation> Objects<G> {
             numbers_wires: false,
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
+            fast_rows: ArcSwap::from_pointee(FxHashMap::default()),
             leaving: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
@@ -704,17 +732,17 @@ impl<G: Generation> Objects<G> {
         expect(dead_code, reason = "a controller's word to its engine asks it")
     )]
     pub(crate) fn lists_rank(&self, row: WorkerId, rank: u16) -> bool {
-        let held = self.held.read();
-        held.objects
+        self.fast_rows
+            .load()
             .get(&row)
-            .is_some_and(|(_, laid)| laid.remainder.dp_rank == rank)
+            .is_some_and(|fast| fast.dp_rank == rank)
     }
 
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
-        let held = self.held.read();
-        held.objects
+        self.fast_rows
+            .load()
             .get(&row)
-            .map(|(_, laid)| Arc::clone(&laid.object))
+            .map(|fast| Arc::clone(&fast.object))
     }
 
     pub fn len(&self) -> usize {
@@ -799,7 +827,7 @@ impl<G: Generation> Objects<G> {
                 self.registry.release_reservation(&url);
             }
         }
-        let stood = self.held.write().end(id);
+        let stood = self.held.write().end(id, &self.fast_rows);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
     }
 
@@ -819,7 +847,7 @@ impl<G: Generation> Objects<G> {
             remainder: Arc::new(RowRemainder::of(row)),
             ..standing
         };
-        held.replace(row.id, Some((id, laid)));
+        held.replace(row.id, Some((id, laid)), &self.fast_rows);
         if dialed {
             held.state(row);
         }
@@ -935,7 +963,7 @@ impl<G: Generation> Objects<G> {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
                     held.tell_a_list_left(other.row, &object, &row.facts);
-                    held.leave(other.row)
+                    held.leave(other.row, &self.fast_rows)
                 };
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
             }
@@ -988,7 +1016,7 @@ impl<G: Generation> Objects<G> {
                 #[cfg(feature = "in-process")]
                 stated: laid.stated,
             };
-            entries.replace(row.id, Some((id.clone(), first)))
+            entries.replace(row.id, Some((id.clone(), first)), &self.fast_rows)
         };
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
@@ -1027,7 +1055,9 @@ impl<G: Generation> Objects<G> {
         drop(_staged);
         self.date_status(&id, object.revision(), Since::follow);
         if standing.is_some() || left.is_some() {
-            self.held.write().replace(row.id, Some((id, laid)));
+            self.held
+                .write()
+                .replace(row.id, Some((id, laid)), &self.fast_rows);
         }
     }
 
@@ -1048,7 +1078,9 @@ impl<G: Generation> Objects<G> {
             #[cfg(feature = "in-process")]
             stated,
         };
-        self.held.write().replace(row.id, Some((id, laid)));
+        self.held
+            .write()
+            .replace(row.id, Some((id, laid)), &self.fast_rows);
     }
 }
 

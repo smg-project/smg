@@ -1,7 +1,10 @@
 //! The `cache_aware` policy's composition and its affinity stages (`prefix-affinity`,
 //! `warmup-slice`, `kv-pressure`); the affinity score is a rank, not a share.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{
+    cell::RefCell,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -1324,7 +1327,10 @@ pub struct WarmupSlice {
     hits: AtomicU64,
     shallow_seen: AtomicBool,
     divert_until: Mutex<FxHashMap<WorkerId, u64>>,
-    sizes: Mutex<Vec<u32>>,
+}
+
+thread_local! {
+    static WARMUP_SIZES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 impl WarmupSlice {
@@ -1346,7 +1352,6 @@ impl WarmupSlice {
             hits: AtomicU64::new(0),
             shallow_seen: AtomicBool::new(false),
             divert_until: Mutex::new(FxHashMap::default()),
-            sizes: Mutex::new(Vec::new()),
         }
     }
 
@@ -1376,11 +1381,12 @@ impl WarmupSlice {
     }
 
     /// The upper median, so one emptied worker does not drag the level down.
-    fn fleet_level(&self, column: &[AffinityFacts]) -> u32 {
-        let mut sizes = self.sizes.lock();
-        sizes.clear();
-        sizes.extend(column.iter().map(|held| held.indexed_blocks));
-        WarmUpRule::level(&mut sizes)
+    fn fleet_level(column: &[AffinityFacts]) -> u32 {
+        WARMUP_SIZES.with_borrow_mut(|sizes| {
+            sizes.clear();
+            sizes.extend(column.iter().map(|held| held.indexed_blocks));
+            WarmUpRule::level(sizes)
+        })
     }
 
     #[inline(never)]
@@ -1465,7 +1471,7 @@ impl WarmupSlice {
             return None;
         }
         let (level, thin_any) = if self.is_thin(smallest, largest) {
-            let level = self.fleet_level(column);
+            let level = Self::fleet_level(column);
             (level, self.is_thin(smallest, level))
         } else {
             (0, false)
