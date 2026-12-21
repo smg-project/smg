@@ -60,4 +60,24 @@ fn a_list_cuts_the_places_of_the_rows_that_carry_each_bindings_labels() {
 
     let plain = PoolRecords::new(&workers, &applied("round_robin"), &clock);
     assert!(plain.carrying.is_empty());
+
+    #[cfg(feature = "in-process")]
+    {
+        let gold_cut = pool.carrying(gold);
+        assert_eq!(
+            pool.bits_of(gold_cut),
+            Some(&[(1u64 << 0) | (1u64 << 1) | (1u64 << 4)][..])
+        );
+        assert_eq!(pool.bits_of(&gold_cut[..2]), None);
+        assert_eq!(pool.bits_of(&[0, 1, 4]), None);
+        assert_eq!(pool.bits_of(&none), Some(&[][..]));
+        let wide: Vec<_> = (0..70)
+            .map(|at| {
+                let labels: &[(&str, &str)] = if at == 64 { &[("tier", "gold")] } else { &[] };
+                carrying(at, labels)
+            })
+            .collect();
+        let wide = PoolRecords::new(&wide, &spec, &clock);
+        assert_eq!(wide.bits_of(wide.carrying(gold)), Some(&[0u64, 1u64][..]));
+    }
 }

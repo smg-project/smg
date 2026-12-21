@@ -793,9 +793,9 @@ fn decided_sizing<'p>(
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &Column, cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &Column, _: &Constraints<'_>| {
             super::super::hold::once(&mut taken, || {
-                let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills);
                 super::super::hold::sized_step(own, load_limits, facts, road, late, now, left)
             })
         },

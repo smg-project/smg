@@ -535,9 +535,9 @@ impl<'a> PairLists<'a> {
         }
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
-            |facts: &RequestFacts<'_>, prefills: &overlap::Column, cx: &Constraints<'_>| {
+            |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
                 hold::once(&mut taken, || {
-                    let left = hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    let left = hold::pair_estimate(engine, load_limits, facts, prefills);
                     hold::pair_step(engine, load_limits, facts, None, now, left)
                 })
             },
@@ -945,8 +945,10 @@ impl<'a> PairLists<'a> {
                 classes: Some(self.classes),
                 ..PairPools::default()
             };
-            let p = stated.map_or(cx.places, |s| s[0].places);
-            let places = p.filter(|_| stepped.sizes());
+            let p = stated
+                .map_or(cx.places, |s| s[0].places)
+                .filter(|_| stepped.sizes());
+            let places = overlap::Eligible::from_places(p, prefill_records);
             let over_columns = |scratch: &mut Scratch,
                                 prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
@@ -2059,9 +2061,9 @@ fn decided_sizing<'p, 'h>(
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &overlap::Column, cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
             hold::once(&mut taken, || {
-                let left = hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                let left = hold::pair_estimate(own, load_limits, facts, prefills);
                 hold::pair_step(own, load_limits, facts, late, now, left)
             })
         },

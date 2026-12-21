@@ -190,9 +190,9 @@ impl EncodeLists<'_> {
         // Under `enforce` the step reads as taken from the start.
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
-            |facts: &RequestFacts<'_>, prefills: &overlap::Column, cx: &Constraints<'_>| {
+            |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
                 super::hold::once(&mut taken, || {
-                    let left = super::hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    let left = super::hold::pair_estimate(engine, load_limits, facts, prefills);
                     super::hold::sized_step(engine, load_limits, facts, road, None, now, left)
                 })
             },
@@ -542,7 +542,10 @@ impl EncodeLists<'_> {
                 None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
             let placed = RefCell::new(&mut *placed);
-            let places = prefill_cx.places.filter(|_| stepped.sizes());
+            let places = overlap::Eligible::from_places(
+                prefill_cx.places.filter(|_| stepped.sizes()),
+                prefill_records,
+            );
             let over_columns = |scratch: &mut Scratch,
                                 prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],

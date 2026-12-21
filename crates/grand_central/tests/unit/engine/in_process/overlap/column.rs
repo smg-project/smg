@@ -310,26 +310,61 @@ fn a_sides_column_tracks_deepest_overlap_within_eligible_places() {
         phase: Phase::Prefill,
         now: NOW,
     };
-    let fill_deepest = |bed: &Bed, list: &Asked<'_>, facts: &RequestFacts<'_>, places| {
-        bed.pool.with_table(list, |table| {
-            let (mut buffers, mut col) = (Buffers::new(), Column::default());
-            table.fill(facts, None, (true, places), &mut buffers, &mut col, 4);
-            (col.deepest(), held(col.rows()))
-        })
+    let fill_deepest =
+        |bed: &Bed, list: &Asked<'_>, facts: &RequestFacts<'_>, eligible: Eligible<'_>, rows| {
+            bed.pool.with_table(list, |table| {
+                let (mut buffers, mut col) = (Buffers::new(), Column::default());
+                table.fill(facts, None, (true, eligible), &mut buffers, &mut col, rows);
+                (col.deepest(), held(col.rows()))
+            })
+        };
+    let mask_of = |places: &[u32]| {
+        let mut word = 0u64;
+        for &row in places {
+            word |= 1 << row;
+        }
+        [word]
     };
     let full = [(2, 0), (0, 0), (4, 0), (0, 0)];
+    let (deepest, rows) = fill_deepest(&bed, &list, &facts, Eligible::All, 4);
+    assert_eq!(deepest, 4, "index fill with Eligible::All");
+    assert_eq!(rows, full);
     for (places, want) in [
-        (None, 4),
-        (Some(&[][..]), 0),
-        (Some(&[1, 3][..]), 0),
-        (Some(&[0][..]), 2),
-        (Some(&[0, 1, 3][..]), 2),
-        (Some(&[0, 2][..]), 4),
-        (Some(&[2][..]), 4),
+        (&[][..], 0),
+        (&[1, 3][..], 0),
+        (&[0][..], 2),
+        (&[0, 1, 3][..], 2),
+        (&[0, 2][..], 4),
+        (&[2][..], 4),
     ] {
-        let (deepest, rows) = fill_deepest(&bed, &list, &facts, places);
-        assert_eq!(deepest, want, "index fill with places={places:?}");
-        assert_eq!(rows, full, "filtering deepest must keep full column rows");
+        let bits = mask_of(places);
+        for eligible in [Eligible::Places(places), Eligible::Bits(&bits)] {
+            let (deepest, rows) = fill_deepest(&bed, &list, &facts, eligible, 4);
+            assert_eq!(deepest, want, "index fill with {eligible:?}");
+            assert_eq!(rows, full, "filtering deepest must keep full column rows");
+        }
+    }
+
+    let (affinity, _, wide_index) = hosted(true);
+    let wide_index = wide_index.expect("the wide index");
+    store(&wide_index, 64, &hashes[..2]);
+    store(&wide_index, 65, &hashes);
+    let wide = Bed::new(affinity, paired(), 70);
+    let wide_list = Asked {
+        affinity: &wide.affinity,
+        spec: &wide.spec,
+        workers: &wide.workers,
+        ids: &wide.ids,
+        model: MODEL,
+        phase: Phase::Prefill,
+        now: NOW,
+    };
+    let word1 = [0u64, 1u64];
+    for eligible in [Eligible::Bits(&word1), Eligible::Places(&[64])] {
+        let (deepest, rows) = fill_deepest(&wide, &wide_list, &facts, eligible, 70);
+        assert_eq!(deepest, 2, "word-boundary fill with {eligible:?}");
+        assert_eq!(rows[64], (2, 0));
+        assert_eq!(rows[65], (4, 0));
     }
 
     let (affinity, _, _) = hosted(false);
@@ -354,15 +389,20 @@ fn a_sides_column_tracks_deepest_overlap_within_eligible_places() {
         now: NOW,
     };
     let rec_full = [(0, 0), (0, 4), (0, 0), (0, 0)];
+    let (deepest, rows) = fill_deepest(&rec, &rec_list, &facts, Eligible::All, 4);
+    assert_eq!(deepest, 4, "record fill with Eligible::All");
+    assert_eq!(rows, rec_full);
     for (places, want) in [
-        (None, 4),
-        (Some(&[][..]), 0),
-        (Some(&[0, 2, 3][..]), 0),
-        (Some(&[1][..]), 4),
-        (Some(&[0, 1, 2][..]), 4),
+        (&[][..], 0),
+        (&[0, 2, 3][..], 0),
+        (&[1][..], 4),
+        (&[0, 1, 2][..], 4),
     ] {
-        let (deepest, rows) = fill_deepest(&rec, &rec_list, &facts, places);
-        assert_eq!(deepest, want, "record fill with places={places:?}");
-        assert_eq!(rows, rec_full);
+        let bits = mask_of(places);
+        for eligible in [Eligible::Places(places), Eligible::Bits(&bits)] {
+            let (deepest, rows) = fill_deepest(&rec, &rec_list, &facts, eligible, 4);
+            assert_eq!(deepest, want, "record fill with {eligible:?}");
+            assert_eq!(rows, rec_full);
+        }
     }
 }

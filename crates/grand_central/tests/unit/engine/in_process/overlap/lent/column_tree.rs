@@ -419,31 +419,34 @@ fn a_request_asked_alone_at_a_sides_phase_walks_the_tree_the_pairs_side_walks() 
         assert!(ptr::eq(whole, walks.1), "one tree of the place");
         let key = entry.named.as_ref().map(|(_, key)| key);
         let mut column = Column::default();
-        for (places, want) in [
-            (Some(&[][..]), 0),
-            (Some(&[0][..]), 0),
-            (Some(&[1][..]), 4),
-            (Some(&[0, 2][..]), 0),
-            (Some(&[0, 1, 2][..]), 4),
+        for (places, bits, want) in [
+            (&[][..], 0u64, 0),
+            (&[0][..], 1 << 0, 0),
+            (&[1][..], 1 << 1, 4),
+            (&[0, 2][..], (1 << 0) | (1 << 2), 0),
+            (&[0, 1, 2][..], (1 << 0) | (1 << 1) | (1 << 2), 4),
         ] {
-            let mut decided = None;
-            walk_side(
-                Some(walks).zip(key),
-                (&bed.workers, places),
-                &paired,
-                &mut column,
-                &mut decided,
-                |_| None,
-                |rows, _| {
-                    assert_eq!(held(rows.rows()), [(0, 0), (0, 4), (0, 0), (0, 0)]);
-                    assert_eq!(rows.deepest(), want);
-                },
-            );
+            let mask = [bits];
+            for eligible in [Eligible::Places(places), Eligible::Bits(&mask)] {
+                let mut decided = None;
+                walk_side(
+                    Some(walks).zip(key),
+                    (&bed.workers, eligible),
+                    &paired,
+                    &mut column,
+                    &mut decided,
+                    |_| None,
+                    |rows, _| {
+                        assert_eq!(held(rows.rows()), [(0, 0), (0, 4), (0, 0), (0, 0)]);
+                        assert_eq!(rows.deepest(), want);
+                    },
+                );
+            }
         }
         let (mut decided, mut seen) = (None, Vec::new());
         walk_side(
             Some(walks).zip(key),
-            (&bed.workers, None),
+            (&bed.workers, Eligible::All),
             &paired,
             &mut column,
             &mut decided,

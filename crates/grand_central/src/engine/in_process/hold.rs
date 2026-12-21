@@ -1426,17 +1426,16 @@ fn pair_reads_holders<'m, const N: usize>(
         .filter(|load_limits| load_limits.sized())
 }
 
+/// `prefills` must be filled under the places of the prefill side's constraints.
 pub(super) fn pair_estimate(
     own: Loaded<'_, '_>,
     load_limits: &LoadLimits,
     facts: &RequestFacts<'_>,
     prefills: &overlap::Column,
-    cx: &Constraints<'_>,
 ) -> u32 {
     let stated = facts.prompt_size();
     let blocks = facts.blocks(own.document.spec.block_size());
     let share = Overlap::of(prefills.deepest(), true, blocks, false).share();
-    let _ = cx;
     load_limits.left(stated, share.held_of(stated))
 }
 
@@ -1566,8 +1565,8 @@ pub(super) fn sized_unleased(
     let mut taken = (enforces && !holds).then_some(Step::Go);
     let take =
         |f: &RequestFacts<'_>, l| step_as(own, limits, f, road, None, who, now, keeps, Some(l));
-    let mut step_fn = |f: &RequestFacts<'_>, p: &overlap::Column, cx: &Constraints<'_>| {
-        once(&mut taken, || take(f, pair_estimate(own, limits, f, p, cx)))
+    let mut step_fn = |f: &RequestFacts<'_>, p: &overlap::Column, _: &Constraints<'_>| {
+        once(&mut taken, || take(f, pair_estimate(own, limits, f, p)))
     };
     let mut d = run(own, request, &mut step_fn);
     let whole = || take(&request.facts, limits.left(request.facts.prompt_size(), 0));
