@@ -235,3 +235,18 @@ fn entry_lives_exactly_as_long_as_worker_handles() {
     assert!(probe.upgrade().is_none());
     drop(rebuilt);
 }
+
+#[test]
+fn followed_grpc_tls_uses_ca_certs_alone_and_rejects_bad_pem() {
+    let empty = RouterConfig {
+        client_identity: Some(b"not-used".to_vec()),
+        ..RouterConfig::default()
+    };
+    assert!(empty.followed_worker_grpc_tls().unwrap().is_none());
+
+    let bad = RouterConfig {
+        ca_certificates: vec![b"not a pem".to_vec()],
+        ..RouterConfig::default()
+    };
+    assert!(bad.followed_worker_grpc_tls().is_err());
+}

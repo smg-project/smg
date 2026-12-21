@@ -127,6 +127,10 @@ impl DiscoveryHost for Host {
     fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
         self.queue()
     }
+
+    fn supports_grpcs(&self) -> bool {
+        self.objects.registration_connector().supports_tls()
+    }
 }
 
 #[cfg(test)]

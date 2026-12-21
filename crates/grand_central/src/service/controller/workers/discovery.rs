@@ -12,11 +12,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use smg_grpc_client::engine_port::GrpcConnector;
 use smg_service_discovery::{
     start_service_discovery, DiscoveryConfig, ModelIdSource, Roles, RuntimeDiscoveryConfig,
     DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
 };
-use smg_worker::{health::overload::OverloadThresholds, jobs::WorkerJobs, worker::HttpPoolConfig};
+use smg_worker::{
+    connection::engine::EngineConnector, health::overload::OverloadThresholds, jobs::WorkerJobs,
+    worker::HttpPoolConfig,
+};
 use tokio::{sync::watch, task::JoinHandle, time};
 use tracing::error;
 
@@ -138,13 +142,17 @@ impl DiscoverySettings {
     }
 
     /// Discovery rows never store the worker key; each replica supplies worker objects with its own
-    /// key and HTTP clients if configured.
-    pub(in crate::service::controller) fn found_dial(&self) -> FoundDial {
+    /// key, HTTP clients, and gRPC TLS connector if configured.
+    pub(in crate::service::controller) fn found_dial(&self) -> Result<FoundDial, ConfigError> {
         let dial = &self.0.dial;
-        FoundDial {
+        let grpc_connector = dial
+            .grpc_tls()?
+            .map(|tls| Arc::new(GrpcConnector::with_tls(tls)) as Arc<dyn EngineConnector>);
+        Ok(FoundDial {
             credential: self.credential().map(|key| key.value().to_owned()),
             clients: (!dial.is_empty()).then(|| Arc::new(jobs::clients(dial))),
-        }
+            grpc_connector,
+        })
     }
 }
 

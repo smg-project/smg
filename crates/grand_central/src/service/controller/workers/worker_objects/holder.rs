@@ -40,6 +40,7 @@ pub(crate) fn http_clients(
 pub(crate) struct FoundDial {
     pub(crate) credential: Option<String>,
     pub(crate) clients: Option<Arc<WorkerHttpClientCache>>,
+    pub(crate) grpc_connector: Option<Arc<dyn EngineConnector>>,
 }
 
 /// An object's status leads its row's, and a decision reads status on the object.
@@ -56,7 +57,7 @@ impl WorkerObjects {
         overload: OverloadThresholds,
         found: FoundDial,
     ) -> Self {
-        Self::with_connector(store, Arc::new(GrpcConnector), overload, found)
+        Self::build(store, Arc::new(GrpcConnector), overload, found, true)
     }
 
     pub(crate) fn with_connector(
@@ -64,6 +65,16 @@ impl WorkerObjects {
         connector: Arc<dyn EngineConnector>,
         overload: OverloadThresholds,
         found: FoundDial,
+    ) -> Self {
+        Self::build(store, connector, overload, found, false)
+    }
+
+    fn build(
+        store: Arc<MemoryStore>,
+        connector: Arc<dyn EngineConnector>,
+        overload: OverloadThresholds,
+        found: FoundDial,
+        use_found_connector: bool,
     ) -> Self {
         let tables = Arc::new(KvTables::default());
         let trees = Arc::new(SentTrees::default());
@@ -74,6 +85,10 @@ impl WorkerObjects {
             .with_kv_tables(Arc::clone(&tables))
             .with_sent_trees(Arc::clone(&trees))
             .numbering_wires();
+        let objects = match found.grpc_connector.filter(|_| use_found_connector) {
+            Some(connector) => objects.with_found_connector(connector),
+            None => objects,
+        };
         let objects = match found.credential {
             Some(key) => objects.with_found_credential(key),
             None => objects,

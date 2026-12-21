@@ -22,4 +22,9 @@ pub trait DiscoveryHost: Send + Sync + 'static {
 
     /// `None` until the job queue stands: a pass then defers what it found.
     fn jobs(&self) -> Option<Arc<dyn WorkerJobs>>;
+
+    /// Whether the host can dial `grpcs://` workers over TLS.
+    fn supports_grpcs(&self) -> bool {
+        false
+    }
 }

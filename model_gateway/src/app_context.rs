@@ -277,6 +277,7 @@ pub(crate) fn effective_max_concurrent_requests(configured: i32) -> Option<usize
 pub struct AppContextBuilder {
     client: Option<Client>,
     uses_custom_client: bool,
+    uses_custom_connector: bool,
     default_request_timeout_secs: Option<u64>,
     router_config: Option<RouterConfig>,
     rate_limiter: Option<Arc<TokenBucket>>,
@@ -487,6 +488,7 @@ impl AppContextBuilder {
         Self {
             client: None,
             uses_custom_client: false,
+            uses_custom_connector: connector.is_some(),
             default_request_timeout_secs: None,
             router_config: None,
             rate_limiter: None,
@@ -1252,8 +1254,15 @@ impl AppContextBuilder {
             let followed_cache = Arc::new(WorkerHttpClientCache::new(
                 config.followed_worker_http_client_settings(),
             ));
+            let followed_connector = if self.uses_custom_connector {
+                Arc::clone(&self.engine_connector)
+            } else if let Some(tls) = config.followed_worker_grpc_tls()? {
+                Arc::new(BackendConnector::with_tls(tls))
+            } else {
+                Arc::clone(&self.engine_connector)
+            };
             let objects = Objects::new(Arc::clone(registry))
-                .with_connector(Arc::clone(&self.engine_connector))
+                .with_connector(followed_connector)
                 .with_model_aliases(config.model_aliases.clone())
                 .with_circuit_breaker(config.registration_settings().circuit_breaker)
                 .with_http_clients(Arc::clone(&followed_cache));
