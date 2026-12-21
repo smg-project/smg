@@ -1834,6 +1834,7 @@ mod tests {
             r#"{"type":"document","source":{"content":[{"bad":1}],"type":"url","url":"https://example.com/a.pdf"}}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_search_result","error_code":"bad","tool_references":[]}}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":"bad","error_code":"unavailable"}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_search_result","tool_references":[["tool_reference","a","details",null]]}}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[123],"error_code":"unavailable"}}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference"}],"error_code":"unavailable"}}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","tool_references":[{"type":"tool_reference","tool_name":"a"},{"type":"tool_reference"},{"type":"tool_reference","tool_name":"b"}],"error_code":"unavailable","error_message":"down"}}"#,
@@ -1969,6 +1970,34 @@ mod tests {
                             ..
                         }
                     )] if error_type == "tool_search_tool_result_error" && msg == "down"
+                )
+        ));
+
+        let pos_body = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_search_result","tool_references":[["tool_reference","a","details",null]]}}]}]}"#;
+        let pos = direct::<CreateMessageRequest, _>(|| {
+            serde_json::from_str::<CreateMessageRequest>(pos_body)
+        })
+        .expect("positional tool_references reads directly into Results");
+        assert!(matches!(
+            &pos.messages[0].content,
+            crate::messages::InputContent::Blocks(blocks)
+                if matches!(
+                    blocks.as_slice(),
+                    [crate::messages::InputContentBlock::ToolSearchToolResult(
+                        crate::messages::ToolSearchToolResultBlock {
+                            content: crate::messages::ToolSearchToolResultContent::Results(
+                                crate::messages::ToolSearchResultContent { tool_references, .. }
+                            ),
+                            ..
+                        }
+                    )] if matches!(
+                        tool_references.as_slice(),
+                        [crate::messages::ToolReferenceBlock {
+                            tool_name,
+                            description: Some(desc),
+                            ..
+                        }] if tool_name == "a" && desc == "details"
+                    )
                 )
         ));
     }
@@ -2521,6 +2550,9 @@ mod tests {
         use crate::messages::{CreateMessageRequest, InputContentBlock};
 
         let held_dup_with_bad_source = super::Held::Map(vec![
+            (std::borrow::Cow::Borrowed("a"), super::Held::U64(1)),
+            (std::borrow::Cow::Borrowed("b"), super::Held::U64(2)),
+            (std::borrow::Cow::Borrowed("c"), super::Held::U64(3)),
             (
                 std::borrow::Cow::Borrowed("source"),
                 super::Held::Str(std::borrow::Cow::Borrowed("not_a_source_map")),

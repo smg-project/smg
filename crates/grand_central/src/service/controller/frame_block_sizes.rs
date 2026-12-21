@@ -147,7 +147,7 @@ impl SharedSaid {
         if let Some(cap) = cap {
             warn!(%model, recorded_block_size = rec, cap, "mismatched frame block sizes reached the controller's tracking bound: further mismatches are suppressed until a model's block size of record leaves or moves");
         } else {
-            warn!(%model, frame_block_size = stated, recorded_block_size = rec, "a Decide frame's `block_size` is not this model's block size of record: its blocks match no block that a worker stores by another size (a gateway of this build hashes by the spec's `view.block_size`, or by 16 tokens)");
+            warn!(%model, frame_block_size = stated, recorded_block_size = rec, "a Decide frame's `block_size` is not this model's block size of record: its blocks match no block that a worker stores by another size (a gateway of this build hashes by an explicit `view.block_size`, the last controller-told size, or 16 tokens; a mismatch points to an explicit override, an earlier release, or an in-flight `HashingPush`)");
         }
         handed
     }

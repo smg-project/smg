@@ -12,6 +12,7 @@ use std::{
 
 use serde::{
     de::{self, value::SeqAccessDeserializer, SeqAccess, Visitor},
+    ser::{SerializeSeq, SerializeStruct},
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::{Map, Value};
@@ -36,7 +37,7 @@ use crate::{
 ///
 /// This is the main request type for `/v1/messages` endpoint.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, Validate, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Validate, schemars::JsonSchema)]
 #[validate(schema(function = "validate_message_request"))]
 pub struct CreateMessageRequest {
     /// The model that will complete your prompt.
@@ -118,6 +119,402 @@ pub struct CreateMessageRequest {
     /// `context_management`), preserved across JSON serialization.
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+/// Overwrites an empty (`None`) slot, skipping a dead drop check without
+/// `unsafe`.
+#[inline(always)]
+fn write_fresh_field<T>(slot: &mut T, value: T) {
+    std::mem::forget(std::mem::replace(slot, value));
+}
+
+macro_rules! create_message_optional_fields {
+    (
+        $( $variant:ident => $field:ident ),* $(,)?
+    ) => {
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        enum CreateMessageField {
+            Model = 0,
+            Messages = 1,
+            MaxTokens = 2,
+            $( $variant, )*
+        }
+
+        impl CreateMessageField {
+            const COUNT: usize = 3 + [$( stringify!($field) ),*].len();
+
+            #[inline(always)]
+            const fn bit(self) -> u32 {
+                1u32 << (self as u8)
+            }
+
+            #[cold]
+            const fn name(self) -> &'static str {
+                match self {
+                    Self::Model => "model",
+                    Self::Messages => "messages",
+                    Self::MaxTokens => "max_tokens",
+                    $( Self::$variant => stringify!($field), )*
+                }
+            }
+
+            #[inline]
+            fn from_str(key: &str) -> Option<Self> {
+                match key {
+                    "model" => Some(Self::Model),
+                    "messages" => Some(Self::Messages),
+                    "max_tokens" => Some(Self::MaxTokens),
+                    $( stringify!($field) => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+
+            #[inline(never)]
+            fn from_str_optional(key: &str) -> Option<Self> {
+                match key {
+                    $( stringify!($field) => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+
+        const _: () = assert!(CreateMessageField::COUNT <= u32::BITS as usize);
+
+        #[inline(never)]
+        fn finish_create_message_request_with_optional_fields<'de, A: de::MapAccess<'de>>(
+            mut field: CreateMessageField,
+            mut map: A,
+            mut model: Option<String>,
+            mut messages: Option<Vec<InputMessage>>,
+            mut max_tokens: Option<u32>,
+            mut other: Option<Map<String, Value>>,
+        ) -> Result<CreateMessageRequest, A::Error> {
+            let mut seen: u32 = field.bit();
+            if model.is_some() {
+                seen |= CreateMessageField::Model.bit();
+            }
+            if messages.is_some() {
+                seen |= CreateMessageField::Messages.bit();
+            }
+            if max_tokens.is_some() {
+                seen |= CreateMessageField::MaxTokens.bit();
+            }
+            $( let mut $field = None; )*
+            let mut unknown_key: Option<String> = None;
+
+            loop {
+                match field {
+                    CreateMessageField::Model => {
+                        write_fresh_field(&mut model, Some(map.next_value()?));
+                    }
+                    CreateMessageField::Messages => {
+                        write_fresh_field(&mut messages, Some(map.next_value()?));
+                    }
+                    CreateMessageField::MaxTokens => {
+                        max_tokens = Some(map.next_value()?);
+                    }
+                    $(
+                        CreateMessageField::$variant => {
+                            write_fresh_field(&mut $field, map.next_value()?);
+                        }
+                    )*
+                }
+                loop {
+                    let Some(next) = map.next_key_seed(OptionalKeySeed(&mut unknown_key))? else {
+                        let Some(model) = model else {
+                            return Err(de::Error::missing_field("model"));
+                        };
+                        let Some(messages) = messages else {
+                            return Err(de::Error::missing_field("messages"));
+                        };
+                        let Some(max_tokens) = max_tokens else {
+                            return Err(de::Error::missing_field("max_tokens"));
+                        };
+                        return Ok(CreateMessageRequest {
+                            model,
+                            messages,
+                            max_tokens,
+                            $( $field, )*
+                            other: other.unwrap_or_else(Map::new),
+                        });
+                    };
+                    match next {
+                        Some(known) => {
+                            let bit = known.bit();
+                            if seen & bit != 0 {
+                                return Err(de::Error::duplicate_field(known.name()));
+                            }
+                            seen |= bit;
+                            field = known;
+                            break;
+                        }
+                        None => {
+                            insert_unknown_messages_field(
+                                other.get_or_insert_with(Map::new),
+                                &mut unknown_key,
+                                &mut map,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compile-time exhaustiveness guard: adding or renaming a field on
+        // `CreateMessageRequest` fails to compile until this table matches.
+        const _: fn(&CreateMessageRequest) = |req| {
+            let CreateMessageRequest {
+                model: _,
+                messages: _,
+                max_tokens: _,
+                $( $field: _, )*
+                other: _,
+            } = req;
+        };
+
+        /// Hand-written `Deserialize` for [`CreateMessageRequest`]: parses the
+        /// three required fields directly into the return value, transitions
+        /// once on any optional field, and inserts unknown keys directly into
+        /// `other` without `#[serde(flatten)]`'s `Content` buffer.
+        impl<'de> Deserialize<'de> for CreateMessageRequest {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct CreateMessageRequestVisitor;
+
+                impl<'de> Visitor<'de> for CreateMessageRequestVisitor {
+                    type Value = CreateMessageRequest;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                        formatter.write_str("struct CreateMessageRequest")
+                    }
+
+                    // Kept out of line so serde_json's `deserialize_map` does
+                    // not duplicate the visitor inside `validated::typed`.
+                    #[inline(never)]
+                    fn visit_map<A: de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut model: Option<String> = None;
+                        let mut messages: Option<Vec<InputMessage>> = None;
+                        let mut max_tokens: Option<u32> = None;
+                        let mut other: Option<Map<String, Value>> = None;
+                        let mut unknown_key: Option<String> = None;
+
+                        while let Some(field) =
+                            map.next_key_seed(RequiredKeySeed(&mut unknown_key))?
+                        {
+                            match field {
+                                Some(CreateMessageField::Model) => {
+                                    if model.is_some() {
+                                        return Err(de::Error::duplicate_field("model"));
+                                    }
+                                    write_fresh_field(&mut model, Some(map.next_value()?));
+                                }
+                                Some(CreateMessageField::Messages) => {
+                                    if messages.is_some() {
+                                        return Err(de::Error::duplicate_field("messages"));
+                                    }
+                                    write_fresh_field(&mut messages, Some(map.next_value()?));
+                                }
+                                Some(CreateMessageField::MaxTokens) => {
+                                    if max_tokens.is_some() {
+                                        return Err(de::Error::duplicate_field("max_tokens"));
+                                    }
+                                    max_tokens = Some(map.next_value()?);
+                                }
+                                Some(optional) => {
+                                    return finish_create_message_request_with_optional_fields(
+                                        optional, map, model, messages, max_tokens, other,
+                                    );
+                                }
+                                None => {
+                                    insert_unknown_messages_field(
+                                        other.get_or_insert_with(Map::new),
+                                        &mut unknown_key,
+                                        &mut map,
+                                    )?;
+                                }
+                            }
+                        }
+
+                        let Some(model) = model else {
+                            return Err(de::Error::missing_field("model"));
+                        };
+                        let Some(messages) = messages else {
+                            return Err(de::Error::missing_field("messages"));
+                        };
+                        let Some(max_tokens) = max_tokens else {
+                            return Err(de::Error::missing_field("max_tokens"));
+                        };
+                        Ok(CreateMessageRequest {
+                            model,
+                            messages,
+                            max_tokens,
+                            $( $field: None, )*
+                            other: other.unwrap_or_else(Map::new),
+                        })
+                    }
+                }
+
+                deserializer.deserialize_map(CreateMessageRequestVisitor)
+            }
+        }
+    };
+}
+
+create_message_optional_fields! {
+    Metadata => metadata,
+    ServiceTier => service_tier,
+    StopSequences => stop_sequences,
+    Stream => stream,
+    System => system,
+    Temperature => temperature,
+    Thinking => thinking,
+    ToolChoice => tool_choice,
+    Tools => tools,
+    TopK => top_k,
+    TopP => top_p,
+    Container => container,
+    McpServers => mcp_servers,
+    Thread => thread,
+    Rid => rid,
+    OutputConfig => output_config,
+    OutputFormat => output_format,
+}
+
+#[cold]
+#[inline(never)]
+fn store_unknown_messages_key(slot: &mut Option<String>, key: &str) {
+    *slot = Some(key.to_owned());
+}
+
+#[inline(never)]
+fn lookup_optional_or_store_unknown(
+    slot: &mut Option<String>,
+    key: &str,
+) -> Option<CreateMessageField> {
+    if let Some(field) = CreateMessageField::from_str_optional(key) {
+        return Some(field);
+    }
+    *slot = Some(key.to_owned());
+    None
+}
+
+struct RequiredKeySeed<'a>(&'a mut Option<String>);
+
+impl<'de> de::DeserializeSeed<'de> for RequiredKeySeed<'_> {
+    type Value = Option<CreateMessageField>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RequiredKeySeed<'_> {
+    type Value = Option<CreateMessageField>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        match value {
+            "model" => Ok(Some(CreateMessageField::Model)),
+            "messages" => Ok(Some(CreateMessageField::Messages)),
+            "max_tokens" => Ok(Some(CreateMessageField::MaxTokens)),
+            other => Ok(lookup_optional_or_store_unknown(self.0, other)),
+        }
+    }
+
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        if let Some(field) = CreateMessageField::from_str(&value) {
+            return Ok(Some(field));
+        }
+        *self.0 = Some(value);
+        Ok(None)
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => Err(de::Error::invalid_value(
+                de::Unexpected::Bytes(value),
+                &self,
+            )),
+        }
+    }
+}
+
+struct OptionalKeySeed<'a>(&'a mut Option<String>);
+
+impl<'de> de::DeserializeSeed<'de> for OptionalKeySeed<'_> {
+    type Value = Option<CreateMessageField>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OptionalKeySeed<'_> {
+    type Value = Option<CreateMessageField>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if let Some(field) = CreateMessageField::from_str(value) {
+            return Ok(Some(field));
+        }
+        store_unknown_messages_key(self.0, value);
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        if let Some(field) = CreateMessageField::from_str(&value) {
+            return Ok(Some(field));
+        }
+        *self.0 = Some(value);
+        Ok(None)
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => Err(de::Error::invalid_value(
+                de::Unexpected::Bytes(value),
+                &self,
+            )),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn insert_unknown_messages_field<'de, A: de::MapAccess<'de>>(
+    other: &mut Map<String, Value>,
+    unknown_key: &mut Option<String>,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    let key = unknown_key.take().unwrap_or_default();
+    let value = map.next_value()?;
+    other.insert(key, value);
+    Ok(())
 }
 
 impl Normalizable for CreateMessageRequest {
@@ -2186,8 +2583,44 @@ impl<'de> Deserialize<'de> for ThinkingDisplay {
     }
 }
 
+// Distinct const slots give each hot field a single monomorphized
+// `SerializeStruct::serialize_field` site so LLVM inlines the field write and
+// folds `State::First`/`State::Rest` away without changing serialized output.
+#[repr(transparent)]
+struct SerSlot<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for SerSlot<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+macro_rules! ser_obj {
+    ($ser:expr, $name:literal; $($k:literal => $v:expr),+ $(,)?) => {{
+        let mut s = $ser.serialize_struct($name, 0usize $(+ { let _ = $k; 1 })+)?;
+        $(s.serialize_field($k, $v)?;)+
+        s.end()
+    }};
+}
+
+#[repr(transparent)]
+struct SerContentSlice<'a>(&'a [ContentBlock]);
+
+impl Serialize for SerContentSlice<'_> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for block in self.0 {
+            seq.serialize_element(block)?;
+        }
+        seq.end()
+    }
+}
+
 /// Response message from the API
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct Message {
     /// Unique object identifier
     pub id: String,
@@ -2223,8 +2656,39 @@ pub struct Message {
     pub container: Option<Value>,
 }
 
+impl Serialize for Message {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            message_type,
+            role,
+            content,
+            model,
+            stop_reason,
+            stop_sequence,
+            stop_details,
+            usage,
+            container,
+        } = self;
+        ser_obj!(serializer, "Message";
+            "id" => &SerSlot::<0, _>(id.as_str()),
+            "type" => &SerSlot::<1, _>(message_type.as_str()),
+            "role" => &SerSlot::<2, _>(role.as_str()),
+            "content" => &SerContentSlice(content),
+            "model" => &SerSlot::<3, _>(model.as_str()),
+            "stop_reason" => &SerSlot::<4, _>(stop_reason.as_ref()),
+            "stop_sequence" => &SerSlot::<5, _>(stop_sequence.as_deref()),
+            "stop_details" => &SerSlot::<6, _>(stop_details.as_ref()),
+            "usage" => &SerSlot::<34, _>(usage),
+            "container" => &SerSlot::<7, _>(container.as_ref()),
+        )
+    }
+}
+
 /// Output content block types
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     /// Text content
@@ -2291,6 +2755,103 @@ pub enum ContentBlock {
     Other(Value),
 }
 
+#[cold]
+#[inline(never)]
+fn serialize_cold_content_block<S: serde::Serializer>(
+    block: &ContentBlock,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match block {
+        ContentBlock::RedactedThinking { data } => {
+            ser_obj!(serializer, "ContentBlock"; "type" => "redacted_thinking", "data" => data)
+        }
+        ContentBlock::ServerToolUse { id, name, input } => {
+            ser_obj!(serializer, "ContentBlock"; "type" => "server_tool_use", "id" => id, "name" => name, "input" => input)
+        }
+        ContentBlock::WebSearchToolResult {
+            tool_use_id,
+            content,
+        } => {
+            ser_obj!(serializer, "ContentBlock"; "type" => "web_search_tool_result", "tool_use_id" => tool_use_id, "content" => content)
+        }
+        ContentBlock::ToolSearchToolResult {
+            tool_use_id,
+            content,
+        } => {
+            ser_obj!(serializer, "ContentBlock"; "type" => "tool_search_tool_result", "tool_use_id" => tool_use_id, "content" => content)
+        }
+        ContentBlock::ToolReference {
+            tool_name,
+            description,
+        } => {
+            let mut s = serializer
+                .serialize_struct("ContentBlock", 2 + usize::from(description.is_some()))?;
+            s.serialize_field("type", "tool_reference")?;
+            s.serialize_field("tool_name", tool_name)?;
+            if description.is_some() {
+                s.serialize_field("description", description)?;
+            } else {
+                s.skip_field("description")?;
+            }
+            s.end()
+        }
+        ContentBlock::McpToolUse {
+            id,
+            name,
+            server_name,
+            input,
+        } => {
+            ser_obj!(serializer, "ContentBlock"; "type" => "mcp_tool_use", "id" => id, "name" => name, "server_name" => server_name, "input" => input)
+        }
+        ContentBlock::McpToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => {
+            ser_obj!(serializer, "ContentBlock"; "type" => "mcp_tool_result", "tool_use_id" => tool_use_id, "content" => content, "is_error" => is_error)
+        }
+        ContentBlock::Other(value) => value.serialize(serializer),
+        ContentBlock::Text { .. }
+        | ContentBlock::ToolUse { .. }
+        | ContentBlock::Thinking { .. } => block.serialize(serializer),
+    }
+}
+
+impl Serialize for ContentBlock {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text { text, citations } => {
+                let mut s = serializer
+                    .serialize_struct("ContentBlock", 2 + usize::from(citations.is_some()))?;
+                s.serialize_field("type", &SerSlot::<8, _>("text"))?;
+                s.serialize_field("text", &SerSlot::<9, _>(text.as_str()))?;
+                if citations.is_some() {
+                    s.serialize_field("citations", citations)?;
+                } else {
+                    s.skip_field("citations")?;
+                }
+                s.end()
+            }
+            Self::Thinking {
+                thinking,
+                signature,
+            } => {
+                ser_obj!(serializer, "ContentBlock"; "type" => &SerSlot::<10, _>("thinking"), "thinking" => &SerSlot::<11, _>(thinking.as_str()), "signature" => &SerSlot::<12, _>(signature.as_str()))
+            }
+            Self::ToolUse {
+                id,
+                name,
+                input,
+                caller,
+            } => {
+                ser_obj!(serializer, "ContentBlock"; "type" => &SerSlot::<13, _>("tool_use"), "id" => &SerSlot::<14, _>(id.as_str()), "name" => &SerSlot::<15, _>(name.as_str()), "input" => input, "caller" => &SerSlot::<32, _>(caller))
+            }
+            _ => serialize_cold_content_block(self, serializer),
+        }
+    }
+}
+
 /// A content block of a kind this build does not read: any JSON object, and
 /// nothing else.
 fn deserialize_block_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
@@ -2304,7 +2865,8 @@ fn deserialize_block_object<'de, D: Deserializer<'de>>(deserializer: D) -> Resul
 
 /// The caller of a `tool_use` block, as the public API reports it: the model
 /// itself (`{"type": "direct"}`) or a server tool that issued the call.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Default, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolUseCaller {
     /// The model issued the call.
@@ -2334,6 +2896,33 @@ direct_de!(
         }
     }
 );
+
+#[cold]
+#[inline(never)]
+fn serialize_cold_tool_use_caller<S: serde::Serializer>(
+    caller: &ToolUseCaller,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match caller {
+        ToolUseCaller::CodeExecution20250825 { tool_id } => {
+            ser_obj!(serializer, "ToolUseCaller"; "type" => "code_execution_20250825", "tool_id" => tool_id)
+        }
+        ToolUseCaller::Other(value) => value.serialize(serializer),
+        ToolUseCaller::Direct => caller.serialize(serializer),
+    }
+}
+
+impl Serialize for ToolUseCaller {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Direct => {
+                ser_obj!(serializer, "ToolUseCaller"; "type" => &SerSlot::<16, _>("direct"))
+            }
+            _ => serialize_cold_tool_use_caller(self, serializer),
+        }
+    }
+}
 
 /// Stop reasons
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -2365,7 +2954,8 @@ pub enum StopReason {
 /// are always serialized; `output_tokens_details` comes with thinking and
 /// `server_tool_use` with a server tool, as the public API sends them.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[schemars(rename = "MessagesUsage")]
 pub struct Usage {
     /// The number of input tokens used
@@ -2400,6 +2990,85 @@ pub struct Usage {
 
     /// Breakdown of the output tokens, present when thinking ran
     pub output_tokens_details: Option<OutputTokensDetails>,
+}
+
+#[repr(transparent)]
+struct SerCacheCreation<'a>(&'a CacheCreation);
+
+impl Serialize for SerCacheCreation<'_> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let CacheCreation {
+            ephemeral_5m_input_tokens,
+            ephemeral_1h_input_tokens,
+        } = self.0;
+        ser_obj!(serializer, "CacheCreation";
+            "ephemeral_5m_input_tokens" => &SerSlot::<21, _>(*ephemeral_5m_input_tokens),
+            "ephemeral_1h_input_tokens" => &SerSlot::<22, _>(*ephemeral_1h_input_tokens),
+        )
+    }
+}
+
+#[repr(transparent)]
+struct SerOutputTokensDetails<'a>(&'a OutputTokensDetails);
+
+impl Serialize for SerOutputTokensDetails<'_> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let OutputTokensDetails { thinking_tokens } = self.0;
+        ser_obj!(serializer, "OutputTokensDetails"; "thinking_tokens" => &SerSlot::<25, _>(*thinking_tokens))
+    }
+}
+
+impl Serialize for Usage {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            input_tokens,
+            output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
+            cache_creation,
+            server_tool_use,
+            service_tier,
+            inference_geo,
+            output_tokens_details,
+        } = self;
+        let len = 7
+            + usize::from(server_tool_use.is_some())
+            + usize::from(output_tokens_details.is_some());
+        let mut s = serializer.serialize_struct("Usage", len)?;
+        s.serialize_field("input_tokens", &SerSlot::<17, _>(*input_tokens))?;
+        s.serialize_field("output_tokens", &SerSlot::<18, _>(*output_tokens))?;
+        s.serialize_field(
+            "cache_creation_input_tokens",
+            &SerSlot::<19, _>(*cache_creation_input_tokens),
+        )?;
+        s.serialize_field(
+            "cache_read_input_tokens",
+            &SerSlot::<20, _>(*cache_read_input_tokens),
+        )?;
+        s.serialize_field(
+            "cache_creation",
+            &SerSlot::<35, _>(cache_creation.as_ref().map(SerCacheCreation)),
+        )?;
+        if server_tool_use.is_some() {
+            s.serialize_field("server_tool_use", server_tool_use)?;
+        } else {
+            s.skip_field("server_tool_use")?;
+        }
+        s.serialize_field("service_tier", &SerSlot::<23, _>(service_tier.as_deref()))?;
+        s.serialize_field("inference_geo", &SerSlot::<24, _>(inference_geo.as_deref()))?;
+        if let Some(details) = output_tokens_details {
+            s.serialize_field(
+                "output_tokens_details",
+                &Some(SerOutputTokensDetails(details)),
+            )?;
+        } else {
+            s.skip_field("output_tokens_details")?;
+        }
+        s.end()
+    }
 }
 
 /// Cache creation breakdown by cache lifetime
@@ -2474,7 +3143,8 @@ pub struct ServerToolUsage {
 }
 
 /// Server-sent event wrapper
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MessageStreamEvent {
     /// Start of a new message
@@ -2502,6 +3172,39 @@ pub enum MessageStreamEvent {
     Ping,
     /// Error event
     Error { error: ErrorResponse },
+}
+
+impl Serialize for MessageStreamEvent {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::ContentBlockDelta { index, delta } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<26, _>("content_block_delta"), "index" => &SerSlot::<27, _>(*index), "delta" => &SerSlot::<33, _>(delta))
+            }
+            Self::MessageStart { message } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_start", "message" => message)
+            }
+            Self::MessageDelta { delta, usage } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_delta", "delta" => delta, "usage" => usage)
+            }
+            Self::MessageStop => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_stop")
+            }
+            Self::ContentBlockStart {
+                index,
+                content_block,
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_start", "index" => index, "content_block" => content_block)
+            }
+            Self::ContentBlockStop { index } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_stop", "index" => index)
+            }
+            Self::Ping => ser_obj!(serializer, "MessageStreamEvent"; "type" => "ping"),
+            Self::Error { error } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => "error", "error" => error)
+            }
+        }
+    }
 }
 
 impl MessageStreamEvent {
@@ -2570,7 +3273,8 @@ pub struct MessageDeltaUsage {
 }
 
 /// Content block delta for streaming updates
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[expect(
     clippy::enum_variant_names,
@@ -2587,6 +3291,43 @@ pub enum ContentBlockDelta {
     SignatureDelta { signature: String },
     /// Citations delta
     CitationsDelta { citation: Citation },
+}
+
+#[cold]
+#[inline(never)]
+fn serialize_cold_content_block_delta<S: serde::Serializer>(
+    delta: &ContentBlockDelta,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match delta {
+        ContentBlockDelta::ThinkingDelta { thinking } => {
+            ser_obj!(serializer, "ContentBlockDelta"; "type" => "thinking_delta", "thinking" => thinking)
+        }
+        ContentBlockDelta::SignatureDelta { signature } => {
+            ser_obj!(serializer, "ContentBlockDelta"; "type" => "signature_delta", "signature" => signature)
+        }
+        ContentBlockDelta::CitationsDelta { citation } => {
+            ser_obj!(serializer, "ContentBlockDelta"; "type" => "citations_delta", "citation" => citation)
+        }
+        ContentBlockDelta::TextDelta { .. } | ContentBlockDelta::InputJsonDelta { .. } => {
+            delta.serialize(serializer)
+        }
+    }
+}
+
+impl Serialize for ContentBlockDelta {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::TextDelta { text } => {
+                ser_obj!(serializer, "ContentBlockDelta"; "type" => &SerSlot::<28, _>("text_delta"), "text" => &SerSlot::<29, _>(text.as_str()))
+            }
+            Self::InputJsonDelta { partial_json } => {
+                ser_obj!(serializer, "ContentBlockDelta"; "type" => &SerSlot::<30, _>("input_json_delta"), "partial_json" => &SerSlot::<31, _>(partial_json.as_str()))
+            }
+            _ => serialize_cold_content_block_delta(self, serializer),
+        }
+    }
 }
 
 /// Error response
