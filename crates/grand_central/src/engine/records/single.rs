@@ -25,17 +25,15 @@ pub(crate) fn pick_drawn(
             rows.resize(pool.len(), Candidate::default());
         }
         let rows = &mut rows[..pool.len()];
-        let singly = Singly::new(pool, workers, live);
-        let target = engine.pick_drawn(
+        let mut singly = Singly::new(pool, workers, live);
+        engine.pick_drawn(
             profile,
             facts,
             &pool.fixed,
             rows,
             |fixed, row| singly.write(fixed, row),
             scratch,
-        );
-        pool.paid(&singly);
-        target
+        )
     })
 }
 
@@ -55,7 +53,7 @@ pub(crate) fn pick_drawn_ruled(
             rows.resize(pool.len(), Candidate::default());
         }
         let rows = &mut rows[..pool.len()];
-        let singly = Singly::new(pool, workers, live);
+        let mut singly = Singly::new(pool, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| {
             let worker = workers.get(fixed.position as usize);
             let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
@@ -64,7 +62,7 @@ pub(crate) fn pick_drawn_ruled(
             }
             taken
         };
-        let target = engine.pick_drawn_admitted(
+        engine.pick_drawn_admitted(
             profile,
             facts,
             &unsaid,
@@ -72,9 +70,7 @@ pub(crate) fn pick_drawn_ruled(
             rows,
             &mut write,
             scratch,
-        );
-        pool.paid(&singly);
-        target
+        )
     })
 }
 
@@ -100,9 +96,9 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let singly = Singly::new(self, workers, live);
+        let mut singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        let decision = engine.decide_drawn::<AGAIN>(
+        engine.decide_drawn::<AGAIN>(
             drawn,
             facts,
             unsaid,
@@ -111,9 +107,7 @@ impl PoolRecords {
             &mut write,
             cx,
             scratch,
-        );
-        self.paid(&singly);
-        decision
+        )
     }
 
     #[inline(never)]
@@ -140,9 +134,9 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let singly = Singly::new(self, workers, live);
+        let mut singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        let claimed = engine.decide_claimed(
+        engine.decide_claimed(
             drawn,
             facts,
             unsaid,
@@ -151,9 +145,7 @@ impl PoolRecords {
             &mut write,
             cx,
             scratch,
-        );
-        self.paid(&singly);
-        claimed
+        )
     }
 
     #[inline(never)]
@@ -440,11 +432,11 @@ fn by_canary_as<const VETOED: bool>(
                 if !drawn.claims() {
                     if cx.places.is_none() {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
-                        let singly = Singly::new(pool, workers, live);
+                        let mut singly = Singly::new(pool, workers, live);
                         let mut write = |fixed: &Candidate, row: &mut Candidate| {
                             singly.write_once(fixed, row, written, mark);
                         };
-                        let decision = engine.decide_drawn::<false>(
+                        return engine.decide_drawn::<false>(
                             drawn,
                             facts,
                             &unsaid,
@@ -454,8 +446,6 @@ fn by_canary_as<const VETOED: bool>(
                             cx,
                             scratch,
                         );
-                        pool.paid(&singly);
-                        return decision;
                     }
                 } else if let Some(decision) = pool.claim(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,

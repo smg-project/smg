@@ -122,7 +122,7 @@ fn assert_drawn_as_written(
         );
     }
     if draws as u64 == seeds {
-        assert_eq!(drawn_pool.conversions(), 1);
+        assert_eq!(drawn_pool.conversions(), u64::from(converted));
     }
     draws
 }

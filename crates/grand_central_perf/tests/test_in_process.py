@@ -366,7 +366,7 @@ class InProcess(unittest.TestCase):
 
     def test_refusals_before_a_pick_can_leave_the_list_partly_read(self):
         for limit, workers, mode, converted in [
-            ("admission", 8, "enforce", 1),
+            ("admission", 8, "enforce", 0),
             ("admission", 8, "refused", 0),
             ("both", 512, "refused", 0),
             ("tenant", 4096, "refused", 0),

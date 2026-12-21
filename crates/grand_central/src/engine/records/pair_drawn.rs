@@ -100,7 +100,7 @@ impl PoolRecords {
         if decode_rows.len() < decodes.len() {
             decode_rows.resize(decodes.len(), Candidate::default());
         }
-        let (prefill_singly, decode_singly) = if RESTS {
+        let (mut prefill_singly, mut decode_singly) = if RESTS {
             (
                 Singly::rested(prefills, prefill_workers, prefill_live),
                 Singly::rested(decodes, decode_workers, decode_live),
@@ -140,8 +140,6 @@ impl PoolRecords {
             room,
             &mut fallback,
         );
-        prefills.paid(&prefill_singly);
-        decodes.paid(&decode_singly);
         if !decided {
             return Err(fallback);
         }

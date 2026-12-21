@@ -233,7 +233,7 @@ fn draw_shadow(
     buffers: &mut Buffers,
 ) -> (Decision, Shadow) {
     let (rows, written, mark, scratch) = buffers.stamped(pool.len());
-    let singly = Singly::new(pool, workers, live);
+    let mut singly = Singly::new(pool, workers, live);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         singly.write_once(fixed, row, written, mark);
     };
@@ -278,7 +278,6 @@ fn draw_shadow(
             scratch,
         )
     }));
-    pool.paid(&singly);
     let outcome = match ran {
         Ok(decision) => Shadow::Said(Shadowed {
             binding,

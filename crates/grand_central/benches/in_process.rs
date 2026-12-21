@@ -97,8 +97,9 @@ use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{
-        AppliedSpec, Bounds, IndexKind, KeySourceSpec, PolicySpec, ProfileNames, ProfileSpec,
-        RoutingKeySpec, RulePlaced, ScoreSpec, ShadowSpec, TenantSpec, MANUAL_SESSION_HEADER,
+        AppliedSpec, Bounds, IndexKind, KeySourceSpec, PickSpec, PickStage, PolicySpec,
+        ProfileNames, ProfileSpec, RoutingKeySpec, RulePlaced, ScoreSpec, ShadowSpec, TenantSpec,
+        MANUAL_SESSION_HEADER,
     },
     engine::{
         Decided, FixedFacts, Header, Identity, InProcess, InTheWay, LendsLists, Phase, Place,
@@ -2703,7 +2704,18 @@ fn measure(
         }
         _ => false,
     };
-    let check_list = spec.needs().loads && !one_pick && !admitted::refuses_before_pick(run);
+    let draws = (run.cell.document)().profiles.values().any(|profile| {
+        matches!(
+            &profile.pick,
+            PickSpec::Name(name)
+                if matches!(name.as_str(), "power-of-two" | "power-of-two-count-first")
+        ) || matches!(
+            &profile.pick,
+            PickSpec::Params(PickStage::Best(best)) if best.sample > 0
+        )
+    }) || spec.needs().affinity;
+    let check_list =
+        spec.needs().loads && !one_pick && !draws && !admitted::refuses_before_pick(run);
     if let Some(read) = converted.as_ref().filter(|_| check_list) {
         assert!(read() > 0, "the list converted its reports during warm-up");
     }
