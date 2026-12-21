@@ -2,6 +2,7 @@ use openai_protocol::chat::ChatCompletionRequest;
 use validator::Validate;
 
 mod chat;
+mod common;
 mod completion;
 mod decisions;
 mod deepseek_profile;
