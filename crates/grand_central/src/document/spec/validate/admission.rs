@@ -480,7 +480,6 @@ fn check_hold(
         return Err(at.bad("size", 0, "a whole number from 1 to 65535"));
     }
     check_refusal(&scheduler.refusal, &at)?;
-    check_queues(scheduler, &at)?;
     if admission.load_limits.get(SIDES[1]).is_some_and(|limits| {
         limits
             .iter()
@@ -501,7 +500,7 @@ fn check_hold(
             ));
         }
     }
-    Ok(())
+    check_queues(scheduler, &at)
 }
 
 pub(super) fn bands_of(queues: &[AdmissionQueue], queue: &AdmissionQueue) -> (i32, i32) {

@@ -892,7 +892,8 @@ impl InProcess {
         (guard, state)
     }
 
-    /// Call before dispatch notification for a single placement.
+    /// Call before dispatch notification for a single or prefill placement, or from
+    /// [`Self::replica_guard_added`] for a live replica.
     pub(crate) fn primary_guard_added(
         door: &'static Self,
         worker: WorkerId,
@@ -904,6 +905,8 @@ impl InProcess {
         Some(GuardHold::new(door, room, listed, worker, rank, lease))
     }
 
+    /// For a replica of a live primary guard, once the replica has raised `worker.load()`:
+    /// judges the worker's `sent.in_flight` members, then takes the lease's guard credit.
     pub(crate) fn replica_guard_added(
         door: &'static Self,
         worker: WorkerId,

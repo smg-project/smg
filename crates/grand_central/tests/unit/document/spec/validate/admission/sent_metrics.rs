@@ -262,22 +262,37 @@ fn sent_in_flight_is_validated_by_role_and_host_capability() {
         assert_eq!(path, "bindings[0].admission");
 
         for order in ["first-fit", "best-fit"] {
-            let mut sized = paired.clone();
-            let queue = &mut sized
-                .admissions
-                .get_mut("held")
-                .unwrap()
-                .scheduler
-                .as_mut()
-                .unwrap()
-                .queues[0];
-            queue.order = Some(serde_json::from_value(json!(order)).expect("order"));
-            queue.starvation_threshold_ms = Some(500);
-            assert_eq!(
-                refused_field(&sized),
-                bad("admissions.held.scheduler.queues[0].order", order),
-                "prefill sent.in_flight refuses {order}"
-            );
+            for threshold in [None, Some(500)] {
+                let mut sized = paired.clone();
+                let queue = &mut sized
+                    .admissions
+                    .get_mut("held")
+                    .unwrap()
+                    .scheduler
+                    .as_mut()
+                    .unwrap()
+                    .queues[0];
+                queue.order = Some(serde_json::from_value(json!(order)).expect("order"));
+                queue.starvation_threshold_ms = threshold;
+                match sized
+                    .validate()
+                    .expect_err("prefill sent.in_flight refuses order")
+                {
+                    SpecError::BadField {
+                        path,
+                        value,
+                        reason,
+                    } => {
+                        assert_eq!(path, "admissions.held.scheduler.queues[0].order");
+                        assert_eq!(value, order);
+                        assert!(
+                            reason.contains("supported with `prefill` `sent.in_flight`"),
+                            "{order} ({threshold:?}): {reason}"
+                        );
+                    }
+                    other => panic!("expected BadField for {order} ({threshold:?}), got {other:?}"),
+                }
+            }
         }
     }
 }

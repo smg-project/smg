@@ -775,6 +775,8 @@ impl RequestEnd {
                     None => Box::new(InFlightDrop::new(door, worker, rank)),
                 };
             replica = replica.keeping_with_release(hook);
+        } else if let Some(drop) = guard.kept_ref::<InFlightDrop>() {
+            replica = replica.keeping_with_release(Box::new(drop.replicate()));
         }
         if end.0.is_empty() {
             replica

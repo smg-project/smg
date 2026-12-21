@@ -268,16 +268,43 @@ impl PinOwed {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DropTarget(pub(super) &'static InProcess, pub(super) (WorkerId, u16));
+
+impl fmt::Debug for DropTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DropTarget").field(&self.1).finish()
+    }
+}
+
 #[derive(Debug)]
 enum Owed {
     Counts(SendOwed),
     Table(PinOwed),
+    DropOnly(DropTarget),
 }
 
 impl Encoders {
+    #[cfg(feature = "follower")]
     #[must_use]
     pub(crate) fn named(workers: Vec<Arc<dyn Worker>>, one: bool) -> Self {
         Self(Some(Self::room(workers.into_boxed_slice(), one, None)))
+    }
+
+    pub(crate) fn set_workers(&mut self, workers: Vec<Arc<dyn Worker>>, one: bool) {
+        let named = self
+            .0
+            .get_or_insert_with(|| Self::room(Box::default(), false, None));
+        named.workers = workers.into_boxed_slice();
+        named.one = one;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn in_flight_drop(door: &'static InProcess, rank: (WorkerId, u16)) -> Self {
+        let mut named = take_room();
+        named.send = Some(Owed::DropOnly(DropTarget(door, rank)));
+        Self(Some(named))
     }
 
     fn room(workers: Box<[Arc<dyn Worker>]>, one: bool, send: Option<Owed>) -> Box<Named> {
@@ -443,6 +470,7 @@ impl Encoders {
             .is_some_and(|named| match named.send.as_ref() {
                 Some(Owed::Counts(send)) => send.owes == Owes::Send,
                 Some(Owed::Table(pin)) => pin.owes == Owes::Send,
+                Some(Owed::DropOnly(_)) => false,
                 None => false,
             })
     }
@@ -465,6 +493,7 @@ impl Encoders {
                 (pin.stated.worker, stated_rank(&worker.metadata().spec)),
                 None,
             )),
+            Owed::DropOnly(target) => Some((target.0, target.1, None)),
         }
     }
 
@@ -662,7 +691,14 @@ impl Placement<'_> {
             }
             None => {
                 let share = pick.map_or_else(Share::default, |pick| pick.share_at(index));
-                owes((target.id, target.dp_rank)).stating(share)
+                let mut encoders = owes((target.id, target.dp_rank)).stating(share);
+                if decode.is_some()
+                    && encoders.0.is_none()
+                    && super::placed::is_unobservable(worker.as_ref())
+                {
+                    encoders = Encoders::in_flight_drop(engine.object, (target.id, target.dp_rank));
+                }
+                encoders
             }
         };
         debug_assert_eq!(
@@ -812,10 +848,8 @@ impl Placement<'_> {
     }
 
     pub(super) fn reads_in_flight(&self) -> bool {
-        self.held
-            .guard()
-            .and_then(|held| held.door())
-            .is_some_and(|door| door.reads_in_flight())
+        self.in_flight_target()
+            .is_some_and(|(door, ..)| door.reads_in_flight())
     }
 
     pub(super) fn in_flight_target(

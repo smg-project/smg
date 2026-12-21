@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 
+use smg_worker::identity::basic::WorkerLoadGuard;
+
 use super::{
     in_flight::{counting_hosted, counting_validated, recording_waker, zero_load_snapshot},
     put_out::putting_out,
@@ -181,7 +183,7 @@ async fn no_prefill_worker_takes_a_pair_past_its_limit() {
     }
     assert_eq!(in_flight(), [1, 1], "one pair a worker");
     let ticket = held_pair(engine, &sides);
-    let (freed, load, _decode) = placed.remove(0);
+    let (freed, load, _decode) = placed.remove(1);
     drop(load);
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let (worker, mut unsent, _decode) = pair(engine, &sides, Some(ticket)).expect("its turn");
@@ -332,9 +334,11 @@ async fn a_replicated_prefill_batch_guard_counts_every_replica_for_preemption() 
 
 #[tokio::test]
 async fn a_prefill_split_before_reload_wakes_new_in_flight_ticket_before_decode() {
-    for with_gen1_admission in [true, false] {
+    for (with_gen1_admission, after_prefill) in [(true, true), (false, true), (false, false)] {
         let mut gen1 = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-        gen1.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        if after_prefill {
+            gen1.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        }
         if with_gen1_admission {
             let sent = json!({
                 "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }]
@@ -343,18 +347,34 @@ async fn a_prefill_split_before_reload_wakes_new_in_flight_ticket_before_decode(
         }
         let mut gen2 = prefill_limit(1);
         gen2.generation = 2;
-        gen2.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        if after_prefill {
+            gen2.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        }
 
         let engine = counting_hosted(&gen1);
         let (sides, prefill) = unobservable_sides();
 
-        let placement = engine.place(&sides.request(true)).expect("gen1 room");
-        assert!(placement.decode_chosen(), "decode stands chosen");
+        let placement = engine
+            .place(&sides.request(after_prefill))
+            .expect("gen1 room");
+        assert_eq!(placement.decode_chosen(), after_prefill);
+        assert_eq!(
+            placement.owes_events(),
+            with_gen1_admission || after_prefill
+        );
         let pair = PlacedPair::by_engine(placement, Stated::nothing()).expect("pair");
+        assert_eq!(
+            pair.prefill.tells_end(),
+            with_gen1_admission || after_prefill
+        );
         let (worker, unsent, _) = pair.prefill.unsent();
-        let mut unsent = unsent.expect("owed");
-        let ahead = unsent.ahead(worker, None);
-        let load = unsent.sent(ahead);
+        let load = match unsent {
+            Some(mut unsent) => {
+                let ahead = unsent.ahead(worker, None);
+                unsent.sent(ahead)
+            }
+            None => WorkerLoadGuard::with_key(worker, None),
+        };
         assert_eq!(prefill.load(), 1);
 
         engine
@@ -370,11 +390,60 @@ async fn a_prefill_split_before_reload_wakes_new_in_flight_ticket_before_decode(
         assert_eq!(prefill.load(), 0);
         assert!(
             woke.0.load(Ordering::SeqCst),
-            "pre-reload prefill drop wakes gen2 ticket before decode (admitted={with_gen1_admission})"
+            "pre-reload prefill drop wakes gen2 ticket before decode (admitted={with_gen1_admission}, after_prefill={after_prefill})"
         );
         assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
         drop(pair.decode);
     }
+
+    let plain = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = counting_hosted(&plain);
+    let obs_sides = Sides::one_prefill();
+    let obs_pair = PlacedPair::by_engine(
+        engine.place(&obs_sides.request(false)).expect("obs room"),
+        Stated::nothing(),
+    )
+    .expect("obs pair");
+    assert!(
+        obs_pair.prefill.unsent().1.is_none(),
+        "observable BasicWorker unleased prefill carries no DropOnly wrapper"
+    );
+
+    let (unobs_sides, prefill) = unobservable_sides();
+    let unobs_pair = PlacedPair::by_engine(
+        engine
+            .place(&unobs_sides.request(false))
+            .expect("unobs room"),
+        Stated::nothing(),
+    )
+    .expect("unobs pair");
+    let (worker, unsent, _) = unobs_pair.prefill.unsent();
+    let primary = unsent.expect("drop target").ahead(worker, None);
+    let replica = RequestEnd::kept_by_replica_of(&primary);
+    assert_eq!(prefill.load(), 2);
+
+    let mut gen2 = prefill_limit(1);
+    gen2.generation = 2;
+    engine
+        .apply(counting_validated(&gen2))
+        .expect("gen2 applies");
+    let ticket = held_pair(engine, &unobs_sides);
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    drop(primary);
+    assert_eq!(prefill.load(), 1);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+    drop(replica);
+    assert_eq!(prefill.load(), 0);
+    assert!(
+        woke.0.load(Ordering::SeqCst),
+        "dropping last replica of unleased pre-reload prefill wakes gen2 ticket"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop((obs_pair.decode, unobs_pair.decode));
 }
 
 #[tokio::test]
