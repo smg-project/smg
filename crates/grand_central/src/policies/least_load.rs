@@ -8,7 +8,7 @@ use crate::{
     engine::{
         decision::Target,
         framework::{ScoreFront, Scorer, TieBand},
-        view::{Candidate, LoadRow, RequestFacts, Role, WorkerId},
+        view::{Candidate, DecodeKv, LoadRow, RequestFacts, Role, WorkerId},
     },
     policies::standard_filters,
     stages::{
@@ -529,25 +529,32 @@ impl LeastLoad {
         sends: &impl ReportedSends,
         (o0, o1): (&mut f32, &mut f32),
     ) -> TieBand {
-        let (s0, s1) = (Self::stated_rate(c0, r0), Self::stated_rate(c1, r1));
-        let drain = |c: &Candidate, stated: u32, peer: u32| {
-            if Self::uses_default_rate(c.role) {
-                self.default_throughput
-            } else if stated > 0 {
-                stated as f32
-            } else if peer > 0 {
-                peer as f32
-            } else {
-                self.default_throughput
-            }
-        };
-        let kv = facts
-            .decode_kv
-            .filter(|_| c0.decode_comparable() && c1.decode_comparable());
+        if let Some(view) = facts.decode_kv {
+            return self.reported_pair_kv(facts, view, (c0, c1), (r0, r1), sends, (o0, o1));
+        }
+        self.reported_pair_with(facts, (c0, c1), (r0, r1), sends, (None, None, 0), (o0, o1))
+    }
+
+    #[inline(never)]
+    fn reported_pair_kv(
+        &self,
+        facts: &RequestFacts<'_>,
+        view: &DecodeKv<'_>,
+        (c0, c1): (&Candidate, &Candidate),
+        (r0, r1): (&LoadRow, &LoadRow),
+        sends: &impl ReportedSends,
+        (o0, o1): (&mut f32, &mut f32),
+    ) -> TieBand {
         let decode_slot = |c: &Candidate| c.decode_slot.filter(|_| c.role == Role::Decode);
-        let (a0, a1, pool_mean) = match kv {
+        let kv = if c0.decode_comparable() && c1.decode_comparable() {
             #[cfg(feature = "in-process")]
-            Some(view) if view.pool_rows != 2 => {
+            if view.pool_rows == 2 {
+                (
+                    decode_slot(c0).and_then(|slot| view.slot_tokens(slot)),
+                    decode_slot(c1).and_then(|slot| view.slot_tokens(slot)),
+                    view.mean_active_tokens,
+                )
+            } else {
                 let s0 = decode_slot(c0).and_then(|slot| view.slot(slot));
                 let s1 = decode_slot(c1).and_then(|slot| view.slot(slot));
                 let mut accum = DecodeActiveKvMean::default();
@@ -563,12 +570,39 @@ impl LeastLoad {
                     accum.mean_active_tokens(),
                 )
             }
-            Some(view) => (
+            #[cfg(not(feature = "in-process"))]
+            (
                 decode_slot(c0).and_then(|slot| view.slot_tokens(slot)),
                 decode_slot(c1).and_then(|slot| view.slot_tokens(slot)),
                 view.mean_active_tokens,
-            ),
-            None => (None, None, 0),
+            )
+        } else {
+            (None, None, 0)
+        };
+        self.reported_pair_with(facts, (c0, c1), (r0, r1), sends, kv, (o0, o1))
+    }
+
+    #[inline(always)]
+    fn reported_pair_with(
+        &self,
+        facts: &RequestFacts<'_>,
+        (c0, c1): (&Candidate, &Candidate),
+        (r0, r1): (&LoadRow, &LoadRow),
+        sends: &impl ReportedSends,
+        (a0, a1, pool_mean): (Option<u32>, Option<u32>, u32),
+        (o0, o1): (&mut f32, &mut f32),
+    ) -> TieBand {
+        let (s0, s1) = (Self::stated_rate(c0, r0), Self::stated_rate(c1, r1));
+        let drain = |c: &Candidate, stated: u32, peer: u32| {
+            if Self::uses_default_rate(c.role) {
+                self.default_throughput
+            } else if stated > 0 {
+                stated as f32
+            } else if peer > 0 {
+                peer as f32
+            } else {
+                self.default_throughput
+            }
         };
         let owed = |c: &Candidate, r, active_tokens: Option<u32>| {
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
