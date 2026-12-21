@@ -894,3 +894,161 @@ fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
     assert_eq!(state.copies_in_flight(), 0);
     assert!(state.detached.is_empty());
 }
+
+#[test]
+fn mixed_width_runs_with_large_metadata_stay_within_chunk_budget_for_both_wire_formats() {
+    use smg_grpc_client::KV_EVENT_MAX_DECODING_MESSAGE_SIZE;
+
+    let session_id = "s".repeat(32 * 1024);
+    let mut state = LiveState::new();
+    let mut parent = None;
+    for i in 1..=CHUNK_BLOCKS as i64 {
+        let width = if i % 2 == 1 { 32 } else { 4 };
+        let token_ids: Vec<u32> = (0..width as u32)
+            .map(|t| (i as u32).wrapping_mul(64).wrapping_add(t))
+            .collect();
+        let event = KvCacheEvent {
+            event_id: i as u64,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: i,
+                    token_ids,
+                    block_size: width,
+                    ..Default::default()
+                }],
+                parent_block_hash: parent,
+                tier: Some(KvCacheTier::Device as i32),
+                session_id: Some(session_id.clone()),
+                ..Default::default()
+            })),
+        };
+        state.apply(&batch(i as u64, Some(0), vec![event]));
+        parent = Some(i);
+    }
+
+    let chunks = chunks_of(&state, 10_000);
+    assert!(
+        chunks.len() > 32,
+        "expected mixed-width 32 KiB metadata runs to split across many chunks, got {}",
+        chunks.len()
+    );
+    let mut flat_emitted = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let legacy_wire = chunk.encode_to_vec();
+        assert_eq!(legacy_wire.len(), chunk.encoded_len());
+        assert!(
+            legacy_wire.len() <= CHUNK_BYTES + 64 * 1024,
+            "legacy chunk {index} encoded to {} bytes (budget {})",
+            legacy_wire.len(),
+            CHUNK_BYTES
+        );
+        assert!(legacy_wire.len() < KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
+
+        let mut flat = chunk.clone();
+        crate::kv_history::project_batch_prehashed(&mut flat);
+        let flat_wire = flat.encode_to_vec();
+        assert_eq!(flat_wire.len(), flat.encoded_len());
+        assert!(
+            flat_wire.len() <= CHUNK_BYTES + 64 * 1024,
+            "flat chunk {index} encoded to {} bytes (budget {})",
+            flat_wire.len(),
+            CHUNK_BYTES
+        );
+        assert!(flat_wire.len() < KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
+
+        let decoded = common::KvEventBatch::decode(flat_wire.as_slice()).expect("flat decodes");
+        for ev in &decoded.events {
+            if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                assert!(s.blocks.is_empty());
+                assert_eq!(s.block_hashes.len(), 1);
+                assert_eq!(s.content_hashes.len(), 1);
+                assert_eq!(s.session_id.as_deref(), Some(session_id.as_str()));
+                flat_emitted.push((s.block_hashes[0], s.parent_block_hash, s.block_size));
+            }
+        }
+    }
+
+    assert_eq!(emitted(&chunks).len(), CHUNK_BLOCKS);
+    assert_eq!(flat_emitted.len(), CHUNK_BLOCKS);
+    for (idx, &(hash, par, width)) in flat_emitted.iter().enumerate() {
+        let expected = idx as i64 + 1;
+        assert_eq!(hash, expected);
+        assert_eq!(par, (expected > 1).then_some(expected - 1));
+        assert_eq!(width, if expected % 2 == 1 { 32 } else { 4 });
+    }
+
+    let mut small_through = LiveState::new();
+    let mut par = None;
+    for i in 1..=80i64 {
+        let width = if i % 2 == 1 { 32 } else { 4 };
+        let event = KvCacheEvent {
+            event_id: i as u64,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: i,
+                    token_ids: vec![1; width as usize],
+                    block_size: width,
+                    ..Default::default()
+                }],
+                parent_block_hash: par,
+                tier: Some(KvCacheTier::Device as i32),
+                session_id: Some(session_id.clone()),
+                ..Default::default()
+            })),
+        };
+        small_through.apply(&batch(0, Some(0), vec![event]));
+        par = Some(i);
+    }
+    let stamped = chunks_of(&small_through, 1);
+    assert!(stamped.len() <= 2);
+    let seqs: Vec<u64> = stamped.iter().map(|c| c.sequence_number).collect();
+    assert_eq!(
+        seqs,
+        if stamped.len() == 1 {
+            vec![1]
+        } else {
+            vec![0, 1]
+        }
+    );
+    assert_eq!(emitted(&stamped).len(), 80);
+
+    let mut tiny = LiveState::new();
+    let mut par = None;
+    let pad = "p".repeat(16 * 1024);
+    for i in 1..=256i64 {
+        let tokens = if i % 2 == 1 { vec![1u32] } else { Vec::new() };
+        let event = KvCacheEvent {
+            event_id: i as u64,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: i,
+                    token_ids: tokens,
+                    block_size: 1,
+                    ..Default::default()
+                }],
+                parent_block_hash: par,
+                tier: Some(KvCacheTier::Device as i32),
+                session_id: Some(pad.clone()),
+                ..Default::default()
+            })),
+        };
+        tiny.apply(&batch(i as u64, Some(0), vec![event]));
+        par = Some(i);
+    }
+    let tiny_chunks = chunks_of(&tiny, 10_000);
+    assert!(tiny_chunks.len() > 2);
+    for (index, chunk) in tiny_chunks.iter().enumerate() {
+        assert!(
+            chunk.encoded_len() <= CHUNK_BYTES + 64 * 1024,
+            "tiny legacy chunk {index} encoded to {} bytes",
+            chunk.encoded_len()
+        );
+        let mut flat = chunk.clone();
+        crate::kv_history::project_batch_prehashed(&mut flat);
+        assert!(
+            flat.encoded_len() <= CHUNK_BYTES + 64 * 1024,
+            "tiny flat chunk {index} encoded to {} bytes",
+            flat.encoded_len()
+        );
+    }
+}

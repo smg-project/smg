@@ -5349,6 +5349,14 @@ async fn content_hashes_only_live_replay_and_snapshot_match_legacy_chain_index()
     wait_relayed(&lab.relay, 5).await;
     let f4 = read(&mut fast).await;
 
+    let mut legacy_replay = lab
+        .subscribe(3)
+        .expect("legacy resumes over shared removal");
+    let l4 = read(&mut legacy_replay).await;
+    assert_eq!(l4.sequence_number, 4);
+    assert_eq!(l4.events, f4.events);
+    drop(legacy_replay);
+
     let mut fast_snap_stream = lab.relay.subscribe(fast_req(0)).expect("fast snapshot");
     let fast_snap = read(&mut fast_snap_stream).await;
     assert!(fast_snap.snapshot.is_some());
@@ -5403,7 +5411,7 @@ async fn content_hashes_only_live_replay_and_snapshot_match_legacy_chain_index()
     for b in [&f3, &f4] {
         apply_batch_to_chain(b, fw, &fast_idx, &mut fheld, None);
     }
-    for b in [&l3, &f4] {
+    for b in [&l3, &l4] {
         apply_batch_to_chain(b, lw, &legacy_idx, &mut lheld, None);
     }
     apply_batch_to_chain(&fast_snap, sw, &snap_idx, &mut sheld, Some(10));
@@ -5607,7 +5615,7 @@ async fn flat_snapshot_splits_runs_when_width_or_token_presence_changes() {
     let mut direct_chunk = SnapshotChunks::at(state.snapshot(), 2, 1.0, 0)
         .next_chunk()
         .expect("snapshot chunk");
-    project_batch_prehashed(&mut direct_chunk);
+    crate::kv_history::project_batch_prehashed(&mut direct_chunk);
     let expected_parent_hash = kv_index::salt::content_hash_with_seed(
         &[1, 2, 3, 4],
         kv_index::salt::namespace_seed(None, None),

@@ -1,4 +1,7 @@
-use smg_grpc_client::common_proto::{kv_cache_event, KvCacheCleared, KvCacheEvent};
+use kv_index::salt::content_hash_with_seed;
+use smg_grpc_client::common_proto::{
+    kv_cache_event, KvBlock, KvBlocksStored, KvCacheCleared, KvCacheEvent, KvCacheTier, NamedValue,
+};
 
 use super::*;
 
@@ -215,7 +218,7 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
     assert_eq!(replayed_fast[1], flat_batch);
 
     let mut prepared = PreparedFlat::prepare(&legacy_batch);
-    assert!(!prepared.2);
+    assert!(!prepared.legacy_safe);
     let mut prepared_history = History::new(2, usize::MAX);
     let (prepared_flat, retired) =
         prepared_history.push_prepared(0, &mut prepared, legacy_batch.clone());
@@ -292,7 +295,7 @@ fn prepared_flat_byte_estimate_evicts_large_flat_batches() {
     let b0 = make_large_batch(0);
     let mut prep0 = PreparedFlat::prepare(&b0);
     let min_expected = n_blocks * (size_of::<i64>() + size_of::<u64>()) + 1_024;
-    let est = prep0.1;
+    let est = prep0.bytes;
     assert!(
         est >= min_expected + size_of::<KvEventBatch>() + size_of::<KvCacheEvent>(),
         "estimate {est} must account for flat vectors, strings, and struct overhead"

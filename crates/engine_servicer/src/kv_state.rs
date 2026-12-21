@@ -69,6 +69,12 @@ impl StoredTail {
             && self.cache_salt == stored.cache_salt
             && self.group_mask == stored.group_mask
     }
+
+    fn run_bytes(&self) -> usize {
+        let s = |v: &Option<String>| v.as_ref().map_or(0, String::len);
+        let a = s(&self.medium) + s(&self.kv_cache_spec_kind) + s(&self.ownership);
+        128 + a + s(&self.session_id) + s(&self.lora_name) + s(&self.cache_salt)
+    }
 }
 
 #[derive(Debug)]
@@ -114,7 +120,7 @@ impl LiveBlock {
 
     fn entry_len(&self) -> usize {
         let len = self.wire_len as usize;
-        1 + varint_len(len as u64) + len
+        (1 + varint_len(len as u64) + len).max(if self.tokens.is_empty() { 8 } else { 16 })
     }
 }
 
@@ -317,15 +323,14 @@ impl LiveState {
         );
         let lane = self.lane_of(rank, stored.group_idx, stored.kv_cache_spec_kind.as_deref());
         let tail = self.tail_for(stored);
+        let before = self.blocks;
         let blocks = self.ranks.entry(rank).or_default();
-        let rank_copies = self.rank_copies.entry(rank).or_default();
         let mut parent = stored.parent_block_hash;
         for block in &stored.blocks {
             let key = (tier, lane, block.block_hash);
             if let Some(entry) = blocks.get_mut(key) {
                 if entry.copies < COPIES_CAP {
                     entry.copies += 1;
-                    *rank_copies += 1;
                     self.blocks += 1;
                 } else {
                     self.counts.capped += 1;
@@ -367,12 +372,12 @@ impl LiveState {
                         copies: 1,
                     },
                 );
-                *rank_copies += 1;
                 self.blocks += 1;
             }
             self.counts.stored += 1;
             parent = Some(block.block_hash);
         }
+        *self.rank_copies.entry(rank).or_default() += self.blocks - before;
     }
 
     fn remove(&mut self, rank: Option<i32>, removed: &common::KvBlocksRemoved) {
@@ -382,7 +387,7 @@ impl LiveState {
             self.counts.removed_unknown += removed.block_hashes.len() as u64;
             return;
         };
-        let rank_copies = self.rank_copies.entry(rank).or_default();
+        let before = self.blocks;
         for &hash in &removed.block_hashes {
             let key = (tier, lane, hash);
             let Some(entry) = blocks.get_mut(key) else {
@@ -390,13 +395,13 @@ impl LiveState {
                 continue;
             };
             entry.copies -= 1;
-            *rank_copies -= 1;
             self.blocks -= 1;
             self.counts.removed += 1;
             if entry.copies == 0 {
                 blocks.remove(key);
             }
         }
+        *self.rank_copies.entry(rank).or_default() -= before - self.blocks;
     }
 
     pub(crate) fn clear_rank(&mut self, rank: Option<i32>) -> Retired {
@@ -707,7 +712,7 @@ impl SnapshotChunks {
             .unwrap_or(0);
         let largest_bytes = ranks
             .iter()
-            .map(|(_, units)| units.iter().map(|unit| unit.entry_len()).sum::<usize>())
+            .map(|(_, u)| u.iter().map(|b| b.entry_len() + b.tail.run_bytes()).sum())
             .max()
             .unwrap_or(0);
         // Every rank came from at least one relayed batch, so one chunk per rank always fits under
@@ -858,11 +863,14 @@ fn cut_chunks(
     for (rank_index, (_, units)) in ranks.iter().enumerate() {
         let (mut start, mut bytes) = (0, 0usize);
         for (at, unit) in units.iter().enumerate() {
-            let entry = unit.entry_len();
+            let (blk, run) = (unit.entry_len(), unit.tail.run_bytes());
+            let adj = at > start && !is_copy(units, at - 1) && !is_copy(units, at);
+            let mut entry = blk + usize::from(!(adj && continues_run(&units[at - 1], unit))) * run;
             if at > start && (at - start >= chunk_blocks || bytes + entry > chunk_bytes) {
                 cuts.push((rank_index, start, at));
                 start = at;
                 bytes = 0;
+                entry = blk + run;
             }
             bytes += entry;
         }
@@ -971,6 +979,11 @@ fn is_copy(units: &[Arc<LiveBlock>], at: usize) -> bool {
         || (at + 1 < units.len() && Arc::ptr_eq(&units[at], &units[at + 1]))
 }
 
+fn continues_run(a: &LiveBlock, b: &LiveBlock) -> bool {
+    let meta = (b.parent(), b.tier, b.block_size) == (Some(a.hash), a.tier, a.block_size);
+    meta && b.tokens.is_empty() == a.tokens.is_empty() && Arc::ptr_eq(&b.tail, &a.tail)
+}
+
 /// Each extra copy of a block is its own single-block event so the gateway counts it.
 fn stored_events(units: &[Arc<LiveBlock>], events: &mut Vec<common::KvCacheEvent>) {
     let mut start = 0;
@@ -979,11 +992,7 @@ fn stored_events(units: &[Arc<LiveBlock>], events: &mut Vec<common::KvCacheEvent
         if !is_copy(units, start) {
             while end < units.len()
                 && !is_copy(units, end)
-                && units[end].parent() == Some(units[end - 1].hash)
-                && units[end].tier == units[end - 1].tier
-                && units[end].block_size == units[end - 1].block_size
-                && units[end].tokens.is_empty() == units[end - 1].tokens.is_empty()
-                && Arc::ptr_eq(&units[end].tail, &units[end - 1].tail)
+                && continues_run(&units[end - 1], &units[end])
             {
                 end += 1;
             }
