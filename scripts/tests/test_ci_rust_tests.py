@@ -110,6 +110,12 @@ def filter_matches(patterns: list[str], path: str) -> bool:
     )
 
 
+def shards_for_path(path: str) -> list[str]:
+    """Run the PR matrix selection with the workflow filters matched by one file."""
+    matched = [name for name, patterns in path_filters().items() if filter_matches(patterns, path)]
+    return [row["shard"] for row in json.loads(script("matrix", json.dumps(matched), "false"))]
+
+
 def workspace() -> dict[str, dict]:
     """Every workspace member: its directory and the member names it depends on through a path."""
     root = tomllib.loads((REPO / "Cargo.toml").read_text())
@@ -226,9 +232,9 @@ class ShardTableTests(unittest.TestCase):
         self.assertEqual(missing, [], f"rust-ci misses rust-infra patterns: {missing}")
 
     def test_nextest_config_selects_the_shards_that_use_it(self):
-        filters = path_filters()
-        for name in ("rust-gateway", "rust-symphony"):
-            self.assertTrue(filter_matches(filters[name], ".config/nextest.toml"))
+        self.assertEqual(
+            shards_for_path(".config/nextest.toml"), ["gateway-integration", "symphony"]
+        )
 
     def test_shard_filters_exclude_unrelated_crates(self):
         filters = path_filters()
@@ -617,9 +623,8 @@ class ShardTableTests(unittest.TestCase):
         self.assertEqual(json.loads(script("matrix", '["docs","common"]', "false")), [])
         tokenizer = json.loads(script("matrix", '["rust-tokenizer","docs"]', "false"))
         self.assertEqual([r["shard"] for r in tokenizer], ["tokenizer"])
-        gateway = json.loads(script("matrix", '["rust-gateway","rust-bindings"]', "false"))
         self.assertEqual(
-            [r["shard"] for r in gateway],
+            shards_for_path("model_gateway/src/lib.rs"),
             ["gateway-unit", "gateway-integration", "bindings"],
         )
         multimodal = json.loads(script("matrix", '["rust-multimodal"]', "false"))

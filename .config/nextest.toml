@@ -1,5 +1,6 @@
-# The ZMQ fixtures pick a port before binding it. Their #[serial] lock
-# only covers one process, so give each case the runner to itself.
+# Run each serial_tests case alone, including scheduler admission and ZMQ.
+# The #[serial] locks cannot coordinate separate nextest processes, and
+# ZMQ fixtures choose handshake ports before binding them.
 [[profile.default.overrides]]
 filter = 'binary(=serial_tests)'
 threads-required = 'num-test-threads'

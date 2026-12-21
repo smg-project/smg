@@ -1057,7 +1057,6 @@ jobs:
             # read from disk: OpenAPI routes, metric names, and the Helm dashboard.
             rust-gateway: &rust-gateway
               - *rust-infra
-              - '.config/nextest.toml'
               - 'model_gateway/**'
               - 'crates/**'
               - 'clients/openapi-gen/**'
@@ -1065,6 +1064,9 @@ jobs:
               - 'clients/**/*.rs'
               - 'examples/**/*.rs'
               - 'deploy/helm/smg/templates/grafana-dashboard.yaml'
+            rust-gateway-integration:
+              - *rust-gateway
+              - '.config/nextest.toml'
             rust-bindings:
               - *rust-gateway
               - 'bindings/python/Cargo.toml'
