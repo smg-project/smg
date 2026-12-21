@@ -1259,6 +1259,18 @@ fn rmpv_batch(events: Vec<rmpv::Value>) -> WireBatch {
     rmp_serde::from_slice(&bytes).expect("decodes")
 }
 
+fn malformed_fields(events: &[WireEvent]) -> Vec<(&'static str, &'static str)> {
+    events
+        .iter()
+        .map(|event| match event {
+            WireEvent::MalformedStored { field, .. } => ("stored", *field),
+            WireEvent::MalformedRemoved { field, .. } => ("removed", *field),
+            WireEvent::Malformed(field) => ("other", *field),
+            other => panic!("expected malformed event, got {other:?}"),
+        })
+        .collect()
+}
+
 #[test]
 fn boolean_values_in_integer_fields_are_rejected_as_malformed() {
     let i64_overflow = (i64::MAX as u64) + 1;
@@ -1301,19 +1313,19 @@ fn boolean_values_in_integer_fields_are_rejected_as_malformed() {
     ];
     let decoded = batch_from(one(bad_events.clone()));
     assert_eq!(
-        decoded.events,
+        malformed_fields(&decoded.events),
         vec![
-            WireEvent::Malformed("token_ids"),
-            WireEvent::Malformed("token_ids"),
-            WireEvent::Malformed("token_ids"),
-            WireEvent::Malformed("block_hashes"),
-            WireEvent::Malformed("block_hashes"),
-            WireEvent::Malformed("block_size"),
-            WireEvent::Malformed("block_size"),
-            WireEvent::Malformed("parent_block_hash"),
-            WireEvent::Malformed("parent_block_hash"),
-            WireEvent::Malformed("group_idx"),
-            WireEvent::Malformed("group_idx"),
+            ("stored", "token_ids"),
+            ("stored", "token_ids"),
+            ("stored", "token_ids"),
+            ("stored", "block_hashes"),
+            ("removed", "block_hashes"),
+            ("stored", "block_size"),
+            ("stored", "block_size"),
+            ("stored", "parent_block_hash"),
+            ("stored", "parent_block_hash"),
+            ("stored", "group_idx"),
+            ("removed", "group_idx"),
         ]
     );
 
@@ -1557,11 +1569,8 @@ fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
         ]),
     ]);
     assert_eq!(
-        bin_group.events,
-        vec![
-            WireEvent::Malformed("group_idx"),
-            WireEvent::Malformed("group_idx"),
-        ]
+        malformed_fields(&bin_group.events),
+        vec![("stored", "group_idx"), ("removed", "group_idx")]
     );
 
     let precedence = batch_from(one(vec![
@@ -1601,14 +1610,183 @@ fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
         with(remove(&[25]), "group_idx", json!("bad")),
     ]));
     assert_eq!(
-        precedence.events,
+        malformed_fields(&precedence.events),
         vec![
-            WireEvent::Malformed("group_idx"),
-            WireEvent::Malformed("block_hashes"),
-            WireEvent::Malformed("token_ids"),
-            WireEvent::Malformed("block_size"),
-            WireEvent::Malformed("block_hashes"),
-            WireEvent::Malformed("group_idx"),
+            ("stored", "group_idx"),
+            ("stored", "block_hashes"),
+            ("stored", "token_ids"),
+            ("stored", "block_size"),
+            ("removed", "block_hashes"),
+            ("removed", "group_idx"),
         ]
     );
+}
+
+#[test]
+fn malformed_first_non_main_store_suppresses_kindless_removal_until_valid_store() {
+    use crate::kv_state::LiveState;
+
+    let bad_window_parent = with(
+        window(&[10], None, &[1, 2, 3, 4]),
+        "parent_block_hash",
+        json!("bad"),
+    );
+    let bad_window_hash = with(
+        with(window(&[10], None, &[1, 2, 3, 4]), "group_idx", json!(2)),
+        "block_hashes",
+        json!([true]),
+    );
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![
+            with(
+                store(&[10], None, &[1, 2, 3, 4]),
+                "cache_salt",
+                json!("tenant-a"),
+            ),
+            bad_window_parent,
+            remove_in(&[10], 1),
+            store(&[11], Some(10), &[5, 6, 7, 8]),
+        ]),
+        one(vec![
+            remove_in(&[10], 1),
+            bad_window_hash,
+            remove_in(&[10], 2),
+            window(&[12], None, &[9, 10, 11, 12]),
+            remove_in(&[12], 1),
+        ]),
+    ]);
+
+    assert_eq!(batches[0].events.len(), 2, "{:?}", batches[0].events);
+    assert_eq!(
+        stored(&batches[0].events[1]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+    assert_eq!(batches[1].events.len(), 2, "{:?}", batches[1].events);
+    assert_eq!(stored(&batches[1].events[0]).group_idx, Some(1));
+    assert!(stored(&batches[1].events[0]).blocks[0].token_ids.is_empty());
+    assert_eq!(removed(&batches[1].events[1]).block_hashes, vec![12]);
+    assert_eq!(removed(&batches[1].events[1]).group_idx, Some(1));
+
+    let mut state = LiveState::new();
+    for batch in &batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 10), 1);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 11), 1);
+    assert_eq!(state.group_copies(Some(0), KvCacheTier::Device, 1, 12), 0);
+
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::Malformed), 2);
+    assert_eq!(counts.dropped(DropReason::NonMainAttentionGroup), 3);
+    assert_eq!((counts.group_stores, counts.group_removals), (1, 1));
+
+    let (window_only_batches, window_only_norm) = normalize_all(vec![one(vec![
+        with(
+            store(&[20], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        window(&[21], None, &[1, 2, 3, 4]),
+    ])]);
+    assert_eq!(window_only_batches[0].events.len(), 1);
+    assert_eq!(
+        stored(&window_only_batches[0].events[0]).blocks[0].token_ids,
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(window_only_norm.counts().window_only_stores, 1);
+    assert_eq!(window_only_norm.counts().group_stores, 0);
+}
+
+#[test]
+fn malformed_kvcr_events_keep_residency_agent_classification() {
+    let kvcr = batch_from(one(vec![
+        with(
+            with(remove(&[1]), "ownership", json!("kvcr")),
+            "group_idx",
+            json!(-1),
+        ),
+        with(
+            with(remove(&[1]), "ownership", json!("KVCR")),
+            "block_hashes",
+            json!([false]),
+        ),
+        with(
+            with(store(&[2], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        with(
+            with(store(&[3], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
+            "group_idx",
+            json!(-1),
+        ),
+        with(
+            with(store(&[4], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
+            "block_hashes",
+            json!([true]),
+        ),
+        with(
+            with(store(&[5], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
+            "token_ids",
+            json!([true, 2, 3, 4]),
+        ),
+        with(
+            with(store(&[6], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
+            "block_size",
+            json!(true),
+        ),
+    ]));
+    assert!(
+        kvcr.events.iter().all(is_residency_agent_event),
+        "{:?}",
+        kvcr.events
+    );
+
+    let non_kvcr = batch_from(one(vec![
+        with(remove(&[1]), "group_idx", json!(-1)),
+        with(
+            store(&[2], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        with(
+            with(remove(&[3]), "ownership", json!("engine")),
+            "group_idx",
+            json!(-1),
+        ),
+    ]));
+    assert!(!non_kvcr.events.iter().any(is_residency_agent_event));
+}
+
+#[test]
+fn multimodal_extra_key_offset_clamps_to_i64_max() {
+    let i64_overflow = (i64::MAX as u64) + 1;
+    let (batches, normalizer) = normalize_all(vec![one(vec![with(
+        store(&[1], None, &[1, 2, 3, 4]),
+        "extra_keys",
+        json!([[["img", i64_overflow], ["img2", -4], ["img3", i64::MIN]]]),
+    )])]);
+    let keys: Vec<_> = stored(&batches[0].events[0]).blocks[0]
+        .extra_keys
+        .iter()
+        .map(|key| key.key.clone().expect("key"))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            kv_block_extra_key::Key::Multimodal(common::KvMultimodalKey {
+                identifier: "img".into(),
+                offset: i64::MAX,
+            }),
+            kv_block_extra_key::Key::Multimodal(common::KvMultimodalKey {
+                identifier: "img2".into(),
+                offset: -4,
+            }),
+            kv_block_extra_key::Key::Multimodal(common::KvMultimodalKey {
+                identifier: "img3".into(),
+                offset: i64::MIN,
+            }),
+        ]
+    );
+    assert!(normalizer.counts().dropped.is_empty());
 }

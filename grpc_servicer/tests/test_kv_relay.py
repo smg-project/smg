@@ -867,13 +867,13 @@ def test_unreadable_parent_block_hash_is_malformed_not_root():
     batches, counts = _normalize([payload])
     events = batches[0].events
     assert [e.stored.blocks[0].block_hash for e in events] == [10, 11, 12, 13, 14, 15, 16]
-    assert not events[0].stored.HasField("parent_block_hash")
-    assert not events[1].stored.HasField("parent_block_hash")
-    assert events[2].stored.parent_block_hash == 0
-    assert events[3].stored.parent_block_hash == -3
-    assert events[4].stored.parent_block_hash == -(1 << 63)
-    assert not events[5].stored.HasField("parent_block_hash")
-    assert events[6].stored.parent_block_hash == 7
+    assert _optional(events[0].stored, "parent_block_hash") is None
+    assert _optional(events[1].stored, "parent_block_hash") is None
+    assert _optional(events[2].stored, "parent_block_hash") == 0
+    assert _optional(events[3].stored, "parent_block_hash") == -3
+    assert _optional(events[4].stored, "parent_block_hash") == -(1 << 63)
+    assert _optional(events[5].stored, "parent_block_hash") is None
+    assert _optional(events[6].stored, "parent_block_hash") == 7
     assert counts.dropped == {"malformed": 8}
 
 
@@ -929,17 +929,17 @@ def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
     batches, counts = _normalize([payload])
     events = batches[0].events
     assert len(events) == 11
-    assert not events[0].stored.HasField("group_idx")
-    assert not events[1].stored.HasField("group_idx")
-    assert events[2].stored.group_idx == 0
-    assert events[3].stored.group_idx == 2**32 - 1
-    assert not events[4].removed.HasField("group_idx")
-    assert not events[5].removed.HasField("group_idx")
-    assert events[6].removed.group_idx == 0
-    assert events[7].removed.group_idx == 2**32 - 1
-    assert not events[8].stored.HasField("group_idx")
-    assert not events[9].removed.HasField("group_idx")
-    assert not events[10].removed.HasField("group_idx")
+    assert _optional(events[0].stored, "group_idx") is None
+    assert _optional(events[1].stored, "group_idx") is None
+    assert _optional(events[2].stored, "group_idx") == 0
+    assert _optional(events[3].stored, "group_idx") == 2**32 - 1
+    assert _optional(events[4].removed, "group_idx") is None
+    assert _optional(events[5].removed, "group_idx") is None
+    assert _optional(events[6].removed, "group_idx") == 0
+    assert _optional(events[7].removed, "group_idx") == 2**32 - 1
+    assert _optional(events[8].stored, "group_idx") is None
+    assert _optional(events[9].removed, "group_idx") is None
+    assert _optional(events[10].removed, "group_idx") is None
     assert counts.dropped == {"malformed": 22}
 
     precedence = [
@@ -958,6 +958,80 @@ def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
         ("malformed", "block_hashes"),
         ("malformed", "group_idx"),
     ]
+
+
+def test_malformed_first_non_main_store_does_not_evict_main_block():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                        cache_salt="tenant-a",
+                    ),
+                    _store(
+                        [10],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=1,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": 1},
+                    _store(
+                        [11],
+                        [5, 6, 7, 8],
+                        parent_block_hash=10,
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": 1},
+                    _store(
+                        [True],
+                        [1, 2, 3, 4],
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": 2},
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in batches[0].events] == ["stored", "stored"]
+    assert _optional(batches[0].events[1].stored, "cache_salt") == "tenant-a"
+    assert list(batches[1].events) == []
+    assert counts.dropped == {"malformed": 2, "non_main_attention_group": 3}
+
+
+def test_multimodal_extra_key_offset_clamps_to_i64_range():
+    payload = _batch(
+        [
+            _store(
+                [1],
+                [1, 2, 3, 4],
+                extra_keys=[[["img", 2**63], ["img2", -4], ["img3", -(2**63)]]],
+            )
+        ]
+    )
+    batches, counts = _normalize([payload])
+    keys = [_key_shape(key) for key in batches[0].events[0].stored.blocks[0].extra_keys]
+    assert keys == [
+        {"multimodal": ["img", 2**63 - 1]},
+        {"multimodal": ["img2", -4]},
+        {"multimodal": ["img3", -(2**63)]},
+    ]
+    assert counts.dropped == {}
+
+    underflow = kv_relay.parse_event(
+        _store([2], [1, 2, 3, 4], extra_keys=[[["img4", -(2**63) - 1]]])
+    )
+    assert underflow.extra_keys == [[("multimodal", "img4", -(2**63))]]
 
 
 # ---------------------------------------------------------------------------

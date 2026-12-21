@@ -250,7 +250,7 @@ def _extra_key(value: object) -> tuple | None:
         and isinstance(value[1], int)
         and not isinstance(value[1], bool)
     ):
-        return ("multimodal", value[0], value[1])
+        return ("multimodal", value[0], max(-(2**63), min(value[1], 2**63 - 1)))
     return None
 
 
@@ -348,19 +348,19 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
     if kind == "BlockStored":
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
-            return WireEvent("malformed", "block_hashes")
+            return WireEvent("malformed", "block_hashes", **tail_parsed)
         tokens = _tokens(raw.get("token_ids"))
         if tokens is None:
-            return WireEvent("malformed", "token_ids")
+            return WireEvent("malformed", "token_ids", **tail_parsed)
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
-            return WireEvent("malformed", "block_size")
+            return WireEvent("malformed", "block_size", **tail_parsed)
         if bad_group:
-            return WireEvent("malformed", "group_idx")
+            return WireEvent("malformed", "group_idx", **tail_parsed)
         raw_parent = raw.get("parent_block_hash")
         parent = fold_hash(raw_parent)
         if raw_parent is not None and parent is None:
-            return WireEvent("malformed", "parent_block_hash")
+            return WireEvent("malformed", "parent_block_hash", **tail_parsed)
         return WireEvent(
             kind,
             block_hashes=hashes,
@@ -378,9 +378,9 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
     if kind == "BlockRemoved":
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
-            return WireEvent("malformed", "block_hashes")
+            return WireEvent("malformed", "block_hashes", ownership=tail_parsed["ownership"])
         if bad_group:
-            return WireEvent("malformed", "group_idx")
+            return WireEvent("malformed", "group_idx", ownership=tail_parsed["ownership"])
         return WireEvent(kind, block_hashes=hashes, **tail_parsed)
     if kind == "AllBlocksCleared":
         return WireEvent(kind, ownership=tail_parsed["ownership"])
@@ -519,12 +519,25 @@ class Normalizer:
         if count <= 3:
             logger.debug("KV event %d not forwarded: %s", event_id, reason)
 
+    def _remember_non_main(self, rank: int, event: WireEvent) -> None:
+        if (
+            not _is_residency_agent(event.ownership)
+            and event.group_idx is not None
+            and event.kv_cache_spec_kind is not None
+            and event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
+        ):
+            self.ranks.setdefault(rank, _RankState()).groups.setdefault(event.group_idx, False)
+
     def normalize_batch(
         self, batch: WireBatch, sequence_number: int, dp_rank: int | None = None
     ) -> common_pb2.KvEventBatch:
         """A whole batch as its proto. ``dp_rank`` (the socket's rank) wins over
         the payload's; event ids advance once per event, forwarded or not."""
         rank = batch.dp_rank if dp_rank is None else dp_rank
+        state_rank = -1 if rank is None else rank
+        for event in batch.events:
+            if event.kind == "malformed":
+                self._remember_non_main(state_rank, event)
         proto = common_pb2.KvEventBatch(sequence_number=sequence_number, timestamp=batch.ts)
         if rank is not None:
             proto.dp_rank = rank
@@ -543,6 +556,7 @@ class Normalizer:
             self._drop("unknown_type", event_id)
             return None
         if event.kind == "malformed":
+            self._remember_non_main(rank, event)
             logger.debug("KV event %d field unreadable: %s", event_id, event.missing)
             self._drop("malformed", event_id)
             return None

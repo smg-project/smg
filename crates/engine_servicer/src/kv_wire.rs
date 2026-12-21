@@ -2,7 +2,7 @@
 //! or legacy positional arrays) into the proto the gateway's per-worker prefix index reads.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     fmt,
     sync::Arc,
 };
@@ -135,6 +135,16 @@ pub enum WireEvent {
     Unknown,
     /// Skip just this event when the named field is missing or unreadable.
     Malformed(&'static str),
+    /// Skip a malformed store while keeping its decoded tail metadata.
+    MalformedStored {
+        field: &'static str,
+        tail: EventTail,
+    },
+    /// Skip a malformed removal while keeping its decoded tail metadata.
+    MalformedRemoved {
+        field: &'static str,
+        tail: EventTail,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,9 +388,7 @@ const TAIL_KEYS: [&str; 8] = [
 
 fn tail_from(slots: [Option<Loose>; 8]) -> (bool, EventTail) {
     let [medium, group_idx, kind, sliding, locality, ownership, session_id, group_mask] = slots;
-    let has_group = group_idx
-        .as_ref()
-        .is_some_and(|value| !matches!(value, Loose::Nil));
+    let has_group = group_idx.as_ref().is_some_and(|v| !matches!(v, Loose::Nil));
     let tail = EventTail {
         medium: medium.and_then(Loose::text),
         group_idx: group_idx.and_then(Loose::unsigned32),
@@ -399,26 +407,28 @@ impl Fields {
         let Some(event_type) = self.event_type else {
             return WireEvent::Malformed("type");
         };
+        let bad_store = |field, tail| WireEvent::MalformedStored { field, tail };
+        let bad_remove = |field, tail| WireEvent::MalformedRemoved { field, tail };
         match event_type.as_str() {
             "BlockStored" => {
+                let (bad_group, tail) = tail_from(self.tail);
                 let Some(block_hashes) = self.block_hashes.and_then(Loose::block_hashes) else {
-                    return WireEvent::Malformed("block_hashes");
+                    return bad_store("block_hashes", tail);
                 };
                 let Some(token_ids) = self.token_ids.and_then(Loose::tokens) else {
-                    return WireEvent::Malformed("token_ids");
+                    return bad_store("token_ids", tail);
                 };
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
-                    return WireEvent::Malformed("block_size");
+                    return bad_store("block_size", tail);
                 };
-                let (bad_group, tail) = tail_from(self.tail);
                 if bad_group {
-                    return WireEvent::Malformed("group_idx");
+                    return bad_store("group_idx", tail);
                 }
                 let parent_block_hash = match self.parent_block_hash {
                     None | Some(Loose::Nil) => None,
                     Some(hash) => match hash.block_hash() {
                         Some(hash) => Some(hash),
-                        None => return WireEvent::Malformed("parent_block_hash"),
+                        None => return bad_store("parent_block_hash", tail),
                     },
                 };
                 WireEvent::BlockStored(WireStored {
@@ -434,12 +444,12 @@ impl Fields {
                 })
             }
             "BlockRemoved" => {
-                let Some(block_hashes) = self.block_hashes.and_then(Loose::block_hashes) else {
-                    return WireEvent::Malformed("block_hashes");
-                };
                 let (bad_group, tail) = tail_from(self.tail);
+                let Some(block_hashes) = self.block_hashes.and_then(Loose::block_hashes) else {
+                    return bad_remove("block_hashes", tail);
+                };
                 if bad_group {
-                    return WireEvent::Malformed("group_idx");
+                    return bad_remove("group_idx", tail);
                 }
                 WireEvent::BlockRemoved(WireRemoved { block_hashes, tail })
             }
@@ -601,6 +611,7 @@ pub enum DropReason {
     UnsupportedOwnership,
     NonLocalLocality,
     UnknownMedium,
+    NonMainAttentionGroup,
     UnalignedBlocks,
     SelfReferencingHashes,
     /// An empty store hash list or, on a lane expecting tokens, a tokenless offload chunk key.
@@ -615,6 +626,7 @@ impl DropReason {
             Self::UnsupportedOwnership => "unsupported_ownership",
             Self::NonLocalLocality => "non_local_locality",
             Self::UnknownMedium => "unknown_medium",
+            Self::NonMainAttentionGroup => "non_main_attention_group",
             Self::UnalignedBlocks => "unaligned_blocks",
             Self::SelfReferencingHashes => "self_referencing_hashes",
             Self::Placeholder => "placeholder",
@@ -691,6 +703,7 @@ const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 struct RankState {
     tiers: HashMap<i32, TierState>,
     groups: HashMap<u32, bool>,
+    suppressed_groups: HashSet<u32>,
     /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
     /// reach the record once the rank has a main group.
     window_forwarded: HashSet<i64>,
@@ -784,6 +797,9 @@ pub(crate) fn is_residency_agent_event(event: &WireEvent) -> bool {
         WireEvent::AllBlocksCleared { ownership } => is_residency_agent(ownership.as_deref()),
         WireEvent::BlockStored(stored) => is_residency_agent(stored.tail.ownership.as_deref()),
         WireEvent::BlockRemoved(removed) => is_residency_agent(removed.tail.ownership.as_deref()),
+        WireEvent::MalformedStored { tail, .. } | WireEvent::MalformedRemoved { tail, .. } => {
+            is_residency_agent(tail.ownership.as_deref())
+        }
         WireEvent::Unknown | WireEvent::Malformed(_) => false,
     }
 }
@@ -860,6 +876,37 @@ impl Normalizer {
         reason
     }
 
+    fn record_group(&mut self, rank: i32, tail: &EventTail, allow_main: bool) {
+        let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_deref()) else {
+            return;
+        };
+        if is_residency_agent(tail.ownership.as_deref()) {
+            return;
+        }
+        let main = MAIN_ATTENTION_KINDS.contains(&kind);
+        if main && !allow_main {
+            return;
+        }
+        let state = self.ranks.entry(rank).or_default();
+        if main {
+            state.groups.insert(group, true);
+            state.suppressed_groups.remove(&group);
+        } else if let Entry::Vacant(entry) = state.groups.entry(group) {
+            entry.insert(false);
+            state.suppressed_groups.insert(group);
+        }
+    }
+
+    fn advertise_group(&mut self, rank: i32, tail: &EventTail) {
+        if let (Some(group), Some(_), Some(state)) = (
+            tail.group_idx,
+            &tail.kv_cache_spec_kind,
+            self.ranks.get_mut(&rank),
+        ) {
+            state.suppressed_groups.remove(&group);
+        }
+    }
+
     /// `event_id` advances once per event whether or not it is forwarded, so ids stay monotonic.
     pub fn normalize_batch(
         &mut self,
@@ -871,17 +918,10 @@ impl Normalizer {
         // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
         for event in &batch.events {
-            if let WireEvent::BlockStored(stored) = event {
-                if let (Some(group), Some(kind)) = (
-                    stored.tail.group_idx,
-                    stored.tail.kv_cache_spec_kind.as_deref(),
-                ) {
-                    self.ranks
-                        .entry(rank)
-                        .or_default()
-                        .groups
-                        .insert(group, MAIN_ATTENTION_KINDS.contains(&kind));
-                }
+            match event {
+                WireEvent::BlockStored(stored) => self.record_group(rank, &stored.tail, true),
+                WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, false),
+                _ => {}
             }
         }
         let mut events = Vec::with_capacity(batch.events.len());
@@ -918,7 +958,12 @@ impl Normalizer {
         let rank = dp_rank.unwrap_or(-1);
         let data = match event {
             WireEvent::Unknown => return Err(self.drop(DropReason::UnknownType, event_id)),
-            WireEvent::Malformed(field) => {
+            WireEvent::Malformed(field) | WireEvent::MalformedRemoved { field, .. } => {
+                debug!(event_id, field, "KV event field unreadable");
+                return Err(self.drop(DropReason::Malformed, event_id));
+            }
+            WireEvent::MalformedStored { field, tail } => {
+                self.record_group(rank, &tail, false);
                 debug!(event_id, field, "KV event field unreadable");
                 return Err(self.drop(DropReason::Malformed, event_id));
             }
@@ -962,7 +1007,12 @@ impl Normalizer {
                 Some(kind) => {
                     let main = MAIN_ATTENTION_KINDS.contains(&kind);
                     if learn_group {
-                        state.groups.insert(group, main);
+                        if main {
+                            state.groups.insert(group, true);
+                            state.suppressed_groups.remove(&group);
+                        } else if state.groups.insert(group, false) != Some(false) {
+                            state.suppressed_groups.insert(group);
+                        }
                     }
                     main
                 }
@@ -970,6 +1020,12 @@ impl Normalizer {
                 None => state.groups.get(&group).copied().unwrap_or(true),
             };
             if !main {
+                if !learn_group
+                    && (state.suppressed_groups.contains(&group)
+                        || state.groups.get(&group) != Some(&false))
+                {
+                    return Err(self.drop(DropReason::NonMainAttentionGroup, event_id));
+                }
                 lane = if state.main_seen() {
                     Lane::Group
                 } else {
@@ -1024,6 +1080,7 @@ impl Normalizer {
     fn forward_group_stored(
         &mut self,
         stored: WireStored,
+        rank: i32,
         tier: KvCacheTier,
         locality: KvCacheLocality,
         event_id: u64,
@@ -1059,6 +1116,7 @@ impl Normalizer {
             lora_name: stored.lora_name.filter(|name| !name.is_empty()),
             cache_salt: stored.cache_salt.filter(|salt| !salt.is_empty()),
         };
+        self.advertise_group(rank, &stored.tail);
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
@@ -1081,7 +1139,7 @@ impl Normalizer {
             lane,
         } = self.admit(&stored.tail, rank, event_id, true)?;
         if lane == Lane::Group {
-            return self.forward_group_stored(stored, tier, locality, event_id);
+            return self.forward_group_stored(stored, rank, tier, locality, event_id);
         }
         let window_only = lane == Lane::WindowOnly;
         let (mut token_ids, mut bigram_words): (Vec<u32>, Option<Vec<u32>>) = match stored.token_ids
@@ -1239,6 +1297,7 @@ impl Normalizer {
                     .unwrap_or_default(),
             })
             .collect();
+        self.advertise_group(rank, &stored.tail);
         Ok(self.forward_stored(
             blocks,
             stored.parent_block_hash,
