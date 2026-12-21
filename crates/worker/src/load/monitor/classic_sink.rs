@@ -60,8 +60,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         {
             let mut receipts = self.pushed_at.lock();
             if let Some(ranks) = receipts.get_mut(url) {
-                let slot = ranks.entry(rank).or_insert(stamp);
-                *slot = (*slot).max(stamp);
+                ranks.insert(rank, stamp);
             } else {
                 receipts.insert(url.to_string(), BTreeMap::from([(rank, stamp)]));
             }

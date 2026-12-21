@@ -510,12 +510,23 @@ struct RankCoverage {
     expected: usize,
     observed: u64,
     polled: Option<PollStamp>,
+    reading: Option<PollStamp>,
 }
 
 impl RankCoverage {
     /// Count global rank IDs, including those seen only on a previous poll.
     fn floor(self) -> usize {
         self.expected.max(self.observed.count_ones() as usize)
+    }
+
+    fn stale_version(self, version: Option<(u64, u64)>) -> bool {
+        self.polled.is_some_and(|(v, _)| v > version)
+            || self.reading.is_some_and(|(v, _)| v > version)
+    }
+
+    fn blocks_missing(self, (ver, at): PollStamp, masked: bool) -> bool {
+        (ver.is_some() && self.stale_version(ver))
+            || (masked && self.reading.is_some_and(|r| r > (ver, at)))
     }
 
     /// An attested listing replaces speculative IDs even before KV profiling.
@@ -753,7 +764,9 @@ impl PushedFile {
             .coverage
             .polled
             .is_some_and(|(v, t)| v > ver || (reset_width && v == ver && t > at));
-        self.rank_set() != stated && (older_set || older_width || self.samples.iter().any(newer))
+        let older_reading = self.coverage.reading.is_some_and(|r| r > (ver, at));
+        self.rank_set() != stated
+            && (older_set || older_width || older_reading || self.samples.iter().any(newer))
     }
 
     /// Starts the file over from `rank` when `next.ranks` differs from the prior set; undated
@@ -773,6 +786,7 @@ impl PushedFile {
             },
             observed: next.ranks.unwrap_or(0) | rank_bit(rank) | (self.coverage.observed & !dated),
             polled: (!reset_width).then_some(self.coverage.polled).flatten(),
+            reading: self.coverage.reading,
         };
         self.retain_rows(|row, _| row.dp_rank == rank);
         self.set = Some(next);
@@ -995,8 +1009,9 @@ impl RankSample {
     }
 
     fn older_push(&self, version: Option<(u64, u64)>, at: Instant, masked: bool) -> bool {
-        self.keeps_rank(version, masked && self.asked.is_some_and(|t| t > at))
-            || self.excluded.is_some_and(|ex| ex > (version, at))
+        let older =
+            self.received.is_some_and(|t| t > at) || (masked && self.asked.is_some_and(|t| t > at));
+        self.keeps_rank(version, older) || self.excluded.is_some_and(|ex| ex > (version, at))
     }
 
     fn polled(
@@ -1324,7 +1339,12 @@ impl<G: Generation> WorkerMonitor<G> {
                 keep_telemetry(&mut report.loads[at], previous, record.telemetry());
                 at
             }
-            Err(_) if file.set.is_some_and(|s| s.version > version) => return,
+            Err(_)
+                if file.set.is_some_and(|s| s.version > version)
+                    || file.coverage.blocks_missing((version, received_at), masked) =>
+            {
+                return;
+            }
             Err(at) => {
                 report.loads.insert(at, fresh);
                 // A row that is new on the file has had nothing stated.
@@ -1494,13 +1514,20 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|(w, _)| same_worker_weak(w, worker))
         {
-            let reset = width.complete && !coverage.polled.is_some_and(|(v, _)| v > at.0);
+            let stale = coverage.stale_version(at.0);
+            let reset = width.complete && !stale;
             coverage.observe(&width, width.ranks, reset, width.verified);
+            if !stale && !load.loads.is_empty() {
+                coverage.reading = coverage.reading.max(Some(at));
+            }
             return;
         }
         let mut coverage = RankCoverage::default();
         coverage.observe(&width, width.ranks, width.complete, width.verified);
-        if coverage.expected > 1 || coverage.observed != 0 {
+        if !load.loads.is_empty() {
+            coverage.reading = Some(at);
+        }
+        if coverage.expected > 1 || coverage.observed != 0 || coverage.reading.is_some() {
             polled.insert(worker.url().to_string(), (Arc::downgrade(worker), coverage));
         }
     }
@@ -1599,7 +1626,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let stale_version = file.samples.iter().any(|sample| {
             sample.version > version || sample.excluded.is_some_and(|(v, _)| v > version)
         }) || file.set.is_some_and(|s| s.version > version)
-            || file.coverage.polled.is_some_and(|(v, _)| v > version);
+            || file.coverage.stale_version(version);
         // A partial answer naming a rank outside the pushed set completes no report.
         let outside = !width.complete && file.rank_set().is_some_and(|set| width.ranks & !set != 0);
         let clear_pushed_width = !stale_version && width.complete;
@@ -1627,8 +1654,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
-            let keep_excluded =
-                slot.is_some() && sample.excluded.is_some_and(|ex| ex > (version, asked));
+            let keep_excluded = slot.is_some() && sample.excluded.is_some_and(|(v, _)| v > version);
             if !keep_excluded && !sample.keeps_rank(version, newer) {
                 if let Some(i) = slot {
                     let polled_row = &load.loads[i];
@@ -1696,6 +1722,9 @@ impl<G: Generation> WorkerMonitor<G> {
             };
             let reset_width = !stale_version && (width.complete || departed);
             file.coverage.observe(&width, ranks, reset_width, remapped);
+            if !stale_version && listed > 0 && pushed < load.loads.len() {
+                file.coverage.reading = file.coverage.reading.max(Some((version, asked)));
+            }
         }
         let authoritative = !stale_version && (width.complete || remapped);
         if authoritative && pushed == 0 {
@@ -11705,6 +11734,287 @@ mod native_loads_tests {
             shape(&mon.pushed_reports.lock()[w2.url()].report),
             (1, 4, false)
         );
+    }
+
+    #[tokio::test]
+    async fn dp_rank_mask_nonempty_poll_after_empty_blocks_delayed_unhinted_push() {
+        let (reg, gen, mon) = versioned_monitor();
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .overload(OverloadUpdate {
+                    waiting_requests: Some(8),
+                    token_usage: None,
+                })
+        };
+
+        let w = reg_worker(
+            &reg,
+            "grpc://mask-empty-then-partial-delay.invalid:50051",
+            ov_vllm,
+        );
+        mon.apply_pushed_load(&w, 0, &masked_record(10, 64, Some(1), Some(0b0001)), t0);
+        mon.flush_pushed();
+        let _ = publish_poll_under(
+            &mon,
+            &w,
+            dp_poll(0, &[], 0),
+            t0 + Duration::from_secs(1),
+            Some((1, 1)),
+        );
+        let mut hot_poll = polled_with_load(2, &[0], 10, 64, 1000);
+        hot_poll.loads[0].num_waiting_reqs = 20;
+        let _ = publish_poll_under(
+            &mon,
+            &w,
+            hot_poll.clone(),
+            t0 + Duration::from_secs(3),
+            Some((1, 1)),
+        );
+        assert!(w.is_overloaded());
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &masked_record(10, 48, None, None),
+            t0 + Duration::from_secs(2),
+        );
+        mon.flush_pushed();
+        assert!(w.is_overloaded());
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &masked_record(10, 48, None, None),
+            t0 + Duration::from_secs(4),
+        );
+        mon.flush_pushed();
+        assert!(!w.is_overloaded());
+        let after = mon.load_state.snapshot().get(w.url()).unwrap().clone();
+        assert_eq!(shape(&after), (1, 2, false));
+
+        let mut spec2 = WorkerSpec::new("grpc://mask-empty-then-partial-v2.invalid:50051");
+        spec2.connection_mode = ConnectionMode::Grpc;
+        spec2.runtime_type = RuntimeType::Vllm;
+        spec2.dp_size = Some(2);
+        let w2: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(spec2)
+                .overload(OverloadUpdate {
+                    waiting_requests: Some(8),
+                    token_usage: None,
+                })
+                .build(),
+        );
+        w2.set_status(WorkerStatus::Ready);
+        reg.register(Arc::clone(&w2)).unwrap();
+        mon.apply_pushed_load(&w2, 0, &masked_record(10, 64, Some(1), Some(0b0001)), t0);
+        mon.flush_pushed();
+        let _ = publish_poll_under(
+            &mon,
+            &w2,
+            dp_poll(0, &[], 0),
+            t0 + Duration::from_secs(1),
+            Some((1, 1)),
+        );
+        let _ = publish_poll_under(
+            &mon,
+            &w2,
+            hot_poll.clone(),
+            t0 + Duration::from_secs(3),
+            Some((1, 1)),
+        );
+        assert!(w2.is_overloaded());
+        mon.apply_pushed_load(
+            &w2,
+            0,
+            &masked_record(10, 48, None, None),
+            t0 + Duration::from_secs(2),
+        );
+        mon.flush_pushed();
+        assert!(w2.is_overloaded());
+        gen.store(2, Ordering::Relaxed);
+        let _ = publish_poll_under(
+            &mon,
+            &w2,
+            hot_poll,
+            t0 + Duration::from_secs(1),
+            Some((2, 1)),
+        );
+        assert!(w2.is_overloaded());
+        gen.store(1, Ordering::Relaxed);
+        mon.apply_pushed_load(
+            &w2,
+            0,
+            &masked_record(10, 48, None, None),
+            t0 + Duration::from_secs(5),
+        );
+        mon.flush_pushed();
+        assert!(w2.is_overloaded());
+    }
+
+    #[tokio::test]
+    async fn dp_rank_mask_same_generation_poll_clears_newer_asked_exclusion() {
+        let (reg, _gen, mon) = versioned_monitor();
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .overload(OverloadUpdate {
+                    waiting_requests: Some(8),
+                    token_usage: None,
+                })
+        };
+
+        let w = reg_worker(&reg, "grpc://mask-excl-completion.invalid:50051", ov_vllm);
+        mon.apply_pushed_load(&w, 0, &masked_record(10, 64, Some(2), Some(0b0011)), t0);
+        mon.flush_pushed();
+
+        let _ = publish_poll_under(
+            &mon,
+            &w,
+            polled_with_load(2, &[1], 10, 64, 1000),
+            t0 + Duration::from_secs(2),
+            Some((1, 1)),
+        );
+        assert!(!w.is_overloaded());
+
+        let mut hot = polled_with_load(2, &[0, 1], 10, 64, 1000);
+        hot.loads[0].num_waiting_reqs = 20;
+        let _ = publish_poll_under(&mon, &w, hot, t0 + Duration::from_secs(1), Some((1, 1)));
+        assert!(w.is_overloaded());
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &masked_record(10, 64, Some(2), Some(0b0011)),
+            t0 + Duration::from_millis(500),
+        );
+        mon.flush_pushed();
+        assert!(w.is_overloaded());
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &masked_record(10, 64, Some(2), Some(0b0011)),
+            t0 + Duration::from_secs(3),
+        );
+        mon.flush_pushed();
+        assert!(!w.is_overloaded());
+    }
+
+    #[tokio::test]
+    async fn dp_rank_mask_older_generation_poll_preserves_newer_generation_exclusion() {
+        let (reg, gen, mon) = versioned_monitor();
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .overload(OverloadUpdate {
+                    waiting_requests: Some(8),
+                    token_usage: None,
+                })
+        };
+
+        let w = reg_worker(&reg, "grpc://mask-excl-stale-gen.invalid:50051", ov_vllm);
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w, rank, &masked_record(10, 64, Some(2), Some(0b0011)), t0);
+        }
+        mon.flush_pushed();
+        assert!(!w.is_overloaded());
+
+        gen.store(2, Ordering::Relaxed);
+        let _ = publish_poll_under(
+            &mon,
+            &w,
+            polled_with_load(2, &[0], 10, 64, 1000),
+            t0 + Duration::from_secs(1),
+            Some((2, 1)),
+        );
+        assert!(!w.is_overloaded());
+
+        let mut stale_hot = polled_with_load(2, &[0, 1], 10, 64, 1000);
+        stale_hot.loads[1].num_waiting_reqs = 20;
+        let got = publish_poll_under(
+            &mon,
+            &w,
+            stale_hot,
+            t0 + Duration::from_secs(2),
+            Some((1, 1)),
+        )
+        .unwrap();
+        assert!(!w.is_overloaded());
+        assert!(got.loads[1].verdict_excluded);
+
+        mon.apply_pushed_load(
+            &w,
+            1,
+            &masked_record(10, 64, Some(2), Some(0b0011)),
+            t0 + Duration::from_millis(500),
+        );
+        mon.flush_pushed();
+        let still = mon.load_state.snapshot().get(w.url()).unwrap().clone();
+        assert!(still.loads[1].verdict_excluded);
+
+        mon.apply_pushed_load(
+            &w,
+            1,
+            &masked_record(10, 64, Some(2), Some(0b0011)),
+            t0 + Duration::from_secs(4),
+        );
+        mon.flush_pushed();
+        let cleared = mon.load_state.snapshot().get(w.url()).unwrap().clone();
+        assert!(!cleared.loads[1].verdict_excluded);
+    }
+
+    #[tokio::test]
+    async fn dp_rank_mask_older_same_generation_push_does_not_overwrite_sample_or_receipt() {
+        let (reg, _gen, mon) = versioned_monitor();
+        let t0 = Instant::now();
+        let ov_vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .overload(OverloadUpdate {
+                    waiting_requests: Some(8),
+                    token_usage: None,
+                })
+        };
+
+        let w = reg_worker(&reg, "grpc://mask-older-push-rcpt.invalid:50051", ov_vllm);
+        let mut hot = masked_record(10, 64, Some(1), Some(0b0001));
+        hot.waiting_requests = 20;
+        mon.apply_pushed_load(&w, 0, &hot, t0 + Duration::from_secs(3));
+        mon.flush_pushed();
+        assert!(w.is_overloaded());
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &masked_record(10, 64, Some(1), Some(0b0001)),
+            t0 + Duration::from_secs(1),
+        );
+        mon.flush_pushed();
+        assert!(w.is_overloaded());
+
+        let mut hot_poll = polled_with_load(1, &[0], 10, 64, 1000);
+        hot_poll.loads[0].num_waiting_reqs = 20;
+        let _ = publish_poll_under(
+            &mon,
+            &w,
+            hot_poll,
+            t0 + Duration::from_secs(2),
+            Some((1, 1)),
+        );
+        assert!(w.is_overloaded());
+
+        mon.apply_pushed_load(
+            &w,
+            0,
+            &masked_record(10, 64, Some(1), Some(0b0001)),
+            t0 + Duration::from_secs(4),
+        );
+        mon.flush_pushed();
+        assert!(!w.is_overloaded());
     }
 }
 
