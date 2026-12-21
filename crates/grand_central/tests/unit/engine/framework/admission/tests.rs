@@ -76,7 +76,7 @@ impl Admitted {
         self.staffed_into(
             load_limits,
             pool,
-            (listed.0, listed.1, &[], listed.2),
+            (listed.0, listed.1, (&[], &[]), listed.2),
             loads,
             (clock, now),
             &mut deferred,
@@ -3218,7 +3218,7 @@ fn staffed_into_reuses_carried_runtimes_for_slots_and_observers() {
     a1.staffed_into(
         &lim1,
         0,
-        (&w1, &ids, &rts, None),
+        (&w1, &ids, (&rts, &[]), None),
         None,
         (&clock, now),
         &mut d1,
@@ -3238,7 +3238,7 @@ fn staffed_into_reuses_carried_runtimes_for_slots_and_observers() {
     a2.staffed_into(
         &lim2,
         0,
-        (&w2, &ids, &rts, None),
+        (&w2, &ids, (&rts, &[]), None),
         None,
         (&clock, now),
         &mut d2,
@@ -3255,5 +3255,235 @@ fn staffed_into_reuses_carried_runtimes_for_slots_and_observers() {
     assert!(
         !m2.unobservable,
         "carried runtime must register observer on sent.in_flight member without reading worker.runtime_state()"
+    );
+}
+
+#[test]
+fn same_gen_rebind_reuses_carried_runtimes_for_slots_and_observers() {
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::{document::spec::AppliedSpec, engine::records::PoolRecords};
+
+    let raw1 = ready_worker("http://rebind-rt:8000", MODEL);
+    let raw2 = ready_worker("http://rebind-rt:8000", MODEL);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let spec = AppliedSpec::unbound();
+    let records = PoolRecords::new(&[Arc::clone(&raw1)], &spec, &clock);
+    let w1: Arc<[Arc<dyn Worker>]> = Arc::from([without_runtime_state(Arc::clone(&raw1))]);
+    let w2: Arc<[Arc<dyn Worker>]> = Arc::from([without_runtime_state(Arc::clone(&raw2))]);
+    let id = worker_id(raw1.as_ref());
+    let slots = Arc::new(super::InFlightSlots::default());
+
+    let mut a = Admitted::new(1);
+    a.share_in_flight_slots(Arc::clone(&slots));
+    a.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    a.admit(
+        "live",
+        (0, i32::MAX),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim_req = a.load_limits(0, MODEL).expect("req limits");
+    let lim_if = a.load_limits(1, MODEL).expect("in_flight limits");
+    let mut drops = super::DeferredDrops::default();
+    a.staffed_into(
+        &lim_req,
+        0,
+        (&w1, records.ids(), records.runtimes(), None),
+        None,
+        (&clock, now),
+        &mut drops,
+    );
+    a.staffed_into(
+        &lim_if,
+        0,
+        (&w1, records.ids(), records.runtimes(), None),
+        None,
+        (&clock, now),
+        &mut drops,
+    );
+    let s_req_before = Arc::clone(
+        a.member_of(&lim_req, 0, (id, 0))
+            .expect("req member before")
+            .load
+            .in_flight
+            .as_ref()
+            .expect("req slot before"),
+    );
+    let s_if_before = Arc::clone(
+        a.member_of(&lim_if, 0, (id, 0))
+            .expect("if member before")
+            .load
+            .in_flight
+            .as_ref()
+            .expect("if slot before"),
+    );
+
+    a.staffed_into(
+        &lim_req,
+        0,
+        (&w2, records.ids(), records.runtimes(), None),
+        None,
+        (&clock, now),
+        &mut drops,
+    );
+
+    let m_req = a.member_of(&lim_req, 0, (id, 0)).expect("req member after");
+    let m_if = a.member_of(&lim_if, 0, (id, 0)).expect("if member after");
+    assert!(
+        Arc::ptr_eq(&s_req_before, m_req.load.in_flight.as_ref().expect("req slot")),
+        "same-gen rebind must reuse carried runtime for non-sent.in_flight slot without reading worker.runtime_state()"
+    );
+    assert!(
+        Arc::ptr_eq(&s_if_before, m_if.load.in_flight.as_ref().expect("if slot")),
+        "same-gen rebind must reuse carried runtime for sent.in_flight slot without reading worker.runtime_state()"
+    );
+    assert!(
+        !m_if.unobservable,
+        "same-gen rebind must register load observer from carried runtime without reading worker.runtime_state()"
+    );
+}
+
+#[test]
+fn mixed_worker_list_retains_cached_runtimes_for_staffing() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::{count_worker_reads, without_runtime_state};
+
+    use crate::{document::spec::AppliedSpec, engine::records::PoolRecords};
+
+    let raw0 = ready_worker("http://mixed-rt-0:8000", MODEL);
+    let raw1 = ready_worker("http://mixed-rt-1:8000", MODEL);
+    let raw2 = ready_worker("http://mixed-rt-2:8000", MODEL);
+    let custom1 = without_runtime_state(Arc::clone(&raw1));
+    let wrapped2 = count_worker_reads(Arc::clone(&raw2), Arc::new(AtomicUsize::new(0)));
+    let mixed: Arc<[Arc<dyn Worker>]> = Arc::from([
+        Arc::clone(&raw0),
+        Arc::clone(&custom1),
+        Arc::clone(&wrapped2),
+    ]);
+    let hidden: Arc<[Arc<dyn Worker>]> = Arc::from([
+        without_runtime_state(Arc::clone(&raw0)),
+        Arc::clone(&custom1),
+        without_runtime_state(Arc::clone(&raw2)),
+    ]);
+    let hidden_v2: Arc<[Arc<dyn Worker>]> = Arc::from([
+        without_runtime_state(ready_worker("http://mixed-rt-0:8000", MODEL)),
+        without_runtime_state(ready_worker("http://mixed-rt-1:8000", MODEL)),
+        without_runtime_state(ready_worker("http://mixed-rt-2:8000", MODEL)),
+    ]);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let spec = AppliedSpec::unbound();
+    let records = PoolRecords::new(&mixed, &spec, &clock);
+    let ids = records.ids();
+    let slots = Arc::new(super::InFlightSlots::default());
+
+    let mut a1 = Admitted::new(1);
+    a1.share_in_flight_slots(Arc::clone(&slots));
+    a1.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim1 = a1.load_limits(0, MODEL).expect("a1 limits");
+    let mut d1 = super::DeferredDrops::default();
+    a1.staffed_into(
+        &lim1,
+        0,
+        (&hidden, ids, records.runtimes(), None),
+        None,
+        (&clock, now),
+        &mut d1,
+    );
+
+    let m0 = a1.member_of(&lim1, 0, (ids[0], 0)).expect("m0");
+    let m1 = a1.member_of(&lim1, 0, (ids[1], 0)).expect("m1");
+    let m2 = a1.member_of(&lim1, 0, (ids[2], 0)).expect("m2");
+    assert!(
+        !m0.unobservable,
+        "mixed list must retain cached runtime for BasicWorker without reading worker.runtime_state()"
+    );
+    assert!(
+        m1.unobservable,
+        "custom worker with no runtime stays unobservable"
+    );
+    assert!(
+        !m2.unobservable,
+        "mixed list must retain cached runtime for forwarding wrapper without reading worker.runtime_state()"
+    );
+    let s0_before = Arc::clone(m0.load.in_flight.as_ref().expect("s0"));
+    let s2_before = Arc::clone(m2.load.in_flight.as_ref().expect("s2"));
+
+    a1.staffed_into(
+        &lim1,
+        0,
+        (&hidden_v2, ids, records.runtimes(), None),
+        None,
+        (&clock, now),
+        &mut d1,
+    );
+    let m0_after = a1.member_of(&lim1, 0, (ids[0], 0)).expect("m0 after");
+    let m2_after = a1.member_of(&lim1, 0, (ids[2], 0)).expect("m2 after");
+    assert!(
+        Arc::ptr_eq(&s0_before, m0_after.load.in_flight.as_ref().expect("s0 after")),
+        "mixed list rebind must keep BasicWorker runtime slot without reading worker.runtime_state()"
+    );
+    assert!(
+        Arc::ptr_eq(&s2_before, m2_after.load.in_flight.as_ref().expect("s2 after")),
+        "mixed list rebind must keep forwarding wrapper runtime slot without reading worker.runtime_state()"
+    );
+    assert!(!m0_after.unobservable && !m2_after.unobservable);
+
+    let mut a2 = Admitted::new(2);
+    a2.share_in_flight_slots(Arc::clone(&slots));
+    a2.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim2 = a2.load_limits(0, MODEL).expect("a2 limits");
+    let mut d2 = super::DeferredDrops::default();
+    a2.staffed_into(
+        &lim2,
+        0,
+        (&mixed, ids, records.runtimes(), None),
+        None,
+        (&clock, now),
+        &mut d2,
+    );
+    assert!(Arc::ptr_eq(
+        &s0_before,
+        a2.member_of(&lim2, 0, (ids[0], 0))
+            .expect("a2 m0")
+            .load
+            .in_flight
+            .as_ref()
+            .expect("a2 s0")
+    ));
+    assert!(Arc::ptr_eq(
+        &s2_before,
+        a2.member_of(&lim2, 0, (ids[2], 0))
+            .expect("a2 m2")
+            .load
+            .in_flight
+            .as_ref()
+            .expect("a2 s2")
+    ));
+    assert!(
+        records.runtimes().0.is_empty(),
+        "mixed list must keep BasicWorker fast-path states empty"
     );
 }

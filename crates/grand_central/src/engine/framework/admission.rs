@@ -1038,7 +1038,8 @@ impl InFlightSlot {
 
 type Rt = Weak<WorkerRuntime>;
 type RtRef<'a> = Option<&'a Arc<WorkerRuntime>>;
-pub(crate) type Rts = [Arc<WorkerRuntime>];
+type Hint<'a> = (Option<&'a InFlightWake>, Option<RtRef<'a>>);
+pub(crate) type Rts<'a> = (&'a [Arc<WorkerRuntime>], &'a [Option<Arc<WorkerRuntime>>]);
 type SlotKey = (Box<str>, Box<str>, Key, (bool, usize));
 type Slot = (Option<Rt>, Weak<dyn Worker>, Weak<InFlightSlot>);
 
@@ -1056,10 +1057,8 @@ impl InFlightSlots {
         let Some(slots) = &l.in_flight_slots else {
             return Arc::default();
         };
-        let id = rt.map_or_else(
-            || (false, object(w).addr()),
-            |r| (true, Arc::as_ptr(r).addr()),
-        );
+        let w_id = (false, object(w).addr());
+        let id = rt.map_or(w_id, |r| (true, Arc::as_ptr(r).addr()));
         let k = (l.name.clone(), l.model.clone(), key, id);
         let mut map = slots.0.lock();
         let hit = map.get(&k).filter(|e| Self::alive(e));
@@ -1497,6 +1496,7 @@ impl AheadState {
 
     /// Decrement before any completion sink. Restore the unit, due only from the last guard while
     /// the booking stays unsent and active, in the same transfer so readers cannot miss it.
+    /// `after_tx` gets the booked worker after the transfer, before deferred observers drain.
     pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut(), after_tx: impl FnOnce(Key)) {
         let Some(slot) = self.0.member.load.in_flight.as_deref() else {
             decrement();
@@ -1905,11 +1905,14 @@ impl Held {
     }
 
     /// Replaces the registration, returning the old one to drop after the pass publishes.
-    fn stand_as(&mut self, new: Self, key: Key, wake: Option<&InFlightWake>) -> Arc<dyn Worker> {
+    fn stand_as(&mut self, new: Self, key: Key, (wake, rt): Hint<'_>) -> Arc<dyn Worker> {
         let old = std::mem::replace(self, new);
+        let owned = (rt.is_none() && old.of.iter().any(|m| m.pool == 0))
+            .then(|| self.worker.runtime_state());
+        let rt = rt.or_else(|| owned.as_ref().map(Option::as_ref));
         for member in old.of {
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key, wake, None);
+            self.join(&member.load_limits, member.pool, key, wake, rt);
         }
         old.worker
     }
@@ -1920,13 +1923,13 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-        rt: Option<&Arc<WorkerRuntime>>,
+        rt: Option<RtRef<'_>>,
     ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
-            let rt = rt.filter(|_| pool == 0);
             let owned = (pool == 0 && rt.is_none()).then(|| self.worker.runtime_state());
+            let rt = rt.filter(|_| pool == 0).flatten();
             let runtime = rt.or_else(|| owned.as_ref().and_then(Option::as_ref));
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
@@ -2149,7 +2152,7 @@ fn rebind_held(
     held: &mut Held,
     worker: &Arc<dyn Worker>,
     key: Key,
-    wake: Option<&InFlightWake>,
+    hint: Hint<'_>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
 ) -> Arc<dyn Worker> {
@@ -2162,7 +2165,7 @@ fn rebind_held(
         index_url(by_url, &incoming.filed, key);
     }
     update_expiry(expiries, key, old_valid, 0);
-    held.stand_as(incoming, key, wake)
+    held.stand_as(incoming, key, hint)
 }
 
 enum Update<'a> {
@@ -2657,7 +2660,7 @@ impl Admitted {
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        (workers, ids, rts, cut): (&Workers, &[WorkerId], &Rts, Option<&[u32]>),
+        (workers, ids, rts, cut): (&Workers, &[WorkerId], Rts<'_>, Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
@@ -2686,6 +2689,8 @@ impl Admitted {
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
         for ((place, key), worker) in members {
+            let rt = rts.0.get(place as usize).map(Some);
+            let rt = rt.or_else(|| rts.1.get(place as usize).map(Option::as_ref));
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
                     let held = entry.into_mut();
@@ -2693,7 +2698,7 @@ impl Admitted {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
-                        let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        let old = rebind_held(held, worker, key, (wake, rt), by_url, expiries);
                         deferred.0.push(old);
                     }
                     held
@@ -2704,7 +2709,7 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            held.join(load_limits, pool, key, wake, rts.get(place as usize));
+            held.join(load_limits, pool, key, wake, rt);
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -2934,7 +2939,7 @@ impl Admitted {
                             held,
                             stands,
                             *key,
-                            self.in_flight_wake.get(),
+                            (self.in_flight_wake.get(), None),
                             by_url,
                             expiries,
                         ));
