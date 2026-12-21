@@ -480,7 +480,7 @@ fn reading_an_interactions_request_through_the_entry_check() {
 fn reading_a_decisions_request_through_the_entry_check() {
     entry_check_allocations::<DecisionsRequest>(
         "decisions",
-        6,
+        5,
         r#"{"model":"m","input":"The food was delicious and the waiter was friendly.","questions":[{"type":"predicate","instructions":"Is this review positive?"}]}"#,
     )
     .expect("the body is accepted");
@@ -491,7 +491,7 @@ fn reading_a_decisions_request_through_the_entry_check() {
 fn reading_a_system_one_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::systemone::SystemOneRequest>(
         "systemone",
-        8,
+        7,
         r#"{"model":"m","state":"The connection failed again after the update.","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}"#,
     )
     .expect("the body is accepted");

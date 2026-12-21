@@ -883,7 +883,7 @@ async fn a_refusal_block_follows_the_same_ticket_across_turns() {
     let hold = wait.await.expect("the turn comes");
     let engine = policies.engine().expect("an engine");
     let ticket = hold.stated().expect("the ticket is stated");
-    RequestHold::keep(Some(&hold), engine, ticket, None);
+    RequestHold::keep(Some(&hold), engine, ticket, None, (None, false));
     let bounded = one_wait_place();
     let _taken = bounded.wait_place().expect("one place").expect("bounded");
     let again = turn(hold, &bounded).expect("the request waits again");
@@ -909,7 +909,7 @@ async fn a_new_ticket_replaces_the_refusal_block_of_the_last() {
     let hold = wait.await.expect("the turn comes");
     let ticket = hold.stated().expect("the ticket is stated");
     assert_ne!(ticket.id, other.id, "each request has its own ticket");
-    RequestHold::keep(Some(&hold), engine, other, None);
+    RequestHold::keep(Some(&hold), engine, other, None, (None, false));
     let bounded = one_wait_place();
     let _taken = bounded.wait_place().expect("one place").expect("bounded");
     let again = turn(hold, &bounded).expect("the request waits again");
@@ -971,7 +971,7 @@ async fn a_request_held_again_waits_on_the_place_it_took() {
     drop(futures::poll!(&mut between));
     let ticket = hold.stated().expect("the ticket is stated");
     let engine = policies.engine().expect("an engine");
-    RequestHold::keep(Some(&hold), engine, ticket, None);
+    RequestHold::keep(Some(&hold), engine, ticket, None, (None, false));
     assert!(hold.waits(), "the request is held again");
     let mut again = turn(hold, &policies).expect("the request waits again");
     if let std::task::Poll::Ready(Err(refusal)) = futures::poll!(&mut again) {

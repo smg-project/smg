@@ -4730,11 +4730,11 @@ fn clone_subtree_prunes_evicted_descendant_tenants() {
     );
     assert_eq!(local2_s.children.len(), 2);
     let local2_y = Arc::clone(local2_s.children.get(&'y').unwrap().value());
+    assert_eq!(local2_y.children.len(), 1);
     assert!(local2_y.children.contains_key(&'1'));
-    assert!(local2_y
-        .children
-        .get(&'2')
-        .is_none_or(|n| n.tenant_last_access_time.is_empty()));
+    let matched = local2.match_prefix_with_counts(&catsy2_key);
+    assert_eq!(matched.matched_char_count, 5);
+    assert_eq!(matched.tenant.as_ref(), "A");
     assert_eq!(
         local2.get_tenant_char_count(),
         local2.get_used_size_per_tenant()
@@ -5025,6 +5025,196 @@ fn snapshot_recaptures_split_prefix_when_reparented_suffix_evicted() {
         2
     );
     assert_eq!(restored.tenant_char_size(&tenant("T")), 2 + NODE_WEIGHT);
+    assert_eq!(
+        restored.get_tenant_char_count(),
+        restored.get_used_size_per_tenant()
+    );
+}
+
+#[test]
+fn clone_subtree_bounds_retries_under_alternating_churn() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let probe = Tree::new();
+    probe.insert_text("a1", "t_blk");
+    probe.insert_text("z", "A");
+    let order: Vec<char> = probe.root.children.iter().map(|e| *e.key()).collect();
+    assert_eq!(order.len(), 2);
+    let (blk_ch, a_ch) = (order[0], order[1]);
+    let blk_key = format!("{blk_ch}1");
+    let a_key = a_ch.to_string();
+    let ab_key = format!("{a_ch}b");
+    let abx_key = format!("{a_ch}bx");
+
+    for use_merge in [false, true] {
+        let remote = Tree::new();
+        remote.insert_text(&blk_key, "t_blk");
+        remote.insert_text(&a_key, "A");
+        remote.insert_text(&ab_key, "A");
+        remote.insert_text(&abx_key, "A");
+        let r_blk = Arc::clone(remote.root.children.get(&blk_ch).unwrap().value());
+        let r_a = Arc::clone(remote.root.children.get(&a_ch).unwrap().value());
+        let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
+        let r_x = Arc::clone(r_b.children.get(&'x').unwrap().value());
+
+        let local = Tree::new();
+        let done = AtomicBool::new(false);
+        let mut swaps = 0usize;
+        let snap = thread::scope(|scope| {
+            let blk_guard = r_blk.last_tenant.write();
+            let handle = scope.spawn(|| {
+                let _done = SetOnDrop(&done);
+                if use_merge {
+                    local.merge_tree(&remote);
+                    None
+                } else {
+                    Some(remote.snapshot())
+                }
+            });
+            while Arc::strong_count(&r_a) < 3 && !done.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            assert!(!done.load(Ordering::Acquire));
+            drop(remote.root.children.entry(a_ch));
+            remote.insert_text(&ab_key, "B");
+            let mut b_guard = Some(r_b.last_tenant.write());
+            drop(blk_guard);
+
+            let (mut cur, mut next) = ("B", "C");
+            for _ in 0..10 {
+                let x_guard = r_x.last_tenant.write();
+                drop(b_guard.take());
+                while Arc::strong_count(&r_x) < 3 && !done.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                if done.load(Ordering::Acquire) {
+                    drop(x_guard);
+                    break;
+                }
+                b_guard = Some(r_b.last_tenant.write());
+                remote.insert_text(&ab_key, next);
+                remote.evict_by_tenant(&tenant(cur), 0);
+                std::mem::swap(&mut cur, &mut next);
+                swaps += 1;
+                drop(x_guard);
+                while Arc::strong_count(&r_x) > 2 && !done.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                if done.load(Ordering::Acquire) {
+                    drop(b_guard.take());
+                    break;
+                }
+            }
+            drop(b_guard);
+            handle.join().unwrap()
+        });
+
+        assert_eq!(swaps, 2);
+        let target = snap.map_or(local, |s| Tree::from_snapshot(&s));
+        assert_eq!(target.prefix_match_tenant(&ab_key, "C"), ab_key);
+        assert_eq!(target.prefix_match_tenant(&abx_key, "A"), abx_key);
+        assert_eq!(
+            target.get_tenant_char_count(),
+            target.get_used_size_per_tenant()
+        );
+    }
+
+    let sub_probe = Tree::new();
+    sub_probe.insert_text(&a_key, "A");
+    sub_probe.insert_text(&ab_key, "A");
+    for ch in ['d', 'm', 'y'] {
+        sub_probe.insert_text(&format!("{ab_key}{ch}"), "A");
+    }
+    let sub_order: Vec<char> = sub_probe
+        .root
+        .children
+        .get(&a_ch)
+        .unwrap()
+        .children
+        .get(&'b')
+        .unwrap()
+        .children
+        .iter()
+        .map(|e| *e.key())
+        .collect();
+    assert_eq!(sub_order.len(), 3);
+    let (g_ch, d_ch, y_ch) = (sub_order[0], sub_order[1], sub_order[2]);
+    let abg_key = format!("{ab_key}{g_ch}");
+    let abd_key = format!("{ab_key}{d_ch}");
+    let abds_key = format!("{abd_key}s");
+    let aby_key = format!("{ab_key}{y_ch}");
+
+    let deep = Tree::new();
+    deep.insert_text(&a_key, "A");
+    deep.insert_text(&ab_key, "A");
+    deep.insert_text(&abg_key, "A");
+    deep.insert_text(&abd_key, "A");
+    deep.insert_text(&abds_key, "A");
+    deep.insert_text(&aby_key, "A");
+    let d_a = Arc::clone(deep.root.children.get(&a_ch).unwrap().value());
+    let d_b = Arc::clone(d_a.children.get(&'b').unwrap().value());
+    let d_g = Arc::clone(d_b.children.get(&g_ch).unwrap().value());
+    let d_d = Arc::clone(d_b.children.get(&d_ch).unwrap().value());
+    let d_y = Arc::clone(d_b.children.get(&y_ch).unwrap().value());
+
+    let done = AtomicBool::new(false);
+    let mut rounds = 0usize;
+    let snap = thread::scope(|scope| {
+        let mut g_guard = Some(d_g.last_tenant.write());
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            deep.snapshot()
+        });
+
+        for i in 0..10 {
+            let t_name = format!("T{i}");
+            while Arc::strong_count(&d_g) < 3 && !done.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            if done.load(Ordering::Acquire) {
+                drop(g_guard.take());
+                break;
+            }
+            drop(d_b.children.entry(g_ch));
+            deep.insert_text(&abds_key, &t_name);
+            let y_guard = d_y.last_tenant.write();
+            drop(g_guard.take());
+            while (Arc::strong_count(&d_d) > 2 || Arc::strong_count(&d_g) > 2)
+                && !done.load(Ordering::Acquire)
+            {
+                thread::yield_now();
+            }
+            if done.load(Ordering::Acquire) {
+                drop(y_guard);
+                break;
+            }
+            let b_guard = d_b.last_tenant.write();
+            deep.remove_tenant_all(&tenant(&t_name));
+            rounds += 1;
+            drop(y_guard);
+            while Arc::strong_count(&d_y) > 2 && !done.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            if done.load(Ordering::Acquire) {
+                drop(b_guard);
+                break;
+            }
+            g_guard = Some(d_g.last_tenant.write());
+            drop(b_guard);
+        }
+        drop(g_guard);
+        handle.join().unwrap()
+    });
+
+    assert_eq!(rounds, 5);
+    let restored = Tree::from_snapshot(&snap);
+    assert_eq!(restored.prefix_match_tenant(&abds_key, "A"), abds_key);
+    assert_eq!(restored.prefix_match_tenant(&aby_key, "A"), aby_key);
     assert_eq!(
         restored.get_tenant_char_count(),
         restored.get_used_size_per_tenant()

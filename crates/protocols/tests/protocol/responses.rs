@@ -6909,3 +6909,91 @@ fn responses_input_item_validation_preserves_role_content_and_additional_tools_e
         Some("Invalid type for 'input[2].tools[0].parameters': expected an object, but got a number instead.")
     );
 }
+
+#[test]
+fn responses_request_in_place_visitor_preserves_defaults_cross_loop_duplicates_and_seq_form() {
+    // Minimal wire defaults (matching temperature: Some(1.0) vs Default::default() None).
+    let minimal: ResponsesRequest = serde_json::from_str(r#"{"model":"m","input":"hi"}"#).unwrap();
+    assert_eq!(minimal.model, "m");
+    assert!(matches!(minimal.input, ResponseInput::Text(ref t) if t == "hi"));
+    assert_eq!(minimal.temperature, Some(1.0));
+    assert_eq!(minimal.top_k, -1);
+    assert_eq!(minimal.min_p, 0.0);
+    assert_eq!(minimal.repetition_penalty, 1.0);
+    assert_eq!(minimal.priority, 0);
+    assert_eq!(ResponsesRequest::default().temperature, None);
+
+    // Explicit null overrides wire default temperature, and escaped hot keys parse via visit_str.
+    let explicit_null: ResponsesRequest =
+        serde_json::from_str(r#"{"\u006dodel":"m","\u0069nput":"hi","temperature":null}"#).unwrap();
+    assert_eq!(explicit_null.temperature, None);
+    let from_val: ResponsesRequest =
+        serde_json::from_value(json!({"input": "hi", "model": "m", "temperature": 0.25})).unwrap();
+    assert_eq!(from_val.temperature, Some(0.25));
+
+    // Cross-loop duplicate refusals across fast visit_map -> finish_responses_request_with_optional_fields handoff.
+    for (body, expected_field) in [
+        (
+            r#"{"model":"m","temperature":0.5,"model":"m2","input":"hi"}"#,
+            "model",
+        ),
+        (
+            r#"{"input":"a","temperature":0.5,"input":"b","model":"m"}"#,
+            "input",
+        ),
+        (
+            r#"{"temperature":0.5,"model":"m","temperature":0.6,"input":"hi"}"#,
+            "temperature",
+        ),
+        (r#"{"model":"m","model":"m2","input":"hi"}"#, "model"),
+        (r#"{"input":"a","input":"b","model":"m"}"#, "input"),
+    ] {
+        let err = serde_json::from_str::<ResponsesRequest>(body)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("duplicate field `{expected_field}`")),
+            "{body}: got {err}"
+        );
+    }
+
+    // Missing required fields both before and after optional fields, and unknown field denial.
+    for (body, needle) in [
+        (r#"{"model":"m"}"#, "missing field `input`"),
+        (r#"{"input":"hi"}"#, "missing field `model`"),
+        (
+            r#"{"model":"m","temperature":0.5}"#,
+            "missing field `input`",
+        ),
+        (
+            r#"{"input":"hi","temperature":0.5}"#,
+            "missing field `model`",
+        ),
+        (
+            r#"{"model":"m","input":"hi","bogus":1}"#,
+            "unknown field `bogus`",
+        ),
+        (
+            r#"{"bogus":1,"model":"m","input":"hi"}"#,
+            "unknown field `bogus`",
+        ),
+    ] {
+        let err = serde_json::from_str::<ResponsesRequest>(body)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(needle), "{body}: expected {needle}, got {err}");
+    }
+
+    // Sequence form writes directly in place with default tail fields omitted.
+    let seq_arr = json!([
+        null, null, "hello", null, null, null, null, "m", null, null, null, null, null, null, null,
+        0.5, null, null, null, null, null, null, null, null, 0, null, null, null, null, null, null,
+        null, null, null
+    ]);
+    let from_seq: ResponsesRequest = serde_json::from_value(seq_arr).unwrap();
+    assert_eq!(from_seq.model, "m");
+    assert!(matches!(from_seq.input, ResponseInput::Text(ref t) if t == "hello"));
+    assert_eq!(from_seq.temperature, Some(0.5));
+    assert_eq!(from_seq.top_k, -1);
+    assert_eq!(from_seq.repetition_penalty, 1.0);
+}

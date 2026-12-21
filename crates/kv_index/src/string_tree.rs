@@ -22,7 +22,7 @@ use super::{
 use crate::snapshot::{SnapshotNode, TreeSnapshot};
 
 type NodeRef = Arc<Node>;
-type NodeHead = (NodeText, TenantMap<u64>);
+type NodeHead = (NodeText, TenantMap<u64>, bool);
 
 const ROOT_SHARD_COUNT: usize = 32;
 const NODE_SHARD_COUNT: usize = 2;
@@ -187,7 +187,7 @@ impl NodeText {
     #[inline]
     fn new(text: &str) -> Self {
         let char_count = text.chars().count();
-        Self::with_chars(text, char_count)
+        Self::from_buf(Arc::from(text), 0, text.len(), char_count)
     }
 
     #[inline]
@@ -204,10 +204,6 @@ impl NodeText {
             end,
             write_lock: parking_lot::Mutex::new(()),
         }
-    }
-
-    fn with_chars(text: &str, chars: usize) -> Self {
-        Self::from_buf(Arc::from(text), 0, text.len(), chars)
     }
 
     fn write_guard(&self) -> TextGuard<'_> {
@@ -234,11 +230,10 @@ impl NodeText {
         let ver = self.version.load(Ordering::Acquire);
         let base = self.base.load(Ordering::Relaxed);
         let chars = self.char_count.load(Ordering::Relaxed);
-        let parent_ptr = parent.map_or(0, |ptr| ptr.load(Ordering::Relaxed));
+        let p = parent.map_or(0, |ptr| ptr.load(Ordering::Relaxed));
         fence(Ordering::Acquire);
-        let bytes = self.buf.as_bytes();
         (ver & 1 == 0 && self.version.load(Ordering::Relaxed) == ver)
-            .then(|| Span(base, &bytes[base..self.end], chars, parent_ptr))
+            .then(|| Span(base, &self.buf.as_bytes()[base..self.end], chars, p))
     }
 
     #[inline(always)]
@@ -282,7 +277,7 @@ impl TextGuard<'_> {
             prefix: if suffix_base >= self.0.buf.len() / 2 {
                 NodeText::from_buf(Arc::clone(&self.0.buf), base, suffix_base, sc)
             } else {
-                NodeText::with_chars(&self.0.buf[base..suffix_base], sc)
+                NodeText::from_buf(Arc::from(&self.0.buf[base..suffix_base]), 0, sb, sc)
             },
             suffix_base,
             suffix_chars: self.0.char_count.load(Ordering::Relaxed) - sc,
@@ -769,9 +764,11 @@ impl Tree {
                     let remaining_char_count = remaining.chars().count();
                     let epoch = get_epoch();
 
+                    let buf = Arc::from(remaining);
+                    let text = NodeText::from_buf(buf, 0, remaining.len(), remaining_char_count);
                     let new_node = Arc::new(Node {
                         children: new_children_map(),
-                        text: NodeText::with_chars(remaining, remaining_char_count),
+                        text,
                         tenant_last_access_time: new_tenant_map(),
                         parent: RwLock::new(Some(Arc::downgrade(&prev))),
                         parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
@@ -2484,11 +2481,6 @@ impl Tree {
         }
     }
 
-    fn snap(e: &NodeRef) -> (NodeRef, NodeHead) {
-        let text = NodeText::new(e.text.as_str());
-        (Arc::clone(e), (text, e.tenant_last_access_time.clone()))
-    }
-
     /// Deep clone a subtree, setting parent pointers correctly.
     fn clone_subtree(node: &NodeRef, parent: Option<&NodeRef>) -> NodeRef {
         let text = NodeText::new(node.text.as_str());
@@ -2498,7 +2490,8 @@ impl Tree {
     /// Deep clone a subtree whose root carries `text`, refreshing descendant tenants present on
     /// `node` and recapturing any child edge replaced or evicted since capture.
     fn clone_subtree_as(node: &NodeRef, text: NodeText, parent: Option<&NodeRef>) -> NodeRef {
-        Self::clone_head(node, (text, node.tenant_last_access_time.clone()), parent)
+        let h = (text, node.tenant_last_access_time.clone(), false);
+        Self::clone_head(node, h, parent)
     }
 
     fn clone_head(node: &NodeRef, head: NodeHead, parent: Option<&NodeRef>) -> NodeRef {
@@ -2512,34 +2505,42 @@ impl Tree {
             path_hash: AtomicU64::new(0),
         });
 
-        let map = &new_node.tenant_last_access_time;
-        let edges = node.children.iter();
-        for (k, mut edge) in Vec::from_iter(edges.map(|e| (*e.key(), Some(Self::snap(&e))))) {
-            while let Some((child, head)) = edge.take() {
-                let c = Self::clone_head(&child, head, Some(&new_node));
-                let next = c.tenant_last_access_time.iter().find_map(|t| {
-                    if map.contains_key(t.key()) {
-                        return None;
-                    }
-                    if let Some(ts) = node.tenant_last_access_time.get(t.key()) {
-                        map.insert(TenantKey::clone(t.key()), *ts);
-                        return None;
-                    }
-                    let cur = node.children.get(&k);
-                    let live = cur.as_deref();
-                    let same = live.filter(|e| {
+        let m = &new_node.tenant_last_access_time;
+        let n = &node.tenant_last_access_time;
+        let ok = |t: &TenantKey| {
+            m.contains_key(t) || n.get(t).is_some_and(|v| m.insert(t.clone(), *v).is_none())
+        };
+        let ch = &node.children;
+        for (k, mut edge) in Vec::from_iter(ch.iter().map(|e| (*e.key(), Some(Self::snap(&e))))) {
+            let (mut tries, mut prune) = (0..4u8, head.2);
+            while let Some((child, h)) = edge.take() {
+                let c = Self::clone_head(&child, (h.0, h.1, prune), Some(&new_node));
+                let retry = c.tenant_last_access_time.iter().fold(false, |r, t| {
+                    let live = |e: &NodeRef| {
                         Arc::ptr_eq(e, &child) && e.tenant_last_access_time.contains_key(t.key())
-                    });
-                    same.map_or_else(|| Some(live.map(Self::snap)), |_| None)
+                    };
+                    (!ok(t.key()) && !ch.get(&k).is_some_and(|e| live(&e))) || r
                 });
-                edge = next.unwrap_or_else(|| {
+                if retry && tries.next().is_some() {
+                    let _pg = node.text.write_guard();
+                    edge = ch.get(&k).map(|e| (e.text.write_guard(), Self::snap(&e)).1);
+                    edge.iter()
+                        .for_each(|(_, h)| h.1.iter().for_each(|t| _ = ok(t.key())));
+                    prune = true;
+                } else if !prune || !c.is_empty() {
                     new_node.children.insert(k, c);
-                    None
-                });
+                }
             }
         }
 
         new_node
+    }
+
+    /// Call only under the parent's `children` shard guard: both split paths take that shard
+    /// for writing, so no split lands between the edge copy and the tenant copy.
+    fn snap(e: &NodeRef) -> (NodeRef, NodeHead) {
+        let t = NodeText::new(e.text.as_str());
+        (Arc::clone(e), (t, e.tenant_last_access_time.clone(), false))
     }
 }
 
