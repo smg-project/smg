@@ -885,3 +885,70 @@ async fn an_encode_request_takes_the_binding_its_estimated_uncached_tokens_name(
         assert_eq!(under, ["warm"], "under the bound, {shape}");
     }
 }
+
+#[test]
+fn an_encode_overload_refusal_uses_the_encode_profiles_refusal_block() {
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9170, WorkerType::Encode, "ECCPUConnector"),
+            (9171, WorkerType::Prefill, "ECCPUConnector"),
+            (9172, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "enc": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 521, "headers": { "x-side": "encode" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "pair": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "plan": "epd", "profile": { "encode": "enc", "prefill": "pair", "decode": "pair" } }]
+    }))
+    .expect("an encode policy");
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    let applied = config
+        .hosted_policy(&spec, &stages)
+        .expect("gateway validates encode refusal block");
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, applied);
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::new(policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    let encoder = worker_at(&registry, 9170);
+    assert!(registry.set_worker_overloaded(&encoder, true));
+    let Err(EpdSelectionFailure::Placement(failure)) = stage.select_encode_prefill_decode_workers(
+        MODEL,
+        PlacementInputs::default(),
+        &[vec![1]],
+        tests::one_image(false),
+        None,
+    ) else {
+        panic!("expected encode overload failure");
+    };
+    let answer = stage.pair_failure(MODEL, *failure);
+    assert_eq!(answer.status(), StatusCode::from_u16(521).unwrap());
+    assert_eq!(answer.headers()["x-side"], "encode");
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+}
