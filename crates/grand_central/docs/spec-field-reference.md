@@ -309,7 +309,6 @@ It states one amount at least, and only amounts that the limit itself states.
 | `input_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in input tokens a minute. |
 
 The tenant's bucket holds the limit's `burst_s` seconds of each of its amounts.
-The standalone controller refuses a limit that names tenants, in an admission that a binding names.
 
 ### `refusal`
 
