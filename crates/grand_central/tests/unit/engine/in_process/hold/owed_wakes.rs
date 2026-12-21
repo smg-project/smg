@@ -227,6 +227,16 @@ struct WakeProbe {
 impl Wake for WakeProbe {
     fn wake(self: Arc<Self>) {
         self.wakes.fetch_add(1, SeqCst);
+        let document = self.engine.in_force();
+        let kept_locked = document
+            .spec
+            .engine()
+            .admitted()
+            .is_some_and(|admitted| admitted.kept_locked());
+        if self.engine.tickets.file_locked() || kept_locked {
+            self.unlocked.store(false, SeqCst);
+            return;
+        }
         let turned = self.engine.tickets.turned_for(self.ticket, MODEL, FIRST);
         let mut saw_limit = false;
         self.engine.admission_load_limits(|_| saw_limit = true);
@@ -354,6 +364,15 @@ async fn an_unleased_send_drains_owed_wake_under_sent_requests() {
         probe.unlocked.load(SeqCst),
         "waker must run outside Tickets::file and Admitted::kept"
     );
+    assert_eq!(stood(engine).1, 1, "one turn granted before sweep");
+    engine.sweep(Instant::now());
+    assert_eq!(probe.wakes.load(SeqCst), 1, "no double wake");
+    assert_eq!(
+        stood(engine).1,
+        1,
+        "sweep before redemption must not grant a duplicate turn"
+    );
+
     let waker = Waker::from(Arc::clone(&probe));
     let mut cx = Context::from_waker(&waker);
     assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
@@ -361,9 +380,7 @@ async fn an_unleased_send_drains_owed_wake_under_sent_requests() {
     let resumed = engine
         .place(&admitted_request(members, Some(ticket), None))
         .expect("ticket takes its turn");
-    plain.sent(Side::Single);
-    engine.sweep(Instant::now());
-    assert_eq!(probe.wakes.load(SeqCst), 1, "no double wake");
+    assert_eq!(stood(engine).1, 0, "redemption clears the granted turn");
     drop((plain, resumed));
 }
 
