@@ -79,73 +79,103 @@ const DATA_PLANE_PATH_ROUTES: &[(&str, &str)] = &[
     ),
 ];
 
-const IQP: &str = "invalid_query_parameter";
-const IV: &str = "invalid_value";
-
-type QueryProbe = (
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    Option<&'static str>,
-    bool,
-);
+struct QueryProbe {
+    method: &'static str,
+    template: &'static str,
+    query: &'static str,
+    code: &'static str,
+    param: Option<&'static str>,
+    emits_header: bool,
+}
 
 const DATA_PLANE_QUERY_ROUTES: &[QueryProbe] = &[
-    (
-        "GET",
-        "/v1/responses/{response_id}",
-        "stream=true",
-        IQP,
-        None,
-        true,
-    ),
-    (
-        "GET",
-        "/v1/responses/{response_id}/input_items",
-        "limit=-1",
-        IQP,
-        None,
-        true,
-    ),
-    (
-        "GET",
-        "/v1/conversations/{conversation_id}/items",
-        "limit=-1",
-        IV,
-        Some("limit"),
-        true,
-    ),
-    (
-        "GET",
-        "/v1/conversations/{conversation_id}/items/{item_id}",
-        "include[]=bogus",
-        IV,
-        Some("include[0]"),
-        false,
-    ),
-    (
-        "GET",
-        "/v1/models",
-        "include_external=bogus",
-        IQP,
-        None,
-        true,
-    ),
-    ("GET", "/v1/realtime", "model=a&model=b", IV, None, true),
-    (
-        "POST",
-        "/v1/realtime/calls",
-        "model=a&model=b",
-        IV,
-        None,
-        true,
-    ),
+    QueryProbe {
+        method: "GET",
+        template: "/v1/responses/{response_id}",
+        query: "stream=true",
+        code: "invalid_query_parameter",
+        param: None,
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/responses/{response_id}/input_items",
+        query: "limit=-1",
+        code: "invalid_query_parameter",
+        param: None,
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/conversations/{conversation_id}/items",
+        query: "limit=-1",
+        code: "invalid_value",
+        param: Some("limit"),
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/conversations/{conversation_id}/items/{item_id}",
+        query: "include[]=bogus",
+        code: "invalid_value",
+        param: Some("include[0]"),
+        emits_header: false,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/models",
+        query: "include_external=bogus",
+        code: "invalid_query_parameter",
+        param: None,
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "GET",
+        template: "/v1/realtime",
+        query: "model=a&model=b",
+        code: "invalid_value",
+        param: None,
+        emits_header: true,
+    },
+    QueryProbe {
+        method: "POST",
+        template: "/v1/realtime/calls",
+        query: "model=a&model=b",
+        code: "invalid_value",
+        param: None,
+        emits_header: true,
+    },
 ];
 
-const DATA_PLANE_MULTIPART_ROUTES: &[(&str, &str)] = &[("POST", "/v1/audio/transcriptions")];
+const DATA_PLANE_ADMIN_QUERY_ROUTES: &[(&str, &str, &str)] = &[("GET", "/loads", "origin=bogus")];
 
-const DATA_PLANE_NON_INPUT_ALLOWLIST: &[(&str, &str)] = &[
+struct MultipartProbe {
+    method: &'static str,
+    template: &'static str,
+    query: Option<&'static str>,
+    content_type: &'static str,
+    body: &'static str,
+}
+
+const DATA_PLANE_MULTIPART_ROUTES: &[MultipartProbe] = &[
+    MultipartProbe {
+        method: "POST",
+        template: "/v1/audio/transcriptions",
+        query: None,
+        content_type: "application/json",
+        body: "{bad",
+    },
+    MultipartProbe {
+        method: "POST",
+        template: "/v1/realtime/calls",
+        query: Some("model=test"),
+        content_type: "multipart/form-data",
+        body: "",
+    },
+];
+
+const DATA_PLANE_UNWALKED_ALLOWLIST: &[(&str, &str)] = &[
+    // Bodyless probe and server-info GET routes with no input extractors.
     ("GET", "/liveness"),
     ("GET", "/readiness"),
     ("GET", "/health"),
@@ -153,7 +183,7 @@ const DATA_PLANE_NON_INPUT_ALLOWLIST: &[(&str, &str)] = &[
     ("GET", "/engine_metrics"),
     ("GET", "/get_model_info"),
     ("GET", "/get_server_info"),
-    ("GET", "/loads"),
+    // Conditional WebSocket upgrade, mounted only with `enable_responses_websocket`.
     ("GET", "/v1/responses"),
 ];
 
@@ -260,12 +290,21 @@ fn all_data_plane_input_routes() -> BTreeSet<(&'static str, &'static str)> {
     DATA_PLANE_JSON_ROUTES
         .iter()
         .chain(DATA_PLANE_PATH_ROUTES)
-        .chain(DATA_PLANE_MULTIPART_ROUTES)
         .copied()
         .chain(
             DATA_PLANE_QUERY_ROUTES
                 .iter()
-                .map(|&(m, p, _, _, _, _)| (m, p)),
+                .map(|q| (q.method, q.template)),
+        )
+        .chain(
+            DATA_PLANE_ADMIN_QUERY_ROUTES
+                .iter()
+                .map(|&(m, p, _)| (m, p)),
+        )
+        .chain(
+            DATA_PLANE_MULTIPART_ROUTES
+                .iter()
+                .map(|m| (m.method, m.template)),
         )
         .collect()
 }
@@ -383,16 +422,25 @@ fn every_data_plane_route_in_server_is_classified() {
         assert_eq!(set.len(), items.len(), "{name} contains duplicate entries");
         set
     };
-    check_unique("DATA_PLANE_PATH_ROUTES", DATA_PLANE_PATH_ROUTES);
-    check_unique("DATA_PLANE_MULTIPART_ROUTES", DATA_PLANE_MULTIPART_ROUTES);
+    let path_routes = check_unique("DATA_PLANE_PATH_ROUTES", DATA_PLANE_PATH_ROUTES);
+    let multipart_pairs: Vec<_> = DATA_PLANE_MULTIPART_ROUTES
+        .iter()
+        .map(|m| (m.method, m.template))
+        .collect();
+    check_unique("DATA_PLANE_MULTIPART_ROUTES", &multipart_pairs);
     let query_pairs: Vec<_> = DATA_PLANE_QUERY_ROUTES
         .iter()
-        .map(|&(m, p, _, _, _, _)| (m, p))
+        .map(|q| (q.method, q.template))
         .collect();
     check_unique("DATA_PLANE_QUERY_ROUTES", &query_pairs);
+    let admin_query_pairs: Vec<_> = DATA_PLANE_ADMIN_QUERY_ROUTES
+        .iter()
+        .map(|&(m, p, _)| (m, p))
+        .collect();
+    check_unique("DATA_PLANE_ADMIN_QUERY_ROUTES", &admin_query_pairs);
     let allowlist = check_unique(
-        "DATA_PLANE_NON_INPUT_ALLOWLIST",
-        DATA_PLANE_NON_INPUT_ALLOWLIST,
+        "DATA_PLANE_UNWALKED_ALLOWLIST",
+        DATA_PLANE_UNWALKED_ALLOWLIST,
     );
 
     let input_routes: BTreeSet<_> = all_data_plane_input_routes()
@@ -402,10 +450,19 @@ fn every_data_plane_route_in_server_is_classified() {
     let overlap: Vec<_> = input_routes.intersection(&allowlist).collect();
     assert!(
         overlap.is_empty(),
-        "routes listed as both input and non-input: {overlap:?}"
+        "routes listed as both input and unwalked allowlist: {overlap:?}"
     );
 
     let registered = registered_data_plane_routes_for(&["get", "post", "put", "patch", "delete"]);
+    let templated: BTreeSet<_> = registered
+        .iter()
+        .filter(|(_, path)| path.contains('{'))
+        .cloned()
+        .collect();
+    assert_eq!(
+        path_routes, templated,
+        "DATA_PLANE_PATH_ROUTES must list exactly the registered routes with a path parameter"
+    );
     let classified: BTreeSet<_> = input_routes.union(&allowlist).cloned().collect();
     let unclassified: Vec<_> = registered.difference(&classified).collect();
     assert!(
@@ -817,9 +874,9 @@ async fn probe_400(
     body
 }
 
-/// Every registered data-plane input route holds SMG's JSON error envelope
-/// across valid-gzip JSON bodies, `ValidatedPath` slots, query parsing, and
-/// multipart uploads.
+/// Every mounted data-plane input route returns a JSON error envelope on
+/// extractor failures across decoded-gzip JSON bodies, `ValidatedPath` slots,
+/// query parsing, control-plane `AdminQuery`, and multipart uploads.
 #[tokio::test]
 #[expect(
     clippy::print_stderr,
@@ -832,23 +889,44 @@ async fn every_data_plane_input_route_holds_json_error_envelope() {
 
     for &(method, template) in DATA_PLANE_JSON_ROUTES {
         let uri = concrete_path(template);
-        let req = Request::builder()
+        let is_messages = is_messages_route(template);
+        let plain_req = Request::builder()
+            .method(method)
+            .uri(&uri)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from("{bad"))
+            .expect("plain probe request builds");
+        let plain_case = format!("{method} {uri} (plain_malformed_json)");
+        let plain_body = probe_400(
+            &app,
+            &plain_case,
+            plain_req,
+            "invalid_json",
+            is_messages,
+            true,
+        )
+        .await;
+        let gzip_req = Request::builder()
             .method(method)
             .uri(&uri)
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_ENCODING, "gzip")
             .body(Body::from(Bytes::from_static(GZIP_MALFORMED_JSON)))
             .expect("gzip probe request builds");
-        let case = format!("{method} {uri} (valid_gzip_malformed_json)");
-        probe_400(
+        let gzip_case = format!("{method} {uri} (valid_gzip_malformed_json)");
+        let gzip_body = probe_400(
             &app,
-            &case,
-            req,
+            &gzip_case,
+            gzip_req,
             "invalid_json",
-            is_messages_route(template),
+            is_messages,
             true,
         )
         .await;
+        assert_eq!(
+            gzip_body["error"]["message"], plain_body["error"]["message"],
+            "{gzip_case}: gzip error message diverged from uncompressed malformed JSON"
+        );
         verified_routes.insert((method, template));
     }
 
@@ -872,34 +950,55 @@ async fn every_data_plane_input_route_holds_json_error_envelope() {
         verified_routes.insert((method, template));
     }
 
-    for &(method, template, query, expected_code, expected_param, expects_header) in
-        DATA_PLANE_QUERY_ROUTES
-    {
+    for probe in DATA_PLANE_QUERY_ROUTES {
+        let uri = format!("{}?{}", concrete_path(probe.template), probe.query);
+        let req = Request::builder()
+            .method(probe.method)
+            .uri(&uri)
+            .body(Body::empty())
+            .expect("query probe request builds");
+        let case = format!("{} {uri} (bad_query)", probe.method);
+        let body = probe_400(&app, &case, req, probe.code, false, probe.emits_header).await;
+        if let Some(param) = probe.param {
+            assert_eq!(body["error"]["param"], param, "{case}: {body}");
+        }
+        verified_routes.insert((probe.method, probe.template));
+    }
+
+    for &(method, template, query) in DATA_PLANE_ADMIN_QUERY_ROUTES {
         let uri = format!("{}?{query}", concrete_path(template));
         let req = Request::builder()
             .method(method)
             .uri(&uri)
             .body(Body::empty())
-            .expect("query probe request builds");
-        let case = format!("{method} {uri} (bad_query)");
-        let body = probe_400(&app, &case, req, expected_code, false, expects_header).await;
-        if let Some(param) = expected_param {
-            assert_eq!(body["error"]["param"], param, "{case}: {body}");
-        }
+            .expect("admin query probe request builds");
+        let case = format!("{method} {uri} (bad_admin_query)");
+        let (status, response_type, _, _, body) = send_raw_probe(&app, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+        assert!(
+            media_type(&response_type)
+                .is_some_and(|mt| mt.eq_ignore_ascii_case("application/json")),
+            "{case}: expected application/json, got {response_type:?} ({body})"
+        );
+        assert_eq!(body["code"], "BAD_REQUEST", "{case}: {body}");
+        assert!(body["error"].is_string(), "{case}: {body}");
         verified_routes.insert((method, template));
     }
 
-    for &(method, template) in DATA_PLANE_MULTIPART_ROUTES {
-        let uri = concrete_path(template);
+    for probe in DATA_PLANE_MULTIPART_ROUTES {
+        let uri = match probe.query {
+            Some(q) => format!("{}?{q}", concrete_path(probe.template)),
+            None => concrete_path(probe.template),
+        };
         let req = Request::builder()
-            .method(method)
+            .method(probe.method)
             .uri(&uri)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from("{bad"))
+            .header(CONTENT_TYPE, probe.content_type)
+            .body(Body::from(probe.body))
             .expect("multipart probe request builds");
-        let case = format!("{method} {uri} (bad_multipart)");
+        let case = format!("{} {uri} (bad_multipart)", probe.method);
         probe_400(&app, &case, req, "invalid_multipart", false, true).await;
-        verified_routes.insert((method, template));
+        verified_routes.insert((probe.method, probe.template));
     }
 
     let expected_routes = all_data_plane_input_routes();
