@@ -539,6 +539,7 @@ def test_layout_check_signals_only_confirmed_violations_end_to_end(
         "nm_error": "nm: bad binary",
         "nm_stripped": "no symbols",
         "nm_unparsable": "unexpected nm output",
+        "too_few_steady_cells_with_moved_cell": "round-robin: [500.0, 500.0, 510.0]",
         "valgrind_error": "valgrind failed",
     }.get(scenario)
     if expected_diagnostic is not None:
