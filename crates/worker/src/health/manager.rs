@@ -2365,7 +2365,16 @@ impl WorkerManager {
                 ..rank.clone()
             }));
             for row in &mut loads[start..] {
-                row.rebase_prefill_work(row.sampled_at.unwrap_or(sampled_at), now);
+                let from = row.sampled_at.unwrap_or(sampled_at);
+                row.rebase_prefill_work(from, now);
+                let elapsed_ns = now.saturating_duration_since(from).as_nanos();
+                let elapsed_ms = u32::try_from(elapsed_ns.div_ceil(1_000_000)).unwrap_or(u32::MAX);
+                if let Some(age) = &mut row.kept_used_tokens_age_ms {
+                    *age = age.saturating_add(elapsed_ms);
+                }
+                if let Some(age) = &mut row.kept_total_tokens_age_ms {
+                    *age = age.saturating_add(elapsed_ms);
+                }
                 row.sampled_at = Some(now);
             }
         }

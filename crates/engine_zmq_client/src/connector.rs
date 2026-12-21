@@ -847,7 +847,10 @@ struct ReceivedLoad {
 /// How [`Client::engine_load_sample`] ages a confirmed-idle rank's cached snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleAging {
+    /// For a wire with no idle heartbeat: a confirmed-idle rank with nothing in flight reads zero
+    /// age, and a rank leaving idle ages from when idle ended until its next load batch.
     ZeroWhileIdle,
+    /// For a wire with an idle heartbeat: age from the last batch plus the stats cache window.
     FromLastBatch,
 }
 

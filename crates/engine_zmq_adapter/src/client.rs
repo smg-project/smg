@@ -90,6 +90,8 @@ const SUPPORTED_TASKS_TIMEOUT: Duration = Duration::from_secs(30);
 #[non_exhaustive]
 pub struct RankLoadSample {
     pub snapshot: SchedulerLoadSnapshot,
+    /// The engine's queued-token count as this observation stated it; `None` if omitted, which
+    /// `snapshot.num_waiting_uncached_tokens` reads as 0.
     pub waiting_uncached_tokens: Option<u64>,
     pub received_at: std::time::Instant,
     pub age: Duration,
