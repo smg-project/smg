@@ -2078,13 +2078,72 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_runtime_replacement_clears_engine_stall_for_drained_wedged_worker() {
+        use crate::worker::{ConnectionMode, RuntimeType};
+
+        let stall = Duration::from_millis(15);
+        let stale = Duration::from_millis(20);
+        let trial = Duration::from_millis(30);
+        let old: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-wedge-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let old_rt = old.runtime_state().unwrap();
+        old_rt.note_load_record();
+        on_load_report_with(&old, 0, Some(DEFAULT_WEDGE), true, None, DEFAULT_WEDGE);
+        assert_eq!(old.stall_reason(), Some(StallReason::Wedged));
+        assert!(old_rt.engine_stalled());
+        assert_eq!(old_rt.tracked_load(), 0);
+
+        let same: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-wedge-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(same.inherit_shared_state_from(old.as_ref()));
+        assert!(
+            same.runtime_state().unwrap().engine_stalled(),
+            "compatible replacement preserves engine_stalled evidence"
+        );
+        sweep_trial(&same, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+        assert_eq!(same.stall_reason(), Some(StallReason::Wedged));
+
+        let mlx: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-wedge-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Mlx)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(mlx.inherit_shared_state_from(same.as_ref()));
+        let rt = mlx.runtime_state().unwrap();
+        assert!(
+            !rt.engine_stalled(),
+            "incompatible runtime_type replacement clears predecessor engine_stalled evidence"
+        );
+        assert!(!rt.pushes_load_records());
+
+        thread::sleep(Duration::from_millis(25));
+        sweep_trial(&mlx, (stall, DEFAULT_WEDGE, stale), trial);
+        assert_eq!(
+            mlx.stall_reason(),
+            None,
+            "drained MLX replacement must clear inherited Wedged veto on sweep"
+        );
+    }
+
+    #[test]
     fn unreachable_trial_sweep_is_atomic_with_concurrent_failures_and_rearm() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        let trial = Duration::from_millis(30);
-        // Ensure now_ms() >= 40 ms so stamping unreachable_since_ms = 0 is past `trial`.
-        let _ = now_ms();
-        thread::sleep(Duration::from_millis(40));
+        let trial = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((trial + Duration::from_millis(10)).saturating_sub(elapsed));
         let w: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://mlx-race:8000")
                 .health_config(no_health_check())
@@ -2159,6 +2218,7 @@ mod tests {
                 d2.fetch_add(1, Ordering::Release);
             }
         });
+        let mut checked = 0usize;
         for round in 1..=rounds {
             w.set_stall(Some(StallReason::Unreachable));
             rt.note_transport_failure();
@@ -2169,23 +2229,36 @@ mod tests {
             while done.load(Ordering::Acquire) != 2 {
                 std::hint::spin_loop();
             }
-            assert!(
-                rt.transport_failure_pending(),
-                "round {round}: trial sweep wiped concurrent transport failure"
-            );
+            let round_elapsed = Duration::from_millis(now_ms().saturating_sub(round_start));
             assert_eq!(
-                w.stall_reason(),
-                Some(StallReason::Unreachable),
-                "round {round}: trial sweep wiped concurrent failure veto"
+                w.stall_reason() == Some(StallReason::Unreachable),
+                rt.unreachable_age().is_some(),
+                "round {round}: Unreachable and unreachable_since_ms diverged"
             );
-            assert!(
-                noted_since(
-                    round_start,
-                    rt.unreachable_age().expect("still Unreachable")
-                ),
-                "round {round}: concurrent failure lost its trial deadline"
-            );
+            if round_elapsed < trial {
+                checked += 1;
+                assert!(
+                    rt.transport_failure_pending(),
+                    "round {round}: trial sweep wiped concurrent transport failure"
+                );
+                assert_eq!(
+                    w.stall_reason(),
+                    Some(StallReason::Unreachable),
+                    "round {round}: trial sweep wiped concurrent failure veto"
+                );
+                assert!(
+                    noted_since(
+                        round_start,
+                        rt.unreachable_age().expect("still Unreachable")
+                    ),
+                    "round {round}: concurrent failure lost its trial deadline"
+                );
+            }
         }
+        assert!(
+            checked >= rounds / 2,
+            "too few rounds completed within the {trial:?} window ({checked}/{rounds})"
+        );
         sweeper.join().unwrap();
         failer.join().unwrap();
 

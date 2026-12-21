@@ -1120,12 +1120,7 @@ async fn primary_driver_drop_arms_unreachable_without_kv_errors_and_primary_reco
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
 
     let restarted = RunningEngine::start(Some(addr)).await;
-    assert!(
-        conn.health_answer()
-            .await
-            .expect("reconnect health")
-            .healthy
-    );
+    assert!(conn.flush_cache(1.0).await.expect("reconnect rpc").success);
     assert!(
         !runtime.transport_failure_pending(),
         "primary reconnect must clear transport_failure_pending"
@@ -1182,7 +1177,13 @@ async fn primary_transport_liveness_tracks_adopted_replacement_and_ignores_retir
         .await
         .expect("adopted conn")
         .expect("grpc conn");
-    assert!(new_conn.health_answer().await.expect("health").healthy);
+    assert!(
+        new_conn
+            .flush_cache(1.0)
+            .await
+            .expect("reconnect rpc")
+            .success
+    );
     assert_eq!(new_worker.stall_reason(), None);
     assert_eq!(new_worker.circuit_breaker_state(), CircuitState::Closed);
     let _ = restarted1.stop().await;
@@ -1376,16 +1377,16 @@ async fn subscription_empty_or_first_message_error_over_channel_leaves_unreachab
         "SubscribeKvEvents raw DATA over Channel must not reset circuit breaker"
     );
 
-    assert!(conn.health_answer().await.expect("health").healthy);
+    assert!(conn.flush_cache(1.0).await.expect("flush").success);
     assert_eq!(
         worker.stall_reason(),
         None,
-        "non-subscription RPC over Channel clears Unreachable"
+        "foreground RPC over Channel clears Unreachable"
     );
     assert_eq!(
         worker.circuit_breaker_state(),
         CircuitState::Closed,
-        "non-subscription RPC over Channel closes circuit breaker"
+        "foreground RPC over Channel closes circuit breaker"
     );
     let _ = restarted.stop().await;
 }
@@ -1476,12 +1477,177 @@ async fn subscription_oversized_first_data_frame_over_channel_leaves_unreachable
         "oversized SubscribeKvEvents DATA frame must not reset circuit breaker"
     );
 
-    assert!(conn.health_answer().await.expect("health").healthy);
+    assert!(conn.flush_cache(1.0).await.expect("flush").success);
     assert_eq!(
         worker.stall_reason(),
         None,
-        "non-subscription RPC on the same connection still confirms Connected"
+        "foreground RPC on the same connection still confirms Connected"
     );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
+}
+
+#[tokio::test]
+async fn partial_health_check_after_subscription_failure_leaves_unreachable_and_breaker_open() {
+    use tonic::codegen::{http, Bytes};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (fail_sub_tx, fail_sub_rx) = oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only partial probe peer")]
+    let peer = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut fail_sub_rx = Some(fail_sub_rx);
+        let mut sub_send: Option<h2::SendStream<Bytes>> = None;
+        let mut held = Vec::new();
+        let mut health_calls = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                () = async {
+                    if let Some(rx) = fail_sub_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if fail_sub_rx.is_some() && sub_send.is_some() => {
+                    fail_sub_rx = None;
+                    if let Some(mut send) = sub_send.take() {
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("14"));
+                        send.send_trailers(trailers).expect("sub unavailable");
+                    }
+                }
+                next = h2.accept() => {
+                    let Some(Ok((req, mut respond))) = next else { break };
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("response");
+                    let mut send = respond.send_response(reply, false).expect("headers");
+                    let path = req.uri().path();
+                    if path.ends_with("/SubscribeKvEvents") {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                            .expect("sub record");
+                        sub_send = Some(send);
+                    } else if path.ends_with("/HealthCheck") {
+                        health_calls += 1;
+                        if health_calls == 1 {
+                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 4, 0x08]), false)
+                                .expect("partial health data");
+                            held.push(send);
+                        } else {
+                            let body: &'static [u8] = if health_calls == 2 {
+                                &[0, 0, 0, 0, 0]
+                            } else {
+                                &[0, 0, 0, 0, 2, 0x08, 0x01]
+                            };
+                            send.send_data(Bytes::from_static(body), false)
+                                .expect("health reply");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("health trailers");
+                        }
+                    } else {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]), false)
+                            .expect("rpc reply");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("rpc trailers");
+                    }
+                }
+            }
+        }
+    });
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new(format!("grpc://{addr}"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .engine_connector(Arc::new(engine_port::GrpcConnector))
+            .health_config(HealthCheckConfig {
+                timeout_secs: 1,
+                disable_health_check: false,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let runtime = worker.runtime_state().expect("runtime");
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+
+    let mut sub = conn.subscribe_kv_events(0).await.expect("sub headers");
+    assert!(matches!(sub.next().await, Some(Ok(_))));
+    liveness::on_contact(&worker);
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+    let _ = fail_sub_tx.send(());
+    let err = sub
+        .next()
+        .await
+        .expect("sub error")
+        .expect_err("unavailable");
+    assert_eq!(err.code(), Code::Unavailable);
+    liveness::on_contact_failed(&worker, "kv stream");
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert!(runtime.transport_failure_pending());
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    assert!(
+        worker.check_health_async().await.is_err(),
+        "partial HealthCheck must time out"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "partial timed-out HealthCheck DATA frame must not clear Unreachable"
+    );
+    assert!(
+        runtime.transport_failure_pending(),
+        "partial timed-out HealthCheck DATA frame must not clear transport_failed"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "partial timed-out HealthCheck DATA frame must not reset circuit breaker"
+    );
+
+    assert!(
+        worker.check_health_async().await.is_err(),
+        "unhealthy HealthCheck must fail"
+    );
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    assert!(
+        worker.check_health_async().await.is_ok(),
+        "passing HealthCheck decodes cleanly"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "HealthCheck confirmation stays deferred to decoded probe handler"
+    );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    assert!(conn.flush_cache(1.0).await.expect("flush").success);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!runtime.transport_failure_pending());
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 
     let _ = stop_tx.send(());

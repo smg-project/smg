@@ -1328,6 +1328,7 @@ impl BasicWorker {
             || self.metadata.base_url() != other.metadata.base_url()
         {
             shared_runtime.forget_load_records();
+            shared_runtime.note_engine_stall(false);
         }
         self.runtime.store(shared_runtime);
 

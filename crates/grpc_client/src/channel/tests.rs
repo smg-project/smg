@@ -2754,10 +2754,10 @@ async fn transport_hook_goaway_refused_redial_invalidates_draining_connection_co
                 _ => {}
             }
         };
-        write_frame(&mut writer, 0x1, 0x4, stream_id, &[0x88]).await;
         let mut goaway = stream_id.to_be_bytes().to_vec();
         goaway.extend_from_slice(&0u32.to_be_bytes());
         write_frame(&mut writer, 0x7, 0, 0, &goaway).await;
+        write_frame(&mut writer, 0x1, 0x4, stream_id, &[0x88]).await;
         let _ = send_data_rx.await;
         write_frame(&mut writer, 0x0, 0x0, stream_id, &[0, 0, 0, 0, 0]).await;
         let _ = close_rx.await;
@@ -2806,4 +2806,43 @@ async fn transport_hook_goaway_refused_redial_invalidates_draining_connection_co
     drop(body1);
     drop(ch);
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn transport_hook_excludes_health_and_background_telemetry_paths() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let mut ch = super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+        .await
+        .expect("connected");
+
+    for path in [
+        "/sglang.grpc.scheduler.SglangScheduler/SubscribeKvEvents",
+        "/sglang.grpc.scheduler.SglangScheduler/HealthCheck",
+        "/grpc.health.v1.Health/Check",
+        "/grpc.health.v1.Health/Watch",
+        "/sglang.grpc.scheduler.SglangScheduler/GetLoads",
+    ] {
+        let resp = call(&mut ch, request(path, tonic::body::Body::empty()))
+            .await
+            .expect("excluded rpc ok");
+        drain_recv_body(resp.into_body()).await;
+        assert!(
+            events.lock().expect("events").is_empty(),
+            "{path} must not emit raw DATA-frame Connected"
+        );
+    }
+
+    let resp = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("foreground rpc ok");
+    drain_recv_body(resp.into_body()).await;
+    assert_eq!(*events.lock().expect("events"), [TransportState::Connected]);
+
+    drop(ch);
+    let _ = peer.stop().await;
 }

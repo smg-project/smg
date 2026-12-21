@@ -125,8 +125,12 @@ impl Service<Request<tonic::body::Body>> for Channel {
         if let Some(authorization) = &self.shared.authorization {
             parts.headers.insert(AUTHORIZATION, authorization.clone());
         }
-        let confirm = (!parts.uri.path().ends_with("/SubscribeKvEvents")
-            && self.shared.transport_hook.is_some())
+        let path = parts.uri.path();
+        let confirm = (self.shared.transport_hook.is_some()
+            && !path.ends_with("/SubscribeKvEvents")
+            && !path.ends_with("/HealthCheck")
+            && !path.starts_with("/grpc.health.v1.Health/")
+            && !path.ends_with("/GetLoads"))
         .then(|| Arc::downgrade(&self.shared));
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
