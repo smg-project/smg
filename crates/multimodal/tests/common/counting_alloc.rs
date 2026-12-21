@@ -43,6 +43,27 @@ thread_local! {
     static RECORDED: Cell<([usize; 32], usize)> = const { Cell::new(([0; 32], 0)) };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Count {
+    pub calls: usize,
+    pub bytes: usize,
+    pub large: usize,
+}
+
+pub fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
+    let [calls, bytes, large] = OWN.get();
+    let value = work();
+    let [calls_after, bytes_after, large_after] = OWN.get();
+    (
+        value,
+        Count {
+            calls: calls_after - calls,
+            bytes: bytes_after - bytes,
+            large: large_after - large,
+        },
+    )
+}
+
 pub struct Refusal(PhantomData<*const ()>);
 
 pub fn refuse(size: usize) -> Refusal {

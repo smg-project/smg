@@ -11,7 +11,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use common::counting_alloc::{Counting, LARGE, OWN};
+use common::counting_alloc::{counted, Count, Counting, LARGE};
 use image::{DynamicImage, ImageReader, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool::{self, recycled_bytes},
@@ -45,25 +45,6 @@ fn window() -> MutexGuard<'static, ()> {
     WINDOW
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Count {
-    calls: usize,
-    bytes: usize,
-    large: usize,
-}
-
-fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
-    let [calls, bytes, large] = OWN.get();
-    let value = work();
-    let [calls_after, bytes_after, large_after] = OWN.get();
-    let count = Count {
-        calls: calls_after - calls,
-        bytes: bytes_after - bytes,
-        large: large_after - large,
-    };
-    (value, count)
 }
 
 #[test]

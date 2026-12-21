@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::counting_alloc::{Counting, OWN};
+use common::counting_alloc::{counted, Counting};
 use image::{DynamicImage, RgbImage};
 use llm_multimodal::{
     buffer_pool, configure_parallelism,
@@ -16,13 +16,6 @@ use llm_multimodal::{
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
-
-fn counted<T>(work: impl FnOnce() -> T) -> (T, [usize; 2]) {
-    let [calls, _, large] = OWN.get();
-    let value = work();
-    let [calls_after, _, large_after] = OWN.get();
-    (value, [calls_after - calls, large_after - large])
-}
 
 fn patch_formula() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -61,8 +54,11 @@ fn a_kimi_wire_allocates_its_buffer_and_its_bookkeeping_alone() {
             &[74 * 56, 3, 14, 14],
             "{dtype}"
         );
-        println!("{dtype}: [calls, large buffers] {count:?}");
-        count
+        println!(
+            "{dtype}: [calls, large buffers] {:?}",
+            [count.calls, count.large]
+        );
+        [count.calls, count.large]
     };
     let [reference, large] = count(EncoderDtype::Float32);
     assert_eq!(large, 1, "float32: the wire is the one large buffer");
