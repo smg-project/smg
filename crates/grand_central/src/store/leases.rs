@@ -185,9 +185,11 @@ impl DecodeSide {
         }
     }
 
+    /// A told, issued decode filed again by a dispatch to the pick's first target ends the send
+    /// that `lease_words::issued_again` counted at that dispatch's instant, so only it sets this.
     #[cfg(feature = "controller")]
     pub(crate) fn replayed(mut self, side: Side, index: u8) -> Self {
-        if side == Side::Decode && index == 0 && !self.untold {
+        if side == Side::Decode && index == 0 && !self.untold && self.state.is_issued() {
             self.picked.marks |= PickRecord::REPLAYED;
         }
         self

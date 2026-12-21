@@ -1132,3 +1132,147 @@ fn a_replayed_deferred_decode_after_dp_resize_frees_surviving_rank_on_eviction()
         );
     }
 }
+
+#[test]
+fn a_restored_chosen_decode_does_not_deduct_another_send_on_the_same_rank() {
+    use crate::{
+        service::controller::hello_pages::{
+            restore,
+            tests::{counted, page, sided},
+        },
+        store::LeaseState,
+    };
+
+    for by_release in [false, true] {
+        let bed = one_each_bed(full_document([4, 1]));
+        let (store, objects) = &bed;
+        let hand = open(store, GATEWAY);
+
+        let file_at = |n: u8, later: bool, at: Instant| {
+            let request = Checked::new(pair_frame(n, later)).expect("a frame the record holds");
+            let taken = taken_at(&request, GATEWAY, (at, at), None);
+            let (mut frames, own) = (FrameBuffers::default(), Part::default());
+            let loads = Arc::new(LoadSnapshot::default());
+            store
+                .deciding(|world| {
+                    let (decision, booked) =
+                        decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+                            .expect("the engine decides");
+                    issue_pair(store, world, objects, &taken, 1, &decision, booked)
+                })
+                .expect("the store files the leases")
+                .expect("a pick")
+        };
+        let swept_at = |at: Instant| {
+            store.with_snapshot(|world| world.applied().sweep(at));
+            booked_on(store)
+        };
+
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let (first, first_decode) = file_at(1, true, t0);
+        assert!(first_decode.is_none(), "first decode starts chosen");
+        let sides = store.sides(GATEWAY, first.id).expect("pair on file");
+        let decode_side = sides.decode.expect("decode side");
+        assert!(decode_side.state.is_chosen(), "decode stands chosen");
+        let decode_worker = decode_side.target;
+        let decode_key = objects.read_row(decode_worker).expect("row").facts.key;
+
+        let t_expire = sides.record.dispatch_deadline + Duration::from_secs(1);
+        assert_eq!(store.expire(t_expire).len(), 1, "first pair expires");
+        assert!(
+            store.sides(GATEWAY, first.id).is_none(),
+            "expired pair moves to remembered"
+        );
+
+        let t_report = t_expire + Duration::from_secs(1);
+        let t_restore = t_report + Duration::from_secs(1);
+        let mut asserted = sided(first.id.0, proto::Side::Decode);
+        asserted.worker_id = decode_worker.0;
+        asserted.dispatched = true;
+        asserted.lease.as_mut().expect("lease").tokens = first.tokens;
+        let mut pages = counted(1, 0);
+        pages
+            .page(&page(vec![asserted], true))
+            .expect("the page reads");
+        for step in pages.steps() {
+            assert_eq!(
+                restore(store, &hand, |_, _| true, step, t_restore),
+                1,
+                "decode-only Hello restores the remembered Chosen decode"
+            );
+        }
+        let restored = store.sides(GATEWAY, first.id).expect("restored on file");
+        assert_eq!(restored.record.state, LeaseState::Completed);
+        assert_eq!(
+            restored.decode.expect("decode side").state,
+            LeaseState::Dispatched { at: t_restore }
+        );
+        assert_eq!(
+            swept_at(t_restore),
+            (vec![0.0, 1.0], 0),
+            "restored Chosen decode credits its rank at original issue time"
+        );
+
+        let mut report = one_rank_load(0, 0.0, 0.0);
+        report.sampled_at = Some(t_report);
+        let loads = LoadSnapshot::from_loads_for_test(vec![(decode_key, report)]);
+        store.with_snapshot(|world| world.applied().reported(&loads, t_restore));
+        assert_eq!(
+            booked_on(store),
+            (vec![0.0, 0.0], 0),
+            "intervening report past t0 releases the restored Chosen credit"
+        );
+
+        let t_second = t_restore + Duration::from_secs(1);
+        let (second, second_decode) = file_at(2, false, t_second);
+        assert_eq!(
+            second_decode.expect("second decode issued").booked,
+            decode_worker
+        );
+        for side in [proto::Side::Prefill, proto::Side::Decode] {
+            lifecycle::dispatched(store, &hand, &sent(&second, side, 0), t_second)
+                .expect("the frame reads");
+        }
+        assert_eq!(
+            swept_at(t_second),
+            (vec![1.0, 1.0], 0),
+            "second send is counted on the same rank"
+        );
+
+        if by_release {
+            let released = abandoned_decode(&first);
+            lifecycle::released(store, &hand, &released).expect("the frame reads");
+        } else {
+            let ended = given_up(&first, proto::Side::Decode, decode_worker);
+            completed(store, &hand, &ended).expect("the frame reads");
+        }
+        assert_eq!(
+            swept_at(t_second),
+            (vec![1.0, 1.0], 0),
+            "by_release={by_release}: ending restored Chosen decode must not deduct another send on the same rank"
+        );
+        let third_req = Checked::new(pair_frame(3, false)).expect("frame");
+        let mut third_taken = taken_at(&third_req, GATEWAY, (t_second, t_second), None);
+        third_taken.term = TERM;
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let empty = Arc::new(LoadSnapshot::default());
+        let third = store
+            .deciding(|world| {
+                decide_pair(
+                    store,
+                    world,
+                    objects,
+                    &third_taken,
+                    &mut frames,
+                    &empty,
+                    &own,
+                )
+            })
+            .expect("the engine decides")
+            .0;
+        assert!(
+            matches!(third, Decision::Queue(_)),
+            "by_release={by_release}: third request stays held while second send remains counted: {third:?}"
+        );
+    }
+}
