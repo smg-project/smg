@@ -93,32 +93,25 @@ impl Default for JobQueueConfig {
     }
 }
 
-/// `(claim_id, legacy_unsubmitted)` for a key's active status entry.
-type ClaimEntry = (u64, bool);
-
-/// The claim id of each key's status entry, written only under that key's `status_map` entry
-/// lock, which is always taken before `ids`.
-#[derive(Clone, Default)]
-struct StatusClaims {
-    ids: Arc<DashMap<String, ClaimEntry>>,
-    next: Arc<AtomicU64>,
+fn is_in_flight(status: &JobStatus) -> bool {
+    matches!(status.status.as_str(), "pending" | "processing")
 }
 
-impl StatusClaims {
-    fn next_id(&self) -> u64 {
-        self.next.fetch_add(1, Ordering::Relaxed) + 1
-    }
+/// Active/displaced claim ids and legacy claims, written only under that key's `status_map` entry
+/// lock, which is always taken before `slots` or `legacy`.
+#[derive(Default)]
+struct Claims {
+    slots: DashMap<String, (u64, Vec<(u64, JobStatus)>)>,
+    legacy: DashMap<(String, &'static str), u64>,
+    next: AtomicU64,
 }
-
-type StatusStore = (Arc<DashMap<String, JobStatus>>, StatusClaims);
 
 /// Queues jobs for a host and tracks their status and outcomes.
 pub struct JobQueue<H: JobHost> {
-    this: Weak<Self>,
     tx: mpsc::Sender<Queued<H::Job>>,
     host: Weak<H>,
     status_map: Arc<DashMap<String, JobStatus>>,
-    status_claims: StatusClaims,
+    status_claims: Arc<Claims>,
     concurrency_limit: Arc<Semaphore>,
     outcomes: Outcomes,
     next_waiter_id: AtomicU64,
@@ -251,7 +244,11 @@ mod slots {
 /// of jobs kept behind it, unless the submission was refused.
 #[must_use = "dropping StatusClaim releases the claim; pass it to submit_with_claim"]
 pub struct StatusClaim<H: JobHost> {
-    queue: Weak<JobQueue<H>>,
+    host: Weak<H>,
+    status_map: Arc<DashMap<String, JobStatus>>,
+    status_claims: Arc<Claims>,
+    kept: Arc<DashMap<String, Kept<H::Job>>>,
+    cancelled_before_start: Arc<DashSet<WorkerId>>,
     url: String,
     job_type: &'static str,
     claim_id: u64,
@@ -270,13 +267,24 @@ impl<H: JobHost> Drop for StatusClaim<H> {
         if self.held {
             return;
         }
-        let Some(q) = self.queue.upgrade() else {
-            return;
-        };
-        let claim = Some((&*q.status_claims.ids, self.claim_id));
-        JobQueue::<H>::record_own_status(&q.status_map, &self.url, self.job_type, claim, None);
+        if let Entry::Occupied(mut entry) = self.status_map.entry(self.url.clone()) {
+            if let Entry::Occupied(mut slot) = self.status_claims.slots.entry(self.url.clone()) {
+                if slot.get().0 == self.claim_id && entry.get().job_type == self.job_type {
+                    if let Some((prev_id, prev)) = slot.get_mut().1.pop() {
+                        slot.get_mut().0 = prev_id;
+                        entry.insert(prev);
+                        return;
+                    }
+                    slot.remove();
+                    entry.remove();
+                } else {
+                    slot.get_mut().1.retain(|(id, _)| *id != self.claim_id);
+                    return;
+                }
+            }
+        }
         if !self.refused {
-            q.start_kept_turn(self.job_type, &self.url);
+            JobQueue::<H>::start_kept_turn(self);
         }
     }
 }
@@ -308,14 +316,13 @@ impl<H: JobHost> JobQueue<H> {
         );
 
         let status_map = Arc::new(DashMap::new());
-        let status_claims = StatusClaims::default();
+        let status_claims = Arc::new(Claims::default());
         let concurrency_limit = Arc::new(Semaphore::new(config.max_concurrent_jobs));
         let outcomes: Outcomes = Arc::new(DashMap::new());
         let kept: Arc<DashMap<String, Kept<H::Job>>> = Arc::new(DashMap::new());
         let cancelled_before_start = Arc::new(DashSet::new());
 
-        let queue = Arc::new_cyclic(|this| Self {
-            this: this.clone(),
+        let queue = Arc::new(Self {
             tx,
             host: host.clone(),
             status_map: status_map.clone(),
@@ -328,9 +335,9 @@ impl<H: JobHost> JobQueue<H> {
             mark_holders: DashMap::new(),
         });
 
+        let cleanup_claims = Arc::downgrade(&status_claims);
         let host = host.clone();
         let status = status_map.clone();
-        let claims = status_claims.clone();
         let sem = concurrency_limit.clone();
         let waiters = outcomes.clone();
         let marks = cancelled_before_start.clone();
@@ -348,7 +355,7 @@ impl<H: JobHost> JobQueue<H> {
 
                 let host_clone = host.clone();
                 let status_clone = status.clone();
-                let claims_clone = claims.clone();
+                let claims_clone = status_claims.clone();
                 let waiters_clone = waiters.clone();
                 let kept_clone = kept.clone();
                 let marks_clone = marks.clone();
@@ -375,7 +382,6 @@ impl<H: JobHost> JobQueue<H> {
         });
 
         let cleanup_status_map = Arc::downgrade(&status_map);
-        let cleanup_claims = Arc::downgrade(&status_claims.ids);
         #[expect(
             clippy::disallowed_methods,
             reason = "Status cleanup expires terminal records at regular intervals"
@@ -394,11 +400,10 @@ impl<H: JobHost> JobQueue<H> {
         (queue_depth, available_permits)
     }
 
-    /// Claims the key if no job of the same type is in flight, returning an owning token for
-    /// [`Self::submit_with_claim`].
+    /// Claims the key if idle for this type, returning a token for [`Self::submit_with_claim`].
     pub fn claim_status_if_idle(&self, job: &H::Job) -> Option<StatusClaim<H>> {
-        let claims = Some(&self.status_claims);
-        Self::claim(&self.status_map, claims, job.key(), job.job_type(), false)
+        let c = Some(&*self.status_claims);
+        Self::claim(&self.status_map, c, job.key(), job.job_type(), false)
             .map(|id| self.make_claim(job.key().to_string(), job.job_type(), id))
     }
 
@@ -408,7 +413,7 @@ impl<H: JobHost> JobQueue<H> {
         job: H::Job,
         claim: StatusClaim<H>,
     ) -> Result<(), String> {
-        if !self.this.ptr_eq(&claim.queue)
+        if !Arc::ptr_eq(&self.status_map, &claim.status_map)
             || claim.url != job.key()
             || claim.job_type != job.job_type()
         {
@@ -419,31 +424,32 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Only the caller that holds the claim can prepare the job and pass it to
     /// [`Self::submit_claimed`].
-    #[deprecated(
-        note = "use claim_status_if_idle and submit_with_claim; tokenless claims cannot distinguish concurrent legacy callers"
-    )]
+    #[deprecated(note = "use claim_status_if_idle and submit_with_claim")]
     pub fn claim_if_idle(&self, job: &H::Job) -> bool {
-        let claims = Some(&self.status_claims);
-        Self::claim(&self.status_map, claims, job.key(), job.job_type(), true).is_some()
+        let c = Some(&*self.status_claims);
+        Self::claim(&self.status_map, c, job.key(), job.job_type(), true).is_some()
     }
 
     /// Submit a job whose URL the caller claimed with [`Self::claim_if_idle`].
     /// A submission refused or dropped before it holds a slot owns no job, so
     /// its claim goes with it (`submit_inner`'s hold on the entry).
-    #[deprecated(
-        note = "use claim_status_if_idle and submit_with_claim; tokenless claims cannot distinguish concurrent legacy callers"
-    )]
+    #[deprecated(note = "use claim_status_if_idle and submit_with_claim")]
     pub async fn submit_claimed(&self, job: H::Job) -> Result<(), String> {
-        let id = self
-            .take_legacy_claim_id(job.key(), job.job_type())
-            .unwrap_or(0);
-        let claim = self.make_claim(job.key().to_string(), job.job_type(), id);
-        self.submit_inner(job, Some(claim), None).await
+        let (url, jt) = (job.key().to_string(), job.job_type());
+        let _g = self.status_map.entry(url.clone());
+        let id = self.status_claims.legacy.remove(&(url.clone(), jt));
+        drop(_g);
+        let claim = Some(self.make_claim(url, jt, id.map_or(0, |v| v.1)));
+        self.submit_inner(job, claim, None).await
     }
 
     fn make_claim(&self, url: String, job_type: &'static str, claim_id: u64) -> StatusClaim<H> {
         StatusClaim {
-            queue: self.this.clone(),
+            host: self.host.clone(),
+            status_map: self.status_map.clone(),
+            status_claims: self.status_claims.clone(),
+            kept: self.kept.clone(),
+            cancelled_before_start: self.cancelled_before_start.clone(),
             url,
             job_type,
             claim_id,
@@ -452,36 +458,42 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    fn take_legacy_claim_id(&self, url: &str, job_type: &'static str) -> Option<u64> {
-        let Entry::Occupied(e) = self.status_map.entry(url.to_string()) else {
-            return None;
-        };
-        let mut claim = (e.get().job_type == job_type && e.get().status == "pending")
-            .then(|| self.status_claims.ids.get_mut(url))??;
-        claim.1.then(|| {
-            claim.1 = false;
-            claim.0
-        })
+    fn claim_if_free(&self, url: &str, job_type: &'static str) -> Option<StatusClaim<H>> {
+        Self::claim_unless_in_flight(&self.status_map, Some(&self.status_claims), url, job_type)
+            .map(|id| self.make_claim(url.to_string(), job_type, id))
     }
 
-    fn stamp_pending(
+    fn stamp(
         entry: Entry<'_, String, JobStatus>,
-        claims: Option<&StatusClaims>,
-        url: &str,
+        claims: Option<&Claims>,
         job_type: &'static str,
         legacy: bool,
     ) -> u64 {
-        let id = claims.map_or(0, StatusClaims::next_id);
-        let _guard = entry.insert(JobStatus::pending(job_type, url));
-        if let Some(claims) = claims {
-            claims.ids.insert(url.to_string(), (id, legacy));
-        }
-        id
+        let url = entry.key().clone();
+        let prev = match &entry {
+            Entry::Occupied(e) if is_in_flight(e.get()) => Some(e.get().clone()),
+            _ => None,
+        };
+        let _guard = entry.insert(JobStatus::pending(job_type, &url));
+        claims.map_or(0, |c| {
+            let id = c.next.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut slot = c.slots.entry(url.clone()).or_default();
+            let old = std::mem::replace(&mut slot.0, id);
+            match prev {
+                Some(p) if old != 0 => slot.1.push((old, p)),
+                _ => slot.1.clear(),
+            }
+            drop(slot);
+            if legacy {
+                c.legacy.insert((url, job_type), id);
+            }
+            id
+        })
     }
 
     fn claim(
         status_map: &DashMap<String, JobStatus>,
-        claims: Option<&StatusClaims>,
+        claims: Option<&Claims>,
         url: &str,
         job_type: &'static str,
         legacy: bool,
@@ -493,7 +505,11 @@ impl<H: JobHost> JobQueue<H> {
             {
                 None
             }
-            entry => Some(Self::stamp_pending(entry, claims, url, job_type, legacy)),
+            entry => {
+                let busy = legacy
+                    && claims.is_some_and(|c| c.legacy.contains_key(&(url.to_string(), job_type)));
+                (!busy).then(|| Self::stamp(entry, claims, job_type, legacy))
+            }
         }
     }
 
@@ -501,16 +517,11 @@ impl<H: JobHost> JobQueue<H> {
     pub async fn submit_unless_in_flight(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         let job_type = job.job_type();
-        let claims = Some(&self.status_claims);
-        let Some(id) =
-            Self::claim_unless_in_flight(&self.status_map, claims, &worker_url, job_type)
-        else {
+        let claim = self.claim_if_free(&worker_url, job_type);
+        if claim.is_none() {
             return Ok(false);
-        };
-        let claim = self.make_claim(worker_url, job_type, id);
-        self.submit_inner(job, Some(claim), None)
-            .await
-            .map(|()| true)
+        }
+        self.submit_inner(job, claim, None).await.map(|()| true)
     }
 
     /// `Ok(false)` when a registration holds the URL; any other entry (another type's, or an ended
@@ -518,7 +529,6 @@ impl<H: JobHost> JobQueue<H> {
     pub async fn submit_unless_registering(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         let job_type = job.job_type();
-        let claims = Some(&self.status_claims);
         let id = match self.status_map.entry(worker_url.clone()) {
             Entry::Occupied(e)
                 if e.get().job_type == H::Job::REGISTRATION_TYPE
@@ -526,32 +536,26 @@ impl<H: JobHost> JobQueue<H> {
             {
                 return Ok(false);
             }
-            entry => Self::stamp_pending(entry, claims, &worker_url, job_type, false),
+            entry => Self::stamp(entry, Some(&self.status_claims), job_type, false),
         };
-        let claim = self.make_claim(worker_url, job_type, id);
-        self.submit_inner(job, Some(claim), None)
-            .await
-            .map(|()| true)
+        let claim = Some(self.make_claim(worker_url, job_type, id));
+        self.submit_inner(job, claim, None).await.map(|()| true)
     }
 
     /// Returns `Ok(true)` when it submits from the same group it kept; non-removals share a group
     /// and removals are grouped by asker.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
-        let claims = Some(&self.status_claims);
-        if let Some(id) =
-            Self::claim_unless_in_flight(&self.status_map, claims, &worker_url, job.job_type())
-        {
-            let claim = self.make_claim(worker_url, job.job_type(), id);
-            return self
-                .submit_inner(job, Some(claim), None)
-                .await
-                .map(|()| true);
+        let claim = self.claim_if_free(&worker_url, job.job_type());
+        if claim.is_some() {
+            return self.submit_inner(job, claim, None).await.map(|()| true);
         }
         let removal_asker = job.is_removal().then(|| job.asker().cloned());
         Self::keep(&self.kept, &worker_url, job);
-        let Some((next, id)) = Self::take_next(&self.kept, &worker_url, |next| {
-            Self::claim_unless_in_flight(&self.status_map, claims, &worker_url, next.job_type())
+        let mut claim = None;
+        let Some(next) = Self::take_next(&self.kept, &worker_url, |next| {
+            claim = self.claim_if_free(&worker_url, next.job_type());
+            claim.is_some()
         }) else {
             return Ok(false);
         };
@@ -562,10 +566,9 @@ impl<H: JobHost> JobQueue<H> {
         } else {
             removal_asker.is_none()
         };
-        let claim = self.make_claim(worker_url.clone(), next.job_type(), id);
         // Declared before the guard, so dropped after it: the job is put back first, then the
         // submission's claim goes and starts the kept jobs' turn.
-        let submission = pin!(self.submit_inner(next.clone(), Some(claim), None));
+        let submission = pin!(self.submit_inner(next.clone(), claim, None));
         let mut taken = Taken {
             queue: self,
             url: &worker_url,
@@ -576,8 +579,9 @@ impl<H: JobHost> JobQueue<H> {
         submitted.map(|()| own)
     }
 
-    fn start_kept_turn(&self, job_type: &'static str, url: &str) {
-        if !self.kept.contains_key(url) {
+    fn start_kept_turn(claim: &StatusClaim<H>) {
+        let (job_type, url) = (claim.job_type, claim.url.as_str());
+        if !claim.kept.contains_key(url) {
             return;
         }
         let Ok(runtime) = Handle::try_current() else {
@@ -589,11 +593,11 @@ impl<H: JobHost> JobQueue<H> {
             return;
         };
         let url = url.to_string();
-        let host = self.host.clone();
-        let status_map = self.status_map.clone();
-        let status_claims = self.status_claims.clone();
-        let kept = self.kept.clone();
-        let marks = self.cancelled_before_start.clone();
+        let host = claim.host.clone();
+        let status_map = claim.status_map.clone();
+        let status_claims = claim.status_claims.clone();
+        let kept = claim.kept.clone();
+        let marks = claim.cancelled_before_start.clone();
         // Like a job's task, this one is not waited for at shutdown.
         runtime.spawn(async move {
             if let Some(host) = host.upgrade() {
@@ -608,39 +612,40 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Takes the next kept job and claims the URL under the same lock, so two runners cannot take
     /// jobs out of order.
-    fn take_next<C>(
+    fn take_next(
         kept: &DashMap<String, Kept<H::Job>>,
         url: &str,
-        claim: impl FnOnce(&H::Job) -> Option<C>,
-    ) -> Option<(H::Job, C)> {
+        claim: impl FnOnce(&H::Job) -> bool,
+    ) -> Option<H::Job> {
         let mut entry = kept.get_mut(url)?;
         let job = entry.take_next()?;
-        let Some(token) = claim(&job) else {
+        if !claim(&job) {
             entry.place(job, false);
             return None;
-        };
+        }
         let emptied = entry.is_empty();
         drop(entry);
         if emptied {
             kept.remove_if(url, |_, slots| slots.is_empty());
         }
-        Some((job, token))
+        Some(job)
     }
 
     async fn run_kept(
         worker_url: &str,
         host: &Arc<H>,
         status_map: &Arc<DashMap<String, JobStatus>>,
-        status_claims: &StatusClaims,
+        status_claims: &Claims,
         kept: &DashMap<String, Kept<H::Job>>,
         cancelled_before_start: &DashSet<WorkerId>,
     ) {
-        let claims = Some(status_claims);
-        while let Some((job, id)) = Self::take_next(kept, worker_url, |next| {
-            Self::claim_unless_in_flight(status_map, claims, worker_url, next.job_type())
+        let (c, mut id) = (Some(status_claims), 0);
+        while let Some(job) = Self::take_next(kept, worker_url, |n| {
+            id = Self::claim_unless_in_flight(status_map, c, worker_url, n.job_type()).unwrap_or(0);
+            id != 0
         }) {
             let job_type = job.job_type();
-            let claim = Some((&*status_claims.ids, id));
+            let claim = Some((status_claims, id));
             debug!(
                 asker = job.asker().map(field::debug),
                 "Running the {} job kept for worker={} while another job held the URL",
@@ -685,7 +690,7 @@ impl<H: JobHost> JobQueue<H> {
 
     fn claim_unless_in_flight(
         status_map: &DashMap<String, JobStatus>,
-        claims: Option<&StatusClaims>,
+        claims: Option<&Claims>,
         url: &str,
         job_type: &'static str,
     ) -> Option<u64> {
@@ -693,7 +698,7 @@ impl<H: JobHost> JobQueue<H> {
             Entry::Occupied(e) if matches!(e.get().status.as_str(), "pending" | "processing") => {
                 None
             }
-            entry => Some(Self::stamp_pending(entry, claims, url, job_type, false)),
+            entry => Some(Self::stamp(entry, claims, job_type, false)),
         }
     }
 
@@ -727,10 +732,11 @@ impl<H: JobHost> JobQueue<H> {
             return Err("Job queue closed: its dispatcher stopped".to_string());
         };
 
-        let claims = Some(&self.status_claims);
-        let prior_id = claim.as_ref().map(|c| c.claim_id);
-        let claim_id =
-            Self::write_pending(&self.status_map, claims, &worker_url, job_type, prior_id);
+        let (c, prior) = (
+            Some(&*self.status_claims),
+            claim.as_ref().map(|c| c.claim_id),
+        );
+        let claim_id = Self::write_pending(&self.status_map, c, &worker_url, job_type, prior);
         if let Some(claim) = claim.as_mut() {
             claim.claim_id = claim_id;
         }
@@ -843,21 +849,17 @@ impl<H: JobHost> JobQueue<H> {
     async fn process_job(
         queued: Queued<H::Job>,
         host: Weak<H>,
-        statuses: StatusStore,
+        statuses: (Arc<DashMap<String, JobStatus>>, Arc<Claims>),
         outcomes: Outcomes,
         kept: Arc<DashMap<String, Kept<H::Job>>>,
         cancelled_before_start: Arc<DashSet<WorkerId>>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         let (status_map, status_claims) = statuses;
-        let Queued {
-            job,
-            waiter,
-            claim_id,
-        } = queued;
+        let claim = Some((&*status_claims, queued.claim_id));
+        let Queued { job, waiter, .. } = queued;
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
-        let claim = Some((&*status_claims.ids, claim_id));
 
         Self::record_own_status(
             &status_map,
@@ -966,7 +968,7 @@ impl<H: JobHost> JobQueue<H> {
         worker_url: &str,
         result: &Result<String, String>,
         status_map: &Arc<DashMap<String, JobStatus>>,
-        claim: Option<(&DashMap<String, ClaimEntry>, u64)>,
+        claim: Option<(&Claims, u64)>,
     ) {
         match result {
             Ok(message) => {
@@ -998,49 +1000,51 @@ impl<H: JobHost> JobQueue<H> {
 
     fn write_pending(
         status_map: &DashMap<String, JobStatus>,
-        claims: Option<&StatusClaims>,
+        claims: Option<&Claims>,
         url: &str,
         job_type: &'static str,
         claim_id: Option<u64>,
     ) -> u64 {
-        let Some(id) = claim_id else {
-            return Self::stamp_pending(
-                status_map.entry(url.to_string()),
-                claims,
-                url,
-                job_type,
-                false,
-            );
-        };
-        match status_map.entry(url.to_string()) {
-            Entry::Occupied(mut entry)
-                if entry.get().job_type == job_type
-                    && claims.is_none_or(|c| c.ids.get(url).is_some_and(|held| held.0 == id)) =>
+        match (claim_id, status_map.entry(url.to_string())) {
+            (None, entry) | (Some(_), entry @ Entry::Vacant(_)) => {
+                Self::stamp(entry, claims, job_type, false)
+            }
+            (Some(id), Entry::Occupied(mut e))
+                if e.get().job_type == job_type
+                    && claims.is_none_or(|c| c.slots.get(url).is_some_and(|s| s.0 == id)) =>
             {
-                entry.insert(JobStatus::pending(job_type, url));
+                e.insert(JobStatus::pending(job_type, url));
                 id
             }
-            Entry::Occupied(_) => id,
-            entry @ Entry::Vacant(_) => Self::stamp_pending(entry, claims, url, job_type, false),
+            (Some(id), Entry::Occupied(_)) => id,
         }
     }
 
-    /// Leaves the entry alone when it belongs to another claim or job type, since the in-flight
-    /// guards read that entry; `None` removes it.
+    /// Leaves the entry alone when it belongs to another claim or type, since the in-flight guards
+    /// read that entry; `None` removes it.
     fn record_own_status(
         status_map: &DashMap<String, JobStatus>,
         url: &str,
         job_type: &'static str,
-        claim: Option<(&DashMap<String, ClaimEntry>, u64)>,
+        claim: Option<(&Claims, u64)>,
         status: Option<JobStatus>,
     ) {
         match status_map.entry(url.to_string()) {
             Entry::Occupied(entry)
                 if entry.get().job_type != job_type
-                    || claim.is_some_and(|(claims, id)| {
-                        claims.get(url).is_none_or(|held| held.0 != id)
-                    }) =>
+                    || claim.is_some_and(|(c, id)| c.slots.get(url).is_none_or(|s| s.0 != id)) =>
             {
+                let slot = claim.and_then(|(c, id)| Some((id, c.slots.get_mut(url)?)));
+                if let Some((id, mut s)) = slot {
+                    match status {
+                        Some(st) if is_in_flight(&st) => {
+                            if let Some((_, p)) = s.1.iter_mut().find(|(p, _)| *p == id) {
+                                *p = st;
+                            }
+                        }
+                        _ => s.1.retain(|(p, _)| *p != id),
+                    }
+                }
                 debug!(
                     "Job status of type={} for worker={} left to the {} job under the key",
                     job_type,
@@ -1050,21 +1054,25 @@ impl<H: JobHost> JobQueue<H> {
             }
             Entry::Occupied(mut entry) => match status {
                 Some(status) => {
+                    if let Some((c, _)) = claim.filter(|_| !is_in_flight(&status)) {
+                        if let Some(mut slot) = c.slots.get_mut(url) {
+                            slot.1.clear();
+                        }
+                    }
                     entry.insert(status);
                 }
                 None => {
-                    if let Some((claims, _)) = claim {
-                        claims.remove(url);
+                    if let Some((c, _)) = claim {
+                        c.slots.remove(url);
                     }
                     entry.remove();
                 }
             },
-            Entry::Vacant(entry) if claim.is_none() => {
-                if let Some(status) = status {
+            Entry::Vacant(entry) => {
+                if let Some(status) = status.filter(|_| claim.is_none()) {
                     entry.insert(status);
                 }
             }
-            Entry::Vacant(_) => {}
         }
     }
 
@@ -1077,16 +1085,14 @@ impl<H: JobHost> JobQueue<H> {
 
     async fn cleanup_old_statuses(
         status_map: Weak<DashMap<String, JobStatus>>,
-        status_claims: Weak<DashMap<String, ClaimEntry>>,
+        claims: Weak<Claims>,
     ) {
         const CLEANUP_INTERVAL: Duration = Duration::from_secs(60); // Run every minute
         const STATUS_TTL: u64 = 300; // 5 minutes in seconds
 
         loop {
             tokio::time::sleep(CLEANUP_INTERVAL).await;
-            let (Some(status_map), Some(status_claims)) =
-                (status_map.upgrade(), status_claims.upgrade())
-            else {
+            let (Some(status_map), Some(claims)) = (status_map.upgrade(), claims.upgrade()) else {
                 debug!("Job status cleanup stopped");
                 return;
             };
@@ -1099,7 +1105,7 @@ impl<H: JobHost> JobQueue<H> {
             status_map.retain(|key, value| {
                 let keep = !Self::status_expired(value, now, STATUS_TTL);
                 if !keep {
-                    status_claims.remove(key);
+                    claims.slots.remove(key);
                 }
                 keep
             });

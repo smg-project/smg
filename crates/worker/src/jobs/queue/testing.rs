@@ -4,7 +4,7 @@ use dashmap::{DashMap, DashSet};
 use tokio::sync::{mpsc, Semaphore};
 
 pub use super::slots::{Kept, Outcomes, Waiter, WaiterSlot};
-use super::{JobHost, JobQueue, Queued, StatusClaims};
+use super::{Claims, JobHost, JobQueue, Queued};
 use crate::{registry::WorkerId, worker::JobStatus};
 
 pub struct QueueTest<'a, H: JobHost> {
@@ -29,12 +29,11 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
     pub fn recording(host: &Arc<H>) -> (Arc<JobQueue<H>>, impl FnMut() -> Option<H::Job>) {
         let config = super::JobQueueConfig::default();
         let (tx, mut rx) = mpsc::channel::<Queued<H::Job>>(config.queue_capacity);
-        let queue = Arc::new_cyclic(|this| JobQueue {
-            this: this.clone(),
+        let queue = Arc::new(JobQueue {
             tx,
             host: Arc::downgrade(host),
             status_map: Arc::default(),
-            status_claims: StatusClaims::default(),
+            status_claims: Arc::default(),
             concurrency_limit: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
             outcomes: Arc::default(),
             next_waiter_id: 1.into(),
@@ -50,7 +49,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
             .status_map
             .entry(url.to_string())
             .insert(JobStatus::processing(job_type, url));
-        queue.status_claims.ids.remove(url);
+        queue.status_claims.slots.remove(url);
     }
 
     pub fn kept_for(queue: &JobQueue<H>, url: &str) -> bool {
@@ -90,7 +89,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         claim: impl FnOnce(&H::Job) -> bool,
     ) -> Option<H::Job> {
-        JobQueue::<H>::take_next(kept, url, |job| claim(job).then_some(())).map(|(job, ())| job)
+        JobQueue::<H>::take_next(kept, url, claim)
     }
 
     pub fn put_back(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -104,8 +103,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        let status_claims = StatusClaims::default();
-        JobQueue::<H>::run_kept(url, host, status_map, &status_claims, kept, marks).await;
+        JobQueue::<H>::run_kept(url, host, status_map, &Claims::default(), kept, marks).await;
     }
 
     pub fn deliver_outcome(

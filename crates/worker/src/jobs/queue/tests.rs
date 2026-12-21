@@ -430,7 +430,7 @@ async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slo
         release,
     } = ScriptQueue::<Hooked>::new(false);
     let y = kept_x_and_hooked_y(&queue, &mut started).await;
-    let holder_claim = *queue.status_claims.ids.get("one-key").unwrap();
+    let holder_claim = queue.status_claims.slots.get("one-key").unwrap().0;
     let held = queue.tx.reserve().await.unwrap();
     let mut leaves = Box::pin(queue.submit_or_defer(y));
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
@@ -444,8 +444,8 @@ async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slo
         .insert(JobStatus::processing("Other", "one-key"));
     queue
         .status_claims
-        .ids
-        .insert("one-key".to_string(), holder_claim);
+        .slots
+        .insert("one-key".to_string(), (holder_claim, Vec::new()));
     drop(_guard);
     drop(leaves);
     drop(held);
@@ -784,7 +784,7 @@ async fn a_dropped_queue_ends_its_status_cleanup() {
     let before = metrics.num_alive_tasks();
     let ScriptQueue { queue, .. } = ScriptQueue::<Work>::new(false);
     let statuses = Arc::downgrade(&queue.status_map);
-    let claims = Arc::downgrade(&queue.status_claims.ids);
+    let claims = Arc::downgrade(&queue.status_claims);
     drop(queue);
     tokio::time::sleep(Duration::from_secs(121)).await;
     assert_eq!(
@@ -1187,10 +1187,17 @@ async fn a_dropped_superseded_claim_leaves_the_newer_same_type_claim() {
         .await
         .is_err());
 
-    let cleanup = queue
+    let mut cleanup = queue
         .claim_status_if_idle(&Work::Removal("cleanup"))
         .expect("cleanup claims");
-    drop(cleanup);
+    cleanup.held = true;
+    JobQueue::<Script<Work>>::record_own_status(
+        &queue.status_map,
+        key,
+        "Removal",
+        Some((&queue.status_claims, cleanup.claim_id)),
+        None,
+    );
     let retry_claim = queue
         .claim_status_if_idle(&Work::Other("retry"))
         .expect("retry claims");
@@ -1202,7 +1209,7 @@ async fn a_dropped_superseded_claim_leaves_the_newer_same_type_claim() {
         ("Other", "pending")
     );
     assert_eq!(
-        queue.status_claims.ids.get(key).map(|entry| entry.0),
+        queue.status_claims.slots.get(key).map(|entry| entry.0),
         Some(retry_claim.claim_id)
     );
 
@@ -1245,7 +1252,7 @@ async fn cleanup_old_statuses_removes_expired_claim_ids_and_keeps_in_flight_ones
         &queue.status_map,
         "expired",
         "Other",
-        Some((&queue.status_claims.ids, expired_id)),
+        Some((&queue.status_claims, expired_id)),
         Some(failed),
     );
     let active_id = Queue::claim(
@@ -1260,10 +1267,10 @@ async fn cleanup_old_statuses_removes_expired_claim_ids_and_keeps_in_flight_ones
     tokio::time::sleep(Duration::from_secs(61)).await;
 
     assert!(queue.status_map.get("expired").is_none());
-    assert!(queue.status_claims.ids.get("expired").is_none());
+    assert!(queue.status_claims.slots.get("expired").is_none());
     assert!(queue.status_map.get("active").is_some());
     assert_eq!(
-        queue.status_claims.ids.get("active").map(|entry| entry.0),
+        queue.status_claims.slots.get("active").map(|entry| entry.0),
         Some(active_id)
     );
 }
@@ -1291,7 +1298,13 @@ async fn cancelling_a_newer_submit_unless_registering_keeps_the_older_job_tracke
         .is_err());
 
     drop(second);
-    assert!(queue.get_status(url).is_none());
+    let restored = queue
+        .get_status(url)
+        .expect("cancelling newer claim restores older pending claim");
+    assert_eq!(
+        (restored.job_type.as_str(), restored.status.as_str()),
+        ("UpdateWorker", "pending")
+    );
 
     drop(held);
     assert_eq!(first.await, Ok(true));
@@ -1346,7 +1359,7 @@ async fn write_pending_with_real_claims_restores_vacant_handoff_and_leaves_other
 
     drop(other_claim);
     queue.status_map.remove(key);
-    queue.status_claims.ids.remove(key);
+    queue.status_claims.slots.remove(key);
 
     let restored = Queue::write_pending(
         &queue.status_map,
@@ -1415,12 +1428,17 @@ async fn legacy_submit_claimed_cannot_steal_a_pending_status_claim() {
     let held = queue.tx.reserve().await.unwrap();
 
     assert!(queue.claim_if_idle(&Work::Other("first")));
-    let cleanup = queue
+    let mut cleanup = queue
         .claim_status_if_idle(&Work::Removal("cleanup"))
         .expect("cleanup claims");
-    drop(cleanup);
-    queue.status_map.remove(key);
-    queue.status_claims.ids.remove(key);
+    cleanup.held = true;
+    JobQueue::<Script<Work>>::record_own_status(
+        &queue.status_map,
+        key,
+        "Removal",
+        Some((&queue.status_claims, cleanup.claim_id)),
+        None,
+    );
 
     let retry_claim = queue
         .claim_status_if_idle(&Work::Other("retry"))
@@ -1555,4 +1573,255 @@ async fn mismatched_status_claim_is_rejected_and_releases_its_own_key() {
         .is_err());
     assert!(script_a.queue.get_status(key).is_none());
     assert!(script_b.queue.get_status(key).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_newer_submit_unless_registering_after_older_handoff_keeps_older_tracked() {
+    let mut script = ScriptQueue::<WorkerJob>::new(true);
+    let queue = script.queue.clone();
+    let url = "http://dp-group-handoff:8000";
+    let update = || WorkerJob::Update {
+        url: url.to_string(),
+        update: Box::new(serde_json::from_str("{}").unwrap()),
+        asker: WorkerJobAsker::Api,
+    };
+    let remove = WorkerJob::Remove {
+        url: url.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+    let held = queue.tx.reserve().await.unwrap();
+
+    let mut first = Box::pin(queue.submit_unless_registering(update()));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut first)
+        .await
+        .is_err());
+
+    let mut second = Box::pin(queue.submit_unless_registering(update()));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut second)
+        .await
+        .is_err());
+
+    drop(held);
+    assert_eq!(first.await, Ok(true));
+    drop(second);
+
+    assert!(matches!(
+        next(&mut script.started).await,
+        WorkerJob::Update { .. }
+    ));
+    let status = queue
+        .get_status(url)
+        .expect("older accepted job must stay tracked after newer claim drops");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("UpdateWorker", "processing")
+    );
+    assert_eq!(queue.submit_unless_in_flight(remove).await, Ok(false));
+
+    script.release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .get_status(url)
+            .is_none_or(|status| status.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("older job records terminal failure");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_newer_claim_after_displaced_job_starts_or_ends_preserves_live_state_only() {
+    let url = "http://dp-group-displaced:8000";
+    let update = || WorkerJob::Update {
+        url: url.to_string(),
+        update: Box::new(serde_json::from_str("{}").unwrap()),
+        asker: WorkerJobAsker::Api,
+    };
+
+    // Case 1: older job transitions to processing while displaced, then newer claim drops.
+    let mut script = ScriptQueue::<WorkerJob>::new(true);
+    let queue = script.queue.clone();
+    let held = queue.tx.reserve().await.unwrap();
+    let mut first = Box::pin(queue.submit_unless_registering(update()));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut first)
+        .await
+        .is_err());
+    let mut second = Box::pin(queue.submit_unless_registering(update()));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut second)
+        .await
+        .is_err());
+    drop(held);
+    assert_eq!(first.await, Ok(true));
+    assert!(matches!(
+        next(&mut script.started).await,
+        WorkerJob::Update { .. }
+    ));
+    drop(second);
+    let status = queue
+        .get_status(url)
+        .expect("restored displaced job keeps processing status");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("UpdateWorker", "processing")
+    );
+    script.release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .get_status(url)
+            .is_none_or(|status| status.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("restored job records terminal failure");
+
+    // Case 2: older job ends (Ok and Err) while displaced, then newer claim drops without resurrecting.
+    for fail in [false, true] {
+        let mut script = ScriptQueue::<WorkerJob>::new(fail);
+        let queue = script.queue.clone();
+        let held = queue.tx.reserve().await.unwrap();
+        let mut first = Box::pin(queue.submit_unless_registering(update()));
+        assert!(tokio::time::timeout(Duration::from_millis(1), &mut first)
+            .await
+            .is_err());
+        let mut second = Box::pin(queue.submit_unless_registering(update()));
+        assert!(tokio::time::timeout(Duration::from_millis(1), &mut second)
+            .await
+            .is_err());
+        drop(held);
+        assert_eq!(first.await, Ok(true));
+        assert!(matches!(
+            next(&mut script.started).await,
+            WorkerJob::Update { .. }
+        ));
+        script.release.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        drop(second);
+        assert!(
+            queue.get_status(url).is_none(),
+            "dropping newer claim must not resurrect a finished displaced job (fail={fail})"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_submit_unless_in_flight_rolls_back_after_arc_try_unwrap() {
+    let (events, mut started) = mpsc::unbounded_channel();
+    let host = Arc::new(Script {
+        started: events,
+        hold: Mutex::new(None),
+        fail: false,
+        failures: Mutex::default(),
+        queue: OnceLock::new(),
+    });
+    let queue = Arc::try_unwrap(JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&host),
+    ))
+    .expect("JobQueue unwraps from its initial Arc");
+    let key = Work::Other("unwrapped").key();
+    let held = queue.tx.reserve().await.unwrap();
+
+    let mut submit = Box::pin(queue.submit_unless_in_flight(Work::Other("unwrapped")));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut submit)
+        .await
+        .is_err());
+    let status = queue.get_status(key).expect("pending while waiting");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "pending")
+    );
+
+    drop(submit);
+    assert!(
+        queue.get_status(key).is_none(),
+        "unwrapped JobQueue must still roll back a cancelled pending claim"
+    );
+
+    drop(held);
+    let claim = queue
+        .claim_status_if_idle(&Work::Other("after"))
+        .expect("reclaims key on unwrapped queue");
+    queue
+        .submit_with_claim(Work::Other("after"), claim)
+        .await
+        .unwrap();
+    assert!(matches!(next(&mut started).await, Work::Other("after")));
+    wait_status_cleared(&queue, key).await;
+}
+
+#[expect(
+    deprecated,
+    reason = "exercises the SemVer-retained tokenless claim API"
+)]
+#[tokio::test(start_paused = true)]
+async fn deprecated_claim_if_idle_prevents_delayed_submit_claimed_from_stealing_retry_legacy_claim()
+{
+    let (retry_tx, retry_rx) = oneshot::channel();
+    let (host, mut started, _failed) = RaceHost::new(vec![("retry", retry_rx)]);
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&host),
+    );
+    let key = Work::Other("first").key();
+
+    assert!(queue.claim_if_idle(&Work::Other("first")));
+    let cleanup = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("cleanup claims");
+    queue
+        .submit_with_claim(Work::Removal("cleanup"), cleanup)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "cleanup");
+    wait_status_cleared(&queue, key).await;
+
+    let held = queue.tx.reserve().await.unwrap();
+    assert!(
+        !queue.claim_if_idle(&Work::Other("retry")),
+        "second legacy claim must be refused until the first is consumed"
+    );
+
+    let mut delayed_a = Box::pin(queue.submit_claimed(Work::Other("first")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut delayed_a)
+            .await
+            .is_err()
+    );
+    assert!(
+        queue.claim_if_idle(&Work::Other("retry")),
+        "retry legacy claim succeeds once first legacy claim is consumed"
+    );
+
+    drop(delayed_a);
+    let status = queue
+        .get_status(key)
+        .expect("cancelled delayed submit_claimed must not remove retry pending claim");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "pending")
+    );
+
+    drop(held);
+    queue.submit_claimed(Work::Other("retry")).await.unwrap();
+    assert_eq!(next(&mut started).await, "retry");
+    let status = queue
+        .get_status(key)
+        .expect("retry legacy job tracks processing status");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+    retry_tx.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
 }
