@@ -29,6 +29,7 @@ mod leader_terms;
 mod new_leader_full;
 mod order;
 mod pass;
+mod prune;
 mod put_out;
 mod queues;
 mod smallest_first;
@@ -1066,7 +1067,10 @@ fn an_asked_ticket_tracks_deadline_close_waited_race_and_rearmed_untaken() {
             filed: false,
         }
     );
-    assert!(tickets.waited(late, &spec, past).is_some());
+    assert!(matches!(
+        tickets.waited(late, &spec, past),
+        Waited::Hint(_)
+    ));
     assert!(tickets.waiter(late).is_none());
 
     // Closing while a ticket is Asked refuses its retry even when room opens, without recharging.
@@ -1112,9 +1116,10 @@ fn an_asked_ticket_tracks_deadline_close_waited_race_and_rearmed_untaken() {
     let racing = held(tickets4.admit(&asked(-100, 5), spec4.pool(), &spec4, now));
     spec4.pool().unlisted.set(true);
     tickets4.sweep(&spec4, now);
-    assert!(tickets4
-        .waited(racing, &spec4, now + TERMS.queue_timeout)
-        .is_some());
+    assert!(matches!(
+        tickets4.waited(racing, &spec4, now + TERMS.queue_timeout),
+        Waited::Hint(_)
+    ));
     assert!(tickets4.waiter(racing).is_none());
 }
 
@@ -1136,14 +1141,18 @@ fn a_ticket_past_its_longest_wait_leaves_with_a_hint_of_the_range_in_force() {
             ..Pool::with_room(0)
         },
     );
-    assert_eq!(tickets.waited(late, &later, now), Some(30));
-    assert_eq!(tickets.waited(late, &later, now), None, "it left the file");
+    assert_eq!(tickets.waited(late, &later, now), Waited::Hint(30));
+    assert_eq!(
+        tickets.waited(late, &later, now),
+        Waited::Gone,
+        "it left the file"
+    );
 
     later.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, later.pool(), now);
     assert_eq!(
         tickets.waited(turned, &later, now),
-        None,
+        Waited::Gone,
         "its turn came first"
     );
     later.pool().free.set(0);

@@ -352,12 +352,25 @@ fn reading_a_chat_request_through_the_entry_check() {
     .expect("the body is accepted");
 }
 
+/// A chat request carrying system-message `tools`, assistant `reasoning_content`,
+/// and unknown message keys across all four `via`-read roles so a return to
+/// `#[serde(flatten)]` buffering fails CI.
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_chat_request_with_message_extensions_through_the_entry_check() {
+    entry_check_allocations::<ChatCompletionRequest>(
+        "chat-message-extensions",
+        19,
+        r#"{"model":"m","messages":[{"role":"system","content":"You are a helpful assistant.","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]},{"role":"developer","content":"Be brief.","ww":1},{"role":"user","content":"Hello!","zz":1},{"role":"assistant","content":"Done.","reasoning_content":"step","yy":1}]}"#,
+    )
+    .expect("the body is accepted");
+}
 #[cfg(feature = "axum")]
 #[test]
 fn reading_a_chat_request_with_a_tool_through_the_entry_check() {
     entry_check_allocations::<ChatCompletionRequest>(
         "chat-tools",
-        36,
+        34,
         r#"{"model":"m","messages":[{"role":"user","content":"What is the weather like in Boston today?"}],"tools":[{"type":"function","function":{"name":"get_current_weather","description":"Get the current weather in a given location","parameters":{"type":"object","properties":{"location":{"type":"string","description":"The city and state, e.g. San Francisco, CA"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["location"]}}}],"tool_choice":"auto"}"#,
     )
     .expect("the body is accepted");
