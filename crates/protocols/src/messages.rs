@@ -37,15 +37,14 @@ use crate::{
 ///
 /// This is the main request type for `/v1/messages` endpoint.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Validate, schemars::JsonSchema)]
-#[validate(schema(function = "validate_message_request"))]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct CreateMessageRequest {
     /// The model that will complete your prompt.
-    #[validate(length(min = 1, message = "model field is required and cannot be empty"))]
+    #[schemars(length(min = 1))]
     pub model: String,
 
     /// Input messages for the conversation.
-    #[validate(length(min = 1, message = "messages array is required and cannot be empty"))]
+    #[schemars(length(min = 1))]
     pub messages: Vec<InputMessage>,
 
     /// The maximum number of tokens to generate before stopping. `0` is
@@ -519,6 +518,15 @@ fn insert_unknown_messages_field<'de, A: de::MapAccess<'de>>(
 
 impl Normalizable for CreateMessageRequest {
     // Use default no-op implementation
+}
+
+common::impl_lazy_validate! {
+    CreateMessageRequest,
+    schema = validate_message_request,
+    fields = [
+        (non_empty model, "model", "model field is required and cannot be empty"),
+        (non_empty messages, "messages", "messages array is required and cannot be empty"),
+    ]
 }
 
 /// The `thread` of a Messages request: the first turn of a thread, or the
