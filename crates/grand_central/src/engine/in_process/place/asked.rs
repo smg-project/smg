@@ -71,7 +71,6 @@ pub struct Asked<'k, G> {
     named: Box<[u8]>,
     asks: bool,
     heard: Option<bool>,
-    session: Option<u64>,
     unfiled: Option<Unfiled>,
 }
 
@@ -170,12 +169,10 @@ impl InProcess {
     ) -> impl Future<Output = Asked<'k, G>> + Send + use<'k, G> {
         let names = Names::Stated(profile);
         let mut apart = None;
-        let mut kept_session = None;
         let waits = match request.ticket {
             Some(ticket) if !wait.is_zero() => {
                 let left = self.asked_left(ticket.id);
                 let kept = self.asked_first(ticket.id);
-                kept_session = kept.as_deref().map(KeptAsk::session);
                 apart = kept.map(|kept| Ok(waiting(link, kept)));
                 left.map_or(wait, |left| left.max(wait))
             }
@@ -192,15 +189,11 @@ impl InProcess {
         let named = Box::<[u8]>::from(profile);
         let asks = !wait.is_zero();
         async move {
-            let before = link.session();
             let (answer, heard) = match ask {
                 Ok(Ask::Frame(frame)) => Wait::new(cancelled).answered(link, frame, waits).await,
                 Ok(Ask::Apart(apart)) => apart.await,
                 Err(unasked) => (Err((unasked, None)), None),
             };
-            let session = answer.as_ref().ok().and_then(|_| {
-                kept_session.or_else(|| before.filter(|&s| link.session() == Some(s)))
-            });
             let unfiled = match &answer {
                 Ok((held, _)) => Unfiled::of(link, held.decision()),
                 Err(_) => None,
@@ -213,7 +206,6 @@ impl InProcess {
                 named,
                 asks,
                 heard,
-                session,
                 unfiled,
             }
         }
@@ -695,10 +687,13 @@ impl<G: Generation> Asked<'_, G> {
         matches!(&self.answer, Ok((held, _)) if picked(held.decision()).is_err())
     }
 
-    /// The controller session that answered this ask, or `None` when none stood across the ask.
+    /// The non-zero controller session that answered this ask, or `None` when no controller answered.
     #[must_use]
     pub fn session(&self) -> Option<u64> {
-        self.session
+        self.answer
+            .as_ref()
+            .ok()
+            .and_then(|(held, _)| held.session())
     }
 
     /// Whether the controller shed the request for having no endpoints.

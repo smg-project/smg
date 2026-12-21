@@ -1658,8 +1658,7 @@ impl WorkerSelectionStage {
                 }
             }
         }
-        let session = placement::controller_session(&self.policy_registry);
-        let asked_lost = answer.as_ref().is_some_and(|a| a.lost_pool(session));
+        let asked_evidence = answer.as_ref().map(placement::AskedPair::evidence);
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1714,17 +1713,17 @@ impl WorkerSelectionStage {
                         return partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
                     }
                     EpdSelectionFailure::Unavailable => {
-                        let waited = asked_lost
-                            || inputs()
-                                .hold
-                                .is_some_and(|h| h.waited_across_restart(session));
-                        if waited {
-                            let snapshot = self.canonical_snapshot(model_id);
-                            if snapshot.pool(RoutingPool::GrpcPrefill).is_empty()
-                                && snapshot.pool(RoutingPool::GrpcDecode).is_empty()
-                            {
-                                return Self::workers_unavailable(model_id);
-                            }
+                        let snap = self.canonical_snapshot(model_id);
+                        let empty = snap.pool(RoutingPool::GrpcPrefill).is_empty()
+                            && snap.pool(RoutingPool::GrpcDecode).is_empty();
+                        if empty
+                            && placement::lost_pool_after_wait(
+                                inputs().hold,
+                                asked_evidence,
+                                placement::controller_session(&self.policy_registry),
+                            )
+                        {
+                            return Self::workers_unavailable(model_id);
                         }
                     }
                 }

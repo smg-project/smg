@@ -501,6 +501,10 @@ impl SingleMiss {
         matches!(self.reason(), Some(Unnamed::Typed(..)))
     }
 
+    pub(crate) fn is_shed(&self) -> bool {
+        matches!(self, Self::Shed(_)) || self.shed_after_controller_wait().is_some()
+    }
+
     pub(crate) fn shed_after_controller_wait(&self) -> Option<&'static str> {
         match self.reason() {
             Some(Unnamed::LostPoolShed(name)) => Some(name),
@@ -514,10 +518,8 @@ impl SingleMiss {
 
     #[cold]
     fn from_held_call(miss: &Unplaced, details: Option<RefusalDetails>, lost: bool) -> Self {
-        let no_ep =
-            matches!(miss, Unplaced::Shed { reason: r, .. } if *r == ShedReason::NoEndpoints);
         match Self::from_call(miss, details) {
-            Self::Shed(name) if lost && no_ep => Self::unnamed(Unnamed::LostPoolShed(name)),
+            Self::Shed(name) if lost => Self::unnamed(Unnamed::LostPoolShed(name)),
             other => other,
         }
     }
@@ -620,6 +622,7 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let asked_had = held.as_ref().is_some_and(|asked| asked.1);
             let held = held.map(|asked| *asked.0);
             let wait = ask_wait(held.as_ref());
+            let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
             placed_of::<COUNTED>(
                 policies,
@@ -638,11 +641,10 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                         miss,
                         (wait, asked_had || !empty),
                     );
-                    let s = wait
-                        .filter(|&w| w != WAIT_UNAVAILABLE)
-                        .or_else(|| controller_session(policies));
-                    let waited = inputs.hold.is_some_and(|h| h.waited_across_restart(s));
-                    SingleMiss::from_held_call(miss, details, empty && (asked_had || waited))
+                    let lost = empty
+                        && matches!(miss, Unplaced::Shed { reason: r, .. } if *r == ShedReason::NoEndpoints)
+                        && lost_pool_after_wait(inputs.hold, evidence, controller_session(policies));
+                    SingleMiss::from_held_call(miss, details, lost)
                 },
             )
             .inspect(|_| count_fallback(request.lifted_veto()))
@@ -1922,6 +1924,44 @@ pub(crate) fn shed_under(name: &str, side: Option<&str>) -> String {
 
 const WAIT_UNAVAILABLE: u64 = u64::MAX;
 
+#[derive(Clone, Copy)]
+pub(crate) struct AskEvidence {
+    had: bool,
+    shed_no_endpoints: bool,
+    session: Option<u64>,
+}
+
+impl AskEvidence {
+    fn of<G: smg_worker::registry::Generation>(asked: &Asked<'_, G>, had: bool) -> Self {
+        Self {
+            had,
+            shed_no_endpoints: asked.shed_no_endpoints(),
+            session: asked.session(),
+        }
+    }
+}
+
+pub(crate) fn lost_pool_after_wait(
+    hold: Option<&RequestHold>,
+    ask: Option<AskEvidence>,
+    current: Option<u64>,
+) -> bool {
+    let s = ask
+        .filter(|a| a.shed_no_endpoints)
+        .and_then(|a| a.session)
+        .or(current);
+    match hold
+        .and_then(|h| h.held.get())
+        .map_or(0, |h| h.wait.load(Ordering::Relaxed))
+    {
+        0 => ask.is_some_and(|a| {
+            a.had && (a.shed_no_endpoints || a.session.is_some_and(|x| current != Some(x)))
+        }),
+        WAIT_UNAVAILABLE => true,
+        w => s != Some(w),
+    }
+}
+
 fn ask_wait<G: smg_worker::registry::Generation>(asked: Option<&Asked<'_, G>>) -> Option<u64> {
     let asked = asked?;
     (asked.unavailable().is_some() || asked.by_host().is_none())
@@ -1943,6 +1983,8 @@ struct Held {
     block: Option<RefusalBlock>,
     new_block: OnceLock<Option<RefusalBlock>>,
     place: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// `0` = unmarked, `WAIT_UNAVAILABLE` = waited across unavailability, otherwise the non-zero
+    /// `Link::session` that queued this request while candidates stood.
     wait: AtomicU64,
 }
 
@@ -1950,15 +1992,6 @@ impl RequestHold {
     #[inline]
     pub(crate) fn stated(&self) -> Option<Ticket> {
         self.held.get()?.hold.stated()
-    }
-
-    #[inline]
-    pub(crate) fn waited_across_restart(&self, current: Option<u64>) -> bool {
-        let wait = self
-            .held
-            .get()
-            .map_or(0, |h| h.wait.load(Ordering::Relaxed));
-        wait == WAIT_UNAVAILABLE || (wait != 0 && current != Some(wait))
     }
 
     /// A busy controller can return the same ticket with less time and no new block.
@@ -1976,9 +2009,10 @@ impl RequestHold {
             if !same && !held.hold.waits() {
                 drop(held.new_block.set(block));
             }
-            if let Some(wait) = wait {
-                if had || (wait == WAIT_UNAVAILABLE && held.wait.load(Ordering::Relaxed) != 0) {
-                    held.wait.store(wait, Ordering::Relaxed);
+            if let Some(w) = wait.filter(|_| had) {
+                let prev = held.wait.load(Ordering::Relaxed);
+                if !(w == WAIT_UNAVAILABLE && prev != 0 && prev != WAIT_UNAVAILABLE) {
+                    held.wait.store(w, Ordering::Relaxed);
                 }
             }
             &held.hold
@@ -2686,10 +2720,8 @@ impl AskedPair<'_> {
         self.0.by_host()
     }
 
-    pub(crate) fn lost_pool(&self, current_session: Option<u64>) -> bool {
-        self.unanswered()
-            || self.0.shed_no_endpoints()
-            || self.0.session().is_some_and(|s| current_session != Some(s))
+    pub(crate) fn evidence(&self) -> AskEvidence {
+        AskEvidence::of(&self.0, true)
     }
 }
 
@@ -3095,13 +3127,15 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     }
     if let Some(mut failure) = unpairable(policies, model_id, pairs) {
         let empty = pairs.prefill_pool.is_empty() && pairs.decode_pool.is_empty();
-        if empty && matches!(failure.verdict, PlacementFailure::NoCandidates) {
-            let s = controller_session(policies);
-            if answer.as_ref().is_some_and(|a| a.lost_pool(s))
-                || inputs.hold.is_some_and(|h| h.waited_across_restart(s))
-            {
-                failure.verdict = PlacementFailure::Unavailable;
-            }
+        if empty
+            && matches!(failure.verdict, PlacementFailure::NoCandidates)
+            && lost_pool_after_wait(
+                inputs.hold,
+                answer.as_ref().map(AskedPair::evidence),
+                controller_session(policies),
+            )
+        {
+            failure.verdict = PlacementFailure::Unavailable;
         }
         return Err(EngineMiss::Pair(failure));
     }
@@ -3115,7 +3149,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     let mut details = None;
     let mut lifted = LiftedVeto::None;
     let wait = ask_wait(answer.as_ref().map(|a| &*a.0));
-    let own = encode.is_none() && (answer.is_none() || wait == Some(WAIT_UNAVAILABLE));
+    let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
     let local = OnceLock::new();
     let missed = inputs.missed.unwrap_or(&local);
     let inputs = PlacementInputs {
