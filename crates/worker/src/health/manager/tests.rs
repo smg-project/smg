@@ -7837,7 +7837,7 @@ async fn ready_http_worker_http2_downgrade_without_not_ready_triggers_label_refr
 
 #[tokio::test]
 async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     use axum::{
         extract::Request,
@@ -7845,7 +7845,7 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
         response::IntoResponse,
         Router,
     };
-    use tokio::{net::TcpListener, task::JoinSet};
+    use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
 
     use crate::{
         connection::http_client::{answers_grpc, WorkerHttpClientCache, WorkerHttpClientSettings},
@@ -7886,21 +7886,19 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
     }
 
     let mode = Arc::new(AtomicU8::new(0));
-    let h2_hits = Arc::new(AtomicUsize::new(0));
+    let (h2_resp_tx, mut h2_resp_rx) = mpsc::unbounded_channel();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let mut servers = JoinSet::new();
     servers.spawn({
         let mode = Arc::clone(&mode);
-        let h2_hits = Arc::clone(&h2_hits);
         async move {
             let routes = Router::new().fallback(move |request: Request| {
                 let mode = Arc::clone(&mode);
-                let h2_hits = Arc::clone(&h2_hits);
+                let h2_resp_tx = h2_resp_tx.clone();
                 async move {
                     let mut resp = StatusCode::OK.into_response();
                     if request.version() == Version::HTTP_2 {
-                        h2_hits.fetch_add(1, Ordering::AcqRel);
                         match mode.load(Ordering::Acquire) {
                             0 => {
                                 resp.headers_mut()
@@ -7914,9 +7912,9 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
                             }
                             _ => {
                                 resp = StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-                                assert!(!answers_grpc(resp.headers()));
                             }
                         }
+                        let _ = h2_resp_tx.send((resp.status(), answers_grpc(resp.headers())));
                     }
                     resp
                 }
@@ -7957,14 +7955,16 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
         clients: Arc::clone(&clients),
     });
 
-    for (idx, (variant, label)) in [
-        (0_u8, "200 with grpc-status: 12"),
-        (1_u8, "200 with application/grpc"),
-        (2_u8, "headerless 415"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (variant, label, expected_status, expected_grpc_headers) in [
+        (0_u8, "200 with grpc-status: 12", StatusCode::OK, true),
+        (1_u8, "200 with application/grpc", StatusCode::OK, true),
+        (
+            2_u8,
+            "headerless 415",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            false,
+        ),
+    ] {
         mode.store(variant, Ordering::Release);
         let queue = RecordedQueue::default();
         let now = tokio::time::Instant::now();
@@ -7982,10 +7982,17 @@ async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
         );
         assert!(removals.is_empty());
         let completion = probes.next().await.expect("probe completion");
+        let (status, has_grpc_headers) = h2_resp_rx
+            .try_recv()
+            .unwrap_or_else(|err| panic!("{label} must hit the HTTP/2 handler: {err}"));
+        assert_eq!(status, expected_status, "{label} HTTP/2 response status");
         assert_eq!(
-            h2_hits.load(Ordering::Acquire),
-            idx + 1,
-            "{label} must hit the HTTP/2 handler"
+            has_grpc_headers, expected_grpc_headers,
+            "{label} HTTP/2 gRPC header classification"
+        );
+        assert!(
+            h2_resp_rx.try_recv().is_err(),
+            "{label} must issue exactly one HTTP/2 probe"
         );
         assert!(completion.probe_result.is_ok(), "{label}");
         assert!(
