@@ -2,7 +2,7 @@ use std::{
     future::{self, Future},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     task::{self, Context, Poll, Waker},
@@ -38,6 +38,11 @@ pub(crate) const WINDOW: u32 = 128;
 /// Per-gateway stream cap advertised as `Welcome.max_decide_streams`.
 pub(crate) const MAX_STREAMS: u32 = 256;
 
+/// Minimum open decide streams before native requests run inline on Tokio workers.
+/// Inline streams run serially per task, so the active threshold is `deciders.max(this)` to keep
+/// sharded OS fan-out when fewer streams than deciders are open (including single-stream gateways).
+pub(crate) const INLINE_STREAM_THRESHOLD: u32 = 4;
+
 pub(crate) const NO_SESSION: &str = "no session of this gateway stands on this controller: a decide stream is a present gateway's (say Hello on a Session stream first)";
 
 pub(crate) const CLOSING: &str =
@@ -56,6 +61,7 @@ fn ended(mut presence: Presence) -> Wake {
 pub(crate) struct Streams {
     cap: u32,
     open: Mutex<FxHashMap<GatewayId, u32>>,
+    open_streams: AtomicU32,
 }
 
 impl Streams {
@@ -63,6 +69,7 @@ impl Streams {
         Self {
             cap,
             open: Mutex::default(),
+            open_streams: AtomicU32::new(0),
         }
     }
 
@@ -73,10 +80,16 @@ impl Streams {
             return None;
         }
         open.insert(gateway, held + 1);
+        self.open_streams.fetch_add(1, Ordering::Relaxed);
         Some(Place {
             streams: Arc::clone(self),
             gateway,
         })
+    }
+
+    #[inline]
+    pub(crate) fn open_streams(&self) -> u32 {
+        self.open_streams.load(Ordering::Relaxed)
     }
 
     /// Opening and dropping streams can block on the copy; decisions never take this lock.
@@ -99,6 +112,7 @@ impl Drop for Place {
                 open.remove(&self.gateway);
             }
         }
+        self.streams.open_streams.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -309,7 +323,35 @@ impl<S> Answers<S> {
         deciders.busy(id, reason)
     }
 
-    fn take(&mut self, frame: proto::DecideRequest) -> Result<(), Status> {
+    fn stream_ended(&self) -> Option<Status> {
+        if self.presence.as_ref().is_some_and(Presence::is_ended) {
+            return Some(Status::failed_precondition(NO_SESSION));
+        }
+        if self.stop.has_changed().unwrap_or(true) {
+            return Some(Status::unavailable(CLOSING));
+        }
+        None
+    }
+
+    fn abandon(&mut self, decided: wire::Decided) {
+        self.shared.deciders.counts().record_stream_drops(1);
+        if let wire::Decided::Decision { lease, minted, .. } = decided {
+            if let Some(leased) = lease {
+                self.hand.given_up(&leased, ReleaseReason::Abandoned);
+            }
+            if let Some(ticket) = minted {
+                self.hand.unheard(ticket);
+            }
+            self.hand.back();
+        }
+    }
+
+    #[inline]
+    fn inline_threshold(&self) -> u32 {
+        self.shared.deciders.slots().max(INLINE_STREAM_THRESHOLD)
+    }
+
+    fn take(&mut self, frame: proto::DecideRequest, allow_inline: bool) -> Result<(), Status> {
         let deciders = &self.shared.deciders;
         let received = deciders.now();
         // Even `Busy` echoes the id, so check `wire::MAX_REQUEST_ID` before replying.
@@ -343,6 +385,21 @@ impl<S> Answers<S> {
             self.own = Some((busy, true));
             return Ok(());
         }
+        let request = if allow_inline {
+            match deciders.try_decide_inline(request, self.gateway, received) {
+                Ok(decided) => {
+                    if let Some(status) = self.stream_ended() {
+                        self.abandon(decided);
+                        return Err(status);
+                    }
+                    self.own = Some((self.fenced(decided), true));
+                    return Ok(());
+                }
+                Err(request) => request,
+            }
+        } else {
+            request
+        };
         let job = Job {
             request,
             gateway: self.gateway,
@@ -401,11 +458,8 @@ where
         if this.ended {
             return Poll::Ready(None);
         }
-        if this.presence.as_ref().is_some_and(Presence::is_ended) {
-            return this.end(Status::failed_precondition(NO_SESSION));
-        }
-        if this.stop.has_changed().unwrap_or(true) {
-            return this.end(Status::unavailable(CLOSING));
+        if let Some(status) = this.stream_ended() {
+            return this.end(status);
         }
         let half = (WINDOW / 2).max(1);
         if this.left >= half {
@@ -414,6 +468,48 @@ where
             this.credit += grant;
             let term = this.shared.deciders.known_term();
             return Poll::Ready(Some(Ok(wire::credit(term, grant))));
+        }
+        if this.deciding == 0
+            && this.own.is_none()
+            && this.shared.streams.open_streams() >= this.inline_threshold()
+            && !this.shared.deciders.has_plugins()
+        {
+            let Some(inbound) = this.inbound.as_mut() else {
+                this.ended = true;
+                return Poll::Ready(None);
+            };
+            this.frames.not_pending();
+            match Pin::new(inbound).poll_next(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Err(status) = this.take(frame, true) {
+                        return this.end(status);
+                    }
+                    if let Some((answer, spent)) = this.own.take() {
+                        return this.leave(answer, spent);
+                    }
+                }
+                Poll::Ready(Some(Err(status))) => {
+                    return this.end(session::unread("a DecideRequest", status));
+                }
+                Poll::Ready(None) => {
+                    this.inbound = None;
+                    this.ended = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    let armed = this.armed.as_ref();
+                    if !armed.is_some_and(|armed| armed.will_wake(cx.waker())) {
+                        if this.gone.as_mut().poll(cx).is_ready() {
+                            return this.end(Status::failed_precondition(NO_SESSION));
+                        }
+                        if this.closing.as_mut().poll(cx).is_ready() {
+                            return this.end(Status::unavailable(CLOSING));
+                        }
+                        this.armed = Some(cx.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+            }
         }
         let polled = this.polled.as_ref();
         if !polled.is_some_and(|polled| polled.will_wake(cx.waker())) {
@@ -437,7 +533,7 @@ where
                         return this.end(session::unread("a DecideRequest", status));
                     }
                     Poll::Ready(Some(Ok(frame))) => {
-                        if let Err(status) = this.take(frame) {
+                        if let Err(status) = this.take(frame, false) {
                             return this.end(status);
                         }
                     }

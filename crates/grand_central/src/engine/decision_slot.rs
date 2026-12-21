@@ -3,9 +3,9 @@
 //! across threads. Stages and plugins can read [`DecisionSlot::acting`] but must not enter.
 //!
 //! The controller shards requests by `(gateway, request_id)` (or by model under a report-sensitive
-//! stage or lease-dependent admission) and sends decode calls to their lease's file. A lease event
-//! runs as the decider that owns the lease file, under that file's turn; another thread may take
-//! that turn while the decider waits for a request. Calls under one name must never overlap.
+//! stage or lease-dependent admission) and sends decode calls to their lease's file. Under
+//! plugins, calls under one name never overlap; native inline decisions serialize per slot with
+//! `decide-{k}`, but lease events on an idle file may overlap them, so host stages must allow it.
 //!
 //! ```
 //! use smg_grand_central::engine::DecisionSlot;

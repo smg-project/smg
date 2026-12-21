@@ -1661,3 +1661,279 @@ async fn a_remote_gateway_hashes_with_the_controllers_learned_block_size_from_we
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("a clean stop");
 }
+
+#[tokio::test]
+async fn concurrent_streams_crossing_inline_threshold_preserve_session_lifecycle_and_decode_of() {
+    const GATEWAY: &str = "gateway-inline";
+    const SINGLE_MODEL: &str = "model-single";
+    const PAIR_MODEL: &str = "model-pair";
+    let mut cfg = config();
+    cfg.decide_shards = 4;
+    let mut controller = Controller::bind(cfg).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    for (name, role, model) in [
+        ("s0", Role::Single, SINGLE_MODEL),
+        ("s1", Role::Single, SINGLE_MODEL),
+        ("p0", Role::Prefill, PAIR_MODEL),
+        ("p1", Role::Prefill, PAIR_MODEL),
+        ("d0", Role::Decode, PAIR_MODEL),
+        ("d1", Role::Decode, PAIR_MODEL),
+    ] {
+        let key = format!("http://{name}.fleet:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            max_running: Some(256),
+            ..WorkerFacts::default()
+        };
+        ready(&holder, &store, facts).expect("ready worker");
+    }
+    let mut document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random"}},"bindings":[{"match":{"model":"model-single"},"profile":"p"},{"match":{"model":"model-pair"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}}]}"#,
+    )
+    .expect("valid mixed spec");
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).expect("mixed spec validates");
+    store.apply(spec).expect("apply gen 1");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses.of(Scope::Gateway).expect("gateway scope");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+
+        let (session_tx, session_rx) = mpsc::channel(256);
+        let mut session = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(session_rx)))
+            .await
+            .expect("session opens")
+            .into_inner();
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
+        session_tx
+            .send({
+                let mut built = GatewayFrame::default();
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
+            })
+            .await
+            .expect("send hello");
+        let welcome = timeout(Duration::from_secs(10), session.message())
+            .await
+            .expect("welcome wait")
+            .expect("welcome ok")
+            .expect("welcome frame");
+        assert!(matches!(
+            welcome.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+
+        let open_decide = |mut c: GrandCentralClient<tonic::transport::Channel>| async move {
+            let (tx, rx) = mpsc::channel(64);
+            let answers = c
+                .decide(stating(Some(GATEWAY), ReceiverStream::new(rx)))
+                .await
+                .expect("decide opens")
+                .into_inner();
+            (tx, answers)
+        };
+        async fn next_pick(answers: &mut tonic::Streaming<proto::DecideAnswer>) -> (u64, u64) {
+            loop {
+                let frame = timeout(Duration::from_secs(10), answers.message())
+                    .await
+                    .expect("answer timeout")
+                    .expect("answer status")
+                    .expect("answer item");
+                match frame.answer {
+                    Some(decide_answer::Answer::Credit(_)) => continue,
+                    Some(decide_answer::Answer::Decision(Decision {
+                        leases,
+                        outcome: Some(decision::Outcome::Pick(pick)),
+                        ..
+                    })) => {
+                        let lease = leases.first().expect("lease").id;
+                        let worker = pick.targets.first().expect("target").id;
+                        return (lease, worker);
+                    }
+                    other => panic!("expected pick, got {other:?}"),
+                }
+            }
+        }
+        let make_dispatched = |lease_id: u64, side: proto::Side| {
+            let mut dispatched = proto::Dispatched::default();
+            dispatched.lease_id = lease_id;
+            dispatched.side = side as i32;
+            gateway_frame::Frame::Dispatched(dispatched)
+        };
+        let make_completed = |lease_id: u64, served: u64, side: proto::Side| {
+            let mut completed = proto::Completed::default();
+            completed.lease_id = lease_id;
+            completed.served = served;
+            completed.class = proto::completed::Class::Ok as i32;
+            completed.side = side as i32;
+            gateway_frame::Frame::Completed(completed)
+        };
+        let make_req = |model: &str,
+                        id: u32,
+                        phase: proto::Phase,
+                        again: bool,
+                        decode_of: Option<u64>,
+                        later: bool| {
+            let mut facts = RequestFacts::default();
+            facts.model = model.to_owned();
+            facts.phase = phase as i32;
+            facts.seed = u64::from(id);
+            facts.budget_micros = 5_000_000;
+            let mut req = DecideRequest::default();
+            req.request_id = id.to_be_bytes().to_vec();
+            req.again = again;
+            req.decode_of = decode_of;
+            req.decode_later = later;
+            req.facts = Some(facts);
+            req
+        };
+
+        let mut seq = 1u64;
+        let mut send_frame = |frame: gateway_frame::Frame| {
+            let cur = seq;
+            seq += 1;
+            let mut built = GatewayFrame::default();
+            built.seq = cur;
+            built.frame = Some(frame);
+            built
+        };
+
+        let mut streams = Vec::new();
+        for _ in 0..3 {
+            streams.push(open_decide(client.clone()).await);
+        }
+
+        let req = make_req(SINGLE_MODEL, 100, proto::Phase::Single, false, None, false);
+        streams[0].0.send(req).await.expect("send 100");
+        let (first_lease, _) = next_pick(&mut streams[0].1).await;
+
+        for _ in 0..3 {
+            streams.push(open_decide(client.clone()).await);
+        }
+        assert_eq!(streams.len(), 6);
+
+        let gw = GatewayId(fingerprint(GATEWAY.as_bytes()));
+        let retry = make_req(SINGLE_MODEL, 100, proto::Phase::Single, true, None, false);
+        streams[4].0.send(retry).await.expect("send retry 100");
+        let (retry_lease, retry_worker) = next_pick(&mut streams[4].1).await;
+        assert_ne!(retry_lease, first_lease);
+        assert_eq!(store.get(gw, LeaseId(first_lease)), None);
+        let d = send_frame(make_dispatched(retry_lease, proto::Side::Single));
+        let c = send_frame(make_completed(
+            retry_lease,
+            retry_worker,
+            proto::Side::Single,
+        ));
+        session_tx.send(d).await.expect("dispatch retry");
+        session_tx.send(c).await.expect("complete retry");
+
+        for id in 101u32..=108 {
+            let first_idx = (id as usize) % streams.len();
+            let req = make_req(SINGLE_MODEL, id, proto::Phase::Single, false, None, false);
+            streams[first_idx].0.send(req).await.expect("send inline");
+            let (inline_lease, _) = next_pick(&mut streams[first_idx].1).await;
+            assert!(store.get(gw, LeaseId(inline_lease)).is_some());
+
+            let retry_idx = (first_idx + 3) % streams.len();
+            let retry = make_req(SINGLE_MODEL, id, proto::Phase::Single, true, None, false);
+            streams[retry_idx]
+                .0
+                .send(retry)
+                .await
+                .expect("send inline retry");
+            let (dedup_lease, dedup_worker) = next_pick(&mut streams[retry_idx].1).await;
+            assert_ne!(dedup_lease, inline_lease);
+            assert_eq!(store.get(gw, LeaseId(inline_lease)), None);
+            let d = send_frame(make_dispatched(dedup_lease, proto::Side::Single));
+            let c = send_frame(make_completed(
+                dedup_lease,
+                dedup_worker,
+                proto::Side::Single,
+            ));
+            session_tx.send(d).await.expect("dispatch inline retry");
+            session_tx.send(c).await.expect("complete inline retry");
+        }
+
+        let mut leases = Vec::new();
+        for round in 0u32..12 {
+            let idx = (round as usize) % streams.len();
+            let id = 200 + round * 2;
+            let pre = make_req(PAIR_MODEL, id, proto::Phase::Prefill, false, None, true);
+            streams[idx].0.send(pre).await.expect("send prefill");
+            let (lease, prefill_worker) = next_pick(&mut streams[idx].1).await;
+            let dp = send_frame(make_dispatched(lease, proto::Side::Prefill));
+            session_tx.send(dp).await.expect("dispatch prefill");
+            timeout(Duration::from_secs(5), async {
+                while !matches!(
+                    store.get(gw, LeaseId(lease)).map(|r| r.state),
+                    Some(LeaseState::Dispatched { .. })
+                ) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("prefill dispatched");
+            let decode_idx = (idx + 1) % streams.len();
+            let dec = make_req(
+                PAIR_MODEL,
+                id + 1,
+                proto::Phase::Decode,
+                false,
+                Some(lease),
+                false,
+            );
+            streams[decode_idx].0.send(dec).await.expect("send decode");
+            let (decode_lease, decode_worker) = next_pick(&mut streams[decode_idx].1).await;
+            assert_eq!(decode_lease, lease);
+            let dd = send_frame(make_dispatched(lease, proto::Side::Decode));
+            session_tx.send(dd).await.expect("dispatch decode");
+            leases.push((lease, prefill_worker, decode_worker));
+            if round == 5 {
+                streams.truncate(3);
+            }
+        }
+
+        for (lease, prefill_worker, decode_worker) in leases {
+            let cp = send_frame(make_completed(lease, prefill_worker, proto::Side::Prefill));
+            let cd = send_frame(make_completed(lease, decode_worker, proto::Side::Decode));
+            session_tx.send(cp).await.expect("complete prefill");
+            session_tx.send(cd).await.expect("complete decode");
+        }
+
+        timeout(Duration::from_secs(5), async {
+            while store.live(gw) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all leases settle after lifecycle completion");
+        assert_eq!(store.live(gw), 0);
+
+        drop(streams);
+        drop(session_tx);
+        stop.send(()).expect("stop serve");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
