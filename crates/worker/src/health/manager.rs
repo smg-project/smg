@@ -1191,7 +1191,26 @@ async fn apply_probe_completion<G: Generation>(
         },
     );
     if probe_ok {
-        liveness::on_probe_passed(&worker);
+        let current = registry
+            .with_current_worker(&worker, || {
+                let matches = registry
+                    .get(&worker_id)
+                    .is_some_and(|w| Arc::ptr_eq(&w, &worker))
+                    && worker.revision() == expected_revision;
+                if matches {
+                    liveness::on_probe_passed(&worker);
+                }
+                matches
+            })
+            .unwrap_or(false);
+        if !current {
+            debug!(
+                worker_url = %worker.redacted_url(),
+                expected_revision,
+                "Discarding stale probe outcome after worker replacement"
+            );
+            return ProbeAnswer::Stale;
+        }
     }
 
     // The single pending worker stays out of placement until the same connected link has a worker

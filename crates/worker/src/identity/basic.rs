@@ -991,8 +991,22 @@ fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
         .then_some(first)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LivenessAccess {
+    Live,
+    SameEngineUnadopted,
+    Rejected,
+}
+
 #[derive(Debug)]
-pub(crate) struct LivenessGuard(Arc<AtomicBool>, ConnectionSlot, Arc<CircuitBreaker>);
+pub(crate) struct LivenessGuard {
+    retired: Arc<AtomicBool>,
+    slot: ConnectionSlot,
+    breaker: Arc<CircuitBreaker>,
+    connection_mode: ConnectionMode,
+    runtime_type: RuntimeType,
+    base_url: Box<str>,
+}
 
 pub struct BasicWorker {
     pub(crate) grpc_dial: OnceLock<Result<EngineDial, &'static str>>,
@@ -1273,12 +1287,26 @@ impl BasicWorker {
         }
     }
 
+    fn same_engine_identity(
+        &self,
+        connection_mode: ConnectionMode,
+        runtime_type: RuntimeType,
+        base_url: &str,
+    ) -> bool {
+        self.metadata.spec.connection_mode == connection_mode
+            && self.metadata.spec.runtime_type == runtime_type
+            && self.metadata.base_url() == base_url
+    }
+
     fn attach_liveness_guard(&self, replace: bool) {
-        let g = Some(Arc::new(LivenessGuard(
-            Arc::clone(&self.liveness_retired),
-            self.engine_connection.slot_weak(),
-            self.circuit_breaker.load_full(),
-        )));
+        let g = Some(Arc::new(LivenessGuard {
+            retired: Arc::clone(&self.liveness_retired),
+            slot: self.engine_connection.slot_weak(),
+            breaker: self.circuit_breaker.load_full(),
+            connection_mode: self.metadata.spec.connection_mode,
+            runtime_type: self.metadata.spec.runtime_type,
+            base_url: self.metadata.base_url().into(),
+        }));
         let slot = &self.runtime.load().liveness_guard;
         if replace {
             slot.store(g);
@@ -1302,24 +1330,32 @@ impl BasicWorker {
         worker: &Arc<dyn Worker>,
         need_target: bool,
         f: impl FnOnce(&Arc<dyn Worker>),
-    ) -> bool {
+    ) -> LivenessAccess {
         let guard = rt.liveness_guard.load();
         if let Some(g) = guard.as_deref() {
-            if g.0.load(Ordering::Acquire) || !self.engine_connection.slot_ptr_eq(&g.1) {
-                return false;
+            if g.retired.load(Ordering::Acquire) {
+                return LivenessAccess::Rejected;
+            }
+            if !self.engine_connection.slot_ptr_eq(&g.slot) {
+                return if self.same_engine_identity(g.connection_mode, g.runtime_type, &g.base_url)
+                {
+                    LivenessAccess::SameEngineUnadopted
+                } else {
+                    LivenessAccess::Rejected
+                };
             }
             if need_target
                 && (self.superseded.load(Ordering::Acquire)
-                    || !Arc::ptr_eq(&self.circuit_breaker.load(), &g.2))
+                    || !Arc::ptr_eq(&self.circuit_breaker.load(), &g.breaker))
             {
                 let view = self.liveness_view();
-                view.circuit_breaker.store(Arc::clone(&g.2));
+                view.circuit_breaker.store(Arc::clone(&g.breaker));
                 f(&(Arc::new(view) as Arc<dyn Worker>));
-                return true;
+                return LivenessAccess::Live;
             }
         }
         f(worker);
-        true
+        LivenessAccess::Live
     }
 
     fn primary_transport_hook(&self) -> TransportStateHook {
@@ -1330,12 +1366,12 @@ impl BasicWorker {
             let Some(g) = slot
                 .upgrade()
                 .and_then(|_| worker.runtime.load().liveness_guard.load_full())
-                .filter(|g| !g.0.load(Ordering::Acquire) && slot.ptr_eq(&g.1))
+                .filter(|g| !g.retired.load(Ordering::Acquire) && slot.ptr_eq(&g.slot))
             else {
                 return;
             };
-            if !Arc::ptr_eq(&worker.circuit_breaker.load(), &g.2) {
-                worker.circuit_breaker.store(Arc::clone(&g.2));
+            if !Arc::ptr_eq(&worker.circuit_breaker.load(), &g.breaker) {
+                worker.circuit_breaker.store(Arc::clone(&g.breaker));
             }
             let target = Arc::clone(&worker) as Arc<dyn Worker>;
             match state {
@@ -1353,10 +1389,11 @@ impl BasicWorker {
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
         let shared_runtime = other.shared_runtime();
         shared_runtime.bump_revision();
-        if self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
-            || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
-            || self.metadata.base_url() != other.metadata.base_url()
-        {
+        if !self.same_engine_identity(
+            other.metadata.spec.connection_mode,
+            other.metadata.spec.runtime_type,
+            other.metadata.base_url(),
+        ) {
             shared_runtime.forget_load_records();
             shared_runtime.note_engine_stall(false);
         }

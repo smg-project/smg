@@ -1131,6 +1131,8 @@ impl WorkerRuntime {
         if self.contact_age() < stall {
             return None;
         }
+        // Hold `publish_lock` across the provisional store and rollback so no publisher observes it.
+        let _publish = self.publish_lock.lock();
         self.set_stall_locked(&mut since, Some(StallReason::Unreachable));
         fence(Ordering::SeqCst);
         if self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK != observed_epoch {
@@ -1391,11 +1393,12 @@ impl WorkerRuntime {
 
     /// [`Self::note_token_progress`] at `now` on the gateway clock.
     pub fn note_token_progress_at(&self, now: u64) {
-        // A token within the stamped millisecond returns after one load; otherwise per-token stores
-        // and the notifier would bounce cache lines between cores.
+        // A token in the stamped millisecond with no failure flags returns after loads alone;
+        // otherwise stores and the notifier bounce cache lines. Unadopted same-engine streams move
+        // only `last_token_ms`, so `last_contact_ms` and `contact_state` are read too.
         if self.last_token_ms.load(Ordering::Relaxed) == now
             && self.last_contact_ms.load(Ordering::Relaxed) == now
-            && self.contact_state.load(Ordering::Relaxed) & !CONTACT_EPOCH_MASK == 0
+            && self.contact_state.load(Ordering::Acquire) & !CONTACT_EPOCH_MASK == 0
         {
             return;
         }

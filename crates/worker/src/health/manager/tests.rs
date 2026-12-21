@@ -7588,3 +7588,104 @@ async fn a_default_health_config_not_ready_worker_recovers_after_five_seconds() 
     );
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failure() {
+    use std::{sync::mpsc, thread, time::Instant};
+
+    use crate::runtime::StallReason;
+
+    let stall = Duration::from_secs(1);
+    let elapsed = Duration::from_millis(liveness::now_ms());
+    thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old = make_worker("http://w-stale-probe-order:1", 1, 1);
+    old.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(old.clone()).unwrap();
+    let old_rev = old.revision();
+    let stale_probe = ProbeCompletion {
+        worker_id: worker_id.clone(),
+        worker: old.clone(),
+        expected_revision: old_rev,
+        launched_status: WorkerStatus::Ready,
+        probe_result: Ok(()),
+    };
+
+    let replacement = make_worker("http://w-stale-probe-order:1", 1, 1);
+    assert!(registry.replace(&worker_id, replacement.clone()));
+    let rt = replacement.runtime_state().unwrap();
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let rt_hold = Arc::clone(&rt);
+    let hold_thread = thread::spawn(move || {
+        let _liveness = rt_hold.liveness_lock();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+
+    let repl_fail = Arc::clone(&replacement);
+    let fail_thread = thread::spawn(move || {
+        liveness::on_contact_failed(&repl_fail, "primary transport");
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !rt.failure_queued_for_test() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for replacement transport failure to queue"
+        );
+        thread::yield_now();
+    }
+
+    let answer = apply_probe_completion(&registry, &*registry, stale_probe, None, None).await;
+    assert_eq!(answer, ProbeAnswer::Stale);
+
+    release_tx.send(()).unwrap();
+    hold_thread.join().unwrap();
+    fail_thread.join().unwrap();
+
+    assert!(
+        rt.transport_failure_pending(),
+        "stale passing probe from retired worker must not advance epoch and cancel replacement's queued failure"
+    );
+
+    rt.set_last_contact_for_test(1);
+    liveness::sweep_with(&replacement, stall, Duration::from_secs(3), Duration::ZERO);
+    assert_eq!(
+        replacement.stall_reason(),
+        Some(StallReason::Unreachable),
+        "idle sweep must still mark replacement Unreachable after its queued failure"
+    );
+
+    // A stale passing probe must also leave an active Unreachable veto intact.
+    let stale_while_unreachable = ProbeCompletion {
+        worker_id: worker_id.clone(),
+        worker: old.clone(),
+        expected_revision: old_rev,
+        launched_status: WorkerStatus::Ready,
+        probe_result: Ok(()),
+    };
+    assert_eq!(
+        apply_probe_completion(&registry, &*registry, stale_while_unreachable, None, None).await,
+        ProbeAnswer::Stale
+    );
+    assert_eq!(replacement.stall_reason(), Some(StallReason::Unreachable));
+    assert!(rt.transport_failure_pending());
+
+    // The replacement's own passing probe still clears Unreachable and pending failure.
+    let live_probe = ProbeCompletion {
+        worker_id: worker_id.clone(),
+        worker: replacement.clone(),
+        expected_revision: replacement.revision(),
+        launched_status: WorkerStatus::Ready,
+        probe_result: Ok(()),
+    };
+    assert_ne!(
+        apply_probe_completion(&registry, &*registry, live_probe, None, None).await,
+        ProbeAnswer::Stale
+    );
+    assert_eq!(replacement.stall_reason(), None);
+    assert!(!rt.transport_failure_pending());
+}
