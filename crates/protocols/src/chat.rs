@@ -879,6 +879,17 @@ impl<'de> de::DeserializeSeed<'de> for ReasoningEffortSeed {
     }
 }
 
+struct OptionalArcToolsSeed;
+
+impl<'de> de::DeserializeSeed<'de> for OptionalArcToolsSeed {
+    type Value = Option<Arc<[Tool]>>;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        crate::common::deserialize_optional_arc_slice(deserializer)
+    }
+}
+
 /// Overwrites a default-initialized field that the seen-field bitmask proves
 /// has not been written yet, skipping a dead drop check without `unsafe`.
 /// Callers must only target heap-free default slots; `mem::forget` skips drops.
@@ -899,6 +910,9 @@ macro_rules! chat_request_field_value {
     };
     (reasoning_effort, $map:expr) => {
         $map.next_value_seed(ReasoningEffortSeed)
+    };
+    (optional_arc_tools, $map:expr) => {
+        $map.next_value_seed(OptionalArcToolsSeed)
     };
 }
 
@@ -1049,7 +1063,7 @@ chat_request_optional_fields! {
     StreamOptions => stream_options : plain,
     Temperature => temperature : plain,
     ToolChoice => tool_choice : plain,
-    Tools => tools : plain,
+    Tools => tools : optional_arc_tools,
     TopLogprobs => top_logprobs : plain,
     TopP => top_p : plain,
     Verbosity => verbosity : plain,

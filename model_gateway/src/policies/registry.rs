@@ -1906,6 +1906,74 @@ mod tests {
     }
 
     #[test]
+    fn under_the_engine_an_uncached_tokens_match_streams_kv_events_for_its_estimated_role() {
+        let under = |bindings: &str| {
+            let text = format!(
+                r#"{{
+                  "apiVersion": "smg.policy/v1",
+                  "profiles": {{
+                    "warm": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best" }},
+                    "cold": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                    "side": {{ "filter": ["healthy"], "pick": "round-robin" }}
+                  }},
+                  "bindings": [{bindings}]
+                }}"#
+            );
+            let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+            let config = RouterConfig {
+                grand_central: true,
+                ..RouterConfig::default()
+            };
+            let stages = config.stage_table(None);
+            let spec = config
+                .hosted_policy(&document, &stages)
+                .expect("the gateway takes the document");
+            let registry =
+                PolicyRegistry::for_engine(PolicyConfig::RoundRobin, config.routing_key_override);
+            registry.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+            registry
+        };
+        let asked = |registry: &PolicyRegistry, model: &str| {
+            let stream = |kind| {
+                registry.worker_needs_kv_events(
+                    worker_with_model_aliases("grpc://w:9000", model, &[], kind).as_ref(),
+                )
+            };
+            [
+                stream(WorkerType::Prefill),
+                stream(WorkerType::Decode),
+                stream(WorkerType::Regular),
+                stream(WorkerType::Encode),
+            ]
+        };
+
+        let single = under(
+            r#"{ "match": { "model": "chat-*", "uncached_tokens": { "max": 32 } }, "profile": "warm" },
+               { "match": { "model": "chat-*" }, "profile": "cold" }"#,
+        );
+        assert_eq!(asked(&single, "chat-1"), [true, false, true, false]);
+        assert_eq!(asked(&single, "other"), [false; 4]);
+
+        let pair = under(
+            r#"{ "match": { "model": "pd-*", "uncached_tokens": { "max": 32 } },
+                 "plan": "pd-pair", "profile": { "prefill": "warm", "decode": "side" } },
+               { "match": { "model": "pd-*" },
+                 "plan": "pd-pair", "profile": { "prefill": "cold", "decode": "side" } }"#,
+        );
+        assert_eq!(asked(&pair, "pd-1"), [true, false, false, false]);
+        assert_eq!(asked(&pair, "other"), [false; 4]);
+
+        let epd = under(
+            r#"{ "match": { "model": "epd-*", "uncached_tokens": { "max": 32 } },
+                 "plan": "epd", "profile": { "encode": "side", "prefill": "warm", "decode": "side" } },
+               { "match": { "model": "epd-*" },
+                 "plan": "epd", "profile": { "encode": "side", "prefill": "cold", "decode": "side" } }"#,
+        );
+        assert_eq!(asked(&epd, "epd-1"), [true, false, false, false]);
+        assert_eq!(asked(&epd, "other"), [false; 4]);
+    }
+
+    #[test]
     fn an_encode_workers_kv_event_need_is_the_encode_policys_own() {
         let encode = worker_of("grpc://encode:9000", WorkerType::Encode);
         let regular = worker_of("http://w1:8000", WorkerType::Regular);

@@ -1,8 +1,15 @@
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::{
+    cell::Cell,
+    panic::{catch_unwind, AssertUnwindSafe},
+    rc::Rc,
+};
 
 use super::*;
 use crate::{
-    engine::{decision::ADMISSION, framework::admission::booked::tests::booked},
+    engine::{
+        decision::ADMISSION,
+        framework::admission::booked::tests::{at_the_crossing, at_the_rejudge, booked, released},
+    },
     service::{
         controller::{
             decision_slots::tests::{holding_at, holding_under, holding_with},
@@ -83,6 +90,24 @@ pub(super) fn ticket_of(decision: &Decision) -> u64 {
         Decision::Queue(queue) => queue.ticket,
         other => panic!("no ticket: {other:?}"),
     }
+}
+
+fn late_mark(
+    bed: &'static (Arc<MemoryStore>, Arc<Objects<Members>>),
+    pool: usize,
+    arrives: impl FnOnce() -> Option<u64> + 'static,
+) -> Rc<Cell<Option<u64>>> {
+    let release = move || {
+        bed.0.with_snapshot(|world| {
+            let admitted = world.spec().engine().admitted().expect("an admission");
+            released(admitted, pool);
+        });
+    };
+    at_the_crossing(move || at_the_crossing(release));
+    let ticket = Rc::new(Cell::new(None));
+    let filed_ticket = Rc::clone(&ticket);
+    at_the_rejudge(move || filed_ticket.set(arrives()));
+    ticket
 }
 
 /// The high bits identify the decision term. The counter below them is local to the ticket file.
@@ -598,4 +623,45 @@ fn controller_for_ticket_keeps_aged_reserved_headroom_after_close_admission() {
         turned.pick().is_some(),
         "already-granted aged turn must pick reserved headroom after close_admission: {turned:?}"
     );
+}
+
+#[test]
+fn a_controller_single_dispatch_converts_its_booking_in_place_without_closing_the_worker() {
+    let mut document = PolicySpec::preset("round_robin").expect("preset of this build");
+    document.generation = 1;
+    let load_limits = serde_json::json!({
+        "single": [{
+            "limit": 3,
+            "reopen_at_percent": 50,
+            "metrics": [{ "name": "sent.requests" }],
+        }]
+    });
+    let spec = holding_with(document, load_limits, StageRegistry::builtin());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(spec).expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed = (store, objects);
+    let hand = open(&bed.0, GATEWAY);
+
+    let first = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("1/3 fits");
+    let second = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("2/3 fits");
+    assert_eq!(booked_on(&bed.0), (vec![2.0], 2));
+
+    let now = Instant::now();
+    lifecycle::dispatched(&bed.0, &hand, &a_dispatched(first.id.0), now).expect("the frame reads");
+    assert_eq!(booked_on(&bed.0), (vec![2.0], 1));
+
+    let third = asked(&bed, (3, GATEWAY), None, false);
+    assert!(
+        third.pick().is_some(),
+        "dispatch converted in place without closing the worker: {third:?}"
+    );
+    lifecycle::released(&bed.0, &hand, &a_released(first.id.0)).expect("the frame reads");
+    lifecycle::released(&bed.0, &hand, &a_released(second.id.0)).expect("the frame reads");
 }
