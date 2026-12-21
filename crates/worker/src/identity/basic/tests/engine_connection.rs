@@ -2,6 +2,7 @@
 //! refused without one, kept by a rebuild.
 
 use std::{
+    any::Any,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -17,14 +18,18 @@ use crate::{
         ConnectorDefault, EngineConnection, EngineConnectionCache, EngineConnector, ZmqLink,
         NO_ENGINE_CONNECTOR,
     },
+    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::Worker,
+        basic::{BasicWorker, Worker, WorkerMetadata},
         builder::BasicWorkerBuilder,
-        error::WorkerError,
-        metadata::{KEYED_GRPC_NEEDS_TLS, UNSENT_KEY},
+        error::{WorkerError, WorkerResult},
+        metadata::{
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_TLS, KEYED_GRPC_TLS_DOWNGRADE,
+            UNSENT_KEY,
+        },
     },
     test_support::{no_health_check, CountingConnector, NoEngine},
-    worker::{ConnectionMode, EngineDial, RuntimeType, WorkerSpec},
+    worker::{ConnectionMode, EngineDial, RuntimeType, WorkerSpec, WorkerStatus, WorkerType},
 };
 
 fn grpc_worker() -> BasicWorkerBuilder {
@@ -669,8 +674,192 @@ async fn a_keyed_grpcs_worker_refuses_plaintext_absent_or_mismatched_inputs() {
     assert!(bad_base.engine_connector().is_none());
     assert_eq!(
         EngineDial::for_worker(&bad_base).expect_err("uppercase dp_base_url refused"),
-        KEYED_GRPC_NEEDS_TLS
+        KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL
     );
 
+    assert_eq!(tls.connects(), 0);
+}
+
+#[derive(Debug)]
+struct KeyedWorker {
+    worker: BasicWorker,
+    key: String,
+}
+
+#[async_trait]
+impl Worker for KeyedWorker {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn url(&self) -> &str {
+        self.worker.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        Some(&self.key)
+    }
+    fn worker_type(&self) -> &WorkerType {
+        self.worker.worker_type()
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.worker.connection_mode()
+    }
+    fn status(&self) -> WorkerStatus {
+        self.worker.status()
+    }
+    fn set_status(&self, status: WorkerStatus) {
+        self.worker.set_status(status);
+    }
+    fn load(&self) -> usize {
+        self.worker.load()
+    }
+    fn increment_load(&self) {
+        self.worker.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.worker.decrement_load();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.worker.routing_key_load()
+    }
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.worker.routing_key_inflight(routing_key)
+    }
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.worker.increment_routing_key_load(routing_key);
+    }
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.worker.decrement_routing_key_load(routing_key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.worker.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.worker.increment_processed();
+    }
+    fn metadata(&self) -> &WorkerMetadata {
+        self.worker.metadata()
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.worker.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.worker.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.worker.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.worker.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.worker.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.worker.http_client_handle_if_initialized()
+    }
+    fn engine_connector(&self) -> Option<Arc<dyn EngineConnector>> {
+        self.worker.engine_connector()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        self.worker.check_health_async().await
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.worker.engine_connection().await
+    }
+}
+
+#[tokio::test]
+async fn a_keyed_grpcs_worker_rejects_plaintext_dial_target_downgrades() {
+    struct TlsDefault;
+    impl ConnectorDefault for TlsDefault {
+        fn default_connector() -> Option<Arc<dyn EngineConnector>> {
+            Some(Arc::new(CountingConnector::default().with_tls()))
+        }
+    }
+
+    let tls = Arc::new(CountingConnector::default().with_tls());
+
+    let original_downgrade: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("grpc://engine:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .discovery_api_key("grpcs://engine:50051", "disc-key")
+            .engine_connection(NoEngine)
+            .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+    assert!(original_downgrade.api_key().is_none());
+
+    let mut dp_downgrade_spec = WorkerSpec::new("grpcs://engine:50051@0");
+    dp_downgrade_spec.connection_mode = ConnectionMode::Grpc;
+    dp_downgrade_spec.dp_base_url = Some("grpc://engine:50051".to_string());
+    dp_downgrade_spec.api_key = Some("worker-key".to_string());
+    let dp_downgrade: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::from_spec(dp_downgrade_spec)
+            .engine_connection(NoEngine)
+            .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+
+    let mut disc_dp_spec = WorkerSpec::new("grpcs://engine:50051@0");
+    disc_dp_spec.connection_mode = ConnectionMode::Grpc;
+    disc_dp_spec.dp_base_url = Some("grpc://engine:50051".to_string());
+    let disc_dp_downgrade: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::from_spec(disc_dp_spec)
+            .discovery_api_key("grpcs://engine:50051", "disc-key")
+            .engine_connection(NoEngine)
+            .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+    assert!(disc_dp_downgrade.api_key().is_none());
+
+    for refused in [&original_downgrade, &dp_downgrade, &disc_dp_downgrade] {
+        assert!(refused.engine_connector().is_none());
+        assert!(refused.engine_connection_if_initialized().is_none());
+        assert_eq!(
+            EngineDial::for_worker(refused.as_ref()).expect_err("downgrade refused"),
+            KEYED_GRPC_TLS_DOWNGRADE
+        );
+        assert_eq!(
+            BasicWorkerBuilder::<TlsDefault>::check_replacement_key(refused.as_ref(), "next-key"),
+            Err(KEYED_GRPC_TLS_DOWNGRADE)
+        );
+        let err = refused.engine_connection().await.err().expect("refused");
+        assert!(err.to_string().contains(KEYED_GRPC_TLS_DOWNGRADE), "{err}");
+    }
+
+    let mut keyless_spec = WorkerSpec::new("grpcs://engine:50051@0");
+    keyless_spec.connection_mode = ConnectionMode::Grpc;
+    keyless_spec.dp_base_url = Some("grpc://engine:50051".to_string());
+    let keyless: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::from_spec(keyless_spec)
+            .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+    assert_eq!(
+        <BasicWorkerBuilder>::check_replacement_key(keyless.as_ref(), "next-key"),
+        Err(KEYED_GRPC_TLS_DOWNGRADE)
+    );
+    assert_eq!(tls.connects(), 0);
+}
+
+#[test]
+fn engine_dial_for_worker_rejects_plaintext_base_url_for_keyed_grpcs() {
+    let tls = Arc::new(CountingConnector::default().with_tls());
+    let mut spec = WorkerSpec::new("grpcs://engine:50051@0");
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.dp_base_url = Some("grpc://engine:50051".to_string());
+    let inner = <BasicWorkerBuilder>::from_spec(spec)
+        .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+        .build();
+    let wrapped = KeyedWorker {
+        worker: inner,
+        key: "worker-key".to_string(),
+    };
+    assert_eq!(wrapped.url(), "grpcs://engine:50051@0");
+    assert_eq!(wrapped.base_url(), "grpc://engine:50051");
+    assert_eq!(
+        EngineDial::for_worker(&wrapped).expect_err("EngineDial rejects TLS-to-plaintext mismatch"),
+        KEYED_GRPC_TLS_DOWNGRADE
+    );
     assert_eq!(tls.connects(), 0);
 }

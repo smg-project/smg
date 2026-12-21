@@ -409,6 +409,10 @@ pub(crate) mod testing {
         pub(crate) fn connects(&self) -> usize {
             self.connector.connects()
         }
+
+        pub(crate) fn grpc_dials(&self) -> Vec<(String, Option<String>)> {
+            self.connector.dials()
+        }
     }
 
     impl WorkflowHost for ProbingHost {

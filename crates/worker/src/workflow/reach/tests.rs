@@ -566,7 +566,8 @@ async fn a_keyed_reach_checks_the_original_address_and_key_before_the_transport_
 #[tokio::test]
 async fn connect_grpc_for_probe_and_reach_honor_connector_tls_for_keyed_grpcs() {
     use crate::identity::metadata::{
-        KEYED_GRPC_NEEDS_EXPLICIT_URL, KEYED_GRPC_NEEDS_TLS, UNSENT_KEY,
+        KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        KEYED_GRPC_NEEDS_TLS, UNSENT_KEY,
     };
 
     let dial = EngineDial::for_key(Some("secret"));
@@ -588,7 +589,14 @@ async fn connect_grpc_for_probe_and_reach_honor_connector_tls_for_keyed_grpcs() 
     try_grpc_reachable_with(&tls_reach, "grpcs://engine:9000", 5, &dial)
         .await
         .expect("TLS-capable connector reaches keyed grpcs://");
-    assert!(tls_reach.connects() > 0);
+    let reach_dials = tls_reach.dials();
+    assert!(!reach_dials.is_empty());
+    assert!(
+        reach_dials
+            .iter()
+            .all(|(url, key)| url == "grpcs://engine:9000" && key.as_deref() == Some("secret")),
+        "{reach_dials:?}"
+    );
 
     let plain = CountingConnector::default();
     let plain_err = connect_grpc_for_probe(&plain, "grpcs://engine:9000", RuntimeType::Vllm, &dial)
@@ -608,16 +616,41 @@ async fn connect_grpc_for_probe_and_reach_honor_connector_tls_for_keyed_grpcs() 
 
     let tls_refusal = CountingConnector::default().with_tls();
     for (url, key, expected) in [
-        ("GRPCS://engine:9000", "secret", KEYED_GRPC_NEEDS_TLS),
-        ("Grpcs://engine:9000", "secret", KEYED_GRPC_NEEDS_TLS),
-        ("https://engine:9000", "secret", KEYED_GRPC_NEEDS_TLS),
-        ("grpcs:engine:9000", "secret", KEYED_GRPC_NEEDS_EXPLICIT_URL),
+        (
+            "GRPCS://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "Grpcs://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "https://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
+        ),
+        (
+            "GRPC://engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
+        (
+            "grpcs:engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
         (
             " grpcs://engine:9000",
             "secret",
-            KEYED_GRPC_NEEDS_EXPLICIT_URL,
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
         ),
-        ("engine:9000", "secret", KEYED_GRPC_NEEDS_EXPLICIT_URL),
+        (
+            "engine:9000",
+            "secret",
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS,
+        ),
         ("grpcs://engine:9000", "secret ", UNSENT_KEY),
     ] {
         let case_dial = EngineDial::for_key(Some(key));

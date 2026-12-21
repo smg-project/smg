@@ -730,7 +730,7 @@ async fn a_text_that_names_no_runtime_is_refused_before_a_connect() {
 
 #[tokio::test]
 async fn keyed_grpcs_label_refresh_honors_connector_tls_for_grpc_mode_only() {
-    use crate::identity::metadata::KEYED_GRPC_NEEDS_TLS;
+    use crate::identity::metadata::{KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_TLS};
 
     let client = worker_client();
     let tls = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[])).with_tls();
@@ -747,7 +747,13 @@ async fn keyed_grpcs_label_refresh_honors_connector_tls_for_grpc_mode_only() {
     .expect("TLS-capable connector accepts keyed grpcs:// in gRPC mode");
     assert_eq!(label(&labels, "model_path"), Some("org/model-a"));
     assert_eq!(detected.as_deref(), Some(GRPC_RUNTIME.as_str()));
-    assert_eq!(tls.connects(), 1);
+    assert_eq!(
+        tls.dials(),
+        [(
+            "grpcs://worker-a:9000".to_owned(),
+            Some("worker-secret".to_owned())
+        )]
+    );
 
     let plain = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[]));
     let plain_err = discover_engine_labels(
@@ -779,12 +785,12 @@ async fn keyed_grpcs_label_refresh_honors_connector_tls_for_grpc_mode_only() {
         (
             "GRPCS://worker-a:9000",
             ConnectionMode::Grpc,
-            KEYED_GRPC_NEEDS_TLS,
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
         ),
         (
             "https://worker-a:9000",
             ConnectionMode::Grpc,
-            KEYED_GRPC_NEEDS_TLS,
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL,
         ),
     ] {
         let err = discover_engine_labels(

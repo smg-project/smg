@@ -872,8 +872,7 @@ impl EngineDial {
                 && worker
                     .engine_connector()
                     .is_some_and(|connector| connector.supports_tls());
-            dial.check_grpc_with_tls(worker.url(), supports_tls)?;
-            dial.check_grpc_with_tls(worker.base_url(), supports_tls)?;
+            dial.check_grpc_pair_with_tls(worker.url(), worker.base_url(), supports_tls)?;
             Ok(dial)
         };
         match basic {

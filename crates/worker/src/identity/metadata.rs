@@ -115,6 +115,15 @@ pub const KEYED_GRPC_NEEDS_TLS: &str =
 pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =
     "a keyed gRPC worker needs an explicit grpc:// URL. The worker channel sends the key in clear text.";
 
+pub(crate) const KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL: &str =
+    "a keyed gRPC worker over TLS needs an explicit lowercase grpcs:// URL.";
+
+pub(crate) const KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS: &str =
+    "a keyed gRPC worker needs an explicit lowercase grpcs:// (TLS) or grpc:// (clear text) URL.";
+
+pub(crate) const KEYED_GRPC_TLS_DOWNGRADE: &str =
+    "a keyed gRPC worker with a grpcs:// URL cannot dial a plaintext target.";
+
 pub(crate) const UNSENT_KEY: &str = "the worker's API key cannot travel in a gRPC header";
 
 #[derive(Clone, Default)]
@@ -145,15 +154,6 @@ impl WorkerKeyCheck {
         }
     }
 
-    pub(crate) fn check(
-        &self,
-        spec: &WorkerSpec,
-        mode: ConnectionMode,
-        key: &str,
-    ) -> Result<(), &'static str> {
-        self.check_with_tls(spec, mode, key, false)
-    }
-
     pub(crate) fn check_with_tls(
         &self,
         spec: &WorkerSpec,
@@ -168,8 +168,14 @@ impl WorkerKeyCheck {
             check_worker_key_with_tls(original, Some(mode), true, supports_tls)?;
         }
         check_worker_key_with_tls(&spec.url, Some(mode), true, supports_tls)?;
-        if let (ConnectionMode::Grpc, Some(base)) = (mode, &spec.dp_base_url) {
-            check_worker_key_with_tls(base, Some(mode), true, supports_tls)?;
+        if mode == ConnectionMode::Grpc {
+            if let Some(original) = self.original.as_deref() {
+                check_grpc_tls_match(original, &spec.url)?;
+            }
+            if let Some(base) = spec.dp_base_url.as_deref() {
+                check_worker_key_with_tls(base, Some(mode), true, supports_tls)?;
+                check_grpc_tls_match(&spec.url, base)?;
+            }
         }
         check_grpc_header(Some(mode), Some(key))
     }
@@ -177,6 +183,13 @@ impl WorkerKeyCheck {
     pub(crate) fn result(&self) -> Result<(), &'static str> {
         self.refusal.map_or(Ok(()), Err)
     }
+}
+
+fn check_grpc_tls_match(source: &str, target: &str) -> Result<(), &'static str> {
+    if source.starts_with("grpcs://") && !target.starts_with("grpcs://") {
+        return Err(KEYED_GRPC_TLS_DOWNGRADE);
+    }
+    Ok(())
 }
 
 impl ConnectionMode {
@@ -188,8 +201,8 @@ impl ConnectionMode {
 }
 
 impl EngineDial {
-    /// Check the original address before adding a scheme. A malformed key cannot authorize an
-    /// anonymous probe.
+    /// Check the original address before adding a scheme, assuming a connector without TLS. A
+    /// malformed key cannot authorize an anonymous probe.
     pub fn check_grpc(&self, url: &str) -> Result<(), &'static str> {
         self.check_grpc_with_tls(url, false)
     }
@@ -208,6 +221,18 @@ impl EngineDial {
             self.api_key().is_some(),
             supports_tls,
         )
+    }
+
+    pub(crate) fn check_grpc_pair_with_tls(
+        &self,
+        source: &str,
+        target: &str,
+        supports_tls: bool,
+    ) -> Result<(), &'static str> {
+        self.check_grpc_with_tls(source, supports_tls)?;
+        self.check_grpc_with_tls(target, supports_tls)?;
+        self.api_key()
+            .map_or(Ok(()), |_| check_grpc_tls_match(source, target))
     }
 }
 
@@ -230,7 +255,8 @@ impl WorkerUpdateRequest {
     }
 }
 
-/// Check the address and the worker's transport before sending a key.
+/// Check the address and the worker's transport before sending a key, assuming a connector without
+/// TLS.
 pub fn check_worker_key(
     url: &str,
     mode: Option<ConnectionMode>,
@@ -262,11 +288,17 @@ pub(crate) fn check_worker_key_with_tls(
     }
     match (Scheme::split_from(url), mode) {
         (Some((Scheme::Grpcs, _)), _) | (Some((Scheme::Https, _)), Some(ConnectionMode::Grpc)) => {
-            Err(KEYED_GRPC_NEEDS_TLS)
+            Err(if supports_tls {
+                KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL
+            } else {
+                KEYED_GRPC_NEEDS_TLS
+            })
         }
-        (Some((Scheme::Grpc, _)), _) | (_, Some(ConnectionMode::Grpc)) => {
-            Err(KEYED_GRPC_NEEDS_EXPLICIT_URL)
-        }
+        (Some((Scheme::Grpc, _)), _) | (_, Some(ConnectionMode::Grpc)) => Err(if supports_tls {
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS
+        } else {
+            KEYED_GRPC_NEEDS_EXPLICIT_URL
+        }),
         _ => Ok(()),
     }
 }
@@ -280,11 +312,20 @@ impl WorkerSpec {
         }
     }
 
-    /// Check that the spec's API key, if any, may be sent over its address and transport; the error
-    /// says why not.
+    /// Check that the spec's API key, if any, may be sent over its address and transport, assuming
+    /// a connector without TLS; the error says why not.
     pub fn check_key(&self) -> Result<(), &'static str> {
+        self.check_key_with_tls(false)
+    }
+
+    pub(crate) fn check_key_with_tls(&self, supports_tls: bool) -> Result<(), &'static str> {
+        let mode = if supports_tls && self.url.starts_with("grpcs://") {
+            ConnectionMode::Grpc
+        } else {
+            self.key_transport()
+        };
         self.api_key.as_deref().map_or(Ok(()), |key| {
-            WorkerKeyCheck::default().check(self, self.key_transport(), key)
+            WorkerKeyCheck::default().check_with_tls(self, mode, key, supports_tls)
         })
     }
 }
@@ -509,7 +550,7 @@ mod tests {
         spec.api_key = Some("secret".to_string());
         assert_eq!(spec.check_key(), Err(KEYED_GRPC_NEEDS_TLS));
         assert_eq!(
-            WorkerKeyCheck::default().check(&spec, ConnectionMode::Grpc, "secret"),
+            WorkerKeyCheck::default().check_with_tls(&spec, ConnectionMode::Grpc, "secret", false),
             Err(KEYED_GRPC_NEEDS_TLS)
         );
     }

@@ -606,6 +606,8 @@ pub struct ScriptedConnector {
     keeps_load_source: bool,
     #[cfg(all(test, feature = "workflow"))]
     tls: bool,
+    #[cfg(all(test, feature = "workflow"))]
+    dials: Mutex<Vec<(String, Option<String>)>>,
 }
 
 struct DownLoadSource;
@@ -646,10 +648,28 @@ impl ScriptedConnector {
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
+
+    #[cfg(all(test, feature = "workflow"))]
+    pub(crate) fn dials(&self) -> Vec<(String, Option<String>)> {
+        self.dials.lock().clone()
+    }
 }
 
 #[async_trait]
 impl EngineConnector for ScriptedConnector {
+    #[cfg(all(test, feature = "workflow"))]
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.dials
+            .lock()
+            .push((base_url.to_owned(), dial.api_key().map(str::to_owned)));
+        self.connect_grpc(base_url, runtime).await
+    }
+
     async fn connect_grpc(
         &self,
         _base_url: &str,
