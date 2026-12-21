@@ -382,7 +382,7 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
         MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
         ResponseStorage,
     };
-    use smg_mcp::{McpConfig, McpOrchestrator};
+    use smg_mcp::{core::config::McpProxyConfig, McpConfig, McpOrchestrator};
     use tokio::net::TcpListener;
 
     use crate::routers::{
@@ -490,7 +490,7 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
     );
 
     for (label, url) in [
-        ("ws", "wss://example.com/sse"),
+        ("ws", "wss://example.com/mcp"),
         ("sse", "https://example.com/sse"),
     ] {
         let bad_url: ResponseTool = serde_json::from_value(json!({
@@ -541,6 +541,55 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
         error_type_for_response(&dep_resp),
         metrics_labels::ERROR_INTERNAL
     );
+
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let proxy_orchestrator = Arc::new(
+        McpOrchestrator::new(McpConfig {
+            servers: vec![],
+            pool: Default::default(),
+            proxy: Some(McpProxyConfig {
+                http: Some(proxy_url.clone()),
+                https: Some(proxy_url),
+                no_proxy: None,
+                username: None,
+                password: None,
+            }),
+            warmup: Vec::new(),
+            inventory: Default::default(),
+            policy: Default::default(),
+        })
+        .await
+        .expect("proxy mcp orchestrator"),
+    );
+    for url in [
+        "https://sse.example.com/mcp",
+        "https://example.com/mcp?redirect=/sse",
+    ] {
+        let tool: ResponseTool = serde_json::from_value(json!({
+            "type": "mcp",
+            "server_label": "remote",
+            "server_url": url
+        }))
+        .expect("mcp tool with streamable server_url");
+        let tools = [tool];
+        let accept = async {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+            std::future::pending().await
+        };
+        let resp = tokio::select! {
+            res = ensure_mcp_connection(&proxy_orchestrator, &format_registry, Some(&tools)) => res,
+            res = accept => res,
+        }
+        .expect_err("failed streamable server_url connection returns 424");
+        assert_eq!(resp.status(), StatusCode::FAILED_DEPENDENCY, "{url}");
+        assert_eq!(
+            error_type_for_response(&resp),
+            metrics_labels::ERROR_INTERNAL,
+            "{url}"
+        );
+    }
 
     let optional_listener = TcpListener::bind("127.0.0.1:0")
         .await

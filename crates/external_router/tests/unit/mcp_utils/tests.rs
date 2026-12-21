@@ -16,7 +16,10 @@ use openai_protocol::{
     },
 };
 use serde_json::json;
-use smg_mcp::{McpConfig, McpToolSession, ResponseFormatConfig, ToolConfig, ToolExecutionInput};
+use smg_mcp::{
+    core::config::McpProxyConfig, McpConfig, McpToolSession, ResponseFormatConfig, ToolConfig,
+    ToolExecutionInput,
+};
 use tokio::sync::{oneshot, Notify};
 
 use super::*;
@@ -1238,6 +1241,152 @@ async fn removed_sse_server_url_is_marked_client_fault() {
         assert!(
             error::is_client_fault(&sse_resp),
             "undialed https /sse URL must be marked client fault (label={label})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_classification_checks_url_path_not_hostname_or_query() {
+    for url in [
+        "https://sse.example.com/mcp",
+        "https://example.com/mcp?redirect=/sse",
+        "https://example.com/mcp#/sse",
+        "https://sse:secret@example.com/mcp",
+        "https://example.com/sse-proxy/mcp",
+    ] {
+        assert!(
+            dials_server_url(url),
+            "streamable HTTP URL must be dialed ({url})"
+        );
+    }
+    for url in [
+        "https://example.com/sse",
+        "https://example.com/v1/sse",
+        "https://example.com/sse/",
+        "https://example.com/sse?token=1",
+        "wss://example.com/mcp",
+    ] {
+        assert!(
+            !dials_server_url(url),
+            "undialed URL must not be marked dialable ({url})"
+        );
+    }
+
+    let local_url = serve_local_mcp_server(LocalServer {
+        tools: Some(&["echo"]),
+        ..Default::default()
+    })
+    .await;
+    let (plain_orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let query_sse_tool: ResponseTool = serde_json::from_value(json!({
+        "type": "mcp",
+        "server_label": "query-sse",
+        "server_url": format!("{local_url}?redirect=/sse")
+    }))
+    .expect("mcp tool with /sse in query");
+    let bindings =
+        ensure_request_mcp_routing(&plain_orchestrator, &format_registry, &[query_sse_tool])
+            .await
+            .expect("streamable HTTP endpoint with /sse in query must bind")
+            .expect("one binding");
+    assert_eq!(bindings.len(), 1);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback proxy listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let proxy_orchestrator = Arc::new(
+        McpOrchestrator::new(McpConfig {
+            servers: vec![],
+            pool: Default::default(),
+            proxy: Some(McpProxyConfig {
+                http: Some(proxy_url.clone()),
+                https: Some(proxy_url),
+                no_proxy: None,
+                username: None,
+                password: None,
+            }),
+            warmup: Vec::new(),
+            inventory: Default::default(),
+            policy: Default::default(),
+        })
+        .await
+        .expect("proxy mcp orchestrator"),
+    );
+
+    let dials = AtomicUsize::new(0);
+    for url in [
+        "https://sse.example.com/mcp",
+        "https://example.com/mcp?redirect=/sse",
+    ] {
+        dials.store(0, Ordering::SeqCst);
+        let tool: ResponseTool = serde_json::from_value(json!({
+            "type": "mcp",
+            "server_label": "streamable",
+            "server_url": url
+        }))
+        .expect("streamable mcp tool");
+        let tools = [tool];
+        let accept = async {
+            while let Ok((stream, _)) = listener.accept().await {
+                dials.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+            std::future::pending().await
+        };
+        let resp = tokio::select! {
+            res = ensure_request_mcp_routing(&proxy_orchestrator, &format_registry, &tools) => res,
+            res = accept => res,
+        }
+        .expect_err("failed streamable dial returns 424");
+        assert_eq!(resp.status(), StatusCode::FAILED_DEPENDENCY, "{url}");
+        assert!(
+            !error::is_client_fault(&resp),
+            "streamable HTTP URL must stay a dependency failure ({url})"
+        );
+        assert!(
+            dials.load(Ordering::SeqCst) > 0,
+            "streamable HTTP URL must be dialed ({url})"
+        );
+    }
+
+    for url in [
+        "https://example.com/sse",
+        "https://example.com/v1/sse",
+        "https://example.com/sse/",
+        "https://example.com/sse?token=1",
+        "wss://example.com/mcp",
+    ] {
+        dials.store(0, Ordering::SeqCst);
+        let tool: ResponseTool = serde_json::from_value(json!({
+            "type": "mcp",
+            "server_label": "undialed",
+            "server_url": url
+        }))
+        .expect("undialed mcp tool");
+        let tools = [tool];
+        let accept = async {
+            while let Ok((stream, _)) = listener.accept().await {
+                dials.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+            std::future::pending().await
+        };
+        let resp = tokio::select! {
+            res = ensure_request_mcp_routing(&proxy_orchestrator, &format_registry, &tools) => res,
+            res = accept => res,
+        }
+        .expect_err("undialed server_url returns 424");
+        assert_eq!(resp.status(), StatusCode::FAILED_DEPENDENCY, "{url}");
+        assert!(
+            error::is_client_fault(&resp),
+            "undialed URL must be marked client fault ({url})"
+        );
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            0,
+            "undialed URL must not open a network connection ({url})"
         );
     }
 }

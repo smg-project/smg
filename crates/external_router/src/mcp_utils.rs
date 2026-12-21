@@ -8,6 +8,7 @@ use openai_protocol::responses::{McpAllowedTools, ResponseTool, ResponsesRequest
 use serde_json::{json, Value};
 use smg_mcp::{BuiltinToolType, McpOrchestrator, McpServerBinding, McpServerConfig, McpTransport};
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::{
     error,
@@ -47,9 +48,17 @@ fn is_http_server_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
+fn has_sse_path(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|parsed| {
+        parsed
+            .path_segments()
+            .is_some_and(|mut segments| segments.any(|segment| segment == "sse"))
+    })
+}
+
 /// A `server_url` that `connect_mcp_servers` dials: HTTP(S), and not the removed SSE transport.
 fn dials_server_url(url: &str) -> bool {
-    is_http_server_url(url) && !url.contains("/sse")
+    is_http_server_url(url) && !has_sse_path(url)
 }
 
 /// Connect each input's HTTP(S) URL, or bind a connected server by label when the URL is absent,
@@ -80,7 +89,7 @@ pub async fn connect_mcp_servers(
             let headers = input.headers.clone();
             let server_url = server_url.to_string();
 
-            let transport = if server_url.contains("/sse") {
+            let transport = if has_sse_path(&server_url) {
                 McpTransport::Sse {
                     url: server_url,
                     token,
