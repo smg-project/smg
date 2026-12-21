@@ -57,16 +57,15 @@ script:
   # `ahead` ends at ~2.0 s (< 7.0 s half-timeout): `small-1` passes `large` and runs ~7.0 s.
   - until:
       metric:
-        name: smg_policy_admission_tickets_total
-        labels: { admission: gate, band: "0", end: turn }
+        name: smg_worker_selection_total
+        labels: { policy: small-1 }
         is: 1
       within_ms: 15000
   - until:
       metric:
-        name: smg_worker_selection_total
-        labels: { policy: small-1 }
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
         is: 1
-      within_ms: 2000
   # While `small-1` occupies worker `a`, `small-2` is held behind `large`.
   # When `small-1` ends (~9.0 s), `large` has waited >= 7.0 s (half of 14000 ms), so `large` goes first.
   - send:

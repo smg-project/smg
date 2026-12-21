@@ -205,10 +205,10 @@ impl Order {
                 continue;
             };
             let earliest = behind.filter(|(band, _)| *band == key.0).map(|(_, at)| at);
-            if earliest.is_some_and(|at| at < ticket.issued) {
+            if earliest.is_some_and(|at| at < ticket.ordered) {
                 rings.leave(key.0 .0, key.1);
             }
-            let at = earliest.map_or(ticket.issued, |at| at.min(ticket.issued));
+            let at = earliest.map_or(ticket.ordered, |at| at.min(ticket.ordered));
             behind = Some((key.0, at));
         }
     }
@@ -279,10 +279,8 @@ impl Order {
         rings.is_some_and(|r| r.lined(key.1))
     }
 
-    pub(super) fn lined_ahead(&self, key: &Key) -> Option<&Key> {
-        let rings = self.tenants.as_deref().filter(|r| r.holds(key.0 .0))?;
-        let mut ahead = self.arrivals.range((key.0, u64::MIN)..*key).rev();
-        ahead.find(|at| rings.lined(at.1))
+    pub(super) fn lined_ahead(&self, key: &Key) -> Option<u64> {
+        self.tenants.as_deref()?.ahead_of(key.0 .0, key.1)
     }
 
     pub(super) fn sized_again(

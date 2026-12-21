@@ -9,9 +9,7 @@ What the table still lists is not built.
 | Part of this page | What the target design does with it |
 |---|---|
 | [What a load limit is not](#what-a-load-limit-is-not) | When role limits take precedence over a worker's overload flag. |
-| [A scheduler by band](#a-scheduler-by-band) | `starvation_threshold_ms` keeps one job. |
-| The same section, on preemption | The engine puts an evicted request whose client received nothing back in its queue, but an SMG gateway still answers 503. |
-| [The order inside a band](#the-order-inside-a-band) | The five orders stand, and no order needs `starvation_threshold_ms`. |
+| [A scheduler by band](#a-scheduler-by-band), on preemption | The engine puts an evicted request whose client received nothing back in its queue, but an SMG gateway still answers 503. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec, and under its own spec only with `--router-selector` or a mesh. |
 | [The SMG gateway](#the-smg-gateway) | Under any spec the gateway's own prefill admission and decode admission do not apply. Main refuses the prefill admission beside `--policy-spec` alone. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. Main refuses the three of row 42 beside `--policy-spec`. |
@@ -2534,7 +2532,7 @@ They cover the class, a load limit's number in a spec, missing reports, a gatewa
 36. The orders that are built.
     Recommended: all five, `fifo` and `first-fit` first, and every order but `fifo` with a reach of 32: tickets, or under `tenant-fair` tenants.
     Each of the five orders is built.
-    Every order but `fifo` requires a threshold.
+    No order requires a threshold; half of `timeout_ms` bounds passing inside a queue.
 
 Decisions 37 to 45 are the rows of [The road for the gateway's flags](#the-road-for-the-gateways-flags).
 Each row's last cell is its recommendation.

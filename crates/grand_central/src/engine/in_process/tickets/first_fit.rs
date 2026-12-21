@@ -85,7 +85,7 @@ impl Chooses for FirstFit {
         let at = (Reverse(band), id);
         let first = self.starved.is_none();
         let starved = *self.starved.get_or_insert_with(|| Starved::of(asks));
-        if starved.at(ticket.issued) {
+        if starved.at(ticket.ordered) {
             return Look::End;
         }
         if !first {

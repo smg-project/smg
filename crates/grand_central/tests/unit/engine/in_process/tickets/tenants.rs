@@ -1180,12 +1180,18 @@ fn a_filing_counts_its_wait_from_no_earlier_than_the_lined_ticket_ahead() {
     let first = file_one(&tickets, &spec, now + skew, large(1, A));
     let second = file_one(&tickets, &spec, now, large(2, A));
     let other = file_one(&tickets, &spec, now + skew, of_tenant(3, B));
+    let ordered = |id| tickets.file.lock().tickets.get(&id).map(|t| t.ordered);
     let issued = |id| tickets.file.lock().tickets.get(&id).map(|t| t.issued);
-    assert_eq!(issued(first), Some(now + skew));
+    assert_eq!(ordered(first), Some(now + skew));
+    assert_eq!(
+        ordered(second),
+        ordered(first),
+        "ordering instant raised to lined ticket ahead"
+    );
     assert_eq!(
         issued(second),
-        issued(first),
-        "raised to lined ticket ahead"
+        Some(now),
+        "original arrival instant preserved for ageing and wait accounting"
     );
 
     spec.pool().free.set(1);
@@ -1274,13 +1280,17 @@ fn another_bands_line_raises_no_issue() {
             ..of_tenant(3, B)
         },
     );
-    let issued = tickets
+    let times = tickets
         .file
         .lock()
         .tickets
         .get(&high_first)
-        .map(|t| t.issued);
-    assert_eq!(issued, Some(now), "another band's line leaves issue alone");
+        .map(|t| (t.issued, t.ordered));
+    assert_eq!(
+        times,
+        Some((now, now)),
+        "another band's line leaves timestamps alone"
+    );
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
@@ -1289,4 +1299,420 @@ fn another_bands_line_raises_no_issue() {
         None,
         "high_first reached half timeout by its own clock"
     );
+}
+
+#[test]
+fn a_reversed_clock_does_not_delay_starvation_promotion_past_deadline() {
+    const UPPER: i32 = -50;
+    let upper = BandTerms {
+        bands: (UPPER, UPPER),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
+        queue_size: 64,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: 100,
+    };
+    let lower = BandTerms {
+        bands: (BAND, BAND),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 999,
+        queue_size: 64,
+        queue_order: QueueOrder::TenantFair,
+        limit_percent: 100,
+    };
+    let pool = Pool {
+        entries: BandEntries::of([upper, lower]).over([UPPER, BAND]),
+        largest: Cell::new(PART.tokens),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let skew = Duration::from_millis(2);
+    let first = file_one(&tickets, &spec, now + skew, large(1, A));
+    let second = file_one(&tickets, &spec, now, of_tenant(2, A));
+    tickets.give_up(first, &spec, now + skew);
+    let high = file_one(
+        &tickets,
+        &spec,
+        now + Duration::from_millis(10),
+        asked(UPPER, 3),
+    );
+
+    spec.pool().free.set(1);
+    tickets.reported(&spec, now + Duration::from_millis(999));
+    assert_eq!(
+        stands(&tickets, second),
+        Some(Wait::Now),
+        "999 ms threshold must fire before 1000 ms deadline despite 2 ms clock skew"
+    );
+    assert_eq!(
+        stands(&tickets, high),
+        None,
+        "starved lower ticket goes first"
+    );
+}
+
+#[test]
+fn a_reversed_clock_does_not_undercount_wait_for_preemption() {
+    let spec = fair();
+    spec.pool().sought.set((true, false));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let skew = Duration::from_millis(2);
+    let first = file_one(&tickets, &spec, now + skew, large(1, A));
+    let second = file_one(&tickets, &spec, now, of_tenant(2, A));
+    tickets.sought(second, spec.pool(), BAND, now);
+    tickets.give_up(first, &spec, now + skew);
+
+    let waited = Duration::from_millis(300);
+    let at_turn = now + waited;
+    spec.pool().free.set(1);
+    tickets.reported(&spec, at_turn);
+    assert_eq!(stands(&tickets, second), Some(Wait::Now));
+    let passed = tickets.admit(
+        &Asked {
+            ticket: Some(second),
+            ..asked(BAND, second)
+        },
+        spec.pool(),
+        &spec,
+        at_turn,
+    );
+    assert!(matches!(passed, Admitted::Passed { .. }));
+
+    let carried = spec.pool().carried.borrow();
+    assert_eq!(carried.len(), 1, "listed ticket reports carried wait");
+    assert_eq!(
+        carried[0].waited, waited,
+        "preemption wait budget must count from original arrival, not raised ordering instant"
+    );
+    let ended = ended(spec.pool());
+    assert_eq!(
+        ended.last().map(|&(_, end, d)| (end, d)),
+        Some((TicketEnd::Turn, waited))
+    );
+}
+
+#[test]
+fn a_tenant_fair_filing_continuation_does_not_measure_a_lower_best_fit_band() {
+    const UPPER: i32 = -50;
+    const C: u64 = 0xC;
+    let spec = ordered(&[
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::BestFit),
+    ]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let term = 3 << LeaseId::MINTED_UNDER;
+    let first_id = (2 << LeaseId::MINTED_UNDER) | 1;
+    let mid_id = (2 << LeaseId::MINTED_UNDER) | 5;
+    let first = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            band: UPPER,
+            ticket: Some(first_id),
+            minted_under: term,
+            ..of_tenant(1, A)
+        },
+    );
+    let tail = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            band: UPPER,
+            minted_under: term,
+            ..of_tenant(2, B)
+        },
+    );
+    let unlined = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            band: UPPER,
+            ticket: Some(mid_id),
+            minted_under: term,
+            ..of_tenant(3, A)
+        },
+    );
+    let b1 = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            minted_under: term,
+            ..asked(BAND, 4)
+        },
+    );
+    let b2 = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            minted_under: term,
+            ..asked(BAND, 5)
+        },
+    );
+
+    spec.pool().free.set(10);
+    spec.pool().measures.set(0);
+    let arrival = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            band: UPPER,
+            minted_under: term,
+            ..of_tenant(6, C)
+        },
+    );
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(stands(&tickets, unlined), Some(Wait::Now));
+    assert_eq!(stands(&tickets, tail), Some(Wait::Now));
+    assert_eq!(stands(&tickets, arrival), Some(Wait::Now));
+    assert_eq!(
+        stands(&tickets, b1),
+        None,
+        "lower best-fit band deferred to wake"
+    );
+    assert_eq!(
+        stands(&tickets, b2),
+        None,
+        "lower best-fit band deferred to wake"
+    );
+    assert_eq!(
+        spec.pool().measures.get(),
+        0,
+        "unsized tenant-fair filing must not call measure on a lower best-fit band"
+    );
+    assert!(spec.pool().waits.get(), "lower band still awaits next wake");
+
+    tickets.reported(&spec, now);
+    assert_eq!(stands(&tickets, b1), Some(Wait::Now));
+    assert_eq!(stands(&tickets, b2), Some(Wait::Now));
+    assert!(spec.pool().measures.get() > 0, "wake runs best-fit pass");
+
+    // Also verify a lower unsized tenant-fair arrival does not measure a higher best-fit band.
+    let rev = ordered(&[
+        ((UPPER, UPPER), QueueOrder::BestFit),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ]);
+    let tickets = Tickets::default();
+    let _h1 = file_one(&tickets, &rev, now, asked(UPPER, 1));
+    let _h2 = file_one(&tickets, &rev, now, asked(UPPER, 2));
+    rev.pool().free.set(2);
+    rev.pool().measures.set(0);
+    let _low = file_one(&tickets, &rev, now, of_tenant(3, A));
+    assert_eq!(
+        rev.pool().measures.get(),
+        0,
+        "unsized lower arrival must not measure a higher best-fit band"
+    );
+}
+
+#[test]
+fn a_filing_pass_that_stops_on_an_unlined_head_gives_it_a_turn_by_arrival() {
+    const C: u64 = 0xC;
+    let term = 3 << LeaseId::MINTED_UNDER;
+    let first_id = (2 << LeaseId::MINTED_UNDER) | 1;
+    let mid_id = (2 << LeaseId::MINTED_UNDER) | 5;
+
+    // When an unlined ticket is already first, chosen books nothing and fits_behind does not resume.
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let _tail = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            minted_under: term,
+            ..of_tenant(1, B)
+        },
+    );
+    let unlined = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            ticket: Some(mid_id),
+            minted_under: term,
+            ..of_tenant(2, A)
+        },
+    );
+    spec.pool().free.set(1);
+    let arrival = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            minted_under: term,
+            ..of_tenant(3, C)
+        },
+    );
+    assert_eq!(stands(&tickets, unlined), None, "no pass booked a turn");
+    assert_eq!(stands(&tickets, arrival), None);
+
+    // When the filing's pass grants first and exposes unlined, fits_behind resumes in-band.
+    let (tickets, spec) = (Tickets::default(), fair());
+    let first = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            ticket: Some(first_id),
+            minted_under: term,
+            ..of_tenant(1, A)
+        },
+    );
+    let tail = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            minted_under: term,
+            ..of_tenant(2, B)
+        },
+    );
+    let unlined = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            ticket: Some(mid_id),
+            minted_under: term,
+            ..of_tenant(3, A)
+        },
+    );
+    spec.pool().free.set(2);
+    let arrival = file_one(
+        &tickets,
+        &spec,
+        now,
+        Asked {
+            minted_under: term,
+            ..of_tenant(4, C)
+        },
+    );
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "first lined");
+    assert_eq!(
+        stands(&tickets, unlined),
+        Some(Wait::Now),
+        "unlined ticket goes by arrival in the same filing"
+    );
+    assert_eq!(stands(&tickets, tail), None, "tail waits behind unlined");
+    assert_eq!(stands(&tickets, arrival), None, "arrival waits behind tail");
+}
+
+#[test]
+fn leader_change_recovery_indexes_lined_predecessors_without_scanning_unlined() {
+    let make_spec = || {
+        let own = BandTerms {
+            bands: (BAND, BAND),
+            queue_timeout_ms: 1_000,
+            starvation_threshold_ms: 0,
+            queue_size: 2_048,
+            queue_order: QueueOrder::TenantFair,
+            limit_percent: 100,
+        };
+        let pool = Pool {
+            entries: BandEntries::of([own]).over([BAND]),
+            largest: Cell::new(PART.tokens),
+            terms: Terms {
+                queue_size: 2_048,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        Spec::default().with(ADMISSION, MODEL, pool)
+    };
+    let (now, skew) = (Instant::now(), Duration::from_millis(2));
+    let term = 3 << LeaseId::MINTED_UNDER;
+
+    // Case 1: newer-term lined ticket behind 1024 older-term unlined tickets refiled in order.
+    let (tickets, spec) = (Tickets::default(), make_spec());
+    let _new_tail = file_one(
+        &tickets,
+        &spec,
+        now + skew,
+        Asked {
+            minted_under: term,
+            ..of_tenant(1, B)
+        },
+    );
+    let mut last_old = 0;
+    for seq in 1..=1_024u64 {
+        let old_id = (2 << LeaseId::MINTED_UNDER) | seq;
+        last_old = file_one(
+            &tickets,
+            &spec,
+            now,
+            Asked {
+                ticket: Some(old_id),
+                minted_under: term,
+                ..of_tenant(seq + 1, A)
+            },
+        );
+    }
+    {
+        let file = tickets.file.lock();
+        let order = &file.held[ADMISSION].orders[MODEL];
+        assert_eq!(order.len(), 1_025);
+        assert_eq!(order.tenants.as_deref().map(|r| r.len()), Some(1));
+        assert_eq!(order.lined_ahead(&(Reverse(BAND), last_old)), None);
+        let t = &file.tickets[&last_old];
+        assert_eq!((t.issued, t.ordered), (now, now));
+    }
+
+    // Case 2: one lined older-term ticket ahead of 1024 unlined older-term tickets.
+    let (tickets, spec) = (Tickets::default(), make_spec());
+    let first_id = (2 << LeaseId::MINTED_UNDER) | 1;
+    let first_lined = file_one(
+        &tickets,
+        &spec,
+        now + skew,
+        Asked {
+            ticket: Some(first_id),
+            minted_under: term,
+            ..of_tenant(1, A)
+        },
+    );
+    let _new_tail = file_one(
+        &tickets,
+        &spec,
+        now + skew,
+        Asked {
+            minted_under: term,
+            ..of_tenant(2, B)
+        },
+    );
+    for seq in 2..=1_025u64 {
+        let old_id = (2 << LeaseId::MINTED_UNDER) | seq;
+        last_old = file_one(
+            &tickets,
+            &spec,
+            now,
+            Asked {
+                ticket: Some(old_id),
+                minted_under: term,
+                ..of_tenant(seq + 2, A)
+            },
+        );
+    }
+    {
+        let file = tickets.file.lock();
+        let order = &file.held[ADMISSION].orders[MODEL];
+        assert_eq!(order.len(), 1_026);
+        assert_eq!(order.tenants.as_deref().map(|r| r.len()), Some(2));
+        assert_eq!(
+            order.lined_ahead(&(Reverse(BAND), last_old)),
+            Some(first_lined)
+        );
+        let t = &file.tickets[&last_old];
+        assert_eq!(t.issued, now);
+        assert_eq!(t.ordered, now + skew);
+    }
 }

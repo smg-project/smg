@@ -72,7 +72,7 @@ impl BestFit {
             let Some(ticket) = tickets.get(&id) else {
                 continue;
             };
-            if starved.at(ticket.issued) {
+            if starved.at(ticket.ordered) {
                 self.whole = true;
                 return;
             }

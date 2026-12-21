@@ -897,6 +897,7 @@ struct Ticket {
     gateway: GatewayId,
     stands: Stands,
     issued: Instant,
+    ordered: Instant,
     under: u64,
     filed_under: u64,
     /// One byte: a larger record grows every entry of the file's map.
@@ -1325,7 +1326,7 @@ impl File {
             });
         }
         if TURN && entries.every_turn() {
-            Self::turns_ahead(tickets, turned, (&mut *order, waiting), room, now);
+            Self::turns_ahead(tickets, turned, (&mut *order, waiting), room, now, None);
             room.waits(!order.is_empty());
             return true;
         }
@@ -1579,11 +1580,15 @@ impl File {
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
+        only: Option<i32>,
     ) {
         let entries = room.entries();
         let mut passed = None;
         let mut held_back = None;
         while let Some(&(Reverse(band), id)) = order.first() {
+            if only.is_some_and(|of| of != band) {
+                return;
+            }
             let by = entries.order_of(band).0;
             let every = BandTerms::every_turn(by);
             if every && passed != Some(band) && held_back != Some(id) && !put_back(id) {
@@ -1615,7 +1620,9 @@ impl File {
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
         }
-        if order.len() > 1 {
+        if order.len() > 1
+            && only.is_none_or(|of| order.first().is_some_and(|at| at.0 == Reverse(of)))
+        {
             Self::chosen(tickets, turned, (order, waiting), room, now);
         }
     }
@@ -1671,7 +1678,7 @@ impl File {
         let first_waited = |order: &Order, tickets: &FxHashMap<u64, Ticket>| {
             let first = order.first().filter(|at| at.0 == Reverse(band));
             let first = first.and_then(|at| tickets.get(&at.1));
-            first.is_some_and(|t| now.saturating_duration_since(t.issued) >= until)
+            first.is_some_and(|t| now.saturating_duration_since(t.ordered) >= until)
         };
         if (C::EVERY_TURN && first_waited(order, tickets))
             || C::held_back(order, tickets, band, None)
@@ -1719,12 +1726,10 @@ impl File {
             let held = self.held.get_mut(asked.admission);
             if let Some(order) = held.and_then(|held| held.orders.get_mut(asked.model)) {
                 let key = (Reverse(band), id);
-                let ahead = order
-                    .lined_ahead(&key)
-                    .and_then(|at| self.tickets.get(&at.1));
-                if let Some(later) = ahead.map(|t| t.issued).filter(|&at| at > now) {
+                let ahead = order.lined_ahead(&key).and_then(|id| self.tickets.get(&id));
+                if let Some(later) = ahead.map(|t| t.ordered).filter(|&at| at > now) {
                     if let Some(ticket) = self.tickets.get_mut(&id) {
-                        ticket.issued = later;
+                        ticket.ordered = later;
                     }
                 }
                 order.join_line(&key, asked.tenant, &mut self.spare_held.rings);
@@ -1754,13 +1759,24 @@ impl File {
         let Some(order) = held.orders.get_mut(asked.model) else {
             return;
         };
+        if order.first().is_none_or(|at| at.0 != Reverse(band)) {
+            return;
+        }
+        // Only this pass moves `held.waiting` under the file lock; stay inside `band`.
         let before = held.waiting;
         let waiting = (&mut *order, &mut held.waiting);
         if !Self::chosen(&mut self.tickets, &mut self.turned, waiting, room, now)
             && held.waiting != before
         {
             let waiting = (&mut *order, &mut held.waiting);
-            Self::turns_ahead(&mut self.tickets, &mut self.turned, waiting, room, now);
+            Self::turns_ahead(
+                &mut self.tickets,
+                &mut self.turned,
+                waiting,
+                room,
+                now,
+                Some(band),
+            );
         }
         let emptied = order.is_empty();
         room.waits(!emptied);
@@ -1770,7 +1786,7 @@ impl File {
     }
 
     /// Two requests read their clocks before taking the lock, so a later number may carry an
-    /// earlier instant; the new ticket's issue is raised to the one just ahead of it.
+    /// earlier instant; the new ticket's ordering instant is raised to the one just ahead of it.
     #[inline(never)]
     fn files_by_size(&mut self, (id, band): (u64, i32), asked: &Asked<'_>, now: Instant) {
         let held = self.held.get_mut(asked.admission);
@@ -1782,9 +1798,9 @@ impl File {
             order.sized(key, asked.part, &mut self.spare_held.by_size);
         }
         let ahead = order.ahead_of(&key).and_then(|at| self.tickets.get(&at.1));
-        if let Some(later) = ahead.map(|ticket| ticket.issued).filter(|&at| at > now) {
+        if let Some(later) = ahead.map(|ticket| ticket.ordered).filter(|&at| at > now) {
             if let Some(ticket) = self.tickets.get_mut(&id) {
-                ticket.issued = later;
+                ticket.ordered = later;
             }
         }
     }
@@ -1804,7 +1820,7 @@ impl File {
             let by_size = |band| {
                 entries.is_some_and(|entries| entries.order_of(band).0 == QueueOrder::SmallestFirst)
             };
-            let record = |id| tickets.get(&id).map(|ticket| (ticket.part, ticket.issued));
+            let record = |id| tickets.get(&id).map(|ticket| (ticket.part, ticket.ordered));
             order.sized_again(by_size, record);
         });
     }
@@ -2517,6 +2533,7 @@ impl Tickets {
                     gateway: asked.gateway,
                     stands: Stands::Waiting,
                     issued: now,
+                    ordered: now,
                     under,
                     filed_under,
                     counts: Counts::End,

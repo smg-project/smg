@@ -4,7 +4,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{btree_map, hash_map, BTreeMap, VecDeque},
+    collections::{btree_map, hash_map, BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
 };
 
@@ -98,6 +98,7 @@ pub(super) struct Rings {
     lines: BTreeMap<(i32, u64), Line>,
     places: FxHashMap<(i32, u64), u64>,
     tenants: FxHashMap<u64, u64>,
+    ids: BTreeSet<(i32, u64)>,
     joined: u64,
     oversized: bool,
 }
@@ -112,9 +113,11 @@ impl Rings {
         self.tenants.is_empty()
     }
 
-    pub(super) fn holds(&self, band: i32) -> bool {
-        let ring = (band, u64::MIN)..=(band, u64::MAX);
-        self.lines.range(ring).next().is_some()
+    pub(super) fn ahead_of(&self, band: i32, id: u64) -> Option<u64> {
+        self.ids
+            .range((band, u64::MIN)..(band, id))
+            .next_back()
+            .map(|&(_, ahead)| ahead)
     }
 
     #[inline(always)]
@@ -127,6 +130,7 @@ impl Rings {
             && self.tenants.is_empty()
             && self.lines.is_empty()
             && self.places.is_empty()
+            && self.ids.is_empty()
             && self.places.capacity() <= SPARE_RINGS_CAP
             && self.tenants.capacity() <= SPARE_RINGS_CAP;
         if ok {
@@ -140,6 +144,7 @@ impl Rings {
             return;
         };
         unfiled.insert(tenant);
+        self.ids.insert((band, id));
         let place = *self.places.entry((band, tenant)).or_insert_with(|| {
             self.joined += 1;
             self.joined
@@ -167,6 +172,7 @@ impl Rings {
     /// the ring ([`Self::back`]).
     pub(super) fn leave(&mut self, band: i32, id: u64) {
         if let Some(tenant) = self.tenants.remove(&id) {
+            self.ids.remove(&(band, id));
             self.take_out(band, tenant, |line| line.leave(id));
         }
     }
@@ -175,6 +181,7 @@ impl Rings {
         let mut leaving: FxHashMap<(i32, u64), Vec<u64>> = FxHashMap::default();
         for &(band, id) in gone {
             if let Some(tenant) = self.tenants.remove(&id) {
+                self.ids.remove(&(band, id));
                 leaving.entry((band, tenant)).or_default().push(id);
             }
         }
@@ -211,6 +218,8 @@ impl Rings {
             let Some(&stood) = self.places.get(&(from, tenant)) else {
                 continue;
             };
+            self.ids.remove(&(from, id));
+            self.ids.insert((to, id));
             leaving.entry((from, tenant)).or_default().push(id);
             let (place, ids) = joining.entry((to, tenant)).or_insert((stood, Vec::new()));
             *place = stood.min(*place);
