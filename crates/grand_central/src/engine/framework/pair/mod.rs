@@ -579,7 +579,11 @@ impl Engine {
                     if let Some((Count::WhollyOver(_), over)) = asked {
                         let veto = NotOverloaded.name();
                         scratch.shed_over = Some(over);
-                        *room = shed(reason_of(veto), veto, prefill_shed.trace).of_side(side);
+                        let mut trace = prefill_shed.trace;
+                        if over == ShedOver::Decodes {
+                            trace.profile = decode_index;
+                        }
+                        *room = shed(reason_of(veto), veto, trace).of_side(side);
                         return;
                     }
                     let named = if routable == 0 {
@@ -619,7 +623,11 @@ impl Engine {
                         return;
                     }
                     if let Some(stage) = named {
-                        *room = shed(reason, stage, prefill_shed.trace).of_side(side);
+                        let mut trace = prefill_shed.trace;
+                        if reason == ShedReason::Saturated && routable > 0 {
+                            trace.profile = decode_index;
+                        }
+                        *room = shed(reason, stage, trace).of_side(side);
                         return;
                     }
                     *room = prefill.of_side(side);

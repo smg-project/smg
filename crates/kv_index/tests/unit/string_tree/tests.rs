@@ -5276,6 +5276,11 @@ fn clone_subtree_bounds_retries_under_alternating_churn() {
                 drop(g_guard.take());
                 break;
             }
+            if i == 5 {
+                rounds += 1;
+                drop(g_guard.take());
+                break;
+            }
             drop(d_b.children.entry(g_ch));
             deep.insert_text(&abdsz_key, &t_name);
             let y_guard = d_y.last_tenant.write();
@@ -5475,6 +5480,12 @@ fn snapshot_revalidates_parent_after_evict_reinsert_race() {
             self.0.store(true, Ordering::Release);
         }
     }
+    struct ClearRevalidateSignal;
+    impl Drop for ClearRevalidateSignal {
+        fn drop(&mut self) {
+            CLONE_REVALIDATE_SIGNAL.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
 
     for _ in 0..10 {
         let tree = Tree::new();
@@ -5488,10 +5499,15 @@ fn snapshot_revalidates_parent_after_evict_reinsert_race() {
         let x = Arc::clone(b.children.get(&'x').unwrap().value());
 
         let done = AtomicBool::new(false);
+        let revalidating = Arc::new(AtomicBool::new(false));
+        let a_ptr = Arc::as_ptr(&a) as usize;
         let snap = thread::scope(|scope| {
             let a_last = a.last_tenant.write();
             let handle = scope.spawn(|| {
                 let _done = SetOnDrop(&done);
+                CLONE_REVALIDATE_SIGNAL
+                    .with(|slot| *slot.borrow_mut() = Some((a_ptr, Arc::clone(&revalidating))));
+                let _clear = ClearRevalidateSignal;
                 tree.snapshot()
             });
             while Arc::strong_count(&a) < 3 && !done.load(Ordering::Acquire) {
@@ -5519,12 +5535,14 @@ fn snapshot_revalidates_parent_after_evict_reinsert_race() {
                 thread::yield_now();
             }
             drop(x_last);
-            while Arc::strong_count(&x) > 2 && !done.load(Ordering::Acquire) {
+            while !revalidating.load(Ordering::Acquire)
+                && Arc::strong_count(&b) >= 3
+                && !done.load(Ordering::Acquire)
+            {
                 thread::yield_now();
             }
-            for _ in 0..64 {
-                thread::yield_now();
-            }
+            assert!(revalidating.load(Ordering::Acquire));
+            assert!(!done.load(Ordering::Acquire));
             tree.match_and_insert_with("ab", |_| Some("B"));
             drop(a_wg);
             handle.join().unwrap()
@@ -5638,4 +5656,140 @@ fn snapshot_revalidates_empty_first_capture_against_live_edge() {
         .children
         .is_empty());
     assert_eq!(restored2.tenant_char_size(&tenant("B")), 0);
+}
+
+#[test]
+fn snapshot_pins_replacement_edge_after_recapture_exhaustion() {
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    struct ClearRevalidateSignal;
+    impl Drop for ClearRevalidateSignal {
+        fn drop(&mut self) {
+            CLONE_REVALIDATE_SIGNAL.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let tree = Tree::new();
+    tree.insert_text("a", "A");
+    tree.insert_text("abcdefg", "T");
+    tree.insert_text("abcdefg", "X");
+    tree.evict_by_tenant(&tenant("T"), 6 + NODE_WEIGHT);
+    tree.evict_by_tenant(&tenant("X"), 6 + NODE_WEIGHT);
+
+    let a = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let g_leaf = Arc::clone(a.children.get(&'b').unwrap().value());
+    assert!(!a.tenant_last_access_time.contains_key("T"));
+    assert!(!a.tenant_last_access_time.contains_key("X"));
+    assert!(g_leaf.tenant_last_access_time.contains_key("T"));
+    assert!(g_leaf.tenant_last_access_time.contains_key("X"));
+
+    let done = AtomicBool::new(false);
+    let revalidating = Arc::new(AtomicBool::new(false));
+    let a_ptr = Arc::as_ptr(&a) as usize;
+    let snap = thread::scope(|scope| {
+        let mut g_last = Some(g_leaf.last_tenant.write());
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&done);
+            CLONE_REVALIDATE_SIGNAL
+                .with(|slot| *slot.borrow_mut() = Some((a_ptr, Arc::clone(&revalidating))));
+            let _clear = ClearRevalidateSignal;
+            tree.snapshot()
+        });
+
+        while Arc::strong_count(&g_leaf) < 3 && !done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        assert!(!done.load(Ordering::Acquire));
+        let mut a_wg = a.text.write_lock.try_lock();
+        assert!(a_wg.is_some());
+        drop(g_last.take());
+
+        let mut cur_edge: Option<NodeRef> = None;
+        for (i, split_key) in ["abcdef", "abcde", "abcd", "abc", "ab"].iter().enumerate() {
+            let watching = cur_edge.as_ref().unwrap_or(&g_leaf);
+            while !revalidating.load(Ordering::Acquire)
+                && Arc::strong_count(watching) >= 3
+                && !done.load(Ordering::Acquire)
+            {
+                thread::yield_now();
+            }
+            assert!(revalidating.load(Ordering::Acquire));
+            assert!(!done.load(Ordering::Acquire));
+            revalidating.store(false, Ordering::Release);
+
+            tree.insert_text(split_key, "A");
+            let next_edge = Arc::clone(a.children.get(&'b').unwrap().value());
+            assert_ne!(Arc::as_ptr(&next_edge), Arc::as_ptr(watching));
+            cur_edge = Some(next_edge);
+            let next_ref = cur_edge.as_ref().unwrap();
+            g_last = Some(g_leaf.last_tenant.write());
+            drop(a_wg.take());
+
+            while Arc::strong_count(next_ref) < 3 && !done.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            assert!(!done.load(Ordering::Acquire));
+
+            if i < 4 {
+                for _ in 0..10_000 {
+                    a_wg = a.text.write_lock.try_lock();
+                    if a_wg.is_some() || done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                assert!(a_wg.is_some(), "unexpectedly pinned on recapture {i}");
+                drop(g_last.take());
+            } else {
+                while Arc::strong_count(&g_leaf) < 3 && !done.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                assert!(!done.load(Ordering::Acquire));
+                // Pinned final capture holds `a`'s guards; confirm `X` is pruned when evicted
+                // during that capture while live `T` is preserved.
+                assert!(a.text.write_lock.try_lock().is_none());
+                tree.evict_by_tenant(&tenant("X"), 0);
+                assert!(!next_ref.tenant_last_access_time.contains_key("X"));
+                assert!(next_ref.tenant_last_access_time.contains_key("T"));
+                drop(g_last.take());
+            }
+        }
+
+        handle.join().unwrap()
+    });
+
+    assert!(revalidating.load(Ordering::Acquire));
+    let restored = Tree::from_snapshot(&snap);
+    let rb = Arc::clone(
+        restored
+            .root
+            .children
+            .get(&'a')
+            .unwrap()
+            .children
+            .get(&'b')
+            .unwrap()
+            .value(),
+    );
+    assert_eq!(rb.text.as_str(), "b");
+    assert!(rb.tenant_last_access_time.contains_key("T"));
+    assert!(!rb.tenant_last_access_time.contains_key("X"));
+    assert_eq!(restored.prefix_match_tenant("abcdef", "A"), "abcdef");
+    assert_eq!(restored.tenant_char_size(&tenant("T")), 6 + 6 * NODE_WEIGHT);
+    assert_eq!(restored.tenant_char_size(&tenant("X")), 0);
+    let hit = restored.match_prefix_with_counts("abcdefg");
+    assert_eq!(hit.matched_char_count, 7);
+    assert_eq!(hit.tenant.as_ref(), "T");
+    assert_eq!(
+        restored.get_tenant_char_count(),
+        restored
+            .get_used_size_per_tenant()
+            .into_iter()
+            .filter(|(_, s)| *s > 0)
+            .collect()
+    );
 }
