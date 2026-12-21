@@ -1087,16 +1087,6 @@ impl PoolRecords {
         cut.map_or(&[], |cut| &cut.places)
     }
 
-    pub(crate) fn cut_for(&self, mask: u64) -> (Option<&[u32]>, u64) {
-        if mask == 0 {
-            return (None, self.whole_key);
-        }
-        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
-        cut.map_or((Some(&[]), RoundRobin::KEY_OF_NONE), |cut| {
-            (Some(&cut.places), cut.key)
-        })
-    }
-
     pub(crate) fn cut_at(&self, at: u8) -> Option<(&[u32], u64)> {
         let cut = self.carrying.get(usize::from(at))?;
         Some((&cut.places, cut.key))

@@ -410,34 +410,37 @@ fn a_pair_of_a_binding_that_names_no_admission_goes_by_its_own_labels() {
 }
 
 #[test]
-fn repeated_fresh_cells_over_shared_pool_arc_deduplicate_standing_lists() {
+fn stating_colliding_worker_id_mappings_keep_distinct_admission_accounting() {
+    use crate::engine::{in_process::made::Made, FixedFacts, WorkerId};
+
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
-    for labelled in [false, true] {
-        let base = admitting(stock("round_robin"), 1, load_limits.clone());
-        let doc = if labelled { gold(base) } else { base };
-        let engine = holding(&doc);
-        let list = tiers(&[true, false, true, false]);
-        let admitted = engine
-            .standing_spec()
-            .engine()
-            .admitted()
-            .expect("admission enabled");
-
-        for _ in 0..5 {
-            let fresh_cell = PublishedList::new(Arc::clone(&list));
-            let request = request(-100, 0, WorkerLists::Single(fresh_cell.lent()));
-            let _placement = engine.place(&request).expect("a placement");
-        }
-        assert_eq!(
-            admitted.standing_lists(0),
-            1,
-            "fresh cells over a shared pool Arc must deduplicate in O(1) (labelled={labelled})"
-        );
-        let expected_workers = if labelled { 2 } else { 4 };
-        assert_eq!(
-            load_limits_of(engine),
-            [(0.0, f64::from(expected_workers) * 2.0, expected_workers)]
-        );
-    }
+    let engine = holding(&admitting(stock("round_robin"), 1, load_limits));
+    let list = tiers(&[true, true]);
+    let half = 1u64 << 63;
+    let stating = |ids: [u64; 2]| {
+        let facts: Box<[FixedFacts]> = ids
+            .into_iter()
+            .map(|id| FixedFacts {
+                id: Some(WorkerId(id)),
+                ..FixedFacts::default()
+            })
+            .collect();
+        PublishedList::stating(Arc::clone(&list), facts)
+    };
+    let first = stating([1, 2]);
+    let second = stating([half + 1, half + 2]);
+    let req1 = request(-100, 0, WorkerLists::Single(first.lent()));
+    let req2 = request(-100, 0, WorkerLists::Single(second.lent()));
+    assert!(engine
+        .decide_at(&Made::new(engine, &req1, &[]), Instant::now)
+        .is_ok());
+    assert!(engine
+        .decide_at(&Made::new(engine, &req2, &[]), Instant::now)
+        .is_ok());
+    assert_eq!(
+        load_limits_of(engine),
+        [(0.0, 8.0, 4)],
+        "distinct stated worker ID mappings over one pool Arc must both stay counted"
+    );
 }

@@ -68,6 +68,7 @@ const KEPT_SPELLINGS: usize = 4;
 #[repr(align(128))]
 pub struct ModelWorkerSnapshot {
     routing: Arc<RoutingSnapshot>,
+    shared_routing: bool,
     lent: [OnceLock<PublishedList>; RoutingPool::COUNT],
     pd_pairs: [[OnceLock<Arc<PdPairIndex>>; PdPairingMode::COUNT]; PdWire::COUNT],
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
@@ -89,6 +90,7 @@ impl ModelWorkerSnapshot {
     fn from_routing(routing: Arc<RoutingSnapshot>) -> Self {
         Self {
             routing,
+            shared_routing: false,
             lent: std::array::from_fn(|_| OnceLock::new()),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
@@ -239,7 +241,14 @@ impl ModelWorkerSnapshot {
 
     pub(crate) fn pd_pairs(&self, wire: PdWire, mode: PdPairingMode) -> Arc<PdPairIndex> {
         self.pd_pairs[wire.index()][mode.index()]
-            .get_or_init(|| Arc::new(PdPairIndex::of(Arc::clone(&self.routing), wire, mode)))
+            .get_or_init(|| {
+                let index = PdPairIndex::of(Arc::clone(&self.routing), wire, mode);
+                Arc::new(if self.shared_routing {
+                    index.with_own_lists()
+                } else {
+                    index
+                })
+            })
             .clone()
     }
 
@@ -254,7 +263,12 @@ impl ModelWorkerSnapshot {
     pub(crate) fn lent(&self, pool: RoutingPool) -> LentList<'_> {
         self.lent[pool.index()]
             .get_or_init(|| {
-                let workers = Arc::clone(self.pool(pool));
+                let workers = self.pool(pool);
+                let workers = if self.shared_routing {
+                    Arc::from(&**workers)
+                } else {
+                    Arc::clone(workers)
+                };
                 let facts = stated_facts(&workers);
                 let summary = self.routing.pool_summary(pool).cloned();
                 PublishedList::stating_with_summary(workers, facts, summary)
@@ -299,12 +313,15 @@ impl Generation for ModelWorkerSnapshot {
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<Arc<Self>> {
         let mut fleet = Self::from_routing(Arc::clone(&sole.routing));
+        fleet.shared_routing = true;
         fleet.served_models = Some(Arc::new(ServedModels::of(sole.members(), &aliases())));
         Some(Arc::new(fleet))
     }
 
     fn again(&self) -> Self {
-        Self::from_routing(Arc::clone(&self.routing))
+        let mut next = Self::from_routing(Arc::clone(&self.routing));
+        next.shared_routing = self.shared_routing;
+        next
     }
 
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {

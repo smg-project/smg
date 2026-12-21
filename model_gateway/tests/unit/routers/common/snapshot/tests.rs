@@ -1336,3 +1336,179 @@ fn single_model_fleet_shares_routing_summaries_with_distinct_cells_and_served_mo
     registry.remove(&id2).expect("remove w2");
     assert_eq!(rt1.live_routing_summary_count(), 1);
 }
+
+#[test]
+fn single_model_fleet_churn_keeps_independent_admission_list_lifetimes() {
+    use std::sync::Weak;
+
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, PairLists, PlaceRequest, WorkerLists},
+        stages::StageRegistry,
+    };
+
+    let single_spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "tenants":{"*":{"max_priority":100}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"batch":{
+                "load_limits":{"single":[{"limit":2,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+                    "queues":[{"priority":0,"size":1,"timeout_ms":100}]}}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
+    )
+    .expect("single wildcard spec");
+    let pair_spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "tenants":{"*":{"max_priority":100}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"batch":{
+                "load_limits":{"prefill":[{"limit":2,"metrics":[{"name":"sent.requests"}]}],
+                               "decode":[{"limit":2,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+                    "queues":[{"priority":0,"size":1,"timeout_ms":100}]}}},
+            "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
+                         "profile":{"prefill":"p","decode":"p"},"admission":"batch"}]}"#,
+    )
+    .expect("pair wildcard spec");
+
+    let catalog = StageRegistry::builtin().holding_requests();
+    let single_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate_in(&single_spec, &catalog, &[]).expect("validates single"),
+    )));
+    let pair_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate_in(&pair_spec, &catalog, &[]).expect("validates pair"),
+    )));
+
+    let registry = WorkerRegistry::new();
+    let http_w: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://sm-life-http:8000")
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(no_health_check())
+            .build(),
+    );
+    http_w.set_status(WorkerStatus::Ready);
+    let prefill_w = ready_grpc_worker("grpc://sm-life-p:8000", "m", WorkerType::Prefill);
+    let decode_w = ready_grpc_worker("grpc://sm-life-d:8000", "m", WorkerType::Decode);
+    for w in [&http_w, &prefill_w, &decode_w] {
+        registry.register(Arc::clone(w)).expect("register m");
+    }
+    let http_rt = http_w.runtime_state().expect("http rt");
+    let prefill_rt = prefill_w.runtime_state().expect("prefill rt");
+    let decode_rt = decode_w.runtime_state().expect("decode rt");
+    let model = registry.model_routing_snapshot("m").expect("model m");
+    let model_http_weak_before = Arc::weak_count(model.pool(RoutingPool::HttpRegular));
+    let model_prefill_weak_before = Arc::weak_count(model.pool(RoutingPool::GrpcPrefill));
+    let model_decode_weak_before = Arc::weak_count(model.pool(RoutingPool::GrpcDecode));
+
+    let mut prior_single = None;
+    let mut prior_prefill = None;
+    let mut prior_decode = None;
+    for round in 0..5 {
+        let other = ready_grpc_worker(
+            &format!("grpc://sm-life-other-{round}:8000"),
+            "other",
+            WorkerType::Regular,
+        );
+        let other_id = registry.register(other).expect("register other");
+        registry.remove(&other_id).expect("remove other");
+
+        if let Some(prev) = prior_single.take() {
+            assert_eq!(
+                Weak::strong_count(&prev),
+                0,
+                "replaced single-model fleet lent list must drop"
+            );
+        }
+        if let Some(prev) = prior_prefill.take() {
+            assert_eq!(
+                Weak::strong_count(&prev),
+                0,
+                "replaced single-model fleet prefill list must drop"
+            );
+        }
+        if let Some(prev) = prior_decode.take() {
+            assert_eq!(
+                Weak::strong_count(&prev),
+                0,
+                "replaced single-model fleet decode list must drop"
+            );
+        }
+
+        let fleet = registry.global_generation();
+        assert_eq!(http_rt.live_routing_summary_count(), 1);
+        assert_eq!(prefill_rt.live_routing_summary_count(), 1);
+        assert_eq!(decode_rt.live_routing_summary_count(), 1);
+
+        let fleet_http = fleet.lent(RoutingPool::HttpRegular);
+        assert!(Arc::ptr_eq(
+            fleet_http.summary().expect("fleet http summary"),
+            model
+                .routing()
+                .pool_summary(RoutingPool::HttpRegular)
+                .expect("model http summary"),
+        ));
+        let single_req = PlaceRequest::of(UNKNOWN_MODEL_ID, WorkerLists::Single(fleet_http));
+        assert!(single_engine.place(&single_req).is_ok());
+        prior_single = Some(Arc::downgrade(fleet_http.workers));
+
+        let pairs = fleet.pd_pairs(PdWire::Grpc, PdPairingMode::Off);
+        let ([prefill_lent, decode_lent], classes) = pairs.lent();
+        assert!(Arc::ptr_eq(
+            prefill_lent.summary().expect("fleet prefill summary"),
+            model
+                .routing()
+                .pool_summary(RoutingPool::GrpcPrefill)
+                .expect("model prefill summary"),
+        ));
+        assert!(Arc::ptr_eq(
+            decode_lent.summary().expect("fleet decode summary"),
+            model
+                .routing()
+                .pool_summary(RoutingPool::GrpcDecode)
+                .expect("model decode summary"),
+        ));
+        let pair_req = PlaceRequest::of(
+            UNKNOWN_MODEL_ID,
+            WorkerLists::Pair(PairLists::of(
+                prefill_lent,
+                decode_lent,
+                classes,
+                &OpenPairAdmission,
+            )),
+        );
+        assert!(pair_engine.place(&pair_req).is_ok());
+        prior_prefill = Some(Arc::downgrade(prefill_lent.workers));
+        prior_decode = Some(Arc::downgrade(decode_lent.workers));
+    }
+
+    assert_eq!(
+        Arc::weak_count(model.pool(RoutingPool::HttpRegular)),
+        model_http_weak_before,
+        "fleet admission staffing must not retain Weak refs on the model pool Arc"
+    );
+    assert_eq!(
+        Arc::weak_count(model.pool(RoutingPool::GrpcPrefill)),
+        model_prefill_weak_before,
+        "fleet PD prefill staffing must not retain Weak refs on the model pool Arc"
+    );
+    assert_eq!(
+        Arc::weak_count(model.pool(RoutingPool::GrpcDecode)),
+        model_decode_weak_before,
+        "fleet PD decode staffing must not retain Weak refs on the model pool Arc"
+    );
+
+    registry.publish_again();
+    let again = registry.global_generation();
+    assert!(!Arc::ptr_eq(
+        again.lent(RoutingPool::HttpRegular).workers,
+        model.pool(RoutingPool::HttpRegular),
+    ));
+    let again_pairs = again.pd_pairs(PdWire::Grpc, PdPairingMode::Off);
+    assert!(!Arc::ptr_eq(
+        again_pairs.lent().0[0].workers,
+        model.pool(RoutingPool::GrpcPrefill),
+    ));
+}

@@ -177,10 +177,9 @@ impl PoolMembers {
             return (None, false);
         };
         let records = self.records(spec, &own.clock);
-        let (cut, cut_key) = records.cut_for(labels);
-        let list = (&self.workers, records.ids(), cut);
-        let at = (pool, (labels, cut_key));
-        let woke = admitted.staffed_into(&load_limits, at, list, loads, (&own.clock, now), drops);
+        let cut = records.carrying(labels);
+        let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
+        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
         (Some((load_limits, every)), woke)
     }
 

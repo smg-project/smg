@@ -336,7 +336,7 @@ impl<G: Generation> Drop for MembershipBatch<'_, G> {
     fn drop(&mut self) {
         let mut update = self.0.global_routing_update.lock();
         update.batch = None;
-        if update.changed {
+        if update.changed && !std::thread::panicking() {
             self.0.publish_global(update);
         }
     }

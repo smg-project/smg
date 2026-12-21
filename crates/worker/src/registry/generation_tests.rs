@@ -2257,6 +2257,7 @@ fn multi_card_join_prevents_single_model_fleet_sharing() {
 
 thread_local! {
     static FAULTY_ROUTING_PANIC_ONCE: Cell<bool> = const { Cell::new(false) };
+    static FAULTY_ROUTING_BUILT_WHILE_PANICKING: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Debug)]
@@ -2264,6 +2265,9 @@ struct FaultyRouting(RoutingSnapshot);
 
 impl Generation for FaultyRouting {
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+        if std::thread::panicking() {
+            FAULTY_ROUTING_BUILT_WHILE_PANICKING.set(true);
+        }
         assert!(
             !FAULTY_ROUTING_PANIC_ONCE.replace(false),
             "injected generation build failure"
@@ -2429,9 +2433,13 @@ fn batched_empty_and_refill_reconciles_skewed_registry() {
 
     assert!(registry.refresh_models(&w2, vec![ModelCard::new("m"), ModelCard::new("extra")]));
     FAULTY_ROUTING_PANIC_ONCE.set(true);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         registry.refresh_models(&w2, vec![ModelCard::new("m")])
     }));
+    assert!(
+        res.is_err(),
+        "injected panic must unwind second refresh_models"
+    );
 
     let (reached, at_pause) = mpsc::channel();
     let (resume, paused) = mpsc::channel();
@@ -2465,6 +2473,8 @@ fn batched_empty_and_refill_reconciles_skewed_registry() {
         assert!(refresh.join().expect("refresh join"));
         id3
     });
+    let w3_next = ready_worker("http://batch-skew-3:8000", "m");
+    assert!(registry.replace(&id3, Arc::clone(&w3_next)));
     assert!(
         !Arc::ptr_eq(
             &registry
@@ -2486,5 +2496,40 @@ fn batched_empty_and_refill_reconciles_skewed_registry() {
             &registry.global_generation()
         ),
         "batched empty-and-refill with no refresh in flight must resume sharing"
+    );
+}
+
+#[test]
+fn batch_membership_defers_publish_while_unwinding_and_recovers() {
+    let registry = WorkerRegistry::<FaultyRouting>::new();
+    let w1 = ready_worker("http://batch-unwind-1:8000", "m");
+    FAULTY_ROUTING_BUILT_WHILE_PANICKING.set(false);
+    FAULTY_ROUTING_PANIC_ONCE.set(true);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.batch_membership(2, || {
+            let _ = registry.register(Arc::clone(&w1));
+        });
+    }));
+    assert!(res.is_err(), "injected panic must unwind batch_membership");
+    assert!(
+        !FAULTY_ROUTING_BUILT_WHILE_PANICKING.get(),
+        "MembershipBatch::drop must not publish generations while unwinding"
+    );
+    assert!(
+        registry.global_generation().members().is_empty(),
+        "fleet publication must be deferred during unwind"
+    );
+
+    registry.publish_again();
+    let recovered = registry.global_generation();
+    assert_eq!(recovered.members().len(), 1);
+    assert!(recovered.members().iter().any(|w| Arc::ptr_eq(w, &w1)));
+
+    let w2 = ready_worker("http://batch-unwind-2:8000", "m");
+    registry.register(Arc::clone(&w2)).expect("register w2");
+    assert_eq!(
+        registry.global_generation().members().len(),
+        2,
+        "clearing the batch marker on unwind must allow later unbatched publishes"
     );
 }

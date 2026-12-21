@@ -67,47 +67,20 @@ impl Admitted {
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        (workers, ids, cut): (&super::Workers, &[WorkerId], Option<&[u32]>),
+        listed: (&super::Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
-        use std::hash::{Hash, Hasher};
-
         let mut deferred = super::DeferredDrops::default();
-        let cut_tag = cut.map_or(0, |places| {
-            let mut hasher = rustc_hash::FxHasher::default();
-            places.hash(&mut hasher);
-            hasher.finish().max(1)
-        });
-        let mut key_hasher = rustc_hash::FxHasher::default();
-        for (place, (worker, id)) in workers.iter().zip(ids).enumerate() {
-            if cut.is_none_or(|places| places.binary_search(&(place as u32)).is_ok()) {
-                (
-                    place as u32,
-                    *id,
-                    super::stated_rank(&worker.metadata().spec),
-                )
-                    .hash(&mut key_hasher);
-            }
-        }
         self.staffed_into(
             load_limits,
-            (pool, (cut_tag, key_hasher.finish())),
-            (workers, ids, cut),
+            pool,
+            listed,
             loads,
             (clock, now),
             &mut deferred,
         )
-    }
-
-    pub(crate) fn standing_lists(&self, pool: usize) -> usize {
-        self.kept
-            .lock()
-            .known
-            .iter()
-            .map(|known| known.lists[pool].len())
-            .sum()
     }
 
     pub(crate) fn untold_counts(&self) -> usize {
@@ -3196,89 +3169,63 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
 }
 
 #[test]
-fn repeated_staffing_of_same_list_and_keys_deduplicates_standing_lists() {
-    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)], 2);
+fn sweep_restores_current_ready_worker_in_insertion_order() {
+    let clock = DecisionClock::new();
     let now = Instant::now();
-    let list_len = |pool: usize| room.admitted.kept.lock().known[0].lists[pool].len();
+    for trial in 0..32u64 {
+        let mut admitted = Admitted::new(1);
+        admitted.admit(
+            "batch",
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [0],
+        );
+        let load_limits = admitted.load_limits(0, MODEL).expect("admission on");
+        let url = format!("http://restore-order-{trial}:8000");
+        let id = [WorkerId(trial + 1)];
+        let current = ready_worker(&url, MODEL);
+        let delayed_a = ready_worker(&url, MODEL);
+        delayed_a.set_status(WorkerStatus::NotReady);
+        let delayed_b = ready_worker(&url, MODEL);
+        delayed_b.set_status(WorkerStatus::NotReady);
 
-    for _ in 0..5 {
-        room.admitted.staffed(
-            &room.load_limits,
+        let current_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&current)]);
+        let delayed_list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&delayed_a)]);
+        let delayed_list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&delayed_b)]);
+
+        admitted.staffed(
+            &load_limits,
             0,
-            (&room.workers, &room.ids, None),
+            (&current_list, &id, None),
             None,
-            &room.clock,
+            &clock,
             now,
         );
-    }
-    assert_eq!(
-        list_len(0),
-        1,
-        "repeated staffing of a shared live pool Arc must not accumulate duplicate lists"
-    );
-
-    for _ in 0..3 {
-        room.admitted.staffed(
-            &room.load_limits,
+        admitted.staffed(
+            &load_limits,
             0,
-            (&room.workers, &room.ids, Some(&[0])),
+            (&delayed_list_a, &id, None),
             None,
-            &room.clock,
+            &clock,
             now,
         );
-    }
-    assert_eq!(
-        list_len(0),
-        2,
-        "distinct cuts on the same list stay distinct without duplicating"
-    );
-
-    for _ in 0..3 {
-        room.admitted.staffed(
-            &room.load_limits,
+        admitted.staffed(
+            &load_limits,
             0,
-            (&room.workers, &room.ids, Some(&[])),
+            (&delayed_list_b, &id, None),
             None,
-            &room.clock,
+            &clock,
             now,
         );
-    }
-    assert_eq!(
-        list_len(0),
-        3,
-        "repeated empty cuts over a pool Arc must collapse into one entry"
-    );
+        drop(delayed_list_b);
+        admitted.swept(&clock, now);
 
-    let other_ids = [WorkerId(9901), WorkerId(9902)];
-    for _ in 0..3 {
-        room.admitted.staffed(
-            &room.load_limits,
-            0,
-            (&room.workers, &other_ids, None),
-            None,
-            &room.clock,
-            now,
+        let held = &admitted.kept.lock().workers[&(id[0], 0)];
+        assert!(
+            held.holds(&current),
+            "trial {trial}: sweep must restore the earlier-staffed current ready worker, not a retired not-ready list"
         );
+        drop((current_list, delayed_list_a));
     }
-    assert_eq!(
-        list_len(0),
-        4,
-        "distinct worker IDs over the same pool Arc stay distinct without duplicating"
-    );
-
-    for _ in 0..3 {
-        room.admitted.staffed(
-            &room.load_limits,
-            1,
-            (&room.workers, &room.ids, Some(&[])),
-            None,
-            &room.clock,
-            now,
-        );
-    }
-    assert_eq!(
-        list_len(1),
-        1,
-        "empty cuts on an unlisted pool still record one entry"
-    );
 }
