@@ -2028,14 +2028,15 @@ fn deepseek_v32_and_v41_agree_on_flagged_controls_and_normalizer_guards() {
             deepseek_v32::ThinkingMode::Chat,
             &deepseek_v32::EncodeParams::default(),
         )
-        .unwrap();
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
         if let Some(px) = prefix {
             ref_marked.buf().push_str(px);
         }
+        let ref_segs = marks::segments(&ref_marked).unwrap_or_else(|e| panic!("{name}: {e}"));
         let want_v32 = v32_flagged
             .core
-            .encode_segments(&marks::segments(&ref_marked).unwrap())
-            .unwrap();
+            .encode_segments(&ref_segs)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(v32_ids, want_v32, "{name}: v32 token IDs mismatch");
 
         // Positional checks: whitespace preserved and normalized look-alike stays plain text.
@@ -2043,7 +2044,7 @@ fn deepseek_v32_and_v41_agree_on_flagged_controls_and_normalizer_guards() {
             .core
             .plain_tokenizer(false)
             .encode(content, false)
-            .unwrap()
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
             .get_ids()
             .to_vec();
         let bos_id = id(&v32_flagged, "<｜begin▁of▁sentence｜>");
@@ -2074,7 +2075,7 @@ fn deepseek_v32_and_v41_agree_on_flagged_controls_and_normalizer_guards() {
                 .core
                 .plain_tokenizer(false)
                 .encode(px, false)
-                .unwrap()
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
                 .get_ids()
                 .to_vec();
             assert_eq!(
