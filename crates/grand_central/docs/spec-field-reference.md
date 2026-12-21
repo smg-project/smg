@@ -239,11 +239,15 @@ Two names in `metrics` are a load limit's own.
 A load limit of the `prefill` or `decode` role takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
 Every other load limit refuses it.
 
-`sent.in_flight` works for the `single` role under a host that says `counting_worker_load`.
+`sent.in_flight` works for the `single` and `prefill` roles under a host that says `counting_worker_load`.
 Every other load limit refuses it.
+On `prefill`, `sent.in_flight` is refused beside `order: first-fit` or `order: best-fit`.
 It counts every load guard this host holds on the worker, across routes, models, bindings and classic placements, rather than only this admission's requests.
-A load report does not clear it, and normal completions free room at the next restate.
+
+A request counts from its pick until its load guard drops: for a pair, the guard of its prefill.
+No load report clears it, and the guard's drop frees its place at once.
 A batch of N sub-requests is admitted as one request and can push the count up to N-1 past the limit.
+Requests that arrive at the same instant are each checked before any of them is placed, so together they can pass the limit.
 
 ### `admissions.<name>.scheduler`
 
