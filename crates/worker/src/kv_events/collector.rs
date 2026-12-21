@@ -3893,25 +3893,30 @@ mod tests {
     struct NotifySink {
         entered: tokio::sync::Notify,
         release: parking_lot::Mutex<Option<sync_mpsc::Receiver<()>>>,
+        urls: parking_lot::Mutex<Vec<String>>,
+        removed_urls: parking_lot::Mutex<Vec<String>>,
     }
 
     impl KvEventSink for NotifySink {
         type Batch = KvEventBatch;
-        type Id = ();
+        type Id = usize;
 
-        fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+        fn admit(&self, _: usize, _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
             BatchOutcome::Skipped
         }
 
-        fn reconnected(&self, (): ()) {}
+        fn reconnected(&self, _: usize) {}
 
-        fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+        fn resync(&self, _: usize, _: Option<u16>, _: ResyncReason) {}
 
-        fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+        fn cursor(&self, _: usize, _: u16) -> Option<KvCursor> {
             None
         }
 
-        fn removed(&self, (): ()) {
+        fn removed(&self, id: usize) {
+            if let Some(url) = self.urls.lock().get(id).cloned() {
+                self.removed_urls.lock().push(url);
+            }
             self.entered.notify_one();
             if let Some(rx) = self.release.lock().take() {
                 let _ = rx.recv();
@@ -3935,6 +3940,8 @@ mod tests {
             let sink = Arc::new(NotifySink {
                 entered: tokio::sync::Notify::new(),
                 release: parking_lot::Mutex::new(None),
+                urls: parking_lot::Mutex::new(Vec::new()),
+                removed_urls: parking_lot::Mutex::new(Vec::new()),
             });
             let host = Arc::new(Self {
                 sink: Arc::clone(&sink),
@@ -3950,9 +3957,20 @@ mod tests {
 
         fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
 
-        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<NotifySink>> {
+        fn open(
+            &self,
+            (): (),
+            worker: &Arc<dyn Worker>,
+            _: &str,
+        ) -> Option<KvEventFeed<NotifySink>> {
+            let id = {
+                let mut urls = self.sink.urls.lock();
+                let id = urls.len();
+                urls.push(worker.url().to_string());
+                id
+            };
             self.opened.notify_waiters();
-            Some((Arc::clone(&self.sink), ()))
+            Some((Arc::clone(&self.sink), id))
         }
     }
 
@@ -6106,5 +6124,135 @@ mod tests {
             None,
             "registered worker must not remain Wedged after stop() followed by cancelled kind switch"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_duplicate_reconcile_behind_stop_preserves_still_running_streams_wedged_veto()
+    {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Instant,
+        };
+
+        use crate::{
+            common_proto::EngineLoad, load::monitor::WorkerMonitor, runtime::StallReason,
+            test_support::LoadReaders, worker::WorkerStatus,
+        };
+
+        let (sink, host) = NotifyHost::pair();
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let worker_a = unconnected_grpc_worker_at("grpc://127.0.0.1:64");
+        let worker_b = unconnected_grpc_worker_at("grpc://127.0.0.1:65");
+        for worker in [&worker_a, &worker_b] {
+            worker.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(worker)).expect("register");
+            let opened = host.opened.notified();
+            tokio::pin!(opened);
+            opened.as_mut().enable();
+            collector
+                .reconcile_worker(worker, |_| Some(SubscriptionKind::Events))
+                .await;
+            opened.await;
+        }
+
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        *sink.release.lock() = Some(release_rx);
+
+        let lock_guard = collector.worker_handles.lock().await;
+        let mut stop = Box::pin(collector.stop());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "stop() must queue on the held slot lock"
+        );
+        let want_events = |_: &Arc<dyn Worker>| Some(SubscriptionKind::Events);
+        let mut dup_a = Box::pin(collector.reconcile_worker(&worker_a, want_events));
+        let mut dup_b = Box::pin(collector.reconcile_worker(&worker_b, want_events));
+        assert!(
+            dup_a.as_mut().poll(&mut cx).is_pending(),
+            "duplicate reconcile for A must queue behind stop()"
+        );
+        assert!(
+            dup_b.as_mut().poll(&mut cx).is_pending(),
+            "duplicate reconcile for B must queue behind stop()"
+        );
+        drop(lock_guard);
+
+        let entered = sink.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            () = &mut stop => {
+                panic!("stop() must block while the first subscription's teardown is held");
+            }
+        }
+
+        let removed = sink.removed_urls.lock().clone();
+        assert_eq!(
+            removed.len(),
+            1,
+            "stop() drains subscriptions sequentially; only one subscription may be tearing down"
+        );
+        let (still_running, dup_still_running, dup_stopping) = if removed[0] == worker_a.url() {
+            (&worker_b, dup_b, dup_a)
+        } else {
+            assert_eq!(removed[0], worker_b.url());
+            (&worker_a, dup_a, dup_b)
+        };
+
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(still_running, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt = still_running.runtime_state().expect("runtime");
+        assert!(rt.engine_stalled());
+        assert_eq!(still_running.stall_reason(), Some(StallReason::Wedged));
+
+        let mut deferred = collector.deferred_retires.subscribe();
+        drop(dup_stopping);
+        drop(dup_still_running);
+        tokio::time::timeout(Duration::from_secs(5), deferred.changed())
+            .await
+            .expect("deferred cleanup finished")
+            .expect("deferred channel open");
+        assert_eq!(
+            sink.removed_urls.lock().len(),
+            1,
+            "second subscription must still be running when the duplicate reconcile drops"
+        );
+        assert!(
+            rt.engine_stalled(),
+            "cancelled duplicate reconcile behind stop() must not clear a still-running stream's engine_stalled"
+        );
+        assert_eq!(
+            still_running.stall_reason(),
+            Some(StallReason::Wedged),
+            "cancelled duplicate reconcile behind stop() must not clear a still-running stream's Wedged veto"
+        );
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("stop() must finish once first subscription teardown unblocks");
+        assert_eq!(sink.removed_urls.lock().len(), 2);
     }
 }

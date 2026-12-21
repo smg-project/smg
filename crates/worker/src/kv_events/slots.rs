@@ -54,7 +54,7 @@ impl<T> EngineSlot<T> {
 
 /// Join and leave generations by object address. The `Weak` pins the allocation, so an address
 /// names one object while its entry stands, and pruning drops only dead objects: a live object's
-/// count never restarts (even on `Slots::drain`), so two equal reads mean no join or leave between.
+/// count never restarts (even on `Slots::drain`), so two equal reads mean no membership change.
 #[derive(Default)]
 pub(super) struct JoinGens {
     gens: HashMap<usize, (Weak<dyn Worker>, u64)>,
@@ -140,7 +140,14 @@ impl<T> Slots<T> {
     pub(super) fn drain(&mut self) -> Vec<(String, T)> {
         self.keys.clear();
         self.retire_cancels.clear();
-        self.join_gens.lock().prune_dead();
+        let mut gens = self.join_gens.lock();
+        for slot in self.engines.values() {
+            for worker in slot.members.values().filter_map(|m| m.worker.upgrade()) {
+                gens.bump(&worker);
+            }
+        }
+        gens.prune_dead();
+        drop(gens);
         self.engines
             .drain()
             .filter_map(|(key, slot)| Some((key, slot.task?)))
@@ -537,7 +544,7 @@ mod tests {
         assert!(slots.retire_cancels.is_empty());
         assert_eq!(slots.join_gens.lock().gens.len(), 2);
         assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
-        assert_eq!(slots.join_gen(&rank3), 1);
+        assert_eq!(slots.join_gen(&rank3), 2);
 
         drop(rank3);
         slots.drain();
