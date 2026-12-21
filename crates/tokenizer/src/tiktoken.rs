@@ -1794,8 +1794,9 @@ fn last_run_start(window: &str, from: usize, reach: usize) -> Option<usize> {
     None
 }
 
-/// Pairs an [`OwnEncoder`] with its `special_tokens()` set, built lazily on
-/// first `CoreBPE` fallback so a caller cannot mix another encoder's set.
+/// Pairs an [`OwnEncoder`] with its `special_tokens()` set, built on the first
+/// `CoreBPE` encode of an `allow_special` piece, so a caller cannot mix another
+/// encoder's set.
 struct LazySpecials<'a> {
     bpe: &'a OwnEncoder,
     set: Option<HashSet<&'a str>>,
