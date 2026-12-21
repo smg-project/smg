@@ -334,3 +334,143 @@ async fn a_shed_that_names_a_stage_stands_under_an_unproven_list() {
     assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 0);
     assert_eq!(sheds(&bed.store).len(), 1);
 }
+
+#[tokio::test]
+async fn a_shard_refuses_when_its_measured_backlog_would_outlast_a_requests_budget() {
+    let (reached, at_read) = std_mpsc::sync_channel(1);
+    let (release, go) = std_mpsc::sync_channel(1);
+    let steps = [
+        Step::At(Duration::ZERO),
+        Step::At(Duration::from_millis(1)),
+        Step::Hold { reached, go },
+    ];
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), steps);
+    let first = bed.ask(frame(1, 1)).await;
+    assert!(bed.workers.contains(&picked(&first)));
+    assert_eq!(bed.submit(frame(2, 2)), None);
+    at_read
+        .recv_timeout(PATIENCE)
+        .expect("the decider took the second request");
+    assert_eq!(
+        bed.submit(budgeted(frame(3, 3), Duration::from_millis(2))),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit(budgeted(frame(4, 4), Duration::from_micros(2_001))),
+        None
+    );
+    assert_eq!(
+        bed.submit(budgeted(frame(5, 5), Duration::from_millis(3))),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit(budgeted(frame(6, 6), Duration::from_millis(5))),
+        None
+    );
+    release.send(()).expect("the decider waits for the case");
+    for id in [2, 4, 6] {
+        let answer = bed.answer().await;
+        assert_eq!(answer.request_id, [id]);
+        assert!(bed.workers.contains(&picked(&answer)));
+    }
+    let slow = [Step::At(Duration::ZERO), Step::At(Duration::from_millis(5))];
+    let mut idle = bed_with_steps(slow);
+    let answer = idle.ask(frame(7, 7)).await;
+    assert!(idle.workers.contains(&picked(&answer)));
+    assert_eq!(
+        idle.submit_at(
+            budgeted(frame(8, 8), Duration::from_millis(1)),
+            GATEWAY,
+            Duration::from_millis(5),
+        ),
+        None
+    );
+    let answer = idle.answer().await;
+    assert!(idle.workers.contains(&picked(&answer)));
+}
+
+fn bed_with_steps(steps: impl IntoIterator<Item = Step>) -> Bed {
+    bed(Some(preset("random", 1)), true, (1, 8), steps)
+}
+
+#[tokio::test]
+async fn a_cold_shard_bounds_backlog_with_initial_estimate_and_releases_on_channel_full() {
+    let (reached, at_read) = std_mpsc::sync_channel(1);
+    let (release, go) = std_mpsc::sync_channel(1);
+    let steps = [
+        Step::Hold { reached, go },
+        Step::At(Duration::ZERO),
+        Step::At(Duration::ZERO),
+        Step::At(Duration::ZERO),
+        Step::At(Duration::ZERO),
+        Step::At(Duration::from_millis(10)),
+    ];
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 1), steps);
+    assert_eq!(bed.submit(frame(1, 1)), None);
+    at_read
+        .recv_timeout(PATIENCE)
+        .expect("the decider took the first request");
+    assert_eq!(
+        bed.submit(budgeted(
+            frame(2, 2),
+            Duration::from_nanos(2 * INITIAL_SERVICE_NS)
+        )),
+        Some(Refused::Full)
+    );
+    assert_eq!(
+        bed.submit(budgeted(
+            frame(3, 3),
+            Duration::from_nanos(2 * INITIAL_SERVICE_NS) + Duration::from_micros(1)
+        )),
+        None
+    );
+    assert_eq!(bed.submit(frame(4, 4)), Some(Refused::Full));
+    release.send(()).expect("the decider waits for the case");
+    for id in [1, 3] {
+        let answer = bed.answer().await;
+        assert_eq!(answer.request_id, [id]);
+        assert!(bed.workers.contains(&picked(&answer)));
+    }
+    let answer = bed.ask(frame(5, 5)).await;
+    assert!(bed.workers.contains(&picked(&answer)));
+    assert_eq!(
+        bed.submit_at(
+            budgeted(frame(6, 6), Duration::from_millis(1)),
+            GATEWAY,
+            Duration::from_millis(10),
+        ),
+        None
+    );
+    let answer = bed.answer().await;
+    assert!(bed.workers.contains(&picked(&answer)));
+}
+
+#[tokio::test]
+async fn a_dropped_decider_clears_backlog_so_subsequent_submits_report_gone() {
+    let backlog = ShardBacklog::default();
+    let mut ewma = None;
+    assert!(backlog.would_outlast(1, Duration::from_nanos(2 * INITIAL_SERVICE_NS)));
+    assert!(!backlog.would_outlast(1, Duration::from_nanos(2 * INITIAL_SERVICE_NS + 1)));
+    backlog.record_service(Duration::from_millis(8), &mut ewma);
+    assert_eq!(ewma, Some(8_000_000));
+    backlog.record_service(Duration::ZERO, &mut ewma);
+    assert_eq!(ewma, Some(7_000_000));
+    backlog.record_service(Duration::from_millis(15), &mut ewma);
+    assert_eq!(ewma, Some(8_000_000));
+
+    let bed = leading([]);
+    let decider = deciding(&bed);
+    let (queue, jobs) = std_mpsc::sync_channel(1);
+    let shard = Shard::new(queue, Arc::clone(&decider.backlog));
+    assert!(shard.backlog.try_admit(BUDGET));
+    drop(decider);
+    drop(jobs);
+    let job = Job {
+        request: checked(budgeted(frame(1, 1), Duration::from_micros(1))),
+        gateway: GATEWAY,
+        received: bed.script.taken,
+        answers: bed.sender.clone(),
+    };
+    let refused = shard.submit(job).map(|(why, _)| why);
+    assert_eq!(refused, Some(Refused::Gone));
+}

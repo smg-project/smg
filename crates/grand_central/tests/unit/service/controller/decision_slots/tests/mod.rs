@@ -23,8 +23,8 @@ use tokio::{
 
 use super::{
     decode_call, watched, Clock, DecideCounter, DecideStats, Deciding, DecisionCall, DecisionSlots,
-    FiledBeside, FrameBlockSizes, Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS,
-    TERM_MARK,
+    FiledBeside, FrameBlockSizes, Hand, Job, Part, Reads, Refused, Shard, ShardBacklog,
+    INITIAL_SERVICE_NS, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
 };
 use crate::{
     document::spec::{self, AppliedSpec, PolicySpec},
@@ -537,6 +537,8 @@ fn deciding(bed: &Bed) -> Deciding {
         index: 0,
         marked: None,
         shared: Arc::default(),
+        backlog: Arc::default(),
+        service_ns: None,
     }
 }
 
@@ -1293,7 +1295,7 @@ pub(crate) fn gone(reads: &Reads) -> DecisionSlots {
     let (queue, jobs) = std_mpsc::sync_channel(1);
     drop(jobs);
     DecisionSlots {
-        queues: Box::new([queue]),
+        queues: Box::new([Shard::new(queue, Arc::default())]),
         told: Arc::new(watch::Sender::new(false)),
         reads: reads.clone(),
         shared: Arc::default(),
