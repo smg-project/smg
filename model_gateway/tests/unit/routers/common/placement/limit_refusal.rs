@@ -356,6 +356,34 @@ fn a_refusal_block_cannot_set_headers_owned_by_the_gateway() {
             document.bindings[0].admission = None;
             assert!(config.hosted_policy(&document, &stages).is_ok());
         }
+        let mut cap_doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "p": {
+                    "filter": ["healthy", {
+                        "has-capacity": {
+                            "refuse_when_all_overloaded": true,
+                            "refusal": { "headers": { header: "other" } }
+                        }
+                    }],
+                    "pick": "round-robin"
+                },
+                "plain": { "pick": "round-robin" }
+            },
+            "bindings": [{ "profile": "p" }]
+        }))
+        .expect("a policy spec");
+        let error = config.hosted_policy(&cap_doc, &stages).err();
+        let Some(SpecError::BadField { path, value, .. }) = error else {
+            panic!("expected a reserved header on has-capacity, got {error:?}");
+        };
+        assert_eq!(path, "profiles.p.filter[1].has-capacity.refusal.headers");
+        assert_eq!(value, header);
+        cap_doc.bindings[0].profile = Some(smg_grand_central::document::ProfileNames::One(
+            "plain".to_owned(),
+        ));
+        assert!(config.hosted_policy(&cap_doc, &stages).is_ok());
     }
 }
 
@@ -847,4 +875,234 @@ fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_reque
             other => panic!("{takes:?}: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn has_capacity_refusal_sets_custom_status_and_headers_on_single_and_pair() {
+    use axum::{body::Body, http::Request};
+
+    use crate::app_context::testing::app_context_for_tests;
+
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "custom": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-busy": "workers" } }
+                    }
+                }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "profile": "custom" }]
+    }))
+    .expect("has-capacity.refusal parses");
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        max_buffered_request_bytes: 0,
+        ..RouterConfig::default()
+    };
+    let stages = config.stage_table(None);
+    let applied = config
+        .hosted_policy(&spec, &stages)
+        .expect("gateway validates has-capacity.refusal");
+    let url = "http://127.0.0.1:9712";
+    let registry = Arc::new(http_registry(&[url]));
+    let worker = registry.get_by_url(url).expect("one worker");
+    assert!(registry.set_worker_overloaded(&worker, true));
+    let app = app_context_for_tests(config, registry);
+    engine_on(&app.policy_registry, applied);
+    let router = Router::new(&app).await.expect("the router");
+    let request = Request::post("/generate")
+        .header("content-length", "2")
+        .body(Body::from("{}"))
+        .expect("a streamable body");
+    let response = router
+        .route_streaming_request(request, "/generate", false)
+        .await
+        .expect("the overload refusal answered");
+    assert_eq!(response.status(), StatusCode::from_u16(529).unwrap());
+    assert_eq!(response.headers()["x-busy"], "workers");
+    assert!(hint(&response).is_some());
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+
+    let pair_spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "headers_only": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "headers": { "x-busy": "default-503" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "prefill_p": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-side": "prefill" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "decode_d": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 502, "headers": { "x-side": "decode" } }
+                    }
+                }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "plan": "pd-pair", "profile": { "prefill": "prefill_p", "decode": "decode_d" } },
+            { "match": { "model": MODEL }, "profile": "headers_only" }
+        ]
+    }))
+    .expect("pair spec parses");
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    let applied = config
+        .hosted_policy(&pair_spec, &stages)
+        .expect("pair spec validates");
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    engine_on(&policies, applied);
+
+    let single_reg = http_registry(&["http://127.0.0.1:9713"]);
+    let w = single_reg.get_by_url("http://127.0.0.1:9713").unwrap();
+    assert!(single_reg.set_worker_overloaded(&w, true));
+    let miss = select_single(
+        &single_reg,
+        &policies,
+        MODEL,
+        RoutingPool::HttpRegular,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+    )
+    .expect_err("single overloaded");
+    assert!(miss.is_shed());
+    let pool = candidates(&single_reg, MODEL, RoutingPool::HttpRegular, None);
+    let PlacementFailure::AllOverloaded(resp) = miss_failure(miss, pool.as_slice(), MODEL, false)
+    else {
+        panic!("expected AllOverloaded");
+    };
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers()["x-busy"], "default-503");
+    assert!(hint(&resp).is_some());
+
+    let pair_reg = one_pair();
+    let pairs = pairs_of(&pair_reg, &policies);
+    let prefill = Arc::clone(&pairs.prefill[0]);
+    let decode = Arc::clone(&pairs.decode_pool[0]);
+    assert!(pair_reg.set_worker_overloaded(&prefill, true));
+    let pairs = pairs_of(&pair_reg, &policies);
+    let Err(err) = select_pair(
+        &pair_reg,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+        None,
+    ) else {
+        panic!("prefill overloaded");
+    };
+    let PlacementFailure::AllOverloaded(resp) = err.verdict else {
+        panic!("expected prefill AllOverloaded, got {:?}", err.verdict);
+    };
+    assert_eq!(resp.status(), StatusCode::from_u16(529).unwrap());
+    assert_eq!(resp.headers()["x-side"], "prefill");
+    assert!(hint(&resp).is_some());
+
+    assert!(pair_reg.set_worker_overloaded(&prefill, false));
+    assert!(pair_reg.set_worker_overloaded(&decode, true));
+    let pairs = pairs_of(&pair_reg, &policies);
+    let Err(err) = select_pair(
+        &pair_reg,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+        None,
+    ) else {
+        panic!("decode overloaded");
+    };
+    let PlacementFailure::AllOverloaded(resp) = err.verdict else {
+        panic!("expected decode AllOverloaded, got {:?}", err.verdict);
+    };
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(resp.headers()["x-side"], "decode");
+    assert!(hint(&resp).is_some());
+}
+
+#[tokio::test]
+async fn pd_token_count_applies_has_capacity_refusal_status_and_headers() {
+    let app = create_test_app_context();
+    let worker =
+        worker_with_model_aliases("http://127.0.0.1:9714", MODEL, &[], WorkerType::Prefill);
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("registered");
+    assert!(app.worker_registry.set_worker_overloaded(&worker, true));
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "prefill_custom": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-busy": "prefill" } }
+                    }
+                }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "match": { "model": MODEL }, "profile": "prefill_custom" }]
+    }))
+    .expect("spec parses");
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    let applied = config
+        .hosted_policy(&spec, &stages)
+        .expect("gateway validates");
+    engine_on(&app.policy_registry, applied);
+    let pair = PDRouter::new(&app).await.expect("the pair router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body = serde_json::from_value(serde_json::json!({
+        "model": MODEL, "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("a token count");
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let response = pair
+        .route_messages_count_tokens(None, &tenant, body, MODEL)
+        .await;
+    assert_eq!(response.status(), StatusCode::from_u16(529).unwrap());
+    assert_eq!(response.headers()["x-busy"], "prefill");
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "no_prefill_servers"
+    );
+    assert!(hint(&response).is_none());
+    let series = r#"smg_worker_overload_shed_total{stage="selection"} "#;
+    let page = recorder.handle().render();
+    let count = page.lines().find_map(|line| line.strip_prefix(series));
+    assert_eq!(count.unwrap_or("0"), "0");
 }

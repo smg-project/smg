@@ -2278,7 +2278,7 @@ impl Loaded<'_, '_> {
         let cx = super::view::Constraints::default();
         let engine = document.spec.engine();
         let decision = super::records::decide(engine, records, workers, &live, facts, &cx);
-        let pick = place::picked(&decision)?;
+        let pick = place::picked_local(self, &decision)?;
         let target = pick.targets.first().ok_or(unplaced::Unplaced::NoWorkers)?;
         Ok((*target, pick.trace.lifted))
     }
