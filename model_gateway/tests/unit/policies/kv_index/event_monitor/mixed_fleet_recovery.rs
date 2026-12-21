@@ -192,7 +192,7 @@ fn select_for(
     tokens: &[u32],
     cache_namespace: Option<CacheNamespace>,
 ) -> usize {
-    policy
+    let selected = policy
         .select_worker(
             workers,
             &SelectWorkerInfo {
@@ -201,7 +201,9 @@ fn select_for(
                 ..Default::default()
             },
         )
-        .expect("a healthy worker is selected")
+        .expect("a healthy worker is selected");
+    policy.on_request_complete(workers[selected].url());
+    selected
 }
 
 fn derive_namespace(lora_path: Option<&str>, cache_salt: Option<&str>) -> CacheNamespace {
