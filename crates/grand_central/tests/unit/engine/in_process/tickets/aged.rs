@@ -739,6 +739,10 @@ fn starved_sole_list_ask_retry_books_and_clears_waits() {
         !spec.pool().waits.get(),
         "booking the sole starved list-ask ticket must clear waits"
     );
+    assert!(
+        tickets.waiting().is_empty(),
+        "booking the sole starved list-ask ticket must prune empty held entries"
+    );
     assert_eq!(spec.pool().booked.get(), 1);
     assert!(matches!(
         tickets.admit(&again(-100, low), spec.pool(), &spec, at_age),

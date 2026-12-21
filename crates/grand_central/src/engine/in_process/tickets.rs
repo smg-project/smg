@@ -541,10 +541,9 @@ impl Waiter {
 
     pub(crate) fn hint(&self) -> u16 {
         let word = self.end.load(Ordering::Acquire);
-        if word & 0xff == LATE {
-            u16::try_from(word >> 8).unwrap_or(u16::MAX)
-        } else {
-            self.terms.hint(self.seed)
+        match word & 0xff {
+            LATE => u16::try_from(word >> 8).unwrap_or(u16::MAX),
+            _ => self.terms.hint(self.seed),
         }
     }
 
@@ -994,8 +993,10 @@ impl File {
         });
         for id in expired {
             if let Some((mut t, emptied)) = self.leave(id) {
-                let room = rooms.room(&t.admission, &t.model, t.pools);
-                let d = t.waiter.deadline;
+                let (room, d) = (
+                    rooms.room(&t.admission, &t.model, t.pools),
+                    t.waiter.deadline,
+                );
                 if let Some(r) = &room {
                     t.ended(r, TicketEnd::Waited, d);
                     if emptied && rooms.number() == self.under {
@@ -1008,8 +1009,8 @@ impl File {
                 (t.counts, t.stands, t.list_ask) =
                     (Counts::Nothing, Stands::Closed, ListAsk::Expired);
                 let terms = room.as_ref().map_or(t.waiter.terms, |r| r.terms());
-                let hint = u32::from(terms.hint(t.waiter.seed));
-                t.waiter.end(LATE | hint << 8);
+                t.waiter
+                    .end(LATE | u32::from(terms.hint(t.waiter.seed)) << 8);
                 self.tickets.insert(id, t);
             }
         }
@@ -2166,21 +2167,24 @@ impl Tickets {
                 t.list_ask = ListAsk::None;
                 let lent = rooms.number();
                 let ages = room.entries().ages() && lent == file.under && !room.unstaffed();
-                let order = ages
-                    .then(|| file.held.get_mut(adm))
-                    .flatten()
-                    .and_then(|h| Some((h.orders.get_mut(model)?, &mut h.waiting)));
-                if let Some((order, waiting)) = order {
-                    let (tickets, turned) = (&mut file.tickets, &mut file.turned);
-                    File::starved::<false>(tickets, turned, (order, waiting), room, now);
-                    if tickets.get(&id).is_none_or(|t| t.stands != Stands::Waiting) {
-                        room.waits(!order.is_empty());
-                        return Ok(locked);
+                let mut emptied = false;
+                if let Some(h) = ages.then(|| file.held.get_mut(adm)).flatten() {
+                    emptied = h.orders.get_mut(model).is_some_and(|order| {
+                        let (tickets, turned) = (&mut file.tickets, &mut file.turned);
+                        File::starved::<false>(tickets, turned, (order, &mut h.waiting), room, now);
+                        order.is_empty()
+                    });
+                    if emptied && File::drop_empty_order(h, &mut file.spare_held, model) {
+                        File::drop_empty_held(&mut file.held, &mut file.spare_held, adm);
                     }
                 }
                 let Some(t) = file.tickets.get_mut(&id) else {
                     return Ok(locked);
                 };
+                if t.stands != Stands::Waiting {
+                    room.waits(!emptied);
+                    return Ok(locked);
+                }
                 let spare = &mut file.spare_waiters;
                 let fresh = spare.take(Waiter {
                     end: AtomicU32::new(0),
@@ -2228,13 +2232,13 @@ impl Tickets {
                 Ok(next) => locked = next,
                 Err(res) => {
                     let ans = match res {
-                        Ok(max_wait_micros) => Admitted::Held {
+                        Ok(m) => Admitted::Held {
                             id,
-                            max_wait_micros,
+                            max_wait_micros: m,
                             filed: false,
                         },
-                        Err(retry_after_secs) => Admitted::Closed {
-                            retry_after_secs,
+                        Err(r) => Admitted::Closed {
+                            retry_after_secs: r,
                             returned: true,
                         },
                     };

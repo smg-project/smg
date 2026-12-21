@@ -1,13 +1,20 @@
 use std::{collections::HashMap, pin::pin, task::Poll, time::Duration};
 
 use smg_worker::{
-    load::state::{one_rank_load_reqs_only, LoadReceiver, TestFeed},
+    load::state::{one_rank_load_reqs_only, LoadReceiver, LoadSnapshot, TestFeed},
     worker::WorkerLoadResponse,
 };
 
 use super::*;
 use crate::{
-    engine::{decision::Shed, in_process::task::tests::monitor, EncodeLists, EncoderFacts},
+    engine::{
+        decision::Shed,
+        decision_engine::Request,
+        framework::{EncodeItems, EncodePlaced},
+        in_process::task::tests::monitor,
+        view::Constraints,
+        EncodeLists, EncoderFacts,
+    },
     store::EncodeHandoff,
     tracking::placement::Placement,
 };
@@ -774,7 +781,7 @@ async fn best_fit_list_replace_rearms_when_no_worker_fits_and_places_when_room_o
 }
 
 #[tokio::test]
-async fn empty_replacement_report_only_decode_pool_wakes_all_held_pairs() {
+async fn empty_replacement_decode_pool_wakes_all_held_pairs() {
     let load_limits = json!({
         "prefill": [{
             "limit": 1,
@@ -782,7 +789,7 @@ async fn empty_replacement_report_only_decode_pool_wakes_all_held_pairs() {
         }],
         "decode": [{
             "limit": 1,
-            "metrics": [{ "name": "load.running" }]
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.running" }]
         }],
         "encode": [{
             "limit": 1,
@@ -958,7 +965,7 @@ async fn overlapping_empty_decode_list_does_not_release_held_pairs_before_decode
         }],
         "decode": [{
             "limit": 1,
-            "metrics": [{ "name": "load.running" }]
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.running" }]
         }]
     });
     let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 5_000 }]);
@@ -1045,7 +1052,7 @@ async fn overlapping_empty_decode_list_does_not_release_held_epd_pairs_on_encode
         }],
         "decode": [{
             "limit": 1,
-            "metrics": [{ "name": "load.running" }]
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.running" }]
         }],
         "encode": [{
             "limit": 1,
@@ -1203,4 +1210,345 @@ async fn overlapping_empty_decode_list_does_not_release_when_prefill_opens_but_d
         Poll::Pending,
         "free prefill joining before full decode must not wake held pair"
     );
+}
+
+#[tokio::test]
+async fn joining_another_models_list_wakes_other_models_newly_empty_pool() {
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 5_000 }]);
+    let engine = hosted(&queued(
+        holding(stock("round_robin"), 1, load_limits, 8),
+        queues,
+    ));
+    let empty_a = PublishedList::new(pool(0));
+    assert!(matches!(
+        engine.place(&request(-100, 0, None, WorkerLists::Single(empty_a.lent()))),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+
+    let workers_a = pool(1);
+    let list_a = PublishedList::new(Arc::clone(&workers_a));
+    let _busy = engine
+        .place(&request(-100, 0, None, WorkerLists::Single(list_a.lent())))
+        .expect("first model-a request fills the single slot");
+    let Err(Unplaced::Held(waiting_a)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(list_a.lent())))
+    else {
+        panic!("second model-a request must wait while model-a is full");
+    };
+    let mut turn_a = pin!(engine.turn(waiting_a));
+    assert_eq!(poll_once(turn_a.as_mut()), Poll::Pending);
+
+    drop((list_a, workers_a));
+
+    let workers_b: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://model-b-0:8000", "model-b")]);
+    let list_b = PublishedList::new(workers_b);
+    let req_b = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(list_b.lent()))
+    };
+    let _placed_b = engine
+        .place(&req_b)
+        .expect("model-b places with no waiters on its own pool");
+
+    assert_eq!(
+        poll_once(turn_a.as_mut()),
+        Poll::Ready(Turn::Now),
+        "joining model-b must wake model-a's newly empty pool immediately"
+    );
+    assert!(matches!(
+        engine.place(&request(
+            -100,
+            0,
+            Some(waiting_a),
+            WorkerLists::Single(empty_a.lent()),
+        )),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn overlapping_empty_decode_list_does_not_release_held_epd_pairs_on_encoder_reopen() {
+    let load_limits = json!({
+        "prefill": [{
+            "limit": 1,
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.running" }]
+        }],
+        "decode": [{
+            "limit": 1,
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.running" }]
+        }],
+        "encode": [{
+            "limit": 1,
+            "metrics": [{ "name": "load.running" }]
+        }]
+    });
+    let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 5_000 }]);
+    let presets =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd presets");
+    let engine = hosted(&queued(holding(presets, 1, load_limits, 8), queues));
+
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    let encoders = side("encoder", WorkerType::Regular, 1);
+    let prefill_url = prefills[0].url().to_owned();
+    let decode_url = decodes[0].url().to_owned();
+    let encoder_url = encoders[0].url().to_owned();
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let empty_classes = PartnerClasses::number(0, [&[][..]]);
+    let prefill1 = PublishedList::new(Arc::clone(&prefills));
+    let empty_decode = PublishedList::new(pool(0));
+    let decode1 = PublishedList::new(Arc::clone(&decodes));
+    let encoder1 = PublishedList::new(Arc::clone(&encoders));
+    let t0 = Instant::now();
+    let (_feed, mut channel) = monitor(&reports_for(
+        &[(&prefill_url, 1), (&decode_url, 0), (&encoder_url, 1)],
+        t0,
+    ));
+    engine.reported(&Arc::clone(&channel.borrow_and_update()), t0);
+
+    fn build_lists<'a>(
+        p: &'a PublishedList,
+        d: &'a PublishedList,
+        e: &'a PublishedList,
+        c: &'a PartnerClasses,
+    ) -> EncodeLists<'a> {
+        EncodeLists {
+            pair: PairLists {
+                prefill: p.lent(),
+                decode: d.lent(),
+                classes: c,
+                admission: &Open,
+                prefill_places: None,
+                decode_places: None,
+                prefill_stalled: &[],
+                prefill_held: &[],
+                decode_stalled: &[],
+                decode_held: &[],
+            },
+            encoders: e.lent(),
+            encoders_places: None,
+            encoders_stalled: &[],
+            encoders_held: &[],
+            facts: &[EncoderFacts {
+                class: 1,
+                handoff: EncodeHandoff::Rendezvous,
+                references: false,
+            }],
+            prefill_classes: &[1],
+            prepared_input: false,
+        }
+    }
+
+    assert!(matches!(
+        engine.place(&request(
+            -100,
+            0,
+            None,
+            WorkerLists::Encode(build_lists(
+                &prefill1,
+                &empty_decode,
+                &encoder1,
+                &empty_classes
+            )),
+        )),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+    let Err(Unplaced::Held(first)) = engine.place(&request(
+        -100,
+        0,
+        None,
+        WorkerLists::Encode(build_lists(&prefill1, &decode1, &encoder1, &classes)),
+    )) else {
+        panic!("first epd pair must wait while prefill and encoder are full");
+    };
+    let mut first_turn = pin!(engine.turn(first));
+    assert_eq!(poll_once(first_turn.as_mut()), Poll::Pending);
+
+    let prefill2 = replace_slice(&prefills);
+    let decode2 = replace_slice(&decodes);
+    let encoder2 = replace_slice(&encoders);
+    drop((prefill1, prefills, decode1, decodes, encoder1, encoders));
+
+    let t1 = Instant::now();
+    let clear_encoder = LoadSnapshot::from_loads_for_test(vec![
+        (
+            prefill_url.clone(),
+            reports_for(&[(&prefill_url, 1)], t1)[&prefill_url].clone(),
+        ),
+        (
+            decode_url.clone(),
+            reports_for(&[(&decode_url, 0)], t1)[&decode_url].clone(),
+        ),
+        (
+            encoder_url.clone(),
+            reports_for(&[(&encoder_url, 0)], t1)[&encoder_url].clone(),
+        ),
+    ]);
+    let mut req = Request {
+        id: b"",
+        facts: RequestFacts {
+            model: MODEL,
+            phase: Phase::Prefill,
+            priority: -100,
+            ..RequestFacts::default()
+        },
+        constraints: Constraints::default(),
+    };
+    let mut placed = EncodePlaced::new();
+    let lists2 = build_lists(&prefill2, &decode2, &encoder2, &classes);
+    let decision = lists2.decide(
+        engine,
+        Some(&clear_encoder),
+        t1,
+        &mut req,
+        EncodeItems::default(),
+        &mut placed,
+    );
+    assert!(
+        decision.pick().is_some(),
+        "unleased text-only epd decision should return a pick: {decision:?}"
+    );
+    assert_eq!(
+        poll_once(first_turn.as_mut()),
+        Poll::Pending,
+        "clearing encoder mark on text-only epd arrival must not release held pair"
+    );
+    let mut counted = Vec::new();
+    engine.admission_load_limits(|ll| counted.push(ll.workers));
+    assert_eq!(counted, [1, 1, 1], "all three replacement pools registered");
+}
+
+#[tokio::test]
+async fn overlapping_empty_decode_list_does_not_release_held_first_fit_epd_pairs_on_encoders_ask() {
+    let load_limits = json!({
+        "prefill": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "load.running", "multiplier": 100.0 },
+                { "name": "sent.uncached_tokens" }
+            ]
+        }],
+        "decode": [{
+            "limit": 1,
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.running" }]
+        }],
+        "encode": [{
+            "limit": 1,
+            "metrics": [{ "name": "load.running" }]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 5_000,
+        "order": "first-fit",
+        "starvation_threshold_ms": 500
+    }]);
+    let presets =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd presets");
+    let engine = hosted(&queued(holding(presets, 1, load_limits, 8), queues));
+
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    let encoders = side("encoder", WorkerType::Regular, 1);
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let empty_classes = PartnerClasses::number(0, [&[][..]]);
+    let prefill1 = PublishedList::new(Arc::clone(&prefills));
+    let empty_decode = PublishedList::new(pool(0));
+    let decode1 = PublishedList::new(Arc::clone(&decodes));
+    let encoder1 = PublishedList::new(Arc::clone(&encoders));
+    let t0 = Instant::now();
+    let (_feed, mut channel) = monitor(&reports_for(
+        &[
+            (prefills[0].url(), 1),
+            (decodes[0].url(), 0),
+            (encoders[0].url(), 0),
+        ],
+        t0,
+    ));
+    engine.reported(&Arc::clone(&channel.borrow_and_update()), t0);
+
+    let tokens = [1_u32; 50];
+    let place_sized_epd =
+        |p: &PublishedList, d: &PublishedList, e: &PublishedList, c: &PartnerClasses| {
+            let lists = EncodeLists {
+                pair: PairLists {
+                    prefill: p.lent(),
+                    decode: d.lent(),
+                    classes: c,
+                    admission: &Open,
+                    prefill_places: None,
+                    decode_places: None,
+                    prefill_stalled: &[],
+                    prefill_held: &[],
+                    decode_stalled: &[],
+                    decode_held: &[],
+                },
+                encoders: e.lent(),
+                encoders_places: None,
+                encoders_stalled: &[],
+                encoders_held: &[],
+                facts: &[EncoderFacts {
+                    class: 1,
+                    handoff: EncodeHandoff::Rendezvous,
+                    references: false,
+                }],
+                prefill_classes: &[1],
+                prepared_input: false,
+            };
+            let req = PlaceRequest {
+                priority: -100,
+                prompt: Prompt {
+                    tokens: Some(&tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+            };
+            engine.place(&req).map(|_| ())
+        };
+
+    assert!(matches!(
+        place_sized_epd(&prefill1, &empty_decode, &encoder1, &empty_classes),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+    let Err(Unplaced::Held(first)) = place_sized_epd(&prefill1, &decode1, &encoder1, &classes)
+    else {
+        panic!("first-fit epd pair must wait while prefill is full");
+    };
+    let mut first_turn = pin!(engine.turn(first));
+    assert_eq!(poll_once(first_turn.as_mut()), Poll::Pending);
+
+    // Keep full prefill1 alive while decode1 drops and encoder2 + decode2 join.
+    let decode2 = replace_slice(&decodes);
+    let encoder2 = replace_slice(&encoders);
+    drop((decode1, decodes, encoder1, encoders));
+
+    let arrival = place_sized_epd(&prefill1, &decode2, &encoder2, &classes);
+    assert!(
+        matches!(arrival, Err(Unplaced::Held(_))),
+        "first-fit epd arrival must stay held while prefill1 is full: {arrival:?}"
+    );
+    assert_eq!(
+        poll_once(first_turn.as_mut()),
+        Poll::Pending,
+        "encoder join with live first-fit prefill must not release held pair before decode registers"
+    );
+    let mut counted = Vec::new();
+    engine.admission_load_limits(|ll| counted.push(ll.workers));
+    assert_eq!(counted, [1, 1, 1], "all three pools remain registered");
 }

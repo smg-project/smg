@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     engine::{
+        decision::ShedReason,
         decision_engine::DecisionRefused,
         framework::{EncodeItems, EncodePlaced, PAIR_CANARIES},
         in_process::{made::Answered, pair::decode_turn, Loaded},
@@ -349,9 +350,14 @@ fn asked_then_paired<'a>(
     lists: &EncodeLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    if engine.members_of(lists.pair.prefill).may_gate_encoders() {
+    let ask = engine.members_of(lists.pair.prefill).may_gate_encoders();
+    let placed = pair::place(engine, request, &lists.pair, call);
+    if matches!(placed, Err(Unplaced::Shed { reason, .. }) if reason == ShedReason::FlowLimit) {
+        return placed;
+    }
+    if ask {
         let encoders = engine.members_of(lists.encoders);
         super::super::admitted::encoders_asked(engine, encoders, request.model);
     }
-    pair::place(engine, request, &lists.pair, call)
+    placed
 }

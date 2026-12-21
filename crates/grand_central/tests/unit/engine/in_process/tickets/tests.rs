@@ -1067,10 +1067,7 @@ fn an_asked_ticket_tracks_deadline_close_waited_race_and_rearmed_untaken() {
             filed: false,
         }
     );
-    assert!(matches!(
-        tickets.waited(late, &spec, past),
-        Waited::Hint(_)
-    ));
+    assert!(matches!(tickets.waited(late, &spec, past), Waited::Hint(_)));
     assert!(tickets.waiter(late).is_none());
 
     // Closing while a ticket is Asked refuses its retry even when room opens, without recharging.
