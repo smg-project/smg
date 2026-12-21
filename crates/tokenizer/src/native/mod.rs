@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::{
     borrow::{Borrow, Cow},
     cell::{RefCell, RefMut},
-    hash::Hash,
+    hash::{BuildHasher, Hash},
     ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -20,7 +20,7 @@ use aho_corasick::{
     packed, AhoCorasick, AhoCorasickBuilder, Anchored, Input, MatchKind, Span, StartKind,
 };
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::Serialize;
 use serde_json::Value;
 use thread_local::ThreadLocal;
@@ -836,18 +836,7 @@ impl Prefixes {
         if let [a, .., c] = bytes[..] {
             if bytes.len() <= 3 && bytes.iter().all(u8::is_ascii) {
                 let bytes = [a, bytes[1], c];
-                let mut seconds = [[false; 256]; 3];
-                for token in tokens {
-                    let content = token.content.as_bytes();
-                    let Some(which) = bytes.iter().position(|byte| content.first() == Some(byte))
-                    else {
-                        continue;
-                    };
-                    match content.get(1) {
-                        Some(&second) => seconds[which][usize::from(second)] = true,
-                        None => seconds[which] = [true; 256],
-                    }
-                }
+                let seconds = Self::seconds_of(tokens, bytes);
                 let inner = |token: &Added| {
                     let content = token.content.as_bytes();
                     let pairs = content.iter().zip(content.iter().skip(1));
@@ -879,6 +868,22 @@ impl Prefixes {
         Some(Self {
             searcher: Search::Packed(searcher),
         })
+    }
+
+    #[inline]
+    fn seconds_of(tokens: &[Added], bytes: [u8; 3]) -> [[bool; 256]; 3] {
+        let mut seconds = [[false; 256]; 3];
+        for token in tokens {
+            let content = token.content.as_bytes();
+            let Some(which) = bytes.iter().position(|byte| content.first() == Some(byte)) else {
+                continue;
+            };
+            match content.get(1) {
+                Some(&second) => seconds[which][usize::from(second)] = true,
+                None => seconds[which] = [true; 256],
+            }
+        }
+        seconds
     }
 
     fn searcher(patterns: &[&[u8]]) -> Option<packed::Searcher> {
@@ -1161,6 +1166,347 @@ impl AddedTokens {
         if cursor < text.len() {
             f(Segment::Text(&text[cursor..]));
         }
+    }
+}
+
+/// Control-span matcher wrapping [`AddedTokens`] with a non-ASCII first-byte fast path.
+pub(crate) struct ControlMatcher {
+    added: AddedTokens,
+    fast: Option<Box<ControlFast>>,
+}
+
+struct ControlFast {
+    first_bytes: NonAsciiFirstBytes,
+    exact: ExactControls,
+}
+
+/// Flat hash table of added-token spellings and whether no longer token starts with it.
+struct ExactControls {
+    bytes: Box<[u8]>,
+    spans: Box<[(u32, u32)]>,
+    buckets: Box<[u32]>,
+}
+
+impl ExactControls {
+    const EMPTY: u32 = u32::MAX;
+    const NON_PREFIX_BIT: u32 = 1u32 << 31;
+
+    fn build(tokens: &[Added]) -> Option<Self> {
+        let mut sorted: Vec<&[u8]> = tokens.iter().map(|t| t.content.as_bytes()).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty()
+            || sorted.len() >= Self::EMPTY as usize
+            || sorted.iter().any(|tok| tok.is_empty())
+        {
+            return None;
+        }
+        let total_bytes: usize = sorted.iter().map(|t| t.len()).sum();
+        u32::try_from(total_bytes).ok()?;
+        let cap = sorted.len().checked_mul(2)?.next_power_of_two().max(4);
+        let mask = cap - 1;
+        let mut bytes = Vec::with_capacity(total_bytes);
+        let mut spans = Vec::with_capacity(sorted.len());
+        let mut buckets = vec![Self::EMPTY; cap];
+        for (i, &tok) in sorted.iter().enumerate() {
+            let start = u32::try_from(bytes.len()).ok()?;
+            let len = u32::try_from(tok.len()).ok()?;
+            if len & Self::NON_PREFIX_BIT != 0 {
+                return None;
+            }
+            let non_prefix = !sorted.get(i + 1).is_some_and(|next| next.starts_with(tok));
+            let packed = len | if non_prefix { Self::NON_PREFIX_BIT } else { 0 };
+            bytes.extend_from_slice(tok);
+            spans.push((start, packed));
+            let idx = u32::try_from(i).ok()?;
+            let mut slot = FxBuildHasher.hash_one(tok) as usize & mask;
+            while buckets[slot] != Self::EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            buckets[slot] = idx;
+        }
+        Some(Self {
+            bytes: bytes.into_boxed_slice(),
+            spans: spans.into_boxed_slice(),
+            buckets: buckets.into_boxed_slice(),
+        })
+    }
+
+    fn get(&self, key: &[u8]) -> Option<bool> {
+        let mask = self.buckets.len() - 1;
+        let mut slot = FxBuildHasher.hash_one(key) as usize & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == Self::EMPTY {
+                return None;
+            }
+            let (start, packed) = self.spans[entry as usize];
+            let len = (packed & !Self::NON_PREFIX_BIT) as usize;
+            let start = start as usize;
+            if &self.bytes[start..start + len] == key {
+                return Some(packed & Self::NON_PREFIX_BIT != 0);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+/// First-byte scan for 2–3 lead bytes with at least one non-ASCII lead, falling back to `Packed`.
+struct NonAsciiFirstBytes {
+    bytes: [u8; 3],
+    seconds: [[bool; 256]; 3],
+    non_ascii: [([u8; 5], u8); 3],
+}
+
+impl NonAsciiFirstBytes {
+    const FALLBACK_MISSES: u8 = 8;
+
+    fn of(tokens: &[Added]) -> Option<Self> {
+        let firsts = Prefixes::distinct(tokens, 1);
+        let raw_bytes: Vec<u8> = firsts
+            .iter()
+            .map(|first| first.first().copied())
+            .collect::<Option<_>>()?;
+        let [a, .., c] = raw_bytes[..] else {
+            return None;
+        };
+        if raw_bytes.len() > 3 || raw_bytes.iter().all(u8::is_ascii) {
+            return None;
+        }
+        let bytes = [a, raw_bytes[1], c];
+        let mut non_ascii = [([0u8; 5], 0u8); 3];
+        for (which, &lead) in bytes.iter().enumerate() {
+            if lead.is_ascii() {
+                continue;
+            }
+            let mut common: Option<&[u8]> = None;
+            for token in tokens {
+                let content = token.content.as_bytes();
+                if content.first() != Some(&lead) {
+                    continue;
+                }
+                common = Some(match common {
+                    None => content,
+                    Some(prev) => {
+                        let n = prev.iter().zip(content).take_while(|(x, y)| x == y).count();
+                        &prev[..n]
+                    }
+                });
+            }
+            let need = lead.leading_ones() as usize + 1;
+            let cp = common.filter(|cp| cp.len() >= need)?;
+            let len = need.min(5);
+            non_ascii[which].0[..len].copy_from_slice(&cp[..len]);
+            non_ascii[which].1 = len as u8;
+        }
+        let seconds = Prefixes::seconds_of(tokens, bytes);
+        let inner = |token: &Added| {
+            let content = token.content.as_bytes();
+            (1..content.len())
+                .filter(|&j| {
+                    bytes
+                        .iter()
+                        .position(|byte| *byte == content[j])
+                        .is_some_and(|which| {
+                            let (pfx, plen) = non_ascii[which];
+                            if plen > 0 {
+                                content[j..].starts_with(&pfx[..usize::from(plen)])
+                            } else {
+                                content
+                                    .get(j + 1)
+                                    .is_some_and(|&s| seconds[which][usize::from(s)])
+                            }
+                        })
+                })
+                .count()
+        };
+        if tokens
+            .iter()
+            .any(|token| inner(token) > Prefixes::MAX_INNER)
+        {
+            return None;
+        }
+        Some(Self {
+            bytes,
+            seconds,
+            non_ascii,
+        })
+    }
+
+    fn next(
+        &self,
+        text: &str,
+        mut from: usize,
+        fallback: &packed::Searcher,
+        misses: &mut u8,
+    ) -> Option<usize> {
+        let [a, b, c] = self.bytes;
+        let bytes = text.as_bytes();
+        loop {
+            if *misses >= Self::FALLBACK_MISSES {
+                #[cfg(test)]
+                tests::FIRST_BYTES_FALLBACK_CALLS.with(|cnt| cnt.set(cnt.get() + 1));
+                // Keep `find_in::<&str>` single-caller so LLVM still inlines it into
+                // `Prefixes::next` on the encode path.
+                return fallback
+                    .find_in(bytes, Span::from(from..bytes.len()))
+                    .map(|found| found.start());
+            }
+            let rest = bytes.get(from..)?;
+            let found = if b == c {
+                memchr::memchr2(a, b, rest)?
+            } else {
+                memchr::memchr3(a, b, c, rest)?
+            };
+            let mut at = from + found;
+            loop {
+                let which = match *bytes.get(at)? {
+                    byte if byte == a => 0,
+                    byte if byte == b => 1,
+                    _ => 2,
+                };
+                let (pfx, plen) = self.non_ascii[which];
+                if plen > 0 {
+                    if bytes[at..].starts_with(&pfx[..usize::from(plen)]) {
+                        return Some(at);
+                    }
+                    *misses = misses.saturating_add(1);
+                    from = at + 1;
+                    break;
+                }
+                match bytes.get(at + 1) {
+                    Some(&second) if !self.seconds[which][usize::from(second)] => {
+                        *misses = misses.saturating_add(1);
+                        if *misses >= Self::FALLBACK_MISSES {
+                            from = at + 1;
+                            break;
+                        }
+                        if [a, b, c].contains(&second) {
+                            at += 1;
+                        } else {
+                            from = at + 2;
+                            break;
+                        }
+                    }
+                    _ => return Some(at),
+                }
+            }
+        }
+    }
+}
+
+impl ControlMatcher {
+    pub(crate) fn build(tokens: &[Added]) -> Result<Option<Self>, Declined> {
+        let Some(added) = AddedTokens::build(tokens)? else {
+            return Ok(None);
+        };
+        let fast = (added.strips.is_none()
+            && matches!(
+                added.prefixes,
+                Some(Prefixes {
+                    searcher: Search::Packed(_)
+                })
+            ))
+        .then(|| {
+            Some(Box::new(ControlFast {
+                first_bytes: NonAsciiFirstBytes::of(tokens)?,
+                exact: ExactControls::build(tokens)?,
+            }))
+        })
+        .flatten();
+        Ok(Some(Self { added, fast }))
+    }
+
+    pub(crate) fn added(&self) -> &AddedTokens {
+        &self.added
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ranges_equal_fast_calls() -> usize {
+        tests::RANGES_EQUAL_FAST_CALLS.with(Cell::get)
+    }
+
+    #[inline(always)]
+    fn gap_has_match(
+        &self,
+        first_bytes: &NonAsciiFirstBytes,
+        fallback: &packed::Searcher,
+        text: &str,
+        mut at: usize,
+        limit: usize,
+        misses: &mut u8,
+    ) -> bool {
+        while let Some(cand) = first_bytes.next(text, at, fallback, misses) {
+            if cand >= limit {
+                break;
+            }
+            let input = Input::new(text).range(cand..).anchored(Anchored::Yes);
+            if self.added.automaton.find(input).is_some() {
+                return true;
+            }
+            *misses = misses.saturating_add(1);
+            at = cand + 1;
+        }
+        false
+    }
+
+    pub(crate) fn ranges_equal(&self, text: &str, controls: &[Range<usize>]) -> bool {
+        let (
+            Some(fast),
+            Some(Prefixes {
+                searcher: Search::Packed(fallback),
+            }),
+        ) = (&self.fast, &self.added.prefixes)
+        else {
+            #[cfg(test)]
+            tests::RANGES_EQUAL_FALLBACK_CALLS.with(|c| c.set(c.get() + 1));
+            return self.added.ranges(text).eq(controls.iter().cloned());
+        };
+        #[cfg(test)]
+        tests::RANGES_EQUAL_FAST_CALLS.with(|c| c.set(c.get() + 1));
+        let mut prev_end = 0usize;
+        let mut misses = 0u8;
+        for span in controls {
+            if span.start < prev_end
+                || span.start >= span.end
+                || span.end > text.len()
+                || !text.is_char_boundary(span.start)
+                || !text.is_char_boundary(span.end)
+                || self.gap_has_match(
+                    &fast.first_bytes,
+                    fallback,
+                    text,
+                    prev_end,
+                    span.start,
+                    &mut misses,
+                )
+            {
+                return false;
+            }
+            let Some(non_prefix) = fast.exact.get(&text.as_bytes()[span.start..span.end]) else {
+                return false;
+            };
+            if !non_prefix {
+                #[cfg(test)]
+                tests::RANGES_EQUAL_PREFIX_NFA_CALLS.with(|c| c.set(c.get() + 1));
+                let input = Input::new(text).range(span.start..).anchored(Anchored::Yes);
+                let Some(found) = self.added.automaton.find(input) else {
+                    return false;
+                };
+                if found.range() != *span {
+                    return false;
+                }
+            }
+            prev_end = span.end;
+        }
+        !self.gap_has_match(
+            &fast.first_bytes,
+            fallback,
+            text,
+            prev_end,
+            text.len(),
+            &mut misses,
+        )
     }
 }
 
