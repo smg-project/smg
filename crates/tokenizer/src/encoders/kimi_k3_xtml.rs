@@ -2487,6 +2487,18 @@ mod tests {
                 ),
                 "cold fill must hold fill_lock across encode"
             );
+            let (queued_ready_tx, queued_ready_rx) = mpsc::channel();
+            let queued = scope.spawn(move || {
+                queued_ready_tx.send(()).unwrap();
+                cache_ref
+                    .get_or_encode(think_ref, |_| {
+                        panic!("queued cold think must reuse the filler's IDs")
+                    })
+                    .unwrap()
+            });
+            queued_ready_rx
+                .recv_timeout(rem())
+                .expect("queued cold think peer never started");
             let reader = scope.spawn(move || {
                 reader_ready_tx.send(()).unwrap();
                 let got = cache_ref
@@ -2498,14 +2510,18 @@ mod tests {
                 .recv_timeout(rem())
                 .expect("warm response reader never started");
             let warm_res = warm_rx.recv_timeout(rem());
+            // Lets peer reach fill_lock; too short only misses a bug, never fails right code.
+            thread::sleep(Duration::from_millis(5));
             let release_res = release_tx.send(());
             let filled = filler.join().expect("cold think filler panicked");
+            let queued_ids = queued.join().expect("queued cold think peer panicked");
             reader.join().expect("warm response reader panicked");
             release_res.expect("cold think fill exited before warm-hit release");
             assert_eq!(
                 warm_res.expect("warm response hit blocked while cold think held fill_lock"),
                 vec![300, 20, 302]
             );
+            assert_eq!(&*queued_ids, &[300, 10, 302]);
             assert_eq!(&*filled, &[300, 10, 302]);
         });
 
