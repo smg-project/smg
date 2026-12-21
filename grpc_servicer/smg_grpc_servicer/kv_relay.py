@@ -126,6 +126,7 @@ _END_SEQ = _U64_MASK.to_bytes(8, "big")  # (-1) signed and 2**64-1 unsigned are 
 MAIN_ATTENTION_KINDS = ("full_attention", "mla_attention", "sink_full_attention")
 # The most physical copies of one block counted per record: the gateway's cap.
 COPIES_CAP = 8
+KINDLESS_GROUPS_CAP = COPIES_CAP * 2
 _RESIDENCY_AGENT = "kvcr"
 
 _TIER_BY_MEDIUM = {
@@ -501,43 +502,126 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
-        self.kindless_copies: dict[tuple[int, int], tuple[int, dict[int, int]]] = {}
+        # (tier, hash) -> [[prefix_budget, sealed, {group: [kindless, explicit]}], ...]
+        self.kindless_copies: dict[tuple[int, int], list[list]] = {}
 
-    def add_kindless(self, tier: int, group: int, block_hash: int, max_copies: int) -> None:
+    @staticmethod
+    def _normalize_eras(eras: list[list]) -> list[list]:
+        eras = [era for era in eras if era[0] > 0 and era[2]]
+        i = 0
+        while i < len(eras):
+            budget = eras[i][0]
+            for counts in eras[i][2].values():
+                counts[0] = min(counts[0], budget)
+                counts[1] = min(counts[1], budget)
+            if i + 1 < len(eras) and eras[i][0] == eras[i + 1][0]:
+                nxt = eras.pop(i + 1)
+                cur = eras[i]
+                cur[1] = cur[1] or nxt[1]
+                for group, counts in nxt[2].items():
+                    if group in cur[2]:
+                        cur[2][group][0] = min(cur[2][group][0] + counts[0], budget)
+                        cur[2][group][1] = min(cur[2][group][1] + counts[1], budget)
+                    else:
+                        cur[2][group] = [min(counts[0], budget), min(counts[1], budget)]
+                continue
+            i += 1
+        return eras
+
+    @staticmethod
+    def _has_any_kindless(eras: list[list]) -> bool:
+        return any(counts[0] > 0 for era in eras for counts in era[2].values())
+
+    def add_copy(
+        self, tier: int, group: int, block_hash: int, max_copies: int, explicit: bool
+    ) -> None:
         key = (tier, block_hash)
-        budget, by_group = self.kindless_copies.get(key, (0, {}))
-        budget = min(budget + 1, max_copies)
-        if budget > 0:
-            by_group[group] = min(by_group.get(group, 0) + 1, budget)
-            self.kindless_copies[key] = (budget, by_group)
+        if max_copies <= 0 or (explicit and key not in self.kindless_copies):
+            return
+        eras = self.kindless_copies.setdefault(key, [])
+        prev = eras[-1][0] if eras else 0
+        next_budget = min(prev + 1, max_copies)
+        if not eras or (eras[-1][1] and next_budget > prev):
+            eras.append([next_budget, False, {}])
+        else:
+            eras[-1][0] = next_budget
+        last = eras[-1]
+        cap = last[0]
+        added = group not in last[2]
+        if added:
+            last[2][group] = [0, 1] if explicit else [1, 0]
+        else:
+            slot = 1 if explicit else 0
+            last[2][group][slot] = min(last[2][group][slot] + 1, cap)
+        if added:
+            total = sum(len(era[2]) for era in eras)
+            while total > KINDLESS_GROUPS_CAP:
+                oldest = eras[0][2]
+                del oldest[next(iter(oldest))]
+                total -= 1
+                if not oldest:
+                    eras.pop(0)
+            if not self._has_any_kindless(eras):
+                self.kindless_copies.pop(key, None)
 
     def take_kindless(self, tier: int, group: int, block_hash: int) -> bool:
+        return self._take_copy(tier, group, block_hash, allow_explicit=False)
+
+    def take_main(self, tier: int, group: int, block_hash: int) -> bool:
+        return self._take_copy(tier, group, block_hash, allow_explicit=True)
+
+    def _take_copy(self, tier: int, group: int, block_hash: int, allow_explicit: bool) -> bool:
         key = (tier, block_hash)
-        entry = self.kindless_copies.get(key)
-        if not entry or not entry[1].get(group):
+        eras = self.kindless_copies.get(key)
+        if not eras:
             return False
-        budget, by_group = entry[0] - 1, entry[1]
-        if budget <= 0:
-            del self.kindless_copies[key]
-            return True
-        by_group[group] -= 1
-        if not by_group[group]:
-            del by_group[group]
-        self.kindless_copies[key] = (budget, {g: min(c, budget) for g, c in by_group.items()})
+        hit = None
+        for idx in range(len(eras) - 1, -1, -1):
+            counts = eras[idx][2].get(group)
+            if counts is None:
+                continue
+            if allow_explicit and counts[1] > 0:
+                hit = (idx, 1)
+                break
+            if counts[0] > 0:
+                hit = (idx, 0)
+                break
+        if hit is None:
+            return False
+        idx, slot = hit
+        counts = eras[idx][2][group]
+        counts[slot] -= 1
+        if counts[0] == 0 and counts[1] == 0:
+            del eras[idx][2][group]
+        for era in eras[idx:]:
+            era[0] = max(0, era[0] - 1)
+        eras = self._normalize_eras(eras)
+        if not self._has_any_kindless(eras):
+            self.kindless_copies.pop(key, None)
+        else:
+            self.kindless_copies[key] = eras
         return True
 
     def cap_kindless(self, tier: int, block_hash: int, remaining: int) -> None:
         key = (tier, block_hash)
-        entry = self.kindless_copies.get(key)
-        if not entry or entry[0] <= remaining:
+        eras = self.kindless_copies.get(key)
+        if not eras:
             return
         if remaining <= 0:
-            del self.kindless_copies[key]
-        else:
-            self.kindless_copies[key] = (
-                remaining,
-                {g: min(c, remaining) for g, c in entry[1].items()},
-            )
+            self.kindless_copies.pop(key, None)
+            return
+        lowered = False
+        for era in eras:
+            if era[0] > remaining:
+                era[0] = remaining
+                era[1] = True
+                lowered = True
+        if lowered:
+            eras = self._normalize_eras(eras)
+            if not self._has_any_kindless(eras):
+                self.kindless_copies.pop(key, None)
+            else:
+                self.kindless_copies[key] = eras
 
 
 class Normalizer:
@@ -693,11 +777,12 @@ class Normalizer:
                 blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
         if all_seen:
             self.counts.duplicate_stores += 1
-        if event.group_idx is not None and event.kv_cache_spec_kind is None:
+        if event.group_idx is not None:
             rank_state = self.ranks[rank]
+            explicit = event.kv_cache_spec_kind is not None
             for block_hash in event.block_hashes:
-                rank_state.add_kindless(
-                    tier, event.group_idx, block_hash, blocks_state[block_hash][2]
+                rank_state.add_copy(
+                    tier, event.group_idx, block_hash, blocks_state[block_hash][2], explicit
                 )
         if event.bigrams:
             self.counts.bigram_stores += 1
@@ -758,7 +843,7 @@ class Normalizer:
                 return None
         elif state and event.group_idx is not None and state.kindless_copies:
             for block_hash in block_hashes:
-                state.take_kindless(tier, event.group_idx, block_hash)
+                state.take_main(tier, event.group_idx, block_hash)
         if state is not None:
             blocks_state = state.tiers.get(tier)
             if blocks_state:

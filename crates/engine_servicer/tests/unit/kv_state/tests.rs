@@ -894,3 +894,36 @@ fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
     assert_eq!(state.copies_in_flight(), 0);
     assert!(state.detached.is_empty());
 }
+
+#[test]
+fn snapshot_clears_group_idx_for_hybrid_kindless_main_fallback() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let mut kindless_g2 = stored(None, &[1], device);
+    if let Some(kv_cache_event::Data::Stored(s)) = &mut kindless_g2.data {
+        s.group_idx = Some(2);
+        s.kv_cache_spec_kind = None;
+    }
+    state.apply(&batch(
+        1,
+        Some(0),
+        vec![stored(None, &[100], device), kindless_g2],
+    ));
+    state.apply(&batch(
+        2,
+        Some(0),
+        vec![group_stored(2, "sliding_window", Some(8), &[9])],
+    ));
+    let mut copy = state.begin_snapshot();
+    while !state.copy_snapshot(&mut copy, 1).0 {}
+    for snapshot in [state.snapshot(), copy.finish()] {
+        let chunks: Vec<_> = SnapshotChunks::at(snapshot, 2, 2.0, 0).collect();
+        let mut replayed = LiveState::new();
+        for chunk in &chunks {
+            replayed.apply(chunk);
+        }
+        assert_eq!(replayed.copies(Some(0), device, 1), 1);
+        assert_eq!(replayed.group_copies(Some(0), device, 2, 1), 0);
+        assert_eq!(replayed.group_copies(Some(0), device, 2, 9), 1);
+    }
+}

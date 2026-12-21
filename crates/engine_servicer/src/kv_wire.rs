@@ -688,7 +688,65 @@ impl Namespace {
     }
 }
 
-type KindlessEntry = (u8, Vec<(u32, u8, u8)>);
+const KINDLESS_GROUPS_CAP: usize = COPIES_CAP as usize * 2;
+
+/// Bounded per-hash fallback credits split into prefix-budget eras (strictly increasing `budget`
+/// up to `copies`, capped at `KINDLESS_GROUPS_CAP` total `(group, kindless, explicit)` slots).
+/// `windows` counts shadowed group-lane copies taken first by `take_kindless(.., true)` as `false`.
+#[derive(Default)]
+struct KindlessEntry {
+    eras: Vec<KindlessEra>,
+    windows: Vec<(u32, u8)>,
+}
+
+struct KindlessEra {
+    budget: u8,
+    sealed: bool,
+    groups: Vec<(u32, u8, u8)>,
+}
+
+impl KindlessEntry {
+    fn has_kindless_group(&self, group: u32) -> bool {
+        self.eras
+            .iter()
+            .any(|era| era.groups.iter().any(|&(g, k, _)| g == group && k > 0))
+    }
+
+    fn has_any_kindless(&self) -> bool {
+        self.eras
+            .iter()
+            .any(|era| era.groups.iter().any(|&(_, k, _)| k > 0))
+    }
+
+    fn normalize(&mut self) {
+        self.eras
+            .retain(|era| era.budget > 0 && !era.groups.is_empty());
+        let mut i = 0;
+        while i < self.eras.len() {
+            let b = self.eras[i].budget;
+            for (_, k, e) in &mut self.eras[i].groups {
+                *k = (*k).min(b);
+                *e = (*e).min(b);
+            }
+            if i + 1 < self.eras.len() && self.eras[i].budget == self.eras[i + 1].budget {
+                let next = self.eras.remove(i + 1);
+                let cur = &mut self.eras[i];
+                cur.sealed |= next.sealed;
+                for (g, k, e) in next.groups {
+                    match cur.groups.iter_mut().find(|(cg, _, _)| *cg == g) {
+                        Some((_, ck, ce)) => {
+                            *ck = ck.saturating_add(k).min(b);
+                            *ce = ce.saturating_add(e).min(b);
+                        }
+                        None => cur.groups.push((g, k.min(b), e.min(b))),
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
 
 #[derive(Default)]
 struct TierState {
@@ -699,13 +757,59 @@ struct TierState {
 }
 
 impl TierState {
-    fn add_kindless(&mut self, group: u32, hash: i64, max_copies: u8) {
-        let (budget, groups) = self.kindless_copies.entry(hash).or_default();
-        *budget = budget.saturating_add(1).min(max_copies);
-        match groups.iter_mut().find(|(g, _, _)| *g == group) {
-            Some((_, cap, _)) => *cap = cap.saturating_add(1).min(*budget),
-            None if *budget > 0 => groups.push((group, 1, 0)),
-            None => {}
+    fn add_copy(&mut self, group: u32, hash: i64, max_copies: u8, explicit: bool) {
+        if max_copies == 0 || (explicit && !self.kindless_copies.contains_key(&hash)) {
+            return;
+        }
+        let entry = self.kindless_copies.entry(hash).or_default();
+        let prev = entry.eras.last().map_or(0, |era| era.budget);
+        let next_budget = prev.saturating_add(1).min(max_copies);
+        if entry
+            .eras
+            .last()
+            .is_none_or(|era| era.sealed && next_budget > prev)
+        {
+            entry.eras.push(KindlessEra {
+                budget: next_budget,
+                sealed: false,
+                groups: Vec::new(),
+            });
+        }
+        let Some(last) = entry.eras.last_mut() else {
+            return;
+        };
+        last.budget = next_budget;
+        let cap = last.budget;
+        let added = match last.groups.iter_mut().find(|(g, _, _)| *g == group) {
+            Some((_, k, e)) => {
+                if explicit {
+                    *e = e.saturating_add(1).min(cap);
+                } else {
+                    *k = k.saturating_add(1).min(cap);
+                }
+                false
+            }
+            None => {
+                last.groups
+                    .push((group, u8::from(!explicit), u8::from(explicit)));
+                true
+            }
+        };
+        if added {
+            let mut total: usize = entry.eras.iter().map(|era| era.groups.len()).sum();
+            while total > KINDLESS_GROUPS_CAP {
+                let (evicted, _, _) = entry.eras[0].groups.remove(0);
+                total -= 1;
+                if entry.eras[0].groups.is_empty() {
+                    entry.eras.remove(0);
+                }
+                if !entry.has_kindless_group(evicted) {
+                    entry.windows.retain(|(g, _)| *g != evicted);
+                }
+            }
+            if !entry.has_any_kindless() {
+                self.kindless_copies.remove(&hash);
+            }
         }
     }
 
@@ -714,50 +818,108 @@ impl TierState {
             return;
         }
         for hash in hashes {
-            if let Some((_, gs)) = self.kindless_copies.get_mut(&hash.0) {
-                if let Some((_, _, w)) = gs.iter_mut().find(|(g, _, _)| *g == group) {
-                    *w = w.saturating_add(1).min(COPIES_CAP_U8);
+            if let Some(entry) = self.kindless_copies.get_mut(&hash.0) {
+                if entry.has_kindless_group(group) {
+                    match entry.windows.iter_mut().find(|(g, _)| *g == group) {
+                        Some((_, w)) => *w = w.saturating_add(1).min(COPIES_CAP_U8),
+                        None => entry.windows.push((group, 1)),
+                    }
                 }
             }
         }
     }
 
     fn take_kindless(&mut self, group: u32, hash: i64, prefer_window: bool) -> bool {
-        let Some((budget, groups)) = (!self.kindless_copies.is_empty())
+        self.take_copy(group, hash, prefer_window, false)
+    }
+
+    fn take_copy(
+        &mut self,
+        group: u32,
+        hash: i64,
+        prefer_window: bool,
+        allow_explicit: bool,
+    ) -> bool {
+        let Some(entry) = (!self.kindless_copies.is_empty())
             .then(|| self.kindless_copies.get_mut(&hash))
             .flatten()
         else {
             return false;
         };
-        let Some(pos) = groups.iter().position(|(g, _, _)| *g == group) else {
+        if prefer_window {
+            if !entry.has_kindless_group(group) {
+                return false;
+            }
+            if let Some(pos) = entry.windows.iter().position(|&(g, _)| g == group) {
+                entry.windows[pos].1 -= 1;
+                if entry.windows[pos].1 == 0 {
+                    entry.windows.remove(pos);
+                }
+                return false;
+            }
+        }
+        let Some((era_idx, pos, take_explicit)) =
+            entry.eras.iter().enumerate().rev().find_map(|(i, era)| {
+                era.groups.iter().enumerate().find_map(|(pos, &(g, k, e))| {
+                    if g != group {
+                        return None;
+                    }
+                    if allow_explicit && e > 0 {
+                        Some((i, pos, true))
+                    } else if k > 0 {
+                        Some((i, pos, false))
+                    } else {
+                        None
+                    }
+                })
+            })
+        else {
             return false;
         };
-        if prefer_window && groups[pos].2 > 0 {
-            groups[pos].2 -= 1;
-            return false;
+        {
+            let (_, k, e) = &mut entry.eras[era_idx].groups[pos];
+            if take_explicit {
+                *e -= 1;
+            } else {
+                *k -= 1;
+            }
+            if *k == 0 && *e == 0 {
+                entry.eras[era_idx].groups.remove(pos);
+            }
         }
-        *budget -= 1;
-        if *budget == 0 {
+        for era in &mut entry.eras[era_idx..] {
+            era.budget = era.budget.saturating_sub(1);
+        }
+        entry.normalize();
+        if !entry.has_kindless_group(group) {
+            entry.windows.retain(|(g, _)| *g != group);
+        }
+        if !entry.has_any_kindless() {
             self.kindless_copies.remove(&hash);
-            return true;
-        }
-        groups[pos].1 -= 1;
-        if groups[pos].1 == 0 {
-            groups.swap_remove(pos);
-        }
-        for (_, cap, _) in groups {
-            *cap = (*cap).min(*budget);
         }
         true
     }
 
     fn cap_kindless(&mut self, hash: i64, remaining: u8) {
-        if let Some((budget, groups)) = self.kindless_copies.get_mut(&hash) {
-            if *budget > remaining {
-                *budget = remaining;
-                for (_, cap, _) in groups {
-                    *cap = (*cap).min(remaining);
-                }
+        let Some(entry) = self.kindless_copies.get_mut(&hash) else {
+            return;
+        };
+        if remaining == 0 {
+            self.kindless_copies.remove(&hash);
+            return;
+        }
+        let mut lowered = false;
+        for era in &mut entry.eras {
+            if era.budget > remaining {
+                era.budget = remaining;
+                era.sealed = true;
+                lowered = true;
+            }
+        }
+        if lowered {
+            entry.normalize();
+            if !entry.has_any_kindless() {
+                self.kindless_copies.remove(&hash);
             }
         }
     }
@@ -776,6 +938,8 @@ struct RankState {
     /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
     /// reach the record once the rank has a main group.
     window_forwarded: HashSet<i64>,
+    main_shown: bool,
+    window_signal: bool,
 }
 
 impl RankState {
@@ -908,16 +1072,11 @@ fn local_tier(tail: &EventTail) -> Option<KvCacheTier> {
     .flatten()
 }
 
-/// Whether `admit` then `normalize_stored` or `forward_group_stored` forwards this store; keep in step.
-fn valid_non_main_store(s: &WireStored, main_seen: bool) -> Option<(&str, Option<u32>)> {
-    let kind = s.tail.kv_cache_spec_kind.as_deref()?;
-    if MAIN_ATTENTION_KINDS.contains(&kind)
-        || local_tier(&s.tail).is_none()
-        || s.block_hashes.is_empty()
-    {
-        return None;
+fn valid_store_blocks(s: &WireStored, check_alignment: bool) -> bool {
+    if local_tier(&s.tail).is_none() || s.block_hashes.is_empty() {
+        return false;
     }
-    if !main_seen {
+    if check_alignment {
         let span = match &s.token_ids {
             WireTokens::Ids(ids) => ids.len(),
             WireTokens::Bigrams(pairs) => pairs.len(),
@@ -928,14 +1087,27 @@ fn valid_non_main_store(s: &WireStored, main_seen: bool) -> Option<(&str, Option
             .and_then(|w| s.block_hashes.len().checked_mul(w).map(|n| (w, n)))
             .is_some_and(|(w, n)| n == span || (n < span && span.is_multiple_of(w)));
         if !aligned {
-            return None;
+            return false;
         }
     }
     let mut seen = HashSet::<i64>::from_iter(s.parent_block_hash.map(|p| p.0));
-    s.block_hashes
-        .iter()
-        .all(|h| seen.insert(h.0))
+    s.block_hashes.iter().all(|h| seen.insert(h.0))
+}
+
+/// Whether `admit` then `normalize_stored` or `forward_group_stored` forwards this store; keep in step.
+fn valid_non_main_store(s: &WireStored, main_seen: bool) -> Option<(&str, Option<u32>)> {
+    let kind = s.tail.kv_cache_spec_kind.as_deref()?;
+    (!MAIN_ATTENTION_KINDS.contains(&kind) && valid_store_blocks(s, !main_seen))
         .then_some((kind, s.tail.kv_cache_spec_sliding_window))
+}
+
+fn valid_main_store(s: &WireStored) -> bool {
+    let main = match (s.tail.kv_cache_spec_kind.as_deref(), s.tail.group_idx) {
+        (Some(kind), _) => MAIN_ATTENTION_KINDS.contains(&kind),
+        (None, None) => true,
+        (None, Some(_)) => false,
+    };
+    main && valid_store_blocks(s, true)
 }
 
 impl Normalizer {
@@ -984,6 +1156,8 @@ impl Normalizer {
         reason
     }
 
+    /// Splits off removals of earlier kind-less main copies as `group_idx: None`, since once `g`
+    /// is non-main the gateway and `LiveState` route grouped removals to `g`'s lane.
     fn take_fallback_removed(
         &mut self,
         r: &mut WireRemoved,
@@ -994,13 +1168,14 @@ impl Normalizer {
             .tail
             .group_idx
             .filter(|_| r.tail.kv_cache_spec_kind.is_none())?;
-        let tier = local_tier(&r.tail)? as i32;
         let state = self.ranks.get_mut(&rank)?;
         if state.groups.get(&g) != Some(&false)
             || (state.suppressed_groups.contains(&g) && !kinds.contains_key(&g))
+            || state.tiers.values().all(|t| t.kindless_copies.is_empty())
         {
             return None;
         }
+        let tier = local_tier(&r.tail)? as i32;
         let b = state
             .tiers
             .get_mut(&tier)
@@ -1072,6 +1247,22 @@ impl Normalizer {
                 WireEvent::BlockStored(stored) => self.record_group(rank, &stored.tail, true),
                 WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, false),
                 _ => {}
+            }
+        }
+        if self
+            .ranks
+            .get(&rank)
+            .is_some_and(|s| s.window_signal && !s.main_shown)
+            && batch
+                .events
+                .iter()
+                .any(|e| matches!(e, WireEvent::BlockStored(s) if valid_main_store(s)))
+        {
+            if let Some(state) = self.ranks.get_mut(&rank) {
+                state.main_shown = true;
+                state.window_signal = false;
+                state.tiers.clear();
+                state.window_forwarded.clear();
             }
         }
         let mut kinds: HashMap<u32, (String, Option<u32>)> = HashMap::new();
@@ -1390,13 +1581,19 @@ impl Normalizer {
             lora_name,
             cache_salt,
         };
-        let blocks_state = self
-            .ranks
-            .entry(rank)
-            .or_default()
-            .tiers
-            .entry(tier as i32)
-            .or_default();
+        let rank_state = self.ranks.entry(rank).or_default();
+        if !window_only
+            && (stored.tail.kv_cache_spec_kind.is_some() || stored.tail.group_idx.is_none())
+            && !rank_state.main_shown
+        {
+            rank_state.main_shown = true;
+            if rank_state.window_signal {
+                rank_state.window_signal = false;
+                rank_state.tiers.clear();
+                rank_state.window_forwarded.clear();
+            }
+        }
+        let blocks_state = rank_state.tiers.entry(tier as i32).or_default();
         // A chain stays in one namespace, so a child fills what it omits from its parent:
         // vLLM names the salt on block 0 only, while SGLang repeats it.
         if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
@@ -1415,9 +1612,8 @@ impl Normalizer {
             }
         }
         let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
-        let kindless_group = (!window_only && stored.tail.kv_cache_spec_kind.is_none())
-            .then_some(stored.tail.group_idx)
-            .flatten();
+        let main_group = (!window_only).then_some(stored.tail.group_idx).flatten();
+        let explicit_main = stored.tail.kv_cache_spec_kind.is_some();
         let mut all_seen = true;
         for hash in &stored.block_hashes {
             match blocks_state.copies.get_mut(&hash.0) {
@@ -1437,8 +1633,8 @@ impl Normalizer {
                     }
                 }
             }
-            if let Some(group) = kindless_group {
-                blocks_state.add_kindless(group, hash.0, blocks_state.copies[&hash.0]);
+            if let Some(group) = main_group {
+                blocks_state.add_copy(group, hash.0, blocks_state.copies[&hash.0], explicit_main);
             }
         }
         if let Some(g) = window_only.then_some(stored.tail.group_idx).flatten() {
@@ -1473,9 +1669,11 @@ impl Normalizer {
 
         if window_only {
             self.counts.window_only_stores += 1;
-            self.ranks
-                .entry(rank)
-                .or_default()
+            let rank_state = self.ranks.entry(rank).or_default();
+            if !rank_state.main_shown {
+                rank_state.window_signal = true;
+            }
+            rank_state
                 .window_forwarded
                 .extend(stored.block_hashes.iter().map(|hash| hash.0));
         }
@@ -1539,7 +1737,7 @@ impl Normalizer {
             let take_group = group.filter(|_| lane == Lane::Main);
             let drop_copy = |blocks_state: &mut TierState, hash: i64| {
                 if let Some(g) = take_group {
-                    blocks_state.take_kindless(g, hash, false);
+                    blocks_state.take_copy(g, hash, false, true);
                 }
                 if let Some(copies) = blocks_state.copies.get_mut(&hash) {
                     *copies = copies.saturating_sub(1);
