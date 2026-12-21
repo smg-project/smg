@@ -4,9 +4,9 @@
 //! Why: with lanes on both sockets, a single index has every run's version, length, coverage
 //! words and child table, the arena's bump pointer and free lists, and the run slab written from
 //! both sockets; the replay's duplicated corpus turns that into true sharing, and the lane CPU
-//! per event doubles to triples against one socket. One shard per socket, written only by that
-//! socket's lanes, removes every such line: no run state is shared between shards, and the
-//! lookup, which writes nothing, reads them all.
+//! per event doubles to triples against one socket. One shard per socket, written by its lanes,
+//! shares no run state except the non-empty-worker count (updated only when a worker empties or
+//! leaves empty); the lookup, which writes nothing, reads them all.
 //!
 //! Exactness does not depend on the assignment: a shard is exact for its own workers whatever
 //! the caller's affinity, and the shards' worker sets are disjoint, so the union of their
@@ -42,7 +42,7 @@ const LOCAL_MASK: u32 = (1 << SHARD_SHIFT) - 1;
 /// A chain index per shard; see the module documentation.
 pub struct ShardedChainIndex {
     shards: Box<[ChainIndex]>,
-    nonempty_roots: Arc<AtomicUsize>,
+    nonempty_workers: Arc<AtomicUsize>,
     next_shard: AtomicUsize,
 }
 
@@ -55,12 +55,12 @@ impl ShardedChainIndex {
             "at most {} shards",
             1 << (32 - SHARD_SHIFT)
         );
-        let nonempty_roots = Arc::new(AtomicUsize::new(0));
+        let nonempty = Arc::new(AtomicUsize::new(0));
         Self {
             shards: (0..shards)
-                .map(|_| ChainIndex::with_shared_nonempty(max_workers, Arc::clone(&nonempty_roots)))
+                .map(|_| ChainIndex::with_nonempty(max_workers, Some(Arc::clone(&nonempty))))
                 .collect(),
-            nonempty_roots,
+            nonempty_workers: nonempty,
             next_shard: AtomicUsize::new(0),
         }
     }
@@ -185,9 +185,9 @@ impl ShardedChainIndex {
             .worker_block_count(Self::local_id(worker))
     }
 
-    /// Whether no worker of any shard holds a block (O(1) shared nonempty-root count).
+    /// Whether no worker of any shard holds a block (O(1) shared nonempty-worker count).
     pub fn is_empty(&self) -> bool {
-        self.nonempty_roots.load(Ordering::Acquire) == 0
+        self.nonempty_workers.load(Ordering::Acquire) == 0
     }
 
     /// Blocks held across all workers (a block two workers hold counts twice).

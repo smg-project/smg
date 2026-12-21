@@ -290,18 +290,20 @@ pub(crate) fn deepest_sharded_within_groups(
         let base = s * words_per_shard;
         let slice = &within[base..(base + words_per_shard).min(within.len())];
         let shard = index.shard(s);
-        shard.deepest_into(hashes, |h| *h, slice, cap, below, kept);
-        kept.iter_mut().for_each(|(w, _)| *w += (base * 64) as u32);
-        return;
+        shard.deepest_into(hashes, |h| *h, slice, cap, &mut *below, kept);
+        if groups.is_empty() {
+            kept.iter_mut().for_each(|(w, _)| *w += (base * 64) as u32);
+            return;
+        }
     }
-    let full = u32::try_from(hashes.len()).unwrap_or(u32::MAX);
-    let use_top = groups.is_empty() && within.len() <= 16;
     let mut gens = [0u64; 64];
     if multi {
         load_gens(&mut gens, within_mask, &mut shard_gen);
     }
-    let (mut cut, mut hit_passes) = (Cut::default(), 0usize);
-    for attempt in 0..16usize {
+    let (mut cut, mut can_prune, mut attempt) = (Cut::default(), within.len() <= 16, 0usize);
+    let mut use_top;
+    loop {
+        use_top = can_prune && groups.is_empty();
         kept.clear();
         (cut.depth, cut.count, cut.mask) = (0, 0, 0);
         let mut mask = within_mask;
@@ -322,23 +324,19 @@ pub(crate) fn deepest_sharded_within_groups(
             };
             shard.score_into(hashes, |h| *h, false, &mut hit);
         }
-        if !use_top && !groups.is_empty() {
+        if !groups.is_empty() {
+            if use_top {
+                can_prune = false;
+                if multi {
+                    load_gens(&mut gens, within_mask, &mut shard_gen);
+                }
+                continue;
+            }
             let g = Some(groups);
             keep_within_groups(g, hashes, block_size, usize::MAX, &mut |_| 0, kept);
         }
-        let has_hit = !kept.is_empty() || cut.count != 0;
-        hit_passes += usize::from(has_hit);
-        let full_hit = if use_top {
-            cut.depth >= full && kept.len() + cut.count as usize >= cap
-        } else {
-            kept.iter().filter(|&&(_, d)| d >= full).count() >= cap
-        };
-        if !multi
-            || full_hit
-            || (has_hit && hit_passes >= 2)
-            || attempt == 15
-            || !load_gens(&mut gens, within_mask, &mut shard_gen)
-        {
+        attempt += 1;
+        if !multi || attempt >= 16 || !load_gens(&mut gens, within_mask, &mut shard_gen) {
             break;
         }
     }

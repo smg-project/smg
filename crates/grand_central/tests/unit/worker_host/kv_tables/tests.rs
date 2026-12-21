@@ -1901,8 +1901,15 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
     assert!(!sharded.is_empty());
     assert_eq!(sharded.shard_gen(0), 6);
 
+    // Removing the last block leaves an empty map with retained capacity; clearing it must drop
+    // that allocation without advancing shard_gen.
+    sharded.apply_removed(w0, &[SequenceHash(1)], &mut map);
+    assert!(sharded.is_empty());
+    assert!(map.is_empty() && map.capacity() > 0);
+    assert_eq!(sharded.shard_gen(0), 8);
     sharded.apply_cleared(w0, &mut map);
     assert!(sharded.is_empty());
+    assert_eq!(map.capacity(), 0, "clear frees drained map storage");
     assert_eq!(sharded.shard_gen(0), 8);
     assert_eq!(sharded.shard_gen(1), 0);
 
@@ -1913,18 +1920,19 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
 
     let id0 = super::to_sharded(w0).expect("sharded id");
     sharded.bump_gen(id0, || {
-        assert!(sharded.is_empty(), "empty until a block is linked");
+        assert!(sharded.is_empty(), "empty until credited");
         assert_eq!(sharded.shard_gen(0), 9);
         sharded
             .index
             .apply_stored(id0, &[blk(6)], None, &mut map)
             .expect("credit inside op");
-        assert!(!sharded.is_empty(), "nonempty once linked");
+        assert!(!sharded.is_empty(), "nonempty once credited");
     });
     assert!(!sharded.is_empty());
     assert_eq!(sharded.shard_gen(0), 10);
     sharded.apply_cleared(w0, &mut map);
     assert!(sharded.is_empty());
+    assert_eq!(map.capacity(), 0);
     assert_eq!(sharded.shard_gen(0), 12);
 
     let mut w8 = 0;

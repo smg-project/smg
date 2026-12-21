@@ -361,14 +361,10 @@ impl ChainIndex {
 
     /// An index for up to `max_workers` interned workers (at most 1024).
     pub fn with_max_workers(max_workers: usize) -> Self {
-        Self::build(max_workers, None)
+        Self::with_nonempty(max_workers, None)
     }
 
-    pub(crate) fn with_shared_nonempty(max_workers: usize, shared: Arc<AtomicUsize>) -> Self {
-        Self::build(max_workers, Some(shared))
-    }
-
-    fn build(max_workers: usize, shared_nonempty: Option<Arc<AtomicUsize>>) -> Self {
+    pub(crate) fn with_nonempty(max_workers: usize, nonempty: Option<Arc<AtomicUsize>>) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
@@ -417,7 +413,7 @@ impl ChainIndex {
             runs_died: AtomicUsize::new(0),
             child_key_xor: child_keys.hash_one(0u64),
             root_nonempty: AtomicU64::new(0),
-            shared_nonempty,
+            shared_nonempty: nonempty,
         }
     }
 
@@ -540,16 +536,25 @@ impl ChainIndex {
         if blocks == 0 {
             return;
         }
-        self.worker_blocks[worker as usize].fetch_add(blocks, Ordering::Release);
+        let prev = self.worker_blocks[worker as usize].fetch_add(blocks, Ordering::Release);
+        if let Some(shared) = self.shared_nonempty.as_ref().filter(|_| prev == 0) {
+            shared.fetch_add(1, Ordering::Release);
+        }
     }
 
-    /// `Relaxed` is enough: every write of the count is an add or a take, so a load that reads
-    /// a take made behind a credit is ordered behind that credit as well.
+    /// Drops the shared nonempty count before zeroing the slot so readers never see `is_empty()`
+    /// false after every worker's block count already reached zero.
     fn debit(&self, worker: u32, blocks: usize) {
         if blocks == 0 {
             return;
         }
-        self.worker_blocks[worker as usize].fetch_sub(blocks, Ordering::Relaxed);
+        let slot = &self.worker_blocks[worker as usize];
+        if let Some(shared) = &self.shared_nonempty {
+            if slot.load(Ordering::Relaxed) == blocks {
+                shared.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        slot.fetch_sub(blocks, Ordering::Release);
     }
 
     fn distinct_add(&self, worker: u32, blocks: usize) {
@@ -721,9 +726,6 @@ impl ChainIndex {
                 if is_root(run_id) {
                     self.root_nonempty
                         .fetch_or(1u64 << run_id, Ordering::Release);
-                    if let Some(shared) = &self.shared_nonempty {
-                        shared.fetch_add(1, Ordering::Release);
-                    }
                 }
                 run.end_update();
                 return Ok(None);
@@ -766,9 +768,6 @@ impl ChainIndex {
                 if is_root(run_id) {
                     self.root_nonempty
                         .fetch_and(!(1u64 << run_id), Ordering::Release);
-                    if let Some(shared) = &self.shared_nonempty {
-                        shared.fetch_sub(1, Ordering::Release);
-                    }
                 }
                 run.end_update();
                 self.arena.free_table(table);

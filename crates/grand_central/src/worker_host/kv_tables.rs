@@ -115,6 +115,8 @@ impl DenseSharded {
     fn apply_cleared(&self, worker: u32, map: &mut ChainBlockMap) {
         if let Some(id) = to_sharded(worker).filter(|_| !map.is_empty()) {
             self.bump_gen(id, || self.index.apply_cleared(id, map));
+        } else if map.is_empty() && map.capacity() != 0 {
+            *map = ChainBlockMap::new();
         }
     }
 
