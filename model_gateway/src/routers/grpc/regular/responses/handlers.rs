@@ -90,6 +90,16 @@ async fn route_responses_sync(
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
 ) -> Response {
+    crate::observability::metrics::Metrics::record_router_request(
+        crate::observability::metrics::metrics_labels::ROUTER_GRPC,
+        ctx.pipeline.backend_type,
+        crate::observability::metrics::metrics_labels::CONNECTION_GRPC,
+        ctx.pipeline
+            .worker_registry
+            .metric_model_label(&params.model_id),
+        crate::observability::metrics::metrics_labels::ENDPOINT_RESPONSES,
+        "false",
+    );
     match non_streaming::route_responses_internal(ctx, request, params).await {
         Ok((responses_response, issued)) => {
             with_issued_session(json_response(&responses_response), issued)

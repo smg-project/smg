@@ -1739,6 +1739,7 @@ struct WatchedRoute {
     connection_mode: &'static str,
     model: Arc<str>,
     endpoint: &'static str,
+    deferred_error: Option<(&'static str, &'static str)>,
 }
 
 tokio::task_local! {
@@ -1746,6 +1747,8 @@ tokio::task_local! {
     static WATCHED_ROUTE: std::cell::Cell<Option<WatchedRoute>>;
 }
 
+/// Notes the labels of the request this task routes, so the preemption watch can count a put-out
+/// once. Called by `Metrics::record_router_request`; outside a watch it does nothing.
 pub(crate) fn note_router_request(
     router_type: &'static str,
     backend_type: &'static str,
@@ -1760,17 +1763,46 @@ pub(crate) fn note_router_request(
             connection_mode,
             model: intern_model_label(model_id),
             endpoint,
+            deferred_error: None,
         }));
     });
 }
 
-pub(crate) fn clear_router_request() {
-    let _ = WATCHED_ROUTE.try_with(|route| route.set(None));
+/// The request's terminal error is counted: the watch must not count it again. Called by
+/// `Metrics::record_router_error`, which must therefore only record terminal errors.
+pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str) -> bool {
+    WATCHED_ROUTE
+        .try_with(|route| {
+            if let Some(mut r) = route.take() {
+                r.deferred_error = Some((error_type, reason));
+                route.set(Some(r));
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+}
+
+fn emit_deferred_error() {
+    if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        if let Some((error_type, reason)) = route.deferred_error {
+            crate::observability::metrics::RouterMetrics::record_router_error(
+                route.router_type,
+                route.backend_type,
+                route.connection_mode,
+                &route.model,
+                route.endpoint,
+                error_type,
+                reason,
+            );
+        }
+    }
 }
 
 fn record_preempted_error(answer: &Response) {
     if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
-        Metrics::record_router_error(
+        crate::observability::metrics::RouterMetrics::record_router_error(
             route.router_type,
             route.backend_type,
             route.connection_mode,
@@ -1884,6 +1916,7 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
                     if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
                         attach_preemptible(answer, wait);
                     }
+                    emit_deferred_error();
                     Poll::Ready(ended)
                 }
                 (Poll::Pending, Poll::Pending) => {

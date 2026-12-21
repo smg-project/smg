@@ -747,7 +747,7 @@ async fn a_watched_preemption_does_not_double_count_and_a_drop_records_no_error(
     let (registry, policies) = with_the_right();
     let drop_recorder = PrometheusBuilder::new().build_recorder();
     let drop_handle = drop_recorder.handle();
-    {
+    ::metrics::with_local_recorder(&drop_recorder, || {
         let work = async {
             Metrics::record_router_request(
                 metrics_labels::ROUTER_HTTP,
@@ -763,13 +763,131 @@ async fn a_watched_preemption_does_not_double_count_and_a_drop_records_no_error(
             std::future::pending::<Response>().await
         };
         let mut disconnected = pin!(watched(&policies, work));
-        let (parked, _) =
-            ::metrics::with_local_recorder(&drop_recorder, || poll_noting(disconnected.as_mut()));
+        let (parked, _) = poll_noting(disconnected.as_mut());
         assert!(parked.is_pending());
-    }
+    });
     let page = drop_handle.render();
     assert!(
         !page.contains("smg_router_request_errors_total{"),
         "client disconnect must record no router error:\n{page}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backend_500_racing_preemption_records_only_the_winning_response_error() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use tokio::sync::oneshot;
+
+    use crate::{
+        observability::metrics::{metrics_labels, Metrics},
+        routers::{
+            error,
+            grpc::utils::{error_reason_for_response, error_type_for_response},
+        },
+    };
+
+    let (registry, policies) = with_the_right();
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let (go, ready) = oneshot::channel::<()>();
+    let work = async {
+        Metrics::record_router_request(
+            metrics_labels::ROUTER_HTTP,
+            metrics_labels::BACKEND_REGULAR,
+            metrics_labels::CONNECTION_HTTP,
+            "m",
+            metrics_labels::ENDPOINT_CHAT,
+            "false",
+        );
+        let hold = RequestHold::default();
+        let _placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        ready.await.expect("wake work");
+        let answer = error::internal_error("backend_failure", "boom");
+        Metrics::record_router_error(
+            metrics_labels::ROUTER_HTTP,
+            metrics_labels::BACKEND_REGULAR,
+            metrics_labels::CONNECTION_HTTP,
+            "m",
+            metrics_labels::ENDPOINT_CHAT,
+            error_type_for_response(&answer),
+            error_reason_for_response(&answer),
+        );
+        answer
+    };
+    let mut victim = pin!(watched(&policies, work));
+    let (parked, _) = ::metrics::with_local_recorder(&recorder, || poll_noting(victim.as_mut()));
+    assert!(parked.is_pending());
+    let turning = arrival(&registry, &policies);
+    go.send(()).expect("signal work");
+    let (answer, _) = ::metrics::with_local_recorder(&recorder, || poll_noting(victim.as_mut()));
+    let Poll::Ready(refusal) = answer else {
+        panic!("the watch answers a request that was put out");
+    };
+    assert_put_out(&refusal);
+    placed_at_its_turn(turning, &registry, &policies).await;
+
+    let page = handle.render();
+    let rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains(r#"error_type="unavailable""#), "{rows:?}");
+    assert!(rows[0].contains(r#"reason="overload_shed""#), "{rows:?}");
+    assert!(rows[0].ends_with(" 1"), "{rows:?}");
+
+    let (registry, policies) = with_the_right();
+    let winner_recorder = PrometheusBuilder::new().build_recorder();
+    let winner_handle = winner_recorder.handle();
+    let (go, ready) = oneshot::channel::<()>();
+    let work = async {
+        Metrics::record_router_request(
+            metrics_labels::ROUTER_HTTP,
+            metrics_labels::BACKEND_REGULAR,
+            metrics_labels::CONNECTION_HTTP,
+            "m",
+            metrics_labels::ENDPOINT_CHAT,
+            "false",
+        );
+        let hold = RequestHold::default();
+        let _placed =
+            ask_as(&registry, &policies, ("", UNDER), &hold).expect("the load limit has room");
+        ready.await.expect("wake work");
+        let answer = error::internal_error("backend_failure", "boom");
+        Metrics::record_router_error(
+            metrics_labels::ROUTER_HTTP,
+            metrics_labels::BACKEND_REGULAR,
+            metrics_labels::CONNECTION_HTTP,
+            "m",
+            metrics_labels::ENDPOINT_CHAT,
+            error_type_for_response(&answer),
+            error_reason_for_response(&answer),
+        );
+        answer
+    };
+    let mut watched_err = pin!(watched(&policies, work));
+    let (parked, _) =
+        ::metrics::with_local_recorder(&winner_recorder, || poll_noting(watched_err.as_mut()));
+    assert!(parked.is_pending());
+    go.send(()).expect("signal work");
+    let (answer, _) =
+        ::metrics::with_local_recorder(&winner_recorder, || poll_noting(watched_err.as_mut()));
+    let Poll::Ready(failure) = answer else {
+        panic!("the watch forwards the backend 500 when nobody put the request out");
+    };
+    assert_eq!(failure.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let page = winner_handle.render();
+    let rows: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].contains(r#"error_type="backend_error""#),
+        "{rows:?}"
+    );
+    assert!(rows[0].contains(r#"reason="internal""#), "{rows:?}");
+    assert!(rows[0].ends_with(" 1"), "{rows:?}");
 }

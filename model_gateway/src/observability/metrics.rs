@@ -1342,6 +1342,8 @@ pub struct StreamingMetricsParams<'a> {
 }
 
 impl Metrics {
+    /// Records a router request and notes its labels for the preemption watch, which counts a put-out
+    /// once. Must be called on the watched task itself, not in a spawned one.
     pub fn record_router_request(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1383,6 +1385,8 @@ impl Metrics {
             duration,
         );
     }
+    /// Records a terminal router error and clears the preemption watch labels so it does not count
+    /// the request again. Must only record terminal errors.
     pub fn record_router_error(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1392,7 +1396,9 @@ impl Metrics {
         error_type: &'static str,
         reason: &'static str,
     ) {
-        placement::clear_router_request();
+        if placement::defer_router_error(error_type, reason) {
+            return;
+        }
         RouterMetrics::record_router_error(
             router_type,
             backend_type,
