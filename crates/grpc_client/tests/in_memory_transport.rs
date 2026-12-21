@@ -506,6 +506,7 @@ async fn connect_with_connector_redials_after_connection_drop() {
     let mut stream = client.subscribe_kv_events(1).await.unwrap();
     assert_eq!(stream.message().await.unwrap().unwrap().sequence_number, 2);
     drop(stream);
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
 
     handles
         .lock()
@@ -579,7 +580,10 @@ async fn from_connector_recovers_after_refusal_and_bounds_stalled_dials() {
 
     *mode.lock().unwrap_or_else(PoisonError::into_inner) = Mode::Stall;
     let before_timeout = Instant::now();
-    let timed_out = client.health_check().await.unwrap_err();
+    let timed_out = tokio::time::timeout(Duration::from_secs(30), client.health_check())
+        .await
+        .expect("stalled dial should hit connect timeout")
+        .unwrap_err();
     assert_eq!(before_timeout.elapsed(), DEFAULT_CONNECT_TIMEOUT);
     assert_eq!(timed_out.code(), Code::Unavailable);
     assert!(
@@ -623,7 +627,10 @@ async fn silent_duplex_peer_triggers_keep_alive_timeout_under_paused_clock() {
     let _ = silence_tx.send(());
 
     let silent_since = Instant::now();
-    let status = stream.message().await.unwrap_err();
+    let status = tokio::time::timeout(Duration::from_secs(120), stream.message())
+        .await
+        .expect("silent duplex peer should trigger keep-alive timeout")
+        .unwrap_err();
     assert_eq!(status.code(), Code::Unavailable);
     assert!(
         is_keep_alive_timeout(&status),
