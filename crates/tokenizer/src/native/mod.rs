@@ -1450,6 +1450,8 @@ impl ControlMatcher {
         false
     }
 
+    /// The answer of `self.added.ranges(text).eq(controls.iter().cloned())`, through the
+    /// first-byte scan and the exact-spelling table where [`Self::build`] made them.
     pub(crate) fn ranges_equal(&self, text: &str, controls: &[Range<usize>]) -> bool {
         let (
             Some(fast),
