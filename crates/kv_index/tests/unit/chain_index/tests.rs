@@ -311,11 +311,11 @@ fn a_short_chain_grown_block_by_block_sits_in_a_twelve_word_class() {
     }
     assert_eq!(scores(&index, &held), vec![(w, 12)]);
     let at = mw.get(blocks[11].seq_hash).expect("held");
-    let run = index.slab.run(at.run);
+    let (run, writer) = index.slab.run_and_writer(at.run);
     assert_eq!(run.len(), 12, "one run");
     let (block, engine) = (
         run.block.load(Ordering::Relaxed),
-        run.engine.load(Ordering::Relaxed),
+        writer.engine.load(Ordering::Relaxed),
     );
     assert_eq!(
         index.arena.array_capacity(block),
@@ -1328,10 +1328,10 @@ fn the_engine_twin_is_as_large_as_a_recycled_content_array() {
         .apply_stored(w, &blocks[..140], None, &mut mw)
         .expect("first store");
     let run_id = mw.get(blocks[0].seq_hash).expect("mapped").run;
-    let run = index.slab.run(run_id);
+    let (run, writer) = index.slab.run_and_writer(run_id);
     let (block, engine) = (
         run.block.load(Ordering::Relaxed),
-        run.engine.load(Ordering::Relaxed),
+        writer.engine.load(Ordering::Relaxed),
     );
     assert_eq!(block, big, "the recycled array was taken");
     assert!(
@@ -1931,13 +1931,15 @@ fn the_deepest_read_keeps_only_the_workers_its_caller_names() {
 }
 
 fn slab_chunk_bytes(words: usize) -> usize {
-    RUN_CHUNK * (size_of::<Run>() + words * size_of::<AtomicU64>())
+    RUN_CHUNK * (size_of::<Run>() + size_of::<RunWriter>() + words * size_of::<AtomicU64>())
         + size_of::<OnceLock<Box<[AtomicU64]>>>()
 }
 
 #[test]
 fn a_run_header_is_48_bytes() {
-    assert_eq!(size_of::<Run>(), 48);
+    assert_eq!(size_of::<Run>(), 32);
+    assert_eq!(size_of::<RunWriter>(), 16);
+    assert_eq!(size_of::<Run>() + size_of::<RunWriter>(), 48);
     let index = ChainIndex::new();
     let worker = index.intern_worker("w0").expect("id");
     let mut map = ChainBlockMap::default();
@@ -1945,6 +1947,114 @@ fn a_run_header_is_48_bytes() {
         .apply_stored(worker, &blocks_of(&[content(43, 0)]), None, &mut map)
         .expect("stored");
     assert_eq!(index.stats().slab_bytes, 1024 * 56 + 24);
+}
+
+#[test]
+fn split_run_and_writer_arrays_index_across_chunks_and_dir_blocks() {
+    assert!(align_of::<RunArrays>() >= 64);
+    assert_eq!(size_of::<RunArrays>(), RUN_CHUNK * 48);
+    assert_eq!(size_of::<RunChunk>(), 4 * size_of::<usize>());
+
+    let slab = RunSlab::new(4);
+    let dir_block = slab.first.len();
+    let ids = [
+        0u32,
+        1,
+        (RUN_CHUNK - 1) as u32,
+        (RUN_CHUNK + 5) as u32,
+        ((dir_block + 2) * RUN_CHUNK + 7) as u32,
+        ((2 * dir_block + 3) * RUN_CHUNK + 11) as u32,
+    ];
+    for (idx, &id) in ids.iter().enumerate() {
+        let (run, writer) = slab.run_and_writer(id);
+        let (run_cov, writer_cov, cov) = slab.run_writer_and_coverage(id);
+        let (run_only_cov, _) = slab.run_and_coverage(id);
+        assert!(std::ptr::eq(run, slab.run(id)));
+        assert!(std::ptr::eq(writer, slab.writer(id)));
+        assert!(std::ptr::eq(run, run_cov));
+        assert!(std::ptr::eq(writer, writer_cov));
+        assert!(std::ptr::eq(run, run_only_cov));
+        let arrays_addr =
+            std::ptr::from_ref(&*slab.chunk((id as usize) >> RUN_CHUNK_BITS).arrays) as usize;
+        assert_eq!(arrays_addr % 64, 0);
+        let run_addr = std::ptr::from_ref(run) as usize;
+        let writer_addr = std::ptr::from_ref(writer) as usize;
+        assert_eq!(run_addr % size_of::<Run>(), 0);
+        assert!(run_addr % 64 + size_of::<Run>() <= 64);
+        assert!(run_addr.abs_diff(writer_addr) >= RUN_CHUNK * size_of::<RunWriter>());
+
+        let marker = (idx as u32) + 10;
+        let window = Window {
+            block: marker,
+            base: marker + 1,
+            engine: marker + 2,
+            len: marker + 3,
+            children: marker + 4,
+            partials: marker + 5,
+            forwards: marker + 6,
+        };
+        run.reincarnate(writer, idx + 1, marker + 7, window);
+        set(cov, (idx as u32) * 3);
+    }
+
+    assert_eq!(slab.chunk_bytes(), 4 * slab_chunk_bytes(1));
+    for (idx, &id) in ids.iter().enumerate() {
+        let marker = (idx as u32) + 10;
+        let (run, writer, cov) = slab.run_writer_and_coverage(id);
+        assert_eq!(run.generation(), 1);
+        assert_eq!(run.start(), idx + 1);
+        assert_eq!(writer.parent.load(Ordering::Relaxed), marker + 7);
+        let (read_w, v1) = run.snapshot();
+        let (full_w, v2) = run.snapshot_full(writer);
+        assert_eq!(v1, v2);
+        assert_eq!(
+            (
+                read_w.block,
+                read_w.base,
+                read_w.len,
+                read_w.children,
+                read_w.partials
+            ),
+            (marker, marker + 1, marker + 3, marker + 4, marker + 5)
+        );
+        assert_eq!(
+            (full_w.block, full_w.engine, full_w.forwards),
+            (marker, marker + 2, marker + 6)
+        );
+        assert!(has(cov, (idx as u32) * 3));
+    }
+
+    slab.live_words.store(2, Ordering::Release);
+    let _ = slab.chunk(dir_block + 5);
+    assert_eq!(
+        slab.chunk_bytes(),
+        4 * slab_chunk_bytes(1) + slab_chunk_bytes(4)
+    );
+}
+
+#[test]
+fn run_writer_wait_inflight_blocks_until_drained() {
+    use std::sync::atomic::AtomicBool;
+    let writer = RunWriter::blank();
+    writer.inflight.store(1, Ordering::SeqCst);
+    let entered = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            entered.store(true, Ordering::Release);
+            writer.wait_inflight();
+            done.store(true, Ordering::Release);
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        for _ in 0..64 {
+            assert!(!done.load(Ordering::Acquire));
+            std::thread::yield_now();
+        }
+        writer.inflight.store(0, Ordering::SeqCst);
+    });
+    assert!(done.load(Ordering::Acquire));
 }
 
 #[test]
@@ -1961,9 +2071,11 @@ fn a_fleet_within_one_word_holds_one_coverage_word_a_run() {
     }
     let stats = index.stats();
     assert_eq!(stats.slab_bytes, slab_chunk_bytes(1));
+    assert_eq!(stats.arena_chunk_bytes, index.arena.chunk_bytes());
+    assert!(stats.arena_chunk_bytes > 0);
     assert_eq!(
         stats.header_bytes,
-        stats.runs_allocated * (size_of::<Run>() + size_of::<AtomicU64>())
+        stats.runs_allocated * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>())
     );
     let mut holders = scores(&index, &held);
     holders.sort_unstable();
@@ -2699,7 +2811,7 @@ fn discard_run_kills_releases_arena_and_recycles_id() {
         .expect("run");
     set(index.slab.coverage(run_id), w);
     index.discard_run(run_id, w);
-    assert!(index.slab.run(run_id).meta.lock().dead);
+    assert!(index.slab.writer(run_id).meta.lock().dead);
     assert!(!has(index.slab.coverage(run_id), w));
     assert_eq!(words_in_use(&index), words_before);
     let stats_after = index.stats();
@@ -2917,7 +3029,7 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
 
     let all: Vec<SequenceHash> = blocks.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(holder, &all, &mut map);
-    assert!(index.slab.run(run_id).meta.lock().dead);
+    assert!(index.slab.writer(run_id).meta.lock().dead);
     let mut dead_offsets = vec![3, 1];
     assert!(!index.remove_from_run(
         holder,

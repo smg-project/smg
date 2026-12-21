@@ -118,9 +118,12 @@ fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     let mut document = by_ring("epd", BY_KEY, [sides, sides], "");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers.push("x-chat".to_owned());
-    for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
-        let rule = format!(r#"{{"sticky_header":"{header}","sides":["prefill"]}}"#);
-        let rule = serde_json::from_str(&rule).expect("a sessions rule");
+    document.view.routing_key = Some(
+        serde_json::from_str(r#"{"sources":[{"header":"x-talk"},{"header":"x-chat"}]}"#)
+            .expect("a routing key"),
+    );
+    for at in 0..2 {
+        let rule = serde_json::from_str(r#"{"sides":["prefill"]}"#).expect("a sessions rule");
         document.set_rule(at, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
@@ -140,29 +143,46 @@ fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     for turn in 1..=8 {
         let (talk, chat) = (format!("t-{turn}"), format!("c-{turn}"));
         let (talk, chat) = (talk.as_str(), chat.as_str());
-        let headers = [("x-talk", talk), ("x-chat", chat)];
-        let sized = |tokens: &'static [u32]| PlaceRequest {
-            prompt: Prompt {
-                tokens: Some(tokens),
-                ..Prompt::NONE
-            },
-            headers: &headers,
-            ring: Some(lent),
-            decode_again: true,
-            ..asking(three.lists((&[PLAIN; 2], &[1; 2])), items)
-        };
-        for (first, again, keys) in [
-            (LONG, LONG, [talk, talk]),
-            (SHORT, SHORT, [chat, chat]),
-            (LONG, SHORT, [talk, chat]),
-            (SHORT, LONG, [chat, talk]),
+        let both = [("x-talk", talk), ("x-chat", chat)];
+        let fallback = [("x-chat", chat)];
+        for (first, again, first_h, again_h, keys) in [
+            (
+                LONG,
+                LONG,
+                &both as &dyn HeaderRead,
+                &both as &dyn HeaderRead,
+                [talk, talk],
+            ),
+            (SHORT, SHORT, &fallback, &fallback, [chat, chat]),
+            (LONG, SHORT, &both, &fallback, [talk, chat]),
+            (SHORT, LONG, &fallback, &both, [chat, talk]),
         ] {
             let sizes = (first.len(), again.len());
-            let mut placement = engine.place(&sized(first)).expect("a placement");
+            let first_req = PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(first),
+                    ..Prompt::NONE
+                },
+                headers: first_h,
+                ring: Some(lent),
+                decode_again: true,
+                ..asking(three.lists((&[PLAIN; 2], &[1; 2])), items)
+            };
+            let again_req = PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(again),
+                    ..Prompt::NONE
+                },
+                headers: again_h,
+                ring: Some(lent),
+                decode_again: true,
+                ..asking(three.lists((&[PLAIN; 2], &[1; 2])), items)
+            };
+            let mut placement = engine.place(&first_req).expect("a placement");
             let decode = three.places(&placement).1;
             assert_eq!(decode, home(keys[0]), "turn {turn}, {sizes:?}: the first");
             placement.sent(Side::Prefill);
-            assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
+            assert_eq!(placement.decode_again(&again_req), Ok(()), "{sizes:?}");
             let decode = three.places(&placement).1;
             assert_eq!(decode, home(keys[1]), "turn {turn}, {sizes:?}: the later");
             homes.insert(decode);

@@ -8,7 +8,7 @@ use tracing::info;
 
 use super::{State, HEALTHY, SERVER_TYPE};
 use crate::{
-    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     servicer::proto_token_ids,
 };
 
@@ -218,11 +218,11 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
     let client = state.shared.loads_engine()?;
     let ready = client.ready_response();
     let max_running_requests = state.shared.running_window(state.model.max_num_seqs);
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let (loads, _, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        ranks,
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures, max_running_requests),
         |dp_rank, max_total_num_tokens| {
@@ -242,20 +242,21 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
     })
 }
 
-/// A `dp_rank` of `None` names rank 0; no entry before the engine connects or for a rank past the
-/// connected ones.
+/// A `dp_rank` of `None` names the lowest managed rank; no entry before the engine connects or for
+/// an unmanaged rank.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(vllm::SchedulerLoad, bool)> {
+) -> Option<(vllm::SchedulerLoad, Sample)> {
     let client = state.shared.engine().ok()?;
     let max_running_requests = state.shared.running_window(state.model.max_num_seqs);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
-        |index| client.rank_load(index),
+        |index| crate::load_report::client_sample(client, index),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        state.shared.rank_count(state.model.data_parallel_size),
+        &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, max_running_requests),
+        |sample, figures| reported_entry(state, &sample.snapshot, figures, max_running_requests),
         |rank, max_total_num_tokens| {
             unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
         },

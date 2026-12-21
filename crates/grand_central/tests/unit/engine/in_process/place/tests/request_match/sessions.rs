@@ -12,7 +12,7 @@ pub(super) fn keyed_by_binding(
 pub(super) fn by_size(long: &str, short: &str, rules: &str) -> &'static InProcess {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
-        "view":{{"headers":["x-talk","x-chat"]}},
+        "view":{{"headers":["x-talk","x-chat"],"routing_key":{{"sources":[{{"header":"x-talk"}},{{"header":"x-chat"}}]}}}},
         "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
         "sessions":{rules},
         "bindings":[
@@ -23,11 +23,11 @@ pub(super) fn by_size(long: &str, short: &str, rules: &str) -> &'static InProces
     keyed_by_binding(&document, StageRegistry::builtin())
 }
 
-const TWO_RULES: &str = r#"{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}}"#;
+const TWO_RULES: &str = r#"{"talk":{},"chat":{"ttl_s":600}}"#;
 const BY_TALK: &str = r#","sessions":"talk""#;
 const BY_CHAT: &str = r#","sessions":"chat""#;
 
-const ONE_RULE: &str = r#"{"sticky":{"sticky_header":"x-talk"}}"#;
+const ONE_RULE: &str = r#"{"sticky":{}}"#;
 const STICKY: &str = r#","sessions":"sticky""#;
 
 pub(super) type Sent = (usize, Option<String>, Option<u32>);
@@ -94,19 +94,18 @@ pub(super) fn moved(sent: &[Sent]) -> bool {
 #[test]
 fn a_keyed_request_is_pinned_under_the_rule_of_the_binding_that_takes_it() {
     let host = Host::of(by_size(BY_TALK, BY_CHAT, TWO_RULES));
-    let (talk, chat) = ([("x-talk", "t-1")], [("x-chat", "c-1")]);
-    for (tokens, own, other, binding) in [
-        (8, &talk as &dyn HeaderRead, &chat as &dyn HeaderRead, 0),
-        (7, &chat, &talk, 1),
+    let (talk, chat, none) = ([("x-talk", "t-1")], [("x-chat", "c-1")], ());
+    for (tokens, own, key, binding) in [
+        (8, &talk as &dyn HeaderRead, "t-1", 0),
+        (7, &chat, "c-1", 1),
     ] {
-        let key = if binding == 0 { "t-1" } else { "c-1" };
         let pinned = host.sent(tokens, own);
         assert_eq!(pinned.1.as_deref(), Some(key), "binding {binding}");
         assert_eq!(pinned.2, Some(binding));
         for again in host.four(tokens, own) {
             assert_eq!(again, pinned, "binding {binding}");
         }
-        let unkeyed = host.four(tokens, other);
+        let unkeyed = host.four(tokens, &none);
         assert!(moved(&unkeyed), "{unkeyed:?}");
         for (_, key, at) in unkeyed {
             assert_eq!((key, at), (None, Some(binding)));
@@ -135,17 +134,19 @@ fn the_bindings_of_a_model_share_a_keys_pin() {
 }
 
 #[test]
-fn a_request_whose_binding_states_no_rule_carries_no_key() {
+fn a_request_whose_binding_states_no_rule_is_not_pinned() {
     let session = [("x-talk", "s-1")];
     for (long, short, ruled, plain) in [(STICKY, "", 8, 7), ("", STICKY, 7, 8)] {
         let host = Host::of(by_size(long, short, ONE_RULE));
         let pinned = host.sent(ruled, &session);
         assert_eq!(pinned.1.as_deref(), Some("s-1"), "a rule on {ruled} tokens");
-        let unkeyed = host.four(plain, &session);
-        assert!(moved(&unkeyed), "{unkeyed:?}");
+        let unpinned = host.four(plain, &session);
+        assert!(moved(&unpinned), "{unpinned:?}");
         assert!(
-            unkeyed.iter().all(|(_, key, _)| key.is_none()),
-            "{unkeyed:?}"
+            unpinned
+                .iter()
+                .all(|(_, key, _)| key.as_deref() == Some("s-1")),
+            "{unpinned:?}"
         );
         assert_eq!(
             host.sent(ruled, &session),
@@ -158,10 +159,10 @@ fn a_request_whose_binding_states_no_rule_carries_no_key() {
 #[test]
 fn a_tenant_stated_by_its_fingerprint_is_keyed_by_the_rule_of_its_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
         "tenants":{"acme":{}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","tenant":"acme"},"profile":"turns",
            "sessions":"sticky"},
@@ -176,10 +177,10 @@ fn a_tenant_stated_by_its_fingerprint_is_keyed_by_the_rule_of_its_binding() {
     for turn in 0..4 {
         assert_eq!(host.sent_by(acme, 1, &session), pinned, "turn {turn}");
     }
-    let unkeyed = [(); 4].map(|()| host.sent_by(other, 1, &session));
-    assert!(moved(&unkeyed), "{unkeyed:?}");
-    for (_, key, binding) in unkeyed {
-        assert_eq!((key, binding), (None, Some(1)));
+    let unpinned = [(); 4].map(|()| host.sent_by(other, 1, &session));
+    assert!(moved(&unpinned), "{unpinned:?}");
+    for (_, key, binding) in unpinned {
+        assert_eq!((key.as_deref(), binding), (Some("s-1"), Some(1)));
     }
     assert_eq!(host.sent_by(acme, 1, &session), pinned);
 }
@@ -187,11 +188,11 @@ fn a_tenant_stated_by_its_fingerprint_is_keyed_by_the_rule_of_its_binding() {
 #[test]
 fn a_canary_beside_a_rule_and_a_match_draws_a_session_by_its_key() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "turns":{"filter":["healthy"],"pick":"round-robin"},
           "next":{"filter":["healthy"],"pick":"random"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
            "sessions":"sticky",
@@ -230,11 +231,11 @@ fn a_canary_beside_a_rule_and_a_match_draws_a_session_by_its_key() {
 #[test]
 fn a_named_request_of_a_session_is_pinned_by_the_rule_of_its_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "first":{"filter":["healthy"],"pick":"passthrough"},
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"first",
            "override":"allowed","sessions":"sticky"},
@@ -290,9 +291,9 @@ fn a_named_request_of_a_session_is_pinned_by_the_rule_of_its_binding() {
 #[test]
 fn a_labelled_bindings_session_is_pinned_among_the_workers_that_carry_its_labels() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
-        "view":{"headers":["x-talk"],"labels":["tier=gold"]},
+        "view":{"headers":["x-talk"],"labels":["tier=gold"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
            "profile":"turns","sessions":"sticky"},

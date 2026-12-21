@@ -3,7 +3,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicUsize, Ordering::Relaxed},
-        Arc,
+        mpsc, Arc,
     },
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::time::timeout;
 use tokio_stream::StreamExt as _;
 
-use super::apply_pushes;
+use super::{apply_pushes, PushReader};
 use crate::{
     document::{
         operator::{
@@ -24,7 +24,7 @@ use crate::{
     engine::InProcess,
     service::{
         client::tests::Peer,
-        proto::{controller_frame, gateway_frame, Hello, SpecAck, SpecPush},
+        proto::{controller_frame, gateway_frame, Hello, ModelHashing, SpecAck, SpecPush},
         protocol::{settings_digest, SpecState},
     },
     stages::StageRegistry,
@@ -384,9 +384,10 @@ async fn pushed_under(catalog: Arc<StageRegistry>, text: &str) -> (SpecAck, usiz
 async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
     use crate::{document::spec::SpecError, tests::logs::CapturedLogs};
 
-    const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n\
+    const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n  \
+        routing_key: {sources: [{header: x-talk}]}\n\
         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
-        sessions: {sticky: {sticky_header: x-talk}}\n\
+        sessions: {sticky: {issue_session_id: true}}\n\
         bindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  \
         sessions: sticky\n- profile: default\n";
     const REFUSAL: &str = "bindings[1].sessions: a sessions key chosen by a fact of the request \
@@ -401,22 +402,27 @@ async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
             .count()
     };
 
+    let issuing = Arc::new(StageRegistry::builtin().issuing_session_ids());
     let read = Format::Yaml
         .read(RULED.as_bytes())
         .expect("the fixture reads");
     assert!(matches!(
-        AppliedSpec::validate_in(&read, &stock(), &[]),
+        AppliedSpec::validate_in(&read, &issuing, &[]),
         Err(SpecError::NotAlikeInBuild { path, other: 0, .. }) if path == "bindings[1].sessions"
     ));
 
     let kept = (refused(3, REFUSAL), 0, 1);
-    let ran = pushed_under(stock(), RULED).await;
+    let ran = pushed_under(Arc::clone(&issuing), RULED).await;
     assert_eq!(ran, kept, "the document it ran stands");
     assert_eq!(warned(), 1, "one warning");
 
-    let by_binding = Arc::new(StageRegistry::builtin().keying_by_binding());
+    let by_binding = Arc::new(
+        StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding(),
+    );
     assert_eq!(pushed_under(by_binding, RULED).await, (taken(3), 1, 2));
-    assert_eq!(pushed_under(stock(), &one_key).await, (taken(3), 1, 2));
+    assert_eq!(pushed_under(issuing, &one_key).await, (taken(3), 1, 2));
     assert_eq!(warned(), 1, "and no second one");
 }
 
@@ -676,4 +682,106 @@ async fn a_gateway_whose_controller_left_ahead_of_a_count_is_one_host_a_grace_pe
     assert_eq!(hosts(&engine), 1, "the reader states it at its next poll");
     engine.upkeep(Instant::now());
     assert!(!engine.awaits_hosts(), "one host alone awaits nothing");
+}
+
+#[test]
+fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("a single-blocking-thread runtime");
+    runtime.block_on(async {
+        let hashing = |block_size| {
+            vec![ModelHashing {
+                model: "model-a".to_owned(),
+                block_size,
+                ..ModelHashing::default()
+            }]
+        };
+        let old_peer = Peer::hashing(1, hashing(256));
+        let new_peer = Peer::hashing(1, hashing(64));
+        old_peer.counting(TERM, 1, Some(member(7, &with_line(RANDOM, 3), "yaml")));
+        new_peer.counting(TERM, 4, None);
+        let mut seen = old_peer.link.spec_pushes();
+        timeout(WAIT, seen.next())
+            .await
+            .expect("the push arrives in time")
+            .expect("the link holds the push");
+        let mut new_counts = new_peer.link.gateways();
+        timeout(WAIT, async {
+            while *new_counts.borrow_and_update() != 4 {
+                new_counts.changed().await.expect("the new link stands");
+            }
+        })
+        .await
+        .expect("the new link reads its gateway count");
+        assert_eq!(*old_peer.link.gateways().borrow(), 1);
+
+        let engine: &'static InProcess =
+            Box::leak(Box::new(InProcess::new(validated(LEAST_LOAD, 1))));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx
+            .recv_timeout(WAIT)
+            .expect("blocker occupies the blocking thread");
+
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let old_reader = PushReader::start(
+            old_peer.link.clone(),
+            engine,
+            StageRegistry::builtin(),
+            Vec::new(),
+            move |_, _| {
+                let _ = ran_tx.send(());
+                Ok(())
+            },
+        );
+        assert_eq!(engine.affinity().block_size("model-a"), Some(256));
+        drop(old_reader);
+
+        let new_reader = PushReader::start(
+            new_peer.link.clone(),
+            engine,
+            StageRegistry::builtin(),
+            Vec::new(),
+            |_, spec| engine.apply(spec),
+        );
+        assert_eq!(engine.affinity().block_size("model-a"), Some(64));
+
+        // Release the blocking thread without yielding so the retired reader runs its first poll
+        // before the supervisor signals shutdown.
+        let _ = release_tx.send(());
+        ran_rx
+            .recv_timeout(WAIT)
+            .expect("the retired reader polled its loop");
+        assert_eq!(
+            engine.affinity().block_size("model-a"),
+            Some(64),
+            "a delayed retired push reader must not rebind affinity to the old link"
+        );
+        assert_eq!(
+            hosts(engine),
+            1,
+            "the retired reader wrote its own gateway count before shutdown"
+        );
+
+        blocker.await.expect("blocker exits");
+        let _ = timeout(WAIT, async {
+            while hosts(engine) != 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            hosts(engine),
+            4,
+            "a replacement push reader must restore its gateway count after a retired reader runs"
+        );
+        new_reader.stop().await;
+    });
 }

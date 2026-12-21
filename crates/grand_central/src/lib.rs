@@ -6,7 +6,7 @@
 //!   clocks stay local. Only durations cross the wire for those clocks.
 //! - Validation resolves built-in and registered stage names once per [`document::PolicySpec`]
 //!   (`apiVersion: smg.policy/v1`, no `kind`). Read [`document::Needs`] at apply time.
-//!   Without `view.routing_key`, use the binding's sessions headers or no key if it has no rule.
+//!   Without `view.routing_key`, no request carries a key and no binding may name a sessions rule.
 //! - Scorers and pickers allocate nothing per decision. A decision alone books nothing; issuing
 //!   a pick files its lease and books the first target. A deferred pair decode sent without a
 //!   decode call is issued at dispatch on the target actually taken. With a

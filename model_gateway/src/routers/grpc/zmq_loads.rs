@@ -13,6 +13,7 @@ struct ZmqLoads {
     client: ZmqEngineClient,
     updates: watch::Receiver<()>,
     ranks: Vec<(i32, u32)>,
+    dp_rank_mask: Option<u64>,
     seen: Vec<Option<Instant>>,
     pending: VecDeque<(i32, NativeLoad, Instant)>,
     sample: u64,
@@ -54,6 +55,7 @@ impl ZmqLoads {
                         token_usage: load.kv_cache_usage,
                         active_token_usage: load.active_kv_usage,
                         dp_rank_count: u32::try_from(self.client.engine_count()).ok(),
+                        dp_rank_mask: self.dp_rank_mask,
                         num_resident_tokens: load.num_resident_tokens,
                         estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
                         estimated_prefill_token_rate: load.estimated_prefill_token_rate,
@@ -102,6 +104,12 @@ pub(super) fn records(
             "ZMQ engine has no idle load heartbeat",
         ));
     }
+    let dp_rank_mask = smg_grpc_client::engine_load::dp_rank_mask_of(
+        client
+            .load_rank_indices(None)
+            .into_iter()
+            .map(|(rank, _)| rank),
+    );
     let ranks = client.load_rank_indices(dp_rank);
     let updates = client.load_updates();
     let seen = vec![None; ranks.len()];
@@ -109,6 +117,7 @@ pub(super) fn records(
         client: client.clone(),
         updates,
         ranks,
+        dp_rank_mask,
         seen,
         pending: VecDeque::new(),
         sample: 0,
@@ -120,4 +129,75 @@ pub(super) fn records(
             Ok(Some((batch, state)))
         },
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use engine_zmq_client::{
+        codec::encode_msgpack,
+        mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::{handshake::EngineCoreReadyResponse, tokenspeed::output::BatchTokenIDOutSlim},
+        EngineId,
+    };
+    use futures::StreamExt;
+    use smg_worker::worker::RuntimeType;
+
+    use super::*;
+    use crate::routers::grpc::zmq_client::EosTokenIds;
+
+    #[tokio::test]
+    async fn direct_zmq_load_records_stamp_full_connection_dp_rank_mask_even_when_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let ranks = (0_u32..2).map(|i| {
+            connect_to_frontend(
+                &hs,
+                EngineId::from_engine_index(i),
+                EngineCoreReadyResponse {
+                    data_parallel_size: 2,
+                    data_parallel_rank: i,
+                    ..default_ready_response()
+                },
+            )
+        });
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                2,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::TokenSpeed,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all(ranks),
+        );
+        let client = client.expect("connect");
+        let mut engines: Vec<_> = engines.into_iter().map(Result::unwrap).collect();
+        let msg = BatchTokenIDOutSlim {
+            engine_index: 1,
+            kv_total_pages: 1,
+            ..Default::default()
+        };
+        engines[1]
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&msg).unwrap())])
+            .await
+            .unwrap();
+        for pin in [None, Some(1)] {
+            let mut stream = records(&client, pin).expect("load stream");
+            let batch = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("batch arrives")
+                .expect("stream item")
+                .expect("ok batch");
+            let load = batch.load.expect("EngineLoad");
+            assert_eq!(batch.dp_rank, Some(1));
+            assert_eq!(load.dp_rank_count, Some(2));
+            assert_eq!(load.dp_rank_mask, Some(0b11));
+        }
+    }
 }
