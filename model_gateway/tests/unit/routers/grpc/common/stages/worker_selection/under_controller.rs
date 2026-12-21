@@ -64,6 +64,7 @@ mod put_out;
 mod route_rules;
 mod tenant_band;
 mod ticket_order;
+mod unproven_list;
 
 const MODEL: &str = "sample-model";
 const WITHIN: Duration = Duration::from_secs(20);

@@ -79,6 +79,7 @@ struct Linked<D> {
     link: Link,
     /// Zero where the answer stated none.
     would_refuse: i32,
+    session: u64,
     host: Option<D>,
     out: bool,
 }
@@ -103,6 +104,7 @@ enum Owed {
         side: Side,
         sent: Instant,
         worker: WorkerId,
+        index: u8,
     },
 }
 
@@ -348,7 +350,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         };
         let first = answer.decision.pick().and_then(|pick| pick.targets.first());
         if let Some((leased, target)) = answer.lease.zip(first) {
-            self.decided.decision = answer.decision;
+            let mut decision = answer.decision;
+            // Only target 0 credited cached tokens at prefill dispatch; preserve that overlap for
+            // prefill send-end accounting across the decode pick replacement.
+            if let (Owed::Completion { index: 0, .. }, Some(prev), Decision::Pick(pick)) =
+                (self.owed, self.decided.decision.pick(), &mut decision)
+            {
+                pick.targets.keep_overlap(prev.overlap());
+            }
+            self.decided.decision = decision;
             self.decided.decode_session = answer.decode_session;
             self.stated = Stated::of(&leased.lease);
             (self.index, self.target) = (0, *target);
@@ -669,6 +679,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             side,
             sent: now,
             worker,
+            index: self.index,
         }
     }
 
@@ -765,6 +776,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 side,
                 sent,
                 worker,
+                ..
             } => {
                 let cancelled = Outcome {
                     side,
@@ -975,7 +987,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[inline(always)]
     fn told(
         link: &Link,
-        (told, encode): (proto::Decision, Option<proto::EncodePlaced>),
+        (told, encode, session): (proto::Decision, Option<proto::EncodePlaced>, u64),
         now: Instant,
         asks: wire::Asks,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
@@ -988,6 +1000,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
                     would_refuse: told.would_refuse,
+                    session,
                     host: None,
                     out: false,
                 })),
@@ -1001,6 +1014,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     unread.to_string(),
                 )))
             }
+        }
+    }
+
+    pub(crate) fn session(&self) -> Option<u64> {
+        match &self.arm {
+            Arm::Link(linked) => Some(linked.session),
+            Arm::Engine { .. } => None,
         }
     }
 
@@ -1156,7 +1176,7 @@ impl DecodeAnswer {
         queued: &mut bool,
     ) -> Self {
         let told = match link.ask_cut(asked, left_out, wait, queued).await {
-            Ok((told, _)) => told,
+            Ok((told, _, _)) => told,
             Err(DecisionUnavailable::Busy(_)) => return Self::Kept(None),
             Err(
                 DecisionUnavailable::InFlight

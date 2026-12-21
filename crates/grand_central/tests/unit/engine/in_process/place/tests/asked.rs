@@ -1651,3 +1651,52 @@ async fn an_answers_target_off_the_requests_hold_is_passed_over() {
     assert!(placed.is_err(), "nobody held: no placement");
     assert_eq!(report(&mut peer).await, released(Reason::CommitFailed));
 }
+
+#[tokio::test(start_paused = true)]
+async fn asked_session_survives_link_close_after_reply() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let session = peer.link.session().expect("open session");
+    let host = Host::new(2, &peer);
+    let mut ask = pin!(host.ask(&host.request()));
+    assert!(poll(ask.as_mut()).is_pending(), "the ask waits");
+    let sent = timeout(PATIENCE, peer.requests.next())
+        .await
+        .expect("request leaves")
+        .expect("request frame");
+    let [id] = sent.request_id[..] else {
+        panic!("single-byte request id");
+    };
+    let next_term = host.link.term_floor() + 1;
+    let shed = Answer::Decision(proto::Decision {
+        outcome: Some(proto::decision::Outcome::Shed(proto::Shed {
+            reason: proto::ShedReason::NoEndpoints.into(),
+            emptied_by: "healthy".to_owned(),
+            ..proto::Shed::default()
+        })),
+        ..proto::Decision::default()
+    });
+    peer.answer(id, next_term, shed);
+    timeout(PATIENCE, async {
+        while host.link.term_floor() < next_term {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("decide reader delivers reply");
+    peer.end_session().await;
+    assert_eq!(
+        peer.link.session(),
+        None,
+        "link ended before waiter resumed"
+    );
+    let asked = timeout(PATIENCE, ask)
+        .await
+        .expect("delivered reply resolves");
+    assert!(asked.shed_no_endpoints(), "delivered shed preserved");
+    assert_eq!(
+        asked.session(),
+        Some(session),
+        "answering session survives link close after reply"
+    );
+}

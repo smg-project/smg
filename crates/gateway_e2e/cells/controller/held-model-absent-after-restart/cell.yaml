@@ -1,0 +1,83 @@
+shows: A request held across a controller restart whose model is absent once the new worker list is proven answers 503 no_available_workers with Retry-After, while a fresh request after relist answers 404 model_not_found.
+
+controller: { replicas: [lead] }
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+    args: [--model, model-a]
+  - name: b
+    args: [--model, model-b]
+
+script:
+  - send:
+      as: before-a
+      body: { model: model-a, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: before-b
+      body: { model: model-b, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Kill the controller and worker b so the restarted controller's file
+  # discovery re-registers only worker a while the gateway still holds model-b.
+  - kill: lead
+  - kill: b
+  - restart: lead
+  # Bulk is band -100, which the queue holds across the restarted controller's
+  # unproven 5 s settle window until the proven list relists and sheds model-b.
+  - send:
+      as: held-b
+      headers: { x-smg-priority: bulk }
+      body: { model: model-b, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_grand_central_worker_list_unproven
+        is: 0
+      within_ms: 20000
+  - until:
+      metric:
+        name: smg_worker_pool_size
+        labels: { worker_type: regular, model: model-b }
+        is: 0
+      within_ms: 10000
+  - send:
+      as: after-a
+      body: { model: model-a, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: after-b
+      body: { model: model-b, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - restart: b
+  - send:
+      as: recovered-b
+      body: { model: model-b, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: before-a, status: 200, worker: { a: 1 } }
+  - answers: { of: before-b, status: 200, worker: { b: 1 } }
+  - answers:
+      of: held-b
+      status: 503
+      code: no_available_workers
+      headers:
+        retry-after: "1"
+      took_ms: { min: 3000 }
+      attempts: 0
+  - answers: { of: after-a, status: 200, worker: { a: 1 } }
+  - answers:
+      of: after-b
+      status: 404
+      code: model_not_found
+      headers:
+        retry-after: { present: false }
+      attempts: 0
+  - answers: { of: recovered-b, status: 200, worker: { b: 1 } }
+  - received: { a: 2, b: 2 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 4
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: held }
+      is: 1

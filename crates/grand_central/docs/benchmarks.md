@@ -64,7 +64,6 @@ Many rows come at three sizes: 8, 64 and 512 candidates, or members of a pool.
 | `dispatch_credit` | Scoring with a profile's tally of sends over a whole pool, and what dispatch reports cost a `least-load` profile. |
 | `signals` | One decision under a registered scorer that reads two signals of every row. |
 | `has_room` | One decision under a `has-room` rule the spec writes, beside the same profile without the rule. |
-| `load_report_reader` | A registered scorer's read of each row's load report: off the row, and through the build's reader. |
 
 ### In `benches/placement/`
 
