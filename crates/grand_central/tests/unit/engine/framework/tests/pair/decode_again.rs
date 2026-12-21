@@ -2420,3 +2420,34 @@ fn a_retained_prefill_runs_configured_scorers_on_both_roads() {
     assert_eq!(defaulted_pick.trace.survivors, Survivors::counted(4));
     assert_eq!(calls.load(Ordering::Relaxed), before_default + 1);
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_non_turning_prefill_picker_records_no_prefill_turn() {
+    let binding = Binding {
+        decode_profile: Some(1),
+        ..pair_binding()
+    };
+    let engine = Engine::new(
+        vec![least_requests_profile(), round_robin_profile()],
+        vec![binding],
+        1,
+        Needs::default(),
+    );
+    let (prefills, decodes) = (classed_rows(&[1; 3]), classed_rows(&[1; 2]));
+    let (facts, pool) = (request(7), PoolFacts::default());
+    let pools = PairPools::of(&prefills, &decodes);
+    let places = [0_u32, 1];
+    for cx in [
+        Constraints::default(),
+        Constraints {
+            places: Some(&places),
+            ..Constraints::default()
+        },
+    ] {
+        let mut scratch = Scratch::new();
+        let decision = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+        assert!(decision.pick().is_some());
+        assert_eq!(scratch.prefill_turn(), None);
+    }
+}

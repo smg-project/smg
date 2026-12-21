@@ -16,7 +16,7 @@ use super::{
     document::InForce,
     hold,
     made::{first_ask, Made},
-    pair::PairLists,
+    pair::{self, PairLists},
     request::PlaceRequest,
     tickets::{Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
@@ -1003,14 +1003,15 @@ impl InProcess {
     #[inline(never)]
     fn woken(&self, document: &InForce) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.woken(document, now);
+        pair::keeping_turns(document.spec.engine(), || self.tickets.woken(document, now));
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.wake_one((room, model), document, now);
+        let wake = || self.tickets.wake_one((room, model), document, now);
+        pair::keeping_turns(document.spec.engine(), wake);
     }
 }
 

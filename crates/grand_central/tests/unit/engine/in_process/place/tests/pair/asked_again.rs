@@ -1472,3 +1472,171 @@ fn a_canary_on_one_model_keeps_prefill_turns_for_other_models_and_skips_switched
     }
     assert!(own.len() >= 20 && in_turn(&own, 3), "{own:?}");
 }
+
+#[test]
+fn a_synchronous_ticket_wake_during_a_pair_decision_keeps_the_prefill_turn() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Wake, Waker},
+    };
+
+    use crate::engine::framework::admission::booked::tests::released;
+
+    struct ShedOnWake {
+        other: &'static InProcess,
+        lists: &'static Lists,
+        classes: &'static PartnerClasses,
+        wakes: AtomicUsize,
+    }
+
+    impl Wake for ShedOnWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+            let req = PlaceRequest::of(
+                MODEL,
+                WorkerLists::Pair(self.lists.under(self.classes, &Open)),
+            );
+            let _ = self.other.place(&req);
+        }
+    }
+
+    let make_engine = |prefill_limit: u32, decode_limit: u32| {
+        let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        document.generation = 1;
+        document.plans.pd_pair.decode = DecodePick::WithPrefill;
+        for profile in document.profiles.values_mut() {
+            profile.filter.clear();
+        }
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": {
+                "prefill": [{ "limit": prefill_limit, "metrics": [{ "name": "sent.requests" }] }],
+                "decode": [{ "limit": decode_limit, "metrics": [{ "name": "sent.requests" }] }],
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("valid admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid document");
+        hosted(InProcess::new(applied))
+    };
+
+    let other_doc = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let other = hosted(engine_of(&other_doc));
+    let other_lists: &'static Lists = Box::leak(Box::new(Lists::of(1, 1)));
+    other_lists.prefills[0].set_status(WorkerStatus::NotReady);
+    let other_classes: &'static PartnerClasses = Box::leak(Box::new(other_lists.every()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    let _rt = rt.enter();
+
+    let engine = make_engine(1, 8);
+    let lists = Lists::of(3, 5);
+    let classes = lists.every();
+    let held_req = || PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let mut last = (0, 0);
+    for _ in 0..3 {
+        let p = engine.place(&held_req()).expect("fill prefill");
+        last = lists.places(&p);
+        std::mem::forget(p);
+    }
+    let Err(Unplaced::Held(ticket)) = engine.place(&held_req()) else {
+        panic!("fourth held request must wait");
+    };
+    let on_wake = Arc::new(ShedOnWake {
+        other,
+        lists: other_lists,
+        classes: other_classes,
+        wakes: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(Arc::clone(&on_wake));
+    let mut cx = Context::from_waker(&waker);
+    let mut wait = pin!(engine.turn(ticket));
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    for (i, decode) in lists.decodes.iter().enumerate() {
+        if i != last.1 {
+            decode.set_status(WorkerStatus::NotReady);
+        }
+    }
+    {
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admission");
+        released(admitted, 0);
+    }
+    assert_eq!(on_wake.wakes.load(Ordering::SeqCst), 0);
+    let unheld = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let second = engine.place(&unheld).expect("unheld pair placement");
+    assert_eq!(on_wake.wakes.load(Ordering::SeqCst), 1);
+    let third = engine.place(&unheld).expect("third pair placement");
+    let taken = [last.0, lists.places(&second).0, lists.places(&third).0];
+    assert!(
+        in_turn(&taken, 3),
+        "wake_owed broke prefill turn: {taken:?}"
+    );
+    drop((wait, second, third));
+
+    let engine = make_engine(8, 2);
+    let lists = Lists::of(3, 2);
+    let classes = lists.every();
+    let held_req = |ticket| PlaceRequest {
+        priority: -100,
+        ticket,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let mut filled = [Vec::new(), Vec::new()];
+    let mut last_prefill = 0;
+    for _ in 0..4 {
+        let p = engine.place(&held_req(None)).expect("fill decode");
+        let (pf, dc) = lists.places(&p);
+        last_prefill = pf;
+        filled[dc].push(p);
+    }
+    let Err(Unplaced::Held(t1)) = engine.place(&held_req(None)) else {
+        panic!("t1 must wait");
+    };
+    let Err(Unplaced::Held(t2)) = engine.place(&held_req(None)) else {
+        panic!("t2 must wait");
+    };
+    let on_wake = Arc::new(ShedOnWake {
+        other,
+        lists: other_lists,
+        classes: other_classes,
+        wakes: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(Arc::clone(&on_wake));
+    let mut cx = Context::from_waker(&waker);
+    let mut wait_t2 = pin!(engine.turn(t2));
+    assert!(wait_t2.as_mut().poll(&mut cx).is_pending());
+    drop(filled[0].pop());
+    drop(filled[0].pop());
+    assert_eq!(on_wake.wakes.load(Ordering::SeqCst), 0);
+    let rejected = lists.decodes[0].url();
+    let rule = |worker: &dyn Worker| worker.url() != rejected;
+    let turned = PlaceRequest {
+        priority: -100,
+        ticket: Some(t1),
+        admits: Some(&rule),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let p3 = engine.place(&turned).expect("t1 placement");
+    assert_eq!(on_wake.wakes.load(Ordering::SeqCst), 1);
+    let taken = [last_prefill, lists.places(&p3).0];
+    assert!(in_turn(&taken, 3), "wake_one broke prefill turn: {taken:?}");
+    drop((wait_t2, filled, p3));
+}

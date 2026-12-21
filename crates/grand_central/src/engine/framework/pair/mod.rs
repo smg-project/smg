@@ -121,7 +121,7 @@ mod kept {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum LeftTurn {
-        Prefill(KeptTurn),
+        Prefill(u32, PrefillOrigin),
         Decode((u32, u32), DecodeOrigin),
     }
 
@@ -634,7 +634,7 @@ impl Engine {
         };
         let defaulted = scratch.single.lifted != LiftedVeto::None;
         #[cfg(feature = "in-process")]
-        if !defaulted {
+        if !defaulted && self.takes_turns[usize::from(prefill_index)] {
             if !placed && !scratch.single.turnless {
                 scratch.single.turned = Some(prefill_index);
             }

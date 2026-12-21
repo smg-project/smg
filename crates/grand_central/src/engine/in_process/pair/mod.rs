@@ -1175,6 +1175,16 @@ fn restore_pair_turns(turns: PairTurns) {
     });
 }
 
+#[inline(always)]
+pub(super) fn keeping_turns<T>(engine: &Engine, run: impl FnOnce() -> T) -> T {
+    let saved = engine.some_take_turns().then(pair_turns);
+    let out = run();
+    if let Some(saved) = saved {
+        restore_pair_turns(saved);
+    }
+    out
+}
+
 /// Missing classes default to zero, which pairs with nobody.
 #[inline(always)]
 pub(super) fn stamp(
@@ -1334,11 +1344,9 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
-    let saved = engine.some_take_turns().then(pair_turns);
-    own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
-    if let Some(saved) = saved {
-        restore_pair_turns(saved);
-    }
+    keeping_turns(engine, || {
+        own.word_caught(|| tell_first(engine, &lease, &decode, decision, told))
+    });
     Some((lease, session))
 }
 

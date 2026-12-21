@@ -1006,6 +1006,8 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
+    /// The last pair's prefill set key; `0` derives it from `classes` when read, so `classes`
+    /// stands as that decision left it until [`Self::prefill_turn`] reads it.
     #[cfg(feature = "in-process")]
     prefill_key: u32,
 }

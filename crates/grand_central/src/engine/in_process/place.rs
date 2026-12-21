@@ -57,7 +57,7 @@ use crate::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
             TokenKey,
         },
-        framework::{admission::FIRST, AloneAsks, KeptTurn, LeftTurn, Lent, PairTurns},
+        framework::{admission::FIRST, AloneAsks, LeftTurn, Lent, PairTurns},
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
@@ -510,12 +510,7 @@ pub(super) fn walk_naming_side<'a>(
                         .zip(failed)
                         .all(|(_, ids)| matches!(ids, [None, Some(_)]));
                     let origin = all_decodes.then_some(prefill_turn).flatten()?;
-                    Some(LeftTurn::Prefill(KeptTurn {
-                        prefill: true,
-                        place,
-                        profile: origin.profile,
-                        key: origin.set_key,
-                    }))
+                    Some(LeftTurn::Prefill(place, origin))
                 });
             Lent::leave(lost);
         }

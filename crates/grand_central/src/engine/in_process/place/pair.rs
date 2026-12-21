@@ -663,19 +663,19 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
 }
 
 fn kept_of(lost: Option<LeftTurn>, lists: &PairLists<'_>) -> Option<KeptTurn> {
-    let LeftTurn::Decode((prefill, place), origin) = lost? else {
-        return match lost {
-            Some(LeftTurn::Prefill(turn)) => (turn.key != 0).then_some(turn),
-            _ => None,
-        };
+    let (prefill, place, profile, key) = match lost? {
+        LeftTurn::Prefill(place, o) => (true, place, o.profile, o.set_key),
+        LeftTurn::Decode((pf, place), o) => {
+            let class = *lists.classes.prefills().get(pf as usize)?;
+            let key = lists.classes.partner_id(class, o.among_first);
+            (false, place, o.profile, key)
+        }
     };
-    let class = *lists.classes.prefills().get(prefill as usize)?;
-    let partners_id = lists.classes.partner_id(class, origin.among_first);
-    (partners_id != 0).then_some(KeptTurn {
-        prefill: false,
+    (key != 0).then_some(KeptTurn {
+        prefill,
         place,
-        profile: origin.profile,
-        key: partners_id,
+        profile,
+        key,
     })
 }
 #[inline(always)]
