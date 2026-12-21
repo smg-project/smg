@@ -221,7 +221,7 @@ struct Reservation {
     /// Non-carrier `Events` members that left while this removal ran.
     departing: Vec<(String, Member)>,
     /// Workers whose no-stream reconciliation completes when this removal ends.
-    retiring: Vec<Weak<dyn Worker>>,
+    retiring: Vec<(Weak<dyn Worker>, Arc<AtomicBool>)>,
 }
 
 /// Tracks the state of a slot's live subscription.
@@ -507,6 +507,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
     ) {
         let url = worker.url().to_string();
         let model_id = Self::normalize_model_id(worker.model_id());
+        let mut retired = None::<Arc<AtomicBool>>;
 
         let mut retire_on_drop = self.arm_retire(retire_on_drop.then_some(worker));
         loop {
@@ -551,10 +552,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
             // The member that the registry has replaced leaves as at its
             // removal, and the object given joins on a later turn.
             if let Some(old) = filed.as_ref().filter(|_| !again) {
+                retired = None;
                 let left = handles.leave(old, &url).map(|m| (url.as_str(), m));
                 let left = Self::settle(&mut handles, &self.start(), old, left);
                 if desired_kind.is_none() {
-                    let _ = Self::retire_or_defer(&mut handles, &self.start(), worker, Some(old));
+                    let s = self.start();
+                    let _ =
+                        Self::retire_or_defer(&mut handles, &s, worker, Some(old), &mut retired);
                 }
                 drop(handles);
                 if desired_kind.is_some() || matches!(left, Settled::Stop(_)) {
@@ -570,8 +574,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 continue;
             }
             let Some((kind, target_key)) = desired_kind.zip(target_key) else {
+                if retired.as_ref().is_some_and(|d| d.load(Ordering::Relaxed)) {
+                    return;
+                }
                 if let Some(mut done) =
-                    Self::retire_or_defer(&mut handles, &self.start(), worker, None)
+                    Self::retire_or_defer(&mut handles, &self.start(), worker, None, &mut retired)
                 {
                     drop(handles);
                     let _ = done.changed().await;
@@ -622,6 +629,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
             };
             if !again {
                 handles.join(&key, worker, model_id, kind);
+                for slot in handles.values_mut() {
+                    if let Slot::Removing(res) = slot {
+                        res.retiring
+                            .retain(|(w, _)| w.upgrade().is_some_and(|w| w.url() != url));
+                    }
+                }
                 // Ahead of the first record a running stream brings the worker.
                 if self.load_sink.get().and_then(Weak::upgrade).is_some() {
                     worker.enable_load_timeline();
@@ -1197,9 +1210,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let (gauge, rt) = (m.unavailable.as_ref(), m.runtime.as_ref());
             Self::clear_flags(handles, start.avail_lock, &url, gauge, rt);
         }
-        for worker in held.retiring {
+        for (worker, done) in held.retiring {
             if let Some(worker) = worker.upgrade() {
-                let _ = Self::retire_or_defer(handles, start, &worker, None);
+                let _ = Self::retire_or_defer(handles, start, &worker, None, &mut Some(done));
             }
         }
         Self::spawn_slot_task(handles, start, key);
@@ -1210,6 +1223,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         start: &Start<'_, H>,
         worker: &Arc<dyn Worker>,
         extra_key: Option<&str>,
+        done: &mut Option<Arc<AtomicBool>>,
     ) -> Option<watch::Receiver<()>> {
         let url = worker.url();
         let can_retire = |h: &Slots<Slot>| {
@@ -1221,16 +1235,22 @@ impl<H: KvEventHost> KvEventCollector<H> {
             return None;
         }
         let shared = Self::slot_key(worker, SubscriptionKind::Loads);
-        for key in extra_key.into_iter().chain([url, shared.as_str()]) {
+        let same = |e: &(Weak<dyn Worker>, _)| std::ptr::addr_eq(e.0.as_ptr(), Arc::as_ptr(worker));
+        for key in [url, shared.as_str()].into_iter().chain(extra_key) {
             let Some(Slot::Removing(res)) = handles.get_mut(key) else {
                 continue;
             };
             if res.done.has_changed().is_ok() {
-                let dup = |w: &Weak<dyn Worker>| std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(worker));
-                if !res.retiring.iter().any(dup) {
-                    res.retiring.push(Arc::downgrade(worker));
+                if let Some((_, f)) = res.retiring.iter().find(|e| same(e)) {
+                    *done = Some(Arc::clone(f));
+                } else {
+                    let f = Arc::clone(done.get_or_insert_default());
+                    res.retiring.push((Arc::downgrade(worker), f));
                 }
                 return Some(res.done.clone());
+            }
+            if let Some(pos) = res.retiring.iter().position(same) {
+                done.get_or_insert(res.retiring.swap_remove(pos).1);
             }
             let id = res.id;
             Self::lift_reservation(handles, start, key, id);
@@ -1242,8 +1262,18 @@ impl<H: KvEventHost> KvEventCollector<H> {
             state.retire_load_records();
         }
         if let Some(sink) = start.load_sink.get().and_then(Weak::upgrade) {
-            sink.stream_retired(worker);
+            let call = std::panic::AssertUnwindSafe(|| sink.stream_retired(worker));
+            if let Err(p) = std::panic::catch_unwind(call) {
+                let msg = p
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("(non-string panic)");
+                let u = Endpoint::redacted_str(url);
+                error!(worker_url = %u, panic.message = %msg, "Pushed load sink panicked in stream_retired");
+            }
         }
+        done.get_or_insert_default().store(true, Ordering::Relaxed);
         None
     }
 
@@ -4890,6 +4920,69 @@ mod tests {
             "deferred retirement must not withdraw report after resubscription"
         );
         assert!(monitor.has_receipt(ranked.url(), 0));
+
+        let bounce: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:54")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .dp_config(0, 2)
+                .build(),
+        );
+        bounce.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&bounce)).expect("register");
+        let opened = host.opened.notified();
+        collector
+            .reconcile_worker(&bounce, |_| Some(SubscriptionKind::Events))
+            .await;
+        opened.await;
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        *sink.release.lock() = Some(release_rx);
+        tokio::select! {
+            biased;
+            () = sink.entered.notified() => {}
+            () = collector.reconcile_worker(&bounce, |_| None) => {
+                panic!("reconcile_worker must block on shutdown");
+            }
+        }
+        collector
+            .reconcile_worker(&bounce, |_| Some(SubscriptionKind::Loads))
+            .await;
+        monitor.apply_pushed_load(&bounce, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let loads_key =
+            KvEventCollector::<BlockingHost>::slot_key(&bounce, SubscriptionKind::Loads);
+        let to_events = collector.reconcile_worker(&bounce, |_| Some(SubscriptionKind::Events));
+        let release_while_unfiled = async {
+            while collector
+                .subscribed_urls()
+                .await
+                .iter()
+                .any(|u| u == bounce.url())
+                || collector.slot_ids(&loads_key).await != (None, None)
+            {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                collector.slot_ids(bounce.url()).await.1.is_some(),
+                "original Events shutdown must still be Removing when Loads -> Events waits"
+            );
+            let _ = release_tx.send(());
+        };
+        tokio::join!(to_events, release_while_unfiled);
+        assert!(collector.slot_ids(bounce.url()).await.0.is_some());
+        let bounce_rt = bounce.runtime_state().expect("bounce runtime");
+        assert!(
+            bounce_rt.pushes_load_records() && bounce_rt.engine_stalled(),
+            "stale deferred retirement must not clear newer Loads markers during Loads -> Events"
+        );
+        assert!(
+            monitor.load_snapshot().get(bounce.url()).is_some(),
+            "stale deferred retirement must not withdraw newer Loads report during Loads -> Events"
+        );
+        assert!(monitor.has_receipt(bounce.url(), 0));
         collector.stop().await;
     }
 
@@ -5013,9 +5106,21 @@ mod tests {
         retire.await;
 
         assert!(!runtime.pushes_load_records() && !runtime.engine_stalled());
-        assert!(
-            sink.0.lock().iter().any(|u| u == &url),
-            "stream_retired must run once the Removing slot completes"
+        assert_eq!(
+            sink.0.lock().as_slice(),
+            [url.as_str()],
+            "stream_retired must run exactly once when the Removing slot completes"
+        );
+
+        sink.0.lock().clear();
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert_eq!(
+            sink.0.lock().as_slice(),
+            [url.as_str()],
+            "active-stream no-stream reconcile must deliver stream_retired once"
         );
         collector.stop().await;
     }
@@ -5073,6 +5178,137 @@ mod tests {
             sink.0.lock().as_slice(),
             [http.url()],
             "unsupported kind must call stream_retired"
+        );
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn panicking_retirement_callback_still_retires_others_and_restarts_shared_loads() {
+        use std::{future::Future, pin::pin, task::Context, time::Instant};
+
+        use futures::task::noop_waker_ref;
+
+        use crate::{common_proto::EngineLoad, worker::WorkerStatus};
+
+        struct PanickingRetireSink {
+            panic_url: String,
+            retired: parking_lot::Mutex<Vec<String>>,
+        }
+
+        impl PushedLoadSink for PanickingRetireSink {
+            fn push_load(self: Arc<Self>, _: &Arc<dyn Worker>, _: i32, _: &EngineLoad, _: Instant) {
+            }
+            fn stream_connected(&self, _: &Arc<dyn Worker>) {}
+            fn stream_retired(&self, worker: &Arc<dyn Worker>) {
+                assert!(worker.url() != self.panic_url, "boom in stream_retired");
+                self.retired.lock().push(worker.url().to_string());
+            }
+        }
+
+        let make_rank = |rank: usize| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("grpc://127.0.0.1:53")
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .dp_config(rank, 3)
+                    .build(),
+            )
+        };
+        let (rank0, rank1, rank2) = (make_rank(0), make_rank(1), make_rank(2));
+        let registry = Arc::new(WorkerRegistry::new());
+        for w in [&rank0, &rank1, &rank2] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("register");
+        }
+        let sink = Arc::new(PanickingRetireSink {
+            panic_url: rank0.url().to_string(),
+            retired: parking_lot::Mutex::new(Vec::new()),
+        });
+        let collector = KvEventCollector::new(Arc::new(RecordingHost::default()));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&sink);
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Loads))
+            .await;
+        collector
+            .reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let shared = KvEventCollector::<RecordingHost>::slot_key(&rank0, SubscriptionKind::Loads);
+        let (Some(before_id), None) = collector.slot_ids(&shared).await else {
+            panic!("expected active shared Loads slot");
+        };
+        let rank0_rt = rank0.runtime_state().expect("rank0 runtime");
+        rank0_rt.note_load_record();
+        rank0_rt.note_engine_stall(true);
+
+        collector.reconcile_worker(&rank0, |_| None).await;
+        assert!(!rank0_rt.pushes_load_records() && !rank0_rt.engine_stalled());
+        let (after_id, removing_id) = collector.slot_ids(&shared).await;
+        assert!(
+            after_id.is_some_and(|id| id != before_id) && removing_id.is_none(),
+            "panicking retirement callback must still restart shared Loads stream for remaining ranks"
+        );
+
+        let old_sub = {
+            let mut handles = collector.worker_handles.lock().await;
+            match handles.remove(&shared) {
+                Some(Slot::Active(sub)) => sub,
+                _ => panic!("expected active shared Loads slot to replace"),
+            }
+        };
+        let _ = old_sub.shutdown_tx.send(());
+        let _ = old_sub.handle.await;
+
+        let (done_tx, done) = watch::channel(());
+        let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut handles = collector.worker_handles.lock().await;
+            handles.insert(
+                shared.clone(),
+                Slot::Removing(Reservation {
+                    id,
+                    done,
+                    model_id: "m".to_string(),
+                    kind: SubscriptionKind::Loads,
+                    runtime: None,
+                    worker_url: rank1.url().to_string(),
+                    unavailable: metrics::Gauge::noop(),
+                    departing: Vec::new(),
+                    retiring: Vec::new(),
+                }),
+            );
+        }
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let mut retire0 = pin!(collector.reconcile_worker(&rank0, |_| None));
+        let mut retire2 = pin!(collector.reconcile_worker(&rank2, |_| None));
+        assert!(retire0.as_mut().poll(&mut cx).is_pending());
+        assert!(retire2.as_mut().poll(&mut cx).is_pending());
+
+        {
+            let mut handles = collector.worker_handles.lock().await;
+            KvEventCollector::<RecordingHost>::lift_reservation(
+                &mut handles,
+                &collector.start(),
+                &shared,
+                id,
+            );
+        }
+        drop(done_tx);
+        retire0.await;
+        retire2.await;
+
+        assert_eq!(
+            sink.retired.lock().as_slice(),
+            [rank2.url()],
+            "panic on first retiring worker must still retire remaining workers once"
+        );
+        assert!(
+            collector.slot_ids(&shared).await.0.is_some(),
+            "panic on retiring worker must still restart shared Loads stream for remaining member"
         );
         collector.stop().await;
     }

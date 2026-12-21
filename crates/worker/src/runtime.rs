@@ -1343,6 +1343,7 @@ impl WorkerRuntime {
 
     /// Clears `pushed_loads` and `engine_stalled` when a worker's load stream is retired.
     pub(crate) fn retire_load_records(&self) {
+        let _liveness = self.liveness_lock.lock();
         self.pushed_loads.store(false, Ordering::Relaxed);
         self.engine_stalled.store(false, Ordering::Relaxed);
     }

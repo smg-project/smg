@@ -2004,6 +2004,8 @@ impl<G: Generation> WorkerMonitor<G> {
             outcomes.len()
         );
         let skipped = self.load_state.publish(outcomes);
+        // Kept under `pushed_reports`: a retirement either fences this poll above or forgets
+        // these ranks after the write, so the classic sink's tick below gets no reports.
         if let Some(classic) = &self.classic {
             let polled: Vec<_> = group_loads
                 .iter()
@@ -10772,6 +10774,7 @@ mod native_loads_tests {
             vec![PollAnswer {
                 asked: t0 + Duration::from_secs(1),
                 received: t0 + Duration::from_secs(3),
+                started: 0,
                 version: None,
                 engine: vec![(Arc::clone(&w), Some(poll))],
                 completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
