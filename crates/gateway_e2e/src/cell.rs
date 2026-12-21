@@ -31,19 +31,21 @@ pub use self::{
     mutants::Mutant,
     spec_change::SpecChange,
     step::{
-        AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
-        Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend, Until, UntilCount,
-        Wait, WorkerCount,
+        AtOnce, Cancel, Condition, Ending, FaultStep, Health, Kill, KillAtLease, LoadRate,
+        LoadRead, LoadStep, Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend,
+        Until, UntilCount, Wait, WorkerCount,
     },
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, Wire, Worker},
 };
 pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
-pub use crate::faults::FaultStep;
 use crate::{
-    bed, files,
+    bed,
+    expect::strip_route,
+    files,
     invariants::rate_limit::flag_value,
     metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
+    script::{open::LAST_EVENTS, CHAT},
     suite,
     written::{key_written, Written},
 };
@@ -838,6 +840,17 @@ impl Cell {
                         ensure!(any, "{}: `answers.stream` names no field", at());
                         let ok = !s.events.is_some_and(|b| b.holds_of_all());
                         ensure!(ok, "{}: `answers.stream.events` holds of all", at());
+                        ensure!(
+                            send.body.as_ref().is_some_and(|b| b["stream"] == true),
+                            "{}: `answers.stream` asks for a stream (`body.stream: true`)",
+                            at()
+                        );
+                        let route = strip_route(send.path.as_deref().unwrap_or(CHAT));
+                        ensure!(
+                            LAST_EVENTS.iter().any(|&(r, _)| r == route),
+                            "{}: `answers.stream` does not support route `{route}`",
+                            at()
+                        );
                     }
                     if answers.attempts.is_some() {
                         self.check_receipt_ids(of, "attempts", &at)?;

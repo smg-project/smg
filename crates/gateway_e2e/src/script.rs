@@ -20,6 +20,7 @@ use crate::{
     trace::Trace,
 };
 
+mod fault;
 mod health;
 mod membership;
 pub(crate) mod open;
@@ -371,9 +372,7 @@ async fn run_steps<'a>(
             }
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
             Step::Health(health) => health::run(health, bed, client).await.with_context(at)?,
-            Step::Fault(fault) => crate::faults::run(fault, bed, client)
-                .await
-                .with_context(at)?,
+            Step::Fault(fault) => fault::run(fault, bed, client).await.with_context(at)?,
             Step::Spec(spec) => {
                 if let Some(edit) = spec_change::run(spec, index, started, bed, client, open)
                     .await

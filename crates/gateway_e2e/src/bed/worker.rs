@@ -195,17 +195,27 @@ impl Bed {
         Ok(worker.prior_received + current)
     }
 
-    /// How many aborted requests a worker says it observed across any restarts or kills.
-    pub async fn aborts(&self, client: &Client, worker: &Worker) -> Result<u64> {
+    pub(super) async fn counters(&self, client: &Client, worker: &Worker) -> Result<(u64, u64)> {
         if !worker.alive {
-            return Ok(worker.prior_aborts);
+            return Ok((worker.prior_received, worker.prior_aborts));
         }
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
         let row = rows(&ops).find(|r| r["worker"] == worker.listener.as_str());
-        let n = row.and_then(|r| r["aborts"]["count"].as_u64());
-        let n = n.ok_or_else(|| anyhow!("{url} states no abort count of {}", worker.listener))?;
-        Ok(worker.prior_aborts + n)
+        let get = |v: Option<u64>, what| {
+            v.ok_or_else(|| anyhow!("{url} states no {what} of {}", worker.listener))
+        };
+        let reqs = get(row.and_then(|r| r["requests"].as_u64()), "count")?;
+        let aborts = get(
+            row.and_then(|r| r["aborts"]["count"].as_u64()),
+            "abort count",
+        )?;
+        Ok((worker.prior_received + reqs, worker.prior_aborts + aborts))
+    }
+
+    /// How many aborted requests a worker says it observed across any restarts or kills.
+    pub async fn aborts(&self, client: &Client, worker: &Worker) -> Result<u64> {
+        self.counters(client, worker).await.map(|(_, a)| a)
     }
 
     pub async fn receipts(&self, client: &Client, worker: &Worker) -> Result<Vec<Receipt>> {

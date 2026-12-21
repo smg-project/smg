@@ -14,30 +14,40 @@ use crate::{
 
 /// Observed properties of one completed event-stream answer.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct StreamSummary {
-    pub events: u64,
-    pub done: bool,
-    pub usage: bool,
-    pub error: bool,
+struct StreamSummary {
+    events: u64,
+    done: bool,
+    usage: bool,
+    error: bool,
 }
 
 fn ok(cond: bool, msg: &str) -> Result<(), String> {
     cond.then_some(()).ok_or_else(|| msg.into())
 }
 
+pub(crate) fn strip_route(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or(path)
+}
+
 /// Parses one completed SSE answer and validates framing, JSON payloads, and frame order.
-pub fn inspect(body: &str, ct: Option<&str>, path: &str) -> Result<StreamSummary, String> {
-    let head = ct.unwrap_or_default().trim_start();
-    let is_sse = head
-        .get(..17)
-        .is_some_and(|h| h.eq_ignore_ascii_case("text/event-stream"));
-    ok(is_sse, "is no event stream")?;
+fn inspect(body: &str, ct: Option<&str>, path: &str) -> Result<StreamSummary, String> {
+    let media = ct
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    ok(
+        media.eq_ignore_ascii_case("text/event-stream"),
+        "is no event stream",
+    )?;
+    let path = strip_route(path);
     let last = LAST_EVENTS
         .iter()
         .find_map(|&(r, l)| (r == path).then_some(l));
     let (mut parser, mut finished, mut out) =
         (Events::default(), BTreeSet::new(), StreamSummary::default());
-    let (mut u_only, mut stage) = (false, 0_u8);
+    let (mut u_only, mut stage, mut in_block, mut top_err) = (false, 0_u8, false, false);
     for &byte in body.as_bytes() {
         let Some(data) = parser.read(byte).map_err(str::to_string)? else {
             continue;
@@ -52,14 +62,19 @@ pub fn inspect(body: &str, ct: Option<&str>, path: &str) -> Result<StreamSummary
             continue;
         }
         let ev: Value = serde_json::from_slice(&data).map_err(|_| "carries a non-JSON event")?;
-        let is_err = fails(&ev);
-        out.error |= is_err;
         if matches!(last, Some(Last::OfType(k)) if ev["type"] == k) {
+            ok(
+                out.error || stage == 2,
+                "`message_stop` before `message_delta`",
+            )?;
             out.done = true;
             continue;
         }
+        ok(!top_err, "carries an event after error event")?;
         out.events += 1;
-        if is_err {
+        out.error |= fails(&ev);
+        if ev["type"] == "error" || !ev["error"].is_null() {
+            top_err = true;
             continue;
         }
         let has_u = ev["usage"].is_object();
@@ -69,19 +84,31 @@ pub fn inspect(body: &str, ct: Option<&str>, path: &str) -> Result<StreamSummary
                     ok(stage == 0, "second `message_start`")?;
                     stage = 1;
                 }
-                k if k.starts_with("content_block_") => {
+                k @ ("content_block_start" | "content_block_delta" | "content_block_stop") => {
                     ok(stage > 0, "block before `message_start`")?;
                     ok(stage < 2, "block after `message_delta`")?;
+                    let start = k == "content_block_start";
+                    let why = if start {
+                        "nested `content_block_start`"
+                    } else {
+                        "block without `content_block_start`"
+                    };
+                    ok(in_block != start, why)?;
+                    in_block = k != "content_block_stop";
                 }
                 "message_delta" => {
                     ok(stage > 0, "`message_delta` before `message_start`")?;
+                    ok(!in_block, "`message_delta` before `content_block_stop`")?;
                     stage = 2;
                     out.usage |= has_u;
                 }
                 _ => {}
             }
         } else if path == "/generate" {
-            out.usage |= has_u || ev.pointer("/meta_info/completion_tokens").is_some();
+            let meta = &ev["meta_info"];
+            out.usage |= !meta["finish_reason"].is_null()
+                && meta["prompt_tokens"].is_u64()
+                && meta["completion_tokens"].is_u64();
         } else {
             let choices = ev["choices"].as_array();
             let any = choices.is_some_and(|c| !c.is_empty());
@@ -102,7 +129,7 @@ pub fn inspect(body: &str, ct: Option<&str>, path: &str) -> Result<StreamSummary
     Ok(out)
 }
 
-pub(crate) fn check(of: &str, want: StreamRead, got: &[Answer], path: &str, out: &mut Vec<String>) {
+pub(super) fn check(of: &str, want: StreamRead, got: &[Answer], path: &str, out: &mut Vec<String>) {
     let mut bad = Vec::new();
     for (i, a) in got.iter().enumerate().filter(|(_, a)| a.came()) {
         let ct = a.headers.get("content-type").map(String::as_str);
@@ -138,5 +165,5 @@ pub(crate) fn check(of: &str, want: StreamRead, got: &[Answer], path: &str, out:
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/streams/tests.rs"]
+#[path = "../../tests/unit/expect/stream/tests.rs"]
 mod tests;

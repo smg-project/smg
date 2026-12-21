@@ -1,8 +1,10 @@
 mod answers;
 mod received;
+mod stream;
 
 use std::collections::BTreeMap;
 
+pub(crate) use self::stream::strip_route;
 use self::{answers::answers, received::received};
 use crate::{
     cell::{Cell, Expectation, Step},
@@ -27,14 +29,15 @@ pub fn check(cell: &Cell, seen: &Seen, fill: &dyn Fn(&str) -> String) -> Vec<Str
                 Some(got) => {
                     let of_status = |answer: &&Answer| want.only.is_none_or(|s| s == answer.status);
                     let got: Vec<Answer> = got.iter().filter(of_status).cloned().collect();
-                    let path = cell
-                        .script
-                        .iter()
-                        .find_map(|s| match s {
-                            Step::Send(s) if s.name == want.of => s.path.as_deref(),
-                            _ => None,
-                        })
-                        .unwrap_or(CHAT);
+                    let path = strip_route(
+                        cell.script
+                            .iter()
+                            .find_map(|s| match s {
+                                Step::Send(s) if s.name == want.of => s.path.as_deref(),
+                                _ => None,
+                            })
+                            .unwrap_or(CHAT),
+                    );
                     match want.only {
                         Some(only) if got.is_empty() => findings.push(format!(
                             "`{}`: no answer carries status {only}, which the entry reads alone",

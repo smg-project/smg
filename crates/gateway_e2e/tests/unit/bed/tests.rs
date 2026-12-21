@@ -152,7 +152,7 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
 
 pub(crate) fn idle_admin(listener: &str, requests: u64) -> String {
     let body = json!({
-        "workers": [{ "worker": listener, "requests": requests }],
+        "workers": [{ "worker": listener, "requests": requests, "aborts": { "count": 0 } }],
         "records": [],
         "next": 0,
     });

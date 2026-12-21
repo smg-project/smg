@@ -193,7 +193,7 @@ pub(super) fn answers(
     }
     if let Some(stream) = &want.stream {
         match stream {
-            Some(rule) => crate::streams::check(of, *rule, got, path, findings),
+            Some(rule) => super::stream::check(of, *rule, got, path, findings),
             None => findings.push(format!("`{of}`: `answers.stream` is null")),
         }
     }

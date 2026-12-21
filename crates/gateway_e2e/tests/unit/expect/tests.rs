@@ -1572,3 +1572,63 @@ data: [DONE]\n\n"
         ["`burst`: 1 of 1 answers break `answers.stream`; answer 1: carried no error event"]
     );
 }
+
+#[test]
+fn answers_stream_strips_query_and_fragment_and_dispatches_messages_route() {
+    let check_path = |path: &str, body: &str, rule: &str| {
+        let mut sse = answer(200, Some("idle"), 5);
+        sse.headers
+            .insert("content-type".to_string(), "text/event-stream".to_string());
+        sse.body = body.to_string();
+        let seen = seen_of(vec![sse]);
+        let cell: Cell = serde_yaml::from_str(&format!(
+            "shows: A cell.\nworkers: [{{ name: idle }}]\n\
+             script: [{{ send: {{ as: burst, path: '{path}', body: {{ stream: true }} }} }}]\n\
+             expect:\n  - answers: {{ of: burst, status: 200, stream: {rule} }}\n"
+        ))
+        .unwrap();
+        check(&cell, &seen, &|text| text.to_string())
+    };
+
+    let chat_body = "\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n";
+    assert_eq!(
+        check_path(
+            "/v1/chat/completions?x=1#frag",
+            chat_body,
+            "{ events: 1, done: true, error: false }"
+        ),
+        Vec::<String>::new()
+    );
+
+    let msg_body = "\
+event: message_start\ndata: {\"type\":\"message_start\"}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\"}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n\
+event: content_block_stop\ndata: {\"type\":\"content_block_stop\"}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\n\
+event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    assert_eq!(
+        check_path(
+            "/v1/messages",
+            msg_body,
+            "{ events: 5, done: true, usage: true, error: false }"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        check_path(
+            "/v1/messages?x=1#top",
+            msg_body,
+            "{ events: 5, done: true, usage: true, error: false }"
+        ),
+        Vec::<String>::new()
+    );
+    let bad_msg = check_path(
+        "/v1/messages?x=1",
+        "data: {\"type\":\"message_stop\"}\n\n",
+        "{ done: true }",
+    );
+    assert_eq!(bad_msg.len(), 1, "{bad_msg:?}");
+}

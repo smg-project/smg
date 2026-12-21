@@ -133,8 +133,7 @@ impl Bed {
         }
         let client = self.client.clone();
         let prior_receipts = self.receipts(&client, &worker).await?;
-        let total = self.received(&client, &worker).await?;
-        let aborts = self.aborts(&client, &worker).await.ok();
+        let (total, aborts) = self.counters(&client, &worker).await?;
         ensure!(
             u64::try_from(prior_receipts.len()).ok() == Some(total),
             "worker `{name}` reported {total} received requests before stopping, \
@@ -146,9 +145,7 @@ impl Bed {
         // Commit before awaiting reap so cancelling beside an open request keeps the snapshot.
         let entry = self.worker_mut(name)?;
         entry.prior_received = total;
-        if let Some(aborts) = aborts {
-            entry.prior_aborts = aborts;
-        }
+        entry.prior_aborts = aborts;
         entry.prior_receipts = prior_receipts;
         entry.alive = false;
         self.reap_program(at, running).await

@@ -95,3 +95,66 @@ fn a_health_step_names_a_running_worker_of_either_wire() {
         assert!(refused.contains(said), "{steps}: {refused}");
     }
 }
+
+#[test]
+fn fault_step_validates_fields_and_builds_query() {
+    let ok = |yaml: &str| -> FaultStep {
+        let step: FaultStep = serde_yaml::from_str(yaml).unwrap();
+        step.check(&|_| Ok(()), true).unwrap();
+        step
+    };
+    assert_eq!(
+        ok("{ worker: a, status: 503, count: 2 }").query(),
+        "status=503&count=2"
+    );
+    assert_eq!(
+        ok("{ worker: a, status: 500, after_tokens: 3, count: 1 }").query(),
+        "status=500&count=1&after_tokens=3"
+    );
+    assert_eq!(
+        ok("{ worker: a, finish: error, after_tokens: 2 }").query(),
+        "after_tokens=2&finish=error"
+    );
+    assert_eq!(
+        ok("{ worker: a, stall_ms: 5000, count: 1 }").query(),
+        "count=1&stall_ms=5000"
+    );
+    assert_eq!(ok("{ worker: a, status: 0 }").query(), "status=0");
+
+    let bad = |yaml: &str, realistic: bool, want: &str| {
+        let step: FaultStep = serde_yaml::from_str(yaml).unwrap();
+        let err = format!("{:#}", step.check(&|_| Ok(()), realistic).unwrap_err());
+        assert!(err.contains(want), "{yaml}: {err}");
+    };
+    bad("{ worker: a, status: 503 }", false, "--engine realistic");
+    bad("{ worker: a, status: 200 }", true, "400..=599");
+    bad("{ worker: a, status: 503, count: 0 }", true, "at least 1");
+    bad("{ worker: a, finish: abort }", true, "must be `error`");
+    bad(
+        "{ worker: a, after_tokens: 2 }",
+        true,
+        "needs `status` or `finish`",
+    );
+    bad("{ worker: a }", true, "sets no action");
+    bad("{ worker: a, status: 0, count: 1 }", true, "clear takes no");
+}
+
+#[test]
+fn fault_step_rejects_zero_stall_and_non_explicit_clears() {
+    for (yaml, want) in [
+        ("{ worker: a, stall_ms: 0, count: 1 }", "sets no action"),
+        ("{ worker: a, stall_ms: 0 }", "sets no action"),
+        ("{ worker: a, status: 0, stall_ms: 0 }", "clear takes no"),
+    ] {
+        let step: FaultStep = serde_yaml::from_str(yaml).unwrap();
+        let err = format!("{:#}", step.check(&|_| Ok(()), true).unwrap_err());
+        assert!(err.contains(want), "{yaml}: {err}");
+    }
+    for yaml in [
+        "{ worker: a, status: 0, stall_ms: 500, count: 1 }",
+        "{ worker: a, status: 503, stall_ms: 0 }",
+    ] {
+        let step: FaultStep = serde_yaml::from_str(yaml).unwrap();
+        step.check(&|_| Ok(()), true).unwrap();
+    }
+}

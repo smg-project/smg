@@ -4144,3 +4144,38 @@ expect: [{ answers: { of: one, status: 200 } }]
     let got = refusal(after_kill);
     assert!(got.contains("is not running"), "{got}");
 }
+
+#[test]
+fn answers_stream_requires_streamed_body_and_modeled_route() {
+    let make = |send: &str| {
+        format!(
+            "shows: Stream load check.\nworkers: [{{ name: a }}]\n\
+             script: [{{ send: {send} }}]\n\
+             expect: [{{ answers: {{ of: s, status: 200, stream: {{ done: true }} }} }}]\n"
+        )
+    };
+    for (send, want) in [
+        ("{ as: s }", "body.stream: true"),
+        ("{ as: s, body: { stream: false } }", "body.stream: true"),
+        (
+            "{ as: s, path: /v1/responses, body: { stream: true } }",
+            "/v1/responses",
+        ),
+        (
+            "{ as: s, path: '/v1/responses?x=1', body: { stream: true } }",
+            "/v1/responses",
+        ),
+    ] {
+        let got = refusal(&make(send));
+        assert!(got.contains(want), "{send}: {got}");
+    }
+    for path in [
+        "/v1/chat/completions?x=1",
+        "/v1/messages?x=1#frag",
+        "/generate?x=1",
+        "/v1/completions?x=1",
+    ] {
+        let send = format!("{{ as: s, path: '{path}', body: {{ stream: true }} }}");
+        parse(&make(&send)).unwrap_or_else(|e| panic!("{path}: {e:#}"));
+    }
+}

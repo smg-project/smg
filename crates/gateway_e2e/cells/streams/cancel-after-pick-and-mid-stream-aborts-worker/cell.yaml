@@ -6,7 +6,7 @@ workers:
 
 script:
   # Phase 1: disconnect after worker pick while worker is stalled before the first byte.
-  - fault: { worker: a, stall_ms: 10000, count: 1 }
+  - fault: { worker: a, stall_ms: 60000, count: 1 }
   - send:
       as: pre-byte
       open: true
@@ -22,8 +22,10 @@ script:
         name: smg_worker_requests_active
         labels: { worker: "${a}" }
         is: 0
+      within_ms: 2000
   - until:
       aborts: { worker: a, count: 1 }
+      within_ms: 2000
   # Phase 2: disconnect mid-stream after 4 events.
   - send:
       as: mid-stream
