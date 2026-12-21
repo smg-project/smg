@@ -98,6 +98,8 @@ pub(crate) trait Room {
     fn has_turns_out(&self) -> bool {
         false
     }
+    /// Reading clears the flag; every wrapper must forward it because the default `true`
+    /// makes every pass count as a release.
     fn take_released(&self) -> bool {
         true
     }
@@ -1632,7 +1634,10 @@ impl File {
         }
         let held = self.held.get_mut(admission)?;
         let order = held.orders.get_mut(model)?;
-        let _ = released && room.take_released();
+        if released {
+            // Counted below; clear the room's flag so the next owed pass skips it.
+            room.take_released();
+        }
         Self::deferred_from_order(&mut self.tickets, order, room, self.under, now, released)
     }
 

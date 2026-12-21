@@ -1015,6 +1015,7 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    handled_in_flight: AtomicI64,
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -1043,6 +1044,8 @@ struct WorkerLoad {
     tx_epoch: AtomicU64,
     /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
+    /// Set with `rejudge` by a recheck, never by a sized fit: only a recheck's restate end
+    /// rejudges as a release (`stabilize(true)`) and may `owe()`.
     rejudge_release: AtomicBool,
     worker: (WorkerId, u16, u16),
     report_at: AtomicU64,
@@ -1306,6 +1309,7 @@ impl WorkerLoad {
         self.restating.load(SeqCst) == turn
     }
 
+    /// [`Self::leave_to_restate`] for a sized fit: the restate's end rewakes but counts no release.
     pub(super) fn leave_fit_to_restate(&self, turn: u32) -> bool {
         self.rejudge.store(true, SeqCst);
         self.restating.load(SeqCst) == turn
@@ -1687,9 +1691,11 @@ impl Held {
                 if live == i64::MAX {
                     try_live = false;
                 }
+                let handled = since.handled_in_flight.swap(i64::MAX, SeqCst);
                 member
                     .last_in_flight
                     .max(since.last_unobservable_in_flight.load(SeqCst))
+                    .min(handled)
                     .max(live)
             } else {
                 0
@@ -1913,6 +1919,7 @@ impl Held {
                 load,
                 unobservable,
                 last_unobservable_in_flight: AtomicI64::new(0),
+                handled_in_flight: AtomicI64::new(i64::MAX),
             });
             let observer = runtime.map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {

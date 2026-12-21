@@ -672,9 +672,11 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
+        let prev = prev.min(self.handled_in_flight.swap(i64::MAX, SeqCst));
         let cleared = self.stabilize(false);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
+        self.handled_in_flight.fetch_min(after, SeqCst);
         if after == i64::MAX {
             return self.stabilize(false);
         }
@@ -696,11 +698,13 @@ impl Since {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
+        let mut deferred = false;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
             let step = self.rejudged_step(notify, &mut pending);
             notify = false;
             if step.deferred {
+                deferred = true;
                 break;
             }
             net_cleared = (net_cleared | step.cleared) & !step.added;
@@ -716,6 +720,10 @@ impl Since {
             }
         }
         let flushed = pending.flush();
+        if notify_resized && !deferred && self.load.live_worker.is_some() {
+            self.handled_in_flight
+                .fetch_min(self.load.in_flight(), SeqCst);
+        }
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
             self.load_limits.owe();
@@ -823,13 +831,16 @@ impl Since {
     /// not-ready mark.
     pub(super) fn restated(&self, read: u64, is: u64) -> bool {
         let mut was = read;
+        let l = &*self.load_limits;
+        let en = l.enforced_queue_pools() & (1 << self.pool) != 0;
+        let queue_over = if en { l.queue_rules & OVER_MASK } else { 0 };
         loop {
             let moved = was ^ read;
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut cleared = was & !next & queue_over != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
                         if cleared {

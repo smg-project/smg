@@ -899,7 +899,12 @@ impl LoadReleased for InProcess {
         }
         let (rooms, now) = (self.in_force(), Instant::now());
         if let Some(admitted) = rooms.spec.engine().admitted() {
-            if admitted.restated_of(went, &self.clock, now) {
+            let mut reopened = admitted.restated_of(went, &self.clock, now);
+            if admitted.reads_in_flight() {
+                admitted.rejudge_in_flight((went.id, went.dp_rank));
+                reopened |= admitted.takes_owed();
+            }
+            if reopened {
                 self.tickets.reported(&*rooms, now);
             }
         }
