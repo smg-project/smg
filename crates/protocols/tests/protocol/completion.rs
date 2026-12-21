@@ -1,5 +1,5 @@
 use openai_protocol::{
-    common::{LogProbs, Usage},
+    common::{CompletionTokensDetails, LogProbs, PromptTokenUsageInfo, Usage},
     completion::{
         CompletionChoice, CompletionPrompt, CompletionRequest, CompletionResponse,
         CompletionStreamChoice, CompletionStreamResponse,
@@ -977,4 +977,473 @@ fn completion_response_and_stream_chunk_preserve_serde_option_tags_skip_field_an
     assert_eq!(ev[0], Ev::StructStart("CompletionStreamResponse", 7));
     assert!(!ev.contains(&Ev::Skip("system_fingerprint")));
     assert!(!ev.contains(&Ev::Skip("usage")));
+}
+
+#[test]
+fn completion_response_and_stream_slotted_usage_match_exact_json_and_hr_bin_events() {
+    use std::collections::HashMap;
+
+    use serde::{
+        ser::{Impossible, SerializeMap, SerializeSeq, SerializeStruct},
+        Serialize, Serializer,
+    };
+
+    #[derive(Debug, PartialEq)]
+    enum Ev {
+        I64(i64),
+        U32(u32),
+        U64(u64),
+        F32(u32),
+        Str(String),
+        None,
+        Some,
+        Unit,
+        SeqStart(Option<usize>),
+        SeqEnd,
+        MapStart(Option<usize>),
+        MapEnd,
+        StructStart(&'static str, usize),
+        Field(&'static str),
+        Skip(&'static str),
+        StructEnd,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct RecErr(String);
+    impl std::fmt::Display for RecErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for RecErr {}
+    impl serde::ser::Error for RecErr {
+        fn custom<T: std::fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct Rec {
+        hr: bool,
+        events: Vec<Ev>,
+    }
+    impl Rec {
+        fn record<T: Serialize>(value: &T, hr: bool) -> Result<Vec<Ev>, RecErr> {
+            let mut rec = Self {
+                hr,
+                events: Vec::new(),
+            };
+            value.serialize(&mut rec)?;
+            Ok(rec.events)
+        }
+    }
+    impl<'a> Serializer for &'a mut Rec {
+        type Ok = ();
+        type Error = RecErr;
+        type SerializeSeq = &'a mut Rec;
+        type SerializeTuple = Impossible<(), RecErr>;
+        type SerializeTupleStruct = Impossible<(), RecErr>;
+        type SerializeTupleVariant = Impossible<(), RecErr>;
+        type SerializeMap = &'a mut Rec;
+        type SerializeStruct = &'a mut Rec;
+        type SerializeStructVariant = Impossible<(), RecErr>;
+
+        fn is_human_readable(&self) -> bool {
+            self.hr
+        }
+        fn serialize_bool(self, _: bool) -> Result<(), RecErr> {
+            Err(RecErr("bool".into()))
+        }
+        fn serialize_i8(self, _: i8) -> Result<(), RecErr> {
+            Err(RecErr("i8".into()))
+        }
+        fn serialize_i16(self, _: i16) -> Result<(), RecErr> {
+            Err(RecErr("i16".into()))
+        }
+        fn serialize_i32(self, _: i32) -> Result<(), RecErr> {
+            Err(RecErr("i32".into()))
+        }
+        fn serialize_i64(self, v: i64) -> Result<(), RecErr> {
+            self.events.push(Ev::I64(v));
+            Ok(())
+        }
+        fn serialize_u8(self, _: u8) -> Result<(), RecErr> {
+            Err(RecErr("u8".into()))
+        }
+        fn serialize_u16(self, _: u16) -> Result<(), RecErr> {
+            Err(RecErr("u16".into()))
+        }
+        fn serialize_u32(self, v: u32) -> Result<(), RecErr> {
+            self.events.push(Ev::U32(v));
+            Ok(())
+        }
+        fn serialize_u64(self, v: u64) -> Result<(), RecErr> {
+            self.events.push(Ev::U64(v));
+            Ok(())
+        }
+        fn serialize_f32(self, v: f32) -> Result<(), RecErr> {
+            self.events.push(Ev::F32(v.to_bits()));
+            Ok(())
+        }
+        fn serialize_f64(self, _: f64) -> Result<(), RecErr> {
+            Err(RecErr("f64".into()))
+        }
+        fn serialize_char(self, _: char) -> Result<(), RecErr> {
+            Err(RecErr("char".into()))
+        }
+        fn serialize_str(self, v: &str) -> Result<(), RecErr> {
+            self.events.push(Ev::Str(v.to_owned()));
+            Ok(())
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), RecErr> {
+            Err(RecErr("bytes".into()))
+        }
+        fn serialize_none(self) -> Result<(), RecErr> {
+            self.events.push(Ev::None);
+            Ok(())
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), RecErr> {
+            self.events.push(Ev::Some);
+            v.serialize(self)
+        }
+        fn serialize_unit(self) -> Result<(), RecErr> {
+            self.events.push(Ev::Unit);
+            Ok(())
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), RecErr> {
+            Err(RecErr("unit_struct".into()))
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<(), RecErr> {
+            Err(RecErr("unit_variant".into()))
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), RecErr> {
+            Err(RecErr("newtype_struct".into()))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), RecErr> {
+            Err(RecErr("newtype_variant".into()))
+        }
+        fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, RecErr> {
+            self.events.push(Ev::SeqStart(len));
+            Ok(self)
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, RecErr> {
+            Err(RecErr("tuple".into()))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, RecErr> {
+            Err(RecErr("tuple_struct".into()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, RecErr> {
+            Err(RecErr("tuple_variant".into()))
+        }
+        fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, RecErr> {
+            self.events.push(Ev::MapStart(len));
+            Ok(self)
+        }
+        fn serialize_struct(
+            self,
+            name: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStruct, RecErr> {
+            self.events.push(Ev::StructStart(name, len));
+            Ok(self)
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, RecErr> {
+            Err(RecErr("struct_variant".into()))
+        }
+    }
+    impl SerializeSeq for &mut Rec {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+            v.serialize(&mut **self)
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.events.push(Ev::SeqEnd);
+            Ok(())
+        }
+    }
+    impl SerializeMap for &mut Rec {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), RecErr> {
+            k.serialize(&mut **self)
+        }
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+            v.serialize(&mut **self)
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.events.push(Ev::MapEnd);
+            Ok(())
+        }
+    }
+    impl SerializeStruct for &mut Rec {
+        type Ok = ();
+        type Error = RecErr;
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            v: &T,
+        ) -> Result<(), RecErr> {
+            self.events.push(Ev::Field(key));
+            v.serialize(&mut **self)
+        }
+        fn skip_field(&mut self, key: &'static str) -> Result<(), RecErr> {
+            self.events.push(Ev::Skip(key));
+            Ok(())
+        }
+        fn end(self) -> Result<(), RecErr> {
+            self.events.push(Ev::StructEnd);
+            Ok(())
+        }
+    }
+
+    let full_usage = Usage {
+        prompt_tokens: 64,
+        completion_tokens: 16,
+        total_tokens: 80,
+        prompt_tokens_details: Some(PromptTokenUsageInfo {
+            cached_tokens: 32,
+            audio_tokens: None,
+            text_tokens: None,
+            image_tokens: None,
+            cache_write_tokens: None,
+        }),
+        completion_tokens_details: Some(CompletionTokensDetails {
+            reasoning_tokens: Some(8),
+            audio_tokens: None,
+            accepted_prediction_tokens: None,
+            rejected_prediction_tokens: None,
+            text_tokens: None,
+        }),
+    };
+    let lp = LogProbs {
+        tokens: vec!["hi".into()],
+        token_logprobs: vec![Some(-0.25)],
+        top_logprobs: vec![Some(HashMap::from([("hi".into(), -0.25)]))],
+        text_offset: vec![0],
+    };
+
+    let resp = CompletionResponse {
+        id: "cmpl-9".into(),
+        object: "text_completion".into(),
+        created: 42,
+        model: "m".into(),
+        choices: vec![CompletionChoice {
+            text: "hi".into(),
+            index: 0,
+            logprobs: Some(lp.clone()),
+            finish_reason: Some("stop".into()),
+            matched_stop: Some(json!(128)),
+        }],
+        usage: Some(full_usage.clone()),
+        system_fingerprint: Some("fp-1".into()),
+    };
+    let expected_resp_json = concat!(
+        r#"{"id":"cmpl-9","object":"text_completion","created":42,"model":"m","choices":["#,
+        r#"{"text":"hi","index":0,"logprobs":{"tokens":["hi"],"token_logprobs":[-0.25],"top_logprobs":[{"hi":-0.25}],"text_offset":[0]},"finish_reason":"stop","matched_stop":128}"#,
+        r#"],"usage":{"prompt_tokens":64,"completion_tokens":16,"total_tokens":80,"prompt_tokens_details":{"cached_tokens":32},"completion_tokens_details":{"reasoning_tokens":8}},"system_fingerprint":"fp-1"}"#
+    );
+    let resp_wire = serde_json::to_string(&resp).unwrap();
+    assert_eq!(resp_wire, expected_resp_json);
+    assert_eq!(serde_json::to_vec(&resp).unwrap(), resp_wire.as_bytes());
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap(),
+        serde_json::from_str::<Value>(expected_resp_json).unwrap()
+    );
+    let resp_back: CompletionResponse = serde_json::from_str(&resp_wire).unwrap();
+    assert_eq!(
+        serde_json::to_string(&resp_back).unwrap(),
+        expected_resp_json
+    );
+    assert_eq!(Rec::record(&resp, true), Rec::record(&resp, false));
+    let resp_events = Rec::record(&resp, true).unwrap();
+    assert!(resp_events.windows(4).any(|w| w
+        == [
+            Ev::Field("usage"),
+            Ev::Some,
+            Ev::StructStart("Usage", 5),
+            Ev::Field("prompt_tokens"),
+        ]));
+
+    let chunk = CompletionStreamResponse {
+        id: "cmpl-9".into(),
+        object: "text_completion".into(),
+        created: 42,
+        choices: vec![CompletionStreamChoice {
+            text: "hi".into(),
+            index: 0,
+            logprobs: Some(lp),
+            finish_reason: Some("stop".into()),
+        }],
+        model: "m".into(),
+        system_fingerprint: Some("fp-1".into()),
+        usage: Some(full_usage),
+    };
+    let expected_chunk_json = concat!(
+        r#"{"id":"cmpl-9","object":"text_completion","created":42,"choices":["#,
+        r#"{"text":"hi","index":0,"logprobs":{"tokens":["hi"],"token_logprobs":[-0.25],"top_logprobs":[{"hi":-0.25}],"text_offset":[0]},"finish_reason":"stop"}"#,
+        r#"],"model":"m","system_fingerprint":"fp-1","usage":{"prompt_tokens":64,"completion_tokens":16,"total_tokens":80,"prompt_tokens_details":{"cached_tokens":32},"completion_tokens_details":{"reasoning_tokens":8}}}"#
+    );
+    let chunk_wire = serde_json::to_string(&chunk).unwrap();
+    assert_eq!(chunk_wire, expected_chunk_json);
+    assert_eq!(serde_json::to_vec(&chunk).unwrap(), chunk_wire.as_bytes());
+    assert_eq!(
+        serde_json::to_value(&chunk).unwrap(),
+        serde_json::from_str::<Value>(expected_chunk_json).unwrap()
+    );
+    let chunk_back: CompletionStreamResponse = serde_json::from_str(&chunk_wire).unwrap();
+    assert_eq!(
+        serde_json::to_string(&chunk_back).unwrap(),
+        expected_chunk_json
+    );
+    assert_eq!(Rec::record(&chunk, true), Rec::record(&chunk, false));
+    let chunk_events = Rec::record(&chunk, true).unwrap();
+    assert!(chunk_events.windows(4).any(|w| w
+        == [
+            Ev::Field("usage"),
+            Ev::Some,
+            Ev::StructStart("Usage", 5),
+            Ev::Field("prompt_tokens"),
+        ]));
+}
+
+#[test]
+fn completion_request_in_place_seed_preserves_hot_keys_nulls_escaped_keys_and_errors() {
+    // Escaped hot and unknown keys decode through `FastCompletionKeySeed::visit_str`,
+    // and trailing optional keys through `CompletionRequestKeySeed::visit_str`.
+    let escaped = r#"{"\u006dodel":"m","\u0070rompt":"hi","\u006dax_tokens":7,"\u0074emperature":0.5,"\u0078_custom":9,"\u0074op_p":0.9}"#;
+    let parsed: CompletionRequest =
+        serde_json::from_str(escaped).expect("escaped keys deserialize");
+    assert_eq!(parsed.model, "m");
+    assert!(matches!(&parsed.prompt, CompletionPrompt::Text(t) if t == "hi"));
+    assert_eq!(parsed.max_tokens, Some(7));
+    assert_eq!(parsed.temperature, Some(0.5));
+    assert_eq!(parsed.top_p, Some(0.9));
+    assert_eq!(parsed.other.get("x_custom"), Some(&json!(9)));
+    assert!(parsed.skip_special_tokens);
+    assert!(!parsed.echo && !parsed.stream && !parsed.no_stop_trim && !parsed.ignore_eos);
+    assert!(!parsed.return_hidden_states);
+
+    // Escaped optional key first decodes through `FastCompletionKeySeed::visit_str`.
+    let escaped_opt = r#"{"\u006dodel":"m","\u0070rompt":"hi","\u0074op_p":0.9,"\u0078_custom":9}"#;
+    let parsed_opt: CompletionRequest =
+        serde_json::from_str(escaped_opt).expect("escaped optional-first keys deserialize");
+    assert_eq!(parsed_opt.top_p, Some(0.9));
+    assert_eq!(parsed_opt.other.get("x_custom"), Some(&json!(9)));
+
+    // Owned `Value` keys exercise `FastCompletionKeySeed::visit_string` and `lookup_optional_or_store_owned_completion_key`.
+    let from_val: CompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "prompt": "hi",
+        "max_tokens": 7,
+        "temperature": 0.5,
+        "x_custom": 9,
+        "top_p": 0.9
+    }))
+    .expect("from_value keys deserialize through visit_string");
+    assert_eq!(
+        serde_json::to_value(&from_val).expect("serialize from_val"),
+        serde_json::to_value(&parsed).expect("serialize parsed")
+    );
+
+    // Explicit `null` on hot scalar `OptSeed` fields and null-defaulted bools across `from_str` and `from_value`.
+    let nulled_str = r#"{"model":"m","prompt":"hi","max_tokens":null,"temperature":null,"echo":null,"stream":null,"no_stop_trim":null,"ignore_eos":null,"return_hidden_states":null,"skip_special_tokens":null}"#;
+    let nulled: CompletionRequest = serde_json::from_str(nulled_str).expect("nulled str parses");
+    let nulled_val: CompletionRequest =
+        serde_json::from_value(serde_json::from_str::<Value>(nulled_str).expect("json value"))
+            .expect("nulled value parses");
+    for req in [&nulled, &nulled_val] {
+        assert_eq!(req.max_tokens, None);
+        assert_eq!(req.temperature, None);
+        assert!(!req.echo && !req.stream && !req.no_stop_trim && !req.ignore_eos);
+        assert!(!req.return_hidden_states);
+        assert!(req.skip_special_tokens);
+    }
+
+    // Unknown and optional keys before required keys preserve exact ordering and values.
+    let reordered = r#"{"ext_first":"v","top_p":0.8,"max_tokens":12,"prompt":"hi","model":"m"}"#;
+    let req: CompletionRequest = serde_json::from_str(reordered).expect("reordered keys parse");
+    assert_eq!(req.other.get("ext_first"), Some(&json!("v")));
+    assert_eq!(req.top_p, Some(0.8));
+    assert_eq!(req.max_tokens, Some(12));
+    assert_eq!(req.model, "m");
+
+    // Partial-parse, duplicate, missing, and invalid-type errors match serde messages.
+    for (body, expected_substr) in [
+        ("123", "struct CompletionRequest"),
+        ("[]", "struct CompletionRequest"),
+        ("null", "struct CompletionRequest"),
+        ("{}", "missing field `model`"),
+        (r#"{"prompt":"hi"}"#, "missing field `model`"),
+        (r#"{"model":"m"}"#, "missing field `prompt`"),
+        (
+            r#"{"model":"m","model":"m2","prompt":"hi"}"#,
+            "duplicate field `model`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","prompt":"hi2"}"#,
+            "duplicate field `prompt`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","max_tokens":1,"max_tokens":2}"#,
+            "duplicate field `max_tokens`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","temperature":0.5,"temperature":0.7}"#,
+            "duplicate field `temperature`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","top_p":0.5,"top_p":0.9}"#,
+            "duplicate field `top_p`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","max_tokens":"bad"}"#,
+            "invalid type",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","max_tokens":-1}"#,
+            "invalid value",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","temperature":"hot"}"#,
+            "invalid type",
+        ),
+    ] {
+        let err =
+            serde_json::from_str::<CompletionRequest>(body).expect_err("invalid input must error");
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected `{expected_substr}` in `{err}` for `{body}`"
+        );
+    }
 }

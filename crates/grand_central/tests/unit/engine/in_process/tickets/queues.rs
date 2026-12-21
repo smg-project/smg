@@ -8,7 +8,7 @@ fn queue(bands: (i32, i32)) -> BandTerms {
         starvation_threshold_ms: 0,
         queue_size: 3,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     }
 }
 
