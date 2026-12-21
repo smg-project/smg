@@ -1654,7 +1654,7 @@
       ]
     },
     "Admission": {
-      "description": "A binding can name an admission with load limits, rate limits or both.\nOnly load limits with a `sent.` metric require a scheduler. Each model has\nits own order and worker counts. The queues share one cap per admission.",
+      "description": "A binding can name an admission with load limits, rate limits or both.\nLoad limits may stand without a scheduler. Each model has its own order\nand worker counts. The queues share one cap per admission.",
       "type": "object",
       "properties": {
         "share": {
@@ -1704,7 +1704,7 @@
           }
         },
         "scheduler": {
-          "description": "Required exactly when a load limit names a `sent.` metric.",
+          "description": "Optional queues for an admission with load limits; when written, each\nnon-`encode` role under `load_limits` needs a `sent.` metric.",
           "anyOf": [
             {
               "$ref": "#/$defs/AdmissionScheduler"

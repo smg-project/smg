@@ -1,8 +1,6 @@
 # One worker may carry one request; a queue of size one holds a waiting
 # request until the client leaves or the worker frees.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     pick: round-robin

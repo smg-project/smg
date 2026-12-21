@@ -792,7 +792,11 @@ pub struct GenerateResponse {
     /// The prompt token ids sent to the engine, when requested. The
     /// gateway's gRPC path fills them; through an HTTP router the answer
     /// carries them only if the worker returns them.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::common::deserialize_optional_arc_slice"
+    )]
     pub prompt_token_ids: Option<Arc<[u32]>>,
     pub meta_info: GenerateMetaInfo,
 }
