@@ -22,11 +22,20 @@ fn full_at_two(right: bool, reopen: serde_json::Value) -> AppliedSpec {
 }
 
 pub(super) fn granting(
-    mut document: PolicySpec,
+    document: PolicySpec,
     load_limits: serde_json::Value,
     right: bool,
 ) -> AppliedSpec {
-    document.generation = 1;
+    granting_at(document, load_limits, right, 1)
+}
+
+pub(super) fn granting_at(
+    mut document: PolicySpec,
+    load_limits: serde_json::Value,
+    right: bool,
+    generation: u64,
+) -> AppliedSpec {
+    document.generation = generation;
     let queues = if right {
         serde_json::json!([
             {
@@ -68,10 +77,11 @@ fn leased(bed: &Bed, id: u8) -> Lease {
     filed.expect("a pick")
 }
 
-fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
+fn leased_naming(bed: &Bed, id: u8, number: u32, priority: i32) -> Lease {
     let (store, objects) = bed;
     let mut frame = frame_of(id, None);
     frame.named_worker = Some(number);
+    frame.facts.as_mut().expect("the frame's facts").priority = priority;
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
     let taken = taken_at(&request, GATEWAY, (now, now), None);
@@ -300,7 +310,7 @@ fn a_request_whose_frame_names_its_worker_is_listed_as_any_other() {
     let session = session_of(store, GATEWAY);
     let first = leased(&bed, 1);
     send(&bed, &hand, &first);
-    let naming = leased_naming(&bed, 2, 0);
+    let naming = leased_naming(&bed, 2, 0, -100);
     send(&bed, &hand, &naming);
 
     let _ticket = ticket_of(&answered(&bed, arrival(3, None), OTHER, false));
@@ -497,5 +507,106 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
     done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("name_out notification must not deadlock on Tickets::file or Turned::named");
-    runner.join().expect("runner thread exits cleanly");
+    runner.join().expect("runner exits cleanly");
+}
+
+fn kept_outs(store: &MemoryStore) -> usize {
+    use crate::engine::framework::admission::booked::tests::outs;
+
+    store.with_snapshot(|world| {
+        let engine = world.spec().engine();
+        outs(engine.admitted().expect("an admission is on"))
+    })
+}
+
+#[test]
+fn a_late_single_dispatch_to_an_alternate_worker_lists_against_that_worker() {
+    for primary_overloaded in [true, false] {
+        let bed = bed_of(crossed_at_two(true));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let mut revived_frame = frame_of(1, None);
+        revived_frame.facts.as_mut().expect("facts").priority = -11;
+        let revived_request = Checked::new(revived_frame).expect("a frame");
+        let now = Instant::now();
+        let taken = taken_at(&revived_request, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let filed = store.deciding(|world| {
+            let decided = decide(store, world, &bed.1, &taken, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            issue(store, world, &bed.1, &taken, 1, &decision, booked)
+        });
+        let revived = filed.expect("filed").expect("pick");
+
+        let sides = store.sides(GATEWAY, revived.id).expect("single on file");
+        let primary = sides.record.target_at(0).expect("primary target").0;
+        let alternate = sides.record.target_at(1).expect("alternate target").0;
+        assert_ne!(primary, alternate, "pick names a distinct alternate worker");
+
+        let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+        assert_eq!(store.expire(after_ttl).len(), 1, "single lease expires");
+
+        let targets = if primary_overloaded {
+            [primary, primary]
+        } else {
+            [primary, alternate]
+        };
+        let high_a = leased_naming(&bed, 2, targets[0].0 as u32, -1);
+        let high_b = leased_naming(&bed, 3, targets[1].0 as u32, -1);
+        for high in [&high_a, &high_b] {
+            let mut frame = a_dispatched(high.id.0);
+            frame.target_index = 0;
+            lifecycle::dispatched(store, &hand, &frame, after_ttl)
+                .expect("high-priority dispatch reads");
+        }
+        pass(store);
+
+        let mut late = a_dispatched(revived.id.0);
+        late.target_index = 1;
+        lifecycle::dispatched(store, &hand, &late, after_ttl + Duration::from_secs(1))
+            .expect("late alternate dispatch reads");
+        pass(store);
+
+        assert_eq!(
+            kept_outs(store),
+            1,
+            "revived lease should be listed after late dispatch"
+        );
+
+        let mut arr = arrival(4, None);
+        arr.facts.as_mut().expect("facts").priority = -1;
+        let ticket = ticket_of(&answered(&bed, arr, OTHER, false));
+        let named = session.take_named();
+        println!("PRIMARY OVERLOADED? {primary_overloaded} NAMED: {named:?}");
+        if primary_overloaded {
+            assert_eq!(
+                session.take_named(),
+                [revived.id.0],
+                "revived single on alternate worker is evicted to reopen capacity"
+            );
+            let cancelled = proto::Completed {
+                status: 499,
+                class: Class::Cancelled.into(),
+                ttft_micros: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                ..a_completed(revived.id.0, alternate)
+            };
+            completed(store, &hand, &cancelled).expect("cancellation reads");
+            assert_eq!(counted_out(store), Some(1), "eviction counted");
+            assert_eq!(
+                turned(store, OTHER),
+                [ticket],
+                "evicting the revived single on alternate hands the turn to the arrival"
+            );
+        } else {
+            assert!(
+                session.take_named().is_empty(),
+                "revived single on overloaded alternate cannot reopen capacity"
+            );
+        }
+    }
 }

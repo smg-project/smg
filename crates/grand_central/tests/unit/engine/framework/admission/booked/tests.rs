@@ -195,6 +195,11 @@ pub(crate) fn outs(admitted: &Admitted) -> usize {
 }
 
 #[cfg(feature = "controller")]
+pub(crate) fn kept_offer_stub() -> super::KeptOffer {
+    super::KeptOffer(std::sync::Weak::new(), Part::default(), 0, 0)
+}
+
+#[cfg(feature = "controller")]
 impl Admitted {
     pub(crate) fn out_was_put_out(&self, lease: u64) -> bool {
         use super::{Key, OfLease};

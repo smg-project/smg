@@ -2257,6 +2257,8 @@ impl Leases {
             return None;
         }
         found.target_of(side, dispatch.target_index)?;
+        #[cfg(feature = "controller")]
+        let offer = self.remembered.take_offer(key);
         let kept = self.remembered.take(key)?;
         let mut record = found.record;
         record.dispatch_deadline = at + DISPATCH_TTL;
@@ -2270,10 +2272,10 @@ impl Leases {
         self.file_as(*key, record, booked, pair, kept.keyed, said);
         self.dispatched(counts, key, dispatch, at)?;
         #[cfg(feature = "controller")]
-        if let (Some(offer), Some((store, one))) = (kept.offer, store) {
+        if let (Some(offer), Some((store, one))) = (offer, store) {
             let ended = found.decode.and_then(|decode| match side {
                 Side::Decode => Some(Side::Prefill),
-                _ => (!decode.state.is_live() && !decode.state.is_chosen()).then_some(Side::Decode),
+                _ => (!(decode.state.is_issued() && !decode.untold)).then_some(Side::Decode),
             });
             store.offer_admitted(one.world(store), &found.record, |on| {
                 on.restore_offer(found.record.lease.id.0, offer, ended);
@@ -2888,10 +2890,12 @@ impl MemoryStore {
     fn remember_offer(&self, leases: &mut Leases, world: &StoreSnapshot, found: &Sides) {
         let id = found.record.lease.id;
         let key = (found.record.gateway, id);
-        if !leases.records.contains_key(&key) {
-            if let Some(slot) = leases.remembered.offer_slot(&key) {
-                self.offer_admitted(world, &found.record, |on| *slot = on.kept_offer(id.0));
-            }
+        if !leases.records.contains_key(&key) && leases.remembered.contains(&key) {
+            self.offer_admitted(world, &found.record, |on| {
+                if let Some(offer) = on.kept_offer(id.0) {
+                    leases.remembered.keep_offer(key, offer);
+                }
+            });
         }
     }
 
