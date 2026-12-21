@@ -79,6 +79,8 @@ impl BandEntries {
 
     const BY_TENANT: u8 = 0x40;
 
+    const BY_SIZE: u8 = 0x20;
+
     pub(crate) const NONE: Self = Self {
         entries: [BandTerms::NOTHING; Self::MOST],
         listed: 0,
@@ -113,7 +115,7 @@ impl BandEntries {
                 entries.chosen |= Self::OWN_FILING | Self::BY_TENANT;
             }
             if entry.queue_order == QueueOrder::SmallestFirst {
-                entries.chosen |= Self::OWN_FILING;
+                entries.chosen |= Self::OWN_FILING | Self::BY_SIZE;
             }
         }
         let table = entries.entries;
@@ -281,6 +283,10 @@ impl BandEntries {
 
     pub(crate) const fn by_tenant(&self) -> bool {
         self.chosen & Self::BY_TENANT != 0
+    }
+
+    pub(crate) const fn by_size(&self) -> bool {
+        self.chosen & Self::BY_SIZE != 0
     }
 
     #[inline(always)]
