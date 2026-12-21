@@ -3289,39 +3289,59 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
 
     let _window = window();
     assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
-    let processor = LlavaNextProcessor {
-        image_grid_pinpoints: vec![(336, 336), (1 << 30, 1 << 30)],
-        ..Default::default()
-    };
     let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, image::Rgb([9, 18, 27])));
-    assert!(matches!(
-        processor.calculate_num_tokens(512, 512),
-        Err(TransformError::ShapeError(_))
-    ));
-    let (pre_res, pre_count) = counted(|| processor.preprocess(&[&image]));
-    assert!(matches!(pre_res, Err(TransformError::ShapeError(_))));
-    assert_eq!(
-        pre_count.large, 0,
-        "preprocess refusal allocated: {pre_count:?}"
-    );
-    for dtype in [
-        EncoderDtype::BFloat16,
-        EncoderDtype::Float16,
-        EncoderDtype::Float32,
-    ] {
-        let (wire_res, wire_count) = counted(|| processor.preprocess_wire(&[&image], dtype));
+    // Test 13,440 (40 * 336) first so a samples() reorder fails cleanly on pre_count.large.
+    let cases: &[(&str, &[(u32, u32)])] = &[
+        ("aligned_13440", &[(13_440, 13_440)]),
+        ("huge_2p30", &[(336, 336), (1 << 30, 1 << 30)]),
+    ];
+    for &(label, pinpoints) in cases {
+        let processor = LlavaNextProcessor {
+            image_grid_pinpoints: pinpoints.to_vec(),
+            ..Default::default()
+        };
         assert!(
-            matches!(wire_res, Some(Err(TransformError::ShapeError(_)))),
-            "{dtype}: expected ShapeError"
+            matches!(
+                processor.calculate_num_tokens(512, 512),
+                Err(TransformError::ShapeError(_))
+            ),
+            "{label}: calculate_num_tokens expected ShapeError"
+        );
+        let (pre_res, pre_count) = counted(|| processor.preprocess(&[&image]));
+        assert!(
+            matches!(pre_res, Err(TransformError::ShapeError(_))),
+            "{label}: preprocess expected ShapeError"
         );
         assert_eq!(
-            wire_count.large, 0,
-            "{dtype}: wire refusal allocated: {wire_count:?}"
+            pre_count.large, 0,
+            "{label}: preprocess refusal allocated: {pre_count:?}"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let (wire_res, wire_count) = counted(|| processor.preprocess_wire(&[&image], dtype));
+            assert!(
+                matches!(wire_res, Some(Err(TransformError::ShapeError(_)))),
+                "{label} {dtype}: expected ShapeError"
+            );
+            assert_eq!(
+                wire_count.large, 0,
+                "{label} {dtype}: wire refusal allocated: {wire_count:?}"
+            );
+        }
+        let (u8_res, u8_count) =
+            counted(|| processor.preprocess_wire(&[&image], EncoderDtype::Uint8));
+        assert!(
+            u8_res.is_none(),
+            "{label}: uint8 wire declines to preprocess()"
+        );
+        assert_eq!(
+            u8_count.large, 0,
+            "{label}: uint8 decline allocated: {u8_count:?}"
         );
     }
-    let (u8_res, u8_count) = counted(|| processor.preprocess_wire(&[&image], EncoderDtype::Uint8));
-    assert!(u8_res.is_none(), "uint8 wire declines to preprocess()");
-    assert_eq!(u8_count.large, 0, "uint8 decline allocated: {u8_count:?}");
 }
 
 #[test]

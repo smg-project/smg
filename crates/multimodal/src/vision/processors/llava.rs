@@ -2943,6 +2943,12 @@ mod tests {
                 ),
                 ("over_limit_pinpoint", &img, None, &[(13_378, 13_378)]),
                 (
+                    "aligned_over_limit_13440",
+                    &square_512,
+                    None,
+                    &[(13_440, 13_440)],
+                ),
+                (
                     "huge_vs_336",
                     &square_512,
                     None,
