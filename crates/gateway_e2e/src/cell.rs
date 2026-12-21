@@ -26,7 +26,8 @@ pub use self::{
     axes::{AxisValues, Mode, NotUnder},
     bound::{Bound, Statuses},
     expectations::{
-        Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
+        Answers, CallCounts, CallMethod, EndOrder, Entry, Expectation, HeaderRule, LooseHeader,
+        StreamRead, WorkerCounts,
     },
     mutants::Mutant,
     spec_change::SpecChange,
@@ -36,7 +37,7 @@ pub use self::{
         Wait,
     },
     topology::{Controller, Gateway},
-    worker::{Joins, Provider, Role, Wire, Worker},
+    worker::{Joins, Provider, Role, TokenizerSource, Wire, Worker},
 };
 pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
 use crate::{
@@ -83,7 +84,7 @@ impl HarnessFlag {
     fn worker_words(self) -> &'static [&'static str] {
         match self {
             Self::OneAttempt => &[],
-            Self::Tokenizer => &["--tokenizer"],
+            Self::Tokenizer => &["--tokenizer", "--tokenizer-bundle"],
         }
     }
 }
@@ -337,10 +338,13 @@ impl Cell {
     }
 
     pub fn harness_flags(&self) -> impl Iterator<Item = HarnessFlag> {
-        let tokenizes = self.workers.iter().any(Worker::speaks_grpc);
+        let local_tokenizer = self
+            .workers
+            .iter()
+            .any(|worker| worker.speaks_grpc() && !worker.remote_tokenizer());
         [
             (self.opens_to_gateway(), HarnessFlag::OneAttempt),
-            (tokenizes, HarnessFlag::Tokenizer),
+            (local_tokenizer, HarnessFlag::Tokenizer),
         ]
         .into_iter()
         .filter_map(|(sets, flag)| sets.then_some(flag))
@@ -369,7 +373,10 @@ impl Cell {
 
     pub(crate) fn programs(&self) -> Result<Vec<String>> {
         let gateways = self.gateway_names();
-        ensure!(!gateways.is_empty(), "`gateways` names no gateway");
+        ensure!(
+            !gateways.is_empty() || self.leader().is_some(),
+            "`gateways` names no gateway"
+        );
         let workers = self
             .workers
             .iter()
@@ -520,7 +527,10 @@ impl Cell {
         let gateways = self.gateway_names();
         let leader = self.leader();
         let known_page = |of: &str| -> Result<()> {
-            if of == EACH_GATEWAY || gateways.iter().any(|name| name == of) || leader == Some(of) {
+            if (of == EACH_GATEWAY && !gateways.is_empty())
+                || gateways.iter().any(|name| name == of)
+                || leader == Some(of)
+            {
                 return Ok(());
             }
             match leader {
@@ -557,6 +567,14 @@ impl Cell {
                     if let Some(via) = send.via.clone().flatten() {
                         let named = gateways.contains(&via);
                         ensure!(named, "{}: no gateway is named `{via}`", at());
+                    }
+                    if send.to.is_none() {
+                        ensure!(
+                            !gateways.is_empty(),
+                            "{}: the cell has no gateway to send `{}` to",
+                            at(),
+                            send.name
+                        );
                     }
                     send.check(&known, &filled).with_context(at)?;
                     // A pair worker asks a rendezvous of every request: the harness writes none.
@@ -638,10 +656,18 @@ impl Cell {
                             return Err(not_supported_yet(&format!("{word} in `until`")))
                                 .with_context(at);
                         }
+                        if gateways.is_empty() {
+                            ensure!(
+                                metric.of.is_some(),
+                                "{}: the cell has no gateway: set `metric.of` to the controller \
+                                 replica",
+                                at()
+                            );
+                        }
                         metric.check(&filled, &known_page).with_context(at)?;
                     }
                     Condition::Ready(of) => ensure!(
-                        of == EACH_GATEWAY || gateways.contains(of),
+                        (of == EACH_GATEWAY && !gateways.is_empty()) || gateways.contains(of),
                         "{}: no gateway is named `{of}`",
                         at()
                     ),
@@ -928,7 +954,26 @@ impl Cell {
                         );
                     }
                 }
+                Expectation::Calls(calls) => {
+                    ensure!(!calls.worker.is_empty(), "{}: it names no worker", at());
+                    for (worker, count) in &calls.worker {
+                        known(worker).with_context(at)?;
+                        ensure!(
+                            !count.holds_of_all(),
+                            "{}: the count of `{worker}` holds of every number",
+                            at()
+                        );
+                    }
+                }
                 Expectation::Metric(metric) => {
+                    if gateways.is_empty() {
+                        ensure!(
+                            metric.of.is_some(),
+                            "{}: the cell has no gateway: set `metric.of` to the controller \
+                             replica",
+                            at()
+                        );
+                    }
                     metric.check(&filled, &known_page).with_context(at)?;
                     let ctl =
                         leader.is_some() && metric.of.as_ref().and_then(Option::as_deref) == leader;

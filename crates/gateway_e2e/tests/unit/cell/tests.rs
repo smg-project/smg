@@ -276,7 +276,7 @@ fn steps_conditions_and_expectations_require_one_kind_with_a_value() {
         (
             entry,
             "- {}",
-            "an expectation is one of `answers`, `received`, `peak` and `metric`",
+            "an expectation is one of `answers`, `received`, `calls`, `peak` and `metric`",
         ),
     ] {
         let refusal = refusal(&edited(from, to));
@@ -4082,4 +4082,44 @@ expect:
             && got.contains("`send.ends`"),
         "unexpected refusal: {got}"
     );
+}
+
+#[test]
+fn remote_tokenizer_calls_expectation_and_zero_gateways_under_controller_validate() {
+    let ok = "\
+shows: Standalone controller registers a gRPC worker without fetching its tokenizer.
+controller: { replicas: [lead] }
+gateways: []
+workers: [{ name: a, wire: grpc, tokenizer: remote }]
+script:
+  - until: { metric: { of: lead, name: smg_policy_admission_load_limit_workers, is: 1 } }
+expect:
+  - calls: { method: get_tokenizer, worker: { a: 0 } }
+  - calls: { method: get_model_info, worker: { a: { min: 1 } } }
+";
+    let parsed = parse(ok).unwrap();
+    assert!(parsed.gateway_names().is_empty());
+    assert!(parsed.harness_flags().next().is_none());
+
+    for (text, want) in [
+        (
+            "shows: A.\nworkers: [{ name: a, tokenizer: remote }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "`tokenizer: remote` requires `wire: grpc`",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }]\n",
+            "the cell has no gateway to send `one` to",
+        ),
+        (
+            "shows: A.\ncontroller: { replicas: [lead] }\ngateways: []\nworkers: [{ name: a }]\nscript: [{ until: { metric: { name: smg_policy_hosts, is: 0 } } }]\nexpect: [{ calls: { method: get_tokenizer, worker: { a: 0 } } }]\n",
+            "set `metric.of` to the controller replica",
+        ),
+        (
+            "shows: A.\nworkers: [{ name: a, wire: grpc }]\nscript: [{ send: { as: one } }]\nexpect: [{ answers: { of: one, status: 200 } }, { calls: { method: get_tokenizer, worker: { gone: 0 } } }]\n",
+            "no worker is named `gone`",
+        ),
+    ] {
+        let got = refusal(text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
 }

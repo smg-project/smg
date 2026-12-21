@@ -13,6 +13,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. Nor is one named `since`, `until`, `each` or `fleet`, the words a map of counts by worker holds beside the names. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
 | `workers[].wire` | `http` or `grpc`: the wire the worker speaks. Unwritten, `http`. Every worker in a cell speaks one wire. Over `grpc`, a send `to` a worker is not supported yet, and an open send with a `body` is supported only for a single-request body on `/v1/chat/completions` or `/v1/completions` (no batched prompts, no non-object body, and no `n` other than 1 on disaggregated workers). |
+| `workers[].tokenizer` | `local` or `remote`, on `grpc` workers: unwritten (`local`), the harness passes the fixture directory to both worker and gateway; `remote` omits `--tokenizer-path` on the gateway, gives the worker an absent path in `GetModelInfo`, and serves the fixture archive on `GetTokenizer`. |
 | `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. A cell with `prefill` and `decode` workers starts each mock worker with `--worker-type` (and a bootstrap port on `prefill`) and starts the gateway with `--pd-disaggregation`, `--prefill` and `--decode`; mixing `single` with pair sides, `encode`, and disaggregated roles under `controller` are refused. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
@@ -20,7 +21,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. No worker bears a replica's name: a step that names a process reaches the replica of that name. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
-| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. No gateway or controller replica is named `each`. |
+| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. Under `controller`, `[]` runs a standalone controller with no gateway. No gateway or controller replica is named `each`. |
 | `not_under` | Neighbouring spec files in the cell's folder under which the cell's expectations must fail: each names `file` (a plain file name other than `cell.yaml` and `spec.yaml`, differing from `spec.yaml`) and an optional `why`. Refused alongside `spec` steps. Entries with axis keys (`mode`, `wire`, `gateways`) are not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
@@ -193,7 +194,7 @@ A header's `less_seconds_since` reads elapsed time from a mark that stands befor
 
 ## The entries of `expect`
 
-Each entry is a map of one key: `answers`, `received` or `metric`.
+Each entry is a map of one key: `answers`, `received`, `calls` or `metric`.
 The key `peak`, the most requests each worker held at once, is not supported yet.
 Nor are `under`, the cases that read the entry, and `why`, written beside the key.
 
@@ -236,6 +237,8 @@ The requests that the script sent to a worker itself are left out of the count, 
 A worker counts generation requests alone.
 `since` and `until` beside the counts, marks between which the counts are read, are not supported yet.
 Nor are `each`, the count of each worker alone, and `fleet`, the workers' count together.
+
+**`calls`** holds each worker's mock-worker admin count (`calls.<method>` on `/admin/ops/all`) for one RPC or HTTP metadata method: `calls: { method: get_tokenizer, worker: { a: 1, b: 0 } }`. `method` is one of `get_loads`, `get_tokenizer`, `get_model_info`, `get_server_info`, `health`, `subscribe_kv_events`, `http_health`, `http_load`, `http_server_info` and `http_model_info`.
 
 **`metric`** holds one series of a program's metrics page, read when the script has ended.
 

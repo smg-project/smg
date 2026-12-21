@@ -4,7 +4,11 @@
 use std::{
     collections::VecDeque,
     convert::Infallible,
+    fmt::Write as _,
+    fs::{self, File},
     future::{pending, ready, Future},
+    io::{self, Cursor},
+    path::{Path, PathBuf},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -19,6 +23,7 @@ use axum::{
 };
 use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
+use sha2::{Digest, Sha256};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -33,6 +38,7 @@ use tonic_health::pb::{
     health_server::{Health, HealthServer},
     HealthCheckRequest, HealthCheckResponse,
 };
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::{
     admin_ops::{AdminOps, Call, Media, ProfileOptions},
@@ -428,7 +434,7 @@ async fn serve_on(
 
 /// tonic ignores its own `tcp_nodelay` for a caller-provided incoming stream, and with Nagle on the
 /// first token waits for the gateway's delayed ACK (~40 ms).
-fn connections(listener: TcpListener) -> impl Stream<Item = std::io::Result<TcpStream>> {
+fn connections(listener: TcpListener) -> impl Stream<Item = io::Result<TcpStream>> {
     TcpListenerStream::new(listener).map(|conn| {
         if let Ok(stream) = &conn {
             if let Err(e) = stream.set_nodelay(true) {
@@ -790,13 +796,60 @@ pub(crate) type FrameStream = Pin<Box<dyn Stream<Item = Result<Frame, Status>> +
 pub(crate) type TokenizerStream =
     Pin<Box<dyn Stream<Item = Result<common::GetTokenizerChunk, Status>> + Send>>;
 
+const TOKENIZER_CHUNK_SIZE: usize = 64 * 1024;
+
 fn recorded_tokenizer(cfg: &Config, call: &str) -> Result<Option<TokenizerStream>, Status> {
-    if own_tokenizer(cfg) {
-        return Ok(None);
+    if !own_tokenizer(cfg) {
+        if let Some(fetch) = script::recorded_fetch(call) {
+            return fetch.map(|recorded| Some(tokenizer_chunks(recorded)));
+        }
     }
-    script::recorded_fetch(call)
-        .map(|fetch| fetch.map(tokenizer_chunks))
+    cfg.tokenizer_bundle
+        .as_deref()
+        .map(bundle_tokenizer)
         .transpose()
+}
+
+fn bundle_tokenizer(dir: &Path) -> Result<TokenizerStream, Status> {
+    let zip = zip_dir(dir)
+        .map_err(|e| Status::internal(format!("tokenizer bundle {}: {e}", dir.display())))?;
+    let digest = Sha256::digest(&zip);
+    let sha256 = digest.iter().fold(String::with_capacity(64), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    });
+    let mut chunks: Vec<_> = zip
+        .chunks(TOKENIZER_CHUNK_SIZE)
+        .map(|data| common::GetTokenizerChunk {
+            data: data.to_vec(),
+            sha256: String::new(),
+        })
+        .collect();
+    if let Some(last) = chunks.last_mut() {
+        last.sha256 = sha256;
+    }
+    Ok(Box::pin(stream::iter(chunks.into_iter().map(Ok))))
+}
+
+fn zip_dir(dir: &Path) -> io::Result<Vec<u8>> {
+    let mut files: Vec<(String, PathBuf)> = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok().map(|n| (n, e.path())))
+        .collect();
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if files.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no files found"));
+    }
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .unix_permissions(0o644);
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, path) in &files {
+        writer.start_file(name, options).map_err(io::Error::other)?;
+        io::copy(&mut File::open(path)?, &mut writer)?;
+    }
+    Ok(writer.finish().map_err(io::Error::other)?.into_inner())
 }
 
 fn tokenizer_chunks(mut recorded: impl Buf + Send + 'static) -> TokenizerStream {
@@ -2913,7 +2966,7 @@ mod tests {
             .expect("stop")
             .into_inner();
         assert!(stopped.success, "{}", stopped.message);
-        let files: Vec<_> = std::fs::read_dir(&traces)
+        let files: Vec<_> = fs::read_dir(&traces)
             .expect("the output directory")
             .map(|entry| entry.expect("entry").path())
             .collect();

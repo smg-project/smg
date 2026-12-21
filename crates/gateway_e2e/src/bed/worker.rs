@@ -1,4 +1,4 @@
-use std::{path::Path, time::Instant};
+use std::{collections::BTreeMap, path::Path, time::Instant};
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
@@ -38,6 +38,7 @@ pub struct Worker {
     pub(super) prior_received: u64,
     pub(super) prior_received_at_replace: u64,
     pub(super) prior_receipts: Vec<Receipt>,
+    pub(super) prior_calls: BTreeMap<String, u64>,
 }
 
 impl Worker {
@@ -92,6 +93,7 @@ impl Bed {
         for place in places {
             let command = mock_worker(
                 &self.paths.mock_worker,
+                &dir,
                 &place.spec,
                 place.ports,
                 place.bootstrap_port,
@@ -110,6 +112,7 @@ impl Bed {
                 prior_received: 0,
                 prior_received_at_replace: 0,
                 prior_receipts: Vec::new(),
+                prior_calls: BTreeMap::new(),
             });
         }
         self.workers.extend(started.iter().cloned());
@@ -173,17 +176,36 @@ impl Bed {
     /// How many generation requests a worker says it received, whoever sent
     /// them, across any restarts or kills in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
+        Ok(self.ops_counts(client, worker).await?.0)
+    }
+
+    /// Reads both received request counts and per-method RPC/HTTP call counts in one admin call,
+    /// accumulating across worker restarts and kills.
+    pub async fn ops_counts(
+        &self,
+        client: &Client,
+        worker: &Worker,
+    ) -> Result<(u64, BTreeMap<String, u64>)> {
         if !worker.alive {
-            return Ok(worker.prior_received);
+            return Ok((worker.prior_received, worker.prior_calls.clone()));
         }
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
-        let count = rows(&ops)
+        let row = rows(&ops)
             .find(|row| row["worker"] == worker.listener.as_str())
-            .and_then(|row| row["requests"].as_u64());
-        let current =
-            count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
-        Ok(worker.prior_received + current)
+            .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
+        let current = row["requests"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
+        let mut calls = worker.prior_calls.clone();
+        if let Some(methods) = row["calls"].as_object() {
+            for (method, count) in methods {
+                if let Some(count) = count.as_u64() {
+                    *calls.entry(method.clone()).or_default() += count;
+                }
+            }
+        }
+        Ok((worker.prior_received + current, calls))
     }
 
     pub async fn receipts(&self, client: &Client, worker: &Worker) -> Result<Vec<Receipt>> {
@@ -276,6 +298,7 @@ fn scheme(worker: &cell::Worker) -> &'static str {
 
 pub(super) fn mock_worker(
     program: &Path,
+    dir: &Path,
     worker: &cell::Worker,
     ports: (u16, u16),
     bootstrap_port: Option<u16>,
@@ -291,9 +314,15 @@ pub(super) fn mock_worker(
             &port,
             "--grpc-count",
             "1",
-            "--tokenizer",
-            TOKENIZER,
         ]);
+        if worker.remote_tokenizer() {
+            command
+                .arg("--tokenizer")
+                .arg(dir.join("no-local-tokenizer"))
+                .args(["--tokenizer-bundle", TOKENIZER]);
+        } else {
+            command.args(["--tokenizer", TOKENIZER]);
+        }
     } else {
         command.args(["--http-base-port", &port, "--http-count", "1"]);
     }

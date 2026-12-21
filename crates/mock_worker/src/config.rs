@@ -30,6 +30,7 @@ pub struct Config {
     pub zmq_add_delay_ms: u64,
     pub model_id: String,
     pub tokenizer_path: String,
+    pub tokenizer_bundle: Option<PathBuf>,
     pub default_sampling_params_json: String,
     pub gen_delay: Duration,
     pub output_tokens: u32,
@@ -250,6 +251,7 @@ impl Default for Config {
             zmq_add_delay_ms: 0,
             model_id: "mock-model".to_string(),
             tokenizer_path: String::new(),
+            tokenizer_bundle: None,
             default_sampling_params_json: String::new(),
             gen_delay: Duration::from_millis(0),
             output_tokens: 8,
@@ -327,6 +329,9 @@ impl Config {
                 }
                 "--model" => cfg.model_id = value(&mut args, &flag)?,
                 "--tokenizer" => cfg.tokenizer_path = value(&mut args, &flag)?,
+                "--tokenizer-bundle" => {
+                    cfg.tokenizer_bundle = Some(value(&mut args, &flag)?.into());
+                }
                 "--gen-ms" => {
                     cfg.gen_delay = Duration::from_millis(parse(value(&mut args, &flag)?, &flag)?);
                 }
@@ -1073,6 +1078,7 @@ pub fn usage() -> String {
                                 generation_config.json gives the sampling defaults gRPC\n\
                                 workers report (default mock-model)\n\
        --tokenizer <path>       tokenizer path for gRPC autoload (default = model)\n\
+       --tokenizer-bundle <dir> zip and stream tokenizer files from <dir> on GetTokenizer\n\
        --gen-ms <ms>            canned per-request latency (default 0)\n\
        --output-tokens <n>      output tokens per request when unspecified (default 8)\n\
        --output-prefix-ids <a,b,..>  token ids every output starts with, before the synthetic ids\n\

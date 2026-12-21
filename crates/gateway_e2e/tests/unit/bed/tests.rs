@@ -31,6 +31,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                         name: (*name).to_string(),
                         args: Vec::new(),
                         wire: None,
+                        tokenizer: None,
                         role: None,
                         ranks: None,
                         provider: None,
@@ -44,6 +45,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 prior_received: 0,
                 prior_received_at_replace: 0,
                 prior_receipts: Vec::new(),
+                prior_calls: BTreeMap::new(),
             })
             .collect(),
         later: Vec::new(),
