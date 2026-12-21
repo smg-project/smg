@@ -196,7 +196,7 @@ impl Shared {
         let gateways = Arc::new(gateways.reading(objects.kv_tables()));
         // Given ahead of the deciders' start and of any hand: a word the store was given before
         // fails a debug build.
-        let kept = lifecycle::tells(&store, &objects);
+        let kept = lifecycle::tells(&store, &objects, loads.clone());
         debug_assert!(
             kept,
             "the store held a word to the engine before its replica's"
