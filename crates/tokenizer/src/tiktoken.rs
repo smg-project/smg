@@ -1794,8 +1794,8 @@ fn last_run_start(window: &str, from: usize, reach: usize) -> Option<usize> {
     None
 }
 
-/// Pairs an [`OwnEncoder`] with its lazily built `special_tokens()` set so a
-/// caller cannot mix another encoder's set or pass an empty `Some`.
+/// Pairs an [`OwnEncoder`] with its `special_tokens()` set, built lazily on
+/// first `CoreBPE` fallback so a caller cannot mix another encoder's set.
 struct LazySpecials<'a> {
     bpe: &'a OwnEncoder,
     set: Option<HashSet<&'a str>>,
@@ -1819,9 +1819,9 @@ impl<'a> LazySpecials<'a> {
 }
 
 /// Piecewise encode: control segments recognize specials, text segments use
-/// ordinary BPE, and a prompt's ids equal any split of its segments encoded
-/// apart and joined. Lazily builds `bpe.special_tokens()` only on `CoreBPE`
-/// fallback with `allow_special`.
+/// ordinary BPE, each segment in the checkpoint's pieces when
+/// `checkpoint_pieces` is set; a prompt's ids equal any split of its segments
+/// encoded apart and joined.
 fn encode_segments(
     bpe: &OwnEncoder,
     native: Option<&NativeEncoder>,
@@ -1849,8 +1849,9 @@ fn ids_capacity(segments: &[PromptSegment]) -> usize {
         + 8
 }
 
-/// [`encode_segments`], appending to `ids` and reusing `allowed` across slices
-/// so `bpe.special_tokens()` is built at most once per slot on fallback.
+/// [`encode_segments`], appending to `ids`, so a caller holding some segments'
+/// ids writes the rest around them into one buffer; pass one `allowed` for
+/// every slice of a prompt.
 fn encode_segments_into(
     allowed: &mut LazySpecials<'_>,
     native: Option<&NativeEncoder>,
@@ -1870,9 +1871,9 @@ fn encode_segments_into(
     Ok(())
 }
 
-/// Encodes one piece on `native` when present, else via fallible `CoreBPE::encode`
-/// (so pattern-engine backtracking limits answer an error rather than panicking
-/// or being swallowed), lazily populating `allowed` only when `allow_special`.
+/// Encodes one piece on `native` when it takes the piece, else via fallible
+/// `CoreBPE::encode` so pattern-engine backtracking limits answer an error
+/// rather than panicking or being swallowed.
 #[inline(always)]
 fn encode_piece_ids(
     allowed: &mut LazySpecials<'_>,
@@ -1905,7 +1906,6 @@ fn encode_piece_ids(
     Ok(ids_of_piece)
 }
 
-/// Appends [`encode_piece_ids`] for one piece into `ids`.
 #[inline(always)]
 fn encode_piece(
     allowed: &mut LazySpecials<'_>,
