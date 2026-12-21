@@ -68,7 +68,7 @@ use crate::{
     workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
 };
 
-pub(crate) fn left_out_line(left: &[LeftOut]) -> String {
+fn left_out_line(left: &[LeftOut]) -> String {
     let records: Vec<String> = left.iter().map(ToString::to_string).collect();
     format!(
         "the policy spec in force binds no plan for the requests that need these plans: {}. Each such request is answered 501 {NO_PLAN_BOUND_CODE}",

@@ -921,8 +921,11 @@ fn the_print_refuses_a_line_that_leaves_a_family_out() {
     assert!(nine.document().is_some(), "{nine:?}");
     assert!(
         nine.refusal().is_some_and(|said| {
-            said.contains("single (")
+            said.contains("the policy spec these flags mean")
+                && said.contains("single (")
                 && said.contains("a spec names eight sources of its key at most")
+                && said.contains("a start under `--grand-central on` answers each such request 501")
+                && !said.contains(". ")
         }),
         "{nine:?}"
     );

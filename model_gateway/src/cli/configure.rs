@@ -37,6 +37,7 @@ use crate::{
     mesh::discovery::MeshDiscoveryConfig,
     observability::metrics::PrometheusConfig,
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
+    routers::common::placement::NO_PLAN_BOUND_CODE,
     secrets::SecretFiles,
     server::{
         posture::{SecretSource, SecretSources},
@@ -1574,10 +1575,17 @@ impl PolicySpecPrint {
         }
         match config.left_out(&document, &stages) {
             Ok(left) if left.is_empty() => PolicySpecPrint::Document(yaml),
-            Ok(left) => PolicySpecPrint::DocumentRefused {
-                document: yaml,
-                refusal: crate::app_context::left_out_line(&left),
-            },
+            Ok(left) => {
+                let records: Vec<String> = left.iter().map(ToString::to_string).collect();
+                let refusal = format!(
+                    "the policy spec these flags mean binds no plan for the requests that need these plans: {}; a start under `--grand-central on` answers each such request 501 {NO_PLAN_BOUND_CODE}",
+                    records.join("; ")
+                );
+                PolicySpecPrint::DocumentRefused {
+                    document: yaml,
+                    refusal,
+                }
+            }
             Err(refusal) => PolicySpecPrint::Refused(refusal.to_string()),
         }
     }
