@@ -420,8 +420,8 @@ The stock image holds neither command, so the provider cannot start there: run i
 - At a bare address the controller probes HTTP/2, HTTP/1.1 and gRPC.
   A gRPC server's answer is refused on the HTTP probes by its gRPC headers.
 
-- A registration's own reads of a worker follow the version its probe found.
-  The object that stands for the worker's row is dialed over HTTP/1.1.
+- A registration's own reads of a worker and the controller's standing object follow the version its probe found.
+  A row that states HTTP/2 on a clear-text URL is probed over HTTP/2 by prior knowledge, and any other over HTTP/1.1.
 
 - A found worker's row states the worker crate's default health checks.
 
@@ -2232,8 +2232,8 @@ A worker object built from a membership row carries no credential, and no row, l
 - The stock controller hands its own too, built with no client certificate and no private CA.
   A worker its discovery did not find takes its client there, and so does a found worker where the start gave no client identity and no CA.
 
-- So the controller's HTTP workers hold one client and one connection pool where the start gave no client identity and no CA.
-  Where it gave either, they hold two: the found one and its own.
+- So the controller's HTTP workers share one client and pool per HTTP version when no client identity or CA was given.
+  Where either was given, they share two: the found one and its own.
 
 - The controller's clients give a connect 10 seconds, so a worker whose connect takes longer fails its health check.
   A worker object builds its own client only where the controller's clients build none.

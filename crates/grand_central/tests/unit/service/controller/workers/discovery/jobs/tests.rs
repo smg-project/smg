@@ -812,6 +812,140 @@ async fn http1_engine(model: &'static str) -> (String, JoinSet<()>) {
     (format!("http://{addr}"), task)
 }
 
+async fn http2_only_engine(model: &'static str) -> (String, JoinSet<()>) {
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let routes = Router::new().fallback(move |request: Request| async move {
+        if request.version() != Version::HTTP_2 {
+            return StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response();
+        }
+        match request.uri().path() {
+            "/health" => StatusCode::OK.into_response(),
+            "/v1/models" => Json(models_of(model)).into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    });
+    let mut task = JoinSet::new();
+    task.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+    (format!("http://{addr}"), task)
+}
+
+#[tokio::test]
+async fn a_bare_http2_only_worker_stays_ready_through_subsequent_controller_probes() {
+    use std::time::Instant;
+
+    use smg_worker::worker::WorkerType;
+
+    use crate::service::controller::{
+        metrics::ProbeTotals, replication::standby::Lag, workers::worker_objects::Prober,
+    };
+
+    let (url, _engine_task) = http2_only_engine("served").await;
+    let bare = url.strip_prefix("http://").expect("http scheme").to_owned();
+
+    let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
+    let lease = ElectionSettings {
+        duration: Duration::from_secs(60),
+        renew_deadline: Duration::from_secs(30),
+        ..ElectionSettings::default()
+    };
+    let mut elector = Elector::alone("controller-a", lease).expect("an elector");
+    elector.tick(Instant::now()).expect("elector ticks");
+    let term = elector.fence().term();
+    MemoryStore::set_term(store.as_ref(), term);
+
+    let workers = Arc::new(WorkerObjects::stating(
+        Arc::clone(&store),
+        Config::DEFAULT_WORKER_OVERLOAD,
+        FoundDial::default(),
+    ));
+    let objects = workers.holder();
+    let calls = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
+    let door: Arc<dyn MembershipWriter> = Arc::new(ReplicaMembershipWriter::new(
+        Arc::new(calls),
+        Principal::replica("controller-a"),
+        move || Ok(term),
+    ));
+    let jobs = Jobs::swept(
+        &objects,
+        door,
+        Config::DEFAULT_WORKER_OVERLOAD,
+        StartTiming::default(),
+        &ClientTls::default(),
+        Arc::default(),
+        ENDED_RUN_KEPT,
+    )
+    .expect("the two definitions");
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&jobs));
+
+    let mut spec = WorkerSpec::new(&bare);
+    spec.health.check_interval_secs = Some(1);
+    spec.health.failure_threshold = Some(1);
+    let job = WorkerJob::Add {
+        spec: Box::new(spec),
+        mode: WorkerRegistrationMode::Upsert,
+        asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
+    };
+    queue
+        .submit_and_wait(job, WAIT)
+        .await
+        .expect("bare http2-only registration");
+
+    let row = objects
+        .told_row_under(&store, &url)
+        .expect("registered row");
+    assert_eq!(row.status, WorkerStatus::Ready);
+    assert_eq!(row.facts.http_version, HttpVersion::Http2);
+
+    let (_heard, lag) = Lag::new(Duration::from_secs(1));
+    let prober = Arc::new(Prober::new(Arc::clone(&workers), elector.fence(), lag));
+    let (role, led) = watch::channel(Some(term));
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    task.spawn({
+        let prober = Arc::clone(&prober);
+        async move { prober.run(stopped, led).await }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let counts = loop {
+        let totals = (prober.counts())().counts[ProbeTotals::slot(WorkerType::Regular)];
+        if totals[0] + totals[1] >= 1 || Instant::now() >= deadline {
+            break totals;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    drop(role);
+    stop.send_replace(true);
+    let _ = task.join_next().await;
+
+    assert_eq!(
+        objects.told_row(&store, row.id).map(|row| row.status),
+        Some(WorkerStatus::Ready),
+        "bare HTTP/2-only worker must remain Ready after controller probes (failed={}, passed={})",
+        counts[0],
+        counts[1]
+    );
+    assert_eq!(counts[0], 0, "no health check should fail");
+    assert!(counts[1] >= 1, "expected at least one passed probe");
+    let object = jobs.registry.get_by_url(&url).expect("standing object");
+    assert!(object.http2(), "controller object must speak HTTP/2");
+    assert!(
+        object.check_health_async().await.is_ok(),
+        "direct health check must pass over HTTP/2"
+    );
+}
+
 #[tokio::test]
 async fn a_registrations_row_states_the_http_version_its_worker_answered() {
     use ConnectionMode::{Grpc, Http};
@@ -851,7 +985,7 @@ async fn a_registrations_row_states_the_http_version_its_worker_answered() {
         let object = jobs.registry.get_by_url(&stands_at);
         let object = object.expect("the row's object");
         assert_eq!(object.connection_mode(), &wire, "{url}");
-        assert!(!object.http2(), "{url}: dialed over HTTP/1.1 here");
+        assert_eq!(object.http2(), answered == HttpVersion::Http2, "{url}");
         let row = jobs.objects.told_row_under(&store, &stands_at);
         let row = row.expect("the worker's row");
         assert_eq!(row.facts.models, ["served"], "{url}");

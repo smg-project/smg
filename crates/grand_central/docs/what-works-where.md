@@ -115,7 +115,7 @@ This list adds the limits that no table row holds.
 
 - A gateway that presents a certificate of its own to the controller, or a client certificate or an API key to a worker.
 - HTTP/2 over clear text to a worker registered by a control call, even under `--upstream-http2`.
-  A clear-text worker found by the controller's [discovery](service.md#worker-discovery) negotiates HTTP/2, with an `http://` scheme or no scheme.
+  Under that flag, a clear-text HTTP worker found by the controller's [discovery](service.md#worker-discovery) is dialed over HTTP/2 where it answered HTTP/2, with an `http://` scheme or none.
 - A worker's count of failed health probes, kept when another controller replica becomes the leader.
 - An exact rate limit across a leader change.
   A standby keeps [sampled spending](guarantees.md#replication) and can miss charges since the last sample.

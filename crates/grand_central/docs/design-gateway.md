@@ -810,7 +810,8 @@ For its followed workers the gateway makes a second client cache, of those setti
 One thing of that client is not built: the gateway presents no client certificate to a followed worker and gives it no key, since it did not write the list.
 Under `--upstream-http2` a followed worker on a clear-text URL is dialed over HTTP/2 where its record states that it answered HTTP/2.
 The controller's own registration probes for the version on every clear-text address, and the list tells it (`WorkerRow.http_version`).
-The gateway probes none, so a control call's record states no HTTP/2 and is dialed over HTTP/1.1.
+The gateway probes none and dials as the record states.
+A control call's record states no HTTP/2, since `WorkerSpec` carries no version, so it is dialed over HTTP/1.1.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then `Asked::place`).
 It stands in two halves around the wait, because a `PlaceRequest` is not `Send`: the gateway states its request once for each half.

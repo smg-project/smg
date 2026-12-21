@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use smg_worker::{
     health::overload::OverloadThresholds,
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::{basic::Worker, builder::BasicWorkerBuilder, endpoint::strip_scheme},
     worker::{
         ConnectionMode, HealthCheckConfig, OverloadUpdate, WorkerSpec,
         WorkerStatus as ObjectStatus, WorkerType,
@@ -219,8 +219,7 @@ pub(super) fn dials_http(row: &WorkerRow) -> bool {
 }
 
 pub(crate) fn is_https_url(url: &str) -> bool {
-    url.get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    strip_scheme(url, "https://").is_some()
 }
 
 /// HTTPS negotiates regardless of the row.
