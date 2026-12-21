@@ -2083,6 +2083,8 @@ impl Leases {
         let count = found.issues.wrapping_add(1);
         decode.state = LeaseState::ISSUED;
         decode.target_index = 0;
+        #[cfg(feature = "controller")]
+        decode.picked.set_issued_after(held.record.issued_at, now);
         let laid = FiledDecode {
             side: decode,
             booked,
