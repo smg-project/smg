@@ -37,7 +37,7 @@ fn an_answer_made_ahead_of_a_leave_gives_its_worker_no_place() {
     let bed = Bed::new(affinity, recorded("cache_aware"), 4);
     let asked = prompt(1_000, 4);
     let holders_behind = |leave: &dyn Fn()| {
-        let (leaves, made) = (bed.affinity.leaves(), picked(2, bed.ids[2]));
+        let (epochs, made) = (bed.affinity.epochs(), picked(2, bed.ids[2]));
         leave();
         let decision = decide_behind(
             &bed.affinity,
@@ -51,7 +51,7 @@ fn an_answer_made_ahead_of_a_leave_gives_its_worker_no_place() {
             |_| true,
             || None,
             Instant::now,
-            leaves,
+            epochs,
             made,
         );
         assert!(decision.pick().is_some());
@@ -154,20 +154,26 @@ fn forget_prefixes_purges_only_named_workers_and_stops_in_flight_writes() {
     bed.decide(&request(&ok_only, 7, NOW), Some(0));
     bed.decide(&request(&fail_only, 7, NOW), Some(1));
 
-    let seen_before = bed.affinity.leaves();
+    let seen_before = bed.affinity.epochs();
     bed.affinity.forget_prefixes(&[]);
-    assert_eq!(bed.affinity.leaves(), seen_before);
+    assert_eq!(bed.affinity.epochs(), seen_before);
     assert_eq!(bed.holders(&shared, NOW), [(0, 0, 4), (1, 0, 4)]);
 
     bed.affinity.forget_prefixes(&[bed.ids[0]]);
-    assert_eq!(bed.affinity.leaves(), (seen_before.0, seen_before.1 + 1));
+    assert_eq!(
+        bed.affinity.epochs(),
+        AffinityEpochs {
+            leaves: seen_before.leaves,
+            flush: seen_before.flush + 1,
+        }
+    );
     assert_eq!(bed.holders(&shared, NOW), [(1, 0, 4)]);
     assert!(bed.holders(&ok_only, NOW).is_empty());
     assert_eq!(bed.holders(&fail_only, NOW), [(1, 0, 4)]);
 
     let stale = prompt(4_000, 4);
     let kept_behind = prompt(5_000, 4);
-    let seen = bed.affinity.leaves();
+    let seen = bed.affinity.epochs();
     bed.affinity.forget_prefixes(&[bed.ids[2]]);
     let dropped = decide_behind(
         &bed.affinity,
@@ -314,7 +320,7 @@ fn decide_behind_does_not_spill_flushed_first_target_onto_fallback() {
     };
 
     let stale = prompt(6_000, 4);
-    let seen = bed.affinity.leaves();
+    let seen = bed.affinity.epochs();
     bed.affinity.forget_prefixes(&[bed.ids[2]]);
     let asked = RefCell::new(Vec::new());
     let decision = decide_behind(
@@ -347,7 +353,7 @@ fn decide_behind_does_not_spill_flushed_first_target_onto_fallback() {
     );
 
     let fallback = prompt(7_000, 4);
-    let seen = bed.affinity.leaves();
+    let seen = bed.affinity.epochs();
     bed.affinity.forget_prefixes(&[bed.ids[2]]);
     let asked = RefCell::new(Vec::new());
     let decision = decide_behind(
@@ -377,7 +383,7 @@ fn decide_behind_does_not_spill_flushed_first_target_onto_fallback() {
     assert_eq!(*asked.borrow(), [2, 3]);
 
     let left_prompt = prompt(8_000, 4);
-    let seen = bed.affinity.leaves();
+    let seen = bed.affinity.epochs();
     bed.affinity.forget(bed.ids[2]);
     let asked = RefCell::new(Vec::new());
     let decision = decide_behind(
@@ -422,8 +428,7 @@ fn membership_change_reclaims_obsolete_flush_epochs_and_does_not_revive_flushed_
         depth: 0,
         whole: false,
         fresh: false,
-        left: stale_left,
-        flush: record.flushed_at.load(Ordering::Acquire),
+        epochs: record.epochs(),
         waits: false,
         reader: Reader::ALONE,
     };
@@ -479,7 +484,10 @@ fn rekeying_invalidates_replaced_record_before_membership_clears_flush_epochs() 
                 assert!(
                     !new_record.stands(
                         bed.ids[0],
-                        (old_left, new_record.flushed_at.load(Ordering::Acquire)),
+                        RecordEpochs {
+                            left: old_left,
+                            flush: new_record.flushed_at.load(Ordering::Acquire),
+                        },
                     ),
                     "epoch sampled from retired record must not pass replacement stands check"
                 );
@@ -578,4 +586,65 @@ fn stale_flushed_writes_are_reclaimed_before_evicting_unflushed_writes() {
     }
     assert_eq!(elsewhere(&bed, &a_p4), [(0, 0, 4)]);
     assert_eq!(bed.affinity.left_out(), 0);
+}
+
+#[test]
+fn rekeyed_cached_table_does_not_route_to_flushed_worker() {
+    let asked = prompt(11_000, 4);
+    let moved = [2 * BLOCK, 4 * BLOCK];
+
+    // Cached table referencing a retired record rebuilds instead of serving a flushed worker.
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    bed.decide(&request(&asked, 7, NOW), Some(0));
+    assert_eq!(bed.holders(&asked, NOW), [(0, 0, 4)]);
+    let _ = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+    bed.affinity.forget_prefixes(&[bed.ids[0]]);
+    assert!(
+        bed.holders(&asked, NOW).is_empty(),
+        "cached table referencing a retired record must not serve flushed worker"
+    );
+    bed.decide(&request(&asked, 7, NOW), Some(1));
+    assert_eq!(bed.holders(&asked, NOW), [(1, 0, 4)]);
+
+    // Concurrent readers falling back to the standing table while rebuilding also bypass it.
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    bed.decide(&request(&asked, 7, NOW), Some(0));
+    let old = {
+        let records = bed.affinity.records.lock();
+        Arc::clone(records.get(MODEL).expect("the model's record"))
+    };
+    let _ = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+    bed.affinity.forget_prefixes(&[bed.ids[0]]);
+    bed.pool.reading.store(true, Ordering::Release);
+    assert!(
+        bed.holders(&asked, NOW).is_empty(),
+        "standing table must bypass a retired record during concurrent rebuild"
+    );
+    bed.decide(&request(&asked, 7, NOW), Some(2));
+    assert!(
+        !old.predictor.read().holds(bed.ids[2]),
+        "retired record must reject new writes during concurrent rebuild"
+    );
+    bed.pool.reading.store(false, Ordering::Release);
+
+    // Pair column path also drops flushed holders on a retired record.
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, paired(), 4);
+    let facts = request(&asked, 7, NOW);
+    let (column, read) = bed.column(&facts, Phase::Prefill);
+    let read = read.expect("the record speaks for a prefill");
+    record_by_column(&bed.pool, Phase::Prefill, &facts, read, &column, bed.ids[0]);
+    assert_eq!(
+        held(&bed.column(&facts, Phase::Prefill).0),
+        [(0, 4), (0, 0), (0, 0), (0, 0)]
+    );
+    let _ = bed.affinity.record_of(MODEL, 8, 1, false, Some(&moved[..]));
+    bed.affinity.forget_prefixes(&[bed.ids[0]]);
+    assert_eq!(
+        held(&bed.column(&facts, Phase::Prefill).0),
+        [(0, 0); 4],
+        "cached pair table referencing a retired record must not serve flushed worker"
+    );
 }
