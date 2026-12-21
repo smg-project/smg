@@ -5,7 +5,8 @@
 
 use serde::{
     de::{self, SeqAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
+    ser::{SerializeSeq, SerializeStruct},
+    Deserialize, Deserializer, Serialize, Serializer,
 };
 use validator::{Validate, ValidateArgs, ValidationErrors};
 
@@ -50,7 +51,7 @@ impl<'v_a> ValidateArgs<'v_a> for TokenizeRequest {
 impl Normalizable for TokenizeRequest {}
 
 /// Response schema for the /v1/tokenize endpoint
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct TokenizeResponse {
     /// Token IDs - single list for single input, nested list for batch
     pub tokens: TokensResult,
@@ -63,7 +64,7 @@ pub struct TokenizeResponse {
 }
 
 /// Token IDs result - either single or batch
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum TokensResult {
     Single(Vec<u32>),
@@ -71,11 +72,67 @@ pub enum TokensResult {
 }
 
 /// Count result - either single or batch
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum CountResult {
     Single(i32),
     Batch(Vec<i32>),
+}
+
+// Distinct `SLOT` per field (0..=2 on TokenizeResponse) gives each `serialize_field`
+// specialization one caller so it inlines into `to_writer`.
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+#[inline(never)]
+fn serialize_u32_slice<S: Serializer>(tokens: &[u32], serializer: S) -> Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(Some(tokens.len()))?;
+    for token in tokens {
+        seq.serialize_element(token)?;
+    }
+    seq.end()
+}
+
+impl Serialize for TokensResult {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Single(tokens) => serialize_u32_slice(tokens, serializer),
+            Self::Batch(batch) => batch.serialize(serializer),
+        }
+    }
+}
+
+impl Serialize for CountResult {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Single(n) => serializer.serialize_i32(*n),
+            Self::Batch(counts) => counts.serialize(serializer),
+        }
+    }
+}
+
+impl Serialize for TokenizeResponse {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            tokens,
+            count,
+            char_count,
+        } = self;
+        let mut state = serializer.serialize_struct("TokenizeResponse", 3)?;
+        state.serialize_field("tokens", &SerSlot::<0, _>(tokens))?;
+        state.serialize_field("count", &SerSlot::<1, _>(count))?;
+        state.serialize_field("char_count", &SerSlot::<2, _>(char_count))?;
+        state.end()
+    }
 }
 
 /// Request schema for the /v1/detokenize endpoint
@@ -632,6 +689,328 @@ mod tests {
             rejection_code::<TokenizeRequest>(r#"{"model":"m","prompt":["ok","\udc00"]}"#).await,
             "invalid_json"
         );
+    }
+
+    #[test]
+    fn tokenize_and_detokenize_responses_serialize_matching_serde_model() {
+        use std::fmt;
+
+        use serde::ser;
+
+        #[derive(Debug)]
+        struct RecErr(String);
+        impl fmt::Display for RecErr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for RecErr {}
+        impl ser::Error for RecErr {
+            fn custom<T: fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        struct Rec {
+            hr: bool,
+            out: Vec<String>,
+        }
+        struct Comp<'a>(&'a mut Rec, &'static str);
+        impl SerializeSeq for Comp<'_> {
+            type Ok = ();
+            type Error = RecErr;
+            fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
+                v.serialize(&mut *self.0)
+            }
+            fn end(self) -> Result<(), RecErr> {
+                self.0.out.push(format!("end_{}", self.1));
+                Ok(())
+            }
+        }
+        impl SerializeStruct for Comp<'_> {
+            type Ok = ();
+            type Error = RecErr;
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                k: &'static str,
+                v: &T,
+            ) -> Result<(), RecErr> {
+                self.0.out.push(format!("f({k})"));
+                v.serialize(&mut *self.0)
+            }
+            fn skip_field(&mut self, k: &'static str) -> Result<(), RecErr> {
+                self.0.out.push(format!("skip({k})"));
+                Ok(())
+            }
+            fn end(self) -> Result<(), RecErr> {
+                self.0.out.push(format!("end_{}", self.1));
+                Ok(())
+            }
+        }
+        impl<'a> Serializer for &'a mut Rec {
+            type Ok = ();
+            type Error = RecErr;
+            type SerializeSeq = Comp<'a>;
+            type SerializeTuple = ser::Impossible<(), RecErr>;
+            type SerializeTupleStruct = ser::Impossible<(), RecErr>;
+            type SerializeTupleVariant = ser::Impossible<(), RecErr>;
+            type SerializeMap = ser::Impossible<(), RecErr>;
+            type SerializeStruct = Comp<'a>;
+            type SerializeStructVariant = ser::Impossible<(), RecErr>;
+            fn is_human_readable(&self) -> bool {
+                self.hr
+            }
+            fn serialize_bool(self, _: bool) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_i8(self, _: i8) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_i16(self, _: i16) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_i32(self, v: i32) -> Result<(), RecErr> {
+                self.out.push(format!("i32({v})"));
+                Ok(())
+            }
+            fn serialize_i64(self, _: i64) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_u8(self, _: u8) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_u16(self, _: u16) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_u32(self, v: u32) -> Result<(), RecErr> {
+                self.out.push(format!("u32({v})"));
+                Ok(())
+            }
+            fn serialize_u64(self, _: u64) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_f32(self, _: f32) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_f64(self, _: f64) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_char(self, _: char) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_str(self, v: &str) -> Result<(), RecErr> {
+                self.out.push(format!("str({v:?})"));
+                Ok(())
+            }
+            fn serialize_bytes(self, _: &[u8]) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_none(self) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_unit(self) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_unit_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+            ) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<(), RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_seq(self, len: Option<usize>) -> Result<Comp<'a>, RecErr> {
+                self.out.push(format!("seq({len:?})"));
+                Ok(Comp(self, "seq"))
+            }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleStruct, RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleVariant, RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+            fn serialize_struct(self, name: &'static str, len: usize) -> Result<Comp<'a>, RecErr> {
+                self.out.push(format!("struct({name},{len})"));
+                Ok(Comp(self, "struct"))
+            }
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStructVariant, RecErr> {
+                Err(ser::Error::custom("unexpected"))
+            }
+        }
+
+        fn events<T: Serialize>(v: &T, hr: bool) -> Vec<String> {
+            let mut r = Rec {
+                hr,
+                out: Vec::new(),
+            };
+            v.serialize(&mut r).expect("records");
+            r.out
+        }
+
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum RefTokens {
+            Single(Vec<u32>),
+            Batch(Vec<Vec<u32>>),
+        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum RefCount {
+            Single(i32),
+            Batch(Vec<i32>),
+        }
+        #[derive(Serialize)]
+        #[serde(rename = "TokenizeResponse")]
+        struct RefTokResp {
+            tokens: RefTokens,
+            count: RefCount,
+            char_count: RefCount,
+        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum RefText {
+            Single(String),
+            Batch(Vec<String>),
+        }
+        #[derive(Serialize)]
+        #[serde(rename = "DetokenizeResponse")]
+        struct RefDetokResp {
+            text: RefText,
+        }
+
+        for (actual, expected) in [
+            (
+                TokenizeResponse {
+                    tokens: TokensResult::Single(vec![]),
+                    count: CountResult::Single(0),
+                    char_count: CountResult::Single(0),
+                },
+                RefTokResp {
+                    tokens: RefTokens::Single(vec![]),
+                    count: RefCount::Single(0),
+                    char_count: RefCount::Single(0),
+                },
+            ),
+            (
+                TokenizeResponse {
+                    tokens: TokensResult::Single(vec![9906, 11, 1917]),
+                    count: CountResult::Single(3),
+                    char_count: CountResult::Single(12),
+                },
+                RefTokResp {
+                    tokens: RefTokens::Single(vec![9906, 11, 1917]),
+                    count: RefCount::Single(3),
+                    char_count: RefCount::Single(12),
+                },
+            ),
+            (
+                TokenizeResponse {
+                    tokens: TokensResult::Batch(vec![vec![], vec![0, u32::MAX]]),
+                    count: CountResult::Batch(vec![0, 2]),
+                    char_count: CountResult::Batch(vec![0, i32::MAX]),
+                },
+                RefTokResp {
+                    tokens: RefTokens::Batch(vec![vec![], vec![0, u32::MAX]]),
+                    count: RefCount::Batch(vec![0, 2]),
+                    char_count: RefCount::Batch(vec![0, i32::MAX]),
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&actual).unwrap(),
+                serde_json::to_string(&expected).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_string_pretty(&actual).unwrap(),
+                serde_json::to_string_pretty(&expected).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&actual).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+            for hr in [true, false] {
+                assert_eq!(events(&actual, hr), events(&expected, hr));
+            }
+        }
+
+        for (actual, expected) in [
+            (
+                DetokenizeResponse {
+                    text: TextResult::Single("Hello\n\"world\"".into()),
+                },
+                RefDetokResp {
+                    text: RefText::Single("Hello\n\"world\"".into()),
+                },
+            ),
+            (
+                DetokenizeResponse {
+                    text: TextResult::Batch(vec![String::new(), "a".into(), "b".into()]),
+                },
+                RefDetokResp {
+                    text: RefText::Batch(vec![String::new(), "a".into(), "b".into()]),
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&actual).unwrap(),
+                serde_json::to_string(&expected).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_string_pretty(&actual).unwrap(),
+                serde_json::to_string_pretty(&expected).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(&actual).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+            for hr in [true, false] {
+                assert_eq!(events(&actual, hr), events(&expected, hr));
+            }
+        }
     }
 
     #[test]

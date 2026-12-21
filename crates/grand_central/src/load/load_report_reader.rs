@@ -56,10 +56,6 @@ impl LoadReportReader {
         Self { max_age_ms }
     }
 
-    pub(crate) fn max_age_ms(&self) -> Option<u64> {
-        self.max_age_ms
-    }
-
     /// Reuse one pass across all rows of a decision.
     #[inline]
     pub fn pass(&self, facts: &RequestFacts<'_>) -> LoadReportPass {

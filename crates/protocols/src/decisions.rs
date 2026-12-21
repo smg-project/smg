@@ -5,7 +5,7 @@
 //!
 //! Reference: <https://developers.openai.com/api/reference/resources/decisions/methods/create>
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use validator::{Validate, ValidationError, ValidationErrors};
 
@@ -163,11 +163,21 @@ pub enum DecisionImageDetail {
 }
 
 /// Typed choice values: boolean `true` differs from the string `"true"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum DecisionValue {
     String(String),
     Boolean(bool),
+}
+
+impl Serialize for DecisionValue {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::String(value) => serializer.serialize_str(value),
+            Self::Boolean(value) => serializer.serialize_bool(*value),
+        }
+    }
 }
 
 #[serde_with::skip_serializing_none]
@@ -448,7 +458,7 @@ fn validate_questions(questions: &[DecisionQuestion], errors: &mut Option<Valida
 }
 
 /// Ordered answers and usage returned by the Decisions endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionResponse {
     pub model: String,
     pub answers: Vec<DecisionAnswer>,
@@ -456,7 +466,7 @@ pub struct DecisionResponse {
 }
 
 /// An answer's name is always serialized, including `null` for unnamed questions.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DecisionAnswer {
     Predicate {
@@ -493,13 +503,13 @@ fn nullable_name_schema(generator: &mut schemars::SchemaGenerator) -> schemars::
     generator.subschema_for::<Option<String>>()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionChoiceProbability {
     pub value: DecisionValue,
     pub probability: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionScoreProbability {
     pub value: i64,
     pub label: String,
@@ -507,7 +517,7 @@ pub struct DecisionScoreProbability {
 }
 
 /// Decisions usage includes cache writes, unlike the Responses usage schema.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -516,13 +526,173 @@ pub struct DecisionUsage {
     pub output_tokens_details: DecisionOutputTokensDetails,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionInputTokensDetails {
     pub cached_tokens: u64,
     pub cache_write_tokens: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionOutputTokensDetails {
     pub reasoning_tokens: u64,
+}
+
+#[repr(transparent)]
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl Serialize for DecisionResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            model,
+            answers,
+            usage,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionResponse", 3)?;
+        state.serialize_field("model", &SerSlot::<0, str>(model.as_str()))?;
+        state.serialize_field(
+            "answers",
+            &SerSlot::<1, [DecisionAnswer]>(answers.as_slice()),
+        )?;
+        state.serialize_field("usage", &SerSlot::<2, _>(usage))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionAnswer {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Predicate { name, probability } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 3)?;
+                state.serialize_field("type", &SerSlot::<10, str>("predicate"))?;
+                state.serialize_field("name", &SerSlot::<11, _>(name))?;
+                state.serialize_field("probability", &SerSlot::<12, _>(probability))?;
+                state.end()
+            }
+            Self::Choice {
+                name,
+                choice,
+                confidence,
+                probabilities,
+            } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 5)?;
+                state.serialize_field("type", &SerSlot::<13, str>("choice"))?;
+                state.serialize_field("name", &SerSlot::<14, _>(name))?;
+                state.serialize_field("choice", &SerSlot::<15, _>(choice))?;
+                state.serialize_field("confidence", &SerSlot::<16, _>(confidence))?;
+                state.serialize_field(
+                    "probabilities",
+                    &SerSlot::<17, [DecisionChoiceProbability]>(probabilities.as_slice()),
+                )?;
+                state.end()
+            }
+            Self::Score {
+                name,
+                score,
+                confidence,
+                probabilities,
+            } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 5)?;
+                state.serialize_field("type", &SerSlot::<18, str>("score"))?;
+                state.serialize_field("name", &SerSlot::<19, _>(name))?;
+                state.serialize_field("score", &SerSlot::<20, _>(score))?;
+                state.serialize_field("confidence", &SerSlot::<21, _>(confidence))?;
+                state.serialize_field(
+                    "probabilities",
+                    &SerSlot::<22, [DecisionScoreProbability]>(probabilities.as_slice()),
+                )?;
+                state.end()
+            }
+            Self::Refusal { name } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 2)?;
+                state.serialize_field("type", &SerSlot::<23, str>("refusal"))?;
+                state.serialize_field("name", &SerSlot::<24, _>(name))?;
+                state.end()
+            }
+        }
+    }
+}
+
+impl Serialize for DecisionChoiceProbability {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { value, probability } = self;
+        let mut state = serializer.serialize_struct("DecisionChoiceProbability", 2)?;
+        state.serialize_field("value", &SerSlot::<30, _>(value))?;
+        state.serialize_field("probability", &SerSlot::<31, _>(probability))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionScoreProbability {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            value,
+            label,
+            probability,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionScoreProbability", 3)?;
+        state.serialize_field("value", &SerSlot::<32, _>(value))?;
+        state.serialize_field("label", &SerSlot::<33, str>(label.as_str()))?;
+        state.serialize_field("probability", &SerSlot::<34, _>(probability))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionUsage {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            input_tokens_details,
+            output_tokens_details,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionUsage", 5)?;
+        state.serialize_field("input_tokens", &SerSlot::<40, _>(input_tokens))?;
+        state.serialize_field("output_tokens", &SerSlot::<41, _>(output_tokens))?;
+        state.serialize_field("total_tokens", &SerSlot::<42, _>(total_tokens))?;
+        state.serialize_field(
+            "input_tokens_details",
+            &SerSlot::<43, _>(input_tokens_details),
+        )?;
+        state.serialize_field(
+            "output_tokens_details",
+            &SerSlot::<44, _>(output_tokens_details),
+        )?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionInputTokensDetails {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            cached_tokens,
+            cache_write_tokens,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionInputTokensDetails", 2)?;
+        state.serialize_field("cached_tokens", &SerSlot::<45, _>(cached_tokens))?;
+        state.serialize_field("cache_write_tokens", &SerSlot::<46, _>(cache_write_tokens))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionOutputTokensDetails {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { reasoning_tokens } = self;
+        let mut state = serializer.serialize_struct("DecisionOutputTokensDetails", 1)?;
+        state.serialize_field("reasoning_tokens", &SerSlot::<47, _>(reasoning_tokens))?;
+        state.end()
+    }
 }

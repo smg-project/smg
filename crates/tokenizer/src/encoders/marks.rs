@@ -530,6 +530,7 @@ pub(crate) struct TemplateInputs<'a> {
     documents: Option<Cow<'a, [Value]>>,
     template_kwargs: Option<Cow<'a, HashMap<String, Value>>>,
     special_tokens: Cow<'a, SpecialTokens>,
+    messages_rewritten: bool,
 }
 
 impl<'a> TemplateInputs<'a> {
@@ -552,16 +553,20 @@ impl<'a> TemplateInputs<'a> {
                 documents: params.documents.map(Cow::Borrowed),
                 template_kwargs: params.template_kwargs.map(Cow::Borrowed),
                 special_tokens: Cow::Borrowed(params.special_tokens.unwrap_or(special_tokens)),
+                messages_rewritten: false,
             };
             return Ok((messages, inputs));
         };
-        let messages = if control_spans.is_empty() {
+        let (messages, messages_rewritten) = if control_spans.is_empty() {
             match without_marks(&messages) {
-                Cow::Owned(unmarked) => Cow::Owned(unmarked),
-                Cow::Borrowed(_) => messages,
+                Cow::Owned(unmarked) => (Cow::Owned(unmarked), true),
+                Cow::Borrowed(_) => (messages, false),
             }
         } else {
-            strip_and_mark_controls(messages, control_spans, controls)?
+            (
+                strip_and_mark_controls(messages, control_spans, controls)?,
+                true,
+            )
         };
         Ok((
             messages,
@@ -573,8 +578,14 @@ impl<'a> TemplateInputs<'a> {
                     Some(given) => Cow::Owned(marked_special_tokens(given)),
                     None => Cow::Borrowed(marked_tokens),
                 },
+                messages_rewritten,
             },
         ))
+    }
+
+    /// Whether mark stripping or control-span marking rewrote `messages`.
+    pub(crate) fn messages_rewritten(&self) -> bool {
+        self.messages_rewritten
     }
 
     /// `params` with its strings replaced by these (a prepared form of the
@@ -1342,5 +1353,62 @@ mod tests {
             Some(&controls),
         )
         .is_err());
+    }
+
+    #[test]
+    fn template_inputs_reports_message_rewrites() {
+        use crate::native::Added;
+
+        let plain = SpecialTokens::default();
+        let marked = SpecialTokens::default();
+        let params = ChatTemplateParams::default();
+        let clean = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let dirty = vec![serde_json::json!({"role": "user", "content": format!("a{START}b")})];
+        // Untrusted mark on a non-content field beside a trusted span must still be stripped.
+        let spanned = vec![serde_json::json!({
+            "role": "user",
+            "content": "[IMG] ok",
+            "extra": format!("x{START}y"),
+        })];
+        let controls = AddedTokens::build(&[Added::plain("[IMG]".to_string(), 10)])
+            .unwrap()
+            .unwrap();
+
+        let (_, i_unmarked) =
+            TemplateInputs::new(Cow::Borrowed(&dirty), &params, None, &plain, &[], None).unwrap();
+        assert!(!i_unmarked.messages_rewritten());
+
+        let (_, i_clean) = TemplateInputs::new(
+            Cow::Borrowed(&clean),
+            &params,
+            Some(&marked),
+            &plain,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(!i_clean.messages_rewritten());
+
+        let (out, i_dirty) =
+            TemplateInputs::new(Cow::Owned(dirty), &params, Some(&marked), &plain, &[], None)
+                .unwrap();
+        assert!(i_dirty.messages_rewritten());
+        assert_eq!(out[0]["content"], "ab");
+
+        let (out_span, i_span) = TemplateInputs::new(
+            Cow::Owned(spanned),
+            &params,
+            Some(&marked),
+            &plain,
+            &[ControlSpan {
+                message: 0,
+                range: 0..5,
+            }],
+            Some(&controls),
+        )
+        .unwrap();
+        assert!(i_span.messages_rewritten());
+        assert_eq!(out_span[0]["content"], format!("{} ok", mark("[IMG]")));
+        assert_eq!(out_span[0]["extra"], "xy");
     }
 }

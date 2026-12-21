@@ -1330,6 +1330,12 @@ impl CliArgs {
             .grand_central(self.routing.grand_central == "on")
             .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
             .maybe_grand_central_ca_cert_path(self.routing.grand_central_ca_cert_path.as_ref())
+            .maybe_grand_central_client_cert_path(
+                self.routing.grand_central_client_cert_path.as_ref(),
+            )
+            .maybe_grand_central_client_key_path(
+                self.routing.grand_central_client_key_path.as_ref(),
+            )
             .maybe_policy_spec_path(self.routing.policy_spec.as_ref())
             .retries(!self.serving.disable_retries)
             .upstream_http2(self.routing.upstream_http2)

@@ -892,6 +892,15 @@ impl Service {
                     rest: InterceptedService::new(rest, told),
                 })
             }
+            Layer::Mtls => {
+                let verified = |request: Request<()>| -> Result<Request<()>, Status> {
+                    Ok(principal::mtls(request))
+                };
+                Routes::new(ByCall {
+                    decide: InterceptedService::new(decide, verified),
+                    rest: InterceptedService::new(rest, verified),
+                })
+            }
         }
     }
 

@@ -925,6 +925,7 @@ impl PDRouter {
                     // where an engine stands the selection states the body's own id in its place.
                     rid: rid_key.as_deref(),
                     cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter,
                     tried: &tried_before,
                     hold: None,
@@ -1167,6 +1168,7 @@ impl PDRouter {
                     rid_key: rid_key.as_deref(),
                     rid: own_id,
                     cache_namespace,
+                    prefill_image_prefix: None,
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
                     hold: None,
@@ -3556,6 +3558,7 @@ impl RouterTrait for PDRouter {
                     rid_key: None,
                     rid: None,
                     cache_namespace: None,
+                    prefill_image_prefix: None,
                     candidate_filter: None,
                     tried: &[],
                     hold: Some(&hold),

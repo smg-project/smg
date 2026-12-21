@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
 use serde::{
     de,
@@ -210,6 +210,334 @@ impl<'de> de::DeserializeSeed<'de> for NullAsFalseSeed {
     }
 }
 
+// Distinct `const SLOT` values give each `deserialize_option`/`visit_some` call site
+// its own single-caller monomorphization so LLVM inlines it; keep each slot unique.
+struct OptSeed<const SLOT: u8, T>(PhantomData<T>);
+
+impl<'de, const SLOT: u8, T: Deserialize<'de>> de::DeserializeSeed<'de> for OptSeed<SLOT, T> {
+    type Value = Option<T>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<T>, D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de, const SLOT: u8, T: Deserialize<'de>> de::Visitor<'de> for OptSeed<SLOT, T> {
+    type Value = Option<T>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("option")
+    }
+
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<T>, D::Error> {
+        T::deserialize(deserializer).map(Some)
+    }
+}
+
+macro_rules! sampling_field_value {
+    (opt_f32($slot:literal), $map:expr) => {
+        $map.next_value_seed(OptSeed::<$slot, f32>(PhantomData))
+    };
+    (opt_u32($slot:literal), $map:expr) => {
+        $map.next_value_seed(OptSeed::<$slot, u32>(PhantomData))
+    };
+    (opt_bool($slot:literal), $map:expr) => {
+        $map.next_value_seed(OptSeed::<$slot, bool>(PhantomData))
+    };
+    (plain, $map:expr) => {
+        $map.next_value()
+    };
+}
+
+macro_rules! sampling_params_other_fields {
+    ($( $var:ident => $field:ident : $kind:ident $(($slot:literal))? ),* $(,)?) => {
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        enum SamplingField {
+            Temperature = 0,
+            MaxNewTokens = 1,
+            $( $var, )*
+        }
+
+        impl SamplingField {
+            const FIELDS: &'static [&'static str] = &[
+                "temperature",
+                "max_new_tokens",
+                $( stringify!($field), )*
+            ];
+
+            const ALL: &'static [Self] = &[
+                Self::Temperature,
+                Self::MaxNewTokens,
+                $( Self::$var, )*
+            ];
+
+            #[inline(always)]
+            const fn bit(self) -> u32 {
+                1u32 << (self as u8)
+            }
+
+            #[cold]
+            fn from_index(index: u64) -> Option<Self> {
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|idx| Self::ALL.get(idx).copied())
+            }
+
+            #[cold]
+            const fn name(self) -> &'static str {
+                match self {
+                    Self::Temperature => "temperature",
+                    Self::MaxNewTokens => "max_new_tokens",
+                    $( Self::$var => stringify!($field), )*
+                }
+            }
+
+            #[inline(always)]
+            fn from_str(key: &str) -> Option<Self> {
+                match key {
+                    "temperature" => Some(Self::Temperature),
+                    "max_new_tokens" => Some(Self::MaxNewTokens),
+                    $( stringify!($field) => Some(Self::$var), )*
+                    _ => None,
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn finish_sampling_params_full<'de, A: de::MapAccess<'de>>(
+            mut field: SamplingField,
+            mut map: A,
+            sp: &mut SamplingParams,
+            mut seen: u32,
+        ) -> Result<(), A::Error> {
+            loop {
+                match field {
+                    SamplingField::Temperature => {
+                        sp.temperature = map.next_value_seed(OptSeed::<8, f32>(PhantomData))?;
+                    }
+                    SamplingField::MaxNewTokens => {
+                        sp.max_new_tokens = map.next_value_seed(OptSeed::<9, u32>(PhantomData))?;
+                    }
+                    $(
+                        SamplingField::$var => {
+                            write_fresh_field(&mut sp.$field, sampling_field_value!($kind $(($slot))?, map)?);
+                        }
+                    )*
+                }
+                loop {
+                    let Some(next) = map.next_key_seed(SamplingKeySeed::<false>)? else {
+                        return Ok(());
+                    };
+                    match next {
+                        Some(known) => {
+                            let bit = known.bit();
+                            if seen & bit != 0 {
+                                return Err(de::Error::duplicate_field(known.name()));
+                            }
+                            seen |= bit;
+                            field = known;
+                            break;
+                        }
+                        None => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+            }
+        }
+
+        const _: fn(&SamplingParams) = |sp| {
+            let SamplingParams { temperature: _, max_new_tokens: _, $( $field: _, )* } = sp;
+        };
+
+        const _: () = assert!(SamplingField::FIELDS.len() <= u32::BITS as usize);
+    };
+}
+
+sampling_params_other_fields! {
+    TopP => top_p : opt_f32(3),
+    TopK => top_k : plain,
+    FrequencyPenalty => frequency_penalty : opt_f32(4),
+    PresencePenalty => presence_penalty : opt_f32(5),
+    RepetitionPenalty => repetition_penalty : opt_f32(6),
+    Stop => stop : plain,
+    IgnoreEos => ignore_eos : opt_bool(10),
+    SkipSpecialTokens => skip_special_tokens : opt_bool(11),
+    JsonSchema => json_schema : plain,
+    Regex => regex : plain,
+    Ebnf => ebnf : plain,
+    MinP => min_p : opt_f32(7),
+    MinNewTokens => min_new_tokens : opt_u32(12),
+    StopTokenIds => stop_token_ids : plain,
+    NoStopTrim => no_stop_trim : opt_bool(13),
+    N => n : opt_u32(14),
+    SamplingSeed => sampling_seed : plain,
+    CustomParams => custom_params : plain,
+}
+
+struct SamplingKeySeed<const FAST: bool>;
+
+impl<'de, const FAST: bool> de::DeserializeSeed<'de> for SamplingKeySeed<FAST> {
+    type Value = Option<SamplingField>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl<'de, const FAST: bool> de::Visitor<'de> for SamplingKeySeed<FAST> {
+    type Value = Option<SamplingField>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if FAST {
+            match value {
+                "temperature" => Ok(Some(SamplingField::Temperature)),
+                "max_new_tokens" => Ok(Some(SamplingField::MaxNewTokens)),
+                other => Ok(SamplingField::from_str(other)),
+            }
+        } else {
+            Ok(SamplingField::from_str(value))
+        }
+    }
+
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    #[cold]
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(SamplingField::from_index(value))
+    }
+
+    #[cold]
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        Ok(std::str::from_utf8(value)
+            .ok()
+            .and_then(SamplingField::from_str))
+    }
+}
+
+struct SamplingOptSeed<'a>(&'a mut Option<SamplingParams>);
+
+impl<'de> de::DeserializeSeed<'de> for SamplingOptSeed<'_> {
+    type Value = ();
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for SamplingOptSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("option")
+    }
+
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_struct(
+            "SamplingParams",
+            SamplingField::FIELDS,
+            SamplingParamsHotVisitor(self.0),
+        )
+    }
+}
+
+struct SamplingParamsHotVisitor<'a>(&'a mut Option<SamplingParams>);
+
+impl<'de> de::Visitor<'de> for SamplingParamsHotVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("struct SamplingParams")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        *self.0 = Some(SamplingParams::deserialize(
+            de::value::SeqAccessDeserializer::new(seq),
+        )?);
+        Ok(())
+    }
+
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen: u32 = 0;
+        let mut temperature: Option<f32> = None;
+        let mut max_new_tokens: Option<u32> = None;
+
+        while let Some(field) = map.next_key_seed(SamplingKeySeed::<true>)? {
+            match field {
+                Some(SamplingField::Temperature) => {
+                    if seen & SamplingField::Temperature.bit() != 0 {
+                        return Err(de::Error::duplicate_field("temperature"));
+                    }
+                    seen |= SamplingField::Temperature.bit();
+                    temperature = map.next_value_seed(OptSeed::<1, f32>(PhantomData))?;
+                }
+                Some(SamplingField::MaxNewTokens) => {
+                    if seen & SamplingField::MaxNewTokens.bit() != 0 {
+                        return Err(de::Error::duplicate_field("max_new_tokens"));
+                    }
+                    seen |= SamplingField::MaxNewTokens.bit();
+                    max_new_tokens = map.next_value_seed(OptSeed::<2, u32>(PhantomData))?;
+                }
+                Some(other) => {
+                    seen |= other.bit();
+                    let sp = self.0.insert(SamplingParams {
+                        temperature,
+                        max_new_tokens,
+                        ..SamplingParams::default()
+                    });
+                    return finish_sampling_params_full(other, map, sp, seen);
+                }
+                None => {
+                    let _: de::IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        *self.0 = Some(SamplingParams {
+            temperature,
+            max_new_tokens,
+            ..SamplingParams::default()
+        });
+        Ok(())
+    }
+}
+
 #[inline(always)]
 fn empty_generate_request() -> GenerateRequest {
     GenerateRequest {
@@ -322,7 +650,7 @@ macro_rules! generate_request_fields {
                         write_fresh_field(&mut req.model, map.next_value()?);
                     }
                     GenerateRequestField::SamplingParams => {
-                        write_fresh_field(&mut req.sampling_params, map.next_value()?);
+                        map.next_value_seed(SamplingOptSeed(&mut req.sampling_params))?;
                     }
                     $(
                         GenerateRequestField::$variant => {
@@ -334,7 +662,7 @@ macro_rules! generate_request_fields {
                     )*
                 }
                 loop {
-                    let Some(next) = map.next_key_seed(GenerateRequestKeySeed(&mut unknown_key))?
+                    let Some(next) = map.next_key_seed(GenerateRequestKeySeed::<false>(&mut unknown_key))?
                     else {
                         return Ok(seen);
                     };
@@ -410,34 +738,51 @@ fn store_unknown_generate_key(slot: &mut Option<String>, key: &str) {
     *slot = Some(key.to_owned());
 }
 
-struct GenerateRequestKeySeed<'a>(&'a mut Option<String>);
+#[inline(never)]
+fn lookup_other_generate_key(slot: &mut Option<String>, key: &str) -> Option<GenerateRequestField> {
+    if let Some(field) = GenerateRequestField::from_str(key) {
+        return Some(field);
+    }
+    *slot = Some(key.to_owned());
+    None
+}
 
-impl<'de> de::DeserializeSeed<'de> for GenerateRequestKeySeed<'_> {
+struct GenerateRequestKeySeed<'a, const FAST: bool>(&'a mut Option<String>);
+
+impl<'de, const FAST: bool> de::DeserializeSeed<'de> for GenerateRequestKeySeed<'_, FAST> {
     type Value = Option<GenerateRequestField>;
 
-    #[inline]
+    #[inline(always)]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_str(self)
     }
 }
 
-impl<'de> de::Visitor<'de> for GenerateRequestKeySeed<'_> {
+impl<'de, const FAST: bool> de::Visitor<'de> for GenerateRequestKeySeed<'_, FAST> {
     type Value = Option<GenerateRequestField>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("field identifier")
     }
 
-    #[inline]
+    #[inline(always)]
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        if let Some(field) = GenerateRequestField::from_str(value) {
-            return Ok(Some(field));
+        if FAST {
+            match value {
+                "text" => Ok(Some(GenerateRequestField::Text)),
+                "model" => Ok(Some(GenerateRequestField::Model)),
+                "sampling_params" => Ok(Some(GenerateRequestField::SamplingParams)),
+                other => Ok(lookup_other_generate_key(self.0, other)),
+            }
+        } else if let Some(field) = GenerateRequestField::from_str(value) {
+            Ok(Some(field))
+        } else {
+            store_unknown_generate_key(self.0, value);
+            Ok(None)
         }
-        store_unknown_generate_key(self.0, value);
-        Ok(None)
     }
 
-    #[inline]
+    #[inline(always)]
     fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
         self.visit_str(value)
     }
@@ -493,7 +838,7 @@ impl<'de> Deserialize<'de> for GenerateRequest {
                         let mut seen: u64 = 0;
                         let mut unknown_key: Option<String> = None;
                         while let Some(field) =
-                            map.next_key_seed(GenerateRequestKeySeed(&mut unknown_key))?
+                            map.next_key_seed(GenerateRequestKeySeed::<true>(&mut unknown_key))?
                         {
                             match field {
                                 Some(known) => {
@@ -510,10 +855,9 @@ impl<'de> Deserialize<'de> for GenerateRequest {
                                             write_fresh_field(&mut req.model, map.next_value()?);
                                         }
                                         GenerateRequestField::SamplingParams => {
-                                            write_fresh_field(
+                                            map.next_value_seed(SamplingOptSeed(
                                                 &mut req.sampling_params,
-                                                map.next_value()?,
-                                            );
+                                            ))?;
                                         }
                                         optional => {
                                             seen = finish_generate_request_with_optional_fields(

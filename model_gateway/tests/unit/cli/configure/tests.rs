@@ -227,6 +227,28 @@ fn the_root_of_the_controllers_dial_reaches_the_router_configuration() {
         alone.contains("grand_central_ca_cert_path") && alone.contains("--grand-central-address"),
         "{alone}"
     );
+
+    let mtls = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+        "--grand-central-ca-cert-path",
+        "/etc/smg/controller/ca.crt",
+        "--grand-central-client-cert-path",
+        "/etc/smg/controller/client.crt",
+        "--grand-central-client-key-path",
+        "/etc/smg/controller/client.key",
+    ];
+    let config = router_config(&line(&mtls)).expect("mTLS flags parse and validate");
+    assert_eq!(
+        config.grand_central_client_cert_path.as_deref(),
+        Some("/etc/smg/controller/client.crt")
+    );
+    assert_eq!(
+        config.grand_central_client_key_path.as_deref(),
+        Some("/etc/smg/controller/client.key")
+    );
 }
 
 /// The warning compares with the configuration's defaults, so a flag whose default moved away from
@@ -653,6 +675,40 @@ const ROUTING_FLAGS: &[Row] = &[
         ],
         &["/etc/smg/controller/ca.crt"],
         "it names the root that proves the controller's certificate and moves none of the document",
+    ),
+    kept(
+        "grand-central-client-cert-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+            "--grand-central-ca-cert-path",
+            "/etc/smg/controller/ca.crt",
+        ],
+        &[
+            "/etc/smg/controller/client.crt",
+            "--grand-central-client-key-path",
+            "/etc/smg/controller/client.key",
+        ],
+        "it names the client certificate for controller mTLS and moves none of the document",
+    ),
+    kept(
+        "grand-central-client-key-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+            "--grand-central-ca-cert-path",
+            "/etc/smg/controller/ca.crt",
+        ],
+        &[
+            "/etc/smg/controller/client.key",
+            "--grand-central-client-cert-path",
+            "/etc/smg/controller/client.crt",
+        ],
+        "it names the client key for controller mTLS and moves none of the document",
     ),
     kept(
         "print-policy-spec",

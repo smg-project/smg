@@ -153,13 +153,18 @@ impl Link {
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order; an
     /// open one is let go ([`Error::Redialed`]) once the dial and `Leader` ask have answered.
     pub async fn redial(&self, endpoint: Endpoint, gateway_id: &str) -> Result<(), Error> {
+        self.dial(endpoint, gateway_id, false).await
+    }
+
+    pub(crate) async fn dial(&self, ep: Endpoint, id: &str, mtls: bool) -> Result<(), Error> {
+        let (endpoint, gateway_id) = (ep, id);
         let shared = &self.shared;
         // One open at a time: a later dial's hello leaves after an earlier one's welcome, so
         // the controller and the link keep the same session.
         let _dialing = shared.dialing().await;
         let endpoint = kept_alive(endpoint);
-        let (mut stub, floor, offered) =
-            dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
+        let told = (!mtls).then_some(gateway_id);
+        let (mut stub, floor, offered) = dial_leader(endpoint.connect(), told, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let (seat, floor) = shared.seat(stub.clone(), floor, report, request);
@@ -170,6 +175,9 @@ impl Link {
             Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT)
                 .await
                 .inspect_err(|why| shared.refused(why))?;
+        if mtls {
+            super::require_mtls(&welcome, gateway_id)?;
+        }
         // Kept now: a decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways, &welcome.hashing);
         let requests = shared.decide_requests(session, requests);

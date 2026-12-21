@@ -3630,6 +3630,7 @@ fn prepared_tools_match_raw_across_entry_modes_and_map_methods() {
                             template_kwargs: with_kw.then_some(&kwargs),
                             ..Default::default()
                         },
+                        WideOwnedMessage::Lazy,
                     )
                     .unwrap();
                 let prep_borrowed = state
@@ -3642,8 +3643,10 @@ fn prepared_tools_match_raw_across_entry_modes_and_map_methods() {
                             template_kwargs: with_kw.then_some(&kwargs),
                             ..Default::default()
                         },
+                        WideOwnedMessage::Lazy,
                     )
                     .unwrap();
+                assert_eq!(prep_borrowed, raw_borrowed);
                 let prep_owned = state
                     .apply_messages(
                         Cow::Owned(messages.clone()),
@@ -3654,9 +3657,9 @@ fn prepared_tools_match_raw_across_entry_modes_and_map_methods() {
                             template_kwargs: with_kw.then_some(&kwargs),
                             ..Default::default()
                         },
+                        WideOwnedMessage::Lazy,
                     )
                     .unwrap();
-                assert_eq!(prep_borrowed, raw_borrowed);
                 assert_eq!(prep_owned, raw_borrowed);
             }
         }
@@ -4827,11 +4830,12 @@ fn the_order_answered_is_the_order_rendered() {
                     // with a tool names the same places.
                     let (with_tool, _) = apply_kimi_k25_tools(
                         &state,
-                        &messages,
+                        Cow::Borrowed(&messages),
                         ChatTemplateParams {
                             tools: Some(&tools),
                             ..ChatTemplateParams::default()
                         },
+                        WideOwnedMessage::Lazy,
                     )
                     .unwrap();
                     assert_eq!(
@@ -6544,7 +6548,10 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     .unwrap();
     let owned = render_values(
         env,
-        messages.into_iter().map(OwnedMessage::value).collect(),
+        messages
+            .into_iter()
+            .map(|m| OwnedMessage::value(m, WideOwnedMessage::Lazy))
+            .collect(),
         ChatTemplateParams::default(),
         &state.output_len,
     )
@@ -6575,7 +6582,10 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     .unwrap();
     let owned = render_values(
         env,
-        messages.into_iter().map(OwnedMessage::value).collect(),
+        messages
+            .into_iter()
+            .map(|m| OwnedMessage::value(m, WideOwnedMessage::Lazy))
+            .collect(),
         ChatTemplateParams::default(),
         &state.output_len,
     )
@@ -6584,41 +6594,91 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     assert_eq!(converted.0, "ny");
 }
 
-/// An entry of a message that owns its JSON converts at its first read, by a
-/// key or by a walk of the pairs, to the value the serializer makes of it,
-/// whatever its kind: the same value, kind, safe flag and text.
+/// An entry of a message that owns its JSON converts at its first read, by key
+/// or pair walk, as the serializer does across inline (<= 2) and boxed (>= 3) storage.
 #[test]
 fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
-    let message = serde_json::json!({
-        "short": "Be brief.",
-        "empty": "",
-        "long": "lorem ipsum ".repeat(40),
-        "wide": "\u{4f60}\u{597d} \u{1f600}",
-        "negative": -3,
-        "positive": 7,
-        "float": 1.5,
-        "flag": true,
-        "none": null,
-        "list": ["a", 1],
-        "map": {"key": "value"},
-    });
-    let fields = message.as_object().unwrap();
-    let read = OwnedMessage::value(message.clone());
-    let walked: Vec<(Value, Value)> = OwnedMessage::value(message.clone())
-        .as_object()
-        .unwrap()
-        .try_iter_pairs()
-        .unwrap()
+    let entries = [
+        ("short", serde_json::json!("Be brief.")),
+        ("empty", serde_json::json!("")),
+        ("long", serde_json::json!("lorem ipsum ".repeat(40))),
+        ("wide", serde_json::json!("\u{4f60}\u{597d} \u{1f600}")),
+        ("negative", serde_json::json!(-3)),
+        ("positive", serde_json::json!(7)),
+        ("float", serde_json::json!(1.5)),
+        ("flag", serde_json::json!(true)),
+        ("none", serde_json::json!(null)),
+        ("list", serde_json::json!(["a", 1])),
+        ("map", serde_json::json!({"key": "value"})),
+    ];
+    let boxed: serde_json::Map<String, JsonValue> = entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
-    assert_eq!(walked.len(), fields.len());
-    for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
-        assert_eq!(walked_key.as_str(), Some(key.as_str()));
-        let expected = Value::from_serialize(json);
-        for value in [read.get_attr(key).unwrap(), walked_value] {
-            assert_eq!(value, expected, "{key}");
-            assert_eq!(value.kind(), expected.kind(), "{key}");
-            assert_eq!(value.is_safe(), expected.is_safe(), "{key}");
-            assert_eq!(value.to_string(), expected.to_string(), "{key}");
+    let boxed_three: serde_json::Map<String, JsonValue> = entries[..=OWNED_MESSAGE_INLINE_MAX]
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let mut table: Vec<(bool, JsonValue)> = vec![
+        (true, serde_json::json!({})),
+        (false, JsonValue::Object(boxed_three)),
+        (false, JsonValue::Object(boxed)),
+    ];
+    for pair in entries.chunks(OWNED_MESSAGE_INLINE_MAX) {
+        let map: serde_json::Map<String, JsonValue> = pair
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        table.push((true, JsonValue::Object(map)));
+    }
+    for (expect_inline, message) in table {
+        let fields = message.as_object().unwrap();
+        let read = OwnedMessage::value(message.clone(), WideOwnedMessage::Lazy);
+        assert_eq!(
+            read.downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+                .is_some(),
+            expect_inline,
+            "field count {}",
+            fields.len()
+        );
+        assert_eq!(
+            read.downcast_object_ref::<OwnedMessage>().is_some(),
+            !expect_inline,
+            "field count {}",
+            fields.len()
+        );
+        let walked: Vec<(Value, Value)> =
+            OwnedMessage::value(message.clone(), WideOwnedMessage::Lazy)
+                .as_object()
+                .unwrap()
+                .try_iter_pairs()
+                .unwrap()
+                .collect();
+        assert_eq!(walked.len(), fields.len());
+        for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
+            assert_eq!(walked_key.as_str(), Some(key.as_str()));
+            let expected = Value::from_serialize(json);
+            for value in [read.get_attr(key).unwrap(), walked_value] {
+                assert_eq!(value, expected, "len={} key={key}", fields.len());
+                assert_eq!(
+                    value.kind(),
+                    expected.kind(),
+                    "len={} key={key}",
+                    fields.len()
+                );
+                assert_eq!(
+                    value.is_safe(),
+                    expected.is_safe(),
+                    "len={} key={key}",
+                    fields.len()
+                );
+                assert_eq!(
+                    value.to_string(),
+                    expected.to_string(),
+                    "len={} key={key}",
+                    fields.len()
+                );
+            }
         }
     }
 }
@@ -6673,7 +6733,9 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
         let borrowed = state
             .apply_with_continuation(&messages, ChatTemplateParams { ..params })
             .unwrap();
-        let owned = state.apply_messages(Cow::Owned(messages), params).unwrap();
+        let owned = state
+            .apply_messages(Cow::Owned(messages), params, WideOwnedMessage::Lazy)
+            .unwrap();
         assert_eq!(owned, borrowed, "{template}");
     }
     let state = ChatTemplateState::new(Some(parts.to_string())).unwrap();
@@ -6681,8 +6743,11 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
     assert_eq!(
         state
             .apply_messages(
-                Cow::Owned(vec![serde_json::json!({"role": "developer", "content": "Be terse."})]),
+                Cow::Owned(vec![
+                    serde_json::json!({"role": "developer", "content": "Be terse."})
+                ]),
                 ChatTemplateParams::default(),
+                WideOwnedMessage::Lazy,
             )
             .unwrap()
             .0,

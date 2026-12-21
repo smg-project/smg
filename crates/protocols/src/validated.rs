@@ -581,16 +581,70 @@ fn length_code(error: &ValidationError) -> String {
     }
 }
 
+#[cfg(feature = "axum")]
+#[derive(Clone, Copy)]
+struct JsonHeaderCheck {
+    has_content_encoding: bool,
+    plain_json: bool,
+}
+
+#[cfg(feature = "axum")]
+const SMALL_HEADER_SCAN_LIMIT: usize = 5;
+
 /// A strict subset of what axum's extractor accepts; anything else is left to that extractor.
 #[cfg(feature = "axum")]
-fn has_plain_json_content_type(req: &Request) -> bool {
-    let Some(value) = req.headers().get(CONTENT_TYPE) else {
-        return false;
-    };
+#[inline]
+fn is_plain_json_content_type(value: &HeaderValue) -> bool {
     if value.as_bytes() == b"application/json" {
         return true;
     }
     has_plain_json_content_type_slow(value)
+}
+
+#[cfg(feature = "axum")]
+#[inline]
+fn inspect_small_json_headers(headers: &axum::http::HeaderMap) -> JsonHeaderCheck {
+    let mut content_type: Option<&HeaderValue> = None;
+    let mut has_content_encoding = false;
+    for (name, value) in headers {
+        if name == CONTENT_TYPE {
+            if content_type.is_none() {
+                content_type = Some(value);
+            }
+        } else if name == CONTENT_ENCODING {
+            has_content_encoding = true;
+        }
+    }
+    JsonHeaderCheck {
+        has_content_encoding,
+        plain_json: content_type.is_some_and(is_plain_json_content_type),
+    }
+}
+
+#[cfg(feature = "axum")]
+#[inline]
+fn json_header_check(headers: &axum::http::HeaderMap) -> JsonHeaderCheck {
+    let len = headers.len();
+    if len == 0 {
+        return JsonHeaderCheck {
+            has_content_encoding: false,
+            plain_json: false,
+        };
+    }
+    if len <= SMALL_HEADER_SCAN_LIMIT {
+        return inspect_small_json_headers(headers);
+    }
+    JsonHeaderCheck {
+        has_content_encoding: headers.contains_key(CONTENT_ENCODING),
+        plain_json: headers
+            .get(CONTENT_TYPE)
+            .is_some_and(is_plain_json_content_type),
+    }
+}
+
+#[cfg(all(feature = "axum", test))]
+fn has_plain_json_content_type(req: &Request) -> bool {
+    json_header_check(req.headers()).plain_json
 }
 
 #[cfg(feature = "axum")]
@@ -939,12 +993,12 @@ enum ExtractStart<T> {
 #[cfg(feature = "axum")]
 #[cold]
 #[inline(never)]
-fn cold_encoded_request<T>(req: Request) -> ExtractStart<T>
+fn cold_encoded_request<T>(req: Request, plain_json: bool) -> ExtractStart<T>
 where
     T: DeserializeOwned + Validate + Normalizable + Send + 'static,
 {
     match gunzipped(req) {
-        Ok(decoded) if has_plain_json_content_type(&decoded) => {
+        Ok(decoded) if plain_json => {
             ExtractStart::Plain(axum::RequestExt::into_limited_body(decoded))
         }
         Ok(decoded) => cold_non_plain_json::<T>(decoded),
@@ -1009,13 +1063,15 @@ where
         req: Request,
         _state: &S,
     ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let start = if undecodable_content_encoding(&req).is_some() {
-            cold_encoded_request::<T>(req)
-        } else if has_plain_json_content_type(&req) {
-            ExtractStart::Plain(axum::RequestExt::into_limited_body(req))
-        } else {
-            cold_non_plain_json::<T>(req)
-        };
+        let check = json_header_check(req.headers());
+        let start =
+            if check.has_content_encoding && undecodable_content_encoding_present(&req).is_some() {
+                cold_encoded_request::<T>(req, check.plain_json)
+            } else if check.plain_json {
+                ExtractStart::Plain(axum::RequestExt::into_limited_body(req))
+            } else {
+                cold_non_plain_json::<T>(req)
+            };
         async move {
             match start {
                 ExtractStart::Plain(body) => {
@@ -2014,6 +2070,137 @@ mod tests {
         let (status, body) = extracted(bad_utf8).await.err().unwrap_or_default();
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.to_string().contains("Missing Content-Type"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn small_and_large_header_map_paths_match_content_type_and_encoding_parity() {
+        use std::io::Write;
+
+        use flate2::{write::GzEncoder, Compression};
+
+        let good = r#"{"value":0.5,"name":"x"}"#;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(good.as_bytes()).expect("gzip write");
+        let gz = enc.finish().expect("gzip finish");
+
+        let with_extras = |n: usize| {
+            (0..n).fold(Request::builder().method("POST").uri("/"), |b, i| {
+                b.header(format!("x-extra-{i}"), "v")
+            })
+        };
+
+        for extra_headers in [0, 3, 4, 5, 11, 63] {
+            let no_ct = with_extras(extra_headers)
+                .body(Body::from(good))
+                .expect("no_ct request");
+            let (status, body) = extracted(no_ct).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "no_ct extra={extra_headers}"
+            );
+            assert!(
+                body.to_string().contains("Missing Content-Type"),
+                "no_ct extra={extra_headers}: {body}"
+            );
+
+            let gz_no_ct = with_extras(extra_headers)
+                .header(CONTENT_ENCODING, "gzip")
+                .body(Body::from(gz.clone()))
+                .expect("gz_no_ct request");
+            assert!(
+                !has_plain_json_content_type(&gz_no_ct),
+                "gz_no_ct plain extra={extra_headers}"
+            );
+            let (status, body) = extracted(gz_no_ct).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "gz_no_ct extra={extra_headers}"
+            );
+            assert!(
+                body.to_string().contains("Missing Content-Type"),
+                "gz_no_ct extra={extra_headers}: {body}"
+            );
+
+            let ok_req = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(good))
+                .expect("ok request");
+            assert!(
+                has_plain_json_content_type(&ok_req),
+                "plain extra={extra_headers}"
+            );
+            assert!(extracted(ok_req).await.is_ok(), "extra={extra_headers}");
+
+            let dup_ok = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Body::from(good))
+                .expect("dup_ok request");
+            assert!(
+                has_plain_json_content_type(&dup_ok),
+                "dup_ok plain extra={extra_headers}"
+            );
+            assert!(
+                extracted(dup_ok).await.is_ok(),
+                "dup_ok extra={extra_headers}"
+            );
+
+            let dup_bad = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "text/plain")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(good))
+                .expect("dup_bad request");
+            assert!(
+                !has_plain_json_content_type(&dup_bad),
+                "dup_bad plain extra={extra_headers}"
+            );
+            let (status, _) = extracted(dup_bad).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "dup_bad extra={extra_headers}"
+            );
+
+            let gz_req = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "Application/JSON; charset=\"utf-8\"")
+                .header(CONTENT_ENCODING, "gzip")
+                .body(Body::from(gz.clone()))
+                .expect("gz request");
+            assert!(
+                has_plain_json_content_type(&gz_req),
+                "gzip plain extra={extra_headers}"
+            );
+            assert!(
+                extracted(gz_req).await.is_ok(),
+                "gzip extra={extra_headers}"
+            );
+
+            let br_req = with_extras(extra_headers)
+                .header(CONTENT_TYPE, "text/plain")
+                .header(CONTENT_ENCODING, "identity")
+                .header(CONTENT_ENCODING, "br")
+                .body(Body::from(good))
+                .expect("br request");
+            let (status, _) = extracted(br_req).await.err().unwrap_or_default();
+            assert_eq!(
+                status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "br extra={extra_headers}"
+            );
+        }
+
+        let mut many_vals = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json");
+        for _ in 0..10 {
+            many_vals = many_vals.header("x-dup", "v");
+        }
+        let many_vals = many_vals.body(Body::from(good)).expect("many_vals request");
+        assert!(has_plain_json_content_type(&many_vals));
+        assert!(extracted(many_vals).await.is_ok());
     }
 
     /// `undecodable_content_encoding` returns `None` when absent, empty, or

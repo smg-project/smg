@@ -1,0 +1,64 @@
+shows: Under pd-pair round-robin with no healthy filter and four of six decodes dead, re-asking a pair keeps its prefill turn so both prefills take even shares.
+
+gateway:
+  args:
+    - --retry-max-retries
+    - "1"
+    - --health-check-interval-secs
+    - "1"
+    - --health-failure-threshold
+    - "2"
+    - --health-check-timeout-secs
+    - "1"
+
+workers:
+  - name: p1
+    role: prefill
+  - name: p2
+    role: prefill
+  - name: d1
+    role: decode
+  - name: d2
+    role: decode
+    joins: later
+  - name: d3
+    role: decode
+    joins: later
+  - name: d4
+    role: decode
+    joins: later
+  - name: d5
+    role: decode
+    joins: later
+  - name: d6
+    role: decode
+    joins: later
+
+script:
+  # Sequential joins fix decode list order [d1..d6] so d1..d4 stand adjacent.
+  - join: d2
+  - join: d3
+  - join: d4
+  - join: d5
+  - join: d6
+  - kill: d1
+  - kill: d2
+  - kill: d3
+  - kill: d4
+  - until:
+      metric: { name: smg_worker_health, labels: { worker: "${d1}" }, is: 0 }
+  - until:
+      metric: { name: smg_worker_health, labels: { worker: "${d2}" }, is: 0 }
+  - until:
+      metric: { name: smg_worker_health, labels: { worker: "${d3}" }, is: 0 }
+  - until:
+      metric: { name: smg_worker_health, labels: { worker: "${d4}" }, is: 0 }
+  - send: { as: while-dead, count: 30 }
+
+expect:
+  - answers:
+      of: while-dead
+      status: 200
+      worker: { p1: 15, p2: 15, d1: 0, d2: 0, d3: 0, d4: 0 }
+      attempts: 2
+  - received: { p1: 15, p2: 15, d1: 0, d2: 0, d3: 0, d4: 0 }

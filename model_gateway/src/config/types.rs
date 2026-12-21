@@ -717,6 +717,12 @@ pub struct RouterConfig {
     /// PEM file with the sole TLS root. Requires `grand_central_address`. Omit for plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_ca_cert_path: Option<String>,
+    /// Client certificate (PEM) for controller mTLS. Requires key and CA paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_client_cert_path: Option<String>,
+    /// Client private key (PEM) for controller mTLS. Requires cert and CA paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_client_key_path: Option<String>,
     /// Native Kubernetes Gateway API & GAIE InferencePool gateway mode
     /// configuration (opt-in behind the `gateway-api` Cargo feature).
     #[cfg(feature = "gateway-api")]
@@ -2207,6 +2213,8 @@ impl Default for RouterConfig {
             grand_central_address: None,
             grand_central_answer_wait_ms: bounds::default_answer_wait_ms(),
             grand_central_ca_cert_path: None,
+            grand_central_client_cert_path: None,
+            grand_central_client_key_path: None,
             #[cfg(feature = "gateway-api")]
             gateway_api: crate::gateway_api::GatewayApiConfig::default(),
             server_cert: None,

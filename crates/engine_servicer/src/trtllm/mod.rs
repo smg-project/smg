@@ -19,7 +19,7 @@ use tonic::service::Routes;
 
 use crate::{
     engine_link::EngineLink,
-    kv_events::{record_with_queue, KvEventRelay, RankLoads},
+    kv_events::{record_with_queue, KvEventRelay, RankLoads, Sample},
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
@@ -103,10 +103,10 @@ pub struct TrtllmServicerConfig {
 }
 
 impl RankLoads for State {
-    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)> {
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, Sample)> {
         let (load, reported) = info::rank_load_with_status(self, dp_rank)?;
         Some((
-            record_with_queue(&load, load.num_waiting_uncached_tokens),
+            record_with_queue(&load, load.num_waiting_uncached_tokens, reported),
             reported,
         ))
     }

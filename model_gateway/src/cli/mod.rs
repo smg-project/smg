@@ -780,13 +780,22 @@ struct RoutingArgs {
 
     /// Dial that controller under TLS: the PEM file of the root that proves
     /// the controller's certificate. The gateway trusts that root alone for
-    /// the dial, holds the certificate to the address's host, and presents
-    /// no certificate of its own. With no file the dial is plain. A file
-    /// that cannot be read, that holds a block that does not decode, or
-    /// that holds no certificate, refuses the start.
+    /// the dial and holds the certificate to the address's host. With no file
+    /// the dial is plain. A file that cannot be read, that holds a block that
+    /// does not decode, or that holds no certificate, refuses the start.
     /// Needs --grand-central-address
     #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
     grand_central_ca_cert_path: Option<String>,
+
+    /// Client certificate (PEM) for controller mTLS; requires key and CA paths.
+    /// Its subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN)
+    /// becomes the gateway name, so use one certificate subject per gateway
+    #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
+    grand_central_client_cert_path: Option<String>,
+
+    /// Client private key (PEM) for controller mTLS; requires cert and CA paths
+    #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
+    grand_central_client_key_path: Option<String>,
 
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
@@ -2488,11 +2497,13 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 10] = [
+    const BESIDE_A_DOCUMENT: [&str; 12] = [
         "grand_central",
         "grand_central_address",
         "grand_central_answer_wait_ms",
         "grand_central_ca_cert_path",
+        "grand_central_client_cert_path",
+        "grand_central_client_key_path",
         "policy_spec",
         "print_policy_spec",
         "check_policy_spec",

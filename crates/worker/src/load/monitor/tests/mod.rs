@@ -2185,18 +2185,37 @@ async fn a_connections_named_values_reach_the_load_sink_and_fleet_response() {
     poll_group_once(&monitor, &group, Duration::from_secs(5), Instant::now()).await;
     assert_eq!(*sink.polled_values.lock(), expected);
 
-    let fleet = WorkerManager::fleet_loads(&registry, &monitor.load_snapshot(), None, "test");
-    assert_eq!(fleet.loads[0].values, expected);
+    let snapshot = monitor.load_snapshot();
+    let report = snapshot
+        .get("grpc://worker:9132")
+        .expect("polled worker load report");
+    let sampled_at = report.loads[0]
+        .sampled_at
+        .or(report.sampled_at)
+        .expect("polled sample timestamp");
+    let fleet = WorkerManager::fleet_loads(&registry, &snapshot, None, "test");
+    let fleet_now = fleet.sampled_at.expect("fleet response timestamp");
+    let elapsed_ms = u32::try_from(
+        fleet_now
+            .saturating_duration_since(sampled_at)
+            .as_nanos()
+            .div_ceil(1_000_000),
+    )
+    .unwrap_or(u32::MAX);
+    let expected_age = 29u32.saturating_add(elapsed_ms);
+    let mut republished = expected.clone();
+    republished[0].age_ms = Some(expected_age);
+    assert_eq!(fleet.loads[0].values, republished);
     let json = serde_json::to_value(fleet).unwrap();
     assert_eq!(
         json["loads"][0]["values"],
         serde_json::json!([
-            {"name": "blocked_cycles", "unit": "cycles", "value": 17.0, "age_ms": 29},
+            {"name": "blocked_cycles", "unit": "cycles", "value": 17.0, "age_ms": expected_age},
             {"name": "wait_time", "unit": "ms", "value": 2.75},
         ])
     );
     let decoded: WorkerLoadResponse = serde_json::from_value(json).unwrap();
-    assert_eq!(decoded.loads[0].values, expected);
+    assert_eq!(decoded.loads[0].values, republished);
 }
 
 #[tokio::test]

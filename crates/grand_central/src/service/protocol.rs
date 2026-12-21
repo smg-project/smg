@@ -9,10 +9,12 @@ pub(crate) mod told_rows;
 use std::time::Duration;
 
 #[cfg(any(feature = "follower", feature = "controller"))]
-use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+use rustls::pki_types::CertificateDer;
+#[cfg(any(feature = "follower", feature = "controller"))]
+use smg_worker::{connection::backend_tls, health::circuit_breaker::CircuitBreakerConfig};
 
 #[cfg(any(feature = "follower", feature = "controller"))]
-use crate::{document::spec::Digest, engine::view, store::GatewayId};
+use crate::{document::spec::Digest, engine::view, store};
 
 /// Raise it only when a peer must know its controller reads a change: the floor follows it.
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -108,8 +110,15 @@ pub(crate) const PAGE_NAMED: &str = "HelloPage";
 
 /// The fingerprint is nonzero because embedded mode reserves zero.
 #[cfg(any(feature = "follower", feature = "controller"))]
-pub(crate) fn gateway_id(subject: &str) -> GatewayId {
-    GatewayId(view::fingerprint(subject.as_bytes()))
+pub(crate) fn gateway_id(subject: &str) -> store::GatewayId {
+    store::GatewayId(view::fingerprint(subject.as_bytes()))
+}
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) fn certificate_subject(leaf: &CertificateDer<'_>) -> Option<String> {
+    backend_tls::certificate_subject(leaf)
+        .filter(|s| s.len() <= 253 && store::token(s))
+        .map(str::to_owned)
 }
 
 #[cfg(test)]

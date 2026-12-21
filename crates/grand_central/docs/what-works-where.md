@@ -113,7 +113,7 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 The two controller columns of the tables above say where a spec feature or a kind of worker does not run under a controller.
 This list adds the limits that no table row holds.
 
-- A gateway that presents a certificate of its own to the controller, or a client certificate or an API key to a worker.
+- A gateway that presents a client certificate or an API key to a worker.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.
 - A worker's count of failed health probes, kept when another controller replica becomes the leader.

@@ -14,13 +14,18 @@ pub(super) struct EngineRoster {
     overflow: FxHashMap<usize, Vec<Arc<dyn Worker>>>,
     unpinned: Vec<Arc<dyn Worker>>,
     all: Vec<Arc<dyn Worker>>,
+    /// Paired 1:1 with `all`: `gauges[i]` is `all[i]`'s enrollment availability gauge.
+    gauges: Vec<Option<metrics::Gauge>>,
 }
 
 impl EngineRoster {
-    pub(super) fn from_workers<'a>(workers: impl IntoIterator<Item = &'a Arc<dyn Worker>>) -> Self {
+    pub(super) fn from_entries<'a>(
+        entries: impl IntoIterator<Item = (&'a Arc<dyn Worker>, Option<metrics::Gauge>)>,
+    ) -> Self {
         let mut roster = Self::default();
-        for worker in workers {
+        for (worker, gauge) in entries {
             roster.all.push(Arc::clone(worker));
+            roster.gauges.push(gauge);
             match worker.dp_rank() {
                 Some(rank) if rank < DENSE_RANK_CAP => {
                     if roster.by_rank.len() <= rank {
@@ -60,6 +65,12 @@ impl EngineRoster {
         &self.all
     }
 
+    pub(super) fn members(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<dyn Worker>, Option<&metrics::Gauge>)> {
+        self.all.iter().zip(self.gauges.iter().map(Option::as_ref))
+    }
+
     /// Visit every worker subscribed to `dp_rank` in O(1) lookup time.
     /// Unpinned members receive every non-negative rank.
     pub(super) fn for_rank(&self, dp_rank: i32, mut visit: impl FnMut(&Arc<dyn Worker>)) -> bool {
@@ -94,8 +105,21 @@ mod tests {
     use super::EngineRoster;
     use crate::{
         identity::basic::{ConnectionMode, Worker},
+        metrics::writers::Metrics,
         test_support::{no_health_check, BasicWorkerBuilder},
     };
+
+    impl EngineRoster {
+        pub(in crate::kv_events) fn from_workers<'a>(
+            workers: impl IntoIterator<Item = &'a Arc<dyn Worker>>,
+        ) -> Self {
+            Self::from_entries(
+                workers
+                    .into_iter()
+                    .map(|w| (w, Some(Metrics::kv_events_unavailable_gauge(w.url())))),
+            )
+        }
+    }
 
     fn rank_worker(base: &str, rank: usize, size: usize) -> Arc<dyn Worker> {
         Arc::new(

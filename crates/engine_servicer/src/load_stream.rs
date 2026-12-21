@@ -15,8 +15,8 @@ use tonic::Status;
 
 use crate::{
     kv_events::{
-        unix_seconds, LoadFromState, LoadSource, RankClock, RankLoads, DEFAULT_HEARTBEAT_BACKOFF,
-        DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
+        add_queue_age, unix_seconds, LoadFromState, LoadSample, LoadSource, RankClock, RankLoads,
+        DEFAULT_HEARTBEAT_BACKOFF, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
     },
     BoxStream,
 };
@@ -46,6 +46,10 @@ impl Default for Cadence {
 pub(crate) trait RankedLoads: Send + Sync {
     fn rank_ids(&self, ranks: &mut Vec<i32>);
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad>;
+    /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
+    fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+        self.rank_record(rank).map(LoadSample::measured_now)
+    }
 }
 
 impl<S: RankLoads> RankedLoads for LoadFromState<S> {
@@ -57,6 +61,10 @@ impl<S: RankLoads> RankedLoads for LoadFromState<S> {
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
         LoadSource::load(self, Some(rank))
+    }
+
+    fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
+        LoadSource::load_sample(self, Some(rank))
     }
 }
 
@@ -76,7 +84,7 @@ struct LoadRecordStream {
     cadence: Cadence,
     rank_ids: Vec<i32>,
     ranks: BTreeMap<i32, RankClock>,
-    pending: VecDeque<common::KvEventBatch>,
+    pending: VecDeque<(common::KvEventBatch, Option<Instant>)>,
     last_read: Option<(Instant, u64)>,
     read_by: Instant,
     sample: u64,
@@ -122,25 +130,28 @@ impl LoadRecordStream {
             };
         for &rank in rank_ids {
             let clock = self.ranks.entry(rank).or_insert_with(RankClock::new);
-            let Some(mut record) = self.source.rank_record(rank) else {
+            let Some(sample) = self.source.rank_sample(rank) else {
                 continue;
             };
+            let (mut record, sampled_at) = (sample.record, sample.sampled_at);
             if let Some(at) = moves_by(&record, now, load_tick) {
                 read_by = read_by.min(at);
             }
-            if clock.due(&record, now, heartbeat_interval, heartbeat_backoff) {
+            let (interval, backoff) = (heartbeat_interval, heartbeat_backoff);
+            if clock.due(&record, sampled_at, now, interval, backoff) {
                 self.sample += 1;
                 record.sample = self.sample;
                 record.load_only = true;
-                clock.sent(&record, now);
-                self.pending.push_back(common::KvEventBatch {
+                clock.sent(&record, sampled_at, now);
+                let batch = common::KvEventBatch {
                     sequence_number: 0,
                     timestamp: unix_seconds(),
                     events: Vec::new(),
                     dp_rank: Some(rank),
                     snapshot: None,
                     load: Some(record),
-                });
+                };
+                self.pending.push_back((batch, sample.measured_at));
             }
             if let Some(at) = clock.heartbeat_at(heartbeat_interval, heartbeat_backoff) {
                 read_by = read_by.min(at);
@@ -152,7 +163,8 @@ impl LoadRecordStream {
 
     async fn next(&mut self) -> Option<common::KvEventBatch> {
         loop {
-            if let Some(batch) = self.pending.pop_front() {
+            if let Some((mut batch, measured_at)) = self.pending.pop_front() {
+                add_queue_age(&mut batch, measured_at);
                 return Some(batch);
             }
             if let Some((read_at, seen)) = self.last_read {

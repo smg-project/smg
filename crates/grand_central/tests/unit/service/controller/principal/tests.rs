@@ -1,6 +1,6 @@
 use tonic::{Code, Request};
 
-use super::{as_told, principal, Principal, ENTRY, NAME_MAX};
+use super::{as_told, mtls, principal, Principal, ENTRY, NAME_MAX};
 use crate::{
     service::{proto::principal::Method, protocol::gateway_id},
     store::{token, GatewayId, Registrant},
@@ -113,4 +113,12 @@ fn a_controllers_key_of_a_subject_is_the_key_a_host_makes_of_that_subject() {
         assert_ne!(key, GatewayId::LOCAL);
     }
     assert_ne!(told("gateway-a").gateway(), told("gateway-b").gateway());
+}
+
+#[test]
+fn mtls_ignores_stated_metadata_when_no_peer_certificate_is_present() {
+    assert_eq!(i32::from(Method::Mtls), 1);
+    let passed = mtls(stating("forged-gateway"));
+    let status = principal(&passed).expect_err("no peer cert means no principal");
+    assert_eq!(status.code(), Code::Unauthenticated);
 }

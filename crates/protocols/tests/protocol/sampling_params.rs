@@ -199,6 +199,230 @@ fn generate_request_custom_deserialize_handles_all_fields_duplicates_nulls_and_p
 }
 
 #[test]
+fn generate_request_sampling_params_seed_matches_derived_wire_and_errors() {
+    #[derive(Debug, serde::Deserialize)]
+    struct DerivedSamplingParams {
+        sampling_params: Option<SamplingParams>,
+    }
+
+    let valid_cases = [
+        r#"{"text":"hello"}"#,
+        r#"{"model":"m","text":"hello","sampling_params":null}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{}}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{"temperature":null,"max_new_tokens":null}}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{"temperature":1.5,"max_new_tokens":4294967295,"unknown_key":[1,2]}}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{"top_p":0.95,"temperature":0.5,"max_new_tokens":64,"top_k":40,"frequency_penalty":0.25,"presence_penalty":-0.25,"repetition_penalty":1.1,"stop":["\n","END"],"ignore_eos":false,"skip_special_tokens":true,"json_schema":"{}","min_p":0.05,"min_new_tokens":4,"stop_token_ids":[1,2],"no_stop_trim":true,"n":2,"sampling_seed":42,"custom_params":{"k":"v"},"ignored":true}}"#,
+        r#"{"stream":true,"sampling_params":{"temperature":0.25,"max_new_tokens":8,"n":1},"text":"hello","model":"m","vendor_ext":7}"#,
+        r#"{"vendor_first":true,"text":"hello","sampling_params":{"max_new_tokens":4,"temperature":0.5}}"#,
+    ];
+
+    for raw in valid_cases {
+        let from_s: GenerateRequest = serde_json::from_str(raw).expect(raw);
+        let from_b: GenerateRequest = serde_json::from_slice(raw.as_bytes()).expect(raw);
+        let val: Value = serde_json::from_str(raw).expect("value");
+        let from_v: GenerateRequest = serde_json::from_value(val).expect(raw);
+        let derived: DerivedSamplingParams = serde_json::from_str(raw).expect(raw);
+        assert_eq!(
+            serde_json::to_value(&from_s.sampling_params).expect("ser sp"),
+            serde_json::to_value(&derived.sampling_params).expect("ser derived sp"),
+            "{raw}"
+        );
+        assert_eq!(
+            format!("{:?}", from_s.sampling_params),
+            format!("{:?}", derived.sampling_params),
+            "{raw}"
+        );
+        let js_s = serde_json::to_string(&from_s).expect("ser s");
+        assert_eq!(
+            js_s,
+            serde_json::to_string(&from_b).expect("ser b"),
+            "{raw}"
+        );
+        assert_eq!(
+            js_s,
+            serde_json::to_string(&from_v).expect("ser v"),
+            "{raw}"
+        );
+        let rt: GenerateRequest = serde_json::from_str(&js_s).expect("roundtrip");
+        assert_eq!(serde_json::to_string(&rt).expect("ser rt"), js_s, "{raw}");
+        assert!(from_s.validate().is_ok(), "{raw}");
+    }
+
+    let null_sp: GenerateRequest =
+        serde_json::from_str(r#"{"text":"hi","sampling_params":null}"#).unwrap();
+    assert!(null_sp.sampling_params.is_none());
+    let empty_sp: GenerateRequest =
+        serde_json::from_str(r#"{"text":"hi","sampling_params":{}}"#).unwrap();
+    assert!(empty_sp.sampling_params.is_some());
+
+    // Indexed Serde map keys (`visit_u64`) map by declaration order (0=temperature, 1=max_new_tokens, 2=top_p).
+    {
+        use serde::{
+            de::{
+                self,
+                value::{MapDeserializer, U64Deserializer},
+                IntoDeserializer,
+            },
+            Deserialize,
+        };
+        type JsonErr = serde_json::Error;
+
+        struct IndexedSp;
+        impl<'de> de::Deserializer<'de> for IndexedSp {
+            type Error = JsonErr;
+
+            fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonErr> {
+                let entries: Vec<(U64Deserializer<JsonErr>, Value)> = vec![
+                    (0u64.into_deserializer(), json!(0.5)),
+                    (1u64.into_deserializer(), json!(16)),
+                    (2u64.into_deserializer(), json!(0.9)),
+                    (99u64.into_deserializer(), json!("ignored")),
+                ];
+                visitor.visit_map(MapDeserializer::new(entries.into_iter()))
+            }
+
+            fn deserialize_option<V: de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, JsonErr> {
+                visitor.visit_some(self)
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+                byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map
+                struct enum identifier ignored_any
+            }
+        }
+
+        enum ReqVal {
+            Text(&'static str),
+            Sp,
+        }
+        impl<'de> IntoDeserializer<'de, JsonErr> for ReqVal {
+            type Deserializer = Self;
+
+            fn into_deserializer(self) -> Self {
+                self
+            }
+        }
+        impl<'de> de::Deserializer<'de> for ReqVal {
+            type Error = JsonErr;
+
+            fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, JsonErr> {
+                match self {
+                    Self::Text(s) => visitor.visit_str(s),
+                    Self::Sp => IndexedSp.deserialize_any(visitor),
+                }
+            }
+
+            fn deserialize_option<V: de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, JsonErr> {
+                match self {
+                    Self::Text(s) => visitor.visit_some(s.into_deserializer()),
+                    Self::Sp => IndexedSp.deserialize_option(visitor),
+                }
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes
+                byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map
+                struct enum identifier ignored_any
+            }
+        }
+
+        let req = GenerateRequest::deserialize(MapDeserializer::new(
+            vec![
+                ("text", ReqVal::Text("hi")),
+                ("sampling_params", ReqVal::Sp),
+            ]
+            .into_iter(),
+        ))
+        .expect("indexed sampling_params keys parse");
+        let sp = req.sampling_params.expect("sampling_params present");
+        assert_eq!(sp.temperature, Some(0.5));
+        assert_eq!(sp.max_new_tokens, Some(16));
+        assert_eq!(sp.top_p, Some(0.9));
+    }
+
+    for bad in [
+        r#"{"text":"hi","sampling_params":{},"sampling_params":{}}"#,
+        r#"{"text":"hi","sampling_params":null,"sampling_params":null}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":0.5,"temperature":0.6}}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":null,"temperature":0.5}}"#,
+        r#"{"text":"hi","sampling_params":{"max_new_tokens":1,"max_new_tokens":2}}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":0.5,"top_p":0.9,"temperature":0.6}}"#,
+        r#"{"text":"hi","sampling_params":{"max_new_tokens":1,"top_p":0.9,"max_new_tokens":2}}"#,
+        r#"{"text":"hi","sampling_params":{"top_p":0.9,"top_p":0.8}}"#,
+        r#"{"text":"hi","sampling_params":123}"#,
+        r#"{"text":"hi","sampling_params":"bad"}"#,
+        r#"{"text":"hi","sampling_params":[]}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":"hot"}}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":true}}"#,
+        r#"{"text":"hi","sampling_params":{"max_new_tokens":-1}}"#,
+        r#"{"text":"hi","sampling_params":{"max_new_tokens":1.5}}"#,
+        r#"{"text":"hi","sampling_params":{"max_new_tokens":4294967296}}"#,
+        r#"{"text":"hi","sampling_params":{"top_p":"x"}}"#,
+    ] {
+        let ours = serde_json::from_str::<GenerateRequest>(bad)
+            .expect_err(bad)
+            .to_string();
+        let theirs = serde_json::from_str::<DerivedSamplingParams>(bad)
+            .expect_err(bad)
+            .to_string();
+        assert_eq!(ours, theirs, "{bad}");
+        assert!(
+            serde_json::from_slice::<GenerateRequest>(bad.as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+        use openai_protocol::validated::ValidatedJson;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        for (body, expected_param) in [
+            (r#"{"text":"hi","sampling_params":123}"#, "sampling_params"),
+            (
+                r#"{"text":"hi","sampling_params":{"max_new_tokens":-1}}"#,
+                "sampling_params.max_new_tokens",
+            ),
+            (
+                r#"{"text":"hi","sampling_params":{"top_p":"x"}}"#,
+                "sampling_params.top_p",
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let Err(resp) = rt.block_on(ValidatedJson::<GenerateRequest>::from_request(req, &()))
+            else {
+                panic!("expected refusal for {body}");
+            };
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let bytes = rt
+                .block_on(to_bytes(resp.into_body(), usize::MAX))
+                .expect("body");
+            let env: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(env["error"]["param"], expected_param, "{env}");
+        }
+    }
+}
+
+#[test]
 fn sampling_params_direct_deserialize_covers_all_fields_duplicates_and_sequences() {
     let full: SamplingParams = serde_json::from_str(
         r#"{
