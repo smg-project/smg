@@ -45,6 +45,7 @@ type Build<T> = (T, HashDepths, Arc<[SignalColumn]>);
 enum BuildFor<'a, T> {
     Validation,
     Application(&'a mut NamedBuilds<T>),
+    /// A variant of a document whose own build already held every profile to its sent timing.
     Override,
 }
 
