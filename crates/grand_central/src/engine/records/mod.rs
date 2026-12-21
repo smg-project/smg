@@ -629,6 +629,8 @@ pub struct PoolRecords {
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
+    #[cfg(feature = "in-process")]
+    runtimes: Box<[Option<Arc<WorkerRuntime>>]>,
 }
 
 impl PoolRecords {
@@ -712,14 +714,23 @@ impl PoolRecords {
         });
         let carrying = carrying.collect();
         let number = clock.next_pool();
-        let states: Option<Box<[Arc<WorkerRuntime>]>> = workers
+        let states: Vec<Arc<WorkerRuntime>> = workers
             .iter()
-            .map(|worker| {
+            .map_while(|worker| {
                 // Not `as_any`: a host's type around a worker of the crate's keeps its own count.
                 let object: &dyn Any = &**worker;
                 object.downcast_ref::<BasicWorker>()?.runtime_state()
             })
             .collect();
+        #[cfg(feature = "in-process")]
+        let (states, runtimes) = if states.len() == workers.len() {
+            (Some(states.into_boxed_slice()), Box::default())
+        } else {
+            let rest = workers[states.len()..].iter().map(|w| w.runtime_state());
+            (None, states.into_iter().map(Some).chain(rest).collect())
+        };
+        #[cfg(not(feature = "in-process"))]
+        let states = (states.len() == workers.len()).then(|| states.into_boxed_slice());
         let column = demand_facts.as_deref().unwrap_or_default();
         let stated = |(place, row): (usize, &Candidate)| {
             let facts = column.get(place).copied().unwrap_or_default();
@@ -735,6 +746,8 @@ impl PoolRecords {
         });
         Self {
             states: states.unwrap_or_default(),
+            #[cfg(feature = "in-process")]
+            runtimes,
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
             fixed,
@@ -896,6 +909,11 @@ impl PoolRecords {
     #[must_use]
     pub fn ids(&self) -> &[WorkerId] {
         &self.ids
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn runtimes(&self) -> (&[Arc<WorkerRuntime>], &[Option<Arc<WorkerRuntime>>]) {
+        (&self.states, &self.runtimes)
     }
 
     /// Where two rows of the list carry one id, no id of the list has a place.

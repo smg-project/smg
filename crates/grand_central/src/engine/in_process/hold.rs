@@ -286,6 +286,11 @@ impl Booking<'_> {
                         charged_unrecorded: None,
                         armed: true,
                     });
+                    if own.reads_in_flight() && heard & FIRST != 0 {
+                        if let Some(on) = pick.targets.first().filter(|on| on.pair.is_none()) {
+                            own.in_flight_picked(own.document, (on.id, on.dp_rank));
+                        }
+                    }
                 } else {
                     // A pick that takes no word tells no end: its record
                     // goes, and its part comes off its workers with it.
@@ -370,6 +375,9 @@ impl Booking<'_> {
                     }
                     if let Some(rollback) = rollback.as_mut() {
                         rollback.pools = heard;
+                    }
+                    if own.reads_in_flight() && heard & FIRST != 0 && on.pair.is_none() {
+                        own.in_flight_picked(own.document, (on.id, on.dp_rank));
                     }
                 } else {
                     admitted.unbook(key, heard);

@@ -48,7 +48,11 @@ impl<D: InFlightDoor> GuardKept for AheadGuard<D> {
     }
 
     fn release_with(&mut self, decrement: &mut dyn FnMut()) {
-        self.state.release_guard(decrement);
+        self.state.release_guard(decrement, |b| {
+            if let Some((door, _, _)) = self.target.filter(|(_, t, _)| *t != b) {
+                door.guard_dropped(b.0, b.1);
+            }
+        });
     }
 }
 

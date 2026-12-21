@@ -29,6 +29,7 @@ impl InProcess {
 
 thread_local! {
     static KEEPING_ADMITTED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AFTER_SAY_LOAD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn lookups() -> u32 {
@@ -43,6 +44,16 @@ pub(super) fn run_keeping_admitted() {
 
 pub(super) fn keeping_admitted(step: impl FnOnce() + 'static) {
     KEEPING_ADMITTED.with(|kept| *kept.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_after_say_load() {
+    if let Some(step) = AFTER_SAY_LOAD.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(in crate::engine::in_process) fn after_say_load(step: impl FnOnce() + 'static) {
+    AFTER_SAY_LOAD.with(|kept| *kept.borrow_mut() = Some(Box::new(step)));
 }
 
 const MODEL: &str = "model-a";
