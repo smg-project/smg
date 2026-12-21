@@ -239,6 +239,7 @@ struct WorkerSubscription<'a, S: KvEventSink> {
     model_id: &'a str,
     load_sink: Option<&'a Weak<dyn PushedLoadSink>>,
     wake: Option<&'a Arc<tokio::sync::Notify>>,
+    avail: &'a parking_lot::Mutex<()>,
 }
 
 /// Returns `true` when the worker left; a contact ends the sleep early, but never before
@@ -298,10 +299,10 @@ async fn subscribe_with_deadline(
 pub(super) struct Rounds;
 
 impl Rounds {
-    async fn remove_from_sink<S>(sink: Arc<S>, id: S::Id, worker_url: &str) -> usize
-    where
-        S: KvEventSink + 'static,
-    {
+    pub(super) async fn run_sink_removal(
+        worker_url: &str,
+        f: impl FnOnce() -> usize + Send + 'static,
+    ) -> usize {
         let Ok(permit) = SINK_REMOVAL_PERMITS.acquire().await else {
             error!(
                 worker_url = %Endpoint::redacted_str(worker_url),
@@ -311,7 +312,7 @@ impl Rounds {
         };
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            sink.removed_count(id)
+            f()
         })
         .await;
 
@@ -340,7 +341,7 @@ impl Rounds {
     /// runs once the sink has heard it, ahead of any loads fallback.
     #[expect(
         clippy::too_many_arguments,
-        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, and the freed call"
+        reason = "subscription loop takes carrier, roster, feed, shutdown, load sink, backoff, freed, and availability"
     )]
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
@@ -352,6 +353,7 @@ impl Rounds {
         load_sink: Option<Weak<dyn PushedLoadSink>>,
         backoff: &mut Backoff,
         freed: impl FnOnce(usize),
+        avail: &parking_lot::Mutex<()>,
     ) -> bool
     where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
@@ -372,6 +374,7 @@ impl Rounds {
             model_id: &model_id,
             load_sink: load_sink.as_ref(),
             wake: wake.as_ref(),
+            avail,
         };
 
         // A panic inside a round is held until the sink has heard that the worker left, so its
@@ -385,8 +388,12 @@ impl Rounds {
         .catch_unwind()
         .await;
         let events = feed.is_some();
+        if events && matches!(ended, Ok(Round::Unsupported | Round::RelayFailed)) {
+            Self::set_unavailable(&worker_url, &roster, avail, true);
+        }
         if let Some((sink, id)) = feed {
-            let released = Self::remove_from_sink(sink, id, &worker_url).await;
+            let released =
+                Self::run_sink_removal(&worker_url, move || sink.removed_count(id)).await;
             freed(released);
         }
         let end = match ended {
@@ -401,7 +408,6 @@ impl Rounds {
             Round::RelayFailed => false,
             _ => return false,
         };
-        Self::set_unavailable(&worker, &worker_url, true);
         if load_sink.is_some() {
             let loads = WorkerSubscription::<S> {
                 worker: &worker,
@@ -411,6 +417,7 @@ impl Rounds {
                 model_id: &model_id,
                 load_sink: load_sink.as_ref(),
                 wake: wake.as_ref(),
+                avail,
             };
             if retry_loads {
                 backoff.reset();
@@ -428,10 +435,29 @@ impl Rounds {
         false
     }
 
-    fn set_unavailable(worker: &Arc<dyn Worker>, worker_url: &str, unavailable: bool) {
-        Metrics::set_kv_events_unavailable(worker_url, unavailable);
-        if let Some(state) = worker.runtime_state() {
-            state.set_kv_events_unavailable(unavailable);
+    fn set_unavailable(
+        worker_url: &str,
+        roster: &Arc<ArcSwap<EngineRoster>>,
+        avail: &parking_lot::Mutex<()>,
+        unavailable: bool,
+    ) {
+        let val = f64::from(u8::from(unavailable));
+        let _guard = avail.lock();
+        let snap = roster.load();
+        for (m, gauge) in snap.members() {
+            let hit = match m.runtime_state() {
+                Some(s) if s.kv_event_totals().is_some_and(|t| t.events_subscribed) => {
+                    s.set_kv_events_unavailable(unavailable);
+                    true
+                }
+                None if m.url() == worker_url => true,
+                _ => false,
+            };
+            if hit {
+                if let Some(g) = gauge {
+                    g.set(val);
+                }
+            }
         }
     }
 
@@ -591,7 +617,7 @@ impl Rounds {
                 // its first message would retry at the initial delay; both wait for a delivered
                 // batch or record.
                 if let Role::Index { sink, id } = sub.role {
-                    Self::set_unavailable(sub.worker, worker_url, false);
+                    Self::set_unavailable(worker_url, &sub.roster, sub.avail, false);
                     sink.reconnected(id);
                 }
                 if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
@@ -1085,6 +1111,7 @@ mod tests {
                 None,
                 &mut backoff,
                 |_| {},
+                &parking_lot::Mutex::new(()),
             )
             .await;
         });
@@ -1322,6 +1349,7 @@ mod tests {
                 model_id: "m",
                 load_sink: None,
                 wake: wake.as_ref(),
+                avail: &parking_lot::Mutex::new(()),
             };
             let mut snapshot = None;
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1433,6 +1461,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: wake.as_ref(),
+            avail: &parking_lot::Mutex::new(()),
         };
         let mut snapshot = None;
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1522,6 +1551,7 @@ mod tests {
                 model_id: "m",
                 load_sink: None,
                 wake: None,
+                avail: &parking_lot::Mutex::new(()),
             };
             let (_keep, mut shutdown_rx) = oneshot::channel();
             let Subscribed::Stream(stream) = subscribe_with_deadline(
@@ -1692,6 +1722,7 @@ mod tests {
     fn said_subscription<'a>(
         worker: &'a Arc<dyn Worker>,
         sink: &'a Said,
+        avail: &'a parking_lot::Mutex<()>,
     ) -> WorkerSubscription<'a, Said> {
         WorkerSubscription {
             worker,
@@ -1701,6 +1732,7 @@ mod tests {
             model_id: "m",
             load_sink: None,
             wake: None,
+            avail,
         }
     }
 
@@ -1711,7 +1743,8 @@ mod tests {
             applied: 41,
             ..Said::default()
         };
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         let request = async {
@@ -1766,6 +1799,7 @@ mod tests {
                 None,
                 &mut backoff,
                 |_| {},
+                &parking_lot::Mutex::new(()),
             )
             .await;
         });
@@ -1813,7 +1847,8 @@ mod tests {
                 .build(),
         );
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         let removal = async {
@@ -1872,7 +1907,8 @@ mod tests {
         for (script, expected, again) in scripts {
             let (worker, _engine) = connected(Script::Stream(script));
             let sink = Said::default();
-            let sub = said_subscription(&worker, &sink);
+            let avail = parking_lot::Mutex::new(());
+            let sub = said_subscription(&worker, &sink, &avail);
             let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
             let round =
                 Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
@@ -1891,7 +1927,8 @@ mod tests {
         }
 
         let sink = Arc::new(Said::default());
-        Rounds::remove_from_sink(Arc::clone(&sink), 7, "grpc://w1:9000").await;
+        let sink_bg = Arc::clone(&sink);
+        Rounds::run_sink_removal("grpc://w1:9000", move || sink_bg.removed_count(7)).await;
         assert_eq!(sink.calls(), ["removed 7"]);
     }
 
@@ -1901,7 +1938,10 @@ mod tests {
             removed_panics: true,
             ..Said::default()
         });
-        assert_eq!(Rounds::remove_from_sink(sink, 7, "grpc://w1:9000").await, 1);
+        assert_eq!(
+            Rounds::run_sink_removal("grpc://w1:9000", move || sink.removed_count(7)).await,
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1922,7 +1962,8 @@ mod tests {
         let script = vec![Ok(chunk(6, 0)), Ok(chunk(7, 1)), Ok(chunk(8, 2)), Ok(live)];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -1962,7 +2003,8 @@ mod tests {
         let script = vec![Ok(chunk(6, 0)), Ok(chunk(7, 1)), Ok(chunk(8, 1)), Ok(live)];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         backoff.grow();
@@ -1995,7 +2037,8 @@ mod tests {
         let expired = Status::out_of_range("the replay cursor expired");
         let (worker, _engine) = connected(Script::Refuse(expired));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let mut backoff = Backoff::new();
         backoff.grow();
@@ -2022,7 +2065,8 @@ mod tests {
         let script = vec![Ok(chunk(6, 0, 3)), Ok(chunk(7, 0, 2)), Ok(chunk(8, 1, 2))];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -2098,7 +2142,8 @@ mod tests {
         ];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -2279,7 +2324,8 @@ mod tests {
         ];
         let (worker, _engine) = connected(Script::Stream(script));
         let sink = Said::default();
-        let sub = said_subscription(&worker, &sink);
+        let avail = parking_lot::Mutex::new(());
+        let sub = said_subscription(&worker, &sink, &avail);
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
         let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -2578,6 +2624,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let mut backoff = Backoff::new();
         let (_leave, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2620,6 +2667,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
         monitor.flush_pushed_for_test();
@@ -2699,6 +2747,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&weak_sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -2727,6 +2776,7 @@ mod tests {
             model_id: "m",
             load_sink: None,
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -2778,6 +2828,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&sink),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
 
         for rank in 0..4_i32 {
@@ -2850,6 +2901,7 @@ mod tests {
             model_id: "m",
             load_sink: Some(&shared_weak),
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
         let load = EngineLoad {
             running_requests: 3,
@@ -2902,6 +2954,7 @@ mod tests {
             model_id: "m",
             load_sink: None,
             wake: None,
+            avail: &parking_lot::Mutex::new(()),
         };
 
         let drain_one = |batch: KvEventBatch| async {
