@@ -138,4 +138,4 @@ fn remove_in<K: Copy + Eq, V: Clone>(n: &mut Node<K, V>, (h, s): (u64, u32), key
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/engine/framework/admission/table/tests.rs"]
-mod tests;
+pub(super) mod tests;

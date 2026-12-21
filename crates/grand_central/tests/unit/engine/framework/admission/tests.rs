@@ -35,7 +35,7 @@ use crate::{
     stages::cost_terms::{Coefficients, CostTerm, LoadField},
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
-        lease::{Lease, Membership, Side},
+        lease::{Lease, LeaseId, Membership, Side},
     },
 };
 
@@ -3329,4 +3329,235 @@ fn load_limits_indexes_models_past_inline_scan_threshold() {
         }
     }
     drop(lists);
+}
+
+#[test]
+fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_booked_sends() {
+    for pinned_first in [false, true] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let mut admitted = Admitted::new(2);
+        for (idx, name) in [(0, "adm-wide"), (1, "adm-pin")] {
+            admitted.admit(
+                name,
+                (i32::MIN, -1),
+                vec![load_limit(
+                    &[(CostTerm::SentRequests, 1.0)],
+                    3.0,
+                    Some(&tally),
+                )],
+                COUNT_ONLY,
+                [idx],
+            );
+        }
+        let lim_wide = admitted.load_limits(0, MODEL).expect("adm-wide");
+        let lim_pin = admitted.load_limits(1, "model-pin").expect("adm-pin");
+        let clock = DecisionClock::new();
+        let now = Instant::now();
+        let url = format!("http://overlap-rank-{pinned_first}:8000");
+        let wide = ranked(&url, None, Some(4));
+        let pinned2 = ranked(&url, Some(2), None);
+        let id = worker_id(&*wide);
+        let l_wide: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wide)]);
+        let l_pin: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&pinned2)]);
+        if pinned_first {
+            admitted.staffed(&lim_pin, 0, (&l_pin, &[id], None), None, &clock, now);
+            admitted.staffed(&lim_wide, 0, (&l_wide, &[id], None), None, &clock, now);
+        } else {
+            admitted.staffed(&lim_wide, 0, (&l_wide, &[id], None), None, &clock, now);
+            admitted.staffed(&lim_pin, 0, (&l_pin, &[id], None), None, &clock, now);
+        }
+
+        let member_wide = admitted
+            .member_of(&lim_wide, 0, (id, 2))
+            .expect("wide admission must remain reachable at overlapped rank 2");
+        let member_pin = admitted
+            .member_of(&lim_pin, 0, (id, 2))
+            .expect("pinned admission must remain reachable at rank 2");
+        assert!(lim_wide.open() && lim_pin.open());
+
+        let part = Part {
+            tokens: 1,
+            uncached: 0,
+        };
+        let target = Target {
+            id,
+            dp_rank: 2,
+            ..Target::default()
+        };
+        let dispatch = |seed: u64| {
+            let lease = Lease {
+                issued_micros: clock.micros(now),
+                id: LeaseId(seed),
+                ..Lease::default()
+            };
+            tally.dispatched(&lease, &target, Side::Single, 0, || true);
+        };
+
+        // 1. Booked send under pinned admission must also credit wide admission live.
+        let key_pin = Key::Seed(11);
+        assert!(admitted.record(key_pin, &lim_pin, part, FIRST, &target));
+        dispatch(1);
+        assert!(admitted.sent_booked((0, key_pin), (FIRST, false), (id, 2), (part, None)));
+        assert_eq!(member_pin.load.sent.requests.load(Relaxed), 1);
+        assert_eq!(
+            member_wide.load.sent.requests.load(Relaxed),
+            1,
+            "pinned_first={pinned_first}: booked send on pinned must credit wide admission"
+        );
+
+        // 2. Booked send under wide admission must also credit pinned admission live.
+        let key_wide = Key::Seed(12);
+        assert!(admitted.record(key_wide, &lim_wide, part, FIRST, &target));
+        dispatch(2);
+        assert!(admitted.sent_booked((0, key_wide), (FIRST, false), (id, 2), (part, None)));
+        assert_eq!(member_wide.load.sent.requests.load(Relaxed), 2);
+        assert_eq!(
+            member_pin.load.sent.requests.load(Relaxed),
+            2,
+            "pinned_first={pinned_first}: booked send on wide must credit pinned admission"
+        );
+        assert!(lim_wide.open() && lim_pin.open());
+
+        // 3. Unbooked third send hits ceiling 3 on both admissions before any sweep.
+        dispatch(3);
+        admitted.sent(id, 2, part);
+        assert_eq!(member_pin.load.sent.requests.load(Relaxed), 3);
+        assert_eq!(member_wide.load.sent.requests.load(Relaxed), 3);
+        assert!(
+            !lim_wide.open() && !lim_pin.open(),
+            "pinned_first={pinned_first}: both admissions must close at ceiling before sweep"
+        );
+
+        // After sweep, LoadLimitRule::part keeps both admissions at ceiling 3 without drift.
+        admitted.swept(&clock, now + Duration::from_secs(1));
+        assert!(
+            !lim_wide.open() && !lim_pin.open(),
+            "pinned_first={pinned_first}: both admissions must stay closed after sweep"
+        );
+
+        // Dropping pinned restores wide alone at rank 2.
+        drop(l_pin);
+        admitted.swept(&clock, now + Duration::from_secs(2));
+        assert!(admitted.member_of(&lim_pin, 0, (id, 2)).is_none());
+        let wide_only = admitted
+            .member_of(&lim_wide, 0, (id, 2))
+            .expect("wide must keep rank 2 after pinned leaves");
+        admitted.sent(id, 2, part);
+        assert_eq!(wide_only.load.sent.requests.load(Relaxed), 1);
+        drop(l_wide);
+    }
+
+    // Same admission holding both wide and pinned preserves pinned lookup precedence.
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "same",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::SentRequests, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("same");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let url = "http://same-adm-overlap:8000";
+    let wide = ranked(url, None, Some(4));
+    let pinned2 = ranked(url, Some(2), None);
+    let id = worker_id(&*wide);
+    let l_wide: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wide)]);
+    let l_pin: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&pinned2)]);
+    admitted.staffed(&lim, 0, (&l_wide, &[id], None), None, &clock, now);
+    admitted.staffed(&lim, 0, (&l_pin, &[id], None), None, &clock, now);
+    assert_eq!(
+        admitted.member_of(&lim, 0, (id, 2)).expect("pinned").worker,
+        (id, 2, 1)
+    );
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(
+        admitted
+            .member_of(&lim, 0, (id, 2))
+            .expect("pinned after sweep")
+            .worker,
+        (id, 2, 1)
+    );
+
+    // Shrinking wide on rebind drops uncovered ranks while keeping pinned at rank 2.
+    let narrow = ranked(url, None, Some(2));
+    let l_narrow: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&narrow)]);
+    admitted.staffed(&lim, 0, (&l_narrow, &[id], None), None, &clock, now);
+    assert!(admitted.member_of(&lim, 0, (id, 3)).is_none());
+    assert_eq!(
+        admitted
+            .member_of(&lim, 0, (id, 2))
+            .expect("pinned survives wide shrink")
+            .worker,
+        (id, 2, 1)
+    );
+    drop((l_wide, l_narrow));
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert!(admitted.member_of(&lim, 0, (id, 0)).is_none());
+    assert_eq!(
+        admitted
+            .member_of(&lim, 0, (id, 2))
+            .expect("pinned survives wide departure")
+            .worker,
+        (id, 2, 1)
+    );
+    drop(l_pin);
+}
+
+#[test]
+fn senders_updates_incrementally_on_join_and_skips_unchanged_sweep() {
+    let mut admitted = Admitted::new(2);
+    for (idx, name) in [(0, "adm-a"), (1, "adm-b")] {
+        admitted.admit(
+            name,
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [idx],
+        );
+    }
+    let lim_a = admitted.load_limits(0, MODEL).expect("adm-a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("adm-b");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let fleet: Arc<[Arc<dyn Worker>]> = (0..256)
+        .map(|i| ready_worker(&format!("http://inc-fleet-{i}:8000"), MODEL))
+        .collect();
+    let fleet_ids: Vec<_> = fleet.iter().map(|w| worker_id(&**w)).collect();
+    admitted.staffed(&lim_a, 0, (&fleet, &*fleet_ids, None), None, &clock, now);
+
+    let before_sweep = admitted.senders.load_full();
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    let after_sweep = admitted.senders.load_full();
+    assert!(
+        Arc::ptr_eq(&before_sweep, &after_sweep),
+        "unchanged sweep must reuse published senders without rebuilding"
+    );
+
+    let extra: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://inc-extra:8000", "model-b")]);
+    let extra_id = worker_id(&*extra[0]);
+    admitted.staffed(&lim_b, 0, (&extra, &[extra_id], None), None, &clock, now);
+    let after_join = admitted.senders.load_full();
+    let shared = super::table::tests::shared_root_slots(&before_sweep, &after_join, Arc::ptr_eq);
+    assert_eq!(
+        shared, 63,
+        "single-worker join must share 63 of 64 root slots with prior senders snapshot"
+    );
+    assert!(admitted.member_of(&lim_b, 0, (extra_id, 0)).is_some());
+    assert!(admitted.member_of(&lim_a, 0, (fleet_ids[0], 0)).is_some());
+
+    drop(extra);
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    let after_leave = admitted.senders.load_full();
+    let shared_leave =
+        super::table::tests::shared_root_slots(&after_join, &after_leave, Arc::ptr_eq);
+    assert_eq!(
+        shared_leave, 63,
+        "single-worker departure must share 63 of 64 root slots with prior senders snapshot"
+    );
+    assert!(admitted.member_of(&lim_b, 0, (extra_id, 0)).is_none());
+    drop(fleet);
 }

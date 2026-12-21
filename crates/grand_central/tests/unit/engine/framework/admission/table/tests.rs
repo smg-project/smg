@@ -15,6 +15,26 @@ impl Hash for Collide {
     }
 }
 
+pub(in super::super) fn shared_root_slots<K: Eq, V>(
+    a: &PersistentMap<K, V>,
+    b: &PersistentMap<K, V>,
+    same: impl Fn(&V, &V) -> bool,
+) -> usize {
+    let (Some(ra), Some(rb)) = (a.0.as_deref(), b.0.as_deref()) else {
+        return 0;
+    };
+    ra.iter()
+        .zip(rb)
+        .filter(|(a, b)| match (a, b) {
+            (Slot::Branch(a), Slot::Branch(b)) => Arc::ptr_eq(a, b),
+            (Slot::Bucket(a), Slot::Bucket(b)) => Arc::ptr_eq(a, b),
+            (Slot::One(ka, va), Slot::One(kb, vb)) => ka == kb && same(va, vb),
+            (Slot::Empty, Slot::Empty) => true,
+            _ => false,
+        })
+        .count()
+}
+
 fn count<K: Copy + Eq + Hash, V: Clone>(map: &PersistentMap<K, V>) -> usize {
     let mut n = 0;
     map.for_each(&mut |_, _| n += 1);
@@ -40,21 +60,7 @@ fn shared_snapshots_preserve_old_values_and_share_untouched_root_slots() {
     assert_eq!(snap.get(&WorkerId(42)), Some(&42));
     assert_eq!(map.get(&WorkerId(42)), Some(&9_999));
 
-    let shared = snap
-        .0
-        .as_deref()
-        .expect("snap root")
-        .iter()
-        .zip(map.0.as_deref().expect("map root"))
-        .filter(|(a, b)| match (a, b) {
-            (Slot::Branch(a), Slot::Branch(b)) => Arc::ptr_eq(a, b),
-            (Slot::Bucket(a), Slot::Bucket(b)) => Arc::ptr_eq(a, b),
-            (Slot::One(ka, va), Slot::One(kb, vb)) => ka == kb && va == vb,
-            (Slot::Empty, Slot::Empty) => true,
-            _ => false,
-        })
-        .count();
-    assert_eq!(shared, ARITY - 1);
+    assert_eq!(shared_root_slots(&snap, &map, PartialEq::eq), ARITY - 1);
 
     map.remove(&WorkerId(0));
     map.remove(&WorkerId(99_999));
