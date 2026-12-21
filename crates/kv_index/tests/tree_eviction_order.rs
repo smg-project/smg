@@ -7,7 +7,11 @@ use std::{
     thread,
 };
 
-use kv_index::{hash_token_path, MatchResult, RadixTree, TenantId, TokenTree, Tree};
+use kv_index::{
+    hash_node_path, hash_token_path,
+    snapshot::{SnapshotNode, TreeSnapshot},
+    MatchResult, RadixTree, TenantId, TokenTree, Tree,
+};
 
 // Both trees draw LRU epochs from process-wide atomic counters; serializing each
 // tree family's tests keeps consecutive epoch steps predictable without sleeps.
@@ -1044,4 +1048,364 @@ fn token_tree_concurrent_repeating_page_splits_keep_entry_by_hash_reachable() {
             "post-split lookup missed live entry for hash {hash}"
         );
     }
+}
+
+fn assert_match_result<R: MatchResult>(
+    result: &R,
+    expected_tenant: &str,
+    expected_matched: usize,
+    expected_input: usize,
+) {
+    assert_eq!(result.tenant().as_ref(), expected_tenant);
+    assert_eq!(result.matched_count(), expected_matched);
+    assert_eq!(result.input_count(), expected_input);
+    let expected_ratio = if expected_input == 0 {
+        0.0
+    } else {
+        expected_matched as f64 / expected_input as f64
+    };
+    assert!(
+        (result.hit_ratio() - expected_ratio).abs() < f64::EPSILON,
+        "hit_ratio {} != expected {expected_ratio}",
+        result.hit_ratio(),
+    );
+}
+
+fn snap_node(edge: &str, tenants: &[(&str, u64)], child_count: u32) -> SnapshotNode {
+    SnapshotNode {
+        edge: edge.to_string(),
+        tenants: tenants.iter().map(|&(t, ts)| (t.to_string(), ts)).collect(),
+        child_count,
+    }
+}
+
+#[test]
+fn string_tree_match_result_reports_tenant_counts_and_hit_ratio_across_match_kinds() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+
+    let empty_input = <Tree as RadixTree>::prefix_match_with_counts(&tree, "");
+    assert_match_result(&empty_input, "empty", 0, 0);
+    assert!(empty_input.matched_tenants.is_empty());
+
+    let empty_tree_miss = <Tree as RadixTree>::prefix_match_with_counts(&tree, "miss");
+    assert_match_result(&empty_tree_miss, "empty", 0, 4);
+    assert!(empty_tree_miss.matched_tenants.is_empty());
+
+    tree.insert_text("hello", "w1");
+
+    let populated_empty = <Tree as RadixTree>::prefix_match_with_counts(&tree, "");
+    assert_match_result(&populated_empty, "w1", 0, 0);
+    assert!(populated_empty.matched_tenants.is_empty());
+
+    let populated_miss = <Tree as RadixTree>::prefix_match_with_counts(&tree, "xyz");
+    assert_match_result(&populated_miss, "w1", 0, 3);
+    assert!(populated_miss.matched_tenants.is_empty());
+
+    let partial = <Tree as RadixTree>::prefix_match_with_counts(&tree, "hello world");
+    assert_match_result(&partial, "w1", 5, 11);
+    assert_eq!(partial.matched_tenants.len(), 1);
+    assert_eq!(partial.matched_tenants[0].as_ref(), "w1");
+
+    let partial_edge = <Tree as RadixTree>::prefix_match_with_counts(&tree, "help me");
+    assert_match_result(&partial_edge, "w1", 3, 7);
+
+    let short_prefix = <Tree as RadixTree>::prefix_match_with_counts(&tree, "hel");
+    assert_match_result(&short_prefix, "w1", 3, 3);
+
+    let full = <Tree as RadixTree>::prefix_match_with_counts(&tree, "hello");
+    assert_match_result(&full, "w1", 5, 5);
+    assert_eq!(full.matched_tenants.len(), 1);
+    assert_eq!(full.matched_tenants[0].as_ref(), "w1");
+
+    tree.insert_text("café ", "w2");
+
+    let utf8_partial = <Tree as RadixTree>::prefix_match_with_counts(&tree, "café résumé");
+    assert_match_result(&utf8_partial, "w2", 5, 11);
+
+    let utf8_full = <Tree as RadixTree>::prefix_match_with_counts(&tree, "café ");
+    assert_match_result(&utf8_full, "w2", 5, 5);
+}
+
+#[test]
+fn string_tree_prefix_match_tenant_returns_exact_partial_edge_prefix_for_ascii_and_utf8() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+    tree.insert_text("hello", "t1");
+    tree.insert_text("hello world", "t1");
+
+    assert_eq!(tree.prefix_match_tenant("hello wo", "t1"), "hello wo");
+    assert_eq!(tree.prefix_match_tenant("hello work", "t1"), "hello wor");
+    assert_eq!(
+        tree.prefix_match_tenant("hello world!", "t1"),
+        "hello world"
+    );
+    assert_eq!(tree.prefix_match_tenant("hel", "t1"), "hel");
+    assert_eq!(tree.prefix_match_tenant("help", "t1"), "hel");
+
+    tree.insert_text("αβγ", "t1");
+    tree.insert_text("αβγδεζ", "t1");
+    assert_eq!(tree.prefix_match_tenant("αβ!", "t1"), "αβ");
+    assert_eq!(tree.prefix_match_tenant("αβζ", "t1"), "αβ");
+    assert_eq!(tree.prefix_match_tenant("αβγδε!", "t1"), "αβγδε");
+    assert_eq!(tree.prefix_match_tenant("αβγδεη", "t1"), "αβγδε");
+
+    tree.insert_text("🦀🚀", "t1");
+    tree.insert_text("🦀🚀✨🔥", "t1");
+    assert_eq!(tree.prefix_match_tenant("🦀?", "t1"), "🦀");
+    assert_eq!(tree.prefix_match_tenant("🦀🔥", "t1"), "🦀");
+    assert_eq!(tree.prefix_match_tenant("🦀🚀✨!", "t1"), "🦀🚀✨");
+    assert_eq!(tree.prefix_match_tenant("🦀🚀✨💧", "t1"), "🦀🚀✨");
+
+    tree.insert_text("hello world", "t2");
+    tree.insert_text("hello universe", "t2");
+    assert_eq!(tree.prefix_match_tenant("hello uni", "t2"), "hello uni");
+    assert_eq!(tree.prefix_match_tenant("hello uni", "t1"), "hello ");
+}
+
+#[test]
+fn string_tree_evict_by_tenant_retains_entries_within_partial_budget() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+    tree.insert_text("aaaa", "t1");
+    tree.insert_text("bbbb", "t1");
+    tree.insert_text("cccc", "t1");
+
+    let t1: TenantId = Arc::from("t1");
+    let full = tree.tenant_char_size(&t1);
+    assert!(full > 0 && full.is_multiple_of(3));
+    let one = full / 3;
+
+    tree.evict_by_tenant(&t1, one);
+    assert_eq!(tree.tenant_char_size(&t1), one);
+    assert_eq!(tree.total_char_size(), one);
+    assert_eq!(
+        tree.get_used_size_per_tenant().get("t1").copied(),
+        Some(one)
+    );
+    assert_eq!(tree.prefix_match_tenant("aaaa", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("bbbb", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("cccc", "t1"), "cccc");
+
+    <Tree as RadixTree>::evict(&tree, &t1, one);
+    assert_eq!(tree.tenant_char_size(&t1), one);
+    assert_eq!(tree.prefix_match_tenant("cccc", "t1"), "cccc");
+
+    let two_tenant_tree = Tree::new();
+    two_tenant_tree.insert_text("zzzz", "t1");
+    two_tenant_tree.insert_text("cccc", "t2");
+    two_tenant_tree.insert_text("dddd", "t2");
+    two_tenant_tree.insert_text("eeee", "t2");
+
+    let t2: TenantId = Arc::from("t2");
+    let total = two_tenant_tree.tenant_char_size(&t2);
+    assert!(total > 0 && total.is_multiple_of(3));
+    let unit = total / 3;
+    assert_eq!(two_tenant_tree.tenant_size(&t1), unit);
+
+    <Tree as RadixTree>::evict(&two_tenant_tree, &t2, 2 * unit);
+    assert_eq!(two_tenant_tree.tenant_size(&t1), unit);
+    assert_eq!(two_tenant_tree.tenant_char_size(&t2), 2 * unit);
+    assert_eq!(two_tenant_tree.total_char_size(), 3 * unit);
+    assert_eq!(
+        two_tenant_tree
+            .get_used_size_per_tenant()
+            .get("t1")
+            .copied(),
+        Some(unit),
+    );
+    assert_eq!(
+        two_tenant_tree
+            .get_used_size_per_tenant()
+            .get("t2")
+            .copied(),
+        Some(2 * unit),
+    );
+    assert_eq!(two_tenant_tree.prefix_match_tenant("zzzz", "t1"), "zzzz");
+    assert_eq!(two_tenant_tree.prefix_match_tenant("cccc", "t2"), "");
+    assert_eq!(two_tenant_tree.prefix_match_tenant("dddd", "t2"), "dddd");
+    assert_eq!(two_tenant_tree.prefix_match_tenant("eeee", "t2"), "eeee");
+}
+
+#[test]
+fn string_tree_concurrent_same_hash_inserts_preserve_all_hash_entries() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    const THREADS: usize = 4;
+    const COUNT: usize = if cfg!(miri) { 8 } else { 1_000 };
+    let tree = Tree::new();
+    let entries: Vec<(String, u64)> = (0..COUNT)
+        .map(|i| {
+            let lead = char::from_u32(0x0100 + i as u32)
+                .expect("offset range stays within valid Unicode scalars");
+            let prompt = format!("{lead}{i}");
+            let hash = hash_node_path(&prompt);
+            (prompt, hash)
+        })
+        .collect();
+
+    // Pre-insert unnamed leaves so worker threads race to assign the initial path hash.
+    for (prompt, _) in &entries {
+        tree.insert_text(prompt, "w1");
+    }
+
+    let gate = Rendezvous::new(THREADS);
+    thread::scope(|scope| {
+        let _scope_abort = gate.abort_guard();
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let tree = &tree;
+                let entries = &entries;
+                let gate = &gate;
+                scope.spawn(move || {
+                    let _abort = gate.abort_guard();
+                    for (round, (prompt, hash)) in entries.iter().enumerate() {
+                        if !gate.wait(round) {
+                            break;
+                        }
+                        tree.insert_text_with_hash(prompt, "w1", *hash);
+                    }
+                })
+            })
+            .collect();
+        join_all(handles);
+    });
+
+    assert_eq!(tree.hashed_paths(), COUNT);
+    for (prompt, hash) in &entries {
+        let (path, tenants) = tree
+            .entry_by_hash(*hash)
+            .expect("hash entry must survive concurrent same-hash inserts");
+        assert_eq!(path, *prompt);
+        assert_eq!(tenants.len(), 1);
+        assert_eq!(tenants[0].0.as_ref(), "w1");
+    }
+
+    let (first_prompt, old_hash) = &entries[0];
+    let replacement_hash = old_hash ^ 1;
+    let replacement_hash = if replacement_hash == 0 {
+        2
+    } else {
+        replacement_hash
+    };
+    tree.insert_text_with_hash(first_prompt, "w1", replacement_hash);
+    assert!(tree.entry_by_hash(*old_hash).is_none());
+    let (path, _) = tree
+        .entry_by_hash(replacement_hash)
+        .expect("replacement hash must be registered");
+    assert_eq!(path, *first_prompt);
+    assert_eq!(tree.hashed_paths(), COUNT);
+}
+
+#[test]
+fn string_tree_from_snapshot_skips_empty_edge_leaf_and_keeps_following_siblings() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let snapshot = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("w1", 1), ("w2", 1)], 3),
+            snap_node("", &[("ghost", 1)], 0),
+            snap_node("hello", &[("w1", 10)], 0),
+            snap_node("world", &[("w2", 20)], 0),
+        ],
+    };
+    let clean_snapshot = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("w1", 1), ("w2", 1)], 2),
+            snap_node("hello", &[("w1", 10)], 0),
+            snap_node("world", &[("w2", 20)], 0),
+        ],
+    };
+
+    let restored = Tree::from_snapshot(&snapshot);
+    let clean = Tree::from_snapshot(&clean_snapshot);
+
+    let hello = restored.match_prefix_with_counts("hello");
+    assert_match_result(&hello, "w1", 5, 5);
+    let world = restored.match_prefix_with_counts("world");
+    assert_match_result(&world, "w2", 5, 5);
+    assert_eq!(restored.prefix_match_tenant("hello", "w1"), "hello");
+    assert_eq!(restored.prefix_match_tenant("world", "w2"), "world");
+
+    let ghost: TenantId = Arc::from("ghost");
+    let w1: TenantId = Arc::from("w1");
+    let w2: TenantId = Arc::from("w2");
+    assert_eq!(restored.tenant_char_size(&ghost), 0);
+    assert!(!restored.get_tenant_char_count().contains_key("ghost"));
+    assert!(!restored.get_used_size_per_tenant().contains_key("ghost"));
+    assert_eq!(restored.tenant_char_size(&w1), clean.tenant_char_size(&w1));
+    assert_eq!(restored.tenant_char_size(&w2), clean.tenant_char_size(&w2));
+    assert_eq!(restored.total_char_size(), clean.total_char_size());
+    assert_eq!(
+        restored.get_tenant_char_count(),
+        restored.get_used_size_per_tenant(),
+    );
+}
+
+#[test]
+fn string_tree_from_snapshot_skips_empty_edge_subtree_and_its_descendants() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let snapshot = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("w1", 1), ("w2", 1)], 3),
+            snap_node("pre-", &[("w1", 2)], 2),
+            snap_node("", &[("ghost", 3)], 1),
+            snap_node("dropped", &[("ghost", 4)], 0),
+            snap_node("kept", &[("w1", 5)], 0),
+            snap_node("", &[("ghost", 6)], 2),
+            snap_node("skip-a", &[("ghost", 7)], 1),
+            snap_node("deep", &[("ghost", 8)], 0),
+            snap_node("skip-b", &[("ghost", 9)], 0),
+            snap_node("after", &[("w2", 10)], 0),
+        ],
+    };
+    let clean_snapshot = TreeSnapshot {
+        nodes: vec![
+            snap_node("", &[("w1", 1), ("w2", 1)], 2),
+            snap_node("pre-", &[("w1", 2)], 1),
+            snap_node("kept", &[("w1", 5)], 0),
+            snap_node("after", &[("w2", 10)], 0),
+        ],
+    };
+
+    let restored = Tree::from_snapshot(&snapshot);
+    let clean = Tree::from_snapshot(&clean_snapshot);
+
+    let kept = restored.match_prefix_with_counts("pre-kept");
+    assert_match_result(&kept, "w1", 8, 8);
+    let after = restored.match_prefix_with_counts("after");
+    assert_match_result(&after, "w2", 5, 5);
+
+    let dropped_prefix = restored.match_prefix_with_counts("pre-dropped");
+    assert_match_result(&dropped_prefix, "w1", 4, 11);
+    assert_eq!(
+        restored
+            .match_prefix_with_counts("skip-a")
+            .matched_char_count,
+        0
+    );
+    assert_eq!(
+        restored
+            .match_prefix_with_counts("skip-adeep")
+            .matched_char_count,
+        0,
+    );
+    assert_eq!(
+        restored
+            .match_prefix_with_counts("skip-b")
+            .matched_char_count,
+        0
+    );
+
+    let ghost: TenantId = Arc::from("ghost");
+    let w1: TenantId = Arc::from("w1");
+    let w2: TenantId = Arc::from("w2");
+    assert_eq!(restored.tenant_char_size(&ghost), 0);
+    assert!(!restored.get_tenant_char_count().contains_key("ghost"));
+    assert!(!restored.get_used_size_per_tenant().contains_key("ghost"));
+    assert_eq!(restored.tenant_char_size(&w1), clean.tenant_char_size(&w1));
+    assert_eq!(restored.tenant_char_size(&w2), clean.tenant_char_size(&w2));
+    assert_eq!(restored.total_char_size(), clean.total_char_size());
+    assert_eq!(
+        restored.get_tenant_char_count(),
+        restored.get_used_size_per_tenant(),
+    );
 }
