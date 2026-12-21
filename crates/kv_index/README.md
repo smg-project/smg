@@ -70,7 +70,9 @@ indexed.
 **Writers lock one run at a time.** A store walk descends through runs under their versions and
 locks a run only when it has to change it: a join, a promotion, a split, an in-place append of the
 worker's own leaf (one lock, no allocation) or a new child, which is claimed in the child table by
-compare-and-swap and published with a release store, so a new chain costs the root no lock. A
+compare-and-swap and published with a release store, so a new chain costs the root no lock. On a
+hot run (`src/chain_index/hot.rs`), whole-run joins and non-witness leaves skip `meta`, so `meta`
+alone does not freeze coverage: a version step followed by `drain_hot` does. A
 walk whose plan is invalidated by a concurrent split gives up and restarts from the parent block.
 A run is matched by the engine hash at the end of a window, with a bisection to the first
 differing position on a mismatch; the content hash at the landing is checked, and a store that
@@ -104,7 +106,8 @@ node removes every cache line the event lanes of different nodes would otherwise
 **Memory.** 16 bytes per distinct block on a chain (its content hash and its engine hash), shared
 by every worker that holds it, plus a run header, the coverage words and a child table per
 branching run, against a 12-byte compact (16-byte wide) lane-map slot each lane keeps per held
-block for removals. The
+block for removals. A lazily allocated hot-run pool adds ~8.6 KiB per promoted slot (up to ~550 KiB
+per index at the 64-slot cap, counted in `stats().slab_bytes`). The
 index holds exactly what the engines report and shrinks with their removals; nothing in it ages or
 is pruned.
 

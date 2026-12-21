@@ -17,15 +17,14 @@
 //!   there for that worker only: holes are exact.
 //! - A **lookup** walks from the root comparing the request's hashes against each run (one
 //!   compare loop per run) and ANDing the alive set with the run's coverage; a worker that drops
-//!   out scores the position where it dropped. Readers take no locks, allocate nothing but the
-//!   result map and write at most a relaxed mode hint on a hot run: runs, hash arrays and child
-//!   tables live in an arena addressed by integer ids, and a run's window `(hash array, base,
-//!   length, children)` is read under a seqlock version checked again after the hashes, coverage
-//!   and child entry are read, so a split, growth, unlink or reuse of the run is atomic.
-//! - **Writers** (the event lanes, one per engine worker) lock one run at a time, plus its
-//!   parent while unlinking an empty run. A decode extension of the worker's own leaf appends in
-//!   place. A split shares the hash array between prefix and suffix and leaves a forwarding
-//!   record, so map entries written before it still resolve and other lanes' maps stay untouched.
+//!   out scores the position where it dropped. Readers take no locks, allocate only the result
+//!   map, and write at most a relaxed hot-run mode hint: runs, arrays and child tables live in an
+//!   arena of integer ids, and each run window is seqlock-checked so changes are atomic.
+//! - **Writers** (one event lane per worker) lock one run at a time, plus its parent when
+//!   unlinking. A decode extension of the worker's own leaf appends in place; a split shares the
+//!   hash array and leaves a forwarding record so other lanes' maps stay untouched. On a hot run
+//!   (`hot.rs`), whole-run joins and non-witness leaves skip `meta`, so `meta` alone does not
+//!   freeze coverage: a version step plus `drain_hot` does.
 //! - **Memory is recycled**: headers, hash arrays (reference-counted across the runs a split
 //!   leaves sharing one) and child tables return to free lists; a run id carries a generation so
 //!   a stale child entry or forwarding record to a reused id is recognised. Children are an
@@ -797,6 +796,11 @@ impl ChainIndex {
         loop {
             writer.inflight.fetch_add(1, Ordering::SeqCst);
             let version = run.version.load(Ordering::SeqCst);
+            if version & 1 == 1 {
+                writer.inflight.fetch_sub(1, Ordering::SeqCst);
+                std::hint::spin_loop();
+                continue;
+            }
             if version != planned {
                 writer.inflight.fetch_sub(1, Ordering::SeqCst);
                 return Claim::Changed;
@@ -1416,7 +1420,11 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     };
                     set(self.slab.coverage(new_id), worker);
-                    match self.insert_child(run_id, new_id, at, head, version) {
+                    let mut claim = self.insert_child(run_id, new_id, at, head, version);
+                    if matches!(claim, Claim::Changed) {
+                        claim = self.claim_locked(run_id, expected, at, new_id, head);
+                    }
+                    match claim {
                         Claim::Inserted => {
                             pending.push(Placed {
                                 run: new_id,
@@ -1447,7 +1455,7 @@ impl ChainIndex {
                 }
                 Plan::Skip(matched, conflicts) | Plan::JoinHot(matched, conflicts) => {
                     if matches!(plan, Plan::JoinHot(..)) {
-                        if !self.try_hot_flip(worker, run_id, version, Flip::Join) {
+                        if !self.try_hot_flip(worker, run_id, version, matched as u32, Flip::Join) {
                             force_lock = true;
                             continue;
                         }
@@ -1902,9 +1910,8 @@ impl ChainIndex {
             return false;
         }
         let (run, writer) = self.slab.run_and_writer(run_id);
-        if hot_slot(run.version.load(Ordering::Relaxed)).is_some()
-            && self.try_leave_hot(worker, run_id, generation, offsets)
-        {
+        let v = run.version.load(Ordering::Relaxed);
+        if v & HOT_MASK != 0 && self.try_leave_hot(worker, run_id, generation, offsets) {
             return false;
         }
         let mut meta = writer.meta.lock();
