@@ -3624,6 +3624,7 @@ mod tests {
         )]);
         adjust_load(&wrapped, 4);
         let t1 = tick();
+        let _ = tick();
         adjust_load(&wrapped, 3);
         assert_eq!(
             publish_scored_baseline(&state, &wrapped, dp_report(Some(t1), &[(0, 1, Some(t1))])),
@@ -3642,6 +3643,7 @@ mod tests {
         feed.publish_with_workers(&[Arc::clone(&feed_wrapped)], &HashMap::new());
         adjust_load(&feed_wrapped, 2);
         let tf = tick();
+        let _ = tick();
         adjust_load(&feed_wrapped, 3);
         let loads = HashMap::from([(
             feed_wrapped.url().to_string(),
