@@ -1785,6 +1785,24 @@ impl Held {
                     }
                 }
             }
+            // A later rule's load panic leaves earlier finite sent.in_flight rules clear in `is`.
+            let live_panicked = load.live_worker.is_some() && load.load_panicked.load(SeqCst);
+            if live_panicked {
+                member.last_in_flight = i64::MAX;
+                if since.unobservable {
+                    since.last_unobservable_in_flight.store(i64::MAX, SeqCst);
+                }
+                for (at, ((rule, _), part)) in
+                    load_limits.readings(load).zip(&member.parts).enumerate()
+                {
+                    if rule.terms.in_flight != 0.0
+                        && part.is_some_and(|(_, cap, _)| cap.is_finite())
+                    {
+                        is |= entries.every_level() * over_bit(at, 0);
+                        freed_sized_room = false;
+                    }
+                }
+            }
             if !ready {
                 member.parts.fill(None);
             }
@@ -1796,6 +1814,25 @@ impl Held {
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
                 cleared |= since.rejudged();
+            } else if !live_panicked
+                && load.live_worker.is_some()
+                && load.load_panicked.load(SeqCst)
+            {
+                member.last_in_flight = i64::MAX;
+                if since.unobservable {
+                    since.last_unobservable_in_flight.store(i64::MAX, SeqCst);
+                }
+                cleared |= since.stabilize(false);
+                if load_limits
+                    .readings(load)
+                    .zip(&member.parts)
+                    .any(|((rule, _), part)| {
+                        rule.terms.in_flight != 0.0
+                            && part.is_some_and(|(_, cap, _)| cap.is_finite())
+                    })
+                {
+                    freed_sized_room = false;
+                }
             }
             if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
