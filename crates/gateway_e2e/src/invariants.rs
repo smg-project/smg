@@ -362,10 +362,11 @@ pub struct Series {
 impl Series {
     fn is(&self, sample: &Sample) -> bool {
         sample.name == self.gauge
-            && sample
-                .labels
-                .get(self.label)
-                .is_some_and(|value| value.trim_end_matches('/') == self.value)
+            && sample.labels.get(self.label).is_some_and(|value| {
+                let value = value.trim_end_matches('/');
+                value == self.value
+                    || (self.label == "worker" && crate::bed::strip_dp_rank(value) == self.value)
+            })
     }
 }
 

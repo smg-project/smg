@@ -115,6 +115,7 @@ fn the_runtime_detection_waits_on_the_connection_detection() {
     assert_eq!(step.delay, None);
     assert_eq!(step.retry_policy.as_ref().unwrap().max_attempts, 54);
     assert_eq!(step.timeout, Some(Duration::from_secs(10)));
+    assert!(matches!(step.on_failure, FailureAction::FailWorkflow));
 }
 
 /// The metadata read waits on the runtime detection, with three attempts of

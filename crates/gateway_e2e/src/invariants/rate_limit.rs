@@ -1460,14 +1460,12 @@ fn spec_restates_request_id(spec: &Value) -> bool {
         .any(|name| spec["sessions"][name]["issue_session_id"].as_bool() == Some(true))
 }
 
-fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+pub(crate) fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut found = None;
     let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
+    while let Some(arg) = iter.next().filter(|a| *a != "--") {
         if arg == flag {
-            if let Some(value) = iter.next() {
-                found = Some(value.as_str());
-            }
+            found = iter.next().map(String::as_str);
         } else if let Some(rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
             found = Some(rest);
         }

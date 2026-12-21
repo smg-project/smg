@@ -1182,8 +1182,8 @@ impl Serialize for CompletionResponse {
         s.serialize_field("created", &InlineU64::<2>(*created))?;
         s.serialize_field("model", &InlineStr::<3>(model.as_str()))?;
         s.serialize_field("choices", choices.as_slice())?;
-        if usage.is_some() {
-            s.serialize_field("usage", usage)?;
+        if let Some(usage) = usage {
+            s.serialize_field("usage", &InlineSome::<_, 5>(usage))?;
         } else {
             s.skip_field("usage")?;
         }
@@ -1252,8 +1252,8 @@ impl Serialize for CompletionStreamResponse {
         } else {
             s.skip_field("system_fingerprint")?;
         }
-        if usage.is_some() {
-            s.serialize_field("usage", usage)?;
+        if let Some(usage) = usage {
+            s.serialize_field("usage", &InlineSome::<_, 25>(usage))?;
         } else {
             s.skip_field("usage")?;
         }
