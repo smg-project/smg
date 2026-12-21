@@ -837,6 +837,8 @@ struct Feed {
     said: Arc<AtomicU64>,
     owed: Vec<(u64, u64)>,
     vouched: bool,
+    restoring_spec: Option<u64>,
+    spec_sent: Option<(u64, u64)>,
 }
 
 impl Feed {
@@ -899,6 +901,8 @@ impl Feed {
             ),
             owed: Vec::new(),
             vouched: held,
+            restoring_spec: None,
+            spec_sent: None,
         }
     }
 
@@ -1054,8 +1058,31 @@ impl Feed {
         self.said.fetch_max(landed, Ordering::Relaxed);
     }
 
+    fn take_spec_converged(&mut self, ack_seq: u64) -> bool {
+        if !self.vouched {
+            return false;
+        }
+        let seq = ack_seq.min(self.place.seq);
+        let Some((sent_seq, sent_generation)) = self.spec_sent else {
+            return false;
+        };
+        let converged = seq >= sent_seq
+            && sent_generation != 0
+            && self
+                .source
+                .documents
+                .as_ref()
+                .is_some_and(|documents| documents.generation() == sent_generation);
+        if converged {
+            self.spec_sent = None;
+        }
+        converged
+    }
+
     fn resync(&mut self, why: Why, now: Instant) -> Step {
         self.copying = None;
+        self.restoring_spec = None;
+        self.spec_sent = None;
         self.restore = Restore::Cut(why);
         self.beat = now;
         Step::Batch(proto::ReplicationBatch {
@@ -1125,8 +1152,18 @@ impl Feed {
         if let (Some(part), Some(documents)) = (first, &self.source.documents) {
             part.generation = documents.standing_sent().map(Box::new);
         }
+        if let Some(part) = batch.snapshot.as_ref().filter(|part| part.part == 0) {
+            self.restoring_spec = part
+                .generation
+                .as_ref()
+                .and_then(|event| event.document.as_ref())
+                .map(|document| document.generation);
+        }
         if let Some(at) = ends {
             self.restored_to(at, now);
+            if let Some(generation) = self.restoring_spec.take() {
+                self.spec_sent = Some((at.seq, generation));
+            }
         } else {
             self.restore = Restore::Parts(parts);
         }
@@ -1340,6 +1377,13 @@ impl Feed {
                 }
             }
         }
+        for (event, seq) in events.iter().zip(first.seq..) {
+            if let Some(Sent::Generation(told)) = &event.event {
+                if let Some(document) = &told.document {
+                    self.spec_sent = Some((seq, document.generation));
+                }
+            }
+        }
         self.place = last;
         self.beat = now;
         Step::Batch(proto::ReplicationBatch {
@@ -1444,7 +1488,12 @@ impl Stream for Batches {
         loop {
             match Pin::new(&mut this.inbound).poll_next(cx) {
                 Poll::Ready(Some(Ok(frame))) => match frame.frame {
-                    Some(Frame::Ack(ack)) => this.feed.ack(ack.seq),
+                    Some(Frame::Ack(ack)) => {
+                        this.feed.ack(ack.seq);
+                        if this.mismatch.is_some() && this.feed.take_spec_converged(ack.seq) {
+                            Mismatch::clear_on_convergence(&mut this.mismatch);
+                        }
+                    }
                     Some(Frame::Hello(_)) => {
                         return this.close(Status::failed_precondition(
                             "a second hello on one Replicate stream",
