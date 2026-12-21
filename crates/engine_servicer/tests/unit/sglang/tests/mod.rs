@@ -3881,6 +3881,56 @@ async fn kv_event_drops_render_on_metrics_scrape_by_reason() {
 }
 
 #[tokio::test]
+async fn install_kv_relay_wires_metrics_for_kv_event_drops() {
+    use zeromq::prelude::SocketSend;
+
+    use crate::{
+        kv_events::KvEventRelay,
+        testing::{bound_publisher, relay_takes_the_first_two_batches},
+    };
+
+    let (mut publisher, endpoint) = bound_publisher().await;
+    let h = metrics_harness(model_info()).await;
+    assert!(h.server.state.shared.kv_relay().is_none());
+
+    let installed =
+        KvEventRelay::for_publisher(&endpoint, None, "kv", 1).expect("replacement relay");
+    h.server.state.shared.install_kv_relay(installed);
+    let relay = h.server.state.shared.kv_relay().expect("installed relay");
+    relay_takes_the_first_two_batches(&mut publisher, &relay).await;
+
+    let pad: u64 = 750_437_259_385_834_976;
+    let payload = rmp_serde::to_vec_named(&serde_json::json!([3.0, [
+        {
+            "type": "BlockStored",
+            "block_hashes": [10],
+            "parent_block_hash": null,
+            "token_ids": [pad, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let mut frame = zeromq::ZmqMessage::from(b"kv".to_vec());
+    frame.push_back(2u64.to_be_bytes().to_vec().into());
+    frame.push_back(payload.into());
+    publisher.send(frame).await.expect("publish");
+    wait_until(|| relay.counts().relayed >= 3).await;
+
+    let body = scrape(&h.server);
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_kv_events_dropped_total",
+            "wire=\"sglang\",reason=\"wide_token\"",
+        ),
+        1.0
+    );
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
 async fn the_active_gauge_falls_when_the_stream_drops() {
     let mut h = metrics_harness(model_info()).await;
     let stream = h

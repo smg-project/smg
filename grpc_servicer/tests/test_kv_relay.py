@@ -918,6 +918,61 @@ def test_wide_token_debug_log_distinguishes_truncation_from_complete_drop(caplog
     assert any("not forwarded: wide_token" in msg for msg in messages), messages
 
 
+def test_wide_token_continuation_after_narrow_child_of_omitted_parent_drops():
+    pad = 750_437_259_385_834_976
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([10, 11], [1, 2, 3, 4, pad, 6, 7, 8]),
+                    _store([12], [9, 10, 11, 12], parent_block_hash=11),
+                    _store([13, 14], [13, 14, 15, 16, pad, 18, 19, 20], parent_block_hash=12),
+                    _store([15], [17, 18, 19, 20], parent_block_hash=12),
+                    _store([16, 17], [21, 22, 23, 24, pad, 26, 27, 28], parent_block_hash=15),
+                    _store([20], [29, 30, 31, 32]),
+                    _store([21], [33, 34, 35, 36], parent_block_hash=20),
+                    _store([22, 23], [37, 38, 39, 40, pad, 42, 43, 44], parent_block_hash=21),
+                ],
+                rank=0,
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [20], "medium": "GPU"},
+                    _store([21], [33, 34, 35, 36], parent_block_hash=20),
+                    _store([24, 25], [45, 46, 47, 48, pad, 50, 51, 52], parent_block_hash=21),
+                ],
+                rank=0,
+            ),
+        ]
+    )
+    forwarded_0 = [
+        (
+            e.stored.parent_block_hash if e.stored.HasField("parent_block_hash") else None,
+            [b.block_hash for b in e.stored.blocks],
+        )
+        for e in batches[0].events
+    ]
+    assert forwarded_0 == [
+        (None, [10]),
+        (11, [12]),
+        (12, [15]),
+        (None, [20]),
+        (20, [21]),
+        (21, [22]),
+    ]
+    forwarded_1 = [
+        (
+            e.WhichOneof("data"),
+            [b.block_hash for b in e.stored.blocks]
+            if e.WhichOneof("data") == "stored"
+            else list(e.removed.block_hashes),
+        )
+        for e in batches[1].events
+    ]
+    assert forwarded_1 == [("removed", [20]), ("stored", [21])]
+    assert counts.dropped == {"wide_token": 5}
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

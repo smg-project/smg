@@ -1492,3 +1492,95 @@ fn wide_token_debug_log_distinguishes_truncation_from_complete_drop() {
         "truncated={truncated:?} dropped={dropped:?}"
     );
 }
+
+#[test]
+fn provisional_window_only_copies_do_not_authorize_main_wide_continuations() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let wide_store = |hashes: &[i64], parent: Option<i64>, tokens: Value| {
+        with(store(hashes, parent, &[]), "token_ids", tokens)
+    };
+    let wide_window = |hashes: &[i64], parent: Option<i64>, tokens: Value| {
+        with(window(hashes, parent, &[]), "token_ids", tokens)
+    };
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![
+            window(&[7], None, &[1, 2, 3, 4]),
+            window(&[7], None, &[1, 2, 3, 4]),
+            wide_window(&[8, 9], Some(7), json!([5, 6, 7, 8, pad, 10, 11, 12])),
+        ]),
+        one(vec![wide_store(
+            &[10, 11],
+            Some(7),
+            json!([9, 10, 11, 12, pad, 14, 15, 16]),
+        )]),
+        one(vec![
+            store(&[12], Some(7), &[9, 10, 11, 12]),
+            wide_store(
+                &[13, 14],
+                Some(12),
+                json!([13, 14, 15, 16, pad, 18, 19, 20]),
+            ),
+        ]),
+        one(vec![
+            store(&[7], None, &[1, 2, 3, 4]),
+            wide_store(&[15, 16], Some(7), json!([5, 6, 7, 8, pad, 10, 11, 12])),
+        ]),
+        one(vec![
+            remove_in(&[7], 1),
+            wide_store(&[17, 18], Some(7), json!([17, 18, 19, 20, pad, 22, 23, 24])),
+        ]),
+        one(vec![
+            remove_in(&[7], 0),
+            wide_store(&[19, 20], Some(7), json!([21, 22, 23, 24, pad, 26, 27, 28])),
+        ]),
+    ]);
+    assert_eq!(batches[0].events.len(), 3);
+    assert_eq!(stored(&batches[0].events[2]).parent_block_hash, Some(7));
+    assert_eq!(stored(&batches[0].events[2]).blocks[0].block_hash, 8);
+    assert!(
+        batches[1].events.is_empty(),
+        "provisional window-only hash 7 must not authorize main wide store: {:?}",
+        batches[1].events
+    );
+    assert_eq!(batches[2].events.len(), 1);
+    assert_eq!(stored(&batches[2].events[0]).blocks[0].block_hash, 12);
+    assert_eq!(batches[3].events.len(), 2);
+    assert_eq!(stored(&batches[3].events[1]).blocks[0].block_hash, 15);
+    assert_eq!(batches[4].events.len(), 2);
+    assert_eq!(stored(&batches[4].events[1]).blocks[0].block_hash, 17);
+    assert_eq!(
+        batches[5].events.len(),
+        1,
+        "only the group-0 removal should forward once the sole main copy of 7 is evicted"
+    );
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 6);
+
+    let mut direct = Normalizer::new();
+    let direct_batch = batch_from(one(vec![
+        window(&[7], None, &[1, 2, 3, 4]),
+        wide_store(&[10, 11], Some(7), json!([5, 6, 7, 8, pad, 10, 11, 12])),
+    ]));
+    let mut events = direct_batch.events.into_iter();
+    assert!(direct.normalize(events.next().unwrap(), Some(0), 1).is_ok());
+    assert_eq!(
+        direct.normalize(events.next().unwrap(), Some(0), 2),
+        Err(DropReason::WideToken)
+    );
+
+    let groupless_wide = json!({
+        "type": "BlockStored",
+        "block_hashes": [10, 11],
+        "parent_block_hash": 7,
+        "token_ids": [5, 6, 7, 8, pad, 10, 11, 12],
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+    });
+    let (groupless_batches, groupless_norm) = normalize_all(vec![
+        one(vec![window(&[7], None, &[1, 2, 3, 4])]),
+        one(vec![groupless_wide]),
+    ]);
+    assert!(groupless_batches[1].events.is_empty());
+    assert_eq!(groupless_norm.counts().dropped(DropReason::WideToken), 1);
+}

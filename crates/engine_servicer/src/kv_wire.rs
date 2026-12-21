@@ -340,7 +340,7 @@ impl Loose {
                             _ => {
                                 wide_pairs = pairs
                                     .drain(..)
-                                    .map(|(x, y)| (u64::from(x), u64::from(y)))
+                                    .map(|(x, y)| (x.into(), y.into()))
                                     .chain([(*a, *b)])
                                     .collect();
                             }
@@ -656,7 +656,19 @@ pub enum DropReason {
 }
 
 impl DropReason {
-    pub(crate) const ALL: [Self; 9] = [
+    const COUNT: usize = match Self::UnknownType {
+        Self::UnknownType
+        | Self::UnsupportedOwnership
+        | Self::NonLocalLocality
+        | Self::UnknownMedium
+        | Self::UnalignedBlocks
+        | Self::SelfReferencingHashes
+        | Self::Placeholder
+        | Self::Malformed
+        | Self::WideToken => 9,
+    };
+
+    pub(crate) const ALL: [Self; Self::COUNT] = [
         Self::UnknownType,
         Self::UnsupportedOwnership,
         Self::NonLocalLocality,
@@ -752,21 +764,28 @@ struct TierState {
     digests: HashMap<i64, Digest32>,
 }
 
-const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
+const ROOTED_BIT: u8 = 0x80;
+const COPIES_MASK: u8 = 0x7f;
+const _: () = assert!(COPIES_CAP <= COPIES_MASK as u32);
 const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 
 #[derive(Default)]
 struct RankState {
     tiers: HashMap<i32, TierState>,
     groups: HashMap<u32, bool>,
-    /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
-    /// reach the record once the rank has a main group.
-    window_forwarded: HashSet<i64>,
+    window_provisional: bool,
 }
 
 impl RankState {
     fn main_seen(&self) -> bool {
         self.groups.values().any(|&main| main)
+    }
+
+    fn clear_window_provisional(&mut self) {
+        if self.window_provisional {
+            self.tiers.clear();
+            self.window_provisional = false;
+        }
     }
 }
 
@@ -958,15 +977,24 @@ impl Normalizer {
         let rank = batch.dp_rank.unwrap_or(-1);
         for event in &batch.events {
             if let WireEvent::BlockStored(stored) = event {
-                if let (Some(group), Some(kind)) = (
-                    stored.tail.group_idx,
-                    stored.tail.kv_cache_spec_kind.as_deref(),
-                ) {
-                    self.ranks
-                        .entry(rank)
-                        .or_default()
-                        .groups
-                        .insert(group, MAIN_ATTENTION_KINDS.contains(&kind));
+                let tail = &stored.tail;
+                let kind = tail.kv_cache_spec_kind.as_deref();
+                let main = kind.is_none_or(|k| MAIN_ATTENTION_KINDS.contains(&k));
+                if let (Some(group), Some(_)) = (tail.group_idx, kind) {
+                    let state = self.ranks.entry(rank).or_default();
+                    state.groups.insert(group, main);
+                    if main {
+                        state.clear_window_provisional();
+                    }
+                } else if tail.group_idx.is_none()
+                    && main
+                    && !is_residency_agent(tail.ownership.as_deref())
+                    && locality_of(tail.locality.as_deref()).is_ok()
+                    && tier_of(tail.medium.as_deref()).is_some()
+                {
+                    if let Some(state) = self.ranks.get_mut(&rank) {
+                        state.clear_window_provisional();
+                    }
                 }
             }
         }
@@ -991,7 +1019,6 @@ impl Normalizer {
         let rank = dp_rank.unwrap_or(-1);
         if let Some(state) = self.ranks.get_mut(&rank) {
             state.tiers.clear();
-            state.window_forwarded.clear();
         }
     }
 
@@ -1049,6 +1076,9 @@ impl Normalizer {
                     let main = MAIN_ATTENTION_KINDS.contains(&kind);
                     if learn_group {
                         state.groups.insert(group, main);
+                        if main {
+                            state.clear_window_provisional();
+                        }
                     }
                     main
                 }
@@ -1061,6 +1091,15 @@ impl Normalizer {
                 } else {
                     Lane::WindowOnly
                 };
+            }
+        } else if learn_group
+            && tail
+                .kv_cache_spec_kind
+                .as_deref()
+                .is_none_or(|kind| MAIN_ATTENTION_KINDS.contains(&kind))
+        {
+            if let Some(state) = self.ranks.get_mut(&rank) {
+                state.clear_window_provisional();
             }
         }
         Ok(Admitted {
@@ -1198,15 +1237,16 @@ impl Normalizer {
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
         }
+        let parent_rooted = stored.parent_block_hash.is_none_or(|p| {
+            self.ranks
+                .get(&rank)
+                .and_then(|s| s.tiers.get(&(tier as i32)))
+                .and_then(|b| b.copies.get(&p.0))
+                .is_some_and(|&e| e & ROOTED_BIT != 0)
+        });
         let (token_ids, bigram_words, wide_dropped) = stored.token_ids.take_tokens(start, width);
         if wide_dropped {
-            let parent_live = stored.parent_block_hash.is_none_or(|p| {
-                self.ranks
-                    .get(&rank)
-                    .and_then(|s| s.tiers.get(&(tier as i32)))
-                    .is_some_and(|b| b.copies.contains_key(&p.0))
-            });
-            if token_ids.is_empty() || !parent_live {
+            if token_ids.is_empty() || !parent_rooted {
                 return Err(self.drop(DropReason::WideToken, event_id));
             }
             self.record_drop(DropReason::WideToken, event_id, true);
@@ -1248,11 +1288,13 @@ impl Normalizer {
             }
         }
         let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
+        let rooted_bit = if parent_rooted { ROOTED_BIT } else { 0 };
         let mut all_seen = true;
         for hash in &stored.block_hashes {
             match blocks_state.copies.get_mut(&hash.0) {
-                Some(copies) => {
-                    *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
+                Some(entry) => {
+                    let count = (*entry & COPIES_MASK).saturating_add(1).min(COPIES_CAP_U8);
+                    *entry = count | rooted_bit;
                     if let Some(ns) = &stored_namespace {
                         blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
                     } else if !blocks_state.namespaces.is_empty() {
@@ -1261,7 +1303,7 @@ impl Normalizer {
                 }
                 None => {
                     all_seen = false;
-                    blocks_state.copies.insert(hash.0, 1);
+                    blocks_state.copies.insert(hash.0, 1 | rooted_bit);
                     if let Some(ns) = &stored_namespace {
                         blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
                     }
@@ -1297,11 +1339,7 @@ impl Normalizer {
 
         if window_only {
             self.counts.window_only_stores += 1;
-            self.ranks
-                .entry(rank)
-                .or_default()
-                .window_forwarded
-                .extend(stored.block_hashes.iter().map(|hash| hash.0));
+            self.ranks.entry(rank).or_default().window_provisional = true;
         }
 
         let cache_level = cache_level_of(tier);
@@ -1347,9 +1385,9 @@ impl Normalizer {
         let block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
         if let Some(state) = self.ranks.get_mut(&rank) {
             let drop_copy = |blocks_state: &mut TierState, hash: i64| {
-                if let Some(copies) = blocks_state.copies.get_mut(&hash) {
-                    *copies = copies.saturating_sub(1);
-                    if *copies == 0 {
+                if let Some(entry) = blocks_state.copies.get_mut(&hash) {
+                    let count = (*entry & COPIES_MASK).saturating_sub(1);
+                    if count == 0 {
                         blocks_state.copies.remove(&hash);
                         if !blocks_state.namespaces.is_empty() {
                             blocks_state.namespaces.remove(&hash);
@@ -1357,41 +1395,20 @@ impl Normalizer {
                         if !blocks_state.digests.is_empty() {
                             blocks_state.digests.remove(&hash);
                         }
+                    } else {
+                        *entry = (*entry & ROOTED_BIT) | count;
                     }
                 }
             };
             match lane {
-                Lane::Main => {
+                Lane::Main | Lane::WindowOnly => {
                     if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
                         for &hash in &block_hashes {
                             drop_copy(blocks_state, hash);
                         }
                     }
                 }
-                Lane::WindowOnly => {
-                    for &hash in &block_hashes {
-                        state.window_forwarded.remove(&hash);
-                    }
-                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
-                        for &hash in &block_hashes {
-                            drop_copy(blocks_state, hash);
-                        }
-                    }
-                }
-                Lane::Group => {
-                    let blocks_state = state.tiers.get_mut(&(tier as i32));
-                    if let Some(blocks_state) = blocks_state {
-                        for &hash in &block_hashes {
-                            if state.window_forwarded.remove(&hash) {
-                                drop_copy(blocks_state, hash);
-                            }
-                        }
-                    } else {
-                        for &hash in &block_hashes {
-                            state.window_forwarded.remove(&hash);
-                        }
-                    }
-                }
+                Lane::Group => {}
             }
         }
         if lane == Lane::Group {

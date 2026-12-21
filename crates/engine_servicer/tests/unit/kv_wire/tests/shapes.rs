@@ -1367,3 +1367,136 @@ fn wide_token_truncated_continuations_require_a_live_parent_in_index() {
         );
     }
 }
+
+#[test]
+fn wide_token_continuation_after_narrow_child_of_omitted_parent_drops() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let wide_ints =
+        |tokens: &[u64]| Value::Array(tokens.iter().copied().map(Value::from).collect());
+    for layout in [Layout::Map, Layout::Array] {
+        let h = Hash::Signed;
+        let encoded = [
+            batch(
+                1_700_000_000.0,
+                0,
+                vec![
+                    SglangStored {
+                        tokens: wide_ints(&[1, 2, 3, 4, pad, 6, 7, 8]),
+                        ..SglangStored::gpu(vec![h(10), h(11)], None, &[])
+                    }
+                    .wire(layout),
+                    SglangStored::gpu(vec![h(12)], Some(h(11)), &[9, 10, 11, 12]).wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[13, 14, 15, 16, pad, 18, 19, 20]),
+                        ..SglangStored::gpu(vec![h(13), h(14)], Some(h(12)), &[])
+                    }
+                    .wire(layout),
+                    SglangStored::gpu(vec![h(15)], Some(h(12)), &[17, 18, 19, 20]).wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[21, 22, 23, 24, pad, 26, 27, 28]),
+                        ..SglangStored::gpu(vec![h(16), h(17)], Some(h(15)), &[])
+                    }
+                    .wire(layout),
+                    SglangStored::gpu(vec![h(20)], None, &[29, 30, 31, 32]).wire(layout),
+                    SglangStored::gpu(vec![h(21)], Some(h(20)), &[33, 34, 35, 36]).wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[37, 38, 39, 40, pad, 42, 43, 44]),
+                        ..SglangStored::gpu(vec![h(22), h(23)], Some(h(21)), &[])
+                    }
+                    .wire(layout),
+                ],
+            ),
+            batch(
+                1_700_000_001.0,
+                0,
+                vec![
+                    sglang_removed(layout, &[h(20)], "GPU"),
+                    SglangStored::gpu(vec![h(21)], Some(h(20)), &[33, 34, 35, 36]).wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[45, 46, 47, 48, pad, 50, 51, 52]),
+                        ..SglangStored::gpu(vec![h(24), h(25)], Some(h(21)), &[])
+                    }
+                    .wire(layout),
+                ],
+            ),
+        ];
+        let mut normalizer = Normalizer::new();
+        let mut event_id = 0;
+        let batches: Vec<KvEventBatch> = encoded
+            .iter()
+            .enumerate()
+            .map(|(seq, bytes)| {
+                let decoded = rmp_serde::from_slice::<TrailingTolerant<WireBatch>>(bytes)
+                    .expect("decodes")
+                    .0;
+                normalizer.normalize_batch(decoded, seq as u64, &mut event_id)
+            })
+            .collect();
+        let indexer_first = index(&batches[..1]);
+        assert_eq!(
+            depth(
+                &indexer_first,
+                0,
+                &compute_request_content_hashes(
+                    &[29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+                    4
+                )
+            ),
+            3,
+            "{}: rooted chain 20 -> 21 -> wide 22 indexes to depth 3",
+            layout.name()
+        );
+        let indexer = index(&batches);
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[1, 2, 3, 4], 4)
+            ),
+            1,
+            "{}: leading prefix block 10 stays indexed",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[9, 10, 11, 12, 13, 14, 15, 16], 4)
+            ),
+            1,
+            "{}: wide child 13 must not extend re-rooted narrow block 12",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(
+                    &[9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 23, 24],
+                    4
+                )
+            ),
+            2,
+            "{}: wide child 16 must not extend multi-hop unrooted narrow chain",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[33, 34, 35, 36, 45, 46, 47, 48], 4)
+            ),
+            1,
+            "{}: wide child 24 must not extend duplicate 21 re-rooted after parent 20 eviction",
+            layout.name()
+        );
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(super::super::DropReason::WideToken),
+            5,
+            "{}: all five wide stores counted under wide_token",
+            layout.name()
+        );
+    }
+}

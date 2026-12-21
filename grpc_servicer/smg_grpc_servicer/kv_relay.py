@@ -482,7 +482,7 @@ class _RankState:
         # until its last copy is removed, so a child stored after one copy
         # went still finds its parent's namespace and digest.
         self.tiers: dict[
-            int, dict[int, tuple[tuple[str | None, str | None], bytes | None, int]]
+            int, dict[int, tuple[tuple[str | None, str | None], bytes | None, int, bool]]
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
@@ -604,15 +604,15 @@ class Normalizer:
                 return None
             seen.add(block_hash)
 
+        parent, state = event.parent_block_hash, self.ranks.get(rank)
+        rec = None if parent is None or state is None else state.tiers.get(tier, {}).get(parent)
+        parent_rooted = parent is None or (rec is not None and rec[3])
+
         words = event.bigram_words if event.bigram_words is not None else event.token_ids
         if max(words) >= 2**32:
             step = 2 if event.bigram_words is not None else 1
             keep = next(i // step for i, w in enumerate(words) if w >= 2**32) // width
-            parent, state = event.parent_block_hash, self.ranks.get(rank)
-            parent_live = parent is None or (
-                state is not None and parent in state.tiers.get(tier, ())
-            )
-            if keep == 0 or not parent_live:
+            if keep == 0 or not parent_rooted:
                 self._drop("wide_token", event_id)
                 return None
             self._drop("wide_token", event_id, truncated=True)
@@ -641,10 +641,11 @@ class Normalizer:
             record = blocks_state.get(block_hash)
             if record is None:
                 all_seen = False
-                blocks_state[block_hash] = (namespace, None, 1)
+                blocks_state[block_hash] = (namespace, None, 1, parent_rooted)
             else:
                 # A second physical copy: the digest stays, one more copy counted.
-                blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
+                copies = min(record[2] + 1, COPIES_CAP)
+                blocks_state[block_hash] = (namespace, record[1], copies, parent_rooted)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:
@@ -704,7 +705,7 @@ class Normalizer:
                     if record[2] <= 1:
                         del blocks_state[block_hash]
                     else:
-                        blocks_state[block_hash] = (record[0], record[1], record[2] - 1)
+                        blocks_state[block_hash] = (record[0], record[1], record[2] - 1, record[3])
         removed = common_pb2.KvBlocksRemoved(
             block_hashes=event.block_hashes, tier=tier, locality=locality
         )
@@ -767,7 +768,7 @@ class Normalizer:
                 self.counts.hash_mismatch += 1
             record = blocks_state.get(block_hash)
             if record is not None:
-                blocks_state[block_hash] = (record[0], digest, record[2])
+                blocks_state[block_hash] = (record[0], digest, record[2], record[3])
             prior = digest
 
 
