@@ -3518,7 +3518,7 @@ fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
         &t0,
     );
     let (added, _) = TokenTree::insert_from(
-        Arc::clone(&tree.root),
+        ExtendGuard::unlocked(Arc::clone(&tree.root)),
         &leaf2,
         t0.clone(),
         next_timestamp(),
@@ -3549,7 +3549,7 @@ fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
     tree.drop_count_at_zero(&tenant("t0"));
     assert!(!tree.tenant_token_count.contains_key(&t0));
     let (added, _) = TokenTree::insert_from(
-        Arc::clone(&tree.root),
+        ExtendGuard::unlocked(Arc::clone(&tree.root)),
         &leaf2,
         t0.clone(),
         next_timestamp(),
@@ -3705,7 +3705,7 @@ fn remove_tenant_all_clears_root_row_restored_by_delayed_credit() {
 
     let t0 = intern_tenant("t0");
     let (added, _) = TokenTree::insert_from(
-        Arc::clone(&tree.root),
+        ExtendGuard::unlocked(Arc::clone(&tree.root)),
         &leaf2,
         t0.clone(),
         next_timestamp(),
@@ -3789,7 +3789,7 @@ fn evict_by_size_does_not_exit_early_on_in_flight_credit_under_size_guard() {
     tree.insert_tokens(&q3, &t2_name);
 
     let (added, _) = TokenTree::insert_from(
-        Arc::clone(&tree.root),
+        ExtendGuard::unlocked(Arc::clone(&tree.root)),
         &x,
         t1.clone(),
         next_timestamp(),
@@ -4459,4 +4459,422 @@ fn evict_by_size_pins_witness_parents_against_address_reuse() {
         PAGE_SIZE,
         "recycled parent address must not suppress live leaf C:t"
     );
+}
+
+fn assert_prefix_ownership(tree: &TokenTree) {
+    let mut stack = vec![Arc::clone(&tree.root)];
+    while let Some(node) = stack.pop() {
+        let is_root = Arc::ptr_eq(&node, &tree.root);
+        let mut any_live_child = false;
+        for child_entry in &node.children {
+            let child = Arc::clone(child_entry.value());
+            if !child.tenant_last_access_time.is_empty() {
+                any_live_child = true;
+            }
+            if !is_root {
+                for tenant_entry in &child.tenant_last_access_time {
+                    let key = tenant_entry.key();
+                    assert!(
+                        node.tenant_last_access_time.contains_key(key),
+                        "prefix node lost tenant {key} above live child"
+                    );
+                }
+            }
+            stack.push(child);
+        }
+        if !is_root && any_live_child {
+            assert!(
+                !node.tenant_last_access_time.is_empty(),
+                "ownerless internal prefix node left above live child"
+            );
+        }
+    }
+
+    let counts = tree.get_tenant_token_counts();
+    let sum: usize = counts.values().sum();
+    assert_eq!(
+        tree.total_token_size(),
+        sum,
+        "total_token_size != sum of per-tenant counts"
+    );
+    for (path, owners) in tree.iter_entries() {
+        if path.is_empty() || owners.is_empty() {
+            continue;
+        }
+        let matched = tree.match_prefix_with_counts(&path);
+        assert_eq!(
+            matched.matched_token_count,
+            path.len(),
+            "live path of {} tokens matched only {}",
+            path.len(),
+            matched.matched_token_count
+        );
+    }
+}
+
+fn assert_prefix_ownership_and_counts(tree: &TokenTree, tenants: &[&str]) {
+    assert_prefix_ownership(tree);
+    let counts = tree.get_tenant_token_counts();
+    for &name in tenants {
+        let expected = reachable_tokens(tree, name);
+        let counted = tree.tenant_token_size(&tenant(name));
+        assert_eq!(
+            counted, expected,
+            "tenant {name}: counted {counted} != reachable {expected}"
+        );
+    }
+    for (name, &counted) in &counts {
+        let expected = reachable_tokens(tree, name);
+        assert_eq!(
+            counted, expected,
+            "tenant {name}: counted {counted} != reachable {expected}"
+        );
+    }
+}
+
+#[test]
+fn evict_by_size_concurrent_extension_keeps_prefix_owned() {
+    for shared_prefix in [false, true] {
+        let tree = TokenTree::new();
+        let base = if shared_prefix { 341_000 } else { 340_000 };
+        let sentinel = make_tokens(base, 1);
+        let p = make_tokens(base + 100, 1);
+        let x = make_tokens(base + 200, 1);
+        let mut px = p.clone();
+        px.extend(&x);
+        let keeper = make_tokens(base + 300, 1);
+        let keeper2 = make_tokens(base + 400, 1);
+
+        tree.insert_tokens(&sentinel, "t0");
+        tree.insert_tokens(&p, "t1");
+        let (_, p_node) = root_child_for(&tree, &p);
+        let x_key = page_key_of(&x, PAGE_SIZE);
+        let in_select = AtomicBool::new(false);
+        let release_insert = AtomicBool::new(false);
+        let budget = if shared_prefix {
+            3 * PAGE_SIZE
+        } else {
+            2 * PAGE_SIZE
+        };
+
+        thread::scope(|scope| {
+            let inserter = scope.spawn(|| {
+                tree.match_and_insert_with(&px, |_| {
+                    in_select.store(true, Ordering::Release);
+                    while !release_insert.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    Some("t1")
+                });
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !in_select.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert!(
+                in_select.load(Ordering::Acquire),
+                "inserter never reached select"
+            );
+
+            if shared_prefix {
+                tree.insert_tokens(&p, "t2");
+            }
+            tree.insert_tokens(&keeper, "t3");
+            tree.insert_tokens(&keeper2, "t3");
+
+            let p_tokens_guard = p_node.tokens.write();
+            let evictor = scope.spawn(|| tree.evict_tenant_by_size(budget));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while p_node.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING == 0
+                && Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+            assert_ne!(
+                p_node.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING,
+                0,
+                "evictor never entered leaf eviction on P"
+            );
+
+            release_insert.store(true, Ordering::Release);
+            let waited = Instant::now() + Duration::from_millis(50);
+            while !p_node.children.contains_key(&x_key) && Instant::now() < waited {
+                thread::yield_now();
+            }
+
+            drop(p_tokens_guard);
+            evictor.join().unwrap();
+            inserter.join().unwrap();
+        });
+
+        assert_prefix_ownership_and_counts(&tree, &["t0", "t1", "t2", "t3"]);
+        let matched = tree.match_prefix_with_counts(&px);
+        assert_eq!(
+            matched.matched_token_count,
+            2 * PAGE_SIZE,
+            "shared_prefix={shared_prefix}: extended suffix must remain fully matchable"
+        );
+        if shared_prefix {
+            tree.evict_tenant(&tenant("t2"), 0);
+            assert_prefix_ownership_and_counts(&tree, &["t0", "t1", "t2", "t3"]);
+            assert_eq!(
+                tree.match_prefix_with_counts(&px).matched_token_count,
+                2 * PAGE_SIZE
+            );
+        }
+    }
+}
+
+#[test]
+fn evict_tenant_concurrent_leaf_extension_keeps_prefix_owned() {
+    let tree = TokenTree::new();
+    let s1 = make_tokens(342_000, 1);
+    let s2 = make_tokens(342_100, 1);
+    let p = make_tokens(342_200, 1);
+    let mut px = p.clone();
+    px.extend(make_tokens(342_300, 1));
+
+    tree.insert_tokens(&s1, "t1");
+    tree.insert_tokens(&s2, "t1");
+    tree.insert_tokens(&p, "t1");
+    let (s1_key, _) = root_child_for(&tree, &s1);
+    let (_, s2_node) = root_child_for(&tree, &s2);
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let s2_guard = s2_node.tokens.write();
+        let evictor = scope.spawn(|| {
+            tree.evict_tenant(&tenant("t1"), 0);
+            done.store(true, Ordering::Release);
+        });
+        assert!(
+            wait_until_detached(&tree, s1_key, &done),
+            "evictor never evicted s1 before pausing on s2"
+        );
+
+        tree.insert_tokens(&px, "t1");
+        drop(s2_guard);
+        evictor.join().unwrap();
+    });
+
+    assert_prefix_ownership_and_counts(&tree, &["t1"]);
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 2 * PAGE_SIZE);
+    let matched = tree.match_prefix_with_counts(&px);
+    assert_eq!(matched.matched_token_count, 2 * PAGE_SIZE);
+    assert_eq!(matched.tenant.as_ref(), "t1");
+}
+
+#[test]
+fn match_and_insert_replay_concurrent_eviction_keeps_prefix_owned() {
+    use dashmap::try_result::TryResult;
+
+    let tree = TokenTree::new();
+    let p = make_tokens(343_000, 1);
+    let c = make_tokens(343_100, 1);
+    let mut pc = p.clone();
+    pc.extend(&c);
+
+    tree.insert_tokens(&p, "t1");
+    tree.insert_tokens(&pc, "t2");
+    let (_, p_node) = root_child_for(&tree, &p);
+    let c_key = page_key_of(&c, PAGE_SIZE);
+    let c_node = Arc::clone(p_node.children.get(&c_key).expect("child C").value());
+    let in_select = AtomicBool::new(false);
+    let release_insert = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let inserter = scope.spawn(|| {
+            tree.match_and_insert_with(&pc, |_| {
+                in_select.store(true, Ordering::Release);
+                while !release_insert.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                Some("t1")
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !in_select.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(
+            in_select.load(Ordering::Acquire),
+            "inserter never reached select"
+        );
+
+        let c_tokens_guard = c_node.tokens.write();
+        release_insert.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !matches!(p_node.children.try_get_mut(&c_key), TryResult::Locked)
+            && Instant::now() < deadline
+        {
+            thread::yield_now();
+        }
+        assert!(
+            matches!(p_node.children.try_get_mut(&c_key), TryResult::Locked),
+            "replay never parked on C under P's child edge"
+        );
+
+        let evictor = scope.spawn(|| tree.evict_tenant(&tenant("t1"), 0));
+        let waited = Instant::now() + Duration::from_millis(50);
+        while p_node.tenant_last_access_time.contains_key("t1") && Instant::now() < waited {
+            thread::yield_now();
+        }
+
+        drop(c_tokens_guard);
+        evictor.join().unwrap();
+        inserter.join().unwrap();
+    });
+
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+    tree.evict_tenant(&tenant("t2"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 2 * PAGE_SIZE);
+    assert_eq!(
+        tree.match_prefix_with_counts(&pc).matched_token_count,
+        2 * PAGE_SIZE
+    );
+}
+
+#[test]
+fn evict_by_size_waits_for_in_flight_insert_tokens_extension() {
+    let tree = TokenTree::new();
+    let sentinel = make_tokens(344_000, 1);
+    let p = make_tokens(344_100, 1);
+    let x = make_tokens(344_200, 1);
+    let mut px = p.clone();
+    px.extend(&x);
+    let keeper = make_tokens(344_300, 1);
+    let keeper2 = make_tokens(344_400, 1);
+
+    tree.insert_tokens(&sentinel, "t0");
+    tree.insert_tokens(&p, "t1");
+    tree.insert_tokens(&keeper, "t2");
+    tree.insert_tokens(&keeper2, "t2");
+    let (sentinel_key, _) = root_child_for(&tree, &sentinel);
+    let (_, p_node) = root_child_for(&tree, &p);
+    let x_key = page_key_of(&x, PAGE_SIZE);
+    let ts_before = *p_node.tenant_last_access_time.get("t1").expect("t1 on P");
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let sentinel_guard = tree.tenant_token_count.get_mut("t0").expect("t0 size row");
+        let evictor = scope.spawn(|| {
+            tree.evict_tenant_by_size(2 * PAGE_SIZE);
+            done.store(true, Ordering::Release);
+        });
+        assert!(
+            wait_until_detached(&tree, sentinel_key, &done),
+            "evictor never detached sentinel"
+        );
+
+        let x_slot = p_node.children.entry(x_key);
+        let inserter = scope.spawn(|| tree.insert_tokens(&px, "t1"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while p_node
+            .tenant_last_access_time
+            .get("t1")
+            .is_some_and(|ts| *ts == ts_before)
+            && Instant::now() < deadline
+        {
+            thread::yield_now();
+        }
+        assert!(
+            p_node
+                .tenant_last_access_time
+                .get("t1")
+                .is_some_and(|ts| *ts > ts_before),
+            "inserter never touched P before parking on X"
+        );
+
+        drop(sentinel_guard);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while p_node.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING == 0
+            && Instant::now() < deadline
+        {
+            thread::yield_now();
+        }
+        assert_ne!(
+            p_node.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING,
+            0,
+            "evictor never waited on P's in-flight extension guard"
+        );
+        drop(x_slot);
+        inserter.join().unwrap();
+        evictor.join().unwrap();
+    });
+
+    assert_prefix_ownership_and_counts(&tree, &["t0", "t1", "t2"]);
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 2 * PAGE_SIZE);
+    assert_eq!(
+        tree.match_prefix_with_counts(&px).matched_token_count,
+        2 * PAGE_SIZE
+    );
+}
+
+#[test]
+fn concurrent_leaf_extensions_and_evictions_preserve_tree_invariants() {
+    use std::sync::Barrier;
+
+    let tenants = ["t0", "t1", "t2"];
+    let barrier = Barrier::new(4);
+
+    for round in 0..40u32 {
+        let tree = TokenTree::new();
+        let base = 350_000 + round * 1_000;
+        let p = make_tokens(base, 1);
+        let mut px = p.clone();
+        px.extend(make_tokens(base + 100, 1));
+        let mut pyz = p.clone();
+        pyz.extend(make_tokens(base + 200, 2));
+        let mut py = p.clone();
+        py.extend(make_tokens(base + 200, 1));
+        let mut pyw = py.clone();
+        pyw.extend(make_tokens(base + 400, 1));
+
+        tree.insert_tokens(&p, "t0");
+        tree.insert_tokens(&p, "t1");
+        tree.insert_tokens(&pyz, "t2");
+        let anchor_pages = 4;
+        for (idx, name) in tenants.iter().enumerate() {
+            let anchor = make_tokens(base + 600 + (idx as u32) * 100, anchor_pages);
+            tree.insert_tokens(&anchor, name);
+        }
+
+        let floor = anchor_pages * PAGE_SIZE;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                tree.insert_tokens(&px, "t0");
+                tree.insert_tokens(&py, "t1");
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                tree.match_and_insert(&pyw, "t1");
+                tree.insert_tokens(&pyz, "t0");
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                tree.evict_tenant_by_size(3 * floor + PAGE_SIZE);
+                tree.evict_tenant(&tenant("t0"), floor);
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                tree.evict_tenant(&tenant("t1"), floor);
+                tree.evict_tenant_by_size(3 * floor);
+            });
+        });
+
+        assert_prefix_ownership_and_counts(&tree, &tenants);
+
+        if round % 4 == 0 {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    tree.insert_tokens(&px, "t2");
+                    tree.insert_tokens(&pyw, "t2");
+                });
+                scope.spawn(|| tree.remove_tenant_all(&tenant("t2")));
+            });
+            assert_prefix_ownership(&tree);
+        }
+    }
 }

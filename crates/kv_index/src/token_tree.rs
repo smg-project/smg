@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasherDefault, Hash, Hasher},
     sync::{
-        atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -67,6 +67,93 @@ enum AncestorLookup {
     Found(NodeRef),
     Root,
     Detached,
+}
+
+const LEAF_EVICTING: u32 = 1 << 31;
+
+#[cold]
+#[inline(never)]
+fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u32>) -> u32 {
+    let mut spins = 0u32;
+    loop {
+        if let Ok(prev) = state.try_update(Ordering::Acquire, Ordering::Relaxed, &step) {
+            return prev;
+        }
+        if spins < 16 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+struct ExtendGuard {
+    node: NodeRef,
+    locked: bool,
+}
+
+impl ExtendGuard {
+    #[inline]
+    fn unlocked(node: NodeRef) -> Self {
+        Self {
+            node,
+            locked: false,
+        }
+    }
+
+    #[inline]
+    fn lock(node: NodeRef) -> Self {
+        if node
+            .leaf_state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            lock_leaf_state(&node.leaf_state, |s| (s < !LEAF_EVICTING).then_some(s + 1));
+        }
+        Self { node, locked: true }
+    }
+}
+
+impl std::ops::Deref for ExtendGuard {
+    type Target = NodeRef;
+
+    #[inline]
+    fn deref(&self) -> &NodeRef {
+        &self.node
+    }
+}
+
+impl Drop for ExtendGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.locked {
+            self.node.leaf_state.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+struct EvictGuard<'a>(&'a Node);
+
+impl<'a> EvictGuard<'a> {
+    fn lock(node: &'a Node) -> Self {
+        let prev = lock_leaf_state(&node.leaf_state, |s| {
+            (s & LEAF_EVICTING == 0).then_some(s | LEAF_EVICTING)
+        });
+        let guard = Self(node);
+        if prev != 0 {
+            lock_leaf_state(&node.leaf_state, |s| (s == LEAF_EVICTING).then_some(s));
+        }
+        guard
+    }
+}
+
+impl Drop for EvictGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .leaf_state
+            .fetch_and(!LEAF_EVICTING, Ordering::Release);
+    }
 }
 
 type ChildWitnesses = HashMap<(usize, TenantKey), Vec<Weak<Node>>, FxBuildHasher>;
@@ -177,6 +264,8 @@ struct Node {
     hit_count: AtomicU64,
     creation_time: u64,
     priority: AtomicI32,
+    /// High bit serializes leaf eviction against shared child extenders in the low bits.
+    leaf_state: AtomicU32,
     /// `0` when no hashed insert ended here; a split leaves the hash on the node that keeps the
     /// path.
     path_hash: AtomicU64,
@@ -221,6 +310,7 @@ impl Node {
             hit_count: AtomicU64::new(0),
             creation_time: next_timestamp(),
             priority: AtomicI32::new(0),
+            leaf_state: AtomicU32::new(0),
             path_hash: AtomicU64::new(0),
         }
     }
@@ -243,6 +333,7 @@ impl Node {
             hit_count: AtomicU64::new(0),
             creation_time: 0,                   // Root is always oldest
             priority: AtomicI32::new(i32::MIN), // Root has minimum priority (matches SGLang)
+            leaf_state: AtomicU32::new(0),
             path_hash: AtomicU64::new(0),
         }
     }
@@ -587,7 +678,7 @@ impl TokenTree {
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
 
         let (tokens_added, ends_at) = Self::insert_from(
-            Arc::clone(&self.root),
+            ExtendGuard::unlocked(Arc::clone(&self.root)),
             tokens,
             TenantKey::clone(&tenant_id),
             next_timestamp(),
@@ -603,7 +694,7 @@ impl TokenTree {
 
     /// The caller owns root bookkeeping and folds the returned count into `tenant_token_count`.
     fn insert_from(
-        mut current: NodeRef,
+        mut current: ExtendGuard,
         mut remaining: &[TokenId],
         tenant_id: TenantKey,
         ts: u64,
@@ -619,7 +710,7 @@ impl TokenTree {
         enum InsertStep {
             Done(usize, Option<NodeRef>),
             Continue {
-                next: NodeRef,
+                next: ExtendGuard,
                 advance: usize,
                 counted: usize,
             },
@@ -650,9 +741,14 @@ impl TokenTree {
                         // Full match: continue. Count the tokens only on first attach (atomic in
                         // `touch_tenant`), or repeat traffic inflates `tenant_token_count`.
                         drop(child_tokens);
-                        let newly_attached = child.touch_tenant(&tenant_id, ts, track_lfu);
+                        let next = if remaining.len() - common_len >= page_size {
+                            ExtendGuard::lock(child)
+                        } else {
+                            ExtendGuard::unlocked(child)
+                        };
+                        let newly_attached = next.touch_tenant(&tenant_id, ts, track_lfu);
                         InsertStep::Continue {
-                            next: child,
+                            next,
                             advance: common_len,
                             counted: if newly_attached { common_len } else { 0 },
                         }
@@ -773,6 +869,7 @@ impl TokenTree {
             hit_count: AtomicU64::new(child.hit_count.load(Ordering::Relaxed)),
             creation_time: child.creation_time,
             priority: AtomicI32::new(child.priority.load(Ordering::Relaxed)),
+            leaf_state: AtomicU32::new(0),
             path_hash: AtomicU64::new(0),
         });
 
@@ -1142,19 +1239,24 @@ impl TokenTree {
         );
 
         let mut tokens_added = 0usize;
+        let mut held_leaf: Option<ExtendGuard> = None;
 
         // Each replay attach is made under the parent's child entry after confirming it still names
         // the node; the detach takes that shard's write lock, so the two serialize.
         let mut lost_edge = false;
         for (i, step) in path.iter().enumerate() {
             let (node, matched) = (&step.node, &step.stamped);
-            if matched.as_ref().is_some_and(|t| t == &tenant_id)
-                && node.tenant_last_access_time.contains_key(&tenant_id)
-            {
-                if track_lfu {
-                    node.hit_count.fetch_add(1, Ordering::Relaxed);
+            let need_child = i + 1 < path.len() || remaining.len() >= page_size;
+            if matched.as_ref().is_some_and(|t| t == &tenant_id) {
+                let next_leaf = need_child.then(|| ExtendGuard::lock(Arc::clone(node)));
+                if node.tenant_last_access_time.contains_key(&tenant_id) {
+                    if track_lfu {
+                        node.hit_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    held_leaf = next_leaf;
+                    continue;
                 }
-                continue;
+                drop(next_leaf);
             }
             let parent = if i == 0 {
                 &self.root
@@ -1172,19 +1274,22 @@ impl TokenTree {
             // Credit the live length under the `tokens` read guard; a concurrent split truncates
             // and clones the tenant map in one write section, and the match-time length would
             // over-credit.
+            let next_leaf = need_child.then(|| ExtendGuard::lock(Arc::clone(node)));
             let node_tokens = node.tokens.read();
             if node.touch_tenant(&tenant_id, ts, track_lfu) {
                 tokens_added += node_tokens.len();
             }
             drop(node_tokens);
             drop(edge);
+            held_leaf = next_leaf;
         }
 
         if lost_edge {
+            drop(held_leaf);
             // A path node left the tree between match and replay; descend again from the root, and
             // `insert_from` credits only newly attached edges, so nothing is counted twice.
             let (added, ends_at) = Self::insert_from(
-                Arc::clone(&self.root),
+                ExtendGuard::unlocked(Arc::clone(&self.root)),
                 tokens,
                 TenantKey::clone(&tenant_id),
                 ts,
@@ -1196,10 +1301,8 @@ impl TokenTree {
                 self.record_hash(&end, path_hash);
             }
         } else if remaining.len() >= page_size {
-            let fall_off = match current {
-                Some(i) => Arc::clone(&path[i].node),
-                None => Arc::clone(&self.root),
-            };
+            let fall_off =
+                held_leaf.unwrap_or_else(|| ExtendGuard::unlocked(Arc::clone(&self.root)));
             let (added, ends_at) = Self::insert_from(
                 fall_off,
                 remaining,
@@ -1390,12 +1493,30 @@ impl TokenTree {
             .any(|c| c.value().tenant_last_access_time.contains_key(tenant))
     }
 
+    /// Returns `None` if a child still holds `tenant_id`, else the removed token count (`0` if absent).
+    fn remove_tenant_if_leaf<Q: Hash + Eq + ?Sized>(
+        &self,
+        node: &NodeRef,
+        tenant_id: &Q,
+    ) -> Option<usize>
+    where
+        TenantKey: Borrow<Q>,
+    {
+        let _evict = EvictGuard::lock(node);
+        if Self::has_child_with_tenant(node, tenant_id) {
+            return None;
+        }
+        Some(self.remove_tenant_tokens(node, tenant_id))
+    }
+
     fn remove_tenant_and_cleanup(
         &self,
         node: &NodeRef,
         tenant_id: &TenantId,
     ) -> (usize, Option<(NodeRef, u64)>) {
-        let node_tokens = self.remove_tenant_tokens(node, tenant_id.as_ref());
+        let node_tokens = self
+            .remove_tenant_if_leaf(node, tenant_id.as_ref())
+            .unwrap_or(0);
         let parent = (node_tokens > 0)
             .then(|| self.cleanup_empty_ancestors_with_parent(node, tenant_id))
             .flatten();
@@ -1434,10 +1555,9 @@ impl TokenTree {
         node: &NodeRef,
         tenant_id: &TenantId,
     ) -> Option<(NodeRef, u64)> {
-        let kept = !node.is_empty() && Self::has_child_with_tenant(node, tenant_id.as_ref());
         let candidate = self.detach_empty_ancestors(node)?;
         walk_edges(&self.root, &candidate, true, |_| ())?;
-        if kept || !self.is_tenant_leaf(&candidate, tenant_id) {
+        if !self.is_tenant_leaf(&candidate, tenant_id) {
             return None;
         }
         let ts = *candidate.tenant_last_access_time.get(tenant_id.as_ref())?;
@@ -1603,7 +1723,7 @@ impl TokenTree {
         let mut passes = 1;
         loop {
             let mut removed = 0;
-            for node in &nodes {
+            for node in nodes.iter().rev() {
                 removed += self.remove_tenant_and_cleanup(node, tenant_id).0;
             }
             self.sub_tenant_tokens(tenant_id, removed);
@@ -1733,10 +1853,9 @@ impl TokenTree {
                     continue;
                 };
                 promoted.remove(&(Arc::as_ptr(&node) as usize, TenantKey::clone(&tenant)));
-                if Self::has_child_with_tenant(&node, &tenant) {
+                let Some(node_tokens) = self.remove_tenant_if_leaf(&node, &tenant) else {
                     continue;
-                }
-                let node_tokens = self.remove_tenant_tokens(&node, &tenant);
+                };
                 let Some(parent) = (if node_tokens == 0 {
                     match self.nearest_tenant_ancestor(&node, &tenant) {
                         AncestorLookup::Found(parent) => Some(parent),
@@ -1755,10 +1874,9 @@ impl TokenTree {
                         }
                     }
                 } else {
-                    let kept = !node.is_empty() && Self::has_child_with_tenant(&node, &tenant);
                     let candidate = self.detach_empty_ancestors(&node);
                     self.sub_tenant_tokens_inner(&tenant, node_tokens, true);
-                    candidate.filter(|_| !kept)
+                    candidate
                 }) else {
                     continue;
                 };
