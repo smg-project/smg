@@ -12,8 +12,10 @@ use parking_lot::Mutex;
 use super::*;
 use crate::{
     health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    registry::{RoutingSnapshot, WorkerRegistry},
     runtime::{
         PoolRoutingSummary, PublishedRouting, ReadinessObserverGuard, WorkerReadinessObserver,
+        AVAILABLE_CODE, CIRCUIT_OPEN_CODE,
     },
     test_support::{no_health_check, BasicWorkerBuilder},
     worker::WorkerStatus,
@@ -338,4 +340,281 @@ fn basic_worker_readiness_observer_survives_same_url_replacement_and_concurrent_
     drop(guard_b);
     replacement.set_status(WorkerStatus::NotReady);
     assert_eq!(spy_b.calls(), 2);
+}
+
+#[test]
+fn basic_worker_readiness_observer_publish_helpers_defer_past_publish_lock() {
+    const DRAINING_CODE: u8 = 5;
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let worker = worker_with_breaker("http://pub-lock-obs:8000", Duration::ZERO);
+        worker.set_status(WorkerStatus::Ready);
+        let rt = worker.runtime_state().expect("basic worker runtime");
+        let spy = WorkerSpy::new(&worker);
+        let guard_obs =
+            rt.register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+
+        let lock = rt.publish_lock();
+        rt.mark_published_stale();
+        assert_eq!(spy.calls(), 0);
+        drop(lock);
+        rt.flush_readiness_notifications();
+        assert_eq!(spy.calls(), 2);
+        assert_eq!(spy.take_observed(), vec![true, true]);
+
+        let lock = rt.publish_lock();
+        assert_eq!(rt.swap_published_state(CIRCUIT_OPEN_CODE), AVAILABLE_CODE);
+        assert_eq!(spy.calls(), 2);
+        drop(lock);
+        rt.flush_readiness_notifications();
+        assert_eq!(spy.calls(), 4);
+        assert_eq!(spy.take_observed(), vec![true, true]);
+
+        rt.with_publish_lock(|| rt.mark_published_stale());
+        assert_eq!(spy.calls(), 6);
+        assert_eq!(spy.take_observed(), vec![true, true]);
+
+        assert_eq!(
+            rt.with_publish_lock(|| rt.swap_published_state(CIRCUIT_OPEN_CODE)),
+            AVAILABLE_CODE
+        );
+        assert_eq!(spy.calls(), 8);
+        assert_eq!(spy.take_observed(), vec![true, true]);
+        drop(guard_obs);
+
+        #[derive(Debug)]
+        struct ReentrantSetStatus {
+            worker: Arc<BasicWorker>,
+            calls: AtomicUsize,
+        }
+        impl WorkerReadinessObserver for ReentrantSetStatus {
+            fn on_readiness_changed(&self) {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.worker.set_status(WorkerStatus::Ready);
+                }
+            }
+        }
+
+        let writer = Arc::new(ReentrantSetStatus {
+            worker: Arc::clone(&worker),
+            calls: AtomicUsize::new(0),
+        });
+        let _writer_guard =
+            rt.register_readiness_observer(Arc::clone(&writer) as Arc<dyn WorkerReadinessObserver>);
+
+        let lock = rt.publish_lock();
+        assert_eq!(rt.swap_published_state(DRAINING_CODE), AVAILABLE_CODE);
+        assert_eq!(writer.calls.load(Ordering::SeqCst), 0);
+        drop(lock);
+        rt.flush_readiness_notifications();
+        assert_eq!(writer.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(worker.routing_state().eligible_ignoring_overload());
+
+        let _ = tx.send(());
+    });
+
+    assert!(
+        !matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "publish helper under publish_lock deadlocked reentrant observer"
+    );
+    handle.join().expect("publish helper test thread panicked");
+}
+
+#[test]
+fn basic_worker_readiness_observer_defers_past_registry_mutation_lock() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+        let worker = worker_with_breaker("http://reg-lock-obs:8000", Duration::from_secs(60));
+        worker.set_status(WorkerStatus::Ready);
+        let worker_dyn: Arc<dyn Worker> = Arc::clone(&worker) as Arc<dyn Worker>;
+        let id = registry
+            .register(Arc::clone(&worker_dyn))
+            .expect("register worker");
+        let rt = worker.runtime_state().expect("basic worker runtime");
+
+        #[derive(Debug)]
+        struct RegistrySpy {
+            registry: Arc<WorkerRegistry<RoutingSnapshot>>,
+            worker: Arc<dyn Worker>,
+            calls: AtomicUsize,
+            observed: Mutex<Vec<Option<bool>>>,
+        }
+        impl WorkerReadinessObserver for RegistrySpy {
+            fn on_readiness_changed(&self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let ready = self.registry.with_current_worker(&self.worker, || {
+                    self.worker.routing_state().eligible_ignoring_overload()
+                });
+                self.observed.lock().push(ready);
+            }
+        }
+
+        let spy = Arc::new(RegistrySpy {
+            registry: Arc::clone(&registry),
+            worker: Arc::clone(&worker_dyn),
+            calls: AtomicUsize::new(0),
+            observed: Mutex::new(Vec::new()),
+        });
+        let spy_guard =
+            rt.register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+
+        assert_eq!(
+            registry.transition_status(&id, WorkerStatus::Draining),
+            Some((WorkerStatus::Ready, WorkerStatus::Draining))
+        );
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::mem::take(&mut *spy.observed.lock()), vec![Some(false)]);
+
+        assert_eq!(
+            registry.transition_status(&id, WorkerStatus::Ready),
+            Some((WorkerStatus::Draining, WorkerStatus::Ready))
+        );
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(std::mem::take(&mut *spy.observed.lock()), vec![Some(true)]);
+        drop(spy_guard);
+
+        #[derive(Debug)]
+        struct ReentrantOverload {
+            registry: Arc<WorkerRegistry<RoutingSnapshot>>,
+            worker: Arc<dyn Worker>,
+            calls: AtomicUsize,
+        }
+        impl WorkerReadinessObserver for ReentrantOverload {
+            fn on_readiness_changed(&self) {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = self.registry.set_worker_overloaded(&self.worker, false);
+                }
+            }
+        }
+
+        let ov = Arc::new(ReentrantOverload {
+            registry: Arc::clone(&registry),
+            worker: Arc::clone(&worker_dyn),
+            calls: AtomicUsize::new(0),
+        });
+        let ov_guard =
+            rt.register_readiness_observer(Arc::clone(&ov) as Arc<dyn WorkerReadinessObserver>);
+        let lock = rt.publish_lock();
+        rt.mark_published_stale();
+        drop(lock);
+        assert!(registry.set_worker_overloaded(&worker_dyn, true));
+        assert_eq!(ov.calls.load(Ordering::SeqCst), 1);
+        assert!(!worker.is_overloaded());
+        drop(ov_guard);
+
+        #[derive(Debug)]
+        struct ReentrantTransition {
+            registry: Arc<WorkerRegistry<RoutingSnapshot>>,
+            id: crate::registry::WorkerId,
+            calls: AtomicUsize,
+        }
+        impl WorkerReadinessObserver for ReentrantTransition {
+            fn on_readiness_changed(&self) {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = self
+                        .registry
+                        .transition_status(&self.id, WorkerStatus::Ready);
+                }
+            }
+        }
+
+        let trans = Arc::new(ReentrantTransition {
+            registry: Arc::clone(&registry),
+            id: id.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let trans_guard =
+            rt.register_readiness_observer(Arc::clone(&trans) as Arc<dyn WorkerReadinessObserver>);
+        assert_eq!(
+            registry.transition_status(&id, WorkerStatus::Draining),
+            Some((WorkerStatus::Ready, WorkerStatus::Draining))
+        );
+        assert_eq!(trans.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        drop(trans_guard);
+
+        let spy_replace = Arc::new(RegistrySpy {
+            registry: Arc::clone(&registry),
+            worker: Arc::clone(&worker_dyn),
+            calls: AtomicUsize::new(0),
+            observed: Mutex::new(Vec::new()),
+        });
+        let rep_guard = rt.register_readiness_observer(
+            Arc::clone(&spy_replace) as Arc<dyn WorkerReadinessObserver>
+        );
+        let replacement = worker_with_breaker("http://reg-lock-obs:8000", Duration::from_secs(60));
+        let replacement_dyn: Arc<dyn Worker> = Arc::clone(&replacement) as Arc<dyn Worker>;
+        assert_eq!(
+            registry.register_or_replace_starting_anew(Arc::clone(&replacement_dyn), true),
+            id
+        );
+        assert_eq!(spy_replace.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::mem::take(&mut *spy_replace.observed.lock()),
+            vec![None]
+        );
+        drop(rep_guard);
+
+        assert_eq!(
+            registry.transition_status(&id, WorkerStatus::Ready),
+            Some((WorkerStatus::Pending, WorkerStatus::Ready))
+        );
+        let spy_remove = Arc::new(RegistrySpy {
+            registry: Arc::clone(&registry),
+            worker: Arc::clone(&replacement_dyn),
+            calls: AtomicUsize::new(0),
+            observed: Mutex::new(Vec::new()),
+        });
+        let _rem_guard = rt.register_readiness_observer(
+            Arc::clone(&spy_remove) as Arc<dyn WorkerReadinessObserver>
+        );
+        assert!(registry.remove(&id).is_some());
+        assert_eq!(spy_remove.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::mem::take(&mut *spy_remove.observed.lock()), vec![None]);
+
+        let _ = tx.send(());
+    });
+
+    assert!(
+        !matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "registry-originated readiness callback deadlocked on registry lock"
+    );
+    handle
+        .join()
+        .expect("registry reentrant test thread panicked");
+}
+
+#[test]
+fn basic_worker_readiness_observer_recovers_after_retired_worker_stale_stall() {
+    let original = worker_with_breaker("http://stale-recover-obs:8000", Duration::from_secs(60));
+    original.set_status(WorkerStatus::Ready);
+    let rt = original.runtime_state().expect("basic worker runtime");
+    let spy = WorkerSpy::new(&original);
+    let _guard =
+        rt.register_readiness_observer(Arc::clone(&spy) as Arc<dyn WorkerReadinessObserver>);
+
+    let replacement = worker_with_breaker("http://stale-recover-obs:8000", Duration::from_secs(60));
+    assert!(replacement.inherit_shared_state_from(original.as_ref()));
+    original.abort_background_tasks();
+
+    assert!(original.set_stall(Some(StallReason::Wedged)));
+    assert_eq!(spy.calls(), 1);
+    assert_eq!(spy.take_observed(), vec![false]);
+
+    assert!(replacement.set_stall(None));
+    assert_eq!(spy.calls(), 2);
+    assert_eq!(spy.take_observed(), vec![true]);
+
+    assert!(replacement.set_overloaded(true));
+    assert!(replacement.set_overloaded(false));
+    assert_eq!(spy.calls(), 2);
 }

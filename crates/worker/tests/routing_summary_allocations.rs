@@ -201,20 +201,45 @@ fn readiness_observer_allocates_nothing_on_transitions_or_overload_toggles() {
     let _guard =
         rt.register_readiness_observer(Arc::clone(&counter) as Arc<dyn WorkerReadinessObserver>);
 
-    assert_eq!(rt.swap_published_state(DRAINING_CODE), AVAILABLE_CODE);
-    assert_eq!(rt.swap_published_state(AVAILABLE_CODE), DRAINING_CODE);
+    assert_eq!(
+        rt.with_publish_lock(|| rt.swap_published_state(DRAINING_CODE)),
+        AVAILABLE_CODE
+    );
+    assert_eq!(
+        rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)),
+        DRAINING_CODE
+    );
     assert_eq!(counter.0.load(Ordering::Relaxed), 2);
 
-    let (_, allocs_over_on) = calls_of(|| rt.swap_published_state(OVERLOADED_CODE));
-    let (_, allocs_over_off) = calls_of(|| rt.swap_published_state(AVAILABLE_CODE));
-    let (_, allocs_drain) = calls_of(|| rt.swap_published_state(DRAINING_CODE));
-    let (_, allocs_ready) = calls_of(|| rt.swap_published_state(AVAILABLE_CODE));
+    let (_, allocs_over_on) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(OVERLOADED_CODE)));
+    let (_, allocs_over_off) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)));
+    let (_, allocs_drain) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(DRAINING_CODE)));
+    let (_, allocs_ready) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)));
+    let ((), allocs_stale) = calls_of(|| {
+        let guard = rt.publish_lock();
+        rt.mark_published_stale();
+        drop(guard);
+        rt.flush_readiness_notifications();
+    });
+    let (_, allocs_recover) =
+        calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)));
 
     assert_eq!(
-        (allocs_over_on, allocs_over_off, allocs_drain, allocs_ready),
-        (0, 0, 0, 0)
+        (
+            allocs_over_on,
+            allocs_over_off,
+            allocs_drain,
+            allocs_ready,
+            allocs_stale,
+            allocs_recover,
+        ),
+        (0, 0, 0, 0, 0, 0)
     );
-    assert_eq!(counter.0.load(Ordering::Relaxed), 4);
+    assert_eq!(counter.0.load(Ordering::Relaxed), 6);
 }
 
 fn parse_positive_usize(name: &str, raw: Option<&str>, default: usize) -> Result<usize, String> {

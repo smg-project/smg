@@ -1237,13 +1237,21 @@ impl BasicWorker {
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
     /// every fact that moved.
     fn publish_state_under(&self, rt: &WorkerRuntime, forget_previous: bool) {
-        if self.publish_state_locked(rt, forget_previous) {
-            rt.notify_readiness_observers();
+        let notify = {
+            let _publish = rt.publish_lock();
+            self.publish_state_locked(rt, forget_previous) | rt.take_pending_readiness_notify()
+        };
+        if notify {
+            let loaded = self.runtime.load();
+            if std::ptr::eq(Arc::as_ptr(&loaded), rt) {
+                loaded.notify_or_defer_readiness();
+            } else {
+                rt.notify_readiness_observers();
+            }
         }
     }
 
     fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
-        let _publish = rt.publish_lock();
         if self.superseded.load(Ordering::Acquire) {
             return rt
                 .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
