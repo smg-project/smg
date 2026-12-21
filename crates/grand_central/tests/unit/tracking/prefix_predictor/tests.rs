@@ -1004,7 +1004,7 @@ fn a_stamped_write_stamps_each_block_it_makes() {
     assert!(predictor.stamps.is_empty(), "no stamp, no column");
     assert!(!predictor.deepest(&folded).stamped_within(1_000, 1 << 30));
     let other = keys(SEED, &[9, 8, 7]);
-    predictor.record_stamped(&other, 0, worker(1), 2, 1_000, &[]);
+    predictor.record_stamped(&other, other.len(), 0, worker(1), 2, (1_000, &[]));
     for depth in 1..=3 {
         let part = predictor.deepest(&other[..depth]);
         assert_eq!(part.blocks() as usize, depth);
@@ -1024,9 +1024,9 @@ fn a_worker_added_to_a_block_moves_its_stamp() {
     let mut predictor = PrefixPredictor::new(64);
     let head: Vec<u64> = (1..=4).collect();
     let first = keys(SEED, &request(&head, &[5, 6]));
-    predictor.record_stamped(&first, 0, worker(1), 1, 1_000, &[]);
+    predictor.record_stamped(&first, first.len(), 0, worker(1), 1, (1_000, &[]));
     let second = keys(SEED, &request(&head, &[7, 8]));
-    predictor.record_stamped(&second, 0, worker(2), 2, 500_000, &[]);
+    predictor.record_stamped(&second, second.len(), 0, worker(2), 2, (500_000, &[]));
     let sibling = keys(SEED, &request(&head, &[9]));
     let found = predictor.deepest(&sibling);
     assert_eq!(found.blocks(), 4);
@@ -1042,12 +1042,12 @@ fn a_write_stamps_the_block_it_starts_behind() {
     let mut predictor = PrefixPredictor::new(64);
     let head: Vec<u64> = (1..=4).collect();
     let folded = keys(SEED, &head);
-    predictor.record_stamped(&folded, 0, worker(1), 1, 1_000, &[]);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_000, &[]));
     let longer = keys(SEED, &request(&head, &[5, 6]));
     for known in [4, 0] {
         let mut predictor = PrefixPredictor::new(64);
-        predictor.record_stamped(&folded, 0, worker(1), 1, 1_000, &[]);
-        predictor.record_stamped(&longer, known, worker(1), 2, 500_000, &[]);
+        predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_000, &[]));
+        predictor.record_stamped(&longer, longer.len(), known, worker(1), 2, (500_000, &[]));
         let part = |depth: usize| {
             let found = predictor.deepest(&longer[..depth]);
             found.stamped_within(500_100, 200)
@@ -1059,8 +1059,8 @@ fn a_write_stamps_the_block_it_starts_behind() {
             "known {known}: the shallower keep theirs"
         );
     }
-    predictor.record_stamped(&longer, 0, worker(1), 2, 500_000, &[]);
-    predictor.record_stamped(&longer, 6, worker(1), 3, 900_000, &[]);
+    predictor.record_stamped(&longer, longer.len(), 0, worker(1), 2, (500_000, &[]));
+    predictor.record_stamped(&longer, longer.len(), 6, worker(1), 3, (900_000, &[]));
     let later = |depth: usize| {
         let found = predictor.deepest(&longer[..depth]);
         found.stamped_within(900_100, 200)
@@ -1074,13 +1074,13 @@ fn a_write_stamps_the_block_it_starts_behind() {
 fn the_stamps_column_follows_the_blocks_pieces() {
     let mut predictor = PrefixPredictor::new(1 << 20);
     let first = keys(SEED, &[1, 2]);
-    predictor.record_stamped(&first, 0, worker(1), 1, 1_000, &[]);
+    predictor.record_stamped(&first, first.len(), 0, worker(1), 1, (1_000, &[]));
     let long: Vec<u64> = (100..5_100).collect();
     let unstamped = keys(SEED, &long);
     predictor.record(&unstamped, worker(1), 2);
     assert!(!predictor.deepest(&unstamped).stamped_within(1_100, 200));
     let last = keys(SEED, &[7, 7, 7]);
-    predictor.record_stamped(&last, 0, worker(2), 3, 2_000, &[]);
+    predictor.record_stamped(&last, last.len(), 0, worker(2), 3, (2_000, &[]));
     assert!(predictor.deepest(&last).stamped_within(2_100, 200));
     assert!(predictor.deepest(&first).stamped_within(1_100, 200));
     assert!(!predictor.deepest(&unstamped).stamped_within(2_100, 200));
@@ -1097,7 +1097,7 @@ fn a_stamp_reads_across_the_wrap_of_its_clock() {
     const RANGE: u64 = 1 << 31;
     let mut predictor = PrefixPredictor::new(64);
     let folded = keys(SEED, &[1, 2]);
-    predictor.record_stamped(&folded, 0, worker(1), 1, RANGE - 50, &[]);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (RANGE - 50, &[]));
     let found = predictor.deepest(&folded);
     assert!(
         found.stamped_within(RANGE + 100, 200),
@@ -1116,23 +1116,23 @@ fn a_kept_write_moves_no_later_stamp_back() {
     let mut predictor = PrefixPredictor::new(64);
     let head: Vec<u64> = (1..=4).collect();
     let folded = keys(SEED, &head);
-    predictor.record_stamped(&folded, 0, worker(1), 1, 1_100, &[]);
-    predictor.record_stamped(&folded, 0, worker(2), 2, 1_000, &[]);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_100, &[]));
+    predictor.record_stamped(&folded, folded.len(), 0, worker(2), 2, (1_000, &[]));
     let found = predictor.deepest(&folded);
     assert_eq!(found.holders().count(), 2);
     assert!(found.stamped_within(1_300, 200), "by the later stamp");
     assert!(!found.stamped_within(1_301, 200));
     let longer = keys(SEED, &request(&head, &[5, 6]));
-    predictor.record_stamped(&longer, 0, worker(2), 3, 1_050, &[]);
+    predictor.record_stamped(&longer, longer.len(), 0, worker(2), 3, (1_050, &[]));
     assert!(predictor.deepest(&folded).stamped_within(1_300, 200));
     let tail = predictor.deepest(&longer);
     assert!(tail.stamped_within(1_250, 200) && !tail.stamped_within(1_251, 200));
-    predictor.record_stamped(&folded, 0, worker(3), 4, 1_200, &[]);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(3), 4, (1_200, &[]));
     assert!(predictor.deepest(&folded).stamped_within(1_400, 200));
     let far = 1_200 + (1u64 << 30) + 5;
-    predictor.record_stamped(&folded, 4, worker(1), 5, far, &[]);
+    predictor.record_stamped(&folded, folded.len(), 4, worker(1), 5, (far, &[]));
     assert!(predictor.deepest(&folded).stamped_within(far, 200));
-    predictor.record_stamped(&folded, 4, worker(1), 6, far - 100, &[]);
+    predictor.record_stamped(&folded, folded.len(), 4, worker(1), 6, (far - 100, &[]));
     assert!(predictor.deepest(&folded).stamped_within(far + 200, 200));
     assert!(!predictor.deepest(&folded).stamped_within(far + 201, 200));
     predictor.check();
@@ -1142,7 +1142,7 @@ fn a_kept_write_moves_no_later_stamp_back() {
 fn a_block_made_in_a_place_that_left_keeps_no_stamp() {
     let mut predictor = PrefixPredictor::new(1);
     let first = keys(SEED, &[1]);
-    predictor.record_stamped(&first, 0, worker(1), 1, 1_000, &[]);
+    predictor.record_stamped(&first, first.len(), 0, worker(1), 1, (1_000, &[]));
     assert!(predictor.deepest(&first).stamped_within(1_100, 200));
     let second = keys(SEED, &[2]);
     predictor.record(&second, worker(1), 2);
@@ -1150,7 +1150,7 @@ fn a_block_made_in_a_place_that_left_keeps_no_stamp() {
     let found = predictor.deepest(&second);
     assert_eq!(found.blocks(), 1);
     assert!(!found.stamped_within(1_100, 200), "no write stamped it");
-    predictor.record_stamped(&first, 0, worker(1), 3, 5_000, &[]);
+    predictor.record_stamped(&first, first.len(), 0, worker(1), 3, (5_000, &[]));
     assert!(predictor.deepest(&first).stamped_within(5_100, 200));
     predictor.check();
 }
@@ -1161,29 +1161,29 @@ fn a_delayed_fresh_write_moves_no_later_stamp_back() {
     let mut predictor = PrefixPredictor::new(64);
     let folded = keys(SEED, &[1, 2, 3, 4]);
     let other = keys(SEED, &[9, 8, 7]);
-    predictor.record_stamped(&folded, 0, worker(1), 1, 1_100, &[]);
-    predictor.record_stamped(&folded, 0, worker(2), 2, 1_000, &[]);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_100, &[]));
+    predictor.record_stamped(&folded, folded.len(), 0, worker(2), 2, (1_000, &[]));
     let found = predictor.deepest(&folded);
     assert_eq!(found.holders().count(), 2);
     assert!(found.stamped_within(1_300, 200), "by the later stamp");
     assert!(!found.stamped_within(1_301, 200));
 
-    predictor.record_stamped(&other, 0, worker(1), 3, RANGE - 50, &[]);
-    predictor.record_stamped(&folded, 4, worker(1), 4, RANGE + 50, &[]);
-    predictor.record_stamped(&folded, 4, worker(2), 5, RANGE - 20, &[]);
+    predictor.record_stamped(&other, other.len(), 0, worker(1), 3, (RANGE - 50, &[]));
+    predictor.record_stamped(&folded, folded.len(), 4, worker(1), 4, (RANGE + 50, &[]));
+    predictor.record_stamped(&folded, folded.len(), 4, worker(2), 5, (RANGE - 20, &[]));
     assert!(predictor.deepest(&folded).stamped_within(RANGE + 250, 200));
     assert!(!predictor.deepest(&folded).stamped_within(RANGE + 251, 200));
 
-    predictor.record_stamped(&other, 3, worker(1), 6, RANGE - 20, &[]);
+    predictor.record_stamped(&other, other.len(), 3, worker(1), 6, (RANGE - 20, &[]));
     assert!(predictor.deepest(&other).stamped_within(RANGE + 180, 200));
     assert!(!predictor.deepest(&other).stamped_within(RANGE + 181, 200));
 
     let stale = keys(SEED, &[5, 6]);
-    predictor.record_stamped(&stale, 0, worker(1), 7, 10, &[]);
+    predictor.record_stamped(&stale, stale.len(), 0, worker(1), 7, (10, &[]));
     assert!(!predictor.deepest(&stale).stamped_within(RANGE + 50, 200));
 
     let jumped = RANGE + 50 + (1 << 30) + 5;
-    predictor.record_stamped(&other, 3, worker(1), 8, jumped, &[]);
+    predictor.record_stamped(&other, other.len(), 3, worker(1), 8, (jumped, &[]));
     assert!(predictor.deepest(&other).stamped_within(jumped + 200, 200));
     assert!(!predictor.deepest(&other).stamped_within(jumped + 201, 200));
     predictor.check();
@@ -1196,14 +1196,21 @@ fn carried_prefix_ends_stamp_below_and_above_held_depth() {
     let three = keys(SEED, &head);
     let four = keys(SEED, &request(&head, &[4]));
     assert_eq!(
-        predictor.record_stamped(&three, 0, worker(1), 1, 1_000, &[]),
+        predictor.record_stamped(&three, three.len(), 0, worker(1), 1, (1_000, &[])),
         3
     );
     assert!(predictor.holds_key(three[2], worker(1)));
     assert!(!predictor.holds_key(four[3], worker(1)));
     assert!(!predictor.holds_key(three[2], worker(2)));
     assert_eq!(
-        predictor.record_stamped(&four, 0, worker(1), 2, 1_220, &[(2, Some(1_210))]),
+        predictor.record_stamped(
+            &four,
+            four.len(),
+            0,
+            worker(1),
+            2,
+            (1_220, &[(2, Some(1_210))]),
+        ),
         4
     );
     assert!(predictor.holds_key(four[3], worker(1)));
@@ -1215,7 +1222,14 @@ fn carried_prefix_ends_stamp_below_and_above_held_depth() {
 
     let fresh = keys(SEED, &[10, 20, 30, 40]);
     assert_eq!(
-        predictor.record_stamped(&fresh, 0, worker(1), 3, 2_000, &[(2, Some(2_100))]),
+        predictor.record_stamped(
+            &fresh,
+            fresh.len(),
+            0,
+            worker(1),
+            3,
+            (2_000, &[(2, Some(2_100))]),
+        ),
         4
     );
     assert!(predictor.deepest(&fresh[..1]).stamped_within(2_300, 200));
@@ -1233,17 +1247,60 @@ fn an_intermediate_slice_keeps_held_end_stamp_unless_carried() {
     let mut predictor = PrefixPredictor::new(64);
     let path: Vec<u64> = (1..=6).collect();
     let folded = keys(SEED, &path);
-    predictor.record_stamped(&folded, 0, worker(1), 1, 1_000, &[]);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_000, &[]));
     assert_eq!(
-        predictor.record_stamped_slice(&folded[..4], 0, worker(1), 2, 1_500, &[]),
+        predictor.record_stamped(&folded, 4, 0, worker(1), 2, (1_500, &[])),
         4
     );
     assert!(!predictor.deepest(&folded[..4]).stamped_within(1_500, 200));
     assert_eq!(
-        predictor.record_stamped_slice(&folded[..4], 0, worker(1), 2, 1_500, &[(4, Some(1_400))]),
+        predictor.record_stamped(&folded, 4, 0, worker(1), 2, (1_500, &[(4, Some(1_400))])),
         4
     );
     assert!(predictor.deepest(&folded[..4]).stamped_within(1_600, 200));
     assert!(!predictor.deepest(&folded[..4]).stamped_within(1_601, 200));
+    predictor.check();
+}
+
+#[test]
+fn an_intermediate_slice_stamps_held_end_when_next_key_is_unheld() {
+    let mut predictor = PrefixPredictor::new(64);
+    let path: Vec<u64> = (1..=18).collect();
+    let eighteen = keys(SEED, &path);
+    predictor.record_stamped(&eighteen[..16], 16, 0, worker(1), 1, (1_000, &[]));
+    assert_eq!(
+        predictor.record_stamped(&eighteen, 16, 0, worker(1), 2, (1_250, &[])),
+        16
+    );
+    assert_eq!(
+        predictor.record_stamped(&eighteen[..17], 17, 0, worker(1), 2, (1_100, &[])),
+        17
+    );
+    assert_eq!(
+        predictor.record_stamped(&eighteen, 18, 16, worker(1), 2, (1_250, &[])),
+        18
+    );
+    assert!(predictor
+        .deepest(&eighteen[..16])
+        .stamped_within(1_350, 200));
+    assert!(predictor
+        .deepest(&eighteen[..16])
+        .stamped_within(1_450, 200));
+    assert!(!predictor
+        .deepest(&eighteen[..16])
+        .stamped_within(1_451, 200));
+    predictor.check();
+}
+
+#[test]
+fn room_on_accounts_for_protected_shared_prefix_placements() {
+    let mut predictor = PrefixPredictor::new(4);
+    let four = keys(SEED, &[1, 2, 3, 4]);
+    predictor.record(&four[..2], worker(1), 1);
+    predictor.record(&four[..2], worker(2), 1);
+    assert_eq!(predictor.room_on(&four, worker(1)), (2, 0));
+    predictor.set_bound(5);
+    assert_eq!(predictor.room_on(&four, worker(1)), (2, 1));
+    assert_eq!(predictor.room_on(&four, worker(3)), (0, 1));
     predictor.check();
 }

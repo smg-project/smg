@@ -298,7 +298,7 @@ impl PrefixPredictor {
         worker: WorkerId,
         tick: u16,
     ) -> usize {
-        self.write::<false, false>(keys, known, worker, tick, 0, &[])
+        self.write::<false>(keys, keys.len(), known, worker, tick, (0, &[]))
     }
 
     /// Moves no later stamp back within a 31-bit clock range behind the newest write seen.
@@ -309,41 +309,26 @@ impl PrefixPredictor {
     pub(crate) fn record_stamped(
         &mut self,
         keys: &[u64],
+        end: usize,
         known: usize,
         worker: WorkerId,
         tick: u16,
-        stamp: u64,
-        ends: &[(usize, Option<u64>)],
+        (stamp, ends): (u64, &[(usize, Option<u64>)]),
     ) -> usize {
-        self.write::<true, true>(keys, known, worker, tick, stamp, ends)
-    }
-
-    #[cfg_attr(
-        not(any(test, feature = "in-process")),
-        expect(dead_code, reason = "the engine over worker lists writes by it")
-    )]
-    pub(crate) fn record_stamped_slice(
-        &mut self,
-        keys: &[u64],
-        known: usize,
-        worker: WorkerId,
-        tick: u16,
-        stamp: u64,
-        ends: &[(usize, Option<u64>)],
-    ) -> usize {
-        self.write::<true, false>(keys, known, worker, tick, stamp, ends)
+        self.write::<true>(keys, end, known, worker, tick, (stamp, ends))
     }
 
     #[inline(always)]
-    fn write<const STAMPED: bool, const STAMP_END: bool>(
+    fn write<const STAMPED: bool>(
         &mut self,
         keys: &[u64],
+        end: usize,
         known: usize,
         worker: WorkerId,
         tick: u16,
-        stamp: u64,
-        ends: &[(usize, Option<u64>)],
+        (stamp, ends): (u64, &[(usize, Option<u64>)]),
     ) -> usize {
+        let (keys, next) = (&keys[..end], keys.get(end).copied());
         let blocks = keys.len();
         if blocks == 0 {
             return 0;
@@ -370,8 +355,9 @@ impl PrefixPredictor {
         };
         let need = blocks - held;
         if STAMPED {
-            let stamp_before = STAMP_END || need > 0;
-            let carried = if stamp_before { held } else { held + 1 };
+            let skip = need == 0
+                && next.is_some_and(|key| self.probe(&[key], 0, Ask::Holds(place)).is_some());
+            let carried = held + usize::from(skip);
             for &(depth, end_stamp) in ends {
                 if let Some(s) = end_stamp.filter(|_| depth > 0 && depth < carried) {
                     if let Some(at) = self.probe(keys, depth - 1, Ask::Holds(place)) {
@@ -379,7 +365,7 @@ impl PrefixPredictor {
                     }
                 }
             }
-            if stamp_before {
+            if !skip {
                 self.stamp(before, stamp_at(stamp, ends, held));
             }
         }
@@ -462,6 +448,25 @@ impl PrefixPredictor {
             .get(&worker)
             .zip(self.find(key))
             .is_some_and(|(&place, block)| self.passes(self.block(block), Ask::Holds(place)))
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "in-process")),
+        expect(dead_code, reason = "the engine over worker lists reads it")
+    )]
+    pub(crate) fn room_on(&self, keys: &[u64], worker: WorkerId) -> (usize, usize) {
+        let (have, mut cur) = self.depth(keys, keys.len(), Ask::Any);
+        let held = self
+            .places
+            .get(&worker)
+            .map_or(0, |&p| self.depth(keys, have, Ask::Holds(p)).0);
+        let mut protected = 0;
+        while cur != NONE {
+            let block = self.block(cur);
+            protected += usize::from(!block.unheld()) * self.holders(block).len();
+            cur = block.before;
+        }
+        (held, self.bound.saturating_sub(protected))
     }
 
     /// The workers the record holds a place for.

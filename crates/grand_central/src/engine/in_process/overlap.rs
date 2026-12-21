@@ -912,12 +912,7 @@ impl PrefixRecord {
                 return None;
             }
             let mut placed = match stamp.stated() {
-                Some(at) if end == keys.len() => {
-                    predictor.record_stamped(&keys[..end], done, target, tick, at, ends)
-                }
-                Some(at) => {
-                    predictor.record_stamped_slice(&keys[..end], done, target, tick, at, ends)
-                }
+                Some(at) => predictor.record_stamped(keys, end, done, target, tick, (at, ends)),
                 None => predictor.record_behind(&keys[..end], done, target, tick),
             };
             if placed < end {
@@ -926,7 +921,7 @@ impl PrefixRecord {
                         let k = done.min(d);
                         let got = match s.max(stamp.stated()) {
                             Some(at) => {
-                                predictor.record_stamped(&keys[..d], k, target, tick, at, ends)
+                                predictor.record_stamped(&keys[..d], d, k, target, tick, (at, ends))
                             }
                             None => predictor.record_behind(&keys[..d], k, target, tick),
                         };
@@ -1904,7 +1899,6 @@ impl Table {
         };
         let (mut waits, epochs) = (false, record.epochs());
         if let Some(waiting) = waiting.filter(|w| !w.writes.is_empty()) {
-            let cap = predictor.bound();
             for (i, w) in waiting.standing(record, epochs.left) {
                 if self.spoken_row(w.target, facts.hash_kind, reader).is_none() {
                     continue;
@@ -1916,14 +1910,12 @@ impl Table {
                 if got > blocks {
                     (blocks, live, fresh, waits) = (got, !timed, false, true);
                     deepest.clear();
-                } else if live && !waits {
-                    continue;
                 }
                 if timed && !live {
                     let d = got as usize;
                     let past = w.keys.get(d).is_some_and(|&next| {
                         predictor.holds_key(next, w.target)
-                            || waiting.held_before(i, w, d, next, cap)
+                            || waiting.held_before(i, w, d, &predictor)
                     });
                     if w.stamped_at(d, past, at, reader.0) {
                         (live, fresh, waits) = (true, false, true);
@@ -2440,6 +2432,16 @@ fn can_merge_ends(ends: &[(usize, Option<u64>)], write: &WaitingWrite, limit: us
     ends.len() + extra <= Waiting::MOST
 }
 
+fn slice_end(p: &WaitingWrite, at: usize) -> usize {
+    let (done, len) = (p.done.min(p.keys.len()), p.keys.len());
+    let step = at.saturating_sub(done) / PrefixRecord::SLICE + 1;
+    let end = (done + step * PrefixRecord::SLICE).min(len);
+    p.ends
+        .iter()
+        .find(|&&(e, _)| e > at && e < end)
+        .map_or(end, |&(e, _)| e)
+}
+
 /// The calling thread's writes of a record that met a held lock, so no decision waits for that
 /// lock; until written only the thread's own reads see them.
 #[derive(Default)]
@@ -2469,15 +2471,43 @@ impl Waiting {
         })
     }
 
-    fn held_before(&self, i: usize, w: &WaitingWrite, d: usize, key: u64, cap: usize) -> bool {
-        d < cap
-            && self.writes[..i].iter().any(|p| {
-                std::ptr::eq(&*p.record, &*w.record)
-                    && p.epochs.left == w.epochs.left
-                    && p.target == w.target
-                    && p.keys.get(d) == Some(&key)
-                    && p.stands()
-            })
+    fn held_before(&self, i: usize, w: &WaitingWrite, d: usize, pred: &PrefixPredictor) -> bool {
+        let same = |p: &WaitingWrite| {
+            std::ptr::eq(&*p.record, &*w.record) && p.epochs.left == w.epochs.left && p.stands()
+        };
+        for (j, p) in self.writes[..i].iter().enumerate() {
+            if !(p.target == w.target && p.keys.get(d) == Some(&w.keys[d]) && same(p)) {
+                continue;
+            }
+            let prefix = &p.keys[..slice_end(p, d)];
+            let (held, room) = pred.room_on(prefix, p.target);
+            let (mut seen, mut n) = ([(WorkerId(0), 0usize); Self::MOST], 0);
+            for q in self.writes[..j]
+                .iter()
+                .filter(|q| q.target != p.target && same(q))
+            {
+                let s = shared(&q.keys, prefix);
+                if s == 0 {
+                    continue;
+                }
+                let (qh, qr) = pred.room_on(&q.keys[..slice_end(q, s - 1)], q.target);
+                let mut add = s.min(qh + qr).saturating_sub(qh);
+                for &(e, _) in q.ends.iter().take_while(|&&(e, _)| e < s) {
+                    let (eh, er) = pred.room_on(&q.keys[..e], q.target);
+                    add = add.max(e.min(eh + er).saturating_sub(eh));
+                }
+                if let Some(slot) = seen[..n].iter_mut().find(|(id, _)| *id == q.target) {
+                    slot.1 = slot.1.max(add);
+                } else if let Some(slot) = seen.get_mut(n) {
+                    (*slot, n) = ((q.target, add), n + 1);
+                }
+            }
+            let extra: usize = seen[..n].iter().map(|&(_, a)| a).sum();
+            if extra + (d + 1).saturating_sub(held) <= room {
+                return true;
+            }
+        }
+        false
     }
 
     #[cold]
