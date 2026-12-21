@@ -79,6 +79,7 @@ struct Linked<D> {
     link: Link,
     /// Zero where the answer stated none.
     would_refuse: i32,
+    session: u64,
     host: Option<D>,
     out: bool,
 }
@@ -986,7 +987,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[inline(always)]
     fn told(
         link: &Link,
-        (told, encode): (proto::Decision, Option<proto::EncodePlaced>),
+        (told, encode, session): (proto::Decision, Option<proto::EncodePlaced>, u64),
         now: Instant,
         asks: wire::Asks,
         beside: impl FnOnce(Option<&proto::EncodePlaced>, &Decision) -> Result<(), wire::Unread>,
@@ -999,6 +1000,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
                     would_refuse: told.would_refuse,
+                    session,
                     host: None,
                     out: false,
                 })),
@@ -1012,6 +1014,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                     unread.to_string(),
                 )))
             }
+        }
+    }
+
+    pub(crate) fn session(&self) -> Option<u64> {
+        match &self.arm {
+            Arm::Link(linked) => Some(linked.session),
+            Arm::Engine { .. } => None,
         }
     }
 
@@ -1167,7 +1176,7 @@ impl DecodeAnswer {
         queued: &mut bool,
     ) -> Self {
         let told = match link.ask_cut(asked, left_out, wait, queued).await {
-            Ok((told, _)) => told,
+            Ok((told, _, _)) => told,
             Err(DecisionUnavailable::Busy(_)) => return Self::Kept(None),
             Err(
                 DecisionUnavailable::InFlight

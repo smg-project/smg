@@ -81,7 +81,7 @@ mod heard_cache_events;
 mod limit_count_only;
 mod limit_trued_up;
 mod pd_admission_window;
-mod unproven_list;
+pub(crate) mod unproven_list;
 
 pub(crate) const MODEL: &str = "sample-model";
 pub(crate) const ANSWER_WAIT_MS: i64 = 50;
@@ -1772,13 +1772,13 @@ async fn a_gateway_that_never_reached_its_controller_counts_from_its_start() {
 
 /// The folder stands in memory where the host has a place for one (`/dev/shm`), where a sync waits
 /// on nothing, so a busy filesystem's sync does not delay the lease renew.
-fn lease_dir() -> tempfile::TempDir {
+pub(crate) fn lease_dir() -> tempfile::TempDir {
     tempfile::tempdir_in("/dev/shm")
         .or_else(|_| tempfile::tempdir())
         .expect("a temp dir")
 }
 
-async fn replica_over(lease: &Path, spec: &Path) -> Controller {
+pub(crate) async fn replica_over(lease: &Path, spec: &Path) -> Controller {
     let mut config = controller_config();
     config.election.lease = LeasePlace::File(lease.to_owned());
     let mut controller = Controller::bind(config)
@@ -1800,7 +1800,7 @@ async fn replica_over(lease: &Path, spec: &Path) -> Controller {
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn front_address(first: SocketAddr) -> (SocketAddr, watch::Sender<SocketAddr>) {
+pub(crate) async fn front_address(first: SocketAddr) -> (SocketAddr, watch::Sender<SocketAddr>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
