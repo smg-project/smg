@@ -10,7 +10,7 @@ fn entry(bands: (i32, i32), starves_ms: u32) -> BandTerms {
         starvation_threshold_ms: starves_ms,
         queue_size: 3,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     }
 }
 
@@ -57,6 +57,37 @@ fn a_starved_ticket_takes_the_next_room_ahead_of_a_higher_band() {
         }
     );
     assert_eq!(ended(spec.pool()), [(-100, TicketEnd::Aged, AGE)]);
+}
+
+#[test]
+fn a_starved_ticket_reads_the_whole_room_over_every_entrys_own_ceiling() {
+    let stating = |bands: (i32, i32), starves_ms: u32, percent: u8| BandTerms {
+        limit_percent: percent,
+        ..entry(bands, starves_ms)
+    };
+    let entries = [
+        stating((-100, -11), 500, 50),
+        stating((-10, i32::MAX), 0, 75),
+    ];
+    let pool = Pool {
+        entries: BandEntries::of(entries),
+        ..Pool::with_room(4)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().booked.set(3);
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let high = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+
+    let under = now + AGE - Duration::from_millis(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
+    assert_eq!(stands(&tickets, low), None, "not starved yet");
+    assert_eq!(stands(&tickets, high), None, "at its entry's ceiling");
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, low), Some(Wait::Now), "the whole room");
+    assert_eq!(stands(&tickets, high), None, "still at its ceiling");
+    assert_eq!(spec.pool().booked.get(), 4);
 }
 
 #[test]

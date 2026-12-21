@@ -12,8 +12,14 @@ use std::{
 
 use parking_lot::Mutex;
 use smg_worker::{
+    identity::{
+        basic::{ConnectionMode, Worker},
+        builder::BasicWorkerBuilder,
+    },
     kv_events::port::BatchOutcome,
     load::state::{one_rank_load, LoadReceiver, LoadSnapshot},
+    model_card::ModelCard,
+    worker::WorkerStatus as ObjStatus,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -32,12 +38,16 @@ use crate::{
         decision::{Decision, Targets},
         decision_engine::Decided,
         decision_slot::DecisionSlot,
-        framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
+        framework::{
+            admission::booked::tests::booked as booked_entries, DecisionScope, Filter, Picker,
+            Scorer, TieBand,
+        },
         in_process::WorkerLists,
         view::{
             self, fingerprint, Candidate, Constraints, PoolFacts, RequestFacts, Role, WireModes,
             WorkerId,
         },
+        InProcess, PlaceRequest, PublishedList,
     },
     policies::{power_of_two::PowerOfTwoMetric, random::Random},
     service::{
@@ -1255,17 +1265,13 @@ fn a_model_each(deciders: &DecisionSlots, count: usize) -> Vec<String> {
 }
 
 fn a_request_each(deciders: &DecisionSlots, gateway: GatewayId, count: usize) -> Vec<u8> {
-    let mut ids: Vec<Option<u8>> = vec![None; count];
-    for id in 1..=u8::MAX {
-        if ids.iter().all(Option::is_some) {
-            break;
-        }
-        let taker = &mut ids[deciders.shard_of(gateway, &[id])];
-        if taker.is_none() {
-            *taker = Some(id);
-        }
-    }
-    ids.into_iter().flatten().collect()
+    (0..count)
+        .map(|s| {
+            (1..=u8::MAX)
+                .find(|&id| deciders.shard_of(gateway, &[id]) == s)
+                .expect("id")
+        })
+        .collect()
 }
 
 type SeenRows = Vec<(u32, u32)>;
@@ -1336,388 +1342,433 @@ fn a_job_holds_its_frame_by_one_pointer() {
     assert!(job <= 64, "a job of {job} bytes beside a frame of {frame}");
 }
 
-#[tokio::test]
-async fn a_models_requests_shard_across_deciders_with_retry_affinity() {
-    assert_eq!(super::shard_of(GATEWAY, &[1], 0), 0);
-    assert_eq!(super::shard_of(GATEWAY, &[1], 1), 0);
-    let across_gateways: BTreeSet<usize> = (0_u64..64)
-        .map(|gateway| super::shard_of(GatewayId(gateway), &[1], 8))
-        .collect();
-    assert!(
-        across_gateways.len() > 1,
-        "different gateways spread across shards: {across_gateways:?}"
-    );
-    for gateway in [GatewayId(0), GatewayId(u64::MAX)] {
-        let across_requests: BTreeSet<usize> = (0_u8..64)
-            .map(|id| super::shard_of(gateway, &[id], 8))
-            .collect();
-        assert!(
-            across_requests.len() > 1,
-            "different request ids spread across shards for {gateway:?}: {across_requests:?}"
-        );
-    }
+fn booked_count(store: &MemoryStore) -> usize {
+    store.deciding(|w| booked_entries(w.spec().engine().admitted().expect("admission")))
+}
 
-    let mut bed = bed(Some(preset("random", 1)), true, (4, 64), []);
-    for id in 1..=48 {
-        assert_eq!(bed.submit(frame(id, u64::from(id))), None);
-    }
-    let mut seen = BTreeSet::new();
-    for _ in 1..=48 {
-        let answer = bed.answer().await;
-        seen.insert(answer.request_id[0]);
-    }
-    assert_eq!(seen.len(), 48);
-    let readers = mem::take(&mut *bed.script.readers.lock());
-    assert_eq!(readers.len(), 96, "two reads a decision");
-    let threads: BTreeSet<String> = readers.into_iter().collect();
-    assert_eq!(
-        threads.len(),
-        4,
-        "one model spreads across all four deciders"
-    );
+fn held_frame(model: &str, id: u8, seed: u64, holds: bool) -> proto::DecideRequest {
+    let mut req = frame_for(model, id, seed);
+    req.facts.as_mut().expect("facts").priority = -100;
+    req.holds_requests = holds;
+    req
+}
 
-    let target_slot = bed.deciders.shard_of(GATEWAY, &[99]);
-    let own = format!("decide-{target_slot}");
-    let first = bed.ask(frame(99, 99)).await;
-    let first_lease = lease_of(&first).id;
-    assert_eq!(bed.store.file_of(LeaseId(first_lease)), target_slot);
-    let repeat = bed.ask(again(frame(99, 99))).await;
-    assert_ne!(lease_of(&repeat).id, first_lease);
-    assert_eq!(bed.store.get(GATEWAY, LeaseId(first_lease)), None);
-    assert_eq!(asked_again(&bed), [0, 1]);
-    let readers = mem::take(&mut *bed.script.readers.lock());
-    assert!(
-        !readers.is_empty() && readers.iter().all(|reader| *reader == own),
-        "{readers:?}"
-    );
+fn assert_all_readers(bed: &Bed, slot: usize) {
+    let home = format!("decide-{slot}");
+    let r = mem::take(&mut *bed.script.readers.lock());
+    assert!(!r.is_empty() && r.iter().all(|t| *t == home), "{r:?}");
+}
+
+struct HookPicker(Arc<dyn Fn(bool) + Send + Sync>);
+impl std::fmt::Debug for HookPicker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HookPicker")
+    }
+}
+impl Lifecycle for HookPicker {
+    fn hears(&self) -> EventSet {
+        EventSet::NONE.with(EventKind::Issued)
+    }
+    fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+        (self.0)(true);
+    }
+}
+impl Picker for HookPicker {
+    fn name(&self) -> &'static str {
+        "hook"
+    }
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+    fn pick(
+        &self,
+        f: &RequestFacts<'_>,
+        c: &[Candidate],
+        k: &[u32],
+        s: &[f32],
+        b: TieBand,
+        o: &mut Targets,
+    ) {
+        (self.0)(false);
+        Random.pick(f, c, k, s, b, o);
+    }
+}
+
+fn holding_hook(limit: u32, hook: Arc<dyn Fn(bool) + Send + Sync>) -> AppliedSpec {
+    let mut cat = StageRegistry::builtin();
+    cat.picker("hook", move || Box::new(HookPicker(Arc::clone(&hook))))
+        .expect("p");
+    let mut doc = PolicySpec::preset("round_robin").expect("preset");
+    doc.generation = 1;
+    doc.profiles.get_mut("round_robin").expect("profile").pick = "hook".into();
+    let lim = serde_json::json!({ "single": [{ "limit": limit, "metrics": [{ "name": "sent.requests" }] }] });
+    holding_with(doc, lim, cat)
+}
+
+fn serve_both(b: &Bed, m: &[String]) -> WorkerId {
+    let (s, o, ms) = (&b.store, &b.reads.objects, [&m[0][..], &m[1][..]]);
+    serving(s, o, "s0", &ms, Role::Single, WireModes::NONE)
+}
+
+fn hold_active(bed: &Bed, req: proto::DecideRequest, gw: GatewayId) -> std_mpsc::SyncSender<()> {
+    let ((reached, held), (go, word)) = (std_mpsc::sync_channel(1), std_mpsc::sync_channel(1));
+    let s = [Step::At(Duration::ZERO), Step::Hold { reached, go: word }];
+    bed.script.steps.lock().extend(s);
+    assert_eq!(bed.submit_at(req, gw, Duration::ZERO), None);
+    held.recv_timeout(PATIENCE).expect("held active");
+    go
+}
+
+fn waiting_lease(
+    gw: GatewayId,
+    request: u64,
+    now: Instant,
+    untold: bool,
+) -> crate::store::LeaseRecord {
+    crate::store::LeaseRecord {
+        lease: Lease::default(),
+        gateway: gw,
+        request,
+        target: WorkerId(1),
+        picked: crate::store::PickRecord::default(),
+        decode: None,
+        untold,
+        term: 1,
+        issued_at: now,
+        dispatch_deadline: now + Duration::from_secs(5),
+        state: LeaseState::ISSUED,
+    }
+}
+
+type LockArgs = (GatewayId, u64, Instant, bool);
+type LockedFile = (std_mpsc::SyncSender<()>, thread::JoinHandle<LeaseId>);
+fn lock_file(store: &Arc<MemoryStore>, slot: u8, (gw, req, now, clean): LockArgs) -> LockedFile {
+    let ((tx, rx), (go_tx, go_rx)) = (std_mpsc::sync_channel(1), std_mpsc::sync_channel(1));
+    let held = Arc::clone(store);
+    let h = thread::spawn(move || {
+        let _s = DecisionSlot::new(slot).enter();
+        let rec = waiting_lease(gw, req, now, clean);
+        let id = held
+            .issue_decided(rec, |_| {
+                tx.send(()).expect("locked");
+                go_rx.recv().expect("release");
+            })
+            .expect("filed")
+            .id;
+        if clean {
+            let hand = Hand::new(gw);
+            held.hand(&hand, id, Said::Released(None, ReleaseReason::ClientGone));
+            held.hand_back(hand);
+        }
+        id
+    });
+    rx.recv_timeout(PATIENCE).expect("file locked");
+    (go_tx, h)
 }
 
 #[tokio::test]
-async fn a_decode_call_routes_to_its_leases_file_even_when_its_request_id_hashes_elsewhere() {
-    let mut document = PolicySpec::pair_presets("random", "random").expect("pair preset");
-    document.generation = 1;
-    let spec = applied(&document);
-    let mut bed = bed(Some(spec), true, (4, 16), []);
-    let prefill = bed.ask(pair_frame(1, true)).await;
-    let lease_id = sides_of(&prefill)[0].0;
-    assert!(bed.store.dispatched(
-        GATEWAY,
-        LeaseId(lease_id),
-        sent(Side::Prefill),
-        bed.script.taken
-    ));
-    let lease_file = bed.store.file_of(LeaseId(lease_id));
-    let home = format!("decide-{lease_file}");
-    let call_id = (2..=u8::MAX)
-        .find(|&req| bed.deciders.shard_of(GATEWAY, &[req]) != lease_file)
-        .expect("some request id hashes to a different shard");
-    bed.script.readers.lock().clear();
-    let decode = bed.ask(call(call_id, lease_id)).await;
-    assert_eq!(sides_of(&decode), [(lease_id, proto::Side::Decode, 0)]);
-    let readers = mem::take(&mut *bed.script.readers.lock());
-    assert!(
-        !readers.is_empty() && readers.iter().all(|reader| *reader == home),
-        "{readers:?}"
-    );
+async fn a_models_requests_shard_across_deciders_with_retry_affinity() {
+    let sh = super::shard_of;
+    assert_eq!((sh(GATEWAY, &[1], 0), sh(GATEWAY, &[1], 1)), (0, 0));
+    let spread = |v: Vec<usize>| v.into_iter().collect::<BTreeSet<_>>().len() > 1;
+    let gws: Vec<_> = (0_u64..64).map(|g| sh(GatewayId(g), &[1], 8)).collect();
+    assert!(spread(gws));
+    for gw in [GatewayId(0), GatewayId(u64::MAX)] {
+        assert!(spread((0_u8..64).map(|id| sh(gw, &[id], 8)).collect()));
+    }
+    let mut b = bed(Some(preset("random", 1)), true, (4, 64), []);
+    for id in 1..=48 {
+        assert_eq!(b.submit(frame(id, u64::from(id))), None);
+    }
+    let mut seen = BTreeSet::new();
+    for _ in 1..=48 {
+        seen.insert(b.answer().await.request_id[0]);
+    }
+    let r = mem::take(&mut *b.script.readers.lock());
+    assert_eq!((seen.len(), r.len()), (48, 96));
+    assert_eq!(r.into_iter().collect::<BTreeSet<_>>().len(), 4);
+    let target = b.deciders.shard_of(GATEWAY, &[99]);
+    let first = lease_of(&b.ask(frame(99, 99)).await).id;
+    assert_eq!(b.store.file_of(LeaseId(first)), target);
+    assert_ne!(lease_of(&b.ask(again(frame(99, 99))).await).id, first);
+    assert_eq!(b.store.get(GATEWAY, LeaseId(first)), None);
+    assert_eq!(asked_again(&b), [0, 1]);
+    assert_all_readers(&b, target);
+    let mut doc = PolicySpec::pair_presets("random", "random").expect("pair");
+    doc.generation = 1;
+    let mut pbed = bed(Some(applied(&doc)), true, (4, 16), []);
+    let id = sides_of(&pbed.ask(pair_frame(1, true)).await)[0].0;
+    let d = pbed
+        .store
+        .dispatched(GATEWAY, LeaseId(id), sent(Side::Prefill), pbed.script.taken);
+    assert!(d);
+    let file = pbed.store.file_of(LeaseId(id));
+    let req = (2..=u8::MAX)
+        .find(|&r| pbed.deciders.shard_of(GATEWAY, &[r]) != file)
+        .expect("diff");
+    pbed.script.readers.lock().clear();
+    let ans = pbed.ask(call(req, id)).await;
+    assert_eq!(sides_of(&ans), [(id, proto::Side::Decode, 0)]);
+    assert_all_readers(&pbed, file);
 }
 
 #[tokio::test]
 async fn concurrent_equal_seed_decisions_keep_unique_pending_bookings_through_filing_and_rollback()
 {
-    use crate::{
-        engine::framework::admission::booked::tests::booked as booked_entries,
-        store::{LeaseRecord, PickRecord},
-    };
-
-    let mut document = PolicySpec::preset("round_robin").expect("preset");
-    document.generation = 1;
-    let load_limits =
-        serde_json::json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
-    let spec = holding_with(document, load_limits, StageRegistry::builtin());
-    let mut bed = bed(Some(spec), true, (2, 8), []);
-    let solo = ready(
-        &bed.store,
-        &bed.reads.objects,
-        "solo-0",
-        "solo",
-        Role::Single,
-        WireModes::NONE,
-    );
-    let ids = a_request_each(&bed.deciders, GATEWAY, 2);
-    let booked_count = |store: &MemoryStore| {
-        store.deciding(|world| {
-            let admitted = world.spec().engine().admitted().expect("admission active");
-            booked_entries(admitted)
-        })
-    };
-    let equal_seed = |id: u8| {
-        let mut req = frame_for("solo", id, 0);
-        req.facts.as_mut().expect("facts").priority = -100;
-        req.holds_requests = true;
-        req
-    };
+    type Gate = (std_mpsc::SyncSender<()>, std_mpsc::Receiver<()>);
+    let pauses: Arc<Mutex<VecDeque<Gate>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let kept = Arc::clone(&pauses);
+    let on_pick = Arc::new(move |issued: bool| {
+        if !issued {
+            if let Some((reached, go)) = kept.lock().pop_front() {
+                reached.send(()).expect("signal");
+                go.recv().expect("resume");
+            }
+        }
+    });
+    let mut bed = bed(Some(holding_hook(1, on_pick)), true, (2, 8), []);
+    let m = a_model_each(&bed.deciders, 2);
+    let solo = serve_both(&bed, &m);
     let taken = bed.script.taken;
-    let hold_file = |store: &Arc<MemoryStore>, slot: u8, request: u64| {
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (go_tx, go_rx) = std_mpsc::sync_channel(1);
-        let held = Arc::clone(store);
-        let worker = thread::spawn(move || {
-            let _acting = DecisionSlot::new(slot).enter();
-            let record = LeaseRecord {
-                lease: Lease::default(),
-                gateway: OTHER,
-                request,
-                target: WorkerId(9_999),
-                picked: PickRecord::default(),
-                decode: None,
-                untold: true,
-                term: 1,
-                issued_at: taken,
-                dispatch_deadline: taken + Duration::from_secs(5),
-                state: LeaseState::ISSUED,
-            };
-            let _ = held.issue_decided(record, |_| {
-                entered_tx.send(()).expect("signal file locked");
-                go_rx.recv().expect("wait for file release");
-            });
-        });
-        entered_rx.recv_timeout(PATIENCE).expect("file locked");
-        (go_tx, worker)
-    };
-    let pause_before_decide = |bed: &Bed, req: proto::DecideRequest| {
-        let (reached, held) = std_mpsc::sync_channel(1);
-        let (go, word) = std_mpsc::sync_channel(1);
-        bed.script
-            .steps
-            .lock()
-            .push_back(Step::Hold { reached, go: word });
+    let pause_pick = |bed: &Bed, req: proto::DecideRequest| {
+        let ((r_tx, r_rx), (g_tx, g_rx)) = (std_mpsc::sync_channel(1), std_mpsc::sync_channel(1));
+        pauses.lock().push_back((r_tx, g_rx));
         assert_eq!(bed.submit(req), None);
-        held.recv_timeout(PATIENCE)
-            .expect("decider paused past work");
-        go
+        r_rx.recv_timeout(PATIENCE).expect("paused");
+        g_tx
     };
-
-    let go_decider0 = pause_before_decide(&bed, equal_seed(ids[0]));
-    let (release_file0, holder0) = hold_file(&bed.store, 0, 9_001);
-    go_decider0.send(()).expect("resume decider 0");
-    settled(|| booked_count(&bed.store) == 1).await;
-
-    let go_decider1 = pause_before_decide(&bed, equal_seed(ids[1]));
-    let (release_file1, holder1) = hold_file(&bed.store, 1, 9_002);
-    go_decider1.send(()).expect("resume decider 1");
-    settled(|| booked_count(&bed.store) == 2).await;
-
-    release_file0.send(()).expect("release file 0");
-    release_file1.send(()).expect("release file 1");
-    holder0.join().expect("holder 0 exits");
-    holder1.join().expect("holder 1 exits");
-    let first = bed.answer().await;
-    let second = bed.answer().await;
-    let (lease0, lease1) = (lease_of(&first).id, lease_of(&second).id);
-    assert_ne!(lease0, lease1);
-    assert_eq!(booked_count(&bed.store), 2);
-
-    let third = bed.ask(equal_seed(ids[1])).await;
-    let Outcome::Queue(queued) = outcome(&third) else {
-        panic!("both equal-seed leases must count toward limit=2: {third:?}");
-    };
-    lifecycle::ticket_given_up(
-        &bed.store,
-        GATEWAY,
-        queued.ticket,
-        ReleaseReason::ClientGone,
-    );
-    let hand = Hand::new(GATEWAY);
-    let gone = Said::Released(None, ReleaseReason::ClientGone);
-    for lease in [lease0, lease1] {
-        bed.store.hand(&hand, LeaseId(lease), gone);
+    let mut held = Vec::new();
+    for (slot, id) in [(0_u8, 1_u8), (1, 2)] {
+        let go = pause_pick(&bed, held_frame(&m[usize::from(slot)], id, 0, true));
+        held.push(lock_file(
+            &bed.store,
+            slot,
+            (OTHER, 9_000 + u64::from(slot), taken, true),
+        ));
+        go.send(()).expect("go");
+        settled(|| booked_count(&bed.store) == usize::from(slot) + 1).await;
     }
-    settled(|| booked_count(&bed.store) == 0).await;
-
-    let go_peer = pause_before_decide(&bed, equal_seed(ids[1]));
-    let (release_peer_file, peer_holder) = hold_file(&bed.store, 1, 9_003);
-    go_peer.send(()).expect("resume peer decider");
+    for (rel, h) in held {
+        rel.send(()).expect("rel");
+        h.join().expect("join");
+    }
+    let l0 = lease_of(&bed.answer().await).id;
+    let l1 = lease_of(&bed.answer().await).id;
+    assert_ne!(l0, l1);
+    assert_eq!(booked_count(&bed.store), 2);
+    let third = bed.ask(held_frame(&m[1], 3, 0, true)).await;
+    let Outcome::Queue(q) = outcome(&third) else {
+        panic!("must queue: {third:?}");
+    };
+    let gone = Said::Released(None, ReleaseReason::ClientGone);
+    lifecycle::ticket_given_up(&bed.store, GATEWAY, q.ticket, ReleaseReason::ClientGone);
+    let hand = Hand::new(GATEWAY);
+    for l in [l0, l1] {
+        bed.store.hand(&hand, LeaseId(l), gone);
+    }
+    settled(|| booked_count(&bed.store) == 0 && bed.store.watches() == 0).await;
+    let go_peer = pause_pick(&bed, held_frame(&m[1], 4, 0, true));
+    let (rel_peer, h_peer) = lock_file(&bed.store, 1, (OTHER, 9_003, taken, true));
+    go_peer.send(()).expect("go peer");
     settled(|| booked_count(&bed.store) == 1).await;
-
     row_taken_out(&bed, solo);
-    let failed = bed.ask(equal_seed(ids[0])).await;
+    let failed = bed.ask(held_frame(&m[0], 5, 0, true)).await;
     assert_eq!(busy(&failed), Reason::Unspecified);
     assert_eq!(booked_count(&bed.store), 1);
-
-    release_peer_file.send(()).expect("release peer file");
-    peer_holder.join().expect("peer holder exits");
-    let peer = bed.answer().await;
-    let peer_lease = lease_of(&peer).id;
+    rel_peer.send(()).expect("rel");
+    h_peer.join().expect("peer");
+    let peer = lease_of(&bed.answer().await).id;
     assert_eq!(booked_count(&bed.store), 1);
-
-    bed.store.hand(&hand, LeaseId(peer_lease), gone);
+    bed.store.hand(&hand, LeaseId(peer), gone);
     settled(|| booked_count(&bed.store) == 0).await;
 }
 
 #[tokio::test]
 async fn a_report_sensitive_stage_waits_for_its_models_active_decider_before_deciding() {
     use crate::service::controller::lifecycle::tests::{a_completed, a_dispatched};
-
     let rows = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(seeing(&rows, Counted)), true, (2, 8), []);
     let owner = bed.deciders.of(MODEL);
-    let home = format!("decide-{owner}");
-    let blocker_model = (0_u32..)
-        .map(|at| format!("blocker-{at}"))
-        .find(|model| bed.deciders.of(model) == owner)
-        .expect("a model on the owner shard");
-    let other_id = (2..=u8::MAX)
+    let blk = (0_u32..)
+        .map(|i| format!("b-{i}"))
+        .find(|m| bed.deciders.of(m) == owner)
+        .expect("m");
+    let other = (2..=u8::MAX)
         .find(|&id| bed.deciders.shard_of(GATEWAY, &[id]) != owner)
-        .expect("a request id hashing to another shard");
-
+        .expect("id");
     let first = bed.ask(frame(1, 1)).await;
     let lease = lease_of(&first).id;
     assert_eq!(bed.store.file_of(LeaseId(lease)), owner);
-
-    let (reached, held) = std_mpsc::sync_channel(1);
-    let (go, word) = std_mpsc::sync_channel(1);
-    bed.script
-        .steps
-        .lock()
-        .extend([Step::At(Duration::ZERO), Step::Hold { reached, go: word }]);
-    assert_eq!(bed.submit(frame_for(&blocker_model, 9, 1)), None);
-    held.recv_timeout(PATIENCE)
-        .expect("owner decider held active past apply");
+    let go = hold_active(&bed, frame_for(&blk, 9, 1), GATEWAY);
     assert_eq!(bed.store.working(), 1);
-
     let hand = Hand::new(GATEWAY);
-    let at = bed.script.taken;
-    lifecycle::dispatched(&bed.store, &hand, &a_dispatched(lease), at).expect("dispatched");
-    lifecycle::tests::completed(&bed.store, &hand, &a_completed(lease, picked(&first)))
-        .expect("completed");
-
+    lifecycle::dispatched(&bed.store, &hand, &a_dispatched(lease), bed.script.taken).expect("d");
+    lifecycle::tests::completed(&bed.store, &hand, &a_completed(lease, picked(&first))).expect("c");
     bed.script.readers.lock().clear();
-    assert_eq!(bed.submit(frame(other_id, 1)), None);
+    assert_eq!(bed.submit(frame(other, 1)), None);
     for _ in 0..32 {
         tokio::task::yield_now().await;
     }
-    assert!(
-        bed.answers.try_recv().is_err(),
-        "same-model report-sensitive request must queue behind active owner"
-    );
-
-    go.send(()).expect("release active owner");
-    let blocked = bed.answer().await;
-    assert_eq!(blocked.request_id, [9]);
-    let second = bed.answer().await;
-    assert_eq!(second.request_id, [other_id]);
-    let readers = mem::take(&mut *bed.script.readers.lock());
-    assert!(
-        !readers.is_empty() && readers.iter().all(|reader| *reader == home),
-        "{readers:?}"
-    );
-    let rows = rows.lock();
-    let read: u32 = rows[1].iter().map(|(count, _)| count).sum();
-    assert_eq!(read, 0, "{rows:?}");
+    assert!(bed.answers.try_recv().is_err());
+    go.send(()).expect("go");
+    assert_eq!(bed.answer().await.request_id, [9]);
+    assert_eq!(bed.answer().await.request_id, [other]);
+    assert_all_readers(&bed, owner);
+    assert_eq!(rows.lock()[1].iter().map(|(c, _)| c).sum::<u32>(), 0);
 }
 
 #[test]
-fn asked_again_falls_back_across_files_and_skips_dispatched_missing_busy_or_locked() {
-    use crate::store::{LeaseRecord, PickRecord};
-
+fn asked_again_tracks_waiting_owners_and_coordinates_busy_or_locked_cleanup() {
+    use crate::store::memory::AskedAgain::{Ended, Missing, Pending};
     let store = Arc::new(MemoryStore::new().with_decision_slots(4));
     let notified = Arc::new(Mutex::new(Vec::new()));
     let heard = Arc::clone(&notified);
-    store.tell_through(move |_, _, found, _, by| {
-        heard.lock().push((found.record.lease.id, by));
-    });
+    store.tell_through(move |_, _, f, _, by| heard.lock().push((f.record.lease.id, by)));
     MemoryStore::set_term(&store, 1);
-    let now = bed(None, false, (1, 1), []).script.taken;
-    let gateway = GatewayId(7);
-    let record_of = move |request: u64| LeaseRecord {
-        lease: Lease::default(),
-        gateway,
-        request,
-        target: WorkerId(1),
-        picked: PickRecord::default(),
-        decode: None,
-        untold: false,
-        term: 1,
-        issued_at: now,
-        dispatch_deadline: now + Duration::from_secs(5),
-        state: LeaseState::ISSUED,
+    let (now, gw) = (bed(None, false, (1, 1), []).script.taken, GatewayId(7));
+    let slot = |n| Some(DecisionSlot::new(n));
+    let get = |id| MemoryStore::get(&store, gw, id);
+    let ask = |r| store.asked_again(gw, r);
+    let issue = |s: u8, r: u64| {
+        let _a = DecisionSlot::new(s).enter();
+        let rec = waiting_lease(gw, r, now, false);
+        store.issue_decided(rec, |_| {}).expect("f").id
     };
-    let issue_on = |slot: u8, request: u64| {
-        let _acting = DecisionSlot::new(slot).enter();
-        store
-            .issue_decided(record_of(request), |_| {})
-            .expect("the lease is filed")
-            .id
-    };
-
-    let cross_id = issue_on(2, 101);
-    let own_id = issue_on(0, 102);
-    let dispatched_id = issue_on(3, 103);
-    let busy_id = issue_on(1, 104);
-    assert!(store.dispatched(gateway, dispatched_id, Dispatch::default(), now));
-
-    let _acting = DecisionSlot::new(0).enter();
-    assert!(store.asked_again(gateway, 101));
-    assert_eq!(MemoryStore::get(&store, gateway, cross_id), None);
-    assert!(store.asked_again(gateway, 102));
-    assert_eq!(MemoryStore::get(&store, gateway, own_id), None);
-    assert!(!store.asked_again(gateway, 103));
-    assert!(MemoryStore::get(&store, gateway, dispatched_id).is_some());
-    assert!(!store.asked_again(gateway, 999));
-    assert_eq!(
-        *notified.lock(),
-        [
-            (cross_id, Some(DecisionSlot::new(2))),
-            (own_id, Some(DecisionSlot::new(0))),
-        ]
-    );
-
-    let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
-    let (done_tx, done_rx) = std_mpsc::sync_channel(1);
-    let busy_store = Arc::clone(&store);
-    let worker = thread::spawn(move || {
-        let _slot = DecisionSlot::new(1).enter();
-        let _at_work = busy_store.at_work();
-        ready_tx.send(()).expect("signal active worker");
-        done_rx.recv().expect("wait for release");
+    let (cross, own, disp, busy) = (issue(2, 101), issue(0, 102), issue(3, 103), issue(1, 104));
+    assert!(store.dispatched(gw, disp, Dispatch::default(), now));
+    let _a = DecisionSlot::new(0).enter();
+    assert_eq!([ask(101), ask(102)], [Ended, Ended]);
+    assert_eq!([ask(103), ask(999)], [Missing, Missing]);
+    assert!(get(cross).is_none() && get(own).is_none() && get(disp).is_some());
+    assert_eq!(*notified.lock(), [(cross, slot(2)), (own, slot(0))]);
+    let ((r_tx, r_rx), (d_tx, d_rx)) = (std_mpsc::sync_channel(1), std_mpsc::sync_channel(1));
+    let s1 = Arc::clone(&store);
+    let w = thread::spawn(move || {
+        let (_s, _w) = (DecisionSlot::new(1).enter(), s1.at_work());
+        r_tx.send(()).expect("active");
+        d_rx.recv().expect("release");
     });
-    ready_rx.recv().expect("worker entered file 1");
-    assert!(!store.asked_again(gateway, 104));
-    done_tx.send(()).expect("release worker");
-    worker.join().expect("worker exits cleanly");
-    assert!(store.asked_again(gateway, 104));
-    assert_eq!(MemoryStore::get(&store, gateway, busy_id), None);
-    assert_eq!(
-        notified.lock().last(),
-        Some(&(busy_id, Some(DecisionSlot::new(1))))
-    );
+    r_rx.recv().expect("entered");
+    assert_eq!([ask(104), ask(999)], [Pending, Missing]);
+    d_tx.send(()).expect("release");
+    w.join().expect("exit");
+    assert!(get(busy).is_none() && ask(104) == Missing);
+    assert_eq!(notified.lock().last(), Some(&(busy, slot(1))));
+    let (rel, peer) = lock_file(&store, 2, (gw, 105, now, false));
+    assert_eq!([ask(105), ask(999)], [Pending, Missing]);
+    rel.send(()).expect("release");
+    let locked = peer.join().expect("exit");
+    assert_eq!(ask(105), Ended);
+    assert!(get(locked).is_none());
+    assert_eq!(notified.lock().last(), Some(&(locked, slot(2))));
+}
 
-    let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-    let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-    let locked_store = Arc::clone(&store);
-    let peer = thread::spawn(move || {
-        let _slot = DecisionSlot::new(2).enter();
-        locked_store
-            .issue_decided(record_of(105), |_| {
-                entered_tx.send(()).expect("signal inside issued callback");
-                release_rx.recv().expect("wait for release");
-            })
-            .expect("the lease is filed")
-            .id
+#[tokio::test]
+async fn policy_apply_enabling_model_affinity_guards_queued_jobs_and_busy_owner_retries() {
+    let mut bed = bed(Some(preset("round_robin", 1)), true, (2, 8), []);
+    let (owner, other) = (bed.deciders.of(MODEL), 1 - bed.deciders.of(MODEL));
+    let mut ids = (1..=u8::MAX).filter(|&id| bed.deciders.shard_of(GATEWAY, &[id]) == other);
+    let (req_id, q_id) = (ids.next().expect("req"), ids.next().expect("queued"));
+    let blk = (1..=u8::MAX)
+        .find(|&id| bed.deciders.shard_of(OTHER, &[id]) == other)
+        .expect("b");
+    let first = lease_of(&bed.ask(frame(req_id, 1)).await).id;
+    assert_eq!(bed.store.file_of(LeaseId(first)), other);
+    let go = hold_active(&bed, frame(blk, 2), OTHER);
+    assert_eq!(bed.submit(frame(q_id, 3)), None);
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&rows);
+    let mut cat = StageRegistry::builtin();
+    cat.picker("seen", move || {
+        Box::new(Counted(Seen {
+            rows: Arc::clone(&kept),
+        }))
+    })
+    .expect("p");
+    let mut doc = PolicySpec::preset("random").expect("preset");
+    doc.generation = 2;
+    doc.profiles.get_mut("random").expect("profile").pick = "seen".into();
+    let d = doc.digest().expect("d");
+    let gen2 = AppliedSpec::validate_digested(&doc, d, &cat, &[]).expect("g2");
+    bed.store.apply(gen2).expect("g2");
+    let pending = bed.ask(again(frame(req_id, 1))).await;
+    assert_eq!(busy(&pending), Reason::Unspecified);
+    assert_eq!(MemoryStore::live(&bed.store, GATEWAY), 1);
+    assert!(MemoryStore::get(&bed.store, GATEWAY, LeaseId(first)).is_some());
+    go.send(()).expect("release");
+    assert_eq!(bed.answer().await.request_id, [blk]);
+    let queued = bed.answer().await;
+    assert_eq!(queued.request_id, [q_id]);
+    assert_eq!(busy(&queued), Reason::Unspecified);
+    assert!(rows.lock().is_empty());
+    settled(|| MemoryStore::get(&bed.store, GATEWAY, LeaseId(first)).is_none()).await;
+    bed.script.readers.lock().clear();
+    let second = lease_of(&bed.ask(again(frame(req_id, 1))).await).id;
+    assert_ne!(second, first);
+    assert_eq!(bed.store.file_of(LeaseId(second)), owner);
+    assert_eq!(MemoryStore::live(&bed.store, GATEWAY), 1);
+    assert_eq!(rows.lock().len(), 1);
+    assert_all_readers(&bed, owner);
+}
+
+#[tokio::test]
+async fn lease_dependent_admission_sees_released_capacity_across_shards_immediately() {
+    let mut bed = bed(Some(holding_under("round_robin", 1)), true, (2, 8), []);
+    let m = a_model_each(&bed.deciders, 2);
+    serve_both(&bed, &m);
+    let ids = a_request_each(&bed.deciders, GATEWAY, 2);
+    let hand = Hand::new(GATEWAY);
+    let gone = Said::Released(None, ReleaseReason::ClientGone);
+    let f = |mi: usize, ii: usize| held_frame(&m[mi], ids[ii], 1, false);
+    let l1 = lease_of(&bed.ask(f(0, 0)).await).id;
+    assert!(matches!(outcome(&bed.ask(f(0, 1)).await), Outcome::Shed(_)));
+    settled(|| bed.store.watches() == 1).await;
+    bed.store.hand(&hand, LeaseId(l1), gone);
+    let l2 = lease_of(&bed.ask(f(0, 1)).await).id;
+    assert_ne!(l2, l1);
+    assert_eq!(MemoryStore::get(&bed.store, GATEWAY, LeaseId(l1)), None);
+    settled(|| bed.store.watches() == 1).await;
+    bed.store.hand(&hand, LeaseId(l2), gone);
+    let l3 = lease_of(&bed.ask(f(1, 1)).await).id;
+    assert_eq!(bed.store.file_of(LeaseId(l3)), 1);
+    assert_eq!(MemoryStore::get(&bed.store, GATEWAY, LeaseId(l2)), None);
+    assert_eq!(booked_count(&bed.store), 1);
+    bed.store.hand(&hand, LeaseId(l3), gone);
+    settled(|| booked_count(&bed.store) == 0).await;
+}
+
+#[tokio::test]
+async fn pending_booking_does_not_remap_nested_in_process_placement_and_release() {
+    let nested_spec = holding_hook(2, Arc::new(|_| {}));
+    let nested_admitted = Arc::clone(nested_spec.engine().admitted().expect("admission"));
+    let nested: &'static InProcess = Box::leak(Box::new(InProcess::new(nested_spec)));
+    let b = <BasicWorkerBuilder>::new("http://nested:8000")
+        .model(ModelCard::new(MODEL))
+        .connection_mode(ConnectionMode::Grpc)
+        .status(ObjStatus::Ready);
+    let w: Arc<dyn Worker> = Arc::new(b.build());
+    let members = Arc::new(PublishedList::new(Arc::from([w])));
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (m, k) = (Arc::clone(&members), Arc::clone(&kept));
+    let hook = Arc::new(move |issued| {
+        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(m.lent()));
+        req.request_id = Some(if issued { "ni" } else { "np" });
+        req.priority = -100;
+        k.lock().push(nested.place(&req).expect("nested").kept());
     });
-    entered_rx
-        .recv()
-        .expect("peer holds file 2 turn in callback");
-    assert!(!store.asked_again(gateway, 105));
-    assert!(!store.asked_again(gateway, 999));
-    release_tx.send(()).expect("release peer callback");
-    let locked_id = peer.join().expect("peer exits cleanly");
-    assert!(store.asked_again(gateway, 105));
-    assert_eq!(MemoryStore::get(&store, gateway, locked_id), None);
-    assert_eq!(
-        notified.lock().last(),
-        Some(&(locked_id, Some(DecisionSlot::new(2))))
-    );
+    let mut bed = bed(Some(holding_hook(2, hook)), true, (2, 8), []);
+    let ctrl = lease_of(&bed.ask(held_frame(MODEL, 1, 42, false)).await).id;
+    assert_eq!(booked_entries(&nested_admitted), 2);
+    kept.lock().clear();
+    assert_eq!(booked_entries(&nested_admitted), 0);
+    let mut after = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    after.request_id = Some("na");
+    after.priority = -100;
+    drop(nested.place(&after).expect("freed"));
+    assert_eq!(booked_entries(&nested_admitted), 0);
+    let gone = Said::Released(None, ReleaseReason::ClientGone);
+    bed.store.hand(&Hand::new(GATEWAY), LeaseId(ctrl), gone);
+    settled(|| booked_count(&bed.store) == 0).await;
 }
 
 /// Bypass the holder to reproduce the interval after store removal but before the worker

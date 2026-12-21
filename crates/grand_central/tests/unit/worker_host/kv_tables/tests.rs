@@ -18,6 +18,7 @@ use crate::{
     worker_host::kv_cursor::{RankCursor, GAP_CLEAR_THRESHOLD},
 };
 
+mod concurrent_recovery;
 mod memory_reclaim;
 mod new_life;
 mod reference;

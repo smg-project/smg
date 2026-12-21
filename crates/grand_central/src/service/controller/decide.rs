@@ -38,6 +38,9 @@ pub(crate) const WINDOW: u32 = 128;
 /// Per-gateway stream cap advertised as `Welcome.max_decide_streams`.
 pub(crate) const MAX_STREAMS: u32 = 256;
 
+/// Minimum open decide streams before native requests run inline on Tokio workers.
+/// Inline streams run serially per task, so the active threshold is `deciders.max(this)` to keep
+/// sharded OS fan-out when fewer streams than deciders are open (including single-stream gateways).
 pub(crate) const INLINE_STREAM_THRESHOLD: u32 = 4;
 
 pub(crate) const NO_SESSION: &str = "no session of this gateway stands on this controller: a decide stream is a present gateway's (say Hello on a Session stream first)";
@@ -320,6 +323,34 @@ impl<S> Answers<S> {
         deciders.busy(id, reason)
     }
 
+    fn stream_ended(&self) -> Option<Status> {
+        if self.presence.as_ref().is_some_and(Presence::is_ended) {
+            return Some(Status::failed_precondition(NO_SESSION));
+        }
+        if self.stop.has_changed().unwrap_or(true) {
+            return Some(Status::unavailable(CLOSING));
+        }
+        None
+    }
+
+    fn abandon(&mut self, decided: wire::Decided) {
+        self.shared.deciders.counts().record_stream_drops(1);
+        if let wire::Decided::Decision { lease, minted, .. } = decided {
+            if let Some(leased) = lease {
+                self.hand.given_up(&leased, ReleaseReason::Abandoned);
+            }
+            if let Some(ticket) = minted {
+                self.hand.unheard(ticket);
+            }
+            self.hand.back();
+        }
+    }
+
+    #[inline]
+    fn inline_threshold(&self) -> u32 {
+        self.shared.deciders.slots().max(INLINE_STREAM_THRESHOLD)
+    }
+
     fn take(&mut self, frame: proto::DecideRequest, allow_inline: bool) -> Result<(), Status> {
         let deciders = &self.shared.deciders;
         let received = deciders.now();
@@ -357,6 +388,10 @@ impl<S> Answers<S> {
         let request = if allow_inline {
             match deciders.try_decide_inline(request, self.gateway, received) {
                 Ok(decided) => {
+                    if let Some(status) = self.stream_ended() {
+                        self.abandon(decided);
+                        return Err(status);
+                    }
                     self.own = Some((self.fenced(decided), true));
                     return Ok(());
                 }
@@ -423,11 +458,8 @@ where
         if this.ended {
             return Poll::Ready(None);
         }
-        if this.presence.as_ref().is_some_and(Presence::is_ended) {
-            return this.end(Status::failed_precondition(NO_SESSION));
-        }
-        if this.stop.has_changed().unwrap_or(true) {
-            return this.end(Status::unavailable(CLOSING));
+        if let Some(status) = this.stream_ended() {
+            return this.end(status);
         }
         let half = (WINDOW / 2).max(1);
         if this.left >= half {
@@ -439,7 +471,7 @@ where
         }
         if this.deciding == 0
             && this.own.is_none()
-            && this.shared.streams.open_streams() >= INLINE_STREAM_THRESHOLD
+            && this.shared.streams.open_streams() >= this.inline_threshold()
             && !this.shared.deciders.has_plugins()
         {
             let Some(inbound) = this.inbound.as_mut() else {

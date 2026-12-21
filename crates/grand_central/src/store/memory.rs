@@ -1548,6 +1548,8 @@ struct Leases {
     remembered: Remembered,
     #[cfg(feature = "controller")]
     in_flight: FxHashMap<GatewayId, u32>,
+    #[cfg(feature = "controller")]
+    waiting: Option<Arc<turn::Waiting>>,
 }
 
 #[cfg(feature = "controller")]
@@ -1912,6 +1914,8 @@ impl Leases {
             remembered: Remembered::default(),
             #[cfg(feature = "controller")]
             in_flight: FxHashMap::with_capacity_and_hasher(GATEWAYS_LAID, Default::default()),
+            #[cfg(feature = "controller")]
+            waiting: None,
         }
     }
 
@@ -2002,6 +2006,10 @@ impl Leases {
         let issued = record.state.is_issued() || decode.is_some_and(|side| side.state.is_issued());
         if issued {
             self.queue(record.dispatch_deadline, key);
+            #[cfg(feature = "controller")]
+            if let Some(waiting) = &self.waiting {
+                waiting.insert((key.0, record.request), key.1);
+            }
         }
     }
 
@@ -2058,6 +2066,7 @@ impl Leases {
         if let Some(booked) = decode.booked.take() {
             free(booked.as_ref(), side_key);
         }
+        unwait_pair(self.waiting.as_deref(), *key, &found, held, decode);
         if !flies {
             let held = entry.remove();
             self.gone(held, key, |_, _| ());
@@ -2140,6 +2149,12 @@ impl Leases {
         } else {
             None
         };
+        #[cfg(feature = "controller")]
+        if let Some(w) = self.waiting.as_deref().filter(|_| {
+            held.record.state.is_issued() || decode.as_ref().is_some_and(|s| s.state.is_issued())
+        }) {
+            w.remove((key.0, held.record.request), key.1);
+        }
         let decoding = decode.as_ref().is_some_and(|side| side.state.is_live());
         self.flown(key.0, held.record.state.is_live() || decoding, false);
         shape(held, decode)
@@ -2202,6 +2217,8 @@ impl Leases {
                     was,
                     held.record.state.is_live() || decode.side.state.is_live(),
                 );
+                #[cfg(feature = "controller")]
+                unwait_pair(self.waiting.as_deref(), *key, &found, held, decode);
             }
             self.flown(key.0, flight.0, flight.1);
             return Some(found);
@@ -2210,6 +2227,10 @@ impl Leases {
             return Some(found);
         }
         held.record.state = LeaseState::Dispatched { at };
+        #[cfg(feature = "controller")]
+        if let Some(w) = &self.waiting {
+            w.remove((key.0, held.record.request), key.1);
+        }
         let Some((target, _)) = held.record.target_at(dispatch.target_index) else {
             #[cfg(feature = "controller")]
             held.record.untaken_at(dispatch.target_index);
@@ -2452,6 +2473,8 @@ impl Leases {
             free(booked.as_ref(), side_key);
         }
         let flies = held.record.state.is_live() || decode.side.state.is_live();
+        #[cfg(feature = "controller")]
+        unwait_pair(self.waiting.as_deref(), *key, &found, held, decode);
         if !flies {
             // The pass's mark, read before the side's slot leaves: what the
             // file remembers of the lease takes this end.
@@ -2604,6 +2627,32 @@ impl Leases {
         let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
         self.abandon(&key)
     }
+}
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn unwait_pair(
+    waiting: Option<&turn::Waiting>,
+    (gateway, lease): Key,
+    before: &Sides,
+    held: &Held,
+    decode: &FiledDecode,
+) {
+    let was = before.record.state.is_issued() || before.decode.is_some_and(|s| s.state.is_issued());
+    let now = held.record.state.is_issued() || decode.side.state.is_issued();
+    if was && !now {
+        if let Some(waiting) = waiting {
+            waiting.remove((gateway, before.record.request), lease);
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskedAgain {
+    Ended,
+    Missing,
+    Pending,
 }
 
 fn marked(record: &mut LeaseRecord, booked: Option<Count>, pair: &Paired) -> Option<Count> {
@@ -2839,23 +2888,29 @@ impl MemoryStore {
 
     #[cfg(feature = "controller")]
     #[cold]
-    pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64) -> bool {
-        let own = self.acting();
-        if self.asked_again_in(own, self.files[own].take(), gateway, request) {
-            return true;
+    pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64) -> AskedAgain {
+        let (own, key) = (self.acting(), (gateway, request));
+        if self.asked_again_in(own, self.files[own].take(), key) == AskedAgain::Ended {
+            return AskedAgain::Ended;
         }
-        for at in 0..self.files.len() {
-            if at == own || !self.files[at].may_act() {
-                continue;
-            }
-            let Some(leases) = self.files[at].try_take() else {
+        for at in (0..self.files.len()).filter(|&at| at != own) {
+            let Some(lease) = self.files[at].waiting.as_deref().and_then(|w| w.find(key)) else {
                 continue;
             };
-            if self.asked_again_in(at, leases, gateway, request) {
-                return true;
+            let outcome = match self.files[at]
+                .may_act()
+                .then(|| self.files[at].try_take())
+                .flatten()
+                .map_or(AskedAgain::Pending, |t| self.asked_again_in(at, t, key))
+            {
+                AskedAgain::Pending => self.hand_abandon_waiting(at, key, lease),
+                other => other,
+            };
+            if outcome != AskedAgain::Missing {
+                return outcome;
             }
         }
-        false
+        AskedAgain::Missing
     }
 
     #[cfg(feature = "controller")]
@@ -2864,18 +2919,19 @@ impl MemoryStore {
         &self,
         at: usize,
         mut leases: turn::Turn<'_>,
-        gateway: GatewayId,
-        request: u64,
-    ) -> bool {
-        if !self.applied(at, &mut leases) {
-            return false;
+        key: (GatewayId, u64),
+    ) -> AskedAgain {
+        match self.apply_frames(at, &mut leases, |_| false, Some(key)) {
+            (false, _) => return AskedAgain::Pending,
+            (true, true) => return AskedAgain::Ended,
+            (true, false) => {}
         }
-        let Some(found) = leases.end_asked_again(gateway, request) else {
-            return false;
+        let Some(found) = leases.end_asked_again(key.0, key.1) else {
+            return AskedAgain::Missing;
         };
         let mut one = turn::OneLoad::default();
         self.tell_abandoned(at, one.world(self), &found);
-        true
+        AskedAgain::Ended
     }
 
     fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {

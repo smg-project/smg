@@ -1,6 +1,6 @@
 //! The decision slots: the threads the controller's decisions run on, each behind one bounded
-//! queue; requests shard by gateway and request ID, report-sensitive stages keep one model on
-//! one decider, and decode calls follow their lease's file.
+//! queue; requests shard by gateway and request ID, or by model under a report-sensitive stage
+//! or lease-dependent admission, and decode calls follow their lease's file.
 
 use std::{
     array,
@@ -8,7 +8,7 @@ use std::{
     io, mem,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
         Arc, OnceLock,
     },
@@ -42,7 +42,7 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
-        framework::{admission::booked::pending_booking, release, Engine},
+        framework::{release, Engine},
         in_process::{self, Asker},
         view::{fingerprint, Phase},
     },
@@ -51,7 +51,8 @@ use crate::{
         proto::{self, busy::Reason},
     },
     store::{
-        AtWork, DecodeIssue, GatewayId, Hand, LeaseRefused, LookOutcome, MemoryStore, StoreSnapshot,
+        memory::AskedAgain, AtWork, DecodeIssue, GatewayId, Hand, LeaseRefused, LookOutcome,
+        MemoryStore, StoreSnapshot,
     },
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, DISPATCH_TTL},
     worker_host::{Members, Objects},
@@ -284,6 +285,30 @@ pub(crate) fn shard_of(gateway: GatewayId, request_id: &[u8], deciders: usize) -
     Draw::new(fingerprint(request_id) ^ gateway.0).below(deciders)
 }
 
+fn affinity(engine: &Engine, request: &Checked) -> (bool, bool) {
+    let model = request.model();
+    let admitted = engine.admitted();
+    let cap = engine.needs().session_in_flight;
+    let check = |phase| {
+        let admits = admitted.is_some_and(|on| {
+            (on.has_load_limits() && engine.admission_for(model, phase).is_some())
+                || (on.trues_up() && engine.admits_for(model, phase))
+        }) || (cap && engine.needs_for(model, phase).session_in_flight);
+        (engine.refuses_by_reports(model, phase), admits)
+    };
+    let (mut r, mut a) = check(request.phase());
+    if request.phase() == Phase::Prefill {
+        for phase in [Phase::Decode, Phase::Encode] {
+            if phase == Phase::Encode && !request.carries_items() {
+                continue;
+            }
+            let (pr, pa) = check(phase);
+            (r, a) = (r || pr, a || pa);
+        }
+    }
+    (r, a)
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DecideStats {
     busy: [AtomicU64; 9],
@@ -439,56 +464,27 @@ struct Mark {
     said: AtomicU64,
 }
 
-static NEXT_CONTROLLER_ID: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Default)]
-struct InlineScratch {
-    controller_id: u64,
-    part: usize,
-    frames: FrameBuffers,
-    sample_count: SampleCount,
-    faulted: bool,
+thread_local! {
+    static INLINE_FRAMES: RefCell<FrameBuffers> = RefCell::new(FrameBuffers::default());
 }
 
-thread_local! {
-    static INLINE_SCRATCH: RefCell<InlineScratch> = RefCell::new(InlineScratch::default());
+#[derive(Default)]
+struct SlotState {
+    sample_count: SampleCount,
+    faulted: bool,
+    inline: Option<(FrameLoads, FrameBlockSizes)>,
 }
 
 #[repr(align(128))]
-struct InlinePart(Mutex<(FrameLoads, FrameBlockSizes)>);
-
-struct InlineState {
-    id: u64,
-    parts: Box<[InlinePart]>,
-}
-
-impl InlineState {
-    fn of(reads: &Reads) -> Self {
-        let count = thread::available_parallelism()
-            .map_or(PARTS, usize::from)
-            .max(PARTS);
-        let parts = (0..count)
-            .map(|_| {
-                InlinePart(Mutex::new((
-                    FrameLoads::of(reads.loads.clone()),
-                    FrameBlockSizes::of(reads.objects.kv_tables()),
-                )))
-            })
-            .collect();
-        Self {
-            id: NEXT_CONTROLLER_ID.fetch_add(1, Ordering::Relaxed),
-            parts,
-        }
-    }
-}
+#[derive(Default)]
+struct SlotLock(Mutex<SlotState>);
 
 #[derive(Default)]
 struct Shared {
     mark: Mark,
     samples: OnceLock<Box<[Mutex<Samples>]>>,
     block_sizes: SharedSaid,
-    next_inline: AtomicUsize,
-    inline: OnceLock<InlineState>,
+    slots: Box<[SlotLock]>,
 }
 
 type Answered = Result<(u64, Decision, Option<wire::Leased>), Reason>;
@@ -583,8 +579,8 @@ impl Drop for Unwound {
 
 impl DecisionSlots {
     pub(crate) fn start(deciders: usize, depth: usize, reads: &Reads) -> io::Result<Self> {
-        // A decider issues into a file of its own: the store was made for
-        // this count of deciders, or its one file would have two writers.
+        // Each logical slot maps 1:1 to a store lease file; queued deciders and
+        // inline Tokio workers serialize per slot through `Shared::slots`.
         let deciders = deciders.clamp(1, DecisionSlot::COUNT);
         if reads.store.decision_slots() != deciders {
             let files = "the store's files of leases are not one a decider";
@@ -594,7 +590,11 @@ impl DecisionSlots {
         // first stays: this gives it for deciders started with no such state.
         lifecycle::tells(&reads.store, &reads.objects);
         let told = Arc::new(watch::Sender::new(false));
-        let shared = Arc::new(Shared::default());
+        let slots = (0..deciders).map(|_| SlotLock::default()).collect();
+        let shared = Arc::new(Shared {
+            slots,
+            ..Shared::default()
+        });
         let queues = (0..deciders)
             .map(|index| {
                 let (queue, jobs) = sync_channel(depth.max(1));
@@ -655,12 +655,6 @@ impl DecisionSlots {
         shard_of(gateway, request_id, self.queues.len())
     }
 
-    fn by_reports(&self, request: &Checked) -> bool {
-        self.reads
-            .store
-            .deciding(|world| by_reports_in(world, request))
-    }
-
     pub(crate) fn now(&self) -> Instant {
         (self.reads.clock)()
     }
@@ -675,6 +669,11 @@ impl DecisionSlots {
 
     pub(crate) fn counts(&self) -> &Arc<DecideStats> {
         &self.reads.counts
+    }
+
+    #[inline]
+    pub(crate) fn slots(&self) -> u32 {
+        u32::try_from(self.queues.len()).unwrap_or(u32::MAX)
     }
 
     #[inline]
@@ -694,53 +693,57 @@ impl DecisionSlots {
             return Err(request);
         }
         self.reads.store.deciding(|world| {
-            if world.spec().has_plugins() || by_reports_in(world, &request) {
+            if world.spec().has_plugins()
+                || affinity(world.spec().engine(), &request) != (false, false)
+            {
                 return Err(request);
             }
-            let inline = self
-                .shared
-                .inline
-                .get_or_init(|| InlineState::of(&self.reads));
+            // Shard by `(gateway, request_id)` so an `again` retry routes to this slot's decider,
+            // where `asked_again` blocks on its own file and `slots[slot]` orders it after filing.
+            let slot = self.shard_of(gateway, request.id());
+            let Some(mut state) = self.shared.slots[slot].0.try_lock() else {
+                return Err(request);
+            };
             let mut slot_request = Some(request);
-            let answered = INLINE_SCRATCH.try_with(|cell| {
-                let mut scratch = cell.try_borrow_mut().ok()?;
+            let answered = INLINE_FRAMES.try_with(|cell| {
+                let mut frames = cell.try_borrow_mut().ok()?;
                 let request = slot_request.take()?;
-                if scratch.controller_id != inline.id {
-                    let next = self.shared.next_inline.fetch_add(1, Ordering::Relaxed);
-                    *scratch = InlineScratch {
-                        controller_id: inline.id,
-                        part: next % inline.parts.len(),
-                        ..InlineScratch::default()
-                    };
-                }
-                let scratch = &mut *scratch;
-                let slot = self.shard_of(gateway, request.id());
                 let _acting = u8::try_from(slot)
                     .ok()
                     .map(|n| DecisionSlot::new(n).enter());
-                let mut part_state = inline.parts[scratch.part].0.lock();
-                let (loads, block_sizes) = &mut *part_state;
+                let SlotState {
+                    sample_count,
+                    faulted,
+                    inline,
+                } = &mut *state;
+                let (loads, block_sizes) = inline.get_or_insert_with(|| {
+                    (
+                        FrameLoads::of(self.reads.loads.clone()),
+                        FrameBlockSizes::of(self.reads.objects.kv_tables()),
+                    )
+                });
                 let mut run = DecideRun {
                     reads: &self.reads,
                     shared: &self.shared,
-                    frames: &mut scratch.frames,
+                    frames: &mut frames,
                     loads: loads.newest(),
                     block_sizes,
-                    sample_count: &mut scratch.sample_count,
-                    faulted: &mut scratch.faulted,
+                    sample_count,
+                    faulted,
                     caught: false,
                     slot,
-                    part: scratch.part,
                     working: None,
                 };
-                let (answer, marked) = run.answer(request, gateway, received, Some(world));
-                if let Some(term) = marked {
-                    Deciding::leave_at(&self.shared, term);
-                }
-                Some(answer)
+                Some(run.answer(request, gateway, received, Some(world)))
             });
+            drop(state);
             match answered {
-                Ok(Some(answer)) => Ok(answer),
+                Ok(Some((answer, marked))) => {
+                    if let Some(term) = marked {
+                        Deciding::leave_at(&self.shared, term);
+                    }
+                    Ok(answer)
+                }
                 _ => slot_request.map_or_else(
                     || {
                         Ok(wire::Decided::Frame(
@@ -753,15 +756,19 @@ impl DecisionSlots {
         })
     }
 
-    /// A decode call goes to its lease's file, a report-sensitive stage to its model's decider,
-    /// else the `(gateway, request_id)` shard; `Some` is the request back with why it took no place.
+    /// A decode call goes to its lease's file, a report-sensitive stage or lease-dependent admission
+    /// to its model's decider, else the `(gateway, request_id)` shard; `Some` is the request back.
     pub(crate) fn submit(&self, job: Job) -> Option<(Refused, Job)> {
         let home = job.request.decode_of().and_then(|lease| {
             let file = self.reads.store.file_of(lease);
             self.queues.get(file)
         });
         let queue = home.unwrap_or_else(|| {
-            let slot = if self.queues.len() > 1 && self.by_reports(&job.request) {
+            let pinned = self.queues.len() > 1
+                && self.reads.store.deciding(|world| {
+                    affinity(world.spec().engine(), &job.request) != (false, false)
+                });
+            let slot = if pinned {
                 self.of(job.request.model())
             } else {
                 self.shard_of(job.gateway, job.request.id())
@@ -773,19 +780,6 @@ impl DecisionSlots {
             Err(TrySendError::Full(job)) => Some((Refused::Full, job)),
             Err(TrySendError::Disconnected(job)) => Some((Refused::Gone, job)),
         }
-    }
-}
-
-fn by_reports_in(world: &StoreSnapshot, request: &Checked) -> bool {
-    let engine = world.spec().engine();
-    let model = request.model();
-    match request.phase() {
-        Phase::Prefill => {
-            engine.refuses_by_reports(model, Phase::Prefill)
-                || engine.refuses_by_reports(model, Phase::Decode)
-                || (request.carries_items() && engine.refuses_by_reports(model, Phase::Encode))
-        }
-        phase => engine.refuses_by_reports(model, phase),
     }
 }
 
@@ -820,6 +814,7 @@ struct Deciding {
 
 impl Deciding {
     fn run(mut self, jobs: &Receiver<Job>) {
+        let shared = Arc::clone(&self.shared);
         loop {
             let job = match jobs.try_recv() {
                 Ok(job) => job,
@@ -827,6 +822,14 @@ impl Deciding {
                 Err(TryRecvError::Empty) => {
                     let Some(job) = self.wait(jobs) else { break };
                     job
+                }
+            };
+            let mut slot = match shared.slots[self.index].0.try_lock() {
+                Some(slot) => slot,
+                None => {
+                    // Clear at_work and settle before blocking so inline rollback cannot spin on a full ring.
+                    self.rest();
+                    shared.slots[self.index].0.lock()
                 }
             };
             // The thread acts as its decider for this job: a local, so the
@@ -842,11 +845,13 @@ impl Deciding {
                 received,
                 answers,
             } = job;
-            let answer = self.answer(request, gateway, received);
+            let answer = self.answer_in(Some(&mut slot), request, gateway, received);
             if let Err(refused) = answers.try_send(answer) {
                 self.reads.counts.record_unsent(&refused);
                 self.unsent(gateway, refused.into_inner());
             }
+            drop(_acting);
+            drop(slot);
             if let Some(term) = self.marked.take() {
                 Self::leave_at(&self.shared, term);
             }
@@ -953,23 +958,37 @@ impl Deciding {
         leave(term);
     }
 
+    #[cfg(test)]
     fn answer(
         &mut self,
         request: Box<Checked>,
         gateway: GatewayId,
         received: Instant,
     ) -> wire::Decided {
+        self.answer_in(None, request, gateway, received)
+    }
+
+    fn answer_in(
+        &mut self,
+        slot: Option<&mut SlotState>,
+        request: Box<Checked>,
+        gateway: GatewayId,
+        received: Instant,
+    ) -> wire::Decided {
+        let (sample_count, faulted) = match slot {
+            Some(slot) => (&mut slot.sample_count, &mut slot.faulted),
+            None => (&mut self.sample_count, &mut self.faulted),
+        };
         let mut run = DecideRun {
             reads: &self.reads,
             shared: &self.shared,
             frames: &mut self.frames,
             loads: self.loads.newest(),
             block_sizes: &mut self.block_sizes,
-            sample_count: &mut self.sample_count,
-            faulted: &mut self.faulted,
+            sample_count,
+            faulted,
             caught: mem::take(&mut self.caught),
             slot: self.index,
-            part: self.index,
             working: self.working.as_ref(),
         };
         let (answer, marked) = run.answer(request, gateway, received, None);
@@ -990,7 +1009,6 @@ struct DecideRun<'a> {
     faulted: &'a mut bool,
     caught: bool,
     slot: usize,
-    part: usize,
     working: Option<&'a AtWork>,
 }
 
@@ -1062,7 +1080,7 @@ impl DecideRun<'_> {
             wire::Decided::Frame(_) => 1,
         };
         let took = last_read.saturating_duration_since(received);
-        let part = self.reads.counts.part(self.part);
+        let part = self.reads.counts.part(self.slot);
         part.answer_times[outcome].record(took);
         if overlap.of != 0 && overlap.source != OverlapSource::Map {
             part.match_ratios.record(overlap.blocks, overlap.of);
@@ -1105,7 +1123,7 @@ impl DecideRun<'_> {
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
                     Some(lease) => self.decode_asked_again(gateway, lease),
-                    None => self.asked_again(request, gateway),
+                    None => self.asked_again(request, gateway)?,
                 }
             }
         }
@@ -1117,10 +1135,15 @@ impl DecideRun<'_> {
     }
 
     #[cold]
-    fn asked_again(&self, request: &Checked, gateway: GatewayId) {
+    fn asked_again(&self, request: &Checked, gateway: GatewayId) -> Result<(), Reason> {
         let Reads { store, counts, .. } = &self.reads;
-        let ended = store.asked_again(gateway, fingerprint(request.id()));
-        counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+        let ended = match store.asked_again(gateway, fingerprint(request.id())) {
+            AskedAgain::Ended => 1,
+            AskedAgain::Missing => 0,
+            AskedAgain::Pending => return Err(Reason::Unspecified),
+        };
+        counts.again[ended].fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     #[cold]
@@ -1171,41 +1194,55 @@ impl DecideRun<'_> {
             }
         };
         let taken = taken.placed(self.working);
-        let (frames, own) = (&mut *self.frames, counts.part(self.part));
+        let (frames, own) = (&mut *self.frames, counts.part(self.slot));
         let caught = &mut self.caught;
         let loads = self.loads;
+        let slot = self.slot;
         let working = self.working.is_some();
         let mut order = |world: &StoreSnapshot| {
+            let stages = world.spec().engine();
+            let (reports, admits) = affinity(stages, request);
+            let deciders = store.decision_slots();
+            if deciders > 1
+                && request.decode_of().is_none()
+                && (reports || admits)
+                && decider_of(request.model(), deciders) != slot
+            {
+                return Err(Reason::Unspecified);
+            }
+            if let Some(at_work) = taken.place.filter(|_| !reports && admits) {
+                at_work.apply_waiting();
+            }
+            let _pending = (!matches!(entry, Entry::Decode(_)))
+                .then(|| stages.admitted())
+                .flatten()
+                .map(|admitted| admitted.pending_booking());
             // The lease is filed and the stages notified before the read that lets the answer
             // leave, so that read judges both.
-            let engine = {
-                let _pending = pending_booking();
-                match entry {
-                    Entry::Single => {
-                        let decided = frame_decision::decide(
-                            store, world, objects, &taken, frames, loads, own,
-                        );
-                        made(decided, caught).map(|(decision, booked)| {
-                            let filed = filing::issue(
-                                store, world, objects, &taken, term, &decision, booked,
-                            );
-                            (decision, filed, FiledBeside::Alone)
-                        })
-                    }
-                    Entry::Prefill => {
-                        let theirs = (&mut *frames, loads, own);
-                        prefill(store, world, objects, &taken, term, theirs, caught)
-                    }
-                    Entry::Decode(lease) => {
-                        let theirs = (&mut *frames, loads, own);
-                        decode_call(store, world, objects, &taken, lease, theirs, caught)
-                    }
-                    Entry::DecodeAlone => {
-                        let theirs = (&mut *frames, loads, own, counts.as_ref());
-                        decode_alone(store, world, objects, &taken, term, theirs, caught)
-                    }
+            let engine = match entry {
+                Entry::Single => {
+                    let decided =
+                        frame_decision::decide(store, world, objects, &taken, frames, loads, own);
+                    made(decided, caught).map(|(decision, booked)| {
+                        let filed =
+                            filing::issue(store, world, objects, &taken, term, &decision, booked);
+                        (decision, filed, FiledBeside::Alone)
+                    })
+                }
+                Entry::Prefill => {
+                    let theirs = (&mut *frames, loads, own);
+                    prefill(store, world, objects, &taken, term, theirs, caught)
+                }
+                Entry::Decode(lease) => {
+                    let theirs = (&mut *frames, loads, own);
+                    decode_call(store, world, objects, &taken, lease, theirs, caught)
+                }
+                Entry::DecodeAlone => {
+                    let theirs = (&mut *frames, loads, own, counts.as_ref());
+                    decode_alone(store, world, objects, &taken, term, theirs, caught)
                 }
             };
+            drop(_pending);
             // The answer leaves under the term it was made under, or `Busy` does. Read before
             // propagating an engine refusal so its time includes the engine.
             let handed = clock();

@@ -455,10 +455,11 @@ impl Loaded<'_, '_> {
                 let now = Instant::now();
                 let reopened = admitted.restated_of(&went(), &self.object.clock, now);
                 let order = (list.model(), listed.pools());
-                let (taken, deferred) = tickets.handed(&room, order, self.document, now);
+                let (taken, deferred, wakes) = tickets.handed(&room, order, self.document, now);
                 if !taken {
                     list.owe();
                 }
+                drop(wakes);
                 tickets.seek_deferred(deferred, now);
                 if reopened {
                     tickets.reported(self.document, now);
@@ -821,6 +822,7 @@ impl InProcess {
             (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
             _ => false,
         };
+        let mut wakes = None;
         let (owes, deferred) = {
             let mut state = listed.lock_handoff();
             'hand: {
@@ -840,7 +842,8 @@ impl InProcess {
                     break 'hand (false, None);
                 };
                 let same_room = current.number() == room.number();
-                let (taken, deferred) = self.tickets.handed(&current, order, &*rooms, now);
+                let (taken, deferred, pending) = self.tickets.handed(&current, order, &*rooms, now);
+                wakes = Some(pending);
                 if taken {
                     *state = Handoff::Done;
                     break 'hand (false, deferred);
@@ -857,6 +860,7 @@ impl InProcess {
                 (true, deferred)
             }
         };
+        drop(wakes);
         // Run deferred eviction only after releasing `listed.lock_handoff()` so a victim's
         // synchronous waker dropping another guard cannot deadlock on it.
         self.tickets.seek_deferred(deferred, now);
@@ -870,6 +874,8 @@ impl InProcess {
 pub(crate) trait LoadReleased: Sync {
     fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16);
 
+    fn in_flight_replica(&'static self, worker: WorkerId, rank: u16);
+
     fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target);
 
     fn in_flight_wake_id(&self) -> usize;
@@ -878,6 +884,10 @@ pub(crate) trait LoadReleased: Sync {
 impl LoadReleased for InProcess {
     fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16) {
         Self::in_flight_guard_dropped(self, worker, rank);
+    }
+
+    fn in_flight_replica(&'static self, worker: WorkerId, rank: u16) {
+        let _ = Self::replica_guard_added(self, worker, rank, None);
     }
 
     fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
@@ -899,6 +909,7 @@ impl LoadReleased for InProcess {
 }
 
 /// Where the placement's end also runs, the second rejudge is an idempotent no-op.
+#[derive(Clone)]
 pub(crate) struct InFlightDrop {
     door: &'static dyn LoadReleased,
     worker: WorkerId,
@@ -912,6 +923,11 @@ impl InFlightDrop {
 
     pub(crate) fn matches(&self, door: &dyn LoadReleased, worker: WorkerId, rank: u16) -> bool {
         ptr::addr_eq(self.door, door) && self.worker == worker && self.rank == rank
+    }
+
+    pub(crate) fn replicate(&self) -> Self {
+        self.door.in_flight_replica(self.worker, self.rank);
+        self.clone()
     }
 }
 

@@ -25,7 +25,7 @@ use self::{
 use super::{picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     engine::{
-        decision::{Decision, Target, ADMISSION_LIMIT},
+        decision::{Decision, ShedReason, Target, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         in_process::{
             document::InForce,
@@ -689,6 +689,25 @@ impl<G: Generation> Asked<'_, G> {
     #[must_use]
     pub fn refused(&self) -> bool {
         matches!(&self.answer, Ok((held, _)) if picked(held.decision()).is_err())
+    }
+
+    /// The non-zero controller session that answered this ask, or `None` when no controller answered.
+    #[must_use]
+    pub fn session(&self) -> Option<u64> {
+        self.answer
+            .as_ref()
+            .ok()
+            .and_then(|(held, _)| held.session())
+    }
+
+    /// Whether the controller shed the request for having no endpoints.
+    #[must_use]
+    pub fn shed_no_endpoints(&self) -> bool {
+        matches!(
+            &self.answer,
+            Ok((held, _))
+                if matches!(held.decision(), Decision::Shed(s) if s.reason == ShedReason::NoEndpoints)
+        )
     }
 
     /// Places `request` by the controller's answer, restated against the current lists.

@@ -439,3 +439,81 @@ fn a_worker_said_gone_and_back_at_its_address_serves_its_sessions_again() {
     }
     assert_eq!(sent(&both, 9), first, "it has its key again");
 }
+
+#[test]
+fn forget_prefixes_clears_prefix_records_without_dropping_session_pins() {
+    let spec = AppliedSpec::validate(&handed_whole_of(under_sessions(RulePlaced::Told)))
+        .expect("the document validates");
+    let (engine, list) = (InProcess::new(spec), pool(2));
+    let members = PublishedList::new(Arc::clone(&list));
+    let prompt_a: Vec<u32> = (0..64).collect();
+    let prompt_b: Vec<u32> = (10_000..10_064).collect();
+    let decide_with = |tokens: &[u32], session: Option<u64>| {
+        let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+        let mut asked = request();
+        if let Some(key) = session {
+            asked.facts.session_key = Identity::hashed(key);
+        }
+        hashes.write_to(&mut asked.facts);
+        let asks = Asks::of(asked, Some(&members));
+        let now = Instant::now();
+        let mut guard =
+            DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now).expect("a decision");
+        let pick = *guard.decision().pick().expect("a pick");
+        let target = guard.take(0).expect("a target");
+        guard.dispatched(now);
+        guard.completed(
+            &Outcome {
+                side: Side::Single,
+                served: target.id,
+                status: 200,
+                class: TransportClass::Ok,
+                ttft_micros: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                duration_micros: 0,
+                tokens_cached: 0,
+            },
+            now,
+        );
+        (target.position as usize, target.id, pick.session_verdict)
+    };
+
+    list[1].increment_load();
+    list[1].increment_load();
+    let (first, first_id, _) = decide_with(&prompt_a, Some(42));
+    assert_eq!(first, 0);
+    list[1].decrement_load();
+    list[1].decrement_load();
+
+    list[0].increment_load();
+    list[0].increment_load();
+    let (second, second_id, _) = decide_with(&prompt_b, None);
+    assert_eq!(second, 1);
+
+    let held_ids = || {
+        let mut ids: Vec<WorkerId> = engine
+            .affinity()
+            .held()
+            .into_iter()
+            .flat_map(|(_, workers)| workers)
+            .collect();
+        ids.sort_by_key(|id| id.0);
+        ids
+    };
+    let mut both_ids = vec![first_id, second_id];
+    both_ids.sort_by_key(|id| id.0);
+    assert_eq!(held_ids(), both_ids);
+
+    engine.forget_prefixes::<&str>(&[]);
+    assert_eq!(held_ids(), both_ids);
+
+    engine.forget_prefixes(&[list[0].url()]);
+    assert_eq!(held_ids(), vec![second_id]);
+
+    let (pinned_pos, pinned_id, verdict) = decide_with(&prompt_b, Some(42));
+    assert_eq!(
+        (pinned_pos, pinned_id, verdict),
+        (0, first_id, SessionVerdict::Pinned)
+    );
+}
