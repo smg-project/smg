@@ -359,6 +359,7 @@ struct ProbeCompletion {
     expected_revision: u64,
     launched_status: WorkerStatus,
     probe_result: WorkerResult<()>,
+    failure_seq: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -1138,6 +1139,10 @@ fn queue_due_probes<G: Generation>(
         in_flight.insert(worker_id.clone());
         probes.push(Box::pin(async move {
             let probe_result = worker.check_health_async().await;
+            let failure_seq = probe_result
+                .is_ok()
+                .then(|| liveness::contact_failure_seq(&worker))
+                .flatten();
             if probe_result.is_ok() && engine_id_may_be_stale(launched_status, worker.as_ref()) {
                 let timeout =
                     Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
@@ -1149,6 +1154,7 @@ fn queue_due_probes<G: Generation>(
                 expected_revision,
                 launched_status,
                 probe_result,
+                failure_seq,
             }
         }));
     }
@@ -1169,6 +1175,7 @@ async fn apply_probe_completion<G: Generation>(
         expected_revision,
         launched_status,
         probe_result,
+        failure_seq,
     } = completion;
 
     let probe_ok = match probe_result {
@@ -1198,7 +1205,7 @@ async fn apply_probe_completion<G: Generation>(
                     .is_some_and(|w| Arc::ptr_eq(&w, &worker))
                     && worker.revision() == expected_revision;
                 if matches {
-                    liveness::on_probe_passed(&worker);
+                    liveness::on_probe_passed_if_seq(&worker, failure_seq);
                 }
                 matches
             })

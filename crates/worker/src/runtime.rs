@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
@@ -676,23 +676,18 @@ pub struct WorkerRuntime {
     /// In [`super::health::liveness::now_ms`] milliseconds.
     last_contact_ms: AtomicU64,
     last_sibling_contact_ms: AtomicU64,
-    last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     contact_state: AtomicU64,
     unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
     engine_stalled: AtomicBool,
-    last_load_sample: AtomicUsize,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
     warmup_base_admitted_ms: AtomicU64,
     warmup_base_blocks: AtomicUsize,
     divert_until_ms: AtomicU64,
-    /// Zero while idle; the wedged rule's no-progress clock starts here, not at registration or the
-    /// last token before an idle spell.
-    busy_since_ms: AtomicU64,
-    tracked_in_flight: AtomicUsize,
-    producing_streams: AtomicUsize,
+    /// Per-engine streaming activity counters and busy clock.
+    activity: ArcSwap<EngineActivity>,
     /// One lock for the whole book: a request's end racing another's start would otherwise lose
     /// the busy interval.
     prefill: Mutex<PrefillBook>,
@@ -701,6 +696,89 @@ pub struct WorkerRuntime {
     load_observers_write: Mutex<u64>,
     kv_events: OnceLock<Box<KvEventStats>>,
     pub(crate) liveness_guard: ArcSwapOption<LivenessGuard>,
+}
+
+/// Per-engine streaming activity and busy-clock state, shared across same-engine replacements and
+/// replaced when a worker moves to a different engine identity.
+#[derive(Debug)]
+pub struct EngineActivity {
+    last_token_ms: AtomicU64,
+    busy_since_ms: AtomicU64,
+    active_requests: AtomicUsize,
+    tracked_in_flight: AtomicUsize,
+    producing_streams: AtomicUsize,
+    last_load_sample: AtomicUsize,
+}
+
+impl EngineActivity {
+    pub(crate) fn new(now_ms: u64) -> Self {
+        Self {
+            last_token_ms: AtomicU64::new(now_ms),
+            busy_since_ms: AtomicU64::new(0),
+            active_requests: AtomicUsize::new(0),
+            tracked_in_flight: AtomicUsize::new(0),
+            producing_streams: AtomicUsize::new(0),
+            last_load_sample: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn note_tracked_started(&self) {
+        self.note_tracked_started_at(super::health::liveness::now_ms());
+    }
+
+    pub fn note_tracked_started_at(&self, now_ms: u64) {
+        if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.busy_since_ms.store(now_ms.max(1), Ordering::Relaxed);
+        }
+    }
+
+    pub fn note_tracked_ended(&self) {
+        let _ =
+            self.tracked_in_flight
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |tracked| {
+                    Some(tracked.saturating_sub(1))
+                });
+    }
+
+    pub fn note_output_started(&self) {
+        self.producing_streams.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_output_ended(&self) {
+        let _ = self
+            .producing_streams
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    pub fn output_silence(&self) -> Option<Duration> {
+        (self.producing_streams.load(Ordering::Relaxed) > 0)
+            .then(|| WorkerRuntime::age_of(self.last_token_ms.load(Ordering::Relaxed)))
+    }
+
+    pub fn note_engine_progress_at(&self, now: u64) {
+        if self.last_token_ms.load(Ordering::Relaxed) != now {
+            self.last_token_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_request_started(&self) {
+        if self.active_requests.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.busy_since_ms
+                .store(super::health::liveness::now_ms().max(1), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_request_ended(&self) {
+        if self
+            .active_requests
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            self.busy_since_ms.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Low on purpose: a higher prior can call a cold engine wedged on a burst of long prompts before
@@ -713,8 +791,23 @@ const PREFILL_AVERAGE_SPAN_MS: u64 = 30_000;
 
 const TRANSPORT_FAILED_BIT: u64 = 1;
 const FAILURE_QUEUED_BIT: u64 = 1 << 1;
-const CONTACT_EPOCH_STEP: u64 = 1 << 2;
-const CONTACT_EPOCH_MASK: u64 = !(TRANSPORT_FAILED_BIT | FAILURE_QUEUED_BIT);
+const FAILURE_BITS: u64 = TRANSPORT_FAILED_BIT | FAILURE_QUEUED_BIT;
+const FAILURE_SEQ_SHIFT: u32 = 2;
+const FAILURE_SEQ_BITS: u32 = 31;
+const FAILURE_SEQ_STEP: u64 = 1 << FAILURE_SEQ_SHIFT;
+const FAILURE_SEQ_MASK: u64 = ((1u64 << FAILURE_SEQ_BITS) - 1) << FAILURE_SEQ_SHIFT;
+const CONTACT_EPOCH_SHIFT: u32 = FAILURE_SEQ_SHIFT + FAILURE_SEQ_BITS;
+const CONTACT_EPOCH_STEP: u64 = 1u64 << CONTACT_EPOCH_SHIFT;
+const CONTACT_EPOCH_MASK: u64 = !((1u64 << CONTACT_EPOCH_SHIFT) - 1);
+
+fn bump_failure_seq(cur: u64) -> u64 {
+    let next = (cur & FAILURE_SEQ_MASK).wrapping_add(FAILURE_SEQ_STEP) & FAILURE_SEQ_MASK;
+    (cur & !FAILURE_SEQ_MASK) | next
+}
+
+fn advance_epoch_word(cur: u64) -> u64 {
+    (cur & CONTACT_EPOCH_MASK).wrapping_add(CONTACT_EPOCH_STEP) | (cur & FAILURE_SEQ_MASK)
+}
 
 /// Only streaming prompts are timed; a non-streaming prompt counts in the backlog but opens no busy
 /// interval and makes no sample.
@@ -1036,21 +1129,17 @@ impl WorkerRuntime {
             pending_summaries: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_sibling_contact_ms: AtomicU64::new(0),
-            last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
             contact_state: AtomicU64::new(0),
             unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
             engine_stalled: AtomicBool::new(false),
-            last_load_sample: AtomicUsize::new(0),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
             warmup_base_admitted_ms: AtomicU64::new(u64::MAX),
             warmup_base_blocks: AtomicUsize::new(0),
             divert_until_ms: AtomicU64::new(0),
-            busy_since_ms: AtomicU64::new(0),
-            tracked_in_flight: AtomicUsize::new(0),
-            producing_streams: AtomicUsize::new(0),
+            activity: ArcSwap::from_pointee(EngineActivity::new(super::health::liveness::now_ms())),
             prefill: Mutex::new(PrefillBook::default()),
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
@@ -1095,15 +1184,38 @@ impl WorkerRuntime {
         indexed - base
     }
 
+    pub fn engine_activity(&self) -> Arc<EngineActivity> {
+        self.activity.load_full()
+    }
+
+    pub(crate) fn replace_activity(&self, activity: Arc<EngineActivity>) {
+        if activity.tracked_in_flight.load(Ordering::Relaxed) == 0
+            && activity.active_requests.load(Ordering::Relaxed) == 0
+        {
+            activity
+                .last_token_ms
+                .store(super::health::liveness::now_ms(), Ordering::Relaxed);
+        }
+        self.activity.store(activity);
+    }
+
     pub fn note_transport_failure(&self) {
         let _g = self.unreachable_since_ms.lock();
         self.contact_state
-            .fetch_or(TRANSPORT_FAILED_BIT, Ordering::Release);
+            .update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                bump_failure_seq(cur) | TRANSPORT_FAILED_BIT
+            });
+    }
+
+    pub(crate) fn contact_failure_seq(&self) -> u64 {
+        self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK
     }
 
     pub(crate) fn queue_contact_failure(&self) -> u64 {
         self.contact_state
-            .fetch_or(FAILURE_QUEUED_BIT, Ordering::AcqRel)
+            .update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                bump_failure_seq(cur) | FAILURE_QUEUED_BIT
+            })
             & CONTACT_EPOCH_MASK
     }
 
@@ -1117,7 +1229,7 @@ impl WorkerRuntime {
             .contact_state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 ((cur & CONTACT_EPOCH_MASK) == observed_epoch)
-                    .then_some(observed_epoch | TRANSPORT_FAILED_BIT)
+                    .then_some((cur & !FAILURE_QUEUED_BIT) | TRANSPORT_FAILED_BIT)
             })
             .is_err()
         {
@@ -1157,6 +1269,10 @@ impl WorkerRuntime {
 
     pub fn transport_failure_pending(&self) -> bool {
         self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0
+    }
+
+    pub(crate) fn contact_failure_active(&self) -> bool {
+        self.contact_state.load(Ordering::Acquire) & FAILURE_BITS != 0
     }
 
     pub fn stall_reason(&self) -> Option<StallReason> {
@@ -1374,9 +1490,7 @@ impl WorkerRuntime {
 
     fn advance_contact_epoch(&self) {
         self.contact_state
-            .update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
-                (cur & CONTACT_EPOCH_MASK).wrapping_add(CONTACT_EPOCH_STEP)
-            });
+            .update(Ordering::AcqRel, Ordering::Relaxed, advance_epoch_word);
         fence(Ordering::SeqCst);
     }
 
@@ -1387,22 +1501,41 @@ impl WorkerRuntime {
         self.contact_wake.notify_one();
     }
 
+    pub(crate) fn note_contact_if_failure_seq(&self, expected_failure_seq: u64) -> bool {
+        let expected = expected_failure_seq & FAILURE_SEQ_MASK;
+        if self
+            .contact_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                ((cur & FAILURE_SEQ_MASK) == expected).then_some(advance_epoch_word(cur))
+            })
+            .is_err()
+        {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        self.last_contact_ms
+            .fetch_max(super::health::liveness::now_ms(), Ordering::Relaxed);
+        self.contact_wake.notify_one();
+        true
+    }
+
     pub fn note_token_progress(&self) {
         self.note_token_progress_at(super::health::liveness::now_ms());
     }
 
     /// [`Self::note_token_progress`] at `now` on the gateway clock.
     pub fn note_token_progress_at(&self, now: u64) {
+        let activity = self.activity.load();
         // A token in the stamped millisecond with no failure flags returns after loads alone;
         // otherwise stores and the notifier bounce cache lines. Unadopted same-engine streams move
         // only `last_token_ms`, so `last_contact_ms` and `contact_state` are read too.
-        if self.last_token_ms.load(Ordering::Relaxed) == now
+        if activity.last_token_ms.load(Ordering::Relaxed) == now
             && self.last_contact_ms.load(Ordering::Relaxed) == now
-            && self.contact_state.load(Ordering::Acquire) & !CONTACT_EPOCH_MASK == 0
+            && self.contact_state.load(Ordering::Acquire) & FAILURE_BITS == 0
         {
             return;
         }
-        self.last_token_ms.store(now, Ordering::Relaxed);
+        activity.last_token_ms.store(now, Ordering::Relaxed);
         self.last_contact_ms.store(now, Ordering::Relaxed);
         self.advance_contact_epoch();
         self.contact_wake.notify_one();
@@ -1410,9 +1543,7 @@ impl WorkerRuntime {
 
     /// Record decoded token progress without touching primary-transport contact state.
     pub fn note_engine_progress_at(&self, now: u64) {
-        if self.last_token_ms.load(Ordering::Relaxed) != now {
-            self.last_token_ms.store(now, Ordering::Relaxed);
-        }
+        self.activity.load().note_engine_progress_at(now);
     }
 
     /// `notify_one` semantics: a contact before anyone waits is not lost.
@@ -1508,9 +1639,11 @@ impl WorkerRuntime {
 
     /// The stamp [`Self::token_progress_age`] counts from.
     pub fn progress_reference_ms(&self) -> u64 {
-        self.last_token_ms
+        let activity = self.activity.load();
+        activity
+            .last_token_ms
             .load(Ordering::Relaxed)
-            .max(self.busy_since_ms.load(Ordering::Relaxed))
+            .max(activity.busy_since_ms.load(Ordering::Relaxed))
     }
 
     pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
@@ -1610,7 +1743,10 @@ impl WorkerRuntime {
     }
 
     pub fn swap_load_sample(&self, load: usize) -> usize {
-        self.last_load_sample.swap(load, Ordering::Relaxed)
+        self.activity
+            .load()
+            .last_load_sample
+            .swap(load, Ordering::Relaxed)
     }
 
     fn age_of(stamp_ms: u64) -> Duration {
@@ -1732,28 +1868,29 @@ impl WorkerRuntime {
     }
 
     pub fn increment_load(&self) {
-        let prev = self.load_counter.fetch_add(1, Ordering::SeqCst);
+        self.increment_load_on(&self.activity.load());
+    }
+
+    pub(crate) fn increment_load_on(&self, activity: &EngineActivity) {
+        self.load_counter.fetch_add(1, Ordering::SeqCst);
         self.maybe_record_load_transition();
-        if prev == 0 {
-            self.note_busy_started();
-        }
+        activity.note_request_started();
         self.notify_load_observers(true);
     }
 
     pub fn try_increment_load(&self, max: usize) -> bool {
+        self.try_increment_load_on(&self.activity.load(), max)
+    }
+
+    pub(crate) fn try_increment_load_on(&self, activity: &EngineActivity, max: usize) -> bool {
         match self
             .load_counter
             .try_update(Ordering::SeqCst, Ordering::Acquire, |current| {
                 current.checked_add(1).filter(|next| *next <= max)
             }) {
-            Ok(0) => {
-                self.maybe_record_load_transition();
-                self.note_busy_started();
-                self.notify_load_observers(true);
-                true
-            }
             Ok(_) => {
                 self.maybe_record_load_transition();
+                activity.note_request_started();
                 self.notify_load_observers(true);
                 true
             }
@@ -1833,67 +1970,50 @@ impl WorkerRuntime {
     }
 
     pub fn note_tracked_started(&self) {
-        if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.note_busy_started();
-        }
+        self.activity.load().note_tracked_started();
     }
     /// [`Self::note_tracked_started`] at `now_ms`: the dispatch's instant, read once by the caller
     /// and shared with its prefill booking.
     pub fn note_tracked_started_at(&self, now_ms: u64) {
-        if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.note_busy_started_at(now_ms);
-        }
+        self.activity.load().note_tracked_started_at(now_ms);
     }
     pub fn note_tracked_ended(&self) {
-        let _ =
-            self.tracked_in_flight
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |tracked| {
-                    Some(tracked.saturating_sub(1))
-                });
+        self.activity.load().note_tracked_ended();
     }
     pub fn tracked_load(&self) -> usize {
-        self.tracked_in_flight.load(Ordering::Relaxed)
+        self.activity
+            .load()
+            .tracked_in_flight
+            .load(Ordering::Relaxed)
     }
     /// A stream from this worker produced its first token or completion.
     pub fn note_output_started(&self) {
-        self.producing_streams.fetch_add(1, Ordering::Relaxed);
+        self.activity.load().note_output_started();
     }
     /// A stream that had produced output ended.
     pub fn note_output_ended(&self) {
-        let _ = self
-            .producing_streams
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(1))
-            });
+        self.activity.load().note_output_ended();
     }
     /// The age of the last token or completion while a stream that produced output is still open;
     /// `None` when none is open.
     pub fn output_silence(&self) -> Option<Duration> {
-        (self.producing_streams.load(Ordering::Relaxed) > 0)
-            .then(|| Self::age_of(self.last_token_ms.load(Ordering::Relaxed)))
-    }
-    fn note_busy_started(&self) {
-        self.note_busy_started_at(super::health::liveness::now_ms());
-    }
-    fn note_busy_started_at(&self, now_ms: u64) {
-        self.busy_since_ms.store(now_ms.max(1), Ordering::Relaxed);
+        self.activity.load().output_silence()
     }
 
     /// Returns `false` if the counter was already zero.
     pub fn try_decrement_load(&self) -> bool {
+        self.try_decrement_load_on(&self.activity.load())
+    }
+
+    pub(crate) fn try_decrement_load_on(&self, activity: &EngineActivity) -> bool {
         match self
             .load_counter
             .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
                 current.checked_sub(1)
             }) {
-            Ok(1) => {
-                self.maybe_record_load_transition();
-                self.busy_since_ms.store(0, Ordering::Relaxed);
-                self.notify_load_observers(false);
-                true
-            }
             Ok(_) => {
                 self.maybe_record_load_transition();
+                activity.note_request_ended();
                 self.notify_load_observers(false);
                 true
             }
@@ -2065,8 +2185,9 @@ mod tests {
         }
 
         pub(crate) fn set_progress_stamps_for_test(&self, ms: u64) {
-            self.last_token_ms.store(ms, Ordering::Relaxed);
-            self.busy_since_ms.store(ms, Ordering::Relaxed);
+            let activity = self.activity.load();
+            activity.last_token_ms.store(ms, Ordering::Relaxed);
+            activity.busy_since_ms.store(ms, Ordering::Relaxed);
         }
 
         pub(crate) fn set_last_contact_for_test(&self, ms: u64) {
@@ -2075,6 +2196,10 @@ mod tests {
 
         pub(crate) fn failure_queued_for_test(&self) -> bool {
             self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_BIT != 0
+        }
+
+        pub(crate) fn liveness_locked_for_test(&self) -> bool {
+            self.liveness_lock.try_lock().is_none()
         }
     }
 
@@ -2291,13 +2416,34 @@ mod tests {
     fn a_tracked_run_started_at_a_stamp_starts_the_busy_clock_there() {
         let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
         runtime.note_tracked_started_at(5_000);
-        assert_eq!(runtime.busy_since_ms.load(Ordering::Relaxed), 5_000);
+        assert_eq!(
+            runtime
+                .activity
+                .load()
+                .busy_since_ms
+                .load(Ordering::Relaxed),
+            5_000
+        );
         runtime.note_tracked_started_at(6_000);
-        assert_eq!(runtime.busy_since_ms.load(Ordering::Relaxed), 5_000);
+        assert_eq!(
+            runtime
+                .activity
+                .load()
+                .busy_since_ms
+                .load(Ordering::Relaxed),
+            5_000
+        );
         runtime.note_tracked_ended();
         runtime.note_tracked_ended();
         runtime.note_tracked_started_at(9_000);
-        assert_eq!(runtime.busy_since_ms.load(Ordering::Relaxed), 9_000);
+        assert_eq!(
+            runtime
+                .activity
+                .load()
+                .busy_since_ms
+                .load(Ordering::Relaxed),
+            9_000
+        );
     }
 
     #[test]

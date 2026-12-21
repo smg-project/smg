@@ -292,6 +292,7 @@ fn passing_probe(worker_id: WorkerId, worker: &Arc<dyn Worker>) -> ProbeCompleti
         expected_revision: worker.revision(),
         launched_status: WorkerStatus::NotReady,
         probe_result: Ok(()),
+        failure_seq: liveness::contact_failure_seq(worker),
     }
 }
 
@@ -647,6 +648,7 @@ async fn a_worker_that_fails_under_a_removal_scope_is_handed_over_by_id_and_revi
             url: worker.url().to_string(),
             reason: "refused".to_string(),
         }),
+        failure_seq: None,
     };
 
     for _ in 1..10 {
@@ -2919,6 +2921,7 @@ async fn a_pending_worker_that_never_passes_fails_at_the_cap_through_its_probes_
             url: worker.url().to_string(),
             reason: "refused".to_string(),
         }),
+        failure_seq: None,
     };
 
     for probe in 1..10 {
@@ -2958,6 +2961,7 @@ async fn test_apply_probe_completion_discards_stale_probe_after_replace() {
             url: worker.url().to_string(),
             reason: "stale probe".to_string(),
         }),
+        failure_seq: None,
     };
 
     let replacement = make_worker("http://w:1", 1, 1);
@@ -6661,6 +6665,7 @@ async fn the_collectors_facts_cross_the_port_and_it_writes_no_status_itself() {
             url: probed.url().to_string(),
             reason: "refused".to_string(),
         }),
+        failure_seq: None,
     };
     let answer = apply_probe_completion(&registry, &sink, completion, None, None).await;
     assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::NotReady));
@@ -7610,6 +7615,7 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
         expected_revision: old_rev,
         launched_status: WorkerStatus::Ready,
         probe_result: Ok(()),
+        failure_seq: liveness::contact_failure_seq(&old),
     };
 
     let replacement = make_worker("http://w-stale-probe-order:1", 1, 1);
@@ -7666,6 +7672,7 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
         expected_revision: old_rev,
         launched_status: WorkerStatus::Ready,
         probe_result: Ok(()),
+        failure_seq: liveness::contact_failure_seq(&old),
     };
     assert_eq!(
         apply_probe_completion(&registry, &*registry, stale_while_unreachable, None, None).await,
@@ -7681,6 +7688,7 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
         expected_revision: replacement.revision(),
         launched_status: WorkerStatus::Ready,
         probe_result: Ok(()),
+        failure_seq: liveness::contact_failure_seq(&replacement),
     };
     assert_ne!(
         apply_probe_completion(&registry, &*registry, live_probe, None, None).await,
@@ -7688,4 +7696,144 @@ async fn stale_passing_probe_does_not_cancel_replacement_queued_transport_failur
     );
     assert_eq!(replacement.stall_reason(), None);
     assert!(!rt.transport_failure_pending());
+}
+
+#[tokio::test]
+async fn passing_probe_does_not_erase_disconnect_queued_after_probe_succeeded() {
+    use std::{sync::mpsc, thread, time::Instant};
+
+    use crate::runtime::StallReason;
+
+    let stall = liveness::budgets().stall;
+    let elapsed = Duration::from_millis(liveness::now_ms());
+    thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://w-probe-late-disconnect:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })))
+            .health_config(cfg(1, 1))
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(worker.clone()).unwrap();
+    let rt = worker.runtime_state().unwrap();
+    let config = test_config();
+
+    let run_one_probe = || {
+        let mut next_check = DeadlineSchedule::new();
+        let now = tokio::time::Instant::now();
+        next_check.insert(worker_id.clone(), now);
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+        let removals = queue_due_probes(
+            &registry,
+            &config,
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        assert!(removals.is_empty());
+        probes
+    };
+
+    // Probe succeeds while worker is Ready, then waits on mutation lock behind a sweep while a disconnect queues.
+    let mut probes = run_one_probe();
+    let completion = probes.next().await.expect("probe completed");
+    assert!(completion.probe_result.is_ok());
+
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (reg_hold, w_hold, rt_hold) = (Arc::clone(&registry), Arc::clone(&worker), Arc::clone(&rt));
+    let hold_thread = thread::spawn(move || {
+        reg_hold.with_current_worker(&w_hold, || {
+            let _liveness = rt_hold.liveness_lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+    });
+    held_rx.recv().unwrap();
+
+    let base_refs = registry.mutation_lock_strong_count(&worker_id);
+    let reg_apply = Arc::clone(&registry);
+    let apply_handle = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(apply_probe_completion(
+            &reg_apply,
+            &*reg_apply,
+            completion,
+            None,
+            None,
+        ))
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while registry.mutation_lock_strong_count(&worker_id) <= base_refs {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for apply_probe_completion to block on mutation lock"
+        );
+        thread::yield_now();
+    }
+
+    let w_fail = Arc::clone(&worker);
+    let fail_thread = thread::spawn(move || {
+        liveness::on_contact_failed(&w_fail, "primary transport");
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !rt.failure_queued_for_test() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for disconnect to queue behind sweep"
+        );
+        thread::yield_now();
+    }
+
+    release_tx.send(()).unwrap();
+    hold_thread.join().unwrap();
+    fail_thread.join().unwrap();
+    let answer = apply_handle.await.unwrap();
+    assert_ne!(answer, ProbeAnswer::Stale);
+
+    assert!(
+        rt.transport_failure_pending(),
+        "passing probe captured before disconnect must not erase newer queued failure"
+    );
+    rt.set_last_contact_for_test(1);
+    liveness::sweep_with(&worker, stall, Duration::from_secs(3), Duration::ZERO);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "idle sweep must still mark worker Unreachable after newer disconnect"
+    );
+
+    // A probe that succeeds AFTER the failure (with no newer disconnect) still recovers Unreachable.
+    let mut probes2 = run_one_probe();
+    let recovery = probes2.next().await.expect("recovery probe completed");
+    assert!(recovery.probe_result.is_ok());
+    let answer2 = apply_probe_completion(&registry, &*registry, recovery, None, None).await;
+    assert_ne!(answer2, ProbeAnswer::Stale);
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!rt.transport_failure_pending());
+
+    // A probe that succeeded before a disconnect that already armed Unreachable must not lift it.
+    let mut probes3 = run_one_probe();
+    let before_outage = probes3.next().await.expect("pre-outage probe completed");
+    assert!(before_outage.probe_result.is_ok());
+    rt.set_last_contact_for_test(1);
+    liveness::on_contact_failed(&worker, "primary transport");
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert!(rt.transport_failure_pending());
+
+    let answer3 = apply_probe_completion(&registry, &*registry, before_outage, None, None).await;
+    assert_ne!(answer3, ProbeAnswer::Stale);
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "pre-disconnect passing probe must not lift Unreachable armed by a newer disconnect"
+    );
+    assert!(rt.transport_failure_pending());
 }

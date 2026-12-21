@@ -579,24 +579,28 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
     clear_unreachable_on_contact(worker, state);
 }
 
-fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
-        return;
-    }
-    let liveness = state.map(WorkerRuntime::liveness_lock);
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
-        || state.is_some_and(WorkerRuntime::transport_failure_pending)
-    {
-        return;
-    }
-    set(worker, state, None, "contact");
-    drop(liveness);
+fn signal_if_demoted(worker: &Arc<dyn Worker>) {
     if matches!(
         worker.status(),
         WorkerStatus::NotReady | WorkerStatus::Failed
     ) {
         worker.signal_connected();
     }
+}
+
+fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
+    if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
+        return;
+    }
+    let liveness = state.map(WorkerRuntime::liveness_lock);
+    if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
+        || state.is_some_and(WorkerRuntime::contact_failure_active)
+    {
+        return;
+    }
+    set(worker, state, None, "contact");
+    drop(liveness);
+    signal_if_demoted(worker);
 }
 
 /// Record freshness from a sibling transport without clearing primary transport failures or vetoes.
@@ -631,22 +635,42 @@ pub fn on_decoded_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
+pub(crate) fn contact_failure_seq(worker: &Arc<dyn Worker>) -> Option<u64> {
+    worker
+        .runtime_state()
+        .map(|state| state.contact_failure_seq())
+}
+
 /// A health probe passed: contact, and the end of an unreachable veto, but
 /// no promotion. The health state machine promotes a pending worker on its
 /// first passing probe and a demoted worker on its success threshold (reads a
 /// probe timeout apart, or an interval if that is shorter, once one passes); a
 /// probe that short-circuited it would make one passing probe out of a
 /// flapping engine's run a return to service.
+#[cfg(test)]
 pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
+    on_probe_passed_if_seq(worker, None);
+}
+
+pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected_failure_seq: Option<u64>) {
     let state = worker.runtime_state();
     let state = state.as_deref();
     if let Some(state) = state {
-        state.note_contact();
+        let recorded = match expected_failure_seq {
+            Some(seq) => state.note_contact_if_failure_seq(seq),
+            None => {
+                state.note_contact();
+                true
+            }
+        };
+        if !recorded {
+            return;
+        }
     }
-    if worker.stall_reason() == Some(StallReason::Unreachable) {
+    if stall_reason_of(worker, state) == Some(StallReason::Unreachable) {
         let _liveness = state.map(WorkerRuntime::liveness_lock);
         if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
-            || state.is_some_and(WorkerRuntime::transport_failure_pending)
+            || state.is_some_and(WorkerRuntime::contact_failure_active)
         {
             return;
         }
@@ -799,22 +823,35 @@ pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, n
     }) {
         LivenessAccess::Live => {}
         LivenessAccess::SameEngineUnadopted => {
-            // The stream still counts in `tracked_load`; only the transport facts follow the guard.
-            runtime.note_engine_progress_at(now_ms);
+            if let Some(activity) = worker.engine_activity() {
+                activity.note_engine_progress_at(now_ms);
+            }
             return;
         }
-        LivenessAccess::Rejected => return,
+        LivenessAccess::Rejected => {
+            if let Some(activity) = worker.engine_activity() {
+                if !Arc::ptr_eq(&activity, &runtime.engine_activity()) {
+                    activity.note_engine_progress_at(now_ms);
+                }
+            }
+            return;
+        }
     }
-    let Some(reason) = runtime.stall_reason() else {
+    if runtime.stall_reason().is_none() {
         return;
-    };
-    with_live_worker(runtime, worker, true, |target| match reason {
-        StallReason::Unreachable => clear_unreachable_on_contact(target, Some(runtime)),
-        StallReason::Wedged => {
-            let _liveness = runtime.liveness_lock();
-            if runtime.stall_reason() == Some(StallReason::Wedged) {
+    }
+    with_live_worker(runtime, worker, true, |target| {
+        let liveness = runtime.liveness_lock();
+        match runtime.stall_reason() {
+            Some(StallReason::Unreachable) if !runtime.contact_failure_active() => {
+                set(target, Some(runtime), None, "contact");
+                drop(liveness);
+                signal_if_demoted(target);
+            }
+            Some(StallReason::Wedged) => {
                 set(target, Some(runtime), None, "progress");
             }
+            Some(StallReason::Unreachable) | None => {}
         }
     });
 }
@@ -2736,7 +2773,7 @@ mod tests {
             ) as Arc<dyn Worker>
         };
 
-        // Same engine identity (API-key rotation): old streams keep token progress alive.
+        // Same engine identity (API-key rotation): preserves activity, output tickets, and progress.
         let old_key = build(
             "grpc://w-id-key:8000",
             "grpc://eng-a:8000",
@@ -2744,6 +2781,7 @@ mod tests {
             "k1",
         );
         tracked_pile(&old_key, 4);
+        old_key.runtime_state().unwrap().note_output_started();
         let rotated = build(
             "grpc://w-id-key:8000",
             "grpc://eng-a:8000",
@@ -2753,6 +2791,8 @@ mod tests {
         assert!(rotated.inherit_shared_state_from(old_key.as_ref()));
         old_key.abort_background_tasks();
         let rt_key = rotated.runtime_state().unwrap();
+        assert_eq!(rt_key.tracked_load(), 4);
+        assert!(rotated.output_silence().is_some());
         rt_key.set_progress_stamps_for_test(1);
         rt_key.set_last_contact_for_test(1);
         let key_at = now_ms();
@@ -2765,8 +2805,10 @@ mod tests {
         );
         assert!(noted_since(key_at, rt_key.token_progress_age()));
         assert!(rt_key.contact_age() >= wedge);
+        rt_key.note_output_ended();
+        assert!(rotated.output_silence().is_none());
 
-        // Different backend address: old-engine tokens must not mask a wedge on the replacement.
+        // Different backend address: old streams never wedge or implicate an idle replacement.
         let old_addr = build(
             "grpc://w-id-addr:8000",
             "grpc://eng-a:8000",
@@ -2774,6 +2816,7 @@ mod tests {
             "k1",
         );
         tracked_pile(&old_addr, 4);
+        old_addr.runtime_state().unwrap().note_output_started();
         let moved = build(
             "grpc://w-id-addr:8000",
             "grpc://eng-b:8000",
@@ -2783,6 +2826,15 @@ mod tests {
         assert!(moved.inherit_shared_state_from(old_addr.as_ref()));
         old_addr.abort_background_tasks();
         let rt_moved = moved.runtime_state().unwrap();
+        assert_eq!(
+            rt_moved.tracked_load(),
+            0,
+            "different-engine replacement must not inherit predecessor tracked pile"
+        );
+        assert!(
+            moved.output_silence().is_none(),
+            "different-engine replacement must not inherit predecessor output ticket"
+        );
         rt_moved.set_progress_stamps_for_test(1);
         rt_moved.set_last_contact_for_test(1);
         on_token_progress_on(&rt_moved, &old_addr, now_ms());
@@ -2793,13 +2845,53 @@ mod tests {
         sweep_with(&moved, DEFAULT_STALL, wedge, DEFAULT_STALE);
         assert_eq!(
             moved.stall_reason(),
+            None,
+            "productive streams on a retired different-engine worker must never wedge an idle replacement"
+        );
+
+        let first_at = now_ms();
+        tracked_pile(&moved, 1);
+        moved.engine_activity().unwrap().note_output_started();
+        assert_eq!(rt_moved.tracked_load(), 1);
+        assert!(moved.output_silence().is_some());
+        assert!(
+            noted_since(first_at, rt_moved.token_progress_age()),
+            "replacement first stream must restart the busy clock"
+        );
+        for _ in 0..4 {
+            old_addr.engine_activity().unwrap().note_tracked_ended();
+            old_addr.decrement_load();
+        }
+        old_addr.engine_activity().unwrap().note_output_ended();
+        assert_eq!(
+            rt_moved.tracked_load(),
+            1,
+            "old engine completions must not disturb replacement tracked load"
+        );
+        assert!(
+            moved.output_silence().is_some(),
+            "old engine output drop must not disturb replacement output ticket"
+        );
+        assert!(
+            noted_since(first_at, rt_moved.token_progress_age()),
+            "old engine completions must not clear replacement busy clock"
+        );
+        moved.engine_activity().unwrap().note_output_ended();
+
+        tracked_pile(&moved, 3);
+        rt_moved.set_progress_stamps_for_test(1);
+        on_token_progress_on(&rt_moved, &old_addr, now_ms());
+        assert!(rt_moved.token_progress_age() >= wedge);
+        sweep_with(&moved, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            moved.stall_reason(),
             Some(StallReason::Wedged),
-            "frozen replacement at a new backend address must be detected as Wedged"
+            "frozen replacement with its own pile must still be detected as Wedged"
         );
         on_token_progress_on(&rt_moved, &moved, now_ms());
         assert_eq!(moved.stall_reason(), None);
 
-        // Different runtime type: old-engine tokens must not mask a wedge on the replacement.
+        // Different runtime type: old streams neither wedge an idle replacement nor mask its own wedge.
         let old_rt = build(
             "grpc://w-id-rt:8000",
             "grpc://eng-c:8000",
@@ -2807,6 +2899,7 @@ mod tests {
             "k1",
         );
         tracked_pile(&old_rt, 4);
+        old_rt.runtime_state().unwrap().note_output_started();
         let retyped = build(
             "grpc://w-id-rt:8000",
             "grpc://eng-c:8000",
@@ -2816,6 +2909,8 @@ mod tests {
         assert!(retyped.inherit_shared_state_from(old_rt.as_ref()));
         old_rt.abort_background_tasks();
         let rt_retyped = retyped.runtime_state().unwrap();
+        assert_eq!(rt_retyped.tracked_load(), 0);
+        assert!(retyped.output_silence().is_none());
         rt_retyped.set_progress_stamps_for_test(1);
         rt_retyped.set_last_contact_for_test(1);
         on_token_progress_on(&rt_retyped, &old_rt, now_ms());
@@ -2824,11 +2919,150 @@ mod tests {
             "tokens from a different runtime type must not refresh replacement token_progress_age"
         );
         sweep_with(&retyped, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(retyped.stall_reason(), None);
+
+        tracked_pile(&retyped, 4);
+        rt_retyped.set_progress_stamps_for_test(1);
+        on_token_progress_on(&rt_retyped, &old_rt, now_ms());
+        sweep_with(&retyped, DEFAULT_STALL, wedge, DEFAULT_STALE);
         assert_eq!(
             retyped.stall_reason(),
             Some(StallReason::Wedged),
             "frozen replacement with a new runtime type must be detected as Wedged"
         );
+    }
+
+    #[test]
+    fn recovery_token_recovers_unreachable_after_concurrent_sweep_flips_wedged() {
+        use crate::health::circuit_breaker::CircuitState;
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-token-sweep-flip:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                })
+                .connect_signal_tx(tx)
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+        let wait_until = |cond: &dyn Fn() -> bool, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::yield_now();
+            }
+        };
+
+        // Sweep observes Wedged + silent_after_failure; token records contact before sweep flips stall.
+        w.set_status(WorkerStatus::NotReady);
+        w.record_circuit_breaker_outcome(false);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Open);
+        w.set_stall(Some(StallReason::Wedged));
+        rt.note_transport_failure();
+        rt.set_last_contact_for_test(1);
+        while rx.try_recv().is_ok() {}
+
+        let stall_lock = rt.lock_stall_for_test();
+        let w_sweep = Arc::clone(&w);
+        let sweep_thread = thread::spawn(move || {
+            sweep_with(&w_sweep, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        });
+        wait_until(
+            &|| rt.liveness_locked_for_test(),
+            "sweep holding liveness_lock before flipping Wedged -> Unreachable",
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+
+        let (rt_tok, w_tok) = (Arc::clone(&rt), Arc::clone(&w));
+        let token_thread = thread::spawn(move || {
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+        });
+        wait_until(
+            &|| !rt.transport_failure_pending(),
+            "token recording contact while stall is still Wedged",
+        );
+        thread::sleep(Duration::from_millis(5));
+        drop(stall_lock);
+        sweep_thread.join().unwrap();
+        token_thread.join().unwrap();
+
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "token must still recover Unreachable when a concurrent sweep flips Wedged -> Unreachable"
+        );
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(
+            w.circuit_breaker_state(),
+            CircuitState::Closed,
+            "Unreachable recovery must reset open breaker"
+        );
+        let mut saw_connected = false;
+        while let Ok(sig) = rx.try_recv() {
+            if matches!(sig, WorkerSignal::Connected(_)) {
+                saw_connected = true;
+            }
+        }
+        assert!(
+            saw_connected,
+            "Unreachable recovery for a demoted worker must signal Connected"
+        );
+
+        // If a newer disconnect queues after token contact during the same sweep, keep Unreachable.
+        w.record_circuit_breaker_outcome(false);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Open);
+        w.set_stall(Some(StallReason::Wedged));
+        rt.note_transport_failure();
+        rt.set_last_contact_for_test(1);
+
+        let stall_lock = rt.lock_stall_for_test();
+        let w_sweep = Arc::clone(&w);
+        let sweep_thread = thread::spawn(move || {
+            sweep_with(&w_sweep, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        });
+        wait_until(
+            &|| rt.liveness_locked_for_test(),
+            "sweep holding liveness_lock on second flip",
+        );
+        let (rt_tok, w_tok) = (Arc::clone(&rt), Arc::clone(&w));
+        let token_thread = thread::spawn(move || {
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+        });
+        wait_until(
+            &|| !rt.transport_failure_pending(),
+            "token clearing earlier failure before newer disconnect queues",
+        );
+        thread::sleep(Duration::from_millis(5));
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "primary transport", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "newer disconnect queued after token contact",
+        );
+        drop(stall_lock);
+        sweep_thread.join().unwrap();
+        token_thread.join().unwrap();
+        fail_thread.join().unwrap();
+
+        assert!(
+            rt.transport_failure_pending(),
+            "newer disconnect queued during Wedged -> Unreachable flip must remain pending"
+        );
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "token must not clear Unreachable when a newer disconnect is pending"
+        );
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Open);
     }
 
     #[test]
@@ -2983,7 +3217,7 @@ mod tests {
     fn tracked_pile(w: &Arc<dyn Worker>, n: usize) {
         for _ in 0..n {
             w.increment_load();
-            w.runtime_state().unwrap().note_tracked_started();
+            w.engine_activity().unwrap().note_tracked_started();
         }
     }
 

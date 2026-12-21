@@ -822,3 +822,80 @@ async fn tracked_stream_decoded_recovery_resets_adopted_replacement_breaker_and_
     let _ = stop_tx2.send(());
     let _ = peer2.await;
 }
+
+#[tokio::test]
+async fn tracked_stream_tickets_follow_engine_identity_across_replacement() {
+    use smg_worker::worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerSpec};
+
+    let build = |url: &str, engine: &str, key: &str| {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.runtime_type = RuntimeType::Sglang;
+        spec.dp_base_url = Some(engine.to_string());
+        spec.api_key = Some(key.to_string());
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ) as Arc<dyn Worker>
+    };
+
+    // Different engine identity: old stream's progress/output tickets and drops never touch replacement.
+    let old_addr = build("grpc://w-tickets-move:30000", "grpc://eng-a:30000", "k1");
+    let mut old_stream = one_chunk_tracked(&old_addr);
+    let moved = build("grpc://w-tickets-move:30000", "grpc://eng-b:30000", "k1");
+    assert!(moved.inherit_shared_state_from(old_addr.as_ref()));
+    old_addr.abort_background_tasks();
+    let rt_moved = moved.runtime_state().unwrap();
+    assert_eq!(rt_moved.tracked_load(), 0);
+    assert!(moved.output_silence().is_none());
+
+    assert!(old_stream.next().await.is_some_and(|item| item.is_ok()));
+    assert!(
+        moved.output_silence().is_none(),
+        "retired different-engine output ticket must not trigger output_silence on replacement"
+    );
+    assert!(old_addr.output_silence().is_some());
+
+    let mut moved_stream = one_chunk_tracked(&moved);
+    assert!(moved_stream.next().await.is_some_and(|item| item.is_ok()));
+    assert_eq!(rt_moved.tracked_load(), 1);
+    assert!(moved.output_silence().is_some());
+
+    drop(old_stream);
+    assert_eq!(
+        rt_moved.tracked_load(),
+        1,
+        "dropping old different-engine ProgressTicket must not decrement replacement tracked_load"
+    );
+    assert!(
+        moved.output_silence().is_some(),
+        "dropping old different-engine OutputTicket must not clear replacement output_silence"
+    );
+    assert!(old_addr.output_silence().is_none());
+
+    drop(moved_stream);
+    assert_eq!(rt_moved.tracked_load(), 0);
+    assert!(moved.output_silence().is_none());
+
+    // Same engine identity (API-key rotation): preserves progress and output tickets across replacement.
+    let old_key = build("grpc://w-tickets-same:30000", "grpc://eng-a:30000", "k1");
+    let mut same_stream = one_chunk_tracked(&old_key);
+    let rotated = build("grpc://w-tickets-same:30000", "grpc://eng-a:30000", "k2");
+    assert!(rotated.inherit_shared_state_from(old_key.as_ref()));
+    old_key.abort_background_tasks();
+    let rt_key = rotated.runtime_state().unwrap();
+    assert_eq!(rt_key.tracked_load(), 1);
+
+    assert!(same_stream.next().await.is_some_and(|item| item.is_ok()));
+    assert!(
+        rotated.output_silence().is_some(),
+        "same-engine replacement must preserve predecessor output ticket"
+    );
+    drop(same_stream);
+    assert_eq!(rt_key.tracked_load(), 0);
+    assert!(rotated.output_silence().is_none());
+}

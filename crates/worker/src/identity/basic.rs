@@ -53,8 +53,8 @@ use crate::{
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
-        routing_state_series, AVAILABLE_CODE, BREAKER_OPEN_BIT, ROUTING_STATE_SERIES, SERIES_MASK,
-        STALE_BIT,
+        routing_state_series, EngineActivity, AVAILABLE_CODE, BREAKER_OPEN_BIT,
+        ROUTING_STATE_SERIES, SERIES_MASK, STALE_BIT,
     },
     worker::{
         EngineDial, ProviderType, TransportState, TransportStateHook, WorkerInfo,
@@ -223,6 +223,11 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// [`Self::inherit_shared_state_from`], runs on a replacement before the registry publishes it.
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
         None
+    }
+
+    /// Per-engine streaming activity counters and busy clock for this worker handle.
+    fn engine_activity(&self) -> Option<Arc<EngineActivity>> {
+        self.runtime_state().map(|rt| rt.engine_activity())
     }
 
     /// Check if the worker is currently healthy (status == Ready).
@@ -1015,6 +1020,7 @@ pub struct BasicWorker {
     pub metadata: WorkerMetadata,
     pub(crate) prepared_input: Option<Arc<PreparedInputCapability>>,
     pub runtime: ArcSwap<WorkerRuntime>,
+    pub(crate) engine_activity: ArcSwap<EngineActivity>,
     pub circuit_breaker: ArcSwap<CircuitBreaker>,
     pub engine_connection: Arc<EngineConnectionCache>,
     pub engine_connector: Option<Arc<dyn EngineConnector>>,
@@ -1064,6 +1070,7 @@ impl Clone for BasicWorker {
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
             runtime: ArcSwap::from(self.runtime.load_full()),
+            engine_activity: ArcSwap::from(self.engine_activity.load_full()),
             circuit_breaker: ArcSwap::from(self.circuit_breaker.load_full()),
             engine_connection: Arc::clone(&self.engine_connection),
             engine_connector: self.engine_connector.clone(),
@@ -1388,16 +1395,20 @@ impl BasicWorker {
 
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
         let shared_runtime = other.shared_runtime();
-        shared_runtime.bump_revision();
-        if !self.same_engine_identity(
+        let same_engine = self.same_engine_identity(
             other.metadata.spec.connection_mode,
             other.metadata.spec.runtime_type,
             other.metadata.base_url(),
-        ) {
+        );
+        shared_runtime.bump_revision();
+        if same_engine {
+            self.engine_activity
+                .store(other.engine_activity.load_full());
+        } else {
             shared_runtime.forget_load_records();
             shared_runtime.note_engine_stall(false);
         }
-        self.runtime.store(shared_runtime);
+        self.runtime.store(Arc::clone(&shared_runtime));
 
         let existing_cb = self.circuit_breaker.load();
         let other_cb = other.circuit_breaker.load_full();
@@ -1408,6 +1419,9 @@ impl BasicWorker {
 
         self.adopt_backend_client_from(other);
         self.attach_liveness_guard(true);
+        if !same_engine {
+            shared_runtime.replace_activity(self.engine_activity.load_full());
+        }
     }
 
     /// Adopt the replaced worker's backend-client cell so a same-URL
@@ -1783,13 +1797,13 @@ impl Worker for BasicWorker {
 
     fn increment_load(&self) {
         let runtime = self.runtime.load();
-        runtime.increment_load();
+        runtime.increment_load_on(&self.engine_activity.load());
         self.update_running_requests_metrics(&runtime);
     }
 
     fn try_increment_load(&self, max: usize) -> bool {
         let runtime = self.runtime.load();
-        let incremented = runtime.try_increment_load(max);
+        let incremented = runtime.try_increment_load_on(&self.engine_activity.load(), max);
         if incremented {
             self.update_running_requests_metrics(&runtime);
         }
@@ -1798,7 +1812,7 @@ impl Worker for BasicWorker {
 
     fn decrement_load(&self) {
         let runtime = self.runtime.load();
-        if !runtime.try_decrement_load() {
+        if !runtime.try_decrement_load_on(&self.engine_activity.load()) {
             tracing::warn!(
                 worker_url = %self.metadata.redacted_url,
                 "Attempted to decrement load counter that is already at 0"
@@ -1912,6 +1926,10 @@ impl Worker for BasicWorker {
         Some(self.runtime.load_full())
     }
 
+    fn engine_activity(&self) -> Option<Arc<EngineActivity>> {
+        Some(self.engine_activity.load_full())
+    }
+
     fn signal_connected(&self) {
         if let Some(tx) = &self.connect_signal_tx {
             let _ = tx.send(WorkerSignal::Connected(WorkerConnected {
@@ -1969,7 +1987,7 @@ impl Worker for BasicWorker {
     }
 
     fn output_silence(&self) -> Option<Duration> {
-        self.runtime.load().output_silence()
+        self.engine_activity.load().output_silence()
     }
 
     fn is_available(&self) -> bool {
