@@ -1972,6 +1972,8 @@ impl TokenTree {
                 {
                     continue;
                 }
+                // Read while the parent's shard guard is held: `split_child` truncates under that
+                // shard's write lock, so a concurrent split cannot drop its prefix from the sum.
                 collected += child.tokens.read().len();
                 result.push(Arc::clone(child));
                 stack.push(Arc::clone(child));
@@ -1994,6 +1996,8 @@ impl TokenTree {
             for child in &node.children {
                 let child = child.value();
                 if child.tenant_last_access_time.contains_key(tenant) {
+                    // Read while the parent's shard guard is held: `split_child` truncates under
+                    // that shard's write lock, so a split cannot drop its prefix from the sum.
                     collected += child.tokens.read().len();
                     result.push(Arc::clone(child));
                 }

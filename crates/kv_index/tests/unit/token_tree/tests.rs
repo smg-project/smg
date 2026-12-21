@@ -5822,9 +5822,10 @@ fn remove_tenant_all_recognizes_shrinking_reachable_ownership_with_deferred_evic
 
         reachable_before_debit = reachable_tokens(&tree, "t1");
         counted_before_debit = tree.tenant_token_size(&tenant("t1"));
-        allow.store(4, Ordering::Release);
+        allow.store(usize::MAX, Ordering::Release);
         evictor.join().unwrap();
     });
+    assert_eq!(paused.load(Ordering::Acquire), 4);
     let visits = PURGE_COLLECT_VISITS.with(|n| n.get());
 
     assert_eq!(
@@ -6077,10 +6078,15 @@ fn remove_tenant_all_captures_edge_lengths_during_collection_across_concurrent_s
 
         reachable_before_debit = reachable_tokens(&tree, "t1");
         counted_before_debit = tree.tenant_token_size(&tenant("t1"));
-        allow.store(5, Ordering::Release);
+        allow.store(usize::MAX, Ordering::Release);
         evictor.join().unwrap();
     });
 
+    assert_eq!(
+        paused.load(Ordering::Acquire),
+        5,
+        "evictor must hit exactly 4 pop callbacks + 1 pre-debit callback"
+    );
     assert_eq!(
         reachable_before_debit, 0,
         "t1 retained reachable tokens after post-collection split (passes={passes}, counted_before_debit={counted_before_debit})"
@@ -6090,18 +6096,62 @@ fn remove_tenant_all_captures_edge_lengths_during_collection_across_concurrent_s
     assert_eq!(reachable_tokens(&tree, "t1"), 0);
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 
-    let probe = TokenTree::with_config(1, EvictionPolicy::Lru);
-    probe.insert_tokens(&full[..8], "t1");
-    let mut pruned_nodes = Vec::new();
-    let pruned_len =
-        TokenTree::collect_tenant_nodes_pruned(&probe.root, &tenant("t1"), &mut pruned_nodes);
-    let mut full_nodes = Vec::new();
-    let full_len = TokenTree::collect_tenant_nodes(&probe.root, &tenant("t1"), &mut full_nodes);
-    probe.insert_tokens(&full[..6], "t2");
-    assert_eq!(pruned_len, 8);
-    assert_eq!(full_len, 8);
-    assert_eq!(pruned_nodes[0].tokens.read().len(), 2);
-    assert_eq!(full_nodes[0].tokens.read().len(), 2);
+    use dashmap::try_result::TryResult;
+
+    let assert_collector_captures_before_split =
+        |label: &str, collect: fn(&NodeRef, &TenantId, &mut Vec<NodeRef>) -> usize| {
+            let probe = TokenTree::with_config(1, EvictionPolicy::Lru);
+            probe.insert_tokens(&full[..8], "t1");
+            probe.insert_tokens(&full[..9], "t1");
+            let p_key = page_key_of(&full[..8], 1);
+            let p_node = Arc::clone(probe.root.children.get(&p_key).expect("parent P").value());
+            let c_key = page_key_of(&full[8..9], 1);
+            let c_node = Arc::clone(p_node.children.get(&c_key).expect("child C").value());
+            assert_eq!(p_node.tokens.read().len(), 8);
+            assert_eq!(c_node.tokens.read().len(), 1);
+
+            let (len, nodes) = thread::scope(|scope| {
+                let c_tenant_guard = c_node
+                    .tenant_last_access_time
+                    .get_mut("t1")
+                    .expect("t1 on child C");
+                let collector = scope.spawn(|| {
+                    let mut nodes = Vec::new();
+                    let len = collect(&probe.root, &tenant("t1"), &mut nodes);
+                    (len, nodes)
+                });
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !matches!(p_node.children.try_get_mut(&c_key), TryResult::Locked)
+                    && Instant::now() < deadline
+                {
+                    thread::yield_now();
+                }
+                assert!(
+                    matches!(p_node.children.try_get_mut(&c_key), TryResult::Locked),
+                    "{label}: collector never paused at child C under P's child guard"
+                );
+
+                probe.insert_tokens(&full[..6], "t2");
+                assert_eq!(p_node.tokens.read().len(), 2);
+
+                drop(c_tenant_guard);
+                collector.join().unwrap()
+            });
+
+            assert_eq!(
+                len, 9,
+                "{label}: collector must sum P's pre-split 8 tokens + C's 1 token"
+            );
+            assert_eq!(nodes.len(), 2);
+            assert_eq!(p_node.tokens.read().len(), 2);
+        };
+
+    assert_collector_captures_before_split(
+        "collect_tenant_nodes_pruned",
+        TokenTree::collect_tenant_nodes_pruned,
+    );
+    assert_collector_captures_before_split("collect_tenant_nodes", TokenTree::collect_tenant_nodes);
 }
 
 #[test]
