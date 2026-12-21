@@ -1096,21 +1096,23 @@ fn standing_list_dedup_uses_arc_and_cut_identity() {
     let f = Fixture::new();
     let w1 = ready_worker("http://dedup-1:8000", MODEL);
     let w2 = ready_worker("http://dedup-2:8000", MODEL);
-    let ids = [worker_id(&*w1), worker_id(&*w2)];
+    let first_ids = [WorkerId(11), WorkerId(12)];
+    let colliding_ids = [WorkerId(11 + (1_u64 << 63)), WorkerId(12 + (1_u64 << 63))];
     let list: Arc<[Arc<dyn Worker>]> = Arc::from([w1, w2]);
+    let pub1 = Arc::new(());
 
-    f.admitted.staffed(
+    f.admitted.staffed_published(
         &f.plain,
         0,
-        (&list, &ids, Some(&[0])),
+        (&list, Some(&pub1), &first_ids, Some(&[0, 1]), 1),
         None,
         &f.clock,
         f.now,
     );
-    f.admitted.staffed(
+    f.admitted.staffed_published(
         &f.plain,
         0,
-        (&list, &ids, Some(&[0])),
+        (&list, Some(&pub1), &first_ids, Some(&[0, 1]), 1),
         None,
         &f.clock,
         f.now,
@@ -1121,14 +1123,14 @@ fn standing_list_dedup_uses_arc_and_cut_identity() {
         assert_eq!(
             kept.known[idx].lists[0].len(),
             1,
-            "same Arc and cut must deduplicate without pushing another entry"
+            "same publication and mask must deduplicate without pushing another entry"
         );
     }
 
-    f.admitted.staffed(
+    f.admitted.staffed_published(
         &f.plain,
         0,
-        (&list, &ids, Some(&[1])),
+        (&list, Some(&pub1), &first_ids, Some(&[1]), 2),
         None,
         &f.clock,
         f.now,
@@ -1139,30 +1141,57 @@ fn standing_list_dedup_uses_arc_and_cut_identity() {
         assert_eq!(
             kept.known[idx].lists[0].len(),
             2,
-            "distinct cut on the same Arc must retain both entries"
+            "distinct mask on the same publication must retain both entries"
         );
     }
 
-    let changed = [WorkerId(12), ids[1]];
-    f.admitted.staffed(
+    let pub2 = Arc::new(());
+    f.admitted.staffed_published(
         &f.plain,
         0,
-        (&list, &changed, Some(&[0])),
+        (&list, Some(&pub2), &colliding_ids, Some(&[0, 1]), 1),
         None,
         &f.clock,
         f.now,
     );
+    {
+        let kept = f.admitted.kept.lock();
+        let idx = kept.known_by_number[&f.plain.number()];
+        assert_eq!(
+            kept.known[idx].lists[0].len(),
+            3,
+            "distinct publication on the same Arc and mask must retain a distinct entry"
+        );
+        for id in first_ids.into_iter().chain(colliding_ids) {
+            assert!(
+                kept.workers.contains_key(&(id, 0)),
+                "both publications' IDs must stand in kept.workers: missing {id:?}"
+            );
+        }
+    }
+
+    drop(pub2);
+    f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     let kept = f.admitted.kept.lock();
     let idx = kept.known_by_number[&f.plain.number()];
     assert_eq!(
         kept.known[idx].lists[0].len(),
-        3,
-        "changed worker ID on the same Arc and cut must retain a distinct entry"
+        2,
+        "dropping pub2 must prune its standing entry on sweep while pub1 still holds list"
     );
-    assert!(
-        kept.workers.contains_key(&(WorkerId(12), 0)),
-        "republished worker ID must stay standing in kept.workers"
-    );
+    for id in colliding_ids {
+        assert!(
+            !kept.workers.contains_key(&(id, 0)),
+            "dropped publication's worker {id:?} must be retired on sweep"
+        );
+    }
+    for id in first_ids {
+        assert!(
+            kept.workers.contains_key(&(id, 0)),
+            "live publication's worker {id:?} must stay standing on sweep"
+        );
+    }
+    drop(pub1);
 }
 
 #[test]

@@ -173,14 +173,19 @@ impl Loaded<'_, '_> {
             facts,
         };
         let spec = &self.document.spec;
-        cell.found_or_made(number, self.document.thread_keeps_under, workers, || {
-            self.object.made_of(spec, lent)
+        cell.found_or_made(number, self.document.thread_keeps_under, workers, |live| {
+            self.object.made_of(spec, lent, live)
         })
     }
 }
 
 impl InProcess {
-    fn made_of(&self, spec: &AppliedSpec, lent: LentList<'_>) -> PoolMembers {
+    fn made_of(
+        &self,
+        spec: &AppliedSpec,
+        lent: LentList<'_>,
+        live: Option<&Arc<()>>,
+    ) -> PoolMembers {
         assert!(
             lent.facts
                 .is_none_or(|facts| facts.len() == lent.workers.len()),
@@ -200,6 +205,9 @@ impl InProcess {
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
         let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
+        if let Some(live) = live {
+            members.live = Arc::clone(live);
+        }
         if let (Some(records), Some(summary)) = (members.records.get_mut(), lent.cell.summary()) {
             records.set_summary(summary);
         }
@@ -217,7 +225,7 @@ impl InProcess {
         if number == 0 {
             return None;
         }
-        let make = || self.made_of(spec, lent);
+        let make = |live: Option<&Arc<()>>| self.made_of(spec, lent, live);
         Some(
             lent.cell
                 .found_or_made(number, spec.held_base(), lent.workers, make),

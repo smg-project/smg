@@ -1129,16 +1129,6 @@ impl PoolRecords {
         cut.map_or(&[], |cut| &cut.places)
     }
 
-    #[inline]
-    pub(crate) fn whole_key(&self) -> u64 {
-        self.whole_key
-    }
-
-    pub(crate) fn carrying_with_key(&self, mask: u64) -> (&[u32], u64) {
-        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
-        cut.map_or((&[], RoundRobin::KEY_OF_NONE), |cut| (&cut.places, cut.key))
-    }
-
     #[cfg(feature = "in-process")]
     pub(crate) fn bits_of(&self, places: &[u32]) -> Option<&[u64]> {
         if places.is_empty() {

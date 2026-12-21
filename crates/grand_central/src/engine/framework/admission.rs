@@ -1974,10 +1974,26 @@ impl Held {
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-pub(crate) type ListKey = (u64, u64);
+/// Weak worker array, per-publication liveness token (`None` only in unit tests), label mask, and
+/// included `(place, key)` pairs.
+type Listed = (
+    Weak<[Arc<dyn Worker>]>,
+    Option<Weak<()>>,
+    u64,
+    Box<[(u32, Key)]>,
+);
 
-/// Weak pool list, its cut and ID key, and original positions and keys for the included workers.
-type Listed = (Weak<[Arc<dyn Worker>]>, ListKey, Box<[(u32, Key)]>);
+fn listed_live((workers, token, ..): &Listed) -> bool {
+    workers.strong_count() != 0 && token.as_ref().is_none_or(|t| t.strong_count() != 0)
+}
+
+fn listed_upgrade((workers, token, ..): &Listed) -> Option<Workers> {
+    let _pin = match token {
+        Some(t) => Some(t.upgrade()?),
+        None => None,
+    };
+    workers.upgrade()
+}
 
 #[derive(Debug)]
 struct Known {
@@ -2235,10 +2251,15 @@ fn sync_senders(
     senders.store(Arc::new(next));
 }
 
-pub(crate) type PoolJoin<'a> = (
-    usize,
-    (&'a Workers, &'a [WorkerId], Option<&'a [u32]>, ListKey),
+pub(crate) type JoinList<'a> = (
+    &'a Workers,
+    Option<&'a Arc<()>>,
+    &'a [WorkerId],
+    Option<&'a [u32]>,
+    u64,
 );
+
+pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
 
 enum Update<'a> {
     Join(
@@ -2813,7 +2834,7 @@ impl Admitted {
         known_idx: usize,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        (workers, ids, cut, list_key): (&Workers, &[WorkerId], Option<&[u32]>, ListKey),
+        (workers, live, ids, cut, labels): JoinList<'_>,
         deferred: &mut DeferredDrops,
     ) {
         let Kept {
@@ -2868,13 +2889,19 @@ impl Admitted {
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
-        let listed = Arc::downgrade(workers);
+        let (listed, token) = (Arc::downgrade(workers), live.map(Arc::downgrade));
+        let same = |(w, t, kept_labels, _): &Listed| {
+            w.ptr_eq(&listed)
+                && *kept_labels == labels
+                && match (t, &token) {
+                    (Some(a), Some(b)) => a.ptr_eq(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        };
         let standing = &mut known[known_idx].lists[pool];
-        if !standing
-            .iter()
-            .any(|(list, kept_key, _)| list.ptr_eq(&listed) && *kept_key == list_key)
-        {
-            standing.push((listed, list_key, keys));
+        if !standing.iter().any(same) {
+            standing.push((listed, token, labels, keys));
         }
     }
 
@@ -3065,11 +3092,11 @@ impl Admitted {
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
-                let listed = every.any(|(list, ..)| list.strong_count() != 0);
+                let listed = every.any(listed_live);
                 let unasked = !listed && known.load_limits.never_listed();
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
-                    lists.retain(|(list, ..)| list.strong_count() != 0);
-                    let keys = lists.iter().flat_map(|(_, _, keys)| keys.iter());
+                    lists.retain(listed_live);
+                    let keys = lists.iter().flat_map(|(_, _, _, keys)| keys.iter());
                     let before = standing.len();
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
@@ -3082,7 +3109,7 @@ impl Admitted {
             let at_of = |l: &Arc<LoadLimits>| known_by_number.get(&l.number()).copied();
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
-                .filter_map(|(list, _, keys)| Some((list.upgrade()?, keys)))
+                .filter_map(|entry| Some((listed_upgrade(entry)?, &entry.3)))
                 .collect();
             let objects = alive.iter().flat_map(|(list, keys)| {
                 let places = keys.iter().map(|(place, _)| *place as usize);

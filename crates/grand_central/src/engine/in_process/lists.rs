@@ -82,9 +82,10 @@ impl ListCell {
         number: u64,
         base: u64,
         workers: &Arc<[Arc<dyn Worker>]>,
-        make: impl Fn() -> PoolMembers,
+        make: impl Fn(Option<&Arc<()>>) -> PoolMembers,
     ) -> &'a PoolMembers {
         let mut cell = self;
+        let mut live: Option<&Arc<()>> = None;
         let mut older = 0usize;
         let mut warned = false;
         loop {
@@ -95,7 +96,7 @@ impl ListCell {
                 Box::new(Made {
                     under: number,
                     warned: warn,
-                    members: make(),
+                    members: make(live),
                     next: Self::default(),
                 })
             });
@@ -109,6 +110,7 @@ impl ListCell {
                 Arc::ptr_eq(made.members.workers(), workers),
                 "a cell is lent with the list it stands beside"
             );
+            live.get_or_insert(&made.members.live);
             warned |= made.warned;
             if made.under < base {
                 older += 1;

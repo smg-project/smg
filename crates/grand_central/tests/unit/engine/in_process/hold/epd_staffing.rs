@@ -67,7 +67,7 @@ fn epd_lists<'a>(
         encoders_stalled: &[],
         encoders_held: &[],
         facts: &[ENCODER_FACT],
-        prefill_classes: &[1, 1][..prefill.lent().workers.len()],
+        prefill_classes: &[1, 1, 1][..prefill.lent().workers.len()],
         prepared_input: false,
     }
 }
@@ -2319,6 +2319,394 @@ async fn republishing_same_arc_with_changed_stated_id_tracks_and_enforces_bookin
             "id 12 booking must remain tracked after id 11 ends (with_labels={with_labels})"
         );
         drop(g2_again);
+        assert_eq!(held(engine).0[0], 0.0, "with_labels={with_labels}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn republishing_same_arc_with_colliding_two_worker_ids_tracks_and_enforces_bookings() {
+    use crate::policies::round_robin::RoundRobin;
+
+    const HIGH_BIT: u64 = 1_u64 << 63;
+    let first_ids = [11_u64, 12_u64];
+    let second_ids = [11_u64 + HIGH_BIT, 12_u64 + HIGH_BIT];
+    let hash = |ids: [u64; 2]| {
+        ids.into_iter()
+            .fold(RoundRobin::KEY_OF_NONE, RoundRobin::key_with)
+    };
+    assert_eq!(hash(first_ids), 0x0851_1a07_b505_6592);
+    assert_eq!(hash(second_ids), hash(first_ids));
+
+    let fact = |id: u64| FixedFacts {
+        id: Some(WorkerId(id)),
+        ..FixedFacts::default()
+    };
+    let labelled = |url: &str, kind: WorkerType, gold: bool| -> Arc<dyn Worker> {
+        let spec = WorkerSpec {
+            worker_type: kind,
+            ..WorkerSpec::new(url)
+        };
+        let mut built = <BasicWorkerBuilder>::from_spec(spec).health_config(no_health_check());
+        if gold {
+            built = built.label("tier", "gold");
+        }
+        let worker = built.build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+
+    for with_labels in [false, true] {
+        let load_limits = json!({
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+            "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+        });
+        let mut doc = holding(epd_stock(), 1, load_limits, 8);
+        if with_labels {
+            doc.view.labels = vec!["tier=gold".to_owned()];
+            doc.bindings[0].labels = vec!["tier=gold".to_owned()];
+        }
+        let catalog = StageRegistry::builtin().holding_requests().holding_labels();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+        let p_workers: Arc<[Arc<dyn Worker>]> = if with_labels {
+            Arc::from([
+                labelled("http://collide-p0:8000", WorkerType::Prefill, true),
+                labelled("http://collide-p1:8000", WorkerType::Prefill, true),
+                labelled("http://collide-p2:8000", WorkerType::Prefill, false),
+            ])
+        } else {
+            Arc::from([
+                labelled("http://collide-p0:8000", WorkerType::Prefill, false),
+                labelled("http://collide-p1:8000", WorkerType::Prefill, false),
+            ])
+        };
+        let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([labelled(
+            "http://collide-d0:8000",
+            WorkerType::Decode,
+            with_labels,
+        )]);
+        let e_workers: Arc<[Arc<dyn Worker>]> = Arc::from([labelled(
+            "http://collide-e0:8000",
+            WorkerType::Regular,
+            with_labels,
+        )]);
+        let classes = if with_labels {
+            PartnerClasses::number(1, [&[0_u32][..], &[0_u32][..], &[0_u32][..]])
+        } else {
+            PartnerClasses::number(1, [&[0_u32][..], &[0_u32][..]])
+        };
+        let p_facts = |ids: [u64; 2]| -> Box<[FixedFacts]> {
+            if with_labels {
+                Box::from([fact(ids[0]), fact(ids[1]), fact(99)])
+            } else {
+                Box::from([fact(ids[0]), fact(ids[1])])
+            }
+        };
+
+        let p1 = PublishedList::stating(Arc::clone(&p_workers), p_facts(first_ids));
+        let d1 = PublishedList::stating(Arc::clone(&d_workers), Box::from([fact(21)]));
+        let e1 = PublishedList::stating(Arc::clone(&e_workers), Box::from([fact(31)]));
+        let mut placed = EncodePlaced::new();
+        let ask =
+            |p: &PublishedList, d: &PublishedList, e: &PublishedList, placed: &mut EncodePlaced| {
+                let asks = EncodeAsks {
+                    model: MODEL,
+                    priority: -100,
+                    prompt_tokens: 0,
+                    lists: epd_lists(p, d, e, &classes),
+                    loads: None,
+                };
+                let now = Instant::now();
+                let (decided, later) = engine
+                    .decide_encode_at(&asks, EncodeItems::default(), placed, || now)
+                    .expect("decide_encode_at");
+                (decided, later, now)
+            };
+
+        let (dec1a, later1a, now1a) = ask(&p1, &d1, &e1, &mut placed);
+        let id1a = dec1a
+            .decision
+            .pick()
+            .expect("picks first initial worker")
+            .targets
+            .first()
+            .expect("target")
+            .id;
+        assert!(
+            first_ids.contains(&id1a.0),
+            "with_labels={with_labels}: unexpected {id1a:?}"
+        );
+        let g1a = DecisionGuard::holding(engine, GatewayId::LOCAL, dec1a, later1a, now1a);
+        assert_eq!(held(engine).0[0], 1.0, "with_labels={with_labels}");
+
+        let p2 = PublishedList::stating(Arc::clone(&p_workers), p_facts(second_ids));
+        let (dec2a, later2a, now2a) = ask(&p2, &d1, &e1, &mut placed);
+        let id2a = dec2a
+            .decision
+            .pick()
+            .expect("colliding republished list must stand and pick first worker")
+            .targets
+            .first()
+            .expect("target")
+            .id;
+        assert!(
+            second_ids.contains(&id2a.0),
+            "with_labels={with_labels}: unexpected {id2a:?}"
+        );
+        let g2a = DecisionGuard::holding(engine, GatewayId::LOCAL, dec2a, later2a, now2a);
+        assert_eq!(
+            held(engine).0[0],
+            2.0,
+            "first colliding republished worker booking must be tracked (with_labels={with_labels})"
+        );
+
+        let (dec2b, later2b, now2b) = ask(&p2, &d1, &e1, &mut placed);
+        let id2b = dec2b
+            .decision
+            .pick()
+            .expect("colliding republished list must pick second worker")
+            .targets
+            .first()
+            .expect("target")
+            .id;
+        let mut seen2 = [id2a.0, id2b.0];
+        seen2.sort_unstable();
+        assert_eq!(seen2, second_ids, "with_labels={with_labels}");
+        let g2b = DecisionGuard::holding(engine, GatewayId::LOCAL, dec2b, later2b, now2b);
+        assert_eq!(
+            held(engine).0[0],
+            3.0,
+            "second colliding republished worker booking must be tracked (with_labels={with_labels})"
+        );
+
+        let (dec1b, later1b, now1b) = ask(&p1, &d1, &e1, &mut placed);
+        let id1b = dec1b
+            .decision
+            .pick()
+            .expect("first publication retains its second worker")
+            .targets
+            .first()
+            .expect("target")
+            .id;
+        let mut seen1 = [id1a.0, id1b.0];
+        seen1.sort_unstable();
+        assert_eq!(seen1, first_ids, "with_labels={with_labels}");
+        let g1b = DecisionGuard::holding(engine, GatewayId::LOCAL, dec1b, later1b, now1b);
+        assert_eq!(held(engine).0[0], 4.0, "with_labels={with_labels}");
+
+        let (dec3, _, _) = ask(&p2, &d1, &e1, &mut placed);
+        let Decision::Queue(queue) = dec3.decision else {
+            panic!(
+                "limit 1 per worker must be enforced once both colliding publications are booked \
+                 (with_labels={with_labels}): {:?}",
+                dec3.decision
+            );
+        };
+        let ticket3 = Ticket {
+            id: queue.ticket,
+            max_wait_micros: queue.max_wait_micros,
+        };
+        let turn3 = engine.turn(ticket3);
+        tokio::pin!(turn3);
+        tokio::select! {
+            biased;
+            turn = &mut turn3 => panic!("ticket woke before colliding worker released: {turn:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        drop(g2a);
+        assert_eq!(held(engine).0[0], 3.0, "with_labels={with_labels}");
+        tokio::select! {
+            biased;
+            turn = &mut turn3 => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => {
+                panic!("releasing colliding worker must wake held ticket (with_labels={with_labels})");
+            }
+        }
+        engine.give_up(ticket3, ReleaseReason::ClientGone);
+        drop((g1a, g1b, g2b));
+        assert_eq!(held(engine).0[0], 0.0, "with_labels={with_labels}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dropped_stated_id_publication_retires_capacity_on_sweep_while_other_holds_arc() {
+    let fact = |id: u64| FixedFacts {
+        id: Some(WorkerId(id)),
+        ..FixedFacts::default()
+    };
+    let labelled = |url: &str, kind: WorkerType, gold: bool| -> Arc<dyn Worker> {
+        let spec = WorkerSpec {
+            worker_type: kind,
+            ..WorkerSpec::new(url)
+        };
+        let mut built = <BasicWorkerBuilder>::from_spec(spec).health_config(no_health_check());
+        if gold {
+            built = built.label("tier", "gold");
+        }
+        let worker = built.build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+
+    for with_labels in [false, true] {
+        let load_limits = json!({
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+            "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+        });
+        let mut doc = holding(epd_stock(), 1, load_limits, 8);
+        if with_labels {
+            doc.view.labels = vec!["tier=gold".to_owned()];
+            doc.bindings[0].labels = vec!["tier=gold".to_owned()];
+        }
+        let catalog = StageRegistry::builtin().holding_requests().holding_labels();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+        let p_workers: Arc<[Arc<dyn Worker>]> = if with_labels {
+            Arc::from([
+                labelled("http://retire-id-p0:8000", WorkerType::Prefill, true),
+                labelled("http://retire-id-p1:8000", WorkerType::Prefill, false),
+            ])
+        } else {
+            Arc::from([labelled(
+                "http://retire-id-p0:8000",
+                WorkerType::Prefill,
+                false,
+            )])
+        };
+        let d_workers: Arc<[Arc<dyn Worker>]> = Arc::from([labelled(
+            "http://retire-id-d0:8000",
+            WorkerType::Decode,
+            with_labels,
+        )]);
+        let e_workers: Arc<[Arc<dyn Worker>]> = Arc::from([labelled(
+            "http://retire-id-e0:8000",
+            WorkerType::Regular,
+            with_labels,
+        )]);
+        let classes = if with_labels {
+            PartnerClasses::number(1, [&[0_u32][..], &[0_u32][..]])
+        } else {
+            PartnerClasses::number(1, [&[0_u32][..]])
+        };
+        let p_facts = |id: u64| -> Box<[FixedFacts]> {
+            if with_labels {
+                Box::from([fact(id), fact(99)])
+            } else {
+                Box::from([fact(id)])
+            }
+        };
+
+        let p1 = PublishedList::stating(Arc::clone(&p_workers), p_facts(11));
+        let d1 = PublishedList::stating(Arc::clone(&d_workers), Box::from([fact(21)]));
+        let e1 = PublishedList::stating(Arc::clone(&e_workers), Box::from([fact(31)]));
+        let mut placed = EncodePlaced::new();
+        let ask = |p: &PublishedList, placed: &mut EncodePlaced| {
+            let asks = EncodeAsks {
+                model: MODEL,
+                priority: -100,
+                prompt_tokens: 0,
+                lists: epd_lists(p, &d1, &e1, &classes),
+                loads: None,
+            };
+            let now = Instant::now();
+            let (decided, later) = engine
+                .decide_encode_at(&asks, EncodeItems::default(), placed, || now)
+                .expect("decide_encode_at");
+            (decided, later, now)
+        };
+
+        let (dec1, later1, now1) = ask(&p1, &mut placed);
+        assert_eq!(
+            dec1.decision
+                .pick()
+                .expect("picks id 11")
+                .targets
+                .first()
+                .expect("target")
+                .id,
+            WorkerId(11),
+            "with_labels={with_labels}"
+        );
+        let g1 = DecisionGuard::holding(engine, GatewayId::LOCAL, dec1, later1, now1);
+        assert_eq!(held(engine).0[0], 1.0, "with_labels={with_labels}");
+
+        let p2 = PublishedList::stating(Arc::clone(&p_workers), p_facts(12));
+        let (dec2, later2, now2) = ask(&p2, &mut placed);
+        assert_eq!(
+            dec2.decision
+                .pick()
+                .expect("picks id 12")
+                .targets
+                .first()
+                .expect("target")
+                .id,
+            WorkerId(12),
+            "with_labels={with_labels}"
+        );
+        let g2 = DecisionGuard::holding(engine, GatewayId::LOCAL, dec2, later2, now2);
+        assert_eq!(held(engine).0[0], 2.0, "with_labels={with_labels}");
+
+        drop(g2);
+        drop(p2);
+        assert_eq!(held(engine).0[0], 1.0, "with_labels={with_labels}");
+
+        engine.sweep(Instant::now());
+
+        let (dec3, _, _) = ask(&p1, &mut placed);
+        let Decision::Queue(queue) = dec3.decision else {
+            panic!(
+                "dropped id 12 publication must not contribute free capacity after sweep \
+                 (with_labels={with_labels}): {:?}",
+                dec3.decision
+            );
+        };
+        let ticket3 = Ticket {
+            id: queue.ticket,
+            max_wait_micros: queue.max_wait_micros,
+        };
+        let turn3 = engine.turn(ticket3);
+        tokio::pin!(turn3);
+        tokio::select! {
+            biased;
+            turn = &mut turn3 => panic!("ticket woke while id 11 was still booked: {turn:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        drop(g1);
+        assert_eq!(held(engine).0[0], 0.0, "with_labels={with_labels}");
+        tokio::select! {
+            biased;
+            turn = &mut turn3 => assert_eq!(turn, Turn::Now),
+            () = tokio::task::yield_now() => {
+                panic!("releasing id 11 must wake queued ticket (with_labels={with_labels})");
+            }
+        }
+        engine.give_up(ticket3, ReleaseReason::ClientGone);
+
+        let (dec4, later4, now4) = ask(&p1, &mut placed);
+        assert_eq!(
+            dec4.decision
+                .pick()
+                .expect("id 11 accepts next booking after release")
+                .targets
+                .first()
+                .expect("target")
+                .id,
+            WorkerId(11),
+            "with_labels={with_labels}"
+        );
+        drop(DecisionGuard::holding(
+            engine,
+            GatewayId::LOCAL,
+            dec4,
+            later4,
+            now4,
+        ));
         assert_eq!(held(engine).0[0], 0.0, "with_labels={with_labels}");
     }
 }
