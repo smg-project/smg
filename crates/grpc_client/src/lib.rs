@@ -173,7 +173,7 @@ pub(crate) use impl_admin_ops;
 pub const KV_EVENT_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 macro_rules! impl_subscribe_kv_events {
-    () => {
+    ($proto_client:path) => {
         /// Subscribe to KV cache events from the backend.
         pub async fn subscribe_kv_events(
             &self,
@@ -223,9 +223,7 @@ macro_rules! impl_subscribe_kv_events {
             request: $crate::common_proto::SubscribeKvEventsRequest,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
             let request = tonic::Request::new(request);
-            let mut client = self
-                .client
-                .clone()
+            let mut client = <$proto_client>::new(self.channel.sibling())
                 .max_decoding_message_size($crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
             let response = client.subscribe_kv_events(request).await?;
             Ok(response.into_inner())

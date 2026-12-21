@@ -262,6 +262,14 @@ impl GrpcClient {
         }
     }
 
+    /// Whether `SubscribeKvEvents` runs on a dedicated HTTP/2 connection.
+    pub fn isolates_kv_events(&self) -> bool {
+        match self {
+            Self::Sglang(_) | Self::Vllm(_) | Self::Trtllm(_) | Self::TokenSpeed(_) => true,
+            Self::Mlx(_) => false,
+        }
+    }
+
     /// Asks the servicer for load records before the first batch: the stream reader skips a
     /// `load_only` batch before any sequence check, so a worker's first request is judged like any
     /// later one.

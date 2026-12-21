@@ -152,6 +152,10 @@ impl EngineConnection for SglangSchedulerClient {
         true
     }
 
+    fn isolates_kv_events(&self) -> bool {
+        true
+    }
+
     async fn health_answer(&self) -> Result<HealthAnswer, Status> {
         let answer = self.health_check().await?;
         Ok(HealthAnswer {
@@ -207,6 +211,10 @@ impl EngineConnection for VllmEngineClient {
         true
     }
 
+    fn isolates_kv_events(&self) -> bool {
+        true
+    }
+
     async fn health_answer(&self) -> Result<HealthAnswer, Status> {
         let answer = self.health_check().await?;
         Ok(HealthAnswer {
@@ -259,6 +267,10 @@ impl EngineConnection for TrtllmServiceClient {
     }
 
     fn is_alive(&self) -> bool {
+        true
+    }
+
+    fn isolates_kv_events(&self) -> bool {
         true
     }
 
@@ -366,6 +378,10 @@ impl EngineConnection for TokenSpeedSchedulerClient {
     }
 
     fn is_alive(&self) -> bool {
+        true
+    }
+
+    fn isolates_kv_events(&self) -> bool {
         true
     }
 

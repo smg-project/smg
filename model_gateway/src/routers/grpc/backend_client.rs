@@ -371,6 +371,13 @@ impl EngineConnection for BackendClient {
         }
     }
 
+    fn isolates_kv_events(&self) -> bool {
+        match self {
+            Self::Grpc(client) => client.isolates_kv_events(),
+            Self::Zmq(_) => false,
+        }
+    }
+
     /// The client's own health read, whole, in the worker's words. The
     /// inherent method answers the client's reply, so this path cannot come
     /// back here: without that method the reply has no fields to take.
@@ -741,6 +748,10 @@ impl EngineConnection for Fronted {
 
     fn is_alive(&self) -> bool {
         self.front.is_alive()
+    }
+
+    fn isolates_kv_events(&self) -> bool {
+        self.front.isolates_kv_events()
     }
 
     async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
@@ -1728,6 +1739,11 @@ mod tests {
             true
         }
 
+        fn isolates_kv_events(&self) -> bool {
+            self.tell("isolates_kv_events");
+            true
+        }
+
         async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
             self.tell("health_answer");
             NoEngine.health_answer().await
@@ -1809,6 +1825,7 @@ mod tests {
 
         fronted.carries_admin_calls();
         fronted.is_alive();
+        fronted.isolates_kv_events();
         fronted.health_answer().await.ok();
         fronted.health_check().await.ok();
         fronted.get_loads().await.ok();
@@ -1826,6 +1843,7 @@ mod tests {
             [
                 "carries_admin_calls",
                 "is_alive",
+                "isolates_kv_events",
                 "health_answer",
                 "health_check",
                 "get_loads",
@@ -1850,6 +1868,40 @@ mod tests {
 
         assert!(get_backend_client(&worker).await.unwrap().is_none());
         assert!(backend_client_if_initialized(&worker).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn grpc_backend_client_isolates_kv_events_for_kv_families_only() {
+        use smg_grpc_client::h2;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test listener accepts HTTP/2 handshakes for the lifetime of this test"
+        )]
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut conn) = h2::server::handshake(stream).await {
+                        while conn.accept().await.is_some() {}
+                    }
+                });
+            }
+        });
+        for (runtime, expected) in [
+            (RuntimeType::Sglang, true),
+            (RuntimeType::Vllm, true),
+            (RuntimeType::Trtllm, true),
+            (RuntimeType::TokenSpeed, true),
+            (RuntimeType::Mlx, false),
+        ] {
+            let conn = BackendConnector
+                .connect_grpc(&endpoint, runtime)
+                .await
+                .unwrap();
+            assert_eq!(conn.isolates_kv_events(), expected, "{runtime}");
+        }
     }
 
     fn names_the_crates_builder(source: &str) -> bool {

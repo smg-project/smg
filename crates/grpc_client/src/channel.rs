@@ -36,7 +36,7 @@ use std::{
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -281,6 +281,9 @@ pub(crate) struct Shared {
     /// lock and knows, once it holds the lock, whether a dial ended while
     /// it waited.
     dials: AtomicU64,
+    /// Dedicated sibling connection for KV event streams, created on first subscribe so callers
+    /// that never subscribe pay neither an allocation nor a second TCP connection.
+    sibling: OnceLock<Arc<Self>>,
 }
 
 impl Channel {
@@ -306,6 +309,13 @@ impl Channel {
         Self {
             shared,
             policy: dial.policy_guard().cloned(),
+        }
+    }
+
+    pub(crate) fn sibling(&self) -> Self {
+        Self {
+            shared: self.shared.sibling(),
+            policy: self.policy.clone(),
         }
     }
 
@@ -394,6 +404,21 @@ impl Shared {
             live: Mutex::new(None),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
+            sibling: OnceLock::new(),
+        }))
+    }
+
+    fn sibling(&self) -> Arc<Self> {
+        Arc::clone(self.sibling.get_or_init(|| {
+            Arc::new(Self {
+                origin: self.origin.clone(),
+                authorization: self.authorization.clone(),
+                connect_timeout: self.connect_timeout,
+                live: Mutex::new(None),
+                dial: tokio::sync::Mutex::new(None),
+                dials: AtomicU64::new(0),
+                sibling: OnceLock::new(),
+            })
         }))
     }
 

@@ -360,6 +360,7 @@ async fn a_closed_zmq_client_fails_the_load_stream_resubscription_and_poll() {
     let (worker, mut engine) =
         zmq_worker_on_a_mock_rank(dir.path(), default_ready_response()).await;
     let client = worker.engine_connection_if_initialized().unwrap();
+    assert!(!client.isolates_kv_events());
     let mut stream = client.subscribe_load_records().await.unwrap();
     assert!(futures::poll!(stream.next()).is_pending());
 

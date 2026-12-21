@@ -369,6 +369,7 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
     let (url, seen) = engines(READY).await;
     for (runtime, _, _, _, streams) in FAMILIES {
         let port = connect(&url, runtime).await;
+        assert_eq!(port.isolates_kv_events(), streams, "{runtime}");
         let served = lock(&seen.calls).len();
         if streams {
             let mut events = port.subscribe_kv_events(7).await.expect("the events");

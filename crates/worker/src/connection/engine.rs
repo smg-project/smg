@@ -125,6 +125,12 @@ pub trait EngineConnection: Any + Send + Sync {
     /// Whether the connection still serves.
     fn is_alive(&self) -> bool;
 
+    /// Whether KV-event and pushed-load streams use a dedicated connection whose failures
+    /// reconnect only the stream and never change worker liveness.
+    fn isolates_kv_events(&self) -> bool {
+        false
+    }
+
     /// The size of a connected ZMQ group when a request can address every rank, else `None`.
     fn routable_zmq_ranks(&self) -> Option<usize> {
         None

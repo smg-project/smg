@@ -612,7 +612,7 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if liveness::is_connection_code(e.code()) {
+                if !backend_client.isolates_kv_events() && liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
                         liveness::on_contact_failed(member, "kv subscribe");
                     }
@@ -685,7 +685,7 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if liveness::is_connection_code(e.code()) {
+                if !backend_client.isolates_kv_events() && liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
                         liveness::on_contact_failed(member, "kv stream");
                     }
@@ -2947,5 +2947,155 @@ mod tests {
         );
         assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
         assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn isolated_kv_connection_failures_reconnect_without_changing_worker_liveness() {
+        use std::collections::HashMap;
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct IsolatedConnection(Arc<ScriptedEngine>);
+
+        #[async_trait::async_trait]
+        impl EngineConnection for IsolatedConnection {
+            fn carries_admin_calls(&self) -> bool {
+                self.0.carries_admin_calls()
+            }
+
+            fn is_alive(&self) -> bool {
+                self.0.is_alive()
+            }
+
+            fn isolates_kv_events(&self) -> bool {
+                true
+            }
+
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                self.0.health_answer().await
+            }
+
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                self.0.get_loads().await
+            }
+
+            async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, Status> {
+                self.0.flush_cache(timeout_s).await
+            }
+
+            async fn start_profile(&self, options: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                self.0.start_profile(options).await
+            }
+
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                self.0.stop_profile().await
+            }
+
+            async fn model_labels(&self) -> Result<HashMap<String, String>, Status> {
+                self.0.model_labels().await
+            }
+
+            async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
+                self.0.server_labels().await
+            }
+
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                self.0.subscribe_kv_events(start_seq).await
+            }
+
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                self.0.subscribe_load_records().await
+            }
+        }
+
+        #[derive(Debug)]
+        struct IsolatedConnector(Arc<IsolatedConnection>);
+
+        #[async_trait::async_trait]
+        impl EngineConnector for IsolatedConnector {
+            async fn connect_grpc(
+                &self,
+                _base_url: &str,
+                _runtime: RuntimeType,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Ok(Arc::clone(&self.0) as Arc<dyn EngineConnection>)
+            }
+
+            async fn connect_zmq(
+                &self,
+                _link: ZmqLink,
+            ) -> Result<Arc<dyn EngineConnection>, String> {
+                Err("unused".to_owned())
+            }
+
+            async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        for (label, script) in [
+            (
+                "refused",
+                Script::Refuse(Status::unavailable("kv dial failed")),
+            ),
+            (
+                "stream_error",
+                Script::Stream(vec![Err(Status::unavailable("kv socket reset"))]),
+            ),
+        ] {
+            let inner = Arc::new(ScriptedEngine::new(script));
+            let connector: Arc<dyn EngineConnector> =
+                Arc::new(IsolatedConnector(Arc::new(IsolatedConnection(inner))));
+            let workers: Vec<Arc<dyn Worker>> = (0..2)
+                .map(|rank| -> Arc<dyn Worker> {
+                    Arc::new(
+                        BasicWorkerBuilder::new("grpc://dp-isolated:9000")
+                            .connection_mode(ConnectionMode::Grpc)
+                            .health_config(no_health_check())
+                            .dp_config(rank, 2)
+                            .engine_connector(Arc::clone(&connector))
+                            .build(),
+                    )
+                })
+                .collect();
+            let sink = Said::default();
+            let sub = WorkerSubscription {
+                worker: &workers[0],
+                worker_url: workers[0].url(),
+                roster: Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers(&workers))),
+                role: Role::Index { sink: &sink, id: 7 },
+                model_id: "m",
+                load_sink: None,
+                wake: None,
+            };
+            let (_leave, mut shutdown_rx) = oneshot::channel();
+            let round =
+                Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
+            assert!(
+                matches!(round, Round::Backoff),
+                "{label}: isolated KV failure must reconnect with backoff"
+            );
+            for (rank, worker) in workers.iter().enumerate() {
+                assert!(
+                    !worker
+                        .runtime_state()
+                        .expect("runtime state")
+                        .transport_failure_pending(),
+                    "{label}: rank {rank} must not arm liveness transport failure on isolated KV error"
+                );
+                assert_eq!(
+                    worker.stall_reason(),
+                    None,
+                    "{label}: rank {rank} must not stall on isolated KV error"
+                );
+            }
+        }
     }
 }
