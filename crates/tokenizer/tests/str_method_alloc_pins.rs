@@ -15,8 +15,10 @@ fn strip_with_up_to_sixteen_multibyte_chars_does_not_heap_allocate() {
     let mk_state = |chars: &str, reps: usize| {
         let tmpl = format!(
             "{{% set s = messages[0].content %}}\
-             {{% for _ in range({reps}) %}}{{% set s = s.strip('{chars}') %}}{{% endfor %}}\
-             {{{{ s }}}}"
+             {{% for _ in range({reps}) %}}\
+             {{% set s = s.strip('{chars}') %}}\
+             {{% if loop.last %}}{{{{ s }}}}{{% endif %}}\
+             {{% endfor %}}"
         );
         ChatTemplateState::new(Some(tmpl)).unwrap()
     };
@@ -30,6 +32,10 @@ fn strip_with_up_to_sixteen_multibyte_chars_does_not_heap_allocate() {
         "role": "user",
         "content": "unchanged_shared_arc_string_payload_12345"
     })];
+    let trimmed_msg = [serde_json::json!({
+        "role": "user",
+        "content": "αunchanged_shared_arc_string_payload_12345α"
+    })];
 
     let measure = |st: &ChatTemplateState| {
         let _ = st.apply(&msg, ChatTemplateParams::default()).unwrap();
@@ -39,6 +45,13 @@ fn strip_with_up_to_sixteen_multibyte_chars_does_not_heap_allocate() {
         assert_eq!(out, "unchanged_shared_arc_string_payload_12345");
         delta
     };
+
+    assert_eq!(
+        st16_1
+            .apply(&trimmed_msg, ChatTemplateParams::default())
+            .unwrap(),
+        "unchanged_shared_arc_string_payload_12345"
+    );
 
     // Baseline captures MiniJinja's own per-call UnknownMethod error boxing without any char set.
     let extra_empty = measure(&st_empty_65).saturating_sub(measure(&st_empty_1));

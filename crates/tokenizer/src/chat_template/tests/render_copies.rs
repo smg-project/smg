@@ -896,6 +896,17 @@ fn python_string_methods_match_pycompat_across_edges_and_errors() {
             assert_eq!(our_err.to_string(), fb_err.to_string(), "err msg for {ctx}");
         }
     }
+
+    let sf = memchr::memmem::Finder::new(b",");
+    assert_eq!(
+        split_from_first("a,b,c", false, Some(0), 1, &sf),
+        Value::from(vec![Value::from("a"), Value::from("b,c")])
+    );
+    let rf = memchr::memmem::Finder::new(b"aa");
+    assert_eq!(
+        replace_from_first("aaaa", "X", 0, 0, &rf),
+        Value::from("Xaa")
+    );
 }
 
 #[test]
@@ -1266,32 +1277,41 @@ fn all_render_entries_agree_on_string_methods_and_formatter() {
         "{% if tools %}[T:{{ tools | length }}]{% endif %}",
         "{% for m in messages %}",
         "{{ m.role }}:{{ m.content.split('<channel|>')[0].strip().lstrip('!').rstrip('?').replace('missing', 'X') }}",
-        "{% if m.f14 is defined %}/{{ m.f14.split('<channel|>')[0].strip().lstrip('!').rstrip('?').replace('missing', 'X') }}{% endif %};",
+        "{% if m[wide_key] is defined %}/{{ m[wide_key].split('<channel|>')[0].strip().lstrip('!').rstrip('?').replace('missing', 'X') }}{% endif %};",
         "{% endfor %}",
         "{% if tag is defined %}[K:{{ tag }}]{% endif %}",
         "{% if add_generation_prompt %}<gen>{% endif %}",
     );
     let state = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
-    let mut wide_map = serde_json::Map::new();
-    wide_map.insert("role".to_owned(), serde_json::json!("assistant"));
-    wide_map.insert("content".to_owned(), serde_json::json!("pref"));
-    for i in 0..15 {
-        wide_map.insert(format!("f{i}"), serde_json::json!(format!("  !tail{i}?  ")));
-    }
+    let make_msg = |role: &str, content: &str, width: usize| {
+        let mut map = serde_json::Map::new();
+        map.insert("role".to_owned(), serde_json::json!(role));
+        map.insert("content".to_owned(), serde_json::json!(content));
+        for i in 0..width.saturating_sub(2) {
+            map.insert(format!("f{i}"), serde_json::json!(format!("  !tail{i}?  ")));
+        }
+        JsonValue::Object(map)
+    };
+    let wide_width = OWNED_MAP_LINEAR_MAX + 1;
+    let wide_last = wide_width - 3;
     let messages = vec![
-        serde_json::json!({"role": "user", "content": "  !hello?  "}),
-        serde_json::json!({"role": "assistant", "content": "  !box?  ", "extra": "unused"}),
-        JsonValue::Object(wide_map),
+        make_msg("user", "  !hello?  ", OWNED_MESSAGE_INLINE_MAX),
+        make_msg("assistant", "  !box?  ", OWNED_MESSAGE_INLINE_MAX + 1),
+        make_msg("assistant", "pref", wide_width),
     ];
     let tools = vec![serde_json::json!({"type": "function", "function": {"name": "f"}})];
     let prep = PreparedTools::new(tools.clone());
     let mut kw = HashMap::new();
     kw.insert("tag".to_owned(), serde_json::json!("v1"));
+    kw.insert(
+        "wide_key".to_owned(),
+        serde_json::json!(format!("f{wide_last}")),
+    );
 
     for add_gen in [false, true] {
         for use_tools in [false, true] {
             let expected = format!(
-                "{}user:hello;assistant:box;assistant:pref/tail14;[K:v1]{}",
+                "{}user:hello;assistant:box;assistant:pref/tail{wide_last};[K:v1]{}",
                 if use_tools { "[T:1]" } else { "" },
                 if add_gen { "<gen>" } else { "" },
             );
