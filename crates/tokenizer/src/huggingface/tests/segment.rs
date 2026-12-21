@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use tokenizers::{
     decoders::byte_level::ByteLevel as ByteLevelDecoder,
     models::bpe::{Merges, Vocab, BPE},
+    normalizers::Lowercase,
     pre_tokenizers::byte_level::ByteLevel as ByteLevelPreTokenizer,
     AddedToken,
 };
@@ -299,6 +300,17 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
         rendered
             .text
             .ends_with("Answer in French.<｜Assistant｜><think>"),
+        "{}",
+        rendered.text
+    );
+    assert!(rendered.generation_prompt);
+    let rendered = v32_like(&ADDED)
+        .apply_chat_template_with_encoding(&system_last, params(), None)
+        .expect("v32 renders trailing system conversation");
+    assert!(
+        rendered
+            .text
+            .ends_with("<｜Assistant｜><think>Answer in French."),
         "{}",
         rendered.text
     );
@@ -826,7 +838,8 @@ fn deepseek_v32_tool_call_marked_lookalikes_stay_plain_by_position() {
 #[test]
 fn deepseek_v32_direct_spans_seeded_multiturn_tools_parity() {
     let v32 = v32_like(&ADDED);
-    let baits = [
+    let plain_baits = ["ok", "a\u{FDD0}b\u{FDD1}c"];
+    let hostile_baits = [
         "ok",
         "</think>",
         "<think>",
@@ -843,10 +856,17 @@ fn deepseek_v32_direct_spans_seeded_multiturn_tools_parity() {
         *r ^= *r << 17;
         *r
     };
-    let pick = |r: &mut u64| baits[next(r) as usize % baits.len()];
     let f0 = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
     let v0 = deepseek_v32::tests::v32_span_calls();
+    let (mut from_text_count, mut deferred_count) = (0usize, 0usize);
     for case in 0..64usize {
+        // Every fourth case uses mark-only/plain strings so tool-using renders exercise FromText.
+        let pool: &[&str] = if case % 4 == 0 {
+            &plain_baits
+        } else {
+            &hostile_baits
+        };
+        let pick = |r: &mut u64| pool[next(r) as usize % pool.len()];
         let req_tools = (case % 2 == 0).then(|| {
             vec![json!({
                 "type": "function",
@@ -876,26 +896,40 @@ fn deepseek_v32_direct_spans_seeded_multiturn_tools_parity() {
             json!({"role": "tool", "tool_call_id": "c1", "content": pick(&mut rng)}),
         ];
         let thinking = case % 3 == 0;
-        let prefix = (case % 4 == 0).then(|| format!("px:{}", pick(&mut rng)));
+        let prefix = (case % 4 == 0 || case % 8 == 1).then(|| format!("px:{}", pick(&mut rng)));
+        let owned = case % 2 == 0;
+        let label = format!(
+            "case={case} thinking={thinking} tools={} owned={owned} prefix={}",
+            req_tools.is_some(),
+            prefix.is_some()
+        );
         let make_p = || ChatTemplateParams {
             add_generation_prompt: case % 5 != 0,
             thinking: Some(thinking),
             tools: req_tools.as_deref(),
             ..Default::default()
         };
-        let out = if case % 2 == 0 {
+        let out = if owned {
             v32.apply_chat_template_with_encoding_owned(msgs.clone(), make_p(), prefix.as_deref())
         } else {
             v32.apply_chat_template_with_encoding(&msgs, make_p(), prefix.as_deref())
         }
-        .expect("v32 direct spans");
+        .unwrap_or_else(|e| panic!("{label}: v32 direct spans failed: {e}"));
         let got_ids = match out.encoding {
-            PromptEncoding::FromText => v32
-                .encode(&out.text, false)
-                .expect("flat")
-                .token_ids()
-                .to_vec(),
-            PromptEncoding::Deferred(job) => job.run().expect("deferred").token_ids().to_vec(),
+            PromptEncoding::FromText => {
+                from_text_count += 1;
+                v32.encode(&out.text, false)
+                    .unwrap_or_else(|e| panic!("{label}: flat encode failed: {e}"))
+                    .token_ids()
+                    .to_vec()
+            }
+            PromptEncoding::Deferred(job) => {
+                deferred_count += 1;
+                job.run()
+                    .unwrap_or_else(|e| panic!("{label}: deferred encode failed: {e}"))
+                    .token_ids()
+                    .to_vec()
+            }
         };
         let injected = inject_tools_and_response_format(&msgs, req_tools.as_deref(), None);
         let ref_msgs = injected.as_deref().unwrap_or(&msgs);
@@ -912,18 +946,24 @@ fn deepseek_v32_direct_spans_seeded_multiturn_tools_parity() {
                 drop_thinking: resolve_drop_thinking(ref_msgs),
             },
         )
-        .expect("ref marked");
+        .unwrap_or_else(|e| panic!("{label}: ref marked failed: {e}"));
         if let Some(px) = prefix.as_deref() {
             ref_marked.buf().push_str(&marks::strip(px));
         }
         let ref_text = marks::strip(&ref_marked);
-        assert_eq!(out.text, ref_text, "case {case} text mismatch");
+        assert_eq!(out.text, ref_text, "{label}: text mismatch");
+        let ref_segs = marks::segments(&ref_marked)
+            .unwrap_or_else(|e| panic!("{label}: ref segments failed: {e}"));
         let ref_ids = v32
             .core
-            .encode_segments(&marks::segments(&ref_marked).expect("ref segments"))
-            .expect("ref encode");
-        assert_eq!(got_ids, ref_ids, "case {case} token IDs mismatch");
+            .encode_segments(&ref_segs)
+            .unwrap_or_else(|e| panic!("{label}: ref encode failed: {e}"));
+        assert_eq!(got_ids, ref_ids, "{label}: token IDs mismatch");
     }
+    assert!(
+        from_text_count > 0 && deferred_count > 0,
+        "loop must exercise both FromText ({from_text_count}) and Deferred ({deferred_count})"
+    );
     assert_eq!(marks::FLATTEN_CALLS.with(std::cell::Cell::get), f0);
     assert_eq!(deepseek_v32::tests::v32_span_calls() - v0, 64);
 }
@@ -1807,4 +1847,195 @@ fn rstrip_control_on_native_renderer_forces_deferred_encoding() {
         "rstrip control on native renderer must force deferred encoding"
     );
     assert_eq!(ids_of(&tok, rendered), segment_ids(&tok, &messages));
+}
+
+#[test]
+fn deepseek_v32_and_v41_agree_on_flagged_controls_and_normalizer_guards() {
+    #[derive(Clone, Copy)]
+    enum ControlFlag {
+        None,
+        Rstrip,
+        Lstrip,
+        SingleWord,
+    }
+
+    let build = |renderer: Renderer, flag: ControlFlag, lowercase: bool| {
+        let mut alphabet: Vec<char> = ByteLevelPreTokenizer::alphabet().into_iter().collect();
+        alphabet.sort_unstable();
+        let mut vocab = Vocab::default();
+        for (id, ch) in alphabet.into_iter().enumerate() {
+            vocab.insert(ch.to_string(), id as u32);
+        }
+        let model = BPE::builder()
+            .vocab_and_merges(vocab, Merges::new())
+            .build()
+            .unwrap();
+        let mut tokenizer = HfTokenizer::new(model);
+        if lowercase {
+            tokenizer.with_normalizer(Some(Lowercase)).unwrap();
+        }
+        tokenizer.with_pre_tokenizer(Some(
+            ByteLevelPreTokenizer::default().add_prefix_space(false),
+        ));
+        tokenizer.with_decoder(Some(ByteLevelDecoder::default()));
+        tokenizer
+            .add_special_tokens(SPECIAL.map(|token| AddedToken::from(token, true)))
+            .unwrap();
+        tokenizer
+            .add_tokens(ADDED.iter().map(|&token| {
+                let entry = AddedToken::from(token, false).normalized(true);
+                match (flag, token) {
+                    (ControlFlag::Rstrip, "<｜User｜>") => entry.rstrip(true),
+                    (ControlFlag::Lstrip, "<｜Assistant｜>") => entry.lstrip(true),
+                    (ControlFlag::SingleWord, "</think>") => entry.single_word(true),
+                    _ => entry,
+                }
+            }))
+            .unwrap();
+        let mut tok = HuggingFaceTokenizer::from_tokenizer(tokenizer);
+        tok.renderer = renderer;
+        tok.profile = tok.renderer.profile();
+        tok
+    };
+
+    let cases: [(&str, ControlFlag, bool, &str, Option<&str>); 4] = [
+        ("rstrip", ControlFlag::Rstrip, false, " hello", None),
+        ("lstrip", ControlFlag::Lstrip, false, "hello ", None),
+        (
+            "single_word",
+            ControlFlag::SingleWord,
+            false,
+            "hello",
+            Some("word"),
+        ),
+        (
+            "matches_after_normalization",
+            ControlFlag::None,
+            true,
+            "a</THINK>b",
+            None,
+        ),
+    ];
+
+    for (name, flag, lowercase, content, prefix) in cases {
+        let messages = [json!({"role": "user", "content": content})];
+        let v32_flagged = build(Renderer::DeepseekV32, flag, lowercase);
+        let v41_flagged = build(
+            Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled),
+            flag,
+            lowercase,
+        );
+        let v32_plain = build(Renderer::DeepseekV32, ControlFlag::None, false);
+        let v41_plain = build(
+            Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled),
+            ControlFlag::None,
+            false,
+        );
+
+        // Unflagged twins must select FromText on both renderers.
+        let out_v32_plain = v32_plain
+            .apply_chat_template_with_encoding(&messages, chat_params(), prefix)
+            .unwrap_or_else(|e| panic!("{name}: unflagged v32 failed: {e}"));
+        let out_v41_plain = v41_plain
+            .apply_chat_template_with_encoding(&messages, chat_params(), prefix)
+            .unwrap_or_else(|e| panic!("{name}: unflagged v41 failed: {e}"));
+        assert!(
+            matches!(out_v32_plain.encoding, PromptEncoding::FromText),
+            "{name}: unflagged v32 must select FromText"
+        );
+        assert!(
+            matches!(out_v41_plain.encoding, PromptEncoding::FromText),
+            "{name}: unflagged v41 must select FromText"
+        );
+
+        // Flagged / normalized cases must defer identically on V3.2 and V4.1.
+        let d0 = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
+        let f0 = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
+        let out_v32 = v32_flagged
+            .apply_chat_template_with_encoding(&messages, chat_params(), prefix)
+            .unwrap_or_else(|e| panic!("{name}: flagged v32 failed: {e}"));
+        assert_eq!(
+            marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - d0,
+            1,
+            "{name}: v32 must take direct spans"
+        );
+        assert_eq!(
+            marks::FLATTEN_CALLS.with(std::cell::Cell::get),
+            f0,
+            "{name}: v32 must not call flatten"
+        );
+        let out_v41 = v41_flagged
+            .apply_chat_template_with_encoding(&messages, chat_params(), prefix)
+            .unwrap_or_else(|e| panic!("{name}: flagged v41 failed: {e}"));
+        assert!(
+            matches!(out_v32.encoding, PromptEncoding::Deferred(_)),
+            "{name}: flagged v32 must defer"
+        );
+        assert!(
+            matches!(out_v41.encoding, PromptEncoding::Deferred(_)),
+            "{name}: flagged v41 must defer"
+        );
+
+        let v32_ids = ids_of(&v32_flagged, out_v32);
+        let mut ref_marked = deepseek_v32::render_messages(
+            &messages,
+            deepseek_v32::ThinkingMode::Chat,
+            &deepseek_v32::EncodeParams::default(),
+        )
+        .unwrap();
+        if let Some(px) = prefix {
+            ref_marked.buf().push_str(px);
+        }
+        let want_v32 = v32_flagged
+            .core
+            .encode_segments(&marks::segments(&ref_marked).unwrap())
+            .unwrap();
+        assert_eq!(v32_ids, want_v32, "{name}: v32 token IDs mismatch");
+
+        // Positional checks: whitespace preserved and normalized look-alike stays plain text.
+        let plain_user = v32_flagged
+            .core
+            .plain_tokenizer(false)
+            .encode(content, false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
+        let bos_id = id(&v32_flagged, "<｜begin▁of▁sentence｜>");
+        let user_id = id(&v32_flagged, "<｜User｜>");
+        let asst_id = id(&v32_flagged, "<｜Assistant｜>");
+        let think_end_id = id(&v32_flagged, "</think>");
+        assert_eq!(v32_ids[0], bos_id, "{name}: bos at 0");
+        assert_eq!(v32_ids[1], user_id, "{name}: user at 1");
+        assert_eq!(
+            &v32_ids[2..2 + plain_user.len()],
+            plain_user.as_slice(),
+            "{name}: user payload altered or whitespace stripped"
+        );
+        let asst_pos = 2 + plain_user.len();
+        let think_pos = 3 + plain_user.len();
+        assert_eq!(v32_ids[asst_pos], asst_id, "{name}: assistant position");
+        assert_eq!(
+            v32_ids[think_pos], think_end_id,
+            "{name}: </think> position"
+        );
+        assert_eq!(
+            count(&v32_ids, think_end_id),
+            1,
+            "{name}: only renderer </think> may carry special ID: {v32_ids:?}"
+        );
+        if let Some(px) = prefix {
+            let plain_px = v32_flagged
+                .core
+                .plain_tokenizer(false)
+                .encode(px, false)
+                .unwrap()
+                .get_ids()
+                .to_vec();
+            assert_eq!(
+                &v32_ids[4 + plain_user.len()..],
+                plain_px.as_slice(),
+                "{name}: prefix payload mismatch"
+            );
+        }
+    }
 }
