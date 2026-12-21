@@ -63,7 +63,8 @@ This table says what each section of this page means for such a gateway:
 - Such a gateway polls no load and runs no health check.
 - A worker's status there is the one that the controller's list last told.
 - While the link stands (timeout, `Busy`, no credit or an unheld target), local fallback also uses the controller's published overload verdicts, subject to the pushed spec's `overload.enabled` switch.
-- When the link ends, the gateway clears those copied overload flags so workers are not left shed through a controller outage, and restores them once the next session's watch lands.
+- When the link ends, the gateway clears those copied overload flags so workers are not left shed through a controller outage.
+  It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
 - So while the gateway has no link to the controller, only its own [circuit breaker](#a-worker-fails) can shut out a worker that starts to fail.
 - A request it decides by itself still tells the controller how it ended, while the link is open.
 - A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.

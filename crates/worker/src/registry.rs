@@ -2477,7 +2477,10 @@ impl<G: Generation> WorkerRegistry<G> {
         // falls between the fleet's read of them and the index's.
         let (model_ids, alias_claims) = registration_models(&worker);
         let self_hosted = is_self_hosted(worker.as_ref());
-        let mut edge = worker.is_overloaded().then(|| self.hold_overload_edge());
+        let mut edge = worker
+            .runtime_state()
+            .is_some_and(|r| r.is_overloaded())
+            .then(|| self.hold_overload_edge());
         let mut update = self.global_routing_update.lock();
 
         // A removal between the id read and these locks gave the URL up; a worker laid under that
@@ -3627,19 +3630,23 @@ mod overload_edge {
             parking_lot::MutexGuard<'_, FleetUpdate>,
         ) {
             let mut edge = self.hold_overload_edge();
-            let same_runtime = leaving
-                .and_then(|w| w.runtime_state())
-                .zip(entering.as_ref().and_then(|w| w.runtime_state()))
-                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b));
-            let leaving_veto = leaving.is_some_and(|w| w.is_overloaded());
-            let entering_veto =
-                !same_runtime && entering.as_ref().is_some_and(|w| w.is_overloaded());
+            let veto = |w: &Arc<dyn Worker>| w.runtime_state().filter(|r| r.is_overloaded());
+            let leaving_veto = leaving.and_then(veto);
+            let entering_veto = entering.as_ref().and_then(veto);
+            let same = leaving_veto
+                .as_ref()
+                .zip(entering_veto.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+            let (leaving_veto, entering_veto) =
+                (leaving_veto.is_some(), entering_veto.is_some() && !same);
             let mut empty = match (&entering, leaving_veto, entering_veto) {
                 (Some(w), true, true) => Some(self.update_overload_counts(&mut edge, w, true)),
                 (_, _, true) => None,
                 _ => leaving.and_then(|w| self.apply_overload_edge(&mut edge, w, false)),
             };
             prepare();
+            // After `prepare` swaps in the predecessor's clear runtime; `Worker::set_overloaded`
+            // publishes the flag on it so its `available` code is not trusted.
             if let Some(w) = entering.as_ref().filter(|_| !leaving_veto && entering_veto) {
                 w.set_overloaded(true);
                 self.overload_edges.fetch_add(1, Ordering::Relaxed);

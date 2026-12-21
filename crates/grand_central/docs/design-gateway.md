@@ -746,7 +746,8 @@ Where its bindings differ on the shed word the routes steer, and one warning lin
 The engine still sheds by each binding's own word, so no request is refused against its binding: a binding that sheds loses the routes' re-check of the chosen worker alone.
 Under a controller the gateway polls no load and builds a followed worker with no overload threshold.
 Instead it copies the controller's published overload bit onto each followed worker object while the controller session stands, gated for default-judged workers by the pushed document's `overload.enabled` switch (a worker whose registration states its own thresholds keeps its published verdict while `enabled` is false).
-When the session ends, the gateway lowers those copied flags so an outage never leaves stale vetoes stuck, and restores them once the next session's watch lands.
+When the session ends, the gateway lowers those copied flags so an outage never leaves stale vetoes stuck.
+It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
 Routes under a controller skip the post-selection dispatch re-check against the raw copied bit because `Decide` and `WatchWorkers` ride separate streams and a binding's load limits can admit a worker whose published default bit is set; selection enforces each binding's overload verdict on both the controller and local fallback.
 
 The controller publishes its own overload verdict for each worker in the worker's health bits, which snapshots and status events carry.
