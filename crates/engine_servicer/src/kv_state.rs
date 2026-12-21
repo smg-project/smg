@@ -651,7 +651,7 @@ impl Snapshot {
 }
 
 /// `through` is the sequence the rank's last chunk is stamped with; `unknown_before` is how many of
-/// the rank's sequences before the record the snapshot cannot cover.
+/// the rank's sequences (before the record or lost to mid-stream gaps) the snapshot cannot cover.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RankCut {
     pub through: u64,
@@ -670,8 +670,8 @@ pub struct SnapshotChunks {
 }
 
 impl SnapshotChunks {
-    /// `timestamp` is read by the gateway as the publish time; an empty state is one chunk, the
-    /// clear, stamped with the first cut and carrying its rank.
+    /// `timestamp` is read by the gateway as the publish time; each rank in `cuts` with no live
+    /// blocks gets an empty cut chunk, and an empty state with no cuts is one clear chunk.
     pub fn new(snapshot: Snapshot, cuts: &BTreeMap<Option<i32>, RankCut>, timestamp: f64) -> Self {
         let blocks = snapshot.blocks;
         let mut ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)> = snapshot
@@ -737,6 +737,11 @@ impl SnapshotChunks {
             };
             stamps.push((rank, first.through, first.unknown_before));
         }
+        for (&rank, &cut) in cuts {
+            if !stamps.iter().any(|&(r, _, _)| r == rank) {
+                stamps.push((rank, cut.through, cut.unknown_before));
+            }
+        }
         let count = u32::try_from(stamps.len()).unwrap_or(u32::MAX);
         Self {
             ranks,
@@ -750,7 +755,7 @@ impl SnapshotChunks {
     }
 
     /// [`Self::new`] with one cut for every rank: a state whose ranks all stand at `through` with
-    /// `unknown_before` sequences before the record.
+    /// `unknown_before` uncovered sequences.
     pub fn at(snapshot: Snapshot, through: u64, timestamp: f64, unknown_before: u64) -> Self {
         let cut = RankCut {
             through,
@@ -761,7 +766,9 @@ impl SnapshotChunks {
             .iter()
             .map(|(rank, _)| (*rank, cut))
             .collect();
-        cuts.entry(None).or_insert(cut);
+        if cuts.is_empty() {
+            cuts.insert(None, cut);
+        }
         Self::new(snapshot, &cuts, timestamp)
     }
 

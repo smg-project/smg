@@ -5641,13 +5641,12 @@ async fn subscriber_guard_decrements_counts_on_unwind() {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 if hold_lock_on_panic {
                     let shared = lock(&arc);
-                    let _guard =
-                        SubscriberGuard::register(&shared.subscribers, content_hashes_only);
+                    let _guard = shared.subscribers.register(content_hashes_only);
                     panic!("simulated panic while holding relay lock");
                 } else {
                     let _guard = {
                         let shared = lock(&arc);
-                        SubscriberGuard::register(&shared.subscribers, content_hashes_only)
+                        shared.subscribers.register(content_hashes_only)
                     };
                     panic!("simulated panic before subscriber construction");
                 }
@@ -5745,4 +5744,135 @@ async fn legacy_resume_after_gap_and_flat_batch_matches_gateway_gap_policy() {
     let mut hashes = stored_hashes(&small_snap);
     hashes.sort_by_key(|(_, h)| h[0]);
     assert_eq!(hashes, vec![(None, vec![10]), (None, vec![20])]);
+}
+
+#[tokio::test]
+async fn two_rank_snapshot_emits_empty_partial_cut_after_large_gap_with_removals_only() {
+    let mut lab = start_rank_lab(2, 2_048).await;
+    lab.prime().await;
+    let p_r0 = namespaced_store_payload(1.0, &[10], None, &[1, 2, 3, 4], None, None);
+    let p_r1 = namespaced_store_payload(1.0, &[20], None, &[5, 6, 7, 8], None, None);
+    lab.publish(0, 1, &p_r0).await;
+    lab.publish(1, 1, &p_r1).await;
+    wait_relayed(&lab.relay, 4).await;
+
+    let after_large_gap = 1 + GAP_CLEAR_THRESHOLD + 2;
+    lab.publish(1, after_large_gap, &remove_payload(&[20]))
+        .await;
+    wait_relayed(&lab.relay, 5).await;
+
+    let mut snap = lab.subscribe(0).expect("two-rank snapshot");
+    let c0 = read(&mut snap).await;
+    let c1 = read(&mut snap).await;
+
+    assert_eq!((c0.dp_rank, c0.sequence_number), (Some(0), 1));
+    assert_eq!(
+        c0.snapshot
+            .as_ref()
+            .map(|c| (c.index, c.count, c.unknown_before)),
+        Some((0, 2, 0))
+    );
+    assert!(is_cleared(&c0.events[0]));
+    assert!(!stored_hashes(&c0).is_empty());
+
+    assert_eq!((c1.dp_rank, c1.sequence_number), (Some(1), after_large_gap));
+    assert_eq!(
+        c1.snapshot
+            .as_ref()
+            .map(|c| (c.index, c.count, c.unknown_before)),
+        Some((1, 2, after_large_gap)),
+        "emptied partial rank must still emit its cut chunk so the gateway restores its cursor and degraded state"
+    );
+    assert!(c1.events.is_empty());
+
+    lab.publish(1, after_large_gap + 1, &p_r1).await;
+    let next_r1 = read(&mut snap).await;
+    assert_eq!(
+        (next_r1.dp_rank, next_r1.sequence_number),
+        (Some(1), after_large_gap + 1)
+    );
+
+    let all_empty_cuts = BTreeMap::from([
+        (
+            Some(0),
+            RankCut {
+                through: 5,
+                unknown_before: 0,
+            },
+        ),
+        (
+            Some(1),
+            RankCut {
+                through: after_large_gap,
+                unknown_before: after_large_gap,
+            },
+        ),
+    ]);
+    let empty_chunks: Vec<common::KvEventBatch> =
+        SnapshotChunks::new(LiveState::new().snapshot(), &all_empty_cuts, 1.0).collect();
+    assert_eq!(empty_chunks.len(), 2);
+    assert_eq!(
+        (
+            empty_chunks[0].dp_rank,
+            empty_chunks[0].sequence_number,
+            empty_chunks[0].snapshot.as_ref().map(|c| c.unknown_before)
+        ),
+        (Some(0), 5, Some(0))
+    );
+    assert_eq!(
+        (
+            empty_chunks[1].dp_rank,
+            empty_chunks[1].sequence_number,
+            empty_chunks[1].snapshot.as_ref().map(|c| c.unknown_before)
+        ),
+        (Some(1), after_large_gap, Some(after_large_gap))
+    );
+}
+
+#[tokio::test]
+async fn startup_recovery_after_replayed_clear_keeps_only_post_clear_unknown_count() {
+    let mut lab = start_lab(100, true).await;
+    let p_live = namespaced_store_payload(2.0, &[20], None, &[5, 6, 7, 8], None, None);
+    let request = lab.publish_until_replay_requested(7, &p_live, 0).await;
+    lab.send_replay(&request, &[(5, cleared_payload())]).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    assert_eq!(lab.relay.counts().unknown_before_start, 5);
+    let mut snap_stream = lab.subscribe(0).expect("snapshot");
+    let snap = read(&mut snap_stream).await;
+    assert_eq!(snap.sequence_number, 7);
+    assert_eq!(
+        snap.snapshot.as_ref().map(|c| c.unknown_before),
+        Some(1),
+        "only sequence 6 was lost after the replayed AllBlocksCleared at 5"
+    );
+    assert_eq!(stored_hashes(&snap), vec![(None, vec![20])]);
+}
+
+#[tokio::test]
+async fn restart_rank_returns_retired_flat_batches_for_off_lock_drop() {
+    let mut lab = start_rank_lab(2, 100).await;
+    lab.prime().await;
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let mut fast = lab.relay.subscribe(fast_req).expect("fast sub");
+    let _ = read(&mut fast).await;
+    let _ = read(&mut fast).await;
+
+    let p1 = namespaced_store_payload(1.0, &[30], None, &[1, 2, 3, 4], None, None);
+    lab.publish(1, 1, &p1).await;
+    wait_relayed(&lab.relay, 3).await;
+    let _ = read(&mut fast).await;
+    drop(fast);
+
+    let (generation, retired) = lock(&lab.relay.shared).restart_rank(1, Some(1));
+    assert_eq!(generation, 1);
+    assert_eq!(retired.len(), 1);
+    assert_eq!(Arc::strong_count(&retired[0]), 1);
+    assert_eq!(retired[0].sequence_number, 1);
+    drop(retired);
 }

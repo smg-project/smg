@@ -34,7 +34,7 @@ pub(crate) use crate::load_report::Sample;
 use crate::{
     engine_link::EngineLink,
     kv_history::{
-        project_batch_prehashed, EncodedBatch, History, HistoryBatch, PreparedFlat, Window,
+        project_batch_prehashed, EncodedBatch, History, HistoryBatch, PreparedFlat, Retired, Window,
     },
     kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
     kv_wire::{
@@ -892,9 +892,9 @@ struct RankRecord {
     /// nothing from before it, which is how a relay that started (or
     /// restarted) after the publisher tells a resume from before its time.
     started_at: Option<u64>,
-    /// Sequences of this incarnation before the record that even the
-    /// engine's replay no longer had: what a snapshot cannot cover, as
-    /// counted; [`Self::unknown_before`] is what a snapshot reports.
+    /// Sequences of this incarnation before the record or lost to unrecovered
+    /// mid-stream gaps (`> GAP_CLEAR_THRESHOLD` clears the rank and sets `to + 1`)
+    /// that a snapshot cannot cover; [`Self::unknown_before`] is what it reports.
     unknown_before: u64,
     /// Whether a relayed batch of this incarnation carried the engine's
     /// `AllBlocksCleared`: nothing from before it is live, so the sequences
@@ -1022,9 +1022,8 @@ impl RankRecord {
         }
     }
 
-    /// Publisher sequences before the record that a snapshot cannot cover:
-    /// what even the engine's replay did not give, until the engine clears
-    /// its cache.
+    /// Publisher sequences before the record or lost to unrecovered gaps that a
+    /// snapshot cannot cover, until the engine clears its cache or restarts.
     fn unknown_before(&self) -> u64 {
         if self.cleared {
             0
@@ -1093,10 +1092,10 @@ impl RankRecord {
 }
 
 impl Shared {
-    fn restart_rank(&mut self, index: usize, dp_rank: Option<i32>) -> u64 {
+    fn restart_rank(&mut self, index: usize, dp_rank: Option<i32>) -> (u64, Retired) {
         self.generation += 1;
         let record = &mut self.ranks[index];
-        let _ = record.history.clear();
+        let retired = record.history.clear();
         record.cursor = None;
         record.started_at = None;
         record.unknown_before = 0;
@@ -1104,7 +1103,7 @@ impl Shared {
         record.replayed_ahead = None;
         self.state.clear_rank(dp_rank);
         self.counts.publisher_restarts += 1;
-        self.generation
+        (self.generation, retired)
     }
 
     /// Every source's normalizer counters summed.
@@ -1558,8 +1557,7 @@ impl KvEventRelay {
                             ),
                             Window::Tokenless => format!(
                                 "SubscribeKvEvents: the relay for {endpoint} keeps history after \
-                                 cursor {cursor} without token IDs; resubscribe from zero for a \
-                                 state snapshot"
+                                 {cursor} without token IDs; resubscribe from zero for a snapshot"
                             ),
                         };
                         info!(
@@ -1572,8 +1570,7 @@ impl KvEventRelay {
                     }
                 }
             };
-            let guard = SubscriberGuard::register(&shared.subscribers, flat);
-            (guard, rx, generation, serve)
+            (shared.subscribers.register(flat), rx, generation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -1869,6 +1866,12 @@ impl SubscriberCounts {
         self.0[0].load(Ordering::Acquire) == 0 && self.0[1].load(Ordering::Acquire) > 0
     }
 
+    fn register(self: &Arc<Self>, fast: bool) -> SubscriberGuard {
+        self.0[usize::from(fast)].fetch_add(1, Ordering::AcqRel);
+        let counts = Arc::clone(self);
+        SubscriberGuard { counts, fast }
+    }
+
     #[cfg(test)]
     fn count(&self, fast: bool) -> usize {
         self.0[usize::from(fast)].load(Ordering::Acquire)
@@ -1876,18 +1879,14 @@ impl SubscriberCounts {
 }
 
 /// Incremented under the relay lock when `rx` joins; lock-free drop prevents reentrant deadlock.
-struct SubscriberGuard(Arc<SubscriberCounts>, bool);
-
-impl SubscriberGuard {
-    fn register(counts: &Arc<SubscriberCounts>, fast: bool) -> Self {
-        counts.0[usize::from(fast)].fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(counts), fast)
-    }
+struct SubscriberGuard {
+    counts: Arc<SubscriberCounts>,
+    fast: bool,
 }
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
-        self.0 .0[usize::from(self.1)].fetch_sub(1, Ordering::AcqRel);
+        self.counts.0[usize::from(self.fast)].fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1929,7 +1928,6 @@ enum RefillRefused {
     Failed(String),
     Restarted(u64),
     Behind,
-    Tokenless,
 }
 
 impl Subscriber {
@@ -1943,7 +1941,7 @@ impl Subscriber {
     }
 
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
-        if self.guard.1 {
+        if self.guard.fast {
             project_batch_prehashed(&mut batch);
         }
         let now = tokio::time::Instant::now();
@@ -2138,11 +2136,7 @@ impl Subscriber {
                     return Some(Ok(self.stamped(batch)));
                 }
                 Ok(Live::FlatBatch(b)) => {
-                    let dup = self
-                        .sent
-                        .get(&b.dp_rank)
-                        .is_some_and(|&l| b.sequence_number <= l);
-                    if !self.guard.1 || dup {
+                    if !self.guard.fast || self.sent.get(&b.dp_rank) >= Some(&b.sequence_number) {
                         continue;
                     }
                     self.sent.insert(b.dp_rank, b.sequence_number);
@@ -2157,7 +2151,6 @@ impl Subscriber {
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     // A rank this stream sent nothing of yet is owed its whole window, which only a
                     // window from the publisher's start can be.
-                    let flat = self.guard.1;
                     let refill: Result<Vec<HistoryBatch>, RefillRefused> = (|| {
                         let mut shared = lock(&self.shared);
                         if let Some(error) = &shared.failed {
@@ -2170,19 +2163,15 @@ impl Subscriber {
                         let mut batches = Vec::new();
                         for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
                             let owed = match self.sent.get(&Some(*rank)) {
-                                Some(&last) => record.history.after_for(last, flat),
+                                Some(&last) => record.history.after_for(last, self.guard.fast),
                                 None if record.history.is_empty() => Ok(Vec::new()),
-                                None if record.history.complete_from_start_for(flat) => {
+                                None if record.history.complete_from_start_for(self.guard.fast) => {
                                     Ok(record.history.all())
-                                }
-                                None if record.history.complete_from_start_for(true) => {
-                                    Err(Window::Tokenless)
                                 }
                                 None => Err(Window::Empty),
                             };
                             match owed {
                                 Ok(owed) => batches.extend(owed),
-                                Err(Window::Tokenless) => return Err(RefillRefused::Tokenless),
                                 Err(_) => return Err(RefillRefused::Behind),
                             }
                         }
@@ -2211,14 +2200,6 @@ impl Subscriber {
                                 "SubscribeKvEvents: subscriber of {} fell {skipped} batches \
                                  behind and the history no longer reaches back; resubscribe \
                                  from zero",
-                                self.endpoint
-                            ))));
-                        }
-                        Err(RefillRefused::Tokenless) => {
-                            self.done = true;
-                            return Some(Err(Status::data_loss(format!(
-                                "SubscribeKvEvents: subscriber of {} fell {skipped} batches behind \
-                                 and history omits token IDs; resubscribe from zero for a snapshot",
                                 self.endpoint
                             ))));
                         }
@@ -2373,11 +2354,12 @@ async fn run(
             }
             Admission::Gap { .. } => {}
             Admission::Restart { reason, last } => {
-                let (generation, counts) = {
+                let (generation, counts, retired) = {
                     let mut shared = lock(&shared);
-                    let generation = shared.restart_rank(index, Some(source.rank));
-                    (generation, shared.counts.clone())
+                    let (generation, retired) = shared.restart_rank(index, Some(source.rank));
+                    (generation, shared.counts.clone(), retired)
                 };
+                drop(retired);
                 warn!(
                     endpoint = %source.endpoint,
                     rank = source.rank,
@@ -2488,7 +2470,8 @@ impl Relaying<'_> {
         let mut prepared = fast_only.then(|| PreparedFlat::prepare(&batch));
         let encoded = (!fast_only).then(|| EncodedBatch::new(&batch));
         let mut drop_off_lock = None;
-        let retired = {
+        let retired;
+        {
             let mut shared = lock(self.shared);
             let record = &mut shared.ranks[self.index];
             if record.started_at.is_none() {
@@ -2527,24 +2510,24 @@ impl Relaying<'_> {
             // Sent under the lock in which subscribers join, so the receivers counted here are the
             // ones this batch reaches and the last to claim takes it uncopied.
             let receivers = self.live.receiver_count();
-            if receivers > 0 && shared.subscribers.fast_only() {
+            let fast = receivers > 0 && shared.subscribers.fast_only();
+            let history = &mut shared.ranks[self.index].history;
+            if fast {
                 let prep = prepared.get_or_insert_with(|| PreparedFlat::prepare(&batch));
-                let (flat, entry) = prep.apply(batch);
+                let (flat, out) = history.push_prepared(sequence, prep, batch);
+                retired = out;
                 let _ = self.live.send(Live::FlatBatch(flat));
-                shared.ranks[self.index].history.push_entry(sequence, entry)
             } else {
                 let enc = encoded.unwrap_or_else(|| EncodedBatch::new(&batch));
-                let entry = HistoryBatch::Encoded(enc);
-                let retired = shared.ranks[self.index].history.push_entry(sequence, entry);
+                retired = history.push_encoded(sequence, enc);
                 if receivers > 0 {
                     let live = Live::Batch(Arc::new(LiveBatch::new(batch, receivers)));
                     let _ = self.live.send(live);
                 } else {
                     drop_off_lock = Some(batch);
                 }
-                retired
             }
-        };
+        }
         drop((drop_off_lock, retired));
     }
 
@@ -2573,8 +2556,6 @@ impl Relaying<'_> {
         let filled = self.fill(0..=first_seen - 1, true).await;
         let counts = {
             let mut shared = lock(self.shared);
-            let r = &mut shared.ranks[self.index];
-            r.unknown_before = r.unknown_before.max(filled.unknown_before);
             shared.counts.unknown_before_start += filled.unknown_before;
             shared.counts.clone()
         };
@@ -2642,12 +2623,13 @@ impl Relaying<'_> {
                     Some((_, anchor_payload))
                         if PayloadDigest::of(anchor_payload) == prev_digest => {}
                     Some(_) => {
-                        let (generation, counts) = {
+                        let (generation, counts, retired) = {
                             let mut shared = lock(self.shared);
-                            let generation =
+                            let (generation, retired) =
                                 shared.restart_rank(self.index, Some(self.source.rank));
-                            (generation, shared.counts.clone())
+                            (generation, shared.counts.clone(), retired)
                         };
+                        drop(retired);
                         warn!(
                             endpoint = %self.source.endpoint,
                             rank = self.source.rank,
@@ -2848,25 +2830,23 @@ impl Relaying<'_> {
 
     /// `from..=to` passed without batches: holes in the rank's window.
     fn lose(&mut self, from: u64, to: u64) {
-        let lost = to + 1 - from;
-        let retired = {
-            let mut shared = lock(self.shared);
-            let s = &mut *shared;
-            let record = &mut s.ranks[self.index];
-            let retired = record.history.push_lost_range(from, to);
-            record.cursor = Some(to);
-            if record.started_at.is_some() {
-                record.unknown_before = if lost > GAP_CLEAR_THRESHOLD {
-                    s.state.clear_rank(Some(self.source.rank));
-                    to + 1
-                } else {
-                    record.unknown_before().saturating_add(lost)
-                };
-                record.cleared = false;
+        let mut shared = lock(self.shared);
+        let record = &mut shared.ranks[self.index];
+        let retired = record.history.push_lost_range(from, to);
+        record.cursor = Some(to);
+        if record.started_at.is_some() {
+            let lost = to + 1 - from;
+            let prev = record.unknown_before();
+            record.cleared = false;
+            if lost > GAP_CLEAR_THRESHOLD {
+                record.unknown_before = to + 1;
+                shared.state.clear_rank(Some(self.source.rank));
+            } else {
+                record.unknown_before = prev.saturating_add(lost);
             }
-            s.counts.gap_batches_lost += lost;
-            retired
-        };
+        }
+        shared.counts.gap_batches_lost += to + 1 - from;
+        drop(shared);
         drop(retired);
     }
 }

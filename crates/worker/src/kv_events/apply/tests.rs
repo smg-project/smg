@@ -1551,37 +1551,23 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
     });
 }
 
-fn flat_store(block_hashes: &[i64], content_hashes: &[u64], block_size: u32) -> KvBlocksStored {
+fn flat_store(h: &[i64], c: &[u64], block_size: u32) -> KvBlocksStored {
     KvBlocksStored {
-        block_hashes: block_hashes.to_vec(),
-        content_hashes: content_hashes.to_vec(),
+        block_hashes: h.to_vec(),
+        content_hashes: c.to_vec(),
         block_size,
         ..Default::default()
     }
 }
 
-fn flat_grp(
-    hashes: &[i64],
-    content: &[u64],
-    block_size: u32,
-    group: u32,
-    kind: Option<&str>,
-) -> KvBlocksStored {
+fn flat_grp(h: &[i64], c: &[u64], sz: u32, g: u32, kind: Option<&str>) -> KvBlocksStored {
     KvBlocksStored {
-        block_hashes: hashes.to_vec(),
-        content_hashes: content.to_vec(),
-        block_size,
+        block_hashes: h.to_vec(),
+        content_hashes: c.to_vec(),
+        block_size: sz,
         tier: Some(KvCacheTier::Device as i32),
-        group_idx: Some(group),
+        group_idx: Some(g),
         kv_cache_spec_kind: kind.map(str::to_string),
-        ..Default::default()
-    }
-}
-
-fn store_batch(sequence_number: u64, stores: Vec<KvBlocksStored>) -> KvEventBatch {
-    KvEventBatch {
-        sequence_number,
-        events: stores.into_iter().map(store_event).collect(),
         ..Default::default()
     }
 }
@@ -1597,7 +1583,12 @@ fn apply_stores(
     idx: &KvIndex,
     wb: &mut WorkerIndexState<ChainBlockMap>,
 ) -> AppliedBatchStats {
-    apply_batch_measured(&store_batch(seq, stores), "http://w1:8000", w, idx, wb)
+    let b = KvEventBatch {
+        sequence_number: seq,
+        events: stores.into_iter().map(store_event).collect(),
+        ..Default::default()
+    };
+    apply_batch_measured(&b, "http://w1:8000", w, idx, wb)
 }
 
 fn kv_blk(block_hash: i64, token_ids: &[u32], block_size: i32) -> KvBlock {
@@ -1609,14 +1600,33 @@ fn kv_blk(block_hash: i64, token_ids: &[u32], block_size: i32) -> KvBlock {
     }
 }
 
+fn new_w(idx: &KvIndex, url: &str) -> (u32, WorkerIndexState<ChainBlockMap>) {
+    (idx.intern_worker(url).unwrap(), WorkerIndexState::default())
+}
+
+fn run_ev(
+    one: bool,
+    ev: &KvCacheEvent,
+    w: u32,
+    idx: &KvIndex,
+    wb: &mut WorkerIndexState<ChainBlockMap>,
+) {
+    if one {
+        apply_event(ev, w, idx, wb);
+    } else {
+        apply_events(std::slice::from_ref(ev), w, idx, wb);
+    }
+}
+
 #[test]
 fn flat_prehashed_stores_match_legacy_content_hashes_and_chain_scores() {
     use prost::Message;
 
-    let (legacy_idx, flat_idx) = (KvIndex::chain(), KvIndex::chain());
-    let lw = legacy_idx.intern_worker("http://w1:8000").unwrap();
-    let fw = flat_idx.intern_worker("http://w1:8000").unwrap();
+    let (lidx, fidx) = (KvIndex::chain(), KvIndex::chain());
+    let lw = lidx.intern_worker("http://w1:8000").unwrap();
+    let fw = fidx.intern_worker("http://w1:8000").unwrap();
     let (mut lwb, mut fwb) = (WorkerIndexState::default(), WorkerIndexState::default());
+    let dev = Some(KvCacheTier::Device as i32);
 
     for (lora, salt, base) in [
         (None, None, 100),
@@ -1629,70 +1639,58 @@ fn flat_prehashed_stores_match_legacy_content_hashes_and_chain_scores() {
         let seed = namespace_seed(lora, salt);
         let h0 = content_hash_with_seed(&b0, seed).0;
         let h1 = content_hash_with_seed(&b1, seed).0;
-        let legacy = KvBlocksStored {
-            blocks: vec![kv_blk(base, &b0, 16), kv_blk(base + 1, &b1, 16)],
-            tier: Some(KvCacheTier::Device as i32),
-            lora_name: lora.map(str::to_string),
-            cache_salt: salt.map(str::to_string),
-            group_idx: Some(0),
-            kv_cache_spec_kind: Some("full_attention".to_string()),
-            ..Default::default()
-        };
+        let mut legacy = flat_grp(&[], &[], 0, 0, Some("full_attention"));
+        legacy.blocks = vec![kv_blk(base, &b0, 16), kv_blk(base + 1, &b1, 16)];
+        legacy.lora_name = lora.map(str::to_string);
+        legacy.cache_salt = salt.map(str::to_string);
         let mut flat = flat_grp(&[base, base + 1], &[h0, h1], 16, 0, Some("full_attention"));
         flat.lora_name = lora.map(str::to_string);
         flat.cache_salt = salt.map(str::to_string);
-
         assert!(tokenful(&legacy) && tokenful(&flat) && store_width(&flat) == Some(16));
-        let wire = store_batch(base as u64, vec![flat]).encode_to_vec();
-        let flat_batch = KvEventBatch::decode(wire.as_slice()).unwrap();
-        let ls = apply_stores(base as u64, vec![legacy], lw, &legacy_idx, &mut lwb);
-        let fs = apply_batch_measured(&flat_batch, "http://w1:8000", fw, &flat_idx, &mut fwb);
+        let fb = KvEventBatch {
+            sequence_number: base as u64,
+            events: vec![store_event(flat)],
+            ..Default::default()
+        };
+        let fb = KvEventBatch::decode(fb.encode_to_vec().as_slice()).unwrap();
+        let ls = apply_stores(base as u64, vec![legacy], lw, &lidx, &mut lwb);
+        let fs = apply_batch_measured(&fb, "http://w1:8000", fw, &fidx, &mut fwb);
         assert_eq!((ls.stored_blocks, fs.stored_blocks), (2, 2));
-
-        let mut prompt = b0;
-        prompt.extend_from_slice(&b1);
+        let prompt: Vec<u32> = b0.into_iter().chain(b1).collect();
         let q = namespaced_request_content_hashes(&prompt, 16, lora, salt);
-        assert_eq!(legacy_idx.find_matches(&q, false).scores.get(&lw), Some(&2));
-        assert_eq!(flat_idx.find_matches(&q, false).scores.get(&fw), Some(&2));
+        assert_eq!(lidx.find_matches(&q, false).scores.get(&lw), Some(&2));
+        assert_eq!(fidx.find_matches(&q, false).scores.get(&fw), Some(&2));
     }
 
-    let sub_legacy = KvBlocksStored {
+    let sub_l = KvBlocksStored {
         blocks: vec![kv_blk(999, &[1; 8], 8)],
-        tier: Some(KvCacheTier::Device as i32),
+        tier: dev,
         ..Default::default()
     };
-    let mut sub_flat = flat_store(&[999], &[ch(&[1; 8])], 8);
-    sub_flat.tier = Some(KvCacheTier::Device as i32);
-    apply_event(&store_event(sub_legacy), lw, &legacy_idx, &mut lwb);
-    apply_event(&store_event(sub_flat), fw, &flat_idx, &mut fwb);
+    let mut sub_f = flat_store(&[999], &[ch(&[1; 8])], 8);
+    sub_f.tier = dev;
+    apply_event(&store_event(sub_l), lw, &lidx, &mut lwb);
+    apply_event(&store_event(sub_f), fw, &fidx, &mut fwb);
 
-    let grp_legacy = KvBlocksStored {
-        blocks: vec![kv_blk(100, &[], 16)],
-        tier: Some(KvCacheTier::Device as i32),
-        group_idx: Some(1),
-        kv_cache_spec_kind: Some("sliding_window".to_string()),
-        kv_cache_spec_sliding_window: Some(64),
-        ..Default::default()
-    };
-    let mut grp_flat = flat_grp(&[100], &[], 16, 1, Some("sliding_window"));
-    grp_flat.kv_cache_spec_sliding_window = Some(64);
-    assert!(!tokenful(&grp_flat) && store_width(&grp_flat) == Some(16));
-    apply_event(&store_event(grp_legacy), lw, &legacy_idx, &mut lwb);
-    apply_event(&store_event(grp_flat), fw, &flat_idx, &mut fwb);
+    let mut grp_l = flat_grp(&[], &[], 0, 1, Some("sliding_window"));
+    grp_l.blocks = vec![kv_blk(100, &[], 16)];
+    grp_l.kv_cache_spec_sliding_window = Some(64);
+    let mut grp_f = flat_grp(&[100], &[], 16, 1, Some("sliding_window"));
+    grp_f.kv_cache_spec_sliding_window = Some(64);
+    assert!(!tokenful(&grp_f) && store_width(&grp_f) == Some(16));
+    apply_event(&store_event(grp_l), lw, &lidx, &mut lwb);
+    apply_event(&store_event(grp_f), fw, &fidx, &mut fwb);
 
-    assert_eq!(legacy_idx.current_size(), flat_idx.current_size());
-    assert_eq!(
-        (lwb.block_of_record(), fwb.block_of_record()),
-        (Some(16), Some(16))
-    );
+    assert_eq!(lidx.current_size(), fidx.current_size());
+    assert_eq!(lwb.block_of_record(), Some(16));
+    assert_eq!(fwb.block_of_record(), Some(16));
     assert_eq!(lwb.counters, fwb.counters);
 }
 
 #[test]
 fn flat_prehashed_malformed_and_empty_stores_are_rejected_safely() {
     let idx = KvIndex::chain();
-    let w1 = idx.intern_worker("http://w1:8000").unwrap();
-    let mut wb = WorkerIndexState::default();
+    let (w1, mut wb) = new_w(&idx, "http://w1:8000");
 
     for bad in [
         flat_store(&[1, 2], &[11], 32),
@@ -1703,9 +1701,9 @@ fn flat_prehashed_malformed_and_empty_stores_are_rejected_safely() {
         assert_eq!((stored_tier(&bad), stored_len(&bad)), (None, 0));
         apply_stored(&bad, w1, &idx, &mut wb);
     }
-    let flat_tokenless = flat_store(&[1, 2], &[], 32);
-    assert!(!tokenful(&flat_tokenless) && store_width(&flat_tokenless) == Some(32));
-    apply_stored(&flat_tokenless, w1, &idx, &mut wb);
+    let tl = flat_store(&[1, 2], &[], 32);
+    assert!(!tokenful(&tl) && store_width(&tl) == Some(32));
+    apply_stored(&tl, w1, &idx, &mut wb);
     let c = wb.counters;
     assert_eq!((idx.current_size(), wb.block_of_record()), (0, None));
     assert_eq!((c.mismatched_hash_stores, c.tokenless_stores), (3, 1));
@@ -1728,27 +1726,23 @@ fn flat_prehashed_malformed_and_empty_stores_are_rejected_safely() {
         apply_stored(&ov, w1, &idx, &mut wb);
         assert_eq!(wb.block_of_record(), None);
     }
-    assert_eq!(idx.current_size(), 2);
-
     let rec = flat_store(&[52], &[ch(&[9, 10, 11, 12])], 64);
-    assert_eq!(store_width(&rec), Some(64));
+    assert_eq!((idx.current_size(), store_width(&rec)), (2, Some(64)));
     apply_stored(&rec, w1, &idx, &mut wb);
-    assert_eq!(wb.block_of_record(), Some(64));
-
-    let empty_narrow = flat_store(&[], &[], 8);
-    assert_eq!(store_width(&empty_narrow), None);
-    apply_stored(&empty_narrow, w1, &idx, &mut wb);
+    let en = flat_store(&[], &[], 8);
+    assert_eq!(store_width(&en), None);
+    apply_stored(&en, w1, &idx, &mut wb);
     assert_eq!(
         (wb.counters.sub_block_stores, wb.block_of_record()),
         (0, Some(64))
     );
 
-    let legacy_narrow = KvBlocksStored {
+    let leg_n = KvBlocksStored {
         blocks: vec![kv_blk(53, &[], 8)],
         ..Default::default()
     };
     let before = wb.counters.tokenless_stores;
-    apply_stored(&legacy_narrow, w1, &idx, &mut wb);
+    apply_stored(&leg_n, w1, &idx, &mut wb);
     let c = wb.counters;
     assert_eq!((c.tokenless_stores, c.sub_block_stores), (before + 1, 0));
 }
@@ -1756,62 +1750,35 @@ fn flat_prehashed_malformed_and_empty_stores_are_rejected_safely() {
 #[test]
 fn mixed_blocks_and_flat_fields_are_rejected_uniformly() {
     let idx = KvIndex::chain();
-    let w1 = idx.intern_worker("http://w1:8000").unwrap();
-    let mut wb = WorkerIndexState::default();
-    let dev = Some(KvCacheTier::Device as i32);
-    let mixed_cases = [
-        KvBlocksStored {
-            blocks: vec![kv_blk(1, &[1, 2, 3, 4], 16)],
-            block_hashes: vec![2],
-            block_size: 32,
-            tier: dev,
-            ..Default::default()
-        },
-        KvBlocksStored {
-            blocks: vec![kv_blk(3, &[5, 6, 7, 8], 16)],
-            content_hashes: vec![99],
-            block_size: 32,
-            tier: dev,
-            ..Default::default()
-        },
-        KvBlocksStored {
-            blocks: vec![kv_blk(4, &[9, 10, 11, 12], 16)],
-            block_hashes: vec![4],
-            content_hashes: vec![ch(&[9, 10, 11, 12])],
-            block_size: 16,
-            tier: dev,
-            group_idx: Some(1),
-            kv_cache_spec_kind: Some("sliding_window".to_string()),
-            kv_cache_spec_sliding_window: Some(64),
-            ..Default::default()
-        },
-        KvBlocksStored {
-            blocks: vec![kv_blk(5, &[13, 14, 15, 16], 64)],
-            block_size: 16,
-            tier: dev,
-            ..Default::default()
-        },
-    ];
-    for mixed in mixed_cases {
+    let (w1, mut wb) = new_w(&idx, "http://w1:8000");
+    let mut m1 = flat_store(&[2], &[], 32);
+    m1.blocks = vec![kv_blk(1, &[1, 2, 3, 4], 16)];
+    let mut m2 = flat_store(&[], &[99], 32);
+    m2.blocks = vec![kv_blk(3, &[5, 6, 7, 8], 16)];
+    let mut m3 = flat_grp(&[4], &[ch(&[9, 10, 11, 12])], 16, 1, Some("sliding_window"));
+    m3.blocks = vec![kv_blk(4, &[9, 10, 11, 12], 16)];
+    m3.kv_cache_spec_sliding_window = Some(64);
+    let mut m4 = flat_store(&[], &[], 16);
+    m4.blocks = vec![kv_blk(5, &[13, 14, 15, 16], 64)];
+    for mut mixed in [m1, m2, m3, m4] {
+        mixed.tier = Some(KvCacheTier::Device as i32);
         assert!(!tokenful(&mixed) && stored_tier(&mixed).is_none());
         assert_eq!((store_width(&mixed), stored_len(&mixed)), (None, 0));
-        let stats = apply_stores(1, vec![mixed.clone()], w1, &idx, &mut wb);
-        assert_eq!(stats.stored_blocks, 0);
+        let st = apply_stores(1, vec![mixed.clone()], w1, &idx, &mut wb);
+        assert_eq!(st.stored_blocks, 0);
         apply_stored(&mixed, w1, &idx, &mut wb);
         apply_group_stored(&mixed, 1 << 1, w1, &idx, &mut wb);
     }
-
-    assert_eq!((idx.current_size(), wb.block_of_record()), (0, None));
-    assert!(wb.groups.is_none() && !wb.shown.main_shown && wb.shown.non_main_groups.is_empty());
-    assert!(wb.shown.main_signal_groups.is_empty() && wb.shown.rejected_groups == vec![1]);
-    let expected = WorkerIndexCounters {
+    let exp = WorkerIndexCounters {
         mixed_encoding_stores: 12,
         ..Default::default()
     };
-    assert_eq!(wb.counters, expected);
-
-    let valid_16 = flat_store(&[6], &[ch(&[1; 16])], 16);
-    apply_stores(2, vec![valid_16], w1, &idx, &mut wb);
+    assert_eq!((idx.current_size(), wb.block_of_record()), (0, None));
+    assert!(wb.groups.is_none() && !wb.shown.main_shown && wb.shown.non_main_groups.is_empty());
+    assert!(wb.shown.main_signal_groups.is_empty() && wb.shown.rejected_groups == vec![1]);
+    assert_eq!(wb.counters, exp);
+    let ok = flat_store(&[6], &[ch(&[1; 16])], 16);
+    apply_stores(2, vec![ok], w1, &idx, &mut wb);
     assert_eq!((idx.current_size(), wb.block_of_record()), (1, Some(16)));
     assert_eq!(wb.counters.sub_block_stores, 0);
 }
@@ -1819,8 +1786,7 @@ fn mixed_blocks_and_flat_fields_are_rejected_uniformly() {
 #[test]
 fn malformed_or_tokenless_flat_store_does_not_clear_window_only_prefix_index() {
     let idx = KvIndex::chain();
-    let w1 = idx.intern_worker("http://w1:8000").unwrap();
-    let mut wb = WorkerIndexState::default();
+    let (w1, mut wb) = new_w(&idx, "http://w1:8000");
     let win = |h, p, t: &[u32]| {
         let mut s = flat_grp(&[h], &[ch(t)], 4, 0, Some("sliding_window"));
         s.kv_cache_spec_sliding_window = Some(64);
@@ -1830,26 +1796,26 @@ fn malformed_or_tokenless_flat_store_does_not_clear_window_only_prefix_index() {
     let s1 = apply_stores(1, vec![win(1, None, &TOKENS)], w1, &idx, &mut wb);
     assert_eq!(s1.stored_blocks, 1);
 
-    let mut bad_grp = flat_grp(&[20, 21], &[88], 4, 1, Some("sliding_window"));
-    bad_grp.kv_cache_spec_sliding_window = Some(64);
-    let bad = vec![flat_store(&[10, 11], &[99], 4), bad_grp.clone()];
-    let stats = apply_stores(2, bad, w1, &idx, &mut wb);
-    assert_eq!((stats.stored_blocks, idx.current_size()), (0, 1));
-    apply_group_stored(&bad_grp, 1 << 1, w1, &idx, &mut wb);
+    let mut bad_g = flat_grp(&[20, 21], &[88], 4, 1, Some("sliding_window"));
+    bad_g.kv_cache_spec_sliding_window = Some(64);
+    let b = vec![flat_store(&[10, 11], &[99], 4), bad_g.clone()];
+    let st = apply_stores(2, b, w1, &idx, &mut wb);
+    assert_eq!((st.stored_blocks, idx.current_size()), (0, 1));
+    apply_group_stored(&bad_g, 1 << 1, w1, &idx, &mut wb);
 
-    let main_tokless = flat_grp(&[11], &[], 4, 1, Some("full_attention"));
-    let leg_tokless = KvBlocksStored {
+    let main_tl = flat_grp(&[11], &[], 4, 1, Some("full_attention"));
+    let leg_tl = KvBlocksStored {
         blocks: vec![kv_blk(12, &[], 4)],
         ..Default::default()
     };
-    let tokless = vec![
+    let tl = vec![
         flat_store(&[10], &[], 4),
-        main_tokless.clone(),
-        leg_tokless,
+        main_tl.clone(),
+        leg_tl,
         KvBlocksStored::default(),
     ];
-    apply_stores(3, tokless, w1, &idx, &mut wb);
-    apply_event(&store_event(main_tokless), w1, &idx, &mut wb);
+    apply_stores(3, tl, w1, &idx, &mut wb);
+    apply_event(&store_event(main_tl), w1, &idx, &mut wb);
     let c = wb.counters;
     assert_eq!((idx.current_size(), c.main_signal_dropped), (1, 0));
     assert_eq!((c.mismatched_hash_stores, c.tokenless_stores), (3, 4));
@@ -1876,78 +1842,154 @@ fn malformed_or_tokenless_flat_store_does_not_clear_window_only_prefix_index() {
 #[test]
 fn malformed_non_main_store_guards_subsequent_removal_from_evicting_main() {
     let idx = KvIndex::chain();
-    let w1 = idx.intern_worker("http://w1:8000").unwrap();
-    let mut wb = WorkerIndexState::default();
+    let (w1, mut wb) = new_w(&idx, "http://w1:8000");
     let q = compute_request_content_hashes(&TOKENS, 4);
 
     let main0 = flat_grp(&[1], &[ch(&TOKENS)], 4, 0, Some("full_attention"));
-    apply_stores(1, vec![main0], w1, &idx, &mut wb);
+    apply_stores(1, vec![main0.clone()], w1, &idx, &mut wb);
     assert!(routable(&idx, w1, &q));
 
-    let bad_mamba = flat_grp(&[1, 2], &[99], 64, 1, Some("mamba"));
-    apply_stores(2, vec![bad_mamba], w1, &idx, &mut wb);
+    let bad_m = flat_grp(&[1, 2], &[99], 64, 1, Some("mamba"));
+    apply_stores(2, vec![bad_m.clone()], w1, &idx, &mut wb);
     apply_events(&[removal_in(1, 1)], w1, &idx, &mut wb);
-    assert!(routable(&idx, w1, &q) && wb.groups.is_none());
     let c = wb.counters;
+    assert!(routable(&idx, w1, &q) && wb.groups.is_none());
     assert_eq!((idx.current_size(), c.mismatched_hash_stores), (1, 1));
     assert_eq!((c.group_stores, c.group_removals), (0, 1));
 
-    let mixed_mamba = KvBlocksStored {
-        blocks: vec![kv_blk(1, &TOKENS, 64)],
-        block_size: 16,
-        tier: Some(KvCacheTier::Device as i32),
-        group_idx: Some(2),
-        kv_cache_spec_kind: Some("mamba".to_string()),
-        ..Default::default()
-    };
-    apply_event(&store_event(mixed_mamba), w1, &idx, &mut wb);
+    let mut mixed_m = flat_grp(&[], &[], 16, 2, Some("mamba"));
+    mixed_m.blocks = vec![kv_blk(1, &TOKENS, 64)];
+    apply_event(&store_event(mixed_m), w1, &idx, &mut wb);
     apply_event(&removal_in(2, 1), w1, &idx, &mut wb);
-    assert!(routable(&idx, w1, &q) && wb.groups.is_none());
     let c = wb.counters;
+    assert!(routable(&idx, w1, &q) && wb.groups.is_none());
     assert_eq!((idx.current_size(), c.mixed_encoding_stores), (1, 1));
     assert_eq!(c.group_removals, 2);
 
-    let kindless_g1 = flat_grp(&[1], &[], 64, 1, None);
-    apply_stores(3, vec![kindless_g1], w1, &idx, &mut wb);
+    let g1 = flat_grp(&[1], &[], 64, 1, None);
+    apply_stores(3, vec![g1.clone()], w1, &idx, &mut wb);
     assert!(!wb.groups.as_ref().expect("late group view").is_complete());
     assert_eq!(
         (wb.block_of_record(), wb.counters.group_stores),
         (Some(4), 1)
     );
-
     apply_events(&[removal_in(0, 1)], w1, &idx, &mut wb);
     assert!(idx.current_size() == 0 && !routable(&idx, w1, &q));
 
-    let w2 = idx.intern_worker("http://w2:8000").unwrap();
-    let mut wb2 = WorkerIndexState::default();
-    let bad_win = flat_grp(&[1, 2], &[99], 4, 0, Some("sliding_window"));
-    apply_events(&[store_event(bad_win)], w2, &idx, &mut wb2);
+    let (w2, mut wb2) = new_w(&idx, "http://w2:8000");
+    let bad_w = flat_grp(&[1, 2], &[99], 4, 0, Some("sliding_window"));
+    apply_events(&[store_event(bad_w)], w2, &idx, &mut wb2);
     let evs = [window_only_store(0, 1, None, &TOKENS), removal_in(0, 1)];
     apply_events(&evs, w2, &idx, &mut wb2);
     let c2 = wb2.counters;
     assert_eq!((idx.current_size(), c2.window_only_removals), (0, 1));
     assert_eq!(c2.group_removals, 0);
+
+    let g1_t = flat_grp(&[2], &[ch(&SECOND)], 64, 1, None);
+    for (url, kindless) in [("http://w3:8000", g1), ("http://w4:8000", g1_t)] {
+        let (w, mut wb) = new_w(&idx, url);
+        apply_stores(1, vec![main0.clone()], w, &idx, &mut wb);
+        apply_stores(2, vec![kindless, bad_m.clone()], w, &idx, &mut wb);
+        let c = wb.counters;
+        assert!(!wb.groups.as_ref().expect("view").is_complete());
+        assert_eq!((c.group_view_late, c.group_stores), (1, 1));
+    }
+    assert_eq!(idx.current_size(), 2);
 }
 
 #[test]
 fn flat_hybrid_group_placement_and_parent_chaining_work() {
     let idx = KvIndex::chain();
-    let w1 = idx.intern_worker("http://w1:8000").unwrap();
-    let mut wb = WorkerIndexState::default();
+    let (w1, mut wb) = new_w(&idx, "http://w1:8000");
     let mut grp = flat_grp(&[1, 2], &[], 8, 1, Some("sliding_window"));
     grp.kv_cache_spec_sliding_window = Some(5);
     let main1 = flat_grp(&[1], &[ch(&TOKENS)], 4, 0, Some("full_attention"));
     let mut main2 = flat_store(&[2], &[ch(&SECOND)], 4);
     main2.parent_block_hash = Some(1);
-
     let evs = [store_event(grp), store_event(main1), store_event(main2)];
     apply_events(&evs, w1, &idx, &mut wb);
     assert_eq!((idx.current_size(), wb.block_of_record()), (2, Some(4)));
     let view = idx.groups().get(w1).expect("the view");
-    assert_eq!((view.retained_blocks(), view.groups()[0].width), (2, 8));
     let c = wb.counters;
+    assert_eq!((view.retained_blocks(), view.groups()[0].width), (2, 8));
     assert_eq!((c.group_stores, c.group_blocks), (1, 2));
     assert_eq!((c.group_unplaced, c.parentless_stores), (0, 0));
     let q = compute_request_content_hashes(&[10, 20, 30, 40, 50, 60, 70, 80], 4);
     assert_eq!(idx.find_matches(&q, false).scores.get(&w1), Some(&2));
+}
+
+#[test]
+fn cold_start_kindless_hash_only_group_store_protects_main_blocks() {
+    let idx = KvIndex::chain();
+    let q = compute_request_content_hashes(&TOKENS, 4);
+    let (w1, mut wb1) = new_w(&idx, "http://w1:8000");
+    let main0 = flat_grp(&[1], &[ch(&TOKENS)], 4, 0, None);
+    apply_stores(1, vec![main0], w1, &idx, &mut wb1);
+    assert!(routable(&idx, w1, &q) && wb1.groups.is_none());
+    let g1 = flat_grp(&[1], &[], 64, 1, None);
+    apply_stores(2, vec![g1.clone()], w1, &idx, &mut wb1);
+    let c = wb1.counters;
+    assert!(!wb1.groups.as_ref().expect("late view").is_complete() && c.tokenless_stores == 0);
+    assert_eq!((c.group_view_late, c.group_stores), (1, 1));
+    apply_events(&[removal_in(1, 1)], w1, &idx, &mut wb1);
+    assert!(routable(&idx, w1, &q) && wb1.counters.group_removals == 1);
+    apply_events(&[removal_in(0, 1)], w1, &idx, &mut wb1);
+    assert!(!routable(&idx, w1, &q) && idx.current_size() == 0);
+
+    let (w2, mut wb2) = new_w(&idx, "http://w2:8000");
+    let fa = flat_grp(&[1], &[ch(&TOKENS)], 4, 0, Some("full_attention"));
+    for ev in [
+        store_event(fa),
+        store_event(g1),
+        removal_in(1, 1),
+        group_store(2, None, None, &[1]),
+        removal_in(2, 1),
+        store_event(flat_grp(&[9], &[], 64, 0, None)),
+    ] {
+        apply_event(&ev, w2, &idx, &mut wb2);
+    }
+    let c = wb2.counters;
+    assert!(routable(&idx, w2, &q) && c.tokenless_stores == 1);
+    assert_eq!((c.group_stores, c.group_removals), (2, 2));
+    apply_event(&removal_in(0, 1), w2, &idx, &mut wb2);
+    assert!(!routable(&idx, w2, &q) && idx.current_size() == 0);
+}
+
+#[test]
+fn malformed_store_cannot_redirect_removals_of_live_main_group() {
+    let idx = KvIndex::chain();
+    let q = compute_request_content_hashes(&TOKENS, 4);
+    let main_k = store_event(flat_grp(&[1], &[ch(&TOKENS)], 4, 0, None));
+    let bad = store_event(flat_grp(&[1, 2], &[99], 4, 0, Some("sliding_window")));
+    for (url, one) in [("http://w1:8000", false), ("http://w2:8000", true)] {
+        let (w, mut wb) = new_w(&idx, url);
+        run_ev(one, &main_k, w, &idx, &mut wb);
+        run_ev(one, &bad, w, &idx, &mut wb);
+        assert!(routable(&idx, w, &q) && wb.shown.main_groups == vec![0]);
+        assert!(wb.shown.rejected_groups.is_empty() && wb.counters.mismatched_hash_stores == 1);
+        run_ev(one, &removal_in(0, 1), w, &idx, &mut wb);
+        assert!(!routable(&idx, w, &q) && idx.current_size() == 0);
+        assert_eq!(wb.counters.group_removals, 0);
+    }
+}
+
+#[test]
+fn rejected_window_store_recovers_on_valid_kindless_tokenful_store() {
+    let idx = KvIndex::chain();
+    let q = compute_request_content_hashes(&TOKENS, 4);
+    let bad = store_event(flat_grp(&[1, 2], &[99], 4, 0, Some("sliding_window")));
+    let rec = store_event(flat_grp(&[1], &[ch(&TOKENS)], 4, 0, None));
+    for (url, one) in [("http://w1:8000", false), ("http://w2:8000", true)] {
+        let (w, mut wb) = new_w(&idx, url);
+        run_ev(one, &bad, w, &idx, &mut wb);
+        run_ev(one, &rec, w, &idx, &mut wb);
+        let c = wb.counters;
+        assert!(routable(&idx, w, &q) && wb.groups.is_none());
+        assert!(wb.shown.is_main_signal(0) && wb.shown.rejected_groups.is_empty());
+        assert_eq!((c.window_only_stores, c.group_stores), (1, 0));
+        run_ev(one, &removal_in(0, 1), w, &idx, &mut wb);
+        let c = wb.counters;
+        assert!(!routable(&idx, w, &q) && idx.current_size() == 0);
+        assert_eq!((c.window_only_removals, c.group_removals), (1, 0));
+    }
 }

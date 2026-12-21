@@ -215,9 +215,13 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
     assert_eq!(replayed_fast[1], flat_batch);
 
     let mut prepared = PreparedFlat::prepare(&legacy_batch);
-    let (prepared_flat, prepared_entry) = prepared.apply(legacy_batch.clone());
+    assert!(!prepared.legacy_safe);
+    let mut prepared_history = History::new(2, usize::MAX);
+    let (prepared_flat, retired) =
+        prepared_history.push_prepared(0, &mut prepared, legacy_batch.clone());
+    assert!(retired.is_empty());
     assert_eq!(*prepared_flat, replayed_fast[0]);
-    assert!(!prepared_entry.legacy_safe());
+    assert!(!prepared_history.complete_from_start_for(false));
 
     history.push(2, EncodedBatch::new(&batch(2, 1)));
     history.push(3, EncodedBatch::new(&batch(3, 1)));
@@ -283,16 +287,16 @@ fn prepared_flat_byte_estimate_evicts_large_flat_batches() {
 
     let b0 = make_large_batch(0);
     let mut prep0 = PreparedFlat::prepare(&b0);
-    let (_, entry0) = prep0.apply(b0);
     let min_expected = n_blocks * (size_of::<i64>() + size_of::<u64>()) + 1_024;
-    let est = entry0.len();
+    let est = prep0.bytes;
     assert!(
         est >= min_expected + size_of::<KvEventBatch>() + size_of::<KvCacheEvent>(),
         "estimate {est} must account for flat vectors, strings, and struct overhead"
     );
 
     let mut history = History::new(16, est + ENTRY_OVERHEAD + 64);
-    history.push_entry(0, entry0);
+    let (_, retired) = history.push_prepared(0, &mut prep0, b0);
+    assert!(retired.is_empty());
     assert_eq!(history.len(), 1);
     assert!(history.bytes() >= min_expected);
 
@@ -308,24 +312,23 @@ fn prepared_flat_byte_estimate_evicts_large_flat_batches() {
 
 #[test]
 fn evicting_and_clearing_shared_flat_batches_return_retired_arcs() {
-    let make_flat = |seq: u64| {
+    let push = |history: &mut History, seq: u64| {
         let b = batch(seq, 1);
         let mut prep = PreparedFlat::prepare(&b);
-        prep.apply(b)
+        history.push_prepared(seq, &mut prep, b)
     };
     let mut history = History::new(2, usize::MAX);
-    let (arc0, entry0) = make_flat(0);
-    let (arc1, entry1) = make_flat(1);
-    let (arc2, entry2) = make_flat(2);
-    assert!(history.push_entry(0, entry0).is_empty());
-    assert!(history.push_entry(1, entry1).is_empty());
+    let (arc0, retired) = push(&mut history, 0);
+    assert!(retired.is_empty());
+    let (arc1, retired) = push(&mut history, 1);
+    assert!(retired.is_empty());
 
-    let retired = history.push_entry(2, entry2);
+    let (arc2, retired) = push(&mut history, 2);
     assert_eq!(retired.len(), 1);
     assert!(Arc::ptr_eq(&retired[0], &arc0));
     drop(retired);
 
-    let retired = history.push_entry(3, HistoryBatch::Encoded(EncodedBatch::new(&batch(3, 1))));
+    let retired = history.push_encoded(3, EncodedBatch::new(&batch(3, 1)));
     assert_eq!(retired.len(), 1);
     assert!(Arc::ptr_eq(&retired[0], &arc1));
     drop(retired);
@@ -335,8 +338,8 @@ fn evicting_and_clearing_shared_flat_batches_return_retired_arcs() {
     assert!(Arc::ptr_eq(&retired[0], &arc2));
     drop(retired);
 
-    let (arc6, entry6) = make_flat(6);
-    assert!(history.push_entry(6, entry6).is_empty());
+    let (arc6, retired) = push(&mut history, 6);
+    assert!(retired.is_empty());
     let cleared = history.clear();
     assert_eq!(cleared.len(), 1);
     assert!(Arc::ptr_eq(&cleared[0], &arc6));
