@@ -377,7 +377,10 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
 #[test]
 fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     use std::{
-        sync::{atomic::AtomicUsize, Barrier},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -405,7 +408,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     struct Stop<'a>(&'a AtomicBool);
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
-            self.0.store(true, Relaxed);
+            self.0.store(true, Ordering::Release);
         }
     }
 
@@ -517,7 +520,18 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         "initial (A, 90) listing cannot reopen B"
     );
 
+    let [_, on_a] = admitted.members_of(&limits, DECODES, &target_a);
     let [_, on_b] = admitted.members_of(&limits, DECODES, &target_b);
+    let worker_a = on_a.as_ref().and_then(Weak::upgrade).expect("worker A");
+    let worker_b = on_b.as_ref().and_then(Weak::upgrade).expect("worker B");
+    let assert_decode = |item: &Listed, expected: &Arc<WorkerLoad>, tokens: i64, msg: &str| {
+        let (frees, on) = limits.frees_on(item, 1);
+        assert_eq!(frees, [1, tokens, 0], "{msg}");
+        assert!(
+            on.as_ref().is_some_and(|on| Arc::ptr_eq(on, expected)),
+            "{msg}"
+        );
+    };
     *listed.decode.lock() = DecodeState {
         on: on_b,
         tokens: Some(90),
@@ -528,13 +542,59 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     );
     listed.restore_decode();
     assert!(!limits.gives(&listed, (DECODES, 0), level, None));
+    assert_decode(&listed, &worker_a, 90, "restore_decode returns to (A, 90)");
 
     listed.set_decode(Some(&admitted), &limits, &target_b, 20);
+    assert_decode(
+        &listed,
+        &worker_b,
+        20,
+        "set_decode moves listing to worker B with 20-token credit",
+    );
     assert!(
         !limits.gives(&listed, (DECODES, 0), level, None),
         "consistent (B, 20) leaves 85 > 50 tokens on B"
     );
     listed.restore_decode();
+    assert_decode(&listed, &worker_a, 90, "restore_decode restores (A, 90)");
+
+    let mirror = admitted
+        .list_placed(
+            &limits,
+            (
+                Part {
+                    tokens: 20,
+                    uncached: 0,
+                },
+                DECODES,
+                -50,
+            ),
+            &target_b,
+            Carried::default(),
+        )
+        .expect("mirror listed");
+    assert!(
+        !limits.gives(&mirror, (DECODES, 0), level, None),
+        "initial (B, 20) listing leaves 85 > 50 tokens on B"
+    );
+    mirror.set_decode(Some(&admitted), &limits, &target_a, 90);
+    assert_decode(
+        &mirror,
+        &worker_a,
+        90,
+        "mirror set_decode moves listing to worker A with 90-token credit",
+    );
+    assert!(
+        !limits.gives(&mirror, (DECODES, 0), level, None),
+        "moved (A, 90) listing cannot reopen B"
+    );
+    mirror.restore_decode();
+    assert_decode(
+        &mirror,
+        &worker_b,
+        20,
+        "mirror restore_decode restores (B, 20)",
+    );
 
     let stop = AtomicBool::new(false);
     let saw_bad = AtomicBool::new(false);
@@ -544,34 +604,52 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         let _stop = Stop(&stop);
         scope.spawn(|| {
             started.wait();
-            loop {
-                reads.fetch_add(1, Relaxed);
-                if limits.gives(&listed, (DECODES, 0), level, None) {
-                    saw_bad.store(true, Relaxed);
+            while !stop.load(Acquire) {
+                if limits.gives(&listed, (DECODES, 0), level, None)
+                    || limits.gives(&mirror, (DECODES, 0), level, None)
+                {
+                    saw_bad.store(true, Ordering::Release);
                     break;
                 }
-                if stop.load(Relaxed) {
-                    break;
-                }
+                reads.fetch_add(1, Ordering::Release);
             }
         });
         started.wait();
-        for _ in 0..20_000 {
-            if saw_bad.load(Relaxed) {
+        for round in 0..20_000 {
+            if saw_bad.load(Acquire) {
                 break;
             }
             listed.set_decode(Some(&admitted), &limits, &target_b, 20);
             listed.restore_decode();
+            mirror.set_decode(Some(&admitted), &limits, &target_a, 90);
+            mirror.restore_decode();
+            if round == 0 || round == 10_000 {
+                let seen = reads.load(Acquire);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reads.load(Acquire) < seen + 2 && !saw_bad.load(Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "reader must complete a gives check between writer iterations"
+                    );
+                    thread::yield_now();
+                }
+            }
         }
     });
-    assert!(reads.load(Relaxed) > 0, "reader performed gives checks");
     assert!(
-        !saw_bad.load(Relaxed),
+        !saw_bad.load(Acquire),
         "single gives reads never observe (B, 90) across set_decode/restore_decode"
     );
-    assert_eq!(
-        limits.frees(&listed, 1),
-        [1, 90, 0],
-        "restore_decode keeps original 90-token credit"
+    assert_decode(
+        &listed,
+        &worker_a,
+        90,
+        "restore_decode keeps original (A, 90) state",
+    );
+    assert_decode(
+        &mirror,
+        &worker_b,
+        20,
+        "mirror restore_decode keeps original (B, 20) state",
     );
 }

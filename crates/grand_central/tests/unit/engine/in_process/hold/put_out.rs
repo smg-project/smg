@@ -3756,7 +3756,7 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
     struct Stop<'a>(&'a AtomicBool);
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
+            self.0.store(true, Ordering::Release);
         }
     }
 
@@ -3774,32 +3774,37 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
         let _stop = Stop(&stop);
         scope.spawn(|| {
             started.wait();
-            loop {
-                checks.fetch_add(1, Ordering::Relaxed);
+            while !stop.load(Ordering::Acquire) {
                 if room.put_out(-5, None).is_some() {
-                    evicted.store(true, Ordering::Relaxed);
+                    evicted.store(true, Ordering::Release);
                     break;
                 }
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
+                checks.fetch_add(1, Ordering::Release);
             }
         });
         started.wait();
-        for _ in 0..20_000 {
-            if evicted.load(Ordering::Relaxed) {
+        for round in 0..20_000 {
+            if evicted.load(Ordering::Acquire) {
                 break;
             }
             assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
+            if round == 0 || round == 10_000 {
+                let seen = checks.load(Ordering::Acquire);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while checks.load(Ordering::Acquire) < seen + 2 && !evicted.load(Ordering::Acquire)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "reader must complete a check between writer iterations"
+                    );
+                    thread::yield_now();
+                }
+            }
         }
     });
 
     assert!(
-        checks.load(Ordering::Relaxed) > 0,
-        "reader ran concurrently"
-    );
-    assert!(
-        !evicted.load(Ordering::Relaxed),
+        !evicted.load(Ordering::Acquire),
         "arrival must not evict moved 20-token decode on B using worker A's 90-token credit"
     );
     assert!(put_out(&wait).is_none());
