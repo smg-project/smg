@@ -14,7 +14,7 @@ use engine_zmq_client::{
     codec::{decode_msgpack, tensor::WireTensor, OpaqueValue},
     mock_engine::{
         connect_to_frontend, default_ready_response, hello, EngineInbound, MockEngineInput,
-        MockEngineOutput, MOCK_DEADLINE,
+        MockEngineOutput,
     },
     protocol::{
         handshake::EngineCoreReadyResponse,
@@ -51,8 +51,8 @@ use super::*;
 use crate::{
     kv_events::{self, KvEventRelay},
     testing::{
-        assert_bucket_edges, assert_golden, bound_port, captured_logs, handshake_address, http_get,
-        next_batch, reported_alive, servicer_config, Bounded,
+        assert_bucket_edges, assert_golden, bound_port, captured_logs, grpc_channel,
+        handshake_address, http_get, next_batch, reported_alive, servicer_config, Bounded,
     },
     tokenizer_bundle, ServicerError,
 };
@@ -245,15 +245,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("condition not met within 10s");
-}
-
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
 }
 
 struct Harness {
@@ -634,15 +625,8 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
     let handshake = handshake_address(dir.path());
     let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let address = format!("http://{}", server.address());
-    let mut client = VllmEngineClient::connect(address.clone()).await.unwrap();
-    let mut health = HealthClient::new(
-        Channel::from_shared(address)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap(),
-    );
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut health = HealthClient::new(grpc_channel(server.address()).await);
 
     let before = client
         .health_check(vllm::HealthCheckRequest::default())
@@ -3148,9 +3132,7 @@ async fn get_tokenizer_streams_a_bundle_the_router_loader_accepts() {
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
     config.servicer.tokenizer_dir = Some(tokenizer_dir.to_string_lossy().into_owned());
     let server = VllmServicerServer::start(config).expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
 
     let mut stream = client
         .get_tokenizer(common::GetTokenizerRequest::default())
@@ -3217,9 +3199,7 @@ async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
         model_info(),
     ))
     .expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let status = client
         .get_tokenizer(common::GetTokenizerRequest::default())
         .await
@@ -3237,9 +3217,7 @@ async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
     config.servicer.tokenizer_dir = Some(missing.to_string_lossy().into_owned());
     let server = VllmServicerServer::start(config).expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let status = client
         .get_tokenizer(common::GetTokenizerRequest::default())
         .await
@@ -3314,6 +3292,7 @@ async fn loads_only_streams_each_ranks_record_without_a_relay() {
             break;
         }
     }
+    drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -3381,6 +3360,7 @@ async fn loads_only_streams_records_when_the_kv_relay_has_latched_failed() {
         .expect("a batch");
     assert!(batch.events.is_empty());
     assert!(batch.load.as_ref().is_some_and(|load| load.load_only));
+    drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -6897,6 +6877,7 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         "rank 1 must exclude off-topic frame (999) and deliver on-topic frame (201)"
     );
 
+    drop(kv_stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -7252,6 +7233,7 @@ async fn loads_only_subscription_for_lone_nonzero_rank_streams_and_masks_that_ra
     assert_eq!(polled_ranks_after, [1]);
     assert_eq!(polled_after.dp_rank_count, 1);
     assert!(polled_after.dp_rank_count_verified);
+    drop(stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -7294,6 +7276,7 @@ async fn same_host_kv_subscription_emits_heartbeats_for_lone_nonzero_rank() {
     assert_eq!(batch.dp_rank, Some(1));
     let load = batch.load.expect("EngineLoad");
     assert_eq!(load.dp_rank_mask, Some(0b10));
+    drop(stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

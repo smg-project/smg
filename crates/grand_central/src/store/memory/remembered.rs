@@ -19,6 +19,7 @@ pub(super) struct Kept {
     pub(super) canary: bool,
     /// `0` says none.
     pub(super) prefill_row: u64,
+    pub(super) held_tokens: u32,
     ended: Instant,
 }
 
@@ -55,12 +56,13 @@ impl Remembered {
         let tables = self.0.get_or_insert_with(Box::default);
         let first = tables.order.is_empty();
         tables.order.push_back((ended, key));
-        let (canary, prefill_row) = said;
+        let (canary, prefill_row, held_tokens) = said;
         let kept = Kept {
             sides,
             keyed,
             canary,
             prefill_row,
+            held_tokens,
             ended,
         };
         tables.leases.insert(key, Box::new(kept));
@@ -86,12 +88,13 @@ impl Remembered {
         said: FirstSaid,
         held: Instant,
     ) {
-        let (canary, prefill_row) = said;
+        let (canary, prefill_row, held_tokens) = said;
         let kept = Kept {
             sides,
             keyed,
             canary,
             prefill_row,
+            held_tokens,
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);

@@ -9,7 +9,7 @@ use engine_zmq_client::{
     codec::{decode_msgpack, decode_value, encode_msgpack, OpaqueValue},
     mock_engine::{
         connect_to_frontend, default_ready_response, hello, MockEngine, MockEngineInput,
-        MockEngineOutput, MOCK_DEADLINE,
+        MockEngineOutput,
     },
     protocol::{
         control::ControlReplySlim,
@@ -38,8 +38,8 @@ use super::*;
 use crate::{
     kv_events,
     testing::{
-        assert_bucket_edges, assert_golden, captured_logs, handshake_address, http_get, next_batch,
-        reported_alive, servicer_config, Bounded,
+        assert_bucket_edges, assert_golden, captured_logs, grpc_channel, handshake_address,
+        http_get, next_batch, reported_alive, servicer_config, Bounded,
     },
     ServicerError,
 };
@@ -97,15 +97,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("condition not met within 10s");
-}
-
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
 }
 
 struct Harness {
@@ -439,17 +430,8 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
     let handshake = handshake_address(dir.path());
     let server = TokenSpeedServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let address = format!("http://{}", server.address());
-    let mut client = TokenSpeedSchedulerClient::connect(address.clone())
-        .await
-        .unwrap();
-    let mut health = HealthClient::new(
-        Channel::from_shared(address)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap(),
-    );
+    let mut client = TokenSpeedSchedulerClient::new(grpc_channel(server.address()).await);
+    let mut health = HealthClient::new(grpc_channel(server.address()).await);
 
     let before = client
         .health_check(ts::HealthCheckRequest::default())
@@ -4294,6 +4276,7 @@ async fn tokenspeed_load_mask_uses_logical_dp_ranks_not_zmq_engine_indices() {
     }
     seen.sort_unstable();
     assert_eq!(seen, [0, 1]);
+    drop(stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -4516,6 +4499,7 @@ async fn identical_positive_prefill_work_reemits_on_new_engine_sample() {
         "identical zero-work sample must stay deduplicated until heartbeat"
     );
 
+    drop(loads_stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

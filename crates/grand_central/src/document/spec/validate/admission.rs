@@ -188,7 +188,6 @@ pub(super) struct Host {
     /// The build's flag, not a stage registry's: a build without the engine over worker lists sizes
     /// none.
     pub(super) sizes_by_estimate: bool,
-    pub(super) asks_by_frames: bool,
     pub(super) answers_refusal_blocks: bool,
     pub(super) counts_worker_load: bool,
 }
@@ -215,7 +214,7 @@ pub(super) fn check_admissions(
             });
         }
         let at = At::new(format!("admissions.{name}"));
-        let sides = !host.asks_by_frames && named_by_sided_plans_alone(spec, name);
+        let sides = named_by_sided_plans_alone(spec, name);
         let sizing = match (host.sizes_by_estimate, sides) {
             (false, _) => Sizing::Nowhere,
             (true, false) => Sizing::Single,
