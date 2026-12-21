@@ -254,6 +254,11 @@ impl KvEventMonitor {
         self.collector.on_worker_added(worker, kind).await;
     }
 
+    /// Start or restart a worker's stream from a retryable step; caller retires stalls on terminal failure.
+    pub async fn on_worker_added_retrying(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
+        self.collector.on_worker_added_retrying(worker, kind).await;
+    }
+
     /// Ends the KV event stream under `worker_url`, unless that stream belongs to the worker the
     /// registry now holds under the URL.
     pub async fn on_worker_removed(&self, worker_url: &str) {
@@ -263,6 +268,16 @@ impl KvEventMonitor {
     /// For a worker that streams nothing, ends the stream an earlier worker left under its URL.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         self.collector.on_worker_added_without_stream(worker).await;
+    }
+
+    /// Retire inherited engine-reported stalls for registered workers that have not joined a slot.
+    pub fn retire_unstarted_stalls(&self, workers: &[Arc<dyn Worker>]) {
+        self.collector.retire_unstarted_stalls(workers);
+    }
+
+    /// Retire inherited engine-reported stalls for registered unjoined workers under the slot lock.
+    pub async fn retire_unstarted_stalls_async(&self, workers: &[Arc<dyn Worker>]) {
+        self.collector.retire_unstarted_stalls_async(workers).await;
     }
 
     /// Ends every worker's stream and drops every model's index and block size.
