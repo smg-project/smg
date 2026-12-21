@@ -3213,10 +3213,9 @@ fn a_glm53_flash_resized_video_clip_builds_shared_kernels_once() {
 }
 
 /// LLaVA-NeXT's one-pass wire of a 1080 x 720 image (five samples of 336 by 336) takes
-/// the same large buffers in each float dtype, counted with nothing idle in the pool
-/// ahead of each call, each call on a thread of its own so that no scratch an earlier
-/// call left on the thread serves it. A buffer added to the write, such as a sample's
-/// planes split out before they are converted, raises the count and fails here.
+/// each float dtype's road-pinned large buffers (4 direct, 11 x86-64 table, 10 elsewhere),
+/// counted with nothing idle in the pool ahead of each call on a fresh thread. A buffer
+/// added to the write raises the count and fails here.
 #[test]
 fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
     use llm_multimodal::vision::processors::LlavaNextProcessor;
@@ -3276,6 +3275,7 @@ fn llava_next_wire_large(dtype: EncoderDtype) -> usize {
             11
         }
     }
+    // Off x86_64 all three float formulas return None and take the 10-buffer table road.
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = dtype;
@@ -3294,22 +3294,32 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
         ..Default::default()
     };
     let image = DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, image::Rgb([9, 18, 27])));
+    assert!(matches!(
+        processor.calculate_num_tokens(512, 512),
+        Err(TransformError::ShapeError(_))
+    ));
     let (pre_res, pre_count) = counted(|| processor.preprocess(&[&image]));
-    assert!(matches!(pre_res, Err(TransformError::ReserveRefused(_))));
+    assert!(matches!(pre_res, Err(TransformError::ShapeError(_))));
     assert_eq!(
         pre_count.large, 0,
         "preprocess refusal allocated: {pre_count:?}"
     );
-    let (wire_res, wire_count) =
-        counted(|| processor.preprocess_wire(&[&image], EncoderDtype::BFloat16));
-    assert!(matches!(
-        wire_res,
-        Some(Err(TransformError::ReserveRefused(_)))
-    ));
-    assert_eq!(
-        wire_count.large, 0,
-        "wire refusal allocated: {wire_count:?}"
-    );
+    for dtype in [
+        EncoderDtype::BFloat16,
+        EncoderDtype::Float16,
+        EncoderDtype::Float32,
+        EncoderDtype::Uint8,
+    ] {
+        let (wire_res, wire_count) = counted(|| processor.preprocess_wire(&[&image], dtype));
+        assert!(
+            matches!(wire_res, Some(Err(TransformError::ShapeError(_)))),
+            "{dtype}: expected ShapeError"
+        );
+        assert_eq!(
+            wire_count.large, 0,
+            "{dtype}: wire refusal allocated: {wire_count:?}"
+        );
+    }
 }
 
 #[test]
