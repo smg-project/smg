@@ -1008,3 +1008,52 @@ fn a_booked_turnless_pair_probe_takes_no_rotation_turn() {
         "booked pair probe advanced A/B/C rotation"
     );
 }
+
+#[test]
+fn a_reentrant_explain_id_header_read_during_sampling_keeps_outer_pair_decode_turn() {
+    let mut non_rr = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    for profile in non_rr.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    let non_rr_decode = non_rr.profiles["decode"].clone();
+    let engine = filtered(DecodePick::WithPrefill, &[], |document| {
+        document.explain.sample = 1;
+        document
+            .profiles
+            .insert("non_rr_decode".into(), non_rr_decode);
+        let nested_binding = BindingSpec {
+            matcher: Match {
+                model: "nested-non-rr".to_owned(),
+                ..Match::default()
+            },
+            plan: Some(PlanName::PdPair),
+            profile: Some(ProfileNames::Sides(BTreeMap::from([
+                ("prefill".to_owned(), "prefill".to_owned()),
+                ("decode".to_owned(), "non_rr_decode".to_owned()),
+            ]))),
+            ..document.bindings[0].clone()
+        };
+        document.bindings.insert(0, nested_binding);
+    });
+    let (lists, inner) = (Lists::of(2, 3), Lists::of(1, 2));
+    let (classes, inner_classes) = (lists.every(), inner.every());
+    lists.prefills[1].set_status(WorkerStatus::NotReady);
+    let fired = Cell::new(0_u32);
+    let nested = || {
+        fired.set(fired.get() + 1);
+        let req = PlaceRequest::of(
+            "nested-non-rr",
+            WorkerLists::Pair(inner.under(&inner_classes, &Open)),
+        );
+        assert!(engine.place(&req).is_ok());
+    };
+    let reads = Reads(&nested);
+    let request = PlaceRequest {
+        headers: &reads,
+        explain_id_header: Some("x-explain-id"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let taken = twelve(engine, &lists, &request);
+    assert!(fired.get() >= 12, "explain-id header callback ran");
+    assert!(in_turn(&taken, 3), "outer decode turns broken: {taken:?}");
+}

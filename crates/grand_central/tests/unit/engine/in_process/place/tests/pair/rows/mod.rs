@@ -1177,3 +1177,105 @@ fn a_decision_inside_another_keeps_its_word_of_a_shed() {
         assert_eq!(answered, (SATURATED, 2), "the decodes; inside: {lent}");
     }
 }
+
+#[test]
+fn a_reentrant_explain_id_header_read_during_sampling_keeps_outer_pair_shed_over() {
+    struct ExplainRead<'a>(&'a dyn Fn());
+
+    impl HeaderRead for ExplainRead<'_> {
+        fn header(&self, name: &str) -> Option<&[u8]> {
+            if name == "x-explain-id" {
+                (self.0)();
+                return Some(b"outer-explain");
+            }
+            None
+        }
+    }
+
+    let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    document.generation = 1;
+    document.bindings[0].overload = Some(OverloadSpec {
+        shed_when_all_vetoed: true,
+        ..OverloadSpec::default()
+    });
+    document.explain.sample = 1;
+    let engine = hosted(engine_of(&document));
+    let inner = Lists::of(1, 1);
+    let inner_classes = inner.every();
+
+    let run = |prefills: &str, decodes: &str, panics: bool| {
+        let (prefills, decodes) = (stated(prefills), stated(decodes));
+        let lists = Lists::of(prefills.len(), decodes.len());
+        let classes = partners(&prefills, &decodes);
+        let mut taken = Vec::new();
+        for (at, worker) in prefills.iter().enumerate() {
+            worker.set(lists.prefills[at].as_ref());
+            if worker.taken {
+                taken.push(lists.prefill_id(at));
+            }
+        }
+        for (at, worker) in decodes.iter().enumerate() {
+            worker.set(lists.decodes[at].as_ref());
+            if worker.taken {
+                taken.push(lists.decode_id(at));
+            }
+        }
+        let admits = |worker: &dyn Worker| taken.contains(&worker_id(worker));
+        let fired = Cell::new(0_u32);
+        let nested = || {
+            fired.set(fired.get() + 1);
+            let req =
+                PlaceRequest::of(MODEL, WorkerLists::Pair(inner.under(&inner_classes, &Open)));
+            let placed = engine.place(&req).expect("nested pair placement");
+            assert_eq!(inner.places(&placed), (0, 0));
+            assert!(!panics, "explain-id header callback unwind");
+        };
+        let headers = ExplainRead(&nested);
+        let before_faults = engine.faults();
+        let request = PlaceRequest {
+            headers: &headers,
+            explain_id_header: Some("x-explain-id"),
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let err = engine.place(&request).expect_err("outer pair sheds");
+        assert!(fired.get() >= 1, "explain-id header callback ran");
+        let expected_faults = before_faults + u64::from(panics) * u64::from(fired.get());
+        assert_eq!(engine.faults(), expected_faults);
+        if !panics {
+            assert!(engine.explained(b"outer-explain").is_some());
+        }
+        match err {
+            Unplaced::Shed {
+                reason,
+                emptied_by,
+                side,
+                ..
+            } => ((reason, emptied_by), side),
+            other => panic!("expected shed, got {other:?}"),
+        }
+    };
+
+    assert_eq!(
+        run("v- v-", "o+", false),
+        (SATURATED, Some(PairSide::Prefill)),
+        "outer prefill saturation shed"
+    );
+    assert_eq!(
+        run("o+", "v-", false),
+        (SATURATED, Some(PairSide::Decode)),
+        "outer decode saturation shed"
+    );
+    assert_eq!(
+        run("v- v-", "o+", true),
+        (SATURATED, Some(PairSide::Prefill)),
+        "outer prefill saturation shed after callback panic"
+    );
+    for (lent, answered) in asked_inside(|| run("v- v-", "o+", false)) {
+        assert_eq!(
+            answered,
+            (SATURATED, Some(PairSide::Prefill)),
+            "nested inside borrowed buffers: {lent}"
+        );
+    }
+}

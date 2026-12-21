@@ -1183,6 +1183,23 @@ fn restore_decode_turn(turn: Option<DecodeOrigin>) {
     });
 }
 
+/// Restores `decode_turn` on drop across post-decision callbacks and unwinds.
+pub(super) struct DecodeTurnGuard(Option<DecodeOrigin>);
+
+impl DecodeTurnGuard {
+    #[inline(always)]
+    pub(super) fn keep() -> Self {
+        Self(decode_turn())
+    }
+}
+
+impl Drop for DecodeTurnGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        restore_decode_turn(self.0);
+    }
+}
+
 /// Missing classes default to zero, which pairs with nobody.
 #[inline(always)]
 pub(super) fn stamp(
@@ -1342,9 +1359,8 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
-    let saved = decode_turn();
+    let _turn = DecodeTurnGuard::keep();
     own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
-    restore_decode_turn(saved);
     Some((lease, session))
 }
 
