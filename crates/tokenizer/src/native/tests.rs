@@ -2473,6 +2473,7 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
     all.push((declined, true));
     all.push((calls.iter().map(String::as_str).collect(), true));
     let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut fast_sets = 0usize;
     for (tokens, by_prefixes) in &all {
         let list: Vec<Added> = tokens
             .iter()
@@ -2483,6 +2484,10 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
             .expect("the tokens form an automaton")
             .expect("a non-empty set");
         assert_eq!(added.prefixes.is_some(), *by_prefixes, "{tokens:?}");
+        let matcher = ControlMatcher::build(&list)
+            .expect("the tokens form an automaton")
+            .expect("a non-empty set");
+        let fast_before = RANGES_EQUAL_FAST_CALLS.with(Cell::get);
         let reference = AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostLongest)
             .build(tokens)
@@ -2506,8 +2511,33 @@ fn added_tokens_are_found_where_the_unanchored_search_finds_them() {
                     .eq(expected.iter().map(|(range, _)| range.clone())),
                 "{tokens:?} on {text:?}"
             );
+            let spans: Vec<Range<usize>> =
+                expected.iter().map(|(range, _)| range.clone()).collect();
+            assert!(
+                matcher.ranges_equal(&text, &spans),
+                "{tokens:?} on {text:?}"
+            );
+            for skip in 0..spans.len() {
+                let mut fewer = spans.clone();
+                fewer.remove(skip);
+                assert!(
+                    !matcher.ranges_equal(&text, &fewer),
+                    "{tokens:?} on {text:?} without {skip}"
+                );
+            }
+        }
+        if matcher.fast.is_some() {
+            assert!(
+                RANGES_EQUAL_FAST_CALLS.with(Cell::get) >= fast_before + 3000,
+                "{tokens:?} must exercise ranges_equal fast path"
+            );
+            fast_sets += 1;
         }
     }
+    assert!(
+        fast_sets >= 2,
+        "seeded loop must cover fast-path vocabularies"
+    );
 }
 
 fn bar_fenced_calls() -> Vec<String> {
@@ -2605,6 +2635,8 @@ fn non_ascii_two_byte_first_bytes_and_max_inner_boundary() {
     assert!(matcher.ranges_equal(text, &two_spans));
     assert!(!matcher.ranges_equal(text, &two_spans[..1]));
     assert!(!matcher.ranges_equal(text, &two_spans[1..]));
+    assert!(!matcher.ranges_equal("x<｜DSML｜y", &[]));
+    assert!(!matcher.ranges_equal("｜｜DSML｜", &[]));
 
     let three_lead_tokens = deepseek_shaped_added(&["[TOOL]"]);
     let three_matcher = ControlMatcher::build(&three_lead_tokens)
@@ -2627,6 +2659,7 @@ fn non_ascii_two_byte_first_bytes_and_max_inner_boundary() {
             "three-lead gap must reject forged {forged}"
         );
     }
+    assert!(!three_matcher.ranges_equal("[｜DSML｜", &[]));
 
     let at_inner = deepseek_shaped_added(&["<｜DSML｜x>"]);
     assert!(NonAsciiFirstBytes::of(&at_inner).is_some());
@@ -2746,6 +2779,7 @@ fn ranges_equal_verifies_controls_gaps_prefixes_and_invalid_spans() {
     assert!(!matcher.ranges_equal(clean, &shifted));
     assert!(!matcher.ranges_equal(clean, &[true_spans[1].clone(), true_spans[0].clone()]));
     assert!(!matcher.ranges_equal(clean, &[0..true_spans[0].end, 0..true_spans[0].end]));
+    assert!(!matcher.ranges_equal("<think>", &[0..7, 0..7]));
     assert!(!matcher.ranges_equal(clean, std::slice::from_ref(&(0..clean.len() + 1))));
     // Byte 2 lies inside the 3-byte UTF-8 '｜' in `<｜User｜>`.
     assert!(!matcher.ranges_equal(clean, std::slice::from_ref(&(0..2))));
@@ -2772,11 +2806,87 @@ fn ranges_equal_verifies_controls_gaps_prefixes_and_invalid_spans() {
     let adj_split = [0.."<x".len(), "<x".len()..adj_text.len()];
     assert!(!matcher.ranges_equal(adj_text, &adj_split));
 
-    assert_eq!(RANGES_EQUAL_FAST_CALLS.with(Cell::get), fast_before + 15);
+    assert_eq!(RANGES_EQUAL_FAST_CALLS.with(Cell::get), fast_before + 16);
     assert_eq!(RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get), fb_before);
     assert_eq!(
         RANGES_EQUAL_PREFIX_NFA_CALLS.with(Cell::get),
         pfx_before + 3
+    );
+}
+
+#[test]
+fn exact_controls_handles_collisions_wraparound_prefixes_and_extensions() {
+    let mut tokens: Vec<Added> = (0..1000u32)
+        .map(|i| Added::plain(format!("<｜place▁holder▁no▁{i}｜>"), 1000 + i))
+        .collect();
+    tokens.push(Added::plain("<｜place▁holder▁no▁0｜>ext".to_owned(), 2000));
+    let cap = (tokens.len() + 2)
+        .checked_mul(2)
+        .unwrap()
+        .next_power_of_two();
+    let mask = cap - 1;
+    let mut wrap_keys = 0u32;
+    let mut probe = 0u32;
+    while wrap_keys < 2 {
+        let s = format!("<｜wrap_{probe}｜>");
+        if FxBuildHasher.hash_one(s.as_bytes()) as usize & mask == mask {
+            tokens.push(Added::plain(s, 3000 + wrap_keys));
+            wrap_keys += 1;
+        }
+        probe += 1;
+    }
+    let exact = ExactControls::build(&tokens).expect("exact table");
+    assert_eq!(exact.buckets.len(), cap);
+    let mut collisions = 0usize;
+    let mut wraparounds = 0usize;
+    for token in &tokens {
+        let key = token.content.as_bytes();
+        let home = FxBuildHasher.hash_one(key) as usize & mask;
+        let mut slot = home;
+        let mut steps = 0usize;
+        loop {
+            let entry = exact.buckets[slot];
+            assert_ne!(entry, ExactControls::EMPTY, "missing {token:?}");
+            let (start, packed) = exact.spans[entry as usize];
+            let len = (packed & !ExactControls::NON_PREFIX_BIT) as usize;
+            if &exact.bytes[start as usize..start as usize + len] == key {
+                break;
+            }
+            steps += 1;
+            let next = (slot + 1) & mask;
+            if next < slot {
+                wraparounds += 1;
+            }
+            slot = next;
+        }
+        if steps > 0 {
+            collisions += 1;
+        }
+        let expected_non_prefix = token.content != "<｜place▁holder▁no▁0｜>";
+        assert_eq!(
+            exact.get(key),
+            Some(expected_non_prefix),
+            "{}",
+            token.content
+        );
+        assert_eq!(
+            exact.get(&key[..key.len() - 1]),
+            None,
+            "prefix of {}",
+            token.content
+        );
+        let ext = format!("{}x", token.content);
+        assert_eq!(
+            exact.get(ext.as_bytes()),
+            None,
+            "extension of {}",
+            token.content
+        );
+    }
+    assert!(collisions > 0, "1003 keys must exercise collision probing");
+    assert!(
+        wraparounds > 0,
+        "two keys hashing to mask must wrap around bucket 0"
     );
 }
 
