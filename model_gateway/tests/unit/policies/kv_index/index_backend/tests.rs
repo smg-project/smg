@@ -241,8 +241,9 @@ fn multi_shard_lookup_and_id_reuse_stay_dense_across_all_shards() {
         .collect();
     assert_eq!(ref_scores, expected_by_name);
 
+    let all_mask = naming(&ids);
     let mut all_chain = Vec::new();
-    index.deepest_into(&request, 4, &naming(&ids), 72, &mut |_| 0, &mut all_chain);
+    index.deepest_into(&request, 4, &all_mask, 72, &mut |_| 0, &mut all_chain);
     all_chain.sort_unstable();
     assert_eq!(all_chain, expected);
     let mut all_ref = Vec::new();
@@ -258,7 +259,7 @@ fn multi_shard_lookup_and_id_reuse_stay_dense_across_all_shards() {
     assert_eq!(chain_by_name, ref_by_name);
 
     let mut kept = Vec::new();
-    index.deepest_into(&request, 4, &naming(&ids), 6, &mut |_| 0, &mut kept);
+    index.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut kept);
     assert_eq!(kept.len(), 6);
     let kept_ids: BTreeSet<u32> = kept.iter().map(|&(w, _)| w).collect();
     assert_eq!(kept_ids.len(), 6);
@@ -269,12 +270,12 @@ fn multi_shard_lookup_and_id_reuse_stay_dense_across_all_shards() {
     }
 
     let mut top1_lo = Vec::with_capacity(1);
-    index.deepest_into(&request, 4, &naming(&ids), 1, &mut |_| 0, &mut top1_lo);
+    index.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1_lo);
     assert_eq!(top1_lo.len(), 1);
     assert_eq!(top1_lo.capacity(), 1);
     assert!(deepest_ids.contains(&top1_lo[0].0) && top1_lo[0].1 == 3);
     let mut top1_hi = Vec::with_capacity(1);
-    index.deepest_into(&request, 4, &naming(&ids), 1, &mut |n| n - 1, &mut top1_hi);
+    index.deepest_into(&request, 4, &all_mask, 1, &mut |n| n - 1, &mut top1_hi);
     assert_eq!(top1_hi.len(), 1);
     assert_eq!(top1_hi.capacity(), 1);
     assert!(deepest_ids.contains(&top1_hi[0].0) && top1_hi[0].1 == 3);
@@ -286,16 +287,10 @@ fn multi_shard_lookup_and_id_reuse_stay_dense_across_all_shards() {
         .filter(|id| !deepest_ids.contains(id))
         .collect();
     let tied_set: BTreeSet<u32> = tied_ids.iter().copied().collect();
+    let tied_mask = naming(&tied_ids);
     let (mut tied_lo, mut tied_hi) = (Vec::new(), Vec::new());
-    index.deepest_into(&request, 4, &naming(&tied_ids), 4, &mut |_| 0, &mut tied_lo);
-    index.deepest_into(
-        &request,
-        4,
-        &naming(&tied_ids),
-        4,
-        &mut |n| n - 1,
-        &mut tied_hi,
-    );
+    index.deepest_into(&request, 4, &tied_mask, 4, &mut |_| 0, &mut tied_lo);
+    index.deepest_into(&request, 4, &tied_mask, 4, &mut |n| n - 1, &mut tied_hi);
     for drawn in [&tied_lo, &tied_hi] {
         let uniq: BTreeSet<u32> = drawn.iter().map(|&(w, _)| w).collect();
         assert_eq!(drawn.len(), 4);
@@ -311,21 +306,43 @@ fn multi_shard_lookup_and_id_reuse_stay_dense_across_all_shards() {
         .filter(|&id| (128..256).contains(&id))
         .collect();
     assert!(!shard1_only.is_empty());
+    let shard1_mask = naming(&shard1_only);
     let mut single_shard = Vec::new();
-    index.deepest_into(
-        &request,
-        4,
-        &naming(&shard1_only),
-        4,
-        &mut |_| 0,
-        &mut single_shard,
-    );
+    index.deepest_into(&request, 4, &shard1_mask, 4, &mut |_| 0, &mut single_shard);
     let single_uniq: BTreeSet<u32> = single_shard.iter().map(|&(w, _)| w).collect();
     assert_eq!(single_shard.len(), 4);
     assert_eq!(single_uniq.len(), 4);
     assert!(single_shard
         .iter()
         .all(|&(w, d)| shard1_only.contains(&w) && d == expected_map[&w]));
+
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    {
+        use crate::routers::grpc::testing::bytes_allocated_during;
+
+        assert_eq!(
+            bytes_allocated_during(|| {
+                index.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1_lo);
+            }),
+            0
+        );
+        assert_eq!(
+            bytes_allocated_during(|| {
+                index.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut kept);
+            }),
+            0
+        );
+        assert_eq!(
+            bytes_allocated_during(|| {
+                index.deepest_into(&request, 4, &shard1_mask, 4, &mut |_| 0, &mut single_shard);
+            }),
+            0
+        );
+    }
 
     let reused_before = index.numbers_reused();
     let last = ids.pop().unwrap();
@@ -337,7 +354,7 @@ fn multi_shard_lookup_and_id_reuse_stay_dense_across_all_shards() {
 
 #[test]
 fn multi_shard_group_capped_deepest_matches_reference() {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 
     use kv_index::GroupKind;
 
@@ -348,7 +365,7 @@ fn multi_shard_group_capped_deepest_matches_reference() {
         .iter()
         .map(|b| (b.seq_hash, b.content_hash))
         .collect();
-    let chain_idx = KvIndex::chain();
+    let chain_idx = Arc::new(KvIndex::chain());
     let ref_idx = KvIndex::reference();
     let (mut chain_ids, mut ref_ids) = (Vec::new(), Vec::new());
     let (mut chain_names, mut ref_names) = (BTreeMap::new(), BTreeMap::new());
@@ -366,7 +383,7 @@ fn multi_shard_group_capped_deepest_matches_reference() {
             .apply_stored(rid, &blocks[..depth], None, &mut rwb)
             .unwrap();
         let final_depth = if at % 18 == 0 {
-            for (idx, id) in [(&chain_idx, cid), (&ref_idx, rid)] {
+            for (idx, id) in [(&*chain_idx, cid), (&ref_idx, rid)] {
                 let v = idx.groups().get_or_create(id);
                 v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
                 v.main_stored(None, &pairs[..depth]);
@@ -374,7 +391,7 @@ fn multi_shard_group_capped_deepest_matches_reference() {
             }
             1u32
         } else if at % 18 == 9 {
-            for (idx, id) in [(&chain_idx, cid), (&ref_idx, rid)] {
+            for (idx, id) in [(&*chain_idx, cid), (&ref_idx, rid)] {
                 let v = idx.groups().get_or_create(id);
                 v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
                 v.main_stored(None, &pairs[..depth]);
@@ -394,15 +411,9 @@ fn multi_shard_group_capped_deepest_matches_reference() {
         ref_names.insert(rid, name);
     }
 
+    let all_mask = naming(&chain_ids);
     let (mut got_all, mut want_all) = (Vec::new(), Vec::new());
-    chain_idx.deepest_into(
-        &request,
-        4,
-        &naming(&chain_ids),
-        72,
-        &mut |_| 0,
-        &mut got_all,
-    );
+    chain_idx.deepest_into(&request, 4, &all_mask, 72, &mut |_| 0, &mut got_all);
     ref_idx.deepest_into(
         &request,
         4,
@@ -423,29 +434,15 @@ fn multi_shard_group_capped_deepest_matches_reference() {
     assert_eq!(got_by_name, want_by_name);
 
     let mut top1 = Vec::with_capacity(1);
-    chain_idx.deepest_into(&request, 4, &naming(&chain_ids), 1, &mut |_| 0, &mut top1);
+    chain_idx.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1);
     assert_eq!(top1.len(), 1);
     assert_eq!(top1.capacity(), 1);
     assert_eq!(top1[0].1, 2);
     assert_eq!(expected_capped[&chain_names[&top1[0].0]], 2);
 
     let (mut cap6_lo, mut cap6_hi) = (Vec::new(), Vec::new());
-    chain_idx.deepest_into(
-        &request,
-        4,
-        &naming(&chain_ids),
-        6,
-        &mut |_| 0,
-        &mut cap6_lo,
-    );
-    chain_idx.deepest_into(
-        &request,
-        4,
-        &naming(&chain_ids),
-        6,
-        &mut |n| n - 1,
-        &mut cap6_hi,
-    );
+    chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut cap6_lo);
+    chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut |n| n - 1, &mut cap6_hi);
     for res in [&cap6_lo, &cap6_hi] {
         let uniq: BTreeSet<u32> = res.iter().map(|&(w, _)| w).collect();
         assert_eq!(res.len(), 6);
@@ -455,6 +452,54 @@ fn multi_shard_group_capped_deepest_matches_reference() {
             .all(|&(w, d)| d == 2 && expected_capped[&chain_names[&w]] == 2));
     }
     assert_ne!(cap6_lo, cap6_hi);
+
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    {
+        use crate::routers::grpc::testing::bytes_allocated_during;
+
+        assert_eq!(
+            bytes_allocated_during(|| {
+                chain_idx.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1);
+            }),
+            0
+        );
+        assert_eq!(
+            bytes_allocated_during(|| {
+                chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut cap6_lo);
+            }),
+            0
+        );
+    }
+
+    let mut draw_checked = false;
+    let mut probe = Vec::with_capacity(6);
+    chain_idx.deepest_into(
+        &request,
+        4,
+        &all_mask,
+        6,
+        &mut |n| {
+            if !draw_checked {
+                draw_checked = true;
+                let (tx, rx) = mpsc::channel();
+                let bg = Arc::clone(&chain_idx);
+                let handle = std::thread::spawn(move || {
+                    bg.groups().remove(u32::MAX);
+                    let _ = tx.send(());
+                });
+                rx.recv_timeout(Duration::from_secs(2))
+                    .expect("group read lock still held during tie-breaking draw");
+                handle.join().unwrap();
+            }
+            n - 1
+        },
+        &mut probe,
+    );
+    assert!(draw_checked);
 
     let mut raw_scores = Vec::new();
     chain_idx.score_into(&contents, false, |w, d| raw_scores.push((w, d)));
@@ -625,7 +670,10 @@ fn engine_conflicts_counts_within_shard_only() {
 
 #[test]
 fn score_into_never_duplicates_worker_during_partial_clear_and_restore() {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize},
+        Barrier,
+    };
 
     let blocks = chain(&[
         &[1, 2, 3, 4],
@@ -646,11 +694,20 @@ fn score_into_never_duplicates_worker_during_partial_clear_and_restore() {
     index.apply_stored(w1, &blocks[..2], None, &mut h1).unwrap();
     index.apply_stored(w2, &blocks[..1], None, &mut h2).unwrap();
 
+    let ready = Arc::new(Barrier::new(2));
     let done = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let saw_restored = Arc::new(AtomicBool::new(false));
     let reader_idx = Arc::clone(&index);
+    let reader_ready = Arc::clone(&ready);
     let reader_done = Arc::clone(&done);
+    let reader_reads = Arc::clone(&reads);
+    let reader_saw_restored = Arc::clone(&saw_restored);
     let reader_contents = contents.clone();
     let reader = std::thread::spawn(move || {
+        reader_ready.wait();
+        let mut total_reads = 0usize;
+        let mut saw_w2_d3 = false;
         while !reader_done.load(Ordering::Acquire) {
             let mut seen = 0u64;
             reader_idx.score_into(&reader_contents, false, |w, d| {
@@ -658,17 +715,45 @@ fn score_into_never_duplicates_worker_during_partial_clear_and_restore() {
                 assert_eq!(seen & bit, 0, "duplicate worker {w} at depth {d}");
                 seen |= bit;
                 assert!(d > 0);
+                if w == w2 && d == 3 {
+                    saw_w2_d3 = true;
+                    reader_saw_restored.store(true, Ordering::Release);
+                }
             });
+            total_reads += 1;
+            reader_reads.fetch_add(1, Ordering::Release);
         }
+        (total_reads, saw_w2_d3)
     });
 
-    for round in 0..4_000usize {
+    ready.wait();
+    let mut round = 0usize;
+    while !reader.is_finished()
+        && (round < 4_000
+            || reads.load(Ordering::Acquire) < 64
+            || !saw_restored.load(Ordering::Acquire))
+    {
         index.apply_cleared(w2, &mut h2);
-        let depth = if round % 2 == 0 { 1 } else { 3 };
+        let depth = if round.is_multiple_of(2) { 1 } else { 3 };
         index
             .apply_stored(w2, &blocks[..depth], None, &mut h2)
             .unwrap();
+        round += 1;
+        if round.is_multiple_of(64) {
+            let target = reads.load(Ordering::Acquire) + 2;
+            while !reader.is_finished() && reads.load(Ordering::Acquire) < target {
+                std::thread::yield_now();
+            }
+        }
     }
     done.store(true, Ordering::Release);
-    reader.join().unwrap();
+    let (total_reads, saw_w2_d3) = reader.join().unwrap();
+    assert!(
+        total_reads >= 64,
+        "reader only completed {total_reads} lookups"
+    );
+    assert!(
+        saw_w2_d3,
+        "reader never observed restored worker w2 during churn"
+    );
 }

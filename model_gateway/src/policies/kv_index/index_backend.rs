@@ -83,10 +83,7 @@ impl TopCap {
         let room = cap.saturating_sub(kept.len());
         let draw = self.count as usize > room;
         for _ in 0..room.min(self.count as usize) {
-            let mut nth = 0;
-            if draw {
-                nth = below(self.count).min(self.count - 1);
-            }
+            let mut nth = if draw { below(self.count) } else { 0 }.min(self.count - 1);
             for (i, word) in self.bits.iter_mut().enumerate() {
                 let ones = word.count_ones();
                 if nth < ones {
@@ -190,6 +187,7 @@ impl Shards {
             };
             idx.score_into(hashes, |h| *h, false, report);
         });
+        drop(table);
         let _ = GROUP_PREFIXES.try_with(|slot| slot.set(prefixes));
         top.finish(kept, cap, below);
     }
@@ -696,11 +694,9 @@ impl CacheIndex for KvIndex {
         kept: &mut Vec<(u32, u32)>,
     ) {
         match self {
-            Self::Chain(chain) => {
-                let (req, cap) = ((block_hashes, block_size as usize), (within, cap));
-                chain
-                    .index
-                    .deepest_into(&chain.groups, req, cap, below, kept);
+            Self::Chain(c) => {
+                let (r, w) = ((block_hashes, block_size as usize), (within, cap));
+                c.index.deepest_into(&c.groups, r, w, below, kept);
             }
             #[cfg(test)]
             Self::Reference(reference) => {
