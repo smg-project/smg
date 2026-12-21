@@ -445,7 +445,7 @@ fn completion_response_and_stream_chunk_direct_serialize_preserve_wire_order_and
         r#"{"id":"cmpl-s1","object":"text_completion","created":1700000000,"choices":[],"model":"m","usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}"#,
     );
 
-    // Schema required-field sets match skip_serializing_none / skip_serializing_if on all four structs.
+    // Schema omits Option<T> fields from required (logprobs/finish_reason still serialize as null).
     for (schema, required, optional) in [
         (
             serde_json::to_value(schemars::schema_for!(CompletionResponse)).unwrap(),
