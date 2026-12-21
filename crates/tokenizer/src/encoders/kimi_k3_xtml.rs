@@ -35,7 +35,12 @@
 //! literal anchor spelled inside message text stays text, as the checkpoint's
 //! own encoder keeps it.
 
-use std::{borrow::Cow, cell::Cell, collections::HashMap, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::HashMap,
+    sync::{Mutex, OnceLock, PoisonError},
+};
 
 use anyhow::{anyhow, Result};
 use serde::{ser::SerializeMap, Serialize, Serializer};
@@ -187,8 +192,8 @@ pub(crate) fn pending_stub_cache_reads() -> usize {
 }
 
 /// Encoded IDs for a pending Kimi K3 segment slice: inline by value for the
-/// constant 3-token stubs (matching `Vec<u32>` size so `EncodeJob` does not
-/// grow, while avoiding shared refcount writes), or an owned `Vec` otherwise.
+/// constant 3-token stubs (`Vec<u32>`-sized, so the job's boxed closure does
+/// not grow, and with no shared refcount writes), or an owned `Vec` otherwise.
 pub(crate) enum PendingIds {
     Inline {
         ids: [u32; INLINE_STUB_CAP],
@@ -231,6 +236,7 @@ impl std::ops::Deref for PendingIds {
 pub(crate) struct PendingStubCache {
     think: OnceLock<Box<[u32]>>,
     response: OnceLock<Box<[u32]>>,
+    fill_lock: Mutex<()>,
 }
 
 impl PendingStubCache {
@@ -265,6 +271,24 @@ impl PendingStubCache {
         };
         #[cfg(test)]
         PENDING_STUB_CACHE_READS.with(|c| c.set(c.get() + 1));
+        if let Some(ids) = slot.get() {
+            return Ok(PendingIds::from_cached(ids));
+        }
+        self.fill_slot(slot, pending, encode)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_slot(
+        &self,
+        slot: &OnceLock<Box<[u32]>>,
+        pending: &[PromptSegment],
+        encode: impl FnOnce(&[PromptSegment]) -> Result<Vec<u32>>,
+    ) -> Result<PendingIds> {
+        let _guard = self
+            .fill_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(ids) = slot.get() {
             return Ok(PendingIds::from_cached(ids));
         }
@@ -1910,10 +1934,19 @@ mod tests {
 
     #[test]
     fn pending_stub_cache_guards_content_flags_shape_errors_and_concurrency() {
+        use std::{
+            panic::{catch_unwind, AssertUnwindSafe},
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc, Barrier,
+            },
+            thread,
+        };
+
         let cache = PendingStubCache::default();
         assert_eq!(
             size_of::<PendingStubCache>(),
-            2 * size_of::<OnceLock<Box<[u32]>>>()
+            2 * size_of::<OnceLock<Box<[u32]>>>() + size_of::<Mutex<()>>()
         );
 
         let messages = vec![json!({"role": "user", "content": "Hi"})];
@@ -2099,39 +2132,104 @@ mod tests {
         );
         assert_eq!(pending_stub_encode_calls() - ee, 3);
 
-        let shared = std::sync::Arc::new(PendingStubCache::default());
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..8)
-                .map(|_| {
-                    let shared = std::sync::Arc::clone(&shared);
-                    let barrier = std::sync::Arc::clone(&barrier);
-                    let think = &think;
-                    scope.spawn(move || {
-                        barrier.wait();
-                        let got = shared
-                            .get_or_encode(think, |segs| {
-                                assert_eq!(segs, think.as_slice());
-                                Ok(vec![300, 10, 302])
-                            })
-                            .unwrap();
-                        assert!(matches!(got, PendingIds::Inline { len: 3, .. }));
-                        assert_eq!(&*got, &[300, 10, 302]);
-                    })
-                })
-                .collect();
-            for h in handles {
-                h.join().unwrap();
-            }
-        });
-        let ec = pending_stub_encode_calls();
+        let failures = AtomicUsize::new(0);
+        let successes = AtomicUsize::new(0);
+        let retry_cache = PendingStubCache::default();
+        assert!(retry_cache
+            .get_or_encode(&response, |segs| {
+                assert_eq!(segs, response.as_slice());
+                failures.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("transient failure"))
+            })
+            .is_err());
         assert_eq!(
-            &*shared
-                .get_or_encode(&think, |_| panic!("warm concurrent cache must hit"))
+            &*retry_cache
+                .get_or_encode(&response, |segs| {
+                    assert_eq!(segs, response.as_slice());
+                    successes.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![300, 20, 302])
+                })
+                .unwrap(),
+            &[300, 20, 302]
+        );
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+        assert_eq!(successes.load(Ordering::SeqCst), 1);
+
+        let panic_cache = PendingStubCache::default();
+        let panic_calls = AtomicUsize::new(0);
+        let panic_res = catch_unwind(AssertUnwindSafe(|| {
+            let _ = panic_cache.get_or_encode(&think, |_| {
+                panic_calls.fetch_add(1, Ordering::SeqCst);
+                panic!("simulated encode panic");
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(panic_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            &*panic_cache
+                .get_or_encode(&think, |segs| {
+                    assert_eq!(segs, think.as_slice());
+                    panic_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![300, 10, 302])
+                })
                 .unwrap(),
             &[300, 10, 302]
         );
-        assert_eq!(pending_stub_encode_calls() - ec, 0);
+        assert_eq!(panic_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            &*panic_cache
+                .get_or_encode(&think, |_| panic!("post-panic warm hit must not encode"))
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(panic_calls.load(Ordering::SeqCst), 2);
+
+        for (n_threads, segs, want) in [
+            (8usize, &think, [300u32, 10, 302]),
+            (64usize, &response, [300u32, 20, 302]),
+        ] {
+            let shared = Arc::new(PendingStubCache::default());
+            let barrier = Arc::new(Barrier::new(n_threads));
+            let shared_encodes = Arc::new(AtomicUsize::new(0));
+            thread::scope(|scope| {
+                let handles: Vec<_> = (0..n_threads)
+                    .map(|_| {
+                        let shared = Arc::clone(&shared);
+                        let barrier = Arc::clone(&barrier);
+                        let shared_encodes = Arc::clone(&shared_encodes);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let got = shared
+                                .get_or_encode(segs, |got_segs| {
+                                    assert_eq!(got_segs, segs.as_slice());
+                                    shared_encodes.fetch_add(1, Ordering::SeqCst);
+                                    thread::yield_now();
+                                    Ok(want.to_vec())
+                                })
+                                .unwrap();
+                            assert!(matches!(got, PendingIds::Inline { len: 3, .. }));
+                            assert_eq!(&*got, &want);
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+            assert_eq!(
+                shared_encodes.load(Ordering::SeqCst),
+                1,
+                "{n_threads}-thread cold race must run encode exactly once"
+            );
+            let ec = pending_stub_encode_calls();
+            assert_eq!(
+                &*shared
+                    .get_or_encode(segs, |_| panic!("warm concurrent cache must hit"))
+                    .unwrap(),
+                &want
+            );
+            assert_eq!(pending_stub_encode_calls() - ec, 0);
+        }
     }
 
     /// The reference `build_chat_segments` lists recorded in
