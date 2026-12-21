@@ -15,6 +15,8 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
+#[cfg(feature = "controller")]
+use kv_index::ShardedChainIndex;
 use kv_index::{
     chain_prefix_hash, hash_token_head, live_holders_in, record_in, ChainIndex, ContentHash,
     GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
@@ -170,6 +172,89 @@ pub fn deepest_within_groups(
     keep_within_groups(Some(groups), block_hashes, block_size, cap, below, kept);
 }
 
+#[cfg(feature = "controller")]
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the lookup's own arguments, beside the sharded index and its groups"
+)]
+pub(crate) fn deepest_sharded_within_groups(
+    index: &ShardedChainIndex,
+    words_per_shard: usize,
+    groups: &GroupViews,
+    block_hashes: &[u64],
+    block_size: u32,
+    within: &[u64],
+    cap: usize,
+    below: &mut dyn FnMut(u32) -> u32,
+    kept: &mut Vec<(u32, u32)>,
+) {
+    let mut active = 0u64;
+    for shard in 0..index.shards().min(64) {
+        let base = shard * words_per_shard;
+        if base >= within.len() {
+            break;
+        }
+        let end = (base + words_per_shard).min(within.len());
+        if within[base..end].iter().any(|&word| word != 0) && !index.shard(shard).is_empty() {
+            active |= 1u64 << shard;
+        }
+    }
+    if active == 0 || cap == 0 || block_hashes.is_empty() {
+        kept.clear();
+        return;
+    }
+    if active.count_ones() == 1 {
+        let shard = active.trailing_zeros() as usize;
+        let base = shard * words_per_shard;
+        let slice = &within[base..(base + words_per_shard).min(within.len())];
+        if shard == 0 {
+            deepest_within_groups(
+                index.shard(0),
+                groups,
+                block_hashes,
+                block_size,
+                slice,
+                cap,
+                below,
+                kept,
+            );
+            return;
+        }
+        if groups.is_empty() {
+            index
+                .shard(shard)
+                .deepest_into(block_hashes, |hash| *hash, slice, cap, below, kept);
+            let offset = (base * 64) as u32;
+            for (worker, _) in kept.iter_mut() {
+                *worker += offset;
+            }
+            return;
+        }
+    }
+    kept.clear();
+    let mut mask = active;
+    while mask != 0 {
+        let shard = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let base = shard * words_per_shard;
+        let slice = &within[base..(base + words_per_shard).min(within.len())];
+        let offset = (base * 64) as u32;
+        index.shard(shard).score_into(
+            block_hashes,
+            |hash| *hash,
+            false,
+            |local, depth| {
+                if is_set(slice, local as usize) {
+                    kept.push((offset + local, depth));
+                }
+            },
+        );
+    }
+    let groups = (!groups.is_empty()).then_some(groups);
+    keep_within_groups(groups, block_hashes, block_size, cap, below, kept);
+}
+
 /// [`deepest_within_groups`] over `holders` a host scored by an index of its own, each a worker's
 /// number and its count of leading blocks.
 #[cfg(feature = "test-util")]
@@ -231,22 +316,34 @@ fn keep_within_groups(
 }
 
 fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u32) -> u32) {
+    if cap == 0 {
+        kept.clear();
+        return;
+    }
     if kept.len() <= cap {
         return;
     }
-    kept.sort_unstable_by_key(|&(_, depth)| std::cmp::Reverse(depth));
-    let Some(&(_, cut)) = kept.get(cap) else {
-        return;
+    let (from, until) = if kept.iter().all(|&(_, depth)| depth == kept[0].1) {
+        (0, kept.len())
+    } else {
+        let (_, &mut (_, cut), _) = kept.select_nth_unstable_by(cap, |a, b| b.1.cmp(&a.1));
+        let (mut from, mut until) = (0usize, 0usize);
+        for at in 0..kept.len() {
+            let depth = kept[at].1;
+            if depth >= cut {
+                kept.swap(at, until);
+                if depth > cut {
+                    kept.swap(until, from);
+                    from += 1;
+                }
+                until += 1;
+            }
+        }
+        (from, until)
     };
-    let from = kept.partition_point(|&(_, depth)| depth > cut);
-    let until = kept.partition_point(|&(_, depth)| depth >= cut);
     let room = cap.saturating_sub(from);
     for taken in 0..room {
-        let left = until - from - taken;
-        if left < 2 {
-            break;
-        }
-        let left = u32::try_from(left).unwrap_or(u32::MAX);
+        let left = u32::try_from(until - from - taken).unwrap_or(u32::MAX);
         let drawn = below(left).min(left - 1) as usize;
         kept.swap(from + taken, from + taken + drawn);
     }

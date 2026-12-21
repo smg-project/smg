@@ -10,11 +10,15 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{Decision, Shed, ShedReason, Trace},
+        overlap,
         view::{AffinityHolder, RequestFacts, WorkerId},
         Affinity, PoolAffinity,
     },
     store::{MemoryStore, Registrant, Signals, WorkerFacts},
-    worker_host::{objects::tests::stored_chain, Members},
+    worker_host::{
+        objects::tests::{stored_chain, stored_state_group},
+        Members,
+    },
 };
 
 const MODEL: &str = "m";
@@ -306,4 +310,128 @@ fn a_row_that_leaves_is_taken_out_of_the_trees_at_their_next_pass() {
     bed.trees.due(&spec, now).expect("a worker left").run();
     assert_eq!((sizes(A), sizes(B)), ([0, 0], [4, 4]));
     assert!(bed.trees.due(&spec, now).is_none(), "told once");
+}
+
+#[test]
+fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
+    let bed = Bed::new();
+    let mut rows = Vec::new();
+    let mut nums = Vec::new();
+    for at in 0..72usize {
+        let addr = format!("http://w{at}:8000");
+        let id = bed.row(&addr, MODEL);
+        let depth = if at % 18 == 0 { 3 } else { 2 };
+        bed.stores(id, &[11, 22, 33][..depth]);
+        rows.push(id);
+    }
+    let index = bed.index();
+    for at in 0..72usize {
+        let num = index
+            .worker_number(&format!("http://w{at}:8000"))
+            .expect("indexed worker");
+        assert!(num < 1_024, "dense worker number {num}");
+        nums.push(num);
+    }
+    assert_eq!(index.worker_blocks(1_024), 0);
+    assert_eq!(index.worker_blocks(u32::MAX), 0);
+
+    let mask_of = |ids: &[u32]| {
+        let mut mask = vec![0u64; 16];
+        for &id in ids {
+            mask[id as usize / 64] |= 1u64 << (id % 64);
+        }
+        mask
+    };
+    let mut kept = Vec::new();
+    index.deepest_into(&[11, 22, 33], 4, &mask_of(&nums), 6, &mut |_| 0, &mut kept);
+    assert_eq!(kept.len(), 6);
+    assert_eq!(kept.iter().filter(|&&(_, d)| d == 3).count(), 4);
+    assert_eq!(kept.iter().filter(|&&(_, d)| d == 2).count(), 2);
+
+    let tied: Vec<u32> = nums
+        .iter()
+        .copied()
+        .filter(|&n| n != nums[0] && n != nums[18] && n != nums[36] && n != nums[54])
+        .collect();
+    index.deepest_into(
+        &[11, 22, 33],
+        4,
+        &mask_of(&tied),
+        4,
+        &mut |n| n - 1,
+        &mut kept,
+    );
+    assert_eq!(kept.len(), 4);
+    assert!(kept.iter().all(|&(_, d)| d == 2));
+
+    let shard1: Vec<u32> = nums
+        .iter()
+        .copied()
+        .filter(|&n| (128..256).contains(&n))
+        .collect();
+    assert!(!shard1.is_empty());
+    index.deepest_into(
+        &[11, 22, 33],
+        4,
+        &mask_of(&shard1),
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept.len(), 4);
+    assert!(kept.iter().all(|&(w, _)| shard1.contains(&w)));
+
+    assert!(nums[18] >= 128, "expected shard > 0 worker");
+    assert_eq!(
+        stored_state_group(&bed.tables, rows[18], 2, (1, &[11, 22, 33]), 4, &[11]),
+        BatchOutcome::Applied
+    );
+    index.deepest_into(
+        &[11, 22, 33],
+        4,
+        &mask_of(&[nums[18]]),
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(nums[18], 1)]);
+
+    index.deepest_into(
+        &[11, 22, 33],
+        4,
+        &mask_of(&[nums[0], nums[8], nums[18]]),
+        2,
+        &mut |_| 0,
+        &mut kept,
+    );
+    kept.sort_unstable();
+    let mut top_two = vec![(nums[0], 3), (nums[8], 2)];
+    top_two.sort_unstable();
+    assert_eq!(kept, top_two);
+
+    index.deepest_into(
+        &[11, 22, 33],
+        4,
+        &mask_of(&[nums[0], nums[8], nums[18]]),
+        3,
+        &mut |_| 0,
+        &mut kept,
+    );
+    kept.sort_unstable();
+    let mut all_three = vec![(nums[0], 3), (nums[8], 2), (nums[18], 1)];
+    all_three.sort_unstable();
+    assert_eq!(kept, all_three);
+
+    index.deepest_into(&[11, 22, 33], 4, &mask_of(&nums), 0, &mut |_| 0, &mut kept);
+    assert!(kept.is_empty());
+
+    let reused_before = index.numbers_reused();
+    bed.leaves(*rows.last().expect("last row"));
+    let fresh_row = bed.row("http://replacement:8000", MODEL);
+    bed.stores(fresh_row, &[11]);
+    let fresh = index
+        .worker_number("http://replacement:8000")
+        .expect("replacement number");
+    assert!(fresh < 1_024);
+    assert!(index.numbers_reused() > reused_before);
 }

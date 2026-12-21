@@ -14,13 +14,17 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+#[cfg(test)]
+use kv_index::ChainIndexStats;
 pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, WorkerGroups};
-use kv_index::{ChainIndex, GroupViews};
+use kv_index::{GroupViews, ShardedChainIndex, SHARD_SHIFT};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
+#[cfg(feature = "controller")]
+use crate::engine::overlap;
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
 
 #[cfg(test)]
@@ -30,6 +34,166 @@ mod tests;
 /// Workers one model's index holds at once (the chain index's ceiling); a row stated past it holds
 /// no lane until a later statement of it finds a place.
 pub const INDEX_WORKERS: usize = 1_024;
+
+const INDEX_SHARDS: usize = 8;
+const SHARD_WORKERS: usize = INDEX_WORKERS / INDEX_SHARDS;
+const WORDS_PER_SHARD: usize = SHARD_WORKERS / 64;
+const SHARD_BAND: usize = 8;
+const _: () = assert!(INDEX_WORKERS == INDEX_SHARDS * SHARD_WORKERS && WORDS_PER_SHARD == 2);
+
+fn to_sharded(dense: u32) -> Option<u32> {
+    let shard = dense as usize / SHARD_WORKERS;
+    (shard < INDEX_SHARDS).then(|| ((shard as u32) << SHARD_SHIFT) | (dense % SHARD_WORKERS as u32))
+}
+
+fn from_sharded(id: u32) -> u32 {
+    ShardedChainIndex::shard_of(id) as u32 * SHARD_WORKERS as u32 + ShardedChainIndex::local_id(id)
+}
+
+fn pick_shard(live: &[u64; INDEX_WORKERS / 64]) -> Option<usize> {
+    let count = |s: usize| -> usize {
+        let base = s * WORDS_PER_SHARD;
+        (live[base].count_ones() + live[base + 1].count_ones()) as usize
+    };
+    (0..INDEX_SHARDS)
+        .find(|&s| count(s) < SHARD_BAND)
+        .or_else(|| {
+            (0..INDEX_SHARDS)
+                .filter(|&s| count(s) < SHARD_WORKERS)
+                .min_by_key(|&s| count(s))
+        })
+}
+
+struct DenseSharded {
+    index: ShardedChainIndex,
+    live: Mutex<[u64; INDEX_WORKERS / 64]>,
+}
+
+impl DenseSharded {
+    fn new() -> Self {
+        Self {
+            index: ShardedChainIndex::new(INDEX_SHARDS, SHARD_WORKERS),
+            live: Mutex::new([0u64; INDEX_WORKERS / 64]),
+        }
+    }
+
+    fn intern_worker(&self, name: &str) -> Option<u32> {
+        let mut live = self.live.lock();
+        if let Some(id) = self.index.worker_id(name) {
+            return Some(from_sharded(id));
+        }
+        let shard = pick_shard(&live)?;
+        let id = self.index.intern_worker_in(shard, name).ok()?;
+        let dense = from_sharded(id);
+        live[dense as usize / 64] |= 1u64 << (dense % 64);
+        Some(dense)
+    }
+
+    fn apply_stored(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        map: &mut ChainBlockMap,
+    ) -> Result<(), ApplyError> {
+        let id = to_sharded(worker).ok_or(ApplyError::WorkerNotTracked)?;
+        self.index.apply_stored(id, blocks, parent, map)
+    }
+
+    fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
+        if let Some(id) = to_sharded(worker) {
+            self.index.apply_removed(id, hashes, map);
+        }
+    }
+
+    fn apply_cleared(&self, worker: u32, map: &mut ChainBlockMap) {
+        if let Some(id) = to_sharded(worker) {
+            self.index.apply_cleared(id, map);
+        }
+    }
+
+    fn remove_worker(&self, worker: u32, mut map: ChainBlockMap) {
+        let Some(id) = to_sharded(worker) else {
+            return;
+        };
+        self.index.apply_cleared(id, &mut map);
+        let mut live = self.live.lock();
+        self.index.remove_worker(id, map);
+        live[worker as usize / 64] &= !(1u64 << (worker % 64));
+    }
+
+    fn worker_block_count(&self, worker: u32) -> usize {
+        to_sharded(worker).map_or(0, |id| self.index.worker_block_count(id))
+    }
+
+    #[cfg(any(feature = "controller", test))]
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    #[cfg(feature = "controller")]
+    fn ids_reused(&self) -> u64 {
+        (0..INDEX_SHARDS)
+            .map(|s| self.index.shard(s).ids_reused())
+            .sum()
+    }
+
+    #[cfg(feature = "controller")]
+    fn entry_count(&self) -> usize {
+        self.index.entry_count()
+    }
+
+    #[cfg(feature = "controller")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards CacheIndex::deepest_into beside its groups"
+    )]
+    fn deepest_into(
+        &self,
+        groups: &GroupViews,
+        block_hashes: &[u64],
+        block_size: u32,
+        within: &[u64],
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) {
+        overlap::deepest_sharded_within_groups(
+            &self.index,
+            WORDS_PER_SHARD,
+            groups,
+            block_hashes,
+            block_size,
+            within,
+            cap,
+            below,
+            kept,
+        );
+    }
+
+    #[cfg(test)]
+    fn current_size(&self) -> usize {
+        self.index.current_size()
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> ChainIndexStats {
+        self.index.stats()
+    }
+
+    #[cfg(test)]
+    fn score_into<T>(
+        &self,
+        hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        early_exit: bool,
+        mut report: impl FnMut(u32, u32),
+    ) {
+        self.index.score_into(hashes, hash_of, early_exit, |id, b| {
+            report(from_sharded(id), b);
+        });
+    }
+}
 
 trait Blocks {
     fn cleared(&mut self);
@@ -244,14 +408,14 @@ struct Entry {
 }
 
 struct Index {
-    chain: ChainIndex,
+    chain: DenseSharded,
     groups: GroupViews,
 }
 
 impl Index {
     fn new() -> Self {
         Self {
-            chain: ChainIndex::with_max_workers(INDEX_WORKERS),
+            chain: DenseSharded::new(),
             groups: GroupViews::new(),
         }
     }
@@ -290,8 +454,24 @@ impl LentIndex {
         self.index.chain.worker_block_count(id)
     }
 
-    pub(super) fn chain(&self) -> (&ChainIndex, &GroupViews) {
-        (&self.index.chain, &self.index.groups)
+    pub(super) fn deepest_into(
+        &self,
+        block_hashes: &[u64],
+        block_size: u32,
+        within: &[u64],
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) {
+        self.index.chain.deepest_into(
+            &self.index.groups,
+            block_hashes,
+            block_size,
+            within,
+            cap,
+            below,
+            kept,
+        );
     }
 }
 
@@ -390,7 +570,7 @@ impl KvTables {
             });
         // An index at its ceiling: the row holds no lane until one of its
         // own later statements finds a place.
-        let worker = held.index.chain.intern_worker(&name_of(row.id)).ok()?;
+        let worker = held.index.chain.intern_worker(&name_of(row.id))?;
         held.index.take(worker);
         held.lanes += 1;
         let index = Arc::clone(&held.index);
