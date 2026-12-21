@@ -8,7 +8,10 @@ use super::{
     expectations::COUNT_WORDS, first_named, first_written, not_supported_yet, HarnessFlag, Step,
     REQUEST_NUMBER,
 };
-use crate::written::{key_written, Written};
+use crate::{
+    invariants::rate_limit::flag_value,
+    written::{key_written, Written},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +68,11 @@ impl Worker {
             self.speaks_grpc() || !self.remote_tokenizer(),
             "the worker `{name}`: `tokenizer: remote` requires `wire: grpc`"
         );
+        ensure!(
+            !self.remote_tokenizer() || flag_value(&self.args, "--grpc-wire") != Some("trtllm"),
+            "the worker `{name}`: `tokenizer: remote` is not served on `--grpc-wire trtllm`: \
+             that wire states no tokenizer path"
+        );
         let unsupported = first_written([
             (
                 self.role == Some(Some(Role::Encode)),
@@ -92,7 +100,14 @@ impl Worker {
             );
         }
         if self.speaks_grpc() {
-            if let Some(word) = first_named(&self.args, ["--tokenizer", "--tokenizer-bundle"]) {
+            if let Some(word) = first_named(
+                &self.args,
+                [
+                    "--tokenizer",
+                    "--advertised-tokenizer-path",
+                    "--tokenizer-bundle",
+                ],
+            ) {
                 bail!(
                     "the worker `{name}` names in its `args` `{word}`: the harness sets the \
                      tokenizer for a cell with a gRPC worker"

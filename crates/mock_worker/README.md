@@ -60,8 +60,11 @@ TokenSpeed, vLLM and SGLang support the admin fan-out's `FlushCache` (every
 rank's cache cleared at once, `success: true`), `StartProfile` and `StopProfile`
 (a run in progress refused with `success: false`, the trace file written at
 the stop). `Embed` answers on the vLLM and SGLang wires with a vector fixed by
-the input ids. The other RPCs (`GetTokenizer`, LoRA) return `unimplemented` (a
-replay answers `GetTokenizer` where its recording holds the fetch). The
+the input ids. `GetTokenizer` streams a recorded fetch or `--tokenizer-bundle`
+(only production tokenizer files and `.tiktoken`/`.jinja`/`.model` suffixes),
+and otherwise returns `unimplemented` along with LoRA RPCs. `--advertised-tokenizer-path`
+overrides the path reported in `GetModelInfo` while keeping `--tokenizer` for
+worker-local tokenization. The
 TensorRT-LLM wire (`trtllm`) serves the engine's `TrtllmService`, which has no
 admin fan-out RPCs: its `HealthCheck` answers the status `OK`, its server info
 one width of each parallel kind, and its `Embed` answers `unimplemented`, as
@@ -1079,9 +1082,10 @@ what the engine says; the file replays later with no engine behind it.
   or through the admin API is not read on any wire, and neither are the
   server arguments set there on the wire of the recording. A replay
   answers `GetTokenizer` with the recorded chunks where the info file holds
-  a fetch of its wire, unless it was started with a `--tokenizer` path
-  other than the `--model` path: then, and with no fetch recorded, the call
-  is `unimplemented` as on any mock. The fetches a replay answers share the
+  a fetch of its wire, unless it was started with `--advertised-tokenizer-path`
+  or a `--tokenizer` path other than the `--model` path: in those cases, and
+  whenever no fetch is recorded, it streams `--tokenizer-bundle` if set, or
+  returns `unimplemented` as on any mock. The fetches a replay answers share the
   one copy of the recorded bundle it keeps; each holds one chunk beside it
   at a time.
 - One recording of text requests serves all three wires: the fields the

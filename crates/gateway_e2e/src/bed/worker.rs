@@ -127,14 +127,7 @@ impl Bed {
         // A mock worker lists a listener only once it has bound the worker's port.
         let ops = format!("{}/admin/ops/all", worker.admin);
         let own = |ops: &str| lists(ops, &worker.listener);
-        self.until_ready(&client, &ops, deadline, own).await?;
-        // A gRPC worker has no HTTP health route: its listing is its readiness.
-        if worker.url.starts_with("http:") {
-            let health = format!("{}/health", worker.url);
-            self.until_ready(&client, &health, deadline, |_| true)
-                .await?;
-        }
-        Ok(())
+        self.until_ready(&client, &ops, deadline, own).await
     }
 
     pub fn worker(&self, name: &str) -> Result<&Worker> {
@@ -314,14 +307,14 @@ pub(super) fn mock_worker(
             &port,
             "--grpc-count",
             "1",
+            "--tokenizer",
+            TOKENIZER,
         ]);
         if worker.remote_tokenizer() {
             command
-                .arg("--tokenizer")
+                .arg("--advertised-tokenizer-path")
                 .arg(dir.join("no-local-tokenizer"))
                 .args(["--tokenizer-bundle", TOKENIZER]);
-        } else {
-            command.args(["--tokenizer", TOKENIZER]);
         }
     } else {
         command.args(["--http-base-port", &port, "--http-count", "1"]);

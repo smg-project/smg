@@ -123,6 +123,8 @@ fn a_grpc_worker_opens_its_grpc_port_alone_and_is_named_by_it() {
             "--grpc-count",
             "1",
             "--tokenizer",
+            TOKENIZER,
+            "--advertised-tokenizer-path",
             "/run/no-local-tokenizer",
             "--tokenizer-bundle",
             TOKENIZER,

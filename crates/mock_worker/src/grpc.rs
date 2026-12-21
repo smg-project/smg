@@ -79,7 +79,8 @@ fn recorded_model() -> Option<RecordedModel> {
 }
 
 fn own_tokenizer(cfg: &Config) -> bool {
-    !cfg.tokenizer_path.is_empty() && cfg.tokenizer_path != cfg.model_id
+    cfg.advertised_tokenizer_path.is_some()
+        || (!cfg.tokenizer_path.is_empty() && cfg.tokenizer_path != cfg.model_id)
 }
 
 fn state_tokenizer(cfg: &Config, args: Option<&mut prost_types::Struct>, key: &str) {
@@ -91,11 +92,9 @@ fn state_tokenizer(cfg: &Config, args: Option<&mut prost_types::Struct>, key: &s
     let Some(entry) = args.and_then(|args| args.fields.get_mut(key)) else {
         return;
     };
-    if let Some(Kind::StringValue(path)) = &mut entry.kind {
-        path.clone_from(&cfg.tokenizer_path);
-    } else {
-        entry.kind = Some(Kind::StringValue(cfg.tokenizer_path.clone()));
-    }
+    entry.kind = Some(Kind::StringValue(
+        cfg.advertised_tokenizer_path().to_string(),
+    ));
 }
 
 pub async fn serve(cfg: Arc<Config>, host: String, port: u16) {
@@ -797,27 +796,44 @@ pub(crate) type TokenizerStream =
     Pin<Box<dyn Stream<Item = Result<common::GetTokenizerChunk, Status>> + Send>>;
 
 const TOKENIZER_CHUNK_SIZE: usize = 64 * 1024;
+const TOKENIZER_FILES: [&str; 15] = [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "config.json",
+    "generation_config.json",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "tokenizer.model",
+    "tiktoken.model",
+    "tekken.json",
+    "chat_template.json",
+    "preprocessor_config.json",
+    "image_preprocessing.json",
+    "processor_config.json",
+    "video_preprocessor_config.json",
+];
+const TOKENIZER_SUFFIXES: [&str; 3] = [".tiktoken", ".jinja", ".model"];
 
-fn recorded_tokenizer(cfg: &Config, call: &str) -> Result<Option<TokenizerStream>, Status> {
+async fn recorded_tokenizer(cfg: &Config, call: &str) -> Result<Option<TokenizerStream>, Status> {
     if !own_tokenizer(cfg) {
         if let Some(fetch) = script::recorded_fetch(call) {
             return fetch.map(|recorded| Some(tokenizer_chunks(recorded)));
         }
     }
-    cfg.tokenizer_bundle
-        .as_deref()
-        .map(bundle_tokenizer)
-        .transpose()
+    match cfg.tokenizer_bundle.as_deref() {
+        Some(dir) => bundle_tokenizer(dir.to_path_buf()).await.map(Some),
+        None => Ok(None),
+    }
 }
 
-fn bundle_tokenizer(dir: &Path) -> Result<TokenizerStream, Status> {
-    let zip = zip_dir(dir)
-        .map_err(|e| Status::internal(format!("tokenizer bundle {}: {e}", dir.display())))?;
-    let digest = Sha256::digest(&zip);
-    let sha256 = digest.iter().fold(String::with_capacity(64), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    });
+async fn bundle_tokenizer(dir: PathBuf) -> Result<TokenizerStream, Status> {
+    let (zip, sha256) = tokio::task::spawn_blocking(move || {
+        zip_dir(&dir)
+            .map_err(|e| Status::internal(format!("tokenizer bundle {}: {e}", dir.display())))
+    })
+    .await
+    .map_err(|e| Status::internal(format!("tokenizer bundle task failed: {e}")))??;
     let mut chunks: Vec<_> = zip
         .chunks(TOKENIZER_CHUNK_SIZE)
         .map(|data| common::GetTokenizerChunk {
@@ -831,15 +847,26 @@ fn bundle_tokenizer(dir: &Path) -> Result<TokenizerStream, Status> {
     Ok(Box::pin(stream::iter(chunks.into_iter().map(Ok))))
 }
 
-fn zip_dir(dir: &Path) -> io::Result<Vec<u8>> {
+fn is_tokenizer_file(name: &str) -> bool {
+    TOKENIZER_FILES.contains(&name)
+        || TOKENIZER_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+fn zip_dir(dir: &Path) -> io::Result<(Vec<u8>, String)> {
     let mut files: Vec<(String, PathBuf)> = fs::read_dir(dir)?
         .filter_map(Result::ok)
         .filter(|e| e.path().is_file())
         .filter_map(|e| e.file_name().into_string().ok().map(|n| (n, e.path())))
+        .filter(|(n, _)| is_tokenizer_file(n))
         .collect();
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     if files.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "no files found"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no tokenizer files found",
+        ));
     }
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
@@ -849,7 +876,14 @@ fn zip_dir(dir: &Path) -> io::Result<Vec<u8>> {
         writer.start_file(name, options).map_err(io::Error::other)?;
         io::copy(&mut File::open(path)?, &mut writer)?;
     }
-    Ok(writer.finish().map_err(io::Error::other)?.into_inner())
+    let zip = writer.finish().map_err(io::Error::other)?.into_inner();
+    let sha256 = Sha256::digest(&zip)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
+    Ok((zip, sha256))
 }
 
 fn tokenizer_chunks(mut recorded: impl Buf + Send + 'static) -> TokenizerStream {
