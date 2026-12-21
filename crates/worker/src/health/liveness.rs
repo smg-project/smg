@@ -654,8 +654,9 @@ fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: D
     let state = worker.runtime_state();
     let state = state.as_deref();
     if let Some(state) = state {
+        let observed = state.queue_contact_failure();
         let _liveness = state.liveness_lock();
-        if let Some(prev) = state.note_contact_failure(stall) {
+        if let Some(prev) = state.note_contact_failure(stall, observed) {
             let u = Some(StallReason::Unreachable);
             finish_stall(worker, Some(state), (prev, u), what, true);
         }
@@ -784,6 +785,8 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
 /// stall veto through `worker` when one stands.
 pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
     if !with_live_worker(runtime, worker, false, |_| {}) {
+        // The stream still counts in `tracked_load`; only the transport facts follow the guard.
+        runtime.note_engine_progress_at(now_ms);
         return;
     }
     if runtime.stall_reason() == Some(StallReason::Unreachable) {
@@ -2424,6 +2427,274 @@ mod tests {
             rx.try_recv(),
             Ok(WorkerSignal::LivenessMoved { .. })
         ));
+    }
+
+    #[test]
+    fn unadopted_replacement_keeps_old_streams_token_progress_without_clearing_transport_failure() {
+        use crate::worker::{ConnectionMode, RuntimeType};
+
+        let wedge = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((wedge + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let old: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-key-rotate:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .api_key("key-a")
+                .health_config(no_health_check())
+                .build(),
+        );
+        tracked_pile(&old, 4);
+
+        let replacement: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-key-rotate:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .api_key("key-b")
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(replacement.inherit_shared_state_from(old.as_ref()));
+        old.abort_background_tasks();
+
+        let rt = replacement.runtime_state().unwrap();
+        assert_eq!(rt.tracked_load(), 4);
+        rt.set_progress_stamps_for_test(1);
+        rt.set_last_contact_for_test(1);
+
+        let progressed_at = now_ms();
+        on_token_progress_on(&rt, &old, progressed_at);
+        sweep_with(&replacement, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            replacement.stall_reason(),
+            None,
+            "producing streams on an unadopted predecessor must keep replacement from wedging"
+        );
+        assert!(
+            noted_since(progressed_at, rt.token_progress_age()),
+            "unadopted predecessor tokens must advance token_progress_age"
+        );
+        assert!(
+            rt.contact_age() >= wedge,
+            "unadopted predecessor tokens must not refresh replacement contact_age"
+        );
+
+        on_contact_failed_with(&replacement, "primary transport", wedge);
+        assert_eq!(replacement.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.transport_failure_pending());
+        on_token_progress_on(&rt, &old, now_ms());
+        assert_eq!(
+            replacement.stall_reason(),
+            Some(StallReason::Unreachable),
+            "unadopted predecessor tokens must not lift replacement Unreachable"
+        );
+        assert!(
+            rt.transport_failure_pending(),
+            "unadopted predecessor tokens must not clear replacement transport_failed"
+        );
+
+        on_contact(&replacement);
+        assert_eq!(replacement.stall_reason(), None);
+        rt.set_last_contact_for_test(1);
+        let same_ms = now_ms();
+        on_token_progress_on(&rt, &old, same_ms);
+        on_token_progress_on(&rt, &replacement, same_ms);
+        assert!(
+            noted_since(same_ms, rt.contact_age()),
+            "live replacement token in the same millisecond must still refresh contact_age"
+        );
+
+        rt.set_progress_stamps_for_test(1);
+        sweep_with(&replacement, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            replacement.stall_reason(),
+            Some(StallReason::Wedged),
+            "once old streams actually stall, sweep still marks replacement Wedged"
+        );
+    }
+
+    #[test]
+    fn queued_transport_failure_superseded_by_passing_probe_does_not_overwrite_recovery() {
+        use std::sync::atomic::AtomicUsize;
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-lock-order:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+
+        let wait_until = |cond: &dyn Fn() -> bool, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::yield_now();
+            }
+        };
+
+        let liveness = rt.liveness_lock();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "load poll", stall);
+        });
+        wait_until(&|| rt.failure_queued_for_test(), "queued contact failure");
+
+        on_probe_passed(&w);
+        assert!(!rt.transport_failure_pending());
+        drop(liveness);
+        fail_thread.join().unwrap();
+
+        assert!(
+            !rt.transport_failure_pending(),
+            "superseded failure queued behind liveness_lock must not re-set transport_failed"
+        );
+        assert_eq!(w.stall_reason(), None);
+
+        rt.set_last_contact_for_test(1);
+        sweep_with(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "idle sweep after superseded failure must not mark worker Unreachable"
+        );
+
+        rt.set_last_contact_for_test(1);
+        let liveness = rt.liveness_lock();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "load poll", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "queued stale-contact failure",
+        );
+        on_probe_passed(&w);
+        drop(liveness);
+        fail_thread.join().unwrap();
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(w.stall_reason(), None);
+
+        let same_ms = now_ms();
+        on_token_progress_on(&rt, &w, same_ms);
+        let liveness = rt.liveness_lock();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "load poll", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "queued failure before same-ms token",
+        );
+        on_token_progress_on(&rt, &w, same_ms);
+        drop(liveness);
+        fail_thread.join().unwrap();
+        assert!(
+            !rt.transport_failure_pending(),
+            "same-millisecond token progress must supersede a queued contact failure"
+        );
+
+        rt.set_last_contact_for_test(1);
+        on_contact_failed_with(&w, "load poll", stall);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.transport_failure_pending());
+        let liveness = rt.liveness_lock();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "load poll", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "queued failure on Unreachable worker",
+        );
+        let w_probe = Arc::clone(&w);
+        let probe_thread = thread::spawn(move || {
+            on_probe_passed(&w_probe);
+        });
+        wait_until(
+            &|| !rt.transport_failure_pending(),
+            "passing probe note_contact before lock release",
+        );
+        drop(liveness);
+        fail_thread.join().unwrap();
+        probe_thread.join().unwrap();
+        assert_eq!(w.stall_reason(), None);
+        assert!(!rt.transport_failure_pending());
+
+        on_probe_passed(&w);
+        on_contact_failed_with(&w, "load poll", stall);
+        assert!(
+            rt.transport_failure_pending(),
+            "a newer failure after a passing probe must still arm transport_failed"
+        );
+        rt.set_last_contact_for_test(1);
+        sweep_with(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "idle sweep after a non-superseded failure must still mark Unreachable"
+        );
+        on_probe_passed(&w);
+        assert_eq!(w.stall_reason(), None);
+
+        let rounds = 2_000;
+        let phase = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let (wf, pf, df) = (Arc::clone(&w), Arc::clone(&phase), Arc::clone(&done));
+        let failer = thread::spawn(move || {
+            for r in 1..=rounds {
+                while pf.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..(r % 16) {
+                    std::hint::spin_loop();
+                }
+                on_contact_failed_with(&wf, "load poll", stall);
+                df.fetch_add(1, Ordering::Release);
+            }
+        });
+        let (wp, pp, dp) = (Arc::clone(&w), Arc::clone(&phase), Arc::clone(&done));
+        let prober = thread::spawn(move || {
+            for r in 1..=rounds {
+                while pp.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..((rounds - r) % 16) {
+                    std::hint::spin_loop();
+                }
+                on_probe_passed(&wp);
+                dp.fetch_add(1, Ordering::Release);
+            }
+        });
+        let mut checked = 0usize;
+        for round in 1..=rounds {
+            on_probe_passed(&w);
+            rt.set_last_contact_for_test(1);
+            let round_start = now_ms();
+            done.store(0, Ordering::Release);
+            phase.store(round, Ordering::Release);
+            while done.load(Ordering::Acquire) != 2 {
+                std::hint::spin_loop();
+            }
+            if Duration::from_millis(now_ms().saturating_sub(round_start)) < stall {
+                checked += 1;
+                assert_eq!(
+                    w.stall_reason(),
+                    None,
+                    "round {round}: concurrent contact failure must not strand Unreachable past passing probe"
+                );
+            }
+        }
+        assert!(
+            checked >= rounds / 2,
+            "too few rounds completed within the {stall:?} window ({checked}/{rounds})"
+        );
+        failer.join().unwrap();
+        prober.join().unwrap();
     }
 
     fn tracked_pile(w: &Arc<dyn Worker>, n: usize) {

@@ -678,7 +678,7 @@ pub struct WorkerRuntime {
     last_sibling_contact_ms: AtomicU64,
     last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
-    transport_failed: AtomicBool,
+    contact_state: AtomicU64,
     unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
     engine_stalled: AtomicBool,
@@ -710,6 +710,11 @@ pub(crate) const COLD_PREFILL_TOKENS_PER_SEC: u64 = 10_000;
 const PREFILL_WINDOW_MS: u64 = 1_000;
 
 const PREFILL_AVERAGE_SPAN_MS: u64 = 30_000;
+
+const TRANSPORT_FAILED_BIT: u64 = 1;
+const FAILURE_QUEUED_BIT: u64 = 1 << 1;
+const CONTACT_EPOCH_STEP: u64 = 1 << 2;
+const CONTACT_EPOCH_MASK: u64 = !(TRANSPORT_FAILED_BIT | FAILURE_QUEUED_BIT);
 
 /// Only streaming prompts are timed; a non-streaming prompt counts in the backlog but opens no busy
 /// interval and makes no sample.
@@ -1033,7 +1038,7 @@ impl WorkerRuntime {
             last_sibling_contact_ms: AtomicU64::new(0),
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
-            transport_failed: AtomicBool::new(false),
+            contact_state: AtomicU64::new(0),
             unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
             engine_stalled: AtomicBool::new(false),
@@ -1092,21 +1097,47 @@ impl WorkerRuntime {
 
     pub fn note_transport_failure(&self) {
         let _g = self.unreachable_since_ms.lock();
-        self.transport_failed.store(true, Ordering::Release);
+        self.contact_state
+            .fetch_or(TRANSPORT_FAILED_BIT, Ordering::Release);
     }
 
-    pub(crate) fn note_contact_failure(&self, stall: Duration) -> Option<Option<StallReason>> {
+    pub(crate) fn queue_contact_failure(&self) -> u64 {
+        self.contact_state
+            .fetch_or(FAILURE_QUEUED_BIT, Ordering::AcqRel)
+            & CONTACT_EPOCH_MASK
+    }
+
+    pub(crate) fn note_contact_failure(
+        &self,
+        stall: Duration,
+        observed_epoch: u64,
+    ) -> Option<Option<StallReason>> {
         let mut since = self.unreachable_since_ms.lock();
-        self.transport_failed.store(true, Ordering::Release);
+        if self
+            .contact_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                ((cur & CONTACT_EPOCH_MASK) == observed_epoch)
+                    .then_some(observed_epoch | TRANSPORT_FAILED_BIT)
+            })
+            .is_err()
+        {
+            return None;
+        }
         let prev = self.stall_reason();
         if prev == Some(StallReason::Unreachable) {
             *since = super::health::liveness::now_ms();
             return None;
         }
-        (self.contact_age() >= stall).then(|| {
-            self.set_stall_locked(&mut since, Some(StallReason::Unreachable));
-            prev
-        })
+        if self.contact_age() < stall {
+            return None;
+        }
+        self.set_stall_locked(&mut since, Some(StallReason::Unreachable));
+        fence(Ordering::SeqCst);
+        if self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK != observed_epoch {
+            self.set_stall_locked(&mut since, prev);
+            return None;
+        }
+        Some(prev)
     }
 
     pub(crate) fn try_release_unreachable_trial(&self, trial: Duration) -> bool {
@@ -1117,12 +1148,13 @@ impl WorkerRuntime {
         {
             return false;
         }
-        self.transport_failed.store(false, Ordering::Release);
+        self.contact_state
+            .fetch_and(!TRANSPORT_FAILED_BIT, Ordering::Release);
         self.set_stall_locked(&mut since, None)
     }
 
     pub fn transport_failure_pending(&self) -> bool {
-        self.transport_failed.load(Ordering::Relaxed)
+        self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0
     }
 
     pub fn stall_reason(&self) -> Option<StallReason> {
@@ -1338,10 +1370,18 @@ impl WorkerRuntime {
         self.liveness_lock.lock()
     }
 
+    fn advance_contact_epoch(&self) {
+        self.contact_state
+            .update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                (cur & CONTACT_EPOCH_MASK).wrapping_add(CONTACT_EPOCH_STEP)
+            });
+        fence(Ordering::SeqCst);
+    }
+
     pub fn note_contact(&self) {
         self.last_contact_ms
             .store(super::health::liveness::now_ms(), Ordering::Relaxed);
-        self.transport_failed.store(false, Ordering::Relaxed);
+        self.advance_contact_epoch();
         self.contact_wake.notify_one();
     }
 
@@ -1354,14 +1394,22 @@ impl WorkerRuntime {
         // A token within the stamped millisecond returns after one load; otherwise per-token stores
         // and the notifier would bounce cache lines between cores.
         if self.last_token_ms.load(Ordering::Relaxed) == now
-            && !self.transport_failed.load(Ordering::Relaxed)
+            && self.last_contact_ms.load(Ordering::Relaxed) == now
+            && self.contact_state.load(Ordering::Relaxed) & !CONTACT_EPOCH_MASK == 0
         {
             return;
         }
         self.last_token_ms.store(now, Ordering::Relaxed);
         self.last_contact_ms.store(now, Ordering::Relaxed);
-        self.transport_failed.store(false, Ordering::Relaxed);
+        self.advance_contact_epoch();
         self.contact_wake.notify_one();
+    }
+
+    /// Record decoded token progress without touching primary-transport contact state.
+    pub fn note_engine_progress_at(&self, now: u64) {
+        if self.last_token_ms.load(Ordering::Relaxed) != now {
+            self.last_token_ms.store(now, Ordering::Relaxed);
+        }
     }
 
     /// `notify_one` semantics: a contact before anyone waits is not lost.
@@ -2011,6 +2059,19 @@ mod tests {
 
         pub(crate) fn lock_stall_for_test(&self) -> MutexGuard<'_, u64> {
             self.unreachable_since_ms.lock()
+        }
+
+        pub(crate) fn set_progress_stamps_for_test(&self, ms: u64) {
+            self.last_token_ms.store(ms, Ordering::Relaxed);
+            self.busy_since_ms.store(ms, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_last_contact_for_test(&self, ms: u64) {
+            self.last_contact_ms.store(ms, Ordering::Relaxed);
+        }
+
+        pub(crate) fn failure_queued_for_test(&self) -> bool {
+            self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_BIT != 0
         }
     }
 
