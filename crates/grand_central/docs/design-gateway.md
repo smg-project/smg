@@ -744,15 +744,18 @@ A start refuses a document whose bindings differ on an overload word, and one wh
 A push holds neither refusal: such a document goes in force.
 Where its bindings differ on the shed word the routes steer, and one warning line a push names the first binding that differs.
 The engine still sheds by each binding's own word, so no request is refused against its binding: a binding that sheds loses the routes' re-check of the chosen worker alone.
-The shed word reaches no request today.
-Under a controller the gateway polls no load and builds a followed worker with no overload threshold, so it judges none overloaded, and the block's `enabled` has no reader there.
+Under a controller the gateway polls no load and builds a followed worker with no overload threshold.
+Instead it copies the controller's published overload bit onto each followed worker object while the controller session stands, gated for default-judged workers by the pushed document's `overload.enabled` switch (a worker whose registration states its own thresholds keeps its published verdict while `enabled` is false).
+When the session ends, the gateway lowers those copied flags so an outage never leaves stale vetoes stuck.
+It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
+Routes under a controller skip the post-selection dispatch re-check against the raw copied bit because `Decide` and `WatchWorkers` ride separate streams and a binding's load limits can admit a worker whose published default bit is set; selection enforces each binding's overload verdict on both the controller and local fallback.
 
 The controller publishes its own overload verdict for each worker in the worker's health bits, which snapshots and status events carry.
 A missing bit gives no veto.
 The controller publishes a veto at once and lifts it after two consecutive clear readings of that worker in one term and policy generation.
 A poll counts only if at least one polled rank remains after the monitor merges newer pushes.
 On relabel, policy change or takeover the leader withdraws a veto if it cannot dial the worker or no threshold remains.
-A gateway stores the published bit in its worker table and does not act on it yet.
+A gateway stores the published bit in its worker table and propagates it onto each followed worker object while its session stands so local fallback honors steering and shedding.
 
 A pushed document is not made from the gateway's own settings, and it is checked over the start's table.
 If the gateway refuses a push, its engine keeps the document it ran.

@@ -3835,7 +3835,7 @@ pub struct AdmissionLoadLimitUse<'a> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{between, load_panics::on_worker_load};
+pub(crate) use tests::{between, clear_set_step, load_panics::on_worker_load, on_set_step};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/framework/admission/tests.rs"]

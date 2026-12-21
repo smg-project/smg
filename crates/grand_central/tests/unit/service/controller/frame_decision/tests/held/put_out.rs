@@ -587,7 +587,13 @@ fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
     runner.join().expect("runner thread exits cleanly");
 }
 
-fn ranked_single_facts(name: &str, dp_size: u16, dp_rank: u16) -> WorkerFacts {
+pub(super) fn ranked_facts(
+    name: &str,
+    role: Role,
+    model: &str,
+    dp_size: u16,
+    dp_rank: u16,
+) -> WorkerFacts {
     let engine = format!("http://{name}:8000");
     let key = if dp_rank == 0 {
         engine.clone()
@@ -598,9 +604,9 @@ fn ranked_single_facts(name: &str, dp_size: u16, dp_rank: u16) -> WorkerFacts {
         key,
         engine,
         incarnation: 1,
-        role: Role::Single,
+        role,
         wire_modes: WireModes::HTTP,
-        models: vec![BOOKED.to_owned()],
+        models: vec![model.to_owned()],
         dp_size,
         dp_rank,
         max_running: Some(4),
@@ -612,8 +618,16 @@ fn ranked_bed(document: AppliedSpec) -> Bed {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     store.apply(document).expect("above the unbound start");
-    written_ready(&store, &objects, ranked_single_facts("h0", 2, 1));
-    written_ready(&store, &objects, ranked_single_facts("h1", 3, 2));
+    written_ready(
+        &store,
+        &objects,
+        ranked_facts("h0", Role::Single, BOOKED, 2, 1),
+    );
+    written_ready(
+        &store,
+        &objects,
+        ranked_facts("h1", Role::Single, BOOKED, 3, 2),
+    );
     MemoryStore::set_term(&store, 1);
     (store, objects)
 }
