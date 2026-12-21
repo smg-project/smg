@@ -4,8 +4,6 @@
 #[cfg(feature = "in-process")]
 use std::{collections::BTreeMap, mem::discriminant, sync::Arc};
 
-#[cfg(doc)]
-use super::BesideAPair;
 use super::{
     profile_index, slot, ByModel, Engine, Entry, Marks, Plan, Profile, PAIR_SIDES, PHASES,
 };
@@ -201,12 +199,13 @@ impl RequestMatch {
         self.header.as_ref().is_none_or(|h| h.carried_in(headers))
     }
 
-    const fn needs(&self) -> Needs {
+    const fn needs(&self, phase: Phase) -> Needs {
         let mut needs = Needs::NONE;
         let estimated = self.uncached.is_some();
         needs.prompt_size = self.prompt_size.is_some() || estimated;
         needs.token_hashes = estimated;
         needs.text_hashes = estimated;
+        needs.events = estimated && phase.takes_estimate();
         needs.headers = self.header.is_some();
         needs
     }
@@ -400,7 +399,7 @@ impl Engine {
                     continue;
                 };
                 let (own, marks) = self.place_reads(entry, index, phase);
-                needs = needs.or(own).or(asks.needs());
+                needs = needs.or(own).or(asks.needs(phase));
                 keyed |= binding.plan == Plan::Single
                     && (binding.sessions.is_some() || (own.ring && marks.owns()));
             }
@@ -426,7 +425,7 @@ impl Engine {
                         reads_one = true;
                     }
                     let needs = &mut self.phase_needs[slot(side)];
-                    *needs = needs.or(own).or(asks.needs());
+                    *needs = needs.or(own).or(asks.needs(side));
                 }
             }
         }
@@ -770,7 +769,7 @@ impl Engine {
                 };
                 let own = (needs, marks);
                 let (needs, marks) = self.with_canary_reads(entry.canary.as_ref(), phase, own);
-                let asked = asks.map_or(Needs::NONE, RequestMatch::needs);
+                let asked = asks.map_or(Needs::NONE, |asks| asks.needs(phase));
                 reads = (reads.0.or(needs).or(asked), Marks(reads.1 .0 | marks.0));
                 named |= entry.override_allowed;
             }
@@ -1011,12 +1010,12 @@ impl Engine {
         by_model.is_some_and(|table| table.asks(at as usize).is_some())
     }
 
-    pub(super) fn asked_needs_at(&self, at: u32) -> Needs {
+    pub(super) fn asked_needs_at(&self, at: u32, phase: Phase) -> Needs {
         let asks = self
             .by_model
             .as_deref()
             .and_then(|table| table.asks(at as usize));
-        asks.map_or(Needs::NONE, RequestMatch::needs)
+        asks.map_or(Needs::NONE, |asks| asks.needs(phase))
     }
 
     #[cfg(feature = "in-process")]

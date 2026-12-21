@@ -446,8 +446,8 @@ macro_rules! wire_field {
 
 macro_rules! engine_response_basics {
     () => {
-        /// How this response's payloads relate to the earlier ones of its stream: `Delta` for vLLM,
-        /// `Cumulative` for every other backend.
+        /// How this response's payloads relate to the earlier ones of its stream: `Delta` in vLLM's
+        /// form, which every ZMQ engine's answer takes too, and `Cumulative` in the others.
         pub fn chunk_semantics(&self) -> ChunkSemantics {
             match self {
                 Self::Vllm(_) => ChunkSemantics::Delta,
@@ -1549,8 +1549,9 @@ impl ProtoStream {
         *over = Self::Reported(layer);
     }
 
-    /// Tells the worker's 200 with `counted`'s (whole prompt, output, cached) in place of the
-    /// frames' counts, then drops the stream un-marked, which aborts the engine's tail.
+    /// Reports the worker's 200 with `counted`'s (whole prompt, output, cached) in place of the
+    /// frames' counts, but for a pair's cached count, which stays its prefill's; then drops the
+    /// stream un-marked, which aborts the engine's tail.
     #[inline]
     pub(crate) fn abort_past_stop(mut self, counted: impl Fn() -> (u32, u32, u32)) {
         let plain = self.has_only_watch_and_tracking()

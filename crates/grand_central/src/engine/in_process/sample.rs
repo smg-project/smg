@@ -42,6 +42,19 @@ fn found_by<'m>(maker: &'m impl RequestMaker, own_id: &'m [u8]) -> &'m [u8] {
     }
 }
 
+/// Sampling runs behind an already-committed decision: isolate host callback panics and count
+/// them as held decision faults.
+#[cold]
+#[inline(never)]
+fn sampled(own: Loaded<'_, '_>, record: impl FnOnce()) {
+    super::pair::keeping_turns(own.document.spec.engine(), || {
+        let _ = own.caught(|| {
+            record();
+            Ok(())
+        });
+    });
+}
+
 #[inline(always)]
 pub(super) fn whole(
     own: Loaded<'_, '_>,
@@ -52,7 +65,9 @@ pub(super) fn whole(
     beside: Option<Beside>,
 ) {
     if own.document.samples {
-        made_and_counted(own, maker, request, at, written, beside);
+        sampled(own, || {
+            made_and_counted(own, maker, request, at, written, beside);
+        });
     }
 }
 
@@ -82,7 +97,9 @@ pub(super) fn noted(
     binding_at: Option<usize>,
 ) {
     if own.document.samples {
-        asked_and_counted(own, maker, at, written, binding_at);
+        sampled(own, || {
+            asked_and_counted(own, maker, at, written, binding_at);
+        });
     }
 }
 
@@ -126,6 +143,19 @@ fn counted(
 #[cold]
 #[inline(never)]
 pub(super) fn place(
+    own: Loaded<'_, '_>,
+    maker: &impl RequestMaker,
+    pick: AlonePick,
+    members: &PoolMembers,
+    clock: impl FnOnce() -> Instant,
+    binding_at: Option<usize>,
+) {
+    sampled(own, || {
+        place_inner(own, maker, pick, members, clock, binding_at);
+    });
+}
+
+fn place_inner(
     own: Loaded<'_, '_>,
     maker: &impl RequestMaker,
     pick: AlonePick,

@@ -288,3 +288,121 @@ fn a_filters_factory_runs_once_an_entry_and_never_under_a_held_name() {
         assert_eq!(called.load(Ordering::Relaxed), expected);
     }
 }
+
+#[test]
+fn stage_params_refuses_a_list_for_a_nested_struct_and_keeps_tuples_and_variants() {
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Inner {
+        limit: u32,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Pair(u32, u32);
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(transparent)]
+    struct TransparentInner(Inner);
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct NewtypeInner(Inner);
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    enum Choice {
+        Empty,
+        Pair(u32, u32),
+        Wrapped(Inner),
+        Items(Inner, u32),
+        Named { inner: Inner },
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Shaped {
+        nested: Inner,
+        pair: (u32, u32),
+        tuple_struct: Pair,
+        transparent: TransparentInner,
+        newtype: NewtypeInner,
+        optional: Option<Inner>,
+        tags: Vec<String>,
+        choice: Choice,
+    }
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .filter_with("odd-ids", |build| {
+            let _: Shaped = build.params()?;
+            Ok(Box::new(OddIds))
+        })
+        .expect("a free name");
+
+    for choice in [
+        "empty",
+        "{ pair: [3, 4] }",
+        "{ wrapped: { limit: 5 } }",
+        "{ items: [{ limit: 5 }, 6] }",
+        "{ named: { inner: { limit: 5 } } }",
+    ] {
+        let doc = format!(
+            "[{{ odd-ids: {{ nested: {{ limit: 7 }}, pair: [1, 2], tuple_struct: [8, 9], \
+             transparent: {{ limit: 1 }}, newtype: {{ limit: 3 }}, optional: {{ limit: 2 }}, \
+             tags: [a, b], choice: {choice} }} }}]"
+        );
+        filter_document(&doc)
+            .validate_in(&catalog, &[])
+            .unwrap_or_else(|err| panic!("{choice}: {err}"));
+    }
+
+    for (label, params, expected) in [
+        (
+            "nested struct",
+            "nested: [7], pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: empty",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "transparent struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: [1], newtype: { limit: 3 }, optional: null, tags: [], choice: empty",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "newtype struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: [3], optional: null, tags: [], choice: empty",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "optional struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: [2], tags: [], choice: empty",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "newtype variant struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: { wrapped: [5] }",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "tuple variant struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: { items: [[5], 6] }",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "struct variant struct",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: { named: { inner: [5] } }",
+            "invalid type: sequence, expected struct Inner",
+        ),
+        (
+            "struct variant itself",
+            "nested: { limit: 7 }, pair: [1, 2], tuple_struct: [8, 9], transparent: { limit: 1 }, newtype: { limit: 3 }, optional: null, tags: [], choice: { named: [{ limit: 5 }] }",
+            "invalid type: sequence, expected struct variant",
+        ),
+    ] {
+        let err = filter_document(&format!("[{{ odd-ids: {{ {params} }} }}]"))
+            .validate_in(&catalog, &[])
+            .expect_err(label);
+        assert!(
+            matches!(err, SpecError::BadStage { ref reason, .. } if reason.contains(expected)),
+            "{label}: {err}"
+        );
+    }
+}

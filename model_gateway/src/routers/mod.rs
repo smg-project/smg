@@ -227,7 +227,7 @@ pub trait RouterTrait: Send + Sync + Debug {
         )
     }
 
-    /// Route a rerank request (`POST /v1/rerank`), which only regular HTTP workers serve.
+    /// Route a rerank request (`POST /v1/rerank`), which only HTTP workers serve.
     async fn route_rerank(
         &self,
         _headers: Option<&HeaderMap>,

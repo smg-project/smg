@@ -15,8 +15,8 @@ use serde::{
 };
 
 use super::{
-    keyed_once, PolicySpec, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
-    SIGNAL_NAME_PATTERN, TYPED_PICKERS,
+    is_default, keyed_once, PolicySpec, RefusalSpec, COST_PARAMETER_LIMIT, FILTERS, PICKERS,
+    RELATIVE_MARGIN_LIMIT, SCORERS, SIGNAL_NAME_PATTERN, TYPED_PICKERS,
 };
 use crate::stages::{
     cost_terms::{CostTerm, SIGNAL_FAMILY},
@@ -563,14 +563,13 @@ pub struct LeastCostParams {
 }
 
 /// How to cost a row that lacks a value a term reads.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(
     rename_all = "kebab-case",
     deny_unknown_fields,
-    from = "UnreportedEntry",
     into = "UnreportedEntry"
 )]
-#[schemars(!from, !into)]
+#[schemars(!into)]
 #[non_exhaustive]
 pub enum Unreported {
     /// Start at the least cost among the reported rows handed to the scorer,
@@ -583,8 +582,8 @@ pub enum Unreported {
     MissingAsZero,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "kebab-case")]
 enum UnreportedEntry {
     MissingAsZero,
     #[serde(untagged)]
@@ -594,20 +593,75 @@ enum UnreportedEntry {
     },
 }
 
+struct OverLeastKey;
+
+impl<'de> Deserialize<'de> for OverLeastKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Key;
+
+        impl Visitor<'_> for Key {
+            type Value = OverLeastKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`over-least`")
+            }
+
+            fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+                match key {
+                    "over-least" => Ok(OverLeastKey),
+                    "missing-as-zero" => Err(E::custom(
+                        "write `missing-as-zero` as a bare string with no colon, or `{ over-least: { request_cost } }`",
+                    )),
+                    other => Err(E::unknown_field(other, &["over-least"])),
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(Key)
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestCost {
     request_cost: f64,
 }
 
-impl From<UnreportedEntry> for Unreported {
-    fn from(entry: UnreportedEntry) -> Self {
-        match entry {
-            UnreportedEntry::MissingAsZero => Self::MissingAsZero,
-            UnreportedEntry::OverLeast { over_least } => Self::OverLeast {
-                request_cost: over_least.request_cost,
-            },
+impl<'de> Deserialize<'de> for Unreported {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UnreportedVisitor;
+
+        impl<'de> Visitor<'de> for UnreportedVisitor {
+            type Value = Unreported;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`missing-as-zero` or `{ over-least: { request_cost } }`")
+            }
+
+            fn visit_str<E: de::Error>(self, word: &str) -> Result<Self::Value, E> {
+                if word == "missing-as-zero" {
+                    Ok(Unreported::MissingAsZero)
+                } else {
+                    Err(E::invalid_value(de::Unexpected::Str(word), &self))
+                }
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut over_least = None;
+                while map.next_key::<OverLeastKey>()?.is_some() {
+                    if over_least.is_some() {
+                        return Err(de::Error::duplicate_field("over-least"));
+                    }
+                    over_least = Some(map.next_value::<RequestCost>()?);
+                }
+                let Some(RequestCost { request_cost }) = over_least else {
+                    return Err(de::Error::missing_field("over-least"));
+                };
+                Ok(Unreported::OverLeast { request_cost })
+            }
         }
+
+        deserializer.deserialize_any(UnreportedVisitor)
     }
 }
 
@@ -860,6 +914,13 @@ impl FilterStage {
             Self::HasRoom(_) => None,
         }
     }
+
+    pub(crate) fn overload_refusal(&self) -> Option<&RefusalSpec> {
+        match self {
+            Self::HasCapacity(p) => Some(&p.refusal),
+            Self::HasRoom(_) => None,
+        }
+    }
 }
 
 /// The name of the filter that keeps a worker under its role limits.
@@ -872,7 +933,7 @@ const HAS_CAPACITY: &str = "has-capacity";
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct HasCapacityParams {
-    /// Return HTTP 503 when the load limits of their role close every
+    /// Refuse with `refusal.status` (default 503) when role load limits close every
     /// worker the profile may take. Left out, the binding's other profiles
     /// and its overload block decide. False, the profile's own scorers and
     /// picker choose among them, and no other profile of the binding may
@@ -884,6 +945,9 @@ pub struct HasCapacityParams {
     )]
     #[schemars(with = "bool")]
     pub refuse_when_all_overloaded: Option<bool>,
+    /// Status (503 by default) and headers added to an overload refusal.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub refusal: RefusalSpec,
 }
 
 /// `has-room` by a rule: a worker has room where what it holds is at most
@@ -1271,33 +1335,6 @@ impl<'de> Deserialize<'de> for Written {
     }
 }
 
-/// The parts of a rule written as a list, in their order: `used`,
-/// `capacity_per_worker`, `headroom`.
-const LISTED_PARTS: usize = 3;
-
-/// A list read up to its first `left` entries. What stands behind them is
-/// left to the reader that hands the list over: it refuses a longer list
-/// in its own words.
-struct Listed<A> {
-    list: A,
-    left: usize,
-}
-
-impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Listed<A> {
-    type Error = A::Error;
-
-    fn next_element_seed<T: de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, A::Error> {
-        let Some(left) = self.left.checked_sub(1) else {
-            return Ok(None);
-        };
-        self.left = left;
-        self.list.next_element_seed(seed)
-    }
-}
-
 /// What a document wrote under `has-room`: the rule. A null there is the
 /// slip of a bare name written with a colon, and it is refused here with
 /// both forms named, ahead of the rule's own read: a reader that takes a
@@ -1328,17 +1365,6 @@ impl<'de> Deserialize<'de> for RoomRule {
 
             fn visit_map<A: MapAccess<'de>>(self, rule: A) -> Result<RoomRule, A::Error> {
                 HasRoomParams::deserialize(de::value::MapAccessDeserializer::new(rule))
-                    .map(RoomRule)
-            }
-
-            // A list never writes the record's last field, the word that left the rule, so no entry
-            // follows the parts.
-            fn visit_seq<A: SeqAccess<'de>>(self, rule: A) -> Result<RoomRule, A::Error> {
-                let parts = Listed {
-                    list: rule,
-                    left: LISTED_PARTS,
-                };
-                HasRoomParams::deserialize(de::value::SeqAccessDeserializer::new(parts))
                     .map(RoomRule)
             }
         }

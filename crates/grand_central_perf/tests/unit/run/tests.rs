@@ -1,6 +1,8 @@
 use std::{
     fs::{OpenOptions, Permissions},
-    os::unix::fs::PermissionsExt,
+    hint::black_box,
+    os::unix::fs::{symlink, PermissionsExt},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use super::*;
@@ -126,6 +128,294 @@ fn a_plain_run_gives_its_words_and_its_memory() {
         ran.memory
     );
     assert!(ran.seconds >= 0.2);
+}
+
+/// More than a shell holds, and less than the tests below hold ahead of one.
+const OVER_A_SHELL_KB: u64 = 12 * 1024;
+
+/// The starter's other threads keep its memory map locked. A child waits for that map between
+/// its start and its change of image, so a read taken at once finds the starter's memory in it.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_plain_run_reads_none_of_its_starters_memory() {
+    let scratch = tempfile::tempdir().unwrap();
+    let held = black_box(vec![1u8; 64 << 20]);
+    let line = shell("echo cell=shell");
+    let done = AtomicBool::new(false);
+    let runs: Vec<_> = thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    drop(black_box(vec![0u8; 64 << 20]));
+                }
+            });
+        }
+        let runs = (0..40).map(|_| plain(Path::new("/bin/sh"), &line, None, scratch.path()));
+        let runs = runs.collect();
+        done.store(true, Ordering::Relaxed);
+        runs
+    });
+    let largest = runs.into_iter().map(|ran| ran.unwrap().memory.hwm_kb).max();
+    assert!(
+        largest < Some(OVER_A_SHELL_KB),
+        "{largest:?} kB read of a shell, by a starter that holds {} MB",
+        held.len() >> 20
+    );
+}
+
+/// A plain run, by a thread named `starter`, of a stand-in for a child that is not yet its
+/// program: under `name` it holds 16 MB for a fifth of a second, then becomes a shell.
+fn reads_no_memory_of_a_held_image(name: &str, cores: Option<&str>) {
+    let scratch = tempfile::tempdir().unwrap();
+    let draft = scratch.path().join("draft");
+    let text = "#!/bin/sh\nheld=$(printf %016777216d 0)\nsleep 0.2\nexec /bin/sh -c 'sleep 0.2; echo cell=shell'\n";
+    fs::write(&draft, text).unwrap();
+    fs::set_permissions(&draft, Permissions::from_mode(0o755)).unwrap();
+    // A child copies it, so no fork of another test holds it open to write ("Text file busy").
+    let held = scratch.path().join(name);
+    let copied = Command::new("cp").arg(&draft).arg(&held).status().unwrap();
+    assert!(copied.success());
+    let starter = thread::Builder::new().name("starter".to_string());
+    let run = || plain(&held, &[], cores, &scratch.path().join("run"));
+    let ran = thread::scope(|scope| starter.spawn_scoped(scope, run).unwrap().join().unwrap());
+    let memory = ran.unwrap().memory;
+    assert!(
+        memory.samples > 0 && memory.hwm_kb < OVER_A_SHELL_KB,
+        "{memory:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_plain_run_reads_no_memory_of_a_child_that_bears_its_starters_name() {
+    reads_no_memory_of_a_held_image("starter", None);
+}
+
+fn first_allowed_cpu() -> String {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    allowed
+        .unwrap()
+        .trim()
+        .split([',', '-'])
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+fn has_taskset() -> bool {
+    match Command::new("taskset")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => panic!("checking for taskset: {error}"),
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_pinned_run_reads_no_memory_of_a_child_that_bears_the_pinning_tools_name() {
+    if !has_taskset() {
+        return;
+    }
+    reads_no_memory_of_a_held_image("taskset", Some(&first_allowed_cpu()));
+}
+
+#[test]
+fn starter_identity_fails_with_context_when_status_or_exe_is_unreadable() {
+    let scratch = tempfile::tempdir().unwrap();
+    let missing = scratch.path().join("missing");
+    let missing_text = missing.display().to_string();
+    let status = scratch.path().join("status");
+    fs::write(&status, STATUS).unwrap();
+    let status_text = status.display().to_string();
+    let exe = scratch.path().join("exe");
+    symlink(&status, &exe).unwrap();
+    let exe_text = exe.display().to_string();
+
+    let error = format!("{:#}", starter_id(&missing_text, &exe_text).unwrap_err());
+    assert!(error.contains(&missing_text), "{error}");
+
+    let error = format!("{:#}", starter_id(&status_text, &missing_text).unwrap_err());
+    assert!(error.contains(&missing_text), "{error}");
+
+    assert_eq!(
+        starter_id(&status_text, &exe_text).unwrap(),
+        ("in_process".to_string(), status)
+    );
+}
+
+#[test]
+fn exe_matches_retains_unexpected_errors_and_ignores_exit_races() {
+    let scratch = tempfile::tempdir().unwrap();
+    let target = scratch.path().join("target");
+    fs::write(&target, b"").unwrap();
+    let link = scratch.path().join("exe");
+    symlink(&target, &link).unwrap();
+
+    let mut error = None;
+    assert!(exe_matches(&link, &target, &mut error));
+    assert!(error.is_none());
+
+    let missing = scratch.path().join("gone");
+    assert!(!exe_matches(&missing, &target, &mut error));
+    assert!(error.is_none());
+
+    assert!(!exe_matches(&target, &target, &mut error));
+    assert_eq!(
+        error.as_ref().map(io::Error::kind),
+        Some(ErrorKind::InvalidInput)
+    );
+    assert!(!exe_matches(&missing, &target, &mut error));
+    assert_eq!(
+        error.as_ref().map(io::Error::kind),
+        Some(ErrorKind::InvalidInput)
+    );
+
+    let denied_dir = scratch.path().join("denied");
+    fs::create_dir(&denied_dir).unwrap();
+    let denied_link = denied_dir.join("exe");
+    symlink(&target, &denied_link).unwrap();
+    fs::set_permissions(&denied_dir, Permissions::from_mode(0o000)).unwrap();
+    let denied = matches!(
+        fs::read_link(&denied_link),
+        Err(ref e) if e.kind() == ErrorKind::PermissionDenied
+    );
+    let mut perm_error = None;
+    let matched = exe_matches(&denied_link, &target, &mut perm_error);
+    fs::set_permissions(&denied_dir, Permissions::from_mode(0o700)).unwrap();
+    if denied {
+        assert!(!matched);
+        assert_eq!(
+            perm_error.as_ref().map(io::Error::kind),
+            Some(ErrorKind::PermissionDenied)
+        );
+    }
+}
+
+#[test]
+fn sampling_skips_the_first_read_that_shows_the_program() {
+    let with_hwm = |name: &str, kb: &str| {
+        STATUS
+            .replace("in_process", name)
+            .replace("9200", kb)
+            .replace("9100", kb)
+            .replace("5300", kb)
+    };
+    let starter_64mb = with_hwm("grand-central-p", "65536");
+    let program_64mb = with_hwm("in_process", "65536");
+    let program_2mb = with_hwm("in_process", "2048");
+    let ahead = [Some("grand-central-p"), Some("taskset")];
+
+    let mut memory = Memory::default();
+    let mut ready = false;
+    assert!(!memory.sample(&mut ready, &starter_64mb, &ahead));
+    assert!(!ready && memory.samples == 0);
+    // First read carrying the new name can pair the old mm with the new name: skip and reread.
+    assert!(memory.sample(&mut ready, &program_64mb, &ahead));
+    assert!(ready && memory.samples == 0);
+    assert!(!memory.sample(&mut ready, &program_2mb, &ahead));
+    assert_eq!((memory.samples, memory.hwm_kb), (1, 2048));
+
+    // Matching `/proc/<pid>/exe` opens the gate for a colliding name, still skipping that read.
+    let mut memory = Memory::default();
+    let mut ready = false;
+    assert!(memory.sample(&mut ready, &starter_64mb, &[]));
+    assert!(ready && memory.samples == 0);
+    let colliding_2mb = with_hwm("grand-central-p", "2048");
+    assert!(!memory.sample(&mut ready, &colliding_2mb, &ahead));
+    assert_eq!((memory.samples, memory.hwm_kb), (1, 2048));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "reads memory from /proc, which only Linux has"
+)]
+fn a_plain_run_reads_a_program_whose_name_collides_with_the_starters() {
+    let scratch = tempfile::tempdir().unwrap();
+    // Both names truncate at 15 bytes to `grand-central-p`.
+    let program = scratch.path().join("grand-central-probe");
+    let copied = Command::new("cp")
+        .arg("/bin/sh")
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let line = shell("sleep 0.2; echo cell=shell");
+    let run_colliding = |args: &[String], cores: Option<&str>, dir: &str| {
+        let starter = thread::Builder::new().name("grand-central-perf".to_string());
+        thread::scope(|scope| {
+            starter
+                .spawn_scoped(scope, || {
+                    let status = read_status(Path::new("/proc/thread-self/status")).unwrap();
+                    assert_eq!(name_of(&status), &"grand-central-probe"[..15]);
+                    plain(&program, args, cores, &scratch.path().join(dir))
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    };
+
+    let ran = run_colliding(&line, None, "unpinned").unwrap();
+    assert!(
+        ran.memory.samples > 0 && ran.memory.rss_kb > 0,
+        "{:?}",
+        ran.memory
+    );
+
+    if has_taskset() {
+        let cpu = first_allowed_cpu();
+        let ran = run_colliding(&line, Some(&cpu), "pinned").unwrap();
+        assert!(
+            ran.memory.samples > 0 && ran.memory.rss_kb > 0,
+            "{:?}",
+            ran.memory
+        );
+    }
+
+    fs::set_permissions(&program, Permissions::from_mode(0o111)).unwrap();
+    // exec hides an unreadable exe after switching memory (and not at suid_dumpable=1), so a read
+    // can still match it and sample; only an unread `Ok` hides the lookup error.
+    match run_colliding(&line, None, "exec-only") {
+        Ok(ran) => assert!(ran.memory.samples > 0, "{:?}", ran.memory),
+        Err(error) => {
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("/proc/")
+                    && error.contains("/exe")
+                    && error.contains("Permission denied"),
+                "{error}"
+            );
+        }
+    }
+
+    let later = shell("sleep 0.2; exec /bin/sh -c 'sleep 0.2; echo cell=shell'");
+    let ran = run_colliding(&later, None, "exec-only-later").unwrap();
+    assert!(ran.memory.samples > 0, "{:?}", ran.memory);
+
+    let broken = shell("sleep 0.2; printf '%s%s\\n' bo om >&2; exit 3");
+    let error = format!(
+        "{:#}",
+        run_colliding(&broken, None, "exec-only-broken").unwrap_err()
+    );
+    assert!(error.ends_with("exit status: 3: boom"), "{error}");
 }
 
 #[test]

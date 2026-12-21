@@ -175,21 +175,6 @@ fn a_rule_that_names_no_output_limit_keeps_its_rows_under_any_limit() {
 }
 
 #[test]
-fn the_output_limit_reserves_room_under_the_views_report_age_limit() {
-    const LIMIT_MS: u64 = 27;
-    let mut spec = document(
-        r#"{"has-room":{"used":{"load.resident_tokens":1,"request.max_output_tokens":2},"capacity_per_worker":1000}}"#,
-    );
-    spec.view.max_report_age_ms = Some(LIMIT_MS);
-    let limited = spec.validate().expect("a valid policy");
-    let mut stale = row(2, 10);
-    stale.load_sampled_at_micros = NOW - LIMIT_MS * 1_000 - 1;
-    let rows = [row(0, 600), row(1, 601), stale];
-    assert_eq!(kept(&limited, 0, &with_limit(0, 199), &rows), [0, 1]);
-    assert_eq!(kept(&limited, 0, &with_limit(0, 200), &rows), [0]);
-}
-
-#[test]
 fn where_no_row_has_room_the_filter_steps_aside_and_every_row_stands() {
     let policy = policy(&format!(r#""healthy",{RESIDENT}"#));
     let mut rows = [row(0, 1_001), row(1, 2_000), row(2, 3_000)];
@@ -267,20 +252,13 @@ fn the_rule_needs_reports_where_a_term_reads_them_or_the_sends() {
 }
 
 #[test]
-fn a_report_past_the_views_limit_reads_as_no_report() {
-    const LIMIT_MS: u64 = 27;
-    const EDGE: u64 = NOW - LIMIT_MS * 1_000;
-    let sampled = |position, sample| {
-        let mut row = row(position, 10);
-        row.load_sampled_at_micros = sample;
-        row
-    };
-    let rows = [sampled(0, EDGE), sampled(1, EDGE - 1)];
-    let mut spec = document(RESIDENT);
-    spec.view.max_report_age_ms = Some(LIMIT_MS);
-    let limited = spec.validate().expect("a valid policy");
-    assert_eq!(kept(&limited, 0, &request(0), &rows), [0]);
-    assert_eq!(kept(&policy(RESIDENT), 0, &request(0), &rows), [0, 1]);
+fn a_report_is_read_at_any_age() {
+    let mut old = row(1, 10);
+    old.load_sampled_at_micros = 0;
+    let mut an_hour_on = request(0);
+    an_hour_on.now_micros = 3_600_000_000;
+    let rows = [row(0, 10), old];
+    assert_eq!(kept(&policy(RESIDENT), 0, &an_hour_on, &rows), [0, 1]);
 }
 
 #[test]
@@ -613,38 +591,27 @@ fn a_rule_that_leaves_a_part_out_is_refused_at_the_parse() {
 }
 
 #[test]
-fn a_rule_written_as_a_list_reads_as_its_map() {
-    let listed = document(r#"{"has-room":[{"load.running":1},10,0.25]}"#);
-    let mapped = document(
-        r#"{"has-room":{"used":{"load.running":1},"capacity_per_worker":10,"headroom":0.25}}"#,
-    );
-    assert_eq!(listed, mapped);
-    listed.validate().expect("the listed rule builds");
-}
-
-#[test]
-fn a_rule_written_as_a_list_takes_no_fourth_entry() {
-    for fourth in ["12", "null", r#""signal.slots""#] {
+fn a_rule_written_as_a_list_is_refused() {
+    let expected =
+        "invalid type: sequence, expected a rule with `used` and `capacity_per_worker`, or the bare name `has-room`";
+    for items in [
+        r#"[{"load.running":1},10,0.25]"#,
+        r#"[{"load.running":1},10,0.25,12]"#,
+    ] {
         let json = format!(
-            r#"{{"apiVersion":"{API_VERSION}","profiles":{{"p":{{"filter":[{{"has-room":[{{"load.running":1}},10,0.25,{fourth}]}}],"pick":"random"}}}}}}"#
+            r#"{{"apiVersion":"{API_VERSION}","profiles":{{"p":{{"filter":[{{"has-room":{items}}}],"pick":"random"}}}}}}"#
         );
         let refused = serde_json::from_str::<PolicySpec>(&json)
-            .expect_err("a list of four entries")
+            .expect_err("a rule written as a list")
             .to_string();
-        assert!(
-            refused.contains("trailing characters"),
-            "{fourth}: {refused}"
-        );
+        assert!(refused.contains(expected), "{items}: {refused}");
         let yaml = format!(
-            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter:\n      - has-room: [{{ load.running: 1 }}, 10, 0.25, {fourth}]\n    pick: random\n"
+            "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter:\n      - has-room: {items}\n    pick: random\n"
         );
         let refused = serde_yaml::from_str::<PolicySpec>(&yaml)
-            .expect_err("a list of four entries in a spec file")
+            .expect_err("a rule written as a list in yaml")
             .to_string();
-        assert!(
-            refused.contains("invalid length 4, expected sequence of 3 elements"),
-            "{fourth}: {refused}"
-        );
+        assert!(refused.contains(expected), "{items}: {refused}");
     }
 }
 

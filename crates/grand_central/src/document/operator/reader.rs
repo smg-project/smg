@@ -4,7 +4,10 @@ use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqA
 use serde_json::{map::Entry, Map, Number, Value};
 use serde_path_to_error::Segment;
 
-use crate::document::spec::{PolicySpec, DOCUMENT_BYTES};
+use crate::document::{
+    spec::{PolicySpec, DOCUMENT_BYTES},
+    MapStructs,
+};
 
 /// Sized for a controller's 64 MiB budget per apply beyond the input.
 pub const MAX_DOCUMENT_BYTES: u64 = DOCUMENT_BYTES;
@@ -91,15 +94,13 @@ fn placed(values: Value) -> Result<PolicySpec, Refused> {
             item: false,
         });
     }
-    serde_path_to_error::deserialize(values).map_err(|refused| {
+    serde_path_to_error::deserialize(MapStructs(values)).map_err(|refused| {
         let item = matches!(refused.path().iter().next_back(), Some(Segment::Seq { .. }));
         let renamed = renamed(refused.path());
         let path = refused.path().to_string();
         let message = refused.into_inner().to_string();
         let message = match renamed {
-            Some((old, new)) if message.starts_with("unknown field") => {
-                format!("the key `{old}` is written `{new}`")
-            }
+            Some(hint) if message.starts_with("unknown field") => hint,
             _ => message,
         };
         let path = if path == "." { String::new() } else { path };
@@ -118,8 +119,8 @@ fn cured(message: String, item: bool) -> String {
         .and_then(|(found, expected)| {
             let word = found.split([' ', '`']).next().unwrap_or(found);
             let text = expected == "a string";
-            let holds =
-                ["a sequence", "a map"].contains(&expected) || expected.starts_with("struct ");
+            let seq = expected == "a sequence";
+            let map = expected == "a map" || expected.starts_with("struct ");
             match word {
                 "integer" | "floating" | "boolean" if text => {
                     Some("text that reads as a number, a boolean or a null is written in quotes")
@@ -130,12 +131,18 @@ fn cured(message: String, item: bool) -> String {
                 "null" if text => Some(
                     "a key with nothing under it is a null: take the key out, or write its text in quotes",
                 ),
-                "null" if holds && item => Some(
-                    "a list item with nothing in it is a null: take the item out, or write [] or {}",
+                "null" if seq && item => Some(
+                    "a list item with nothing in it is a null: take the item out, or write []",
                 ),
-                "null" if holds => Some(
-                    "a key with nothing under it is a null: take the key out, or write [] or {}",
+                "null" if seq => {
+                    Some("a key with nothing under it is a null: take the key out, or write []")
+                }
+                "null" if map && item => Some(
+                    "a list item with nothing in it is a null: take the item out, or write {}",
                 ),
+                "null" if map => {
+                    Some("a key with nothing under it is a null: take the key out, or write {}")
+                }
                 _ => None,
             }
         });
@@ -161,16 +168,23 @@ fn wanted(mut path: String, message: &str) -> String {
 
 const RENAMED: [(&str, &str); 2] = [("lines", "load_limits"), ("limits", "rate_limits")];
 
-fn renamed(path: &serde_path_to_error::Path) -> Option<(&'static str, &'static str)> {
+fn renamed(path: &serde_path_to_error::Path) -> Option<String> {
     let mut keys = path.iter().map(|segment| match segment {
         Segment::Map { key } => Some(key.as_str()),
         _ => None,
     });
-    let place = [keys.next(), keys.next(), keys.next(), keys.next()];
-    let [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None] = place else {
-        return None;
-    };
-    RENAMED.iter().copied().find(|(old, _)| *old == key)
+    match [keys.next(), keys.next(), keys.next(), keys.next()] {
+        [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None] => RENAMED
+            .iter()
+            .find(|(old, _)| *old == key)
+            .map(|(old, new)| format!("the key `{old}` is written `{new}`")),
+        [Some(Some("sessions")), Some(Some(_)), Some(Some(key @ ("sticky_header" | "headers"))), None] => {
+            Some(format!(
+                "the key `{key}` moved to `view.routing_key.sources`"
+            ))
+        }
+        _ => None,
+    }
 }
 
 pub(super) struct Refused {

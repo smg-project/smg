@@ -105,6 +105,11 @@ impl TokenSpeedGenerateStream {
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
     }
+
+    /// The ZMQ identity of the engine serving this choice.
+    pub fn engine_id(&self) -> &EngineId {
+        self.inner.engine_id()
+    }
 }
 
 impl finish::Parts for TokenSpeedGenerateStream {
@@ -564,10 +569,25 @@ impl LogprobColumns {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RankIndices {
     indices: Vec<u32>,
+    rank_by_index: std::collections::HashMap<u32, u32>,
     decode: bool,
 }
 
 impl RankIndices {
+    fn from_indices(indices: Vec<u32>, decode: bool) -> Self {
+        let mut rank_by_index = std::collections::HashMap::with_capacity(indices.len());
+        for (rank, &index) in indices.iter().enumerate() {
+            if let Ok(rank) = u32::try_from(rank) {
+                rank_by_index.insert(index, rank);
+            }
+        }
+        Self {
+            indices,
+            rank_by_index,
+            decode,
+        }
+    }
+
     pub(crate) fn of(engines: &[ConnectedEngine]) -> Self {
         let decode = !engines.is_empty()
             && engines.iter().all(|engine| {
@@ -589,33 +609,27 @@ impl RankIndices {
                 .enumerate()
                 .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
         if permutation {
-            return Self {
-                indices: declared.into_iter().map(|(_, index)| index).collect(),
+            return Self::from_indices(
+                declared.into_iter().map(|(_, index)| index).collect(),
                 decode,
-            };
+            );
         }
         let mut indices: Vec<u32> = engines
             .iter()
             .filter_map(|engine| engine.engine_id.engine_index())
             .collect();
         indices.sort_unstable();
-        Self { indices, decode }
+        Self::from_indices(indices, decode)
     }
 
     #[cfg(test)]
     pub(crate) fn new(indices_by_rank: Vec<u32>) -> Self {
-        Self {
-            indices: indices_by_rank,
-            decode: false,
-        }
+        Self::from_indices(indices_by_rank, false)
     }
 
     #[cfg(test)]
     pub(crate) fn decode(indices_by_rank: Vec<u32>) -> Self {
-        Self {
-            indices: indices_by_rank,
-            decode: true,
-        }
+        Self::from_indices(indices_by_rank, true)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -628,6 +642,10 @@ impl RankIndices {
 
     pub(crate) fn index_of(&self, rank: u32) -> Option<u32> {
         self.indices.get(usize::try_from(rank).ok()?).copied()
+    }
+
+    pub(crate) fn rank_of_index(&self, index: u32) -> Option<u32> {
+        self.rank_by_index.get(&index).copied()
     }
 }
 
@@ -1141,7 +1159,7 @@ pub(crate) fn normalize_finish_reason(reason: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use engine_zmq_client::mock_engine::default_ready_response;
     use openai_protocol::worker::RuntimeType;
 
@@ -2051,6 +2069,16 @@ mod tests {
             RankIndices::of(&[engine(4, 0), engine(3, 1)]),
             RankIndices::new(vec![4, 3]),
             "declared ranks over arbitrary indices"
+        );
+        let arbitrary = RankIndices::new(vec![4, 7, 3]);
+        assert_eq!(
+            (
+                arbitrary.rank_of_index(4),
+                arbitrary.rank_of_index(7),
+                arbitrary.rank_of_index(3),
+                arbitrary.rank_of_index(0),
+            ),
+            (Some(0), Some(1), Some(2), None)
         );
         assert_eq!(RankIndices::of(&[]).len(), 0);
         assert!(!swapped.is_decode());
@@ -3207,7 +3235,9 @@ mod tests {
         engine_task.await.unwrap();
     }
 
-    fn encode_proto(room: i64) -> smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest {
+    pub(crate) fn encode_proto(
+        room: i64,
+    ) -> smg_grpc_client::tokenspeed_encoder_proto::EncodeRequest {
         use smg_grpc_client::tokenspeed_encoder_proto::{EncodeItemAssignment, EncodeRequest};
 
         let tensor = |dtype: &str, shape: Vec<u32>, bytes: Vec<u8>| tokenspeed_proto::TensorData {

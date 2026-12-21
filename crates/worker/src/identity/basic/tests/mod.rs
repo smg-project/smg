@@ -1,6 +1,7 @@
 mod engine_connection;
 mod no_client;
 mod published_routing;
+mod readiness_observer;
 mod running_window_label;
 
 use std::{thread, time::Duration};
@@ -139,11 +140,12 @@ fn test_worker_type_clone() {
 fn test_health_config_default() {
     use crate::worker::HealthCheckConfig;
     let config = HealthCheckConfig::default();
-    assert_eq!(config.timeout_secs, 30);
+    assert_eq!(config.timeout_secs, 5);
     assert_eq!(config.check_interval_secs, 60);
     assert_eq!(config.failure_threshold, 3);
     assert_eq!(config.success_threshold, 2);
     assert!(!config.disable_health_check);
+    assert_eq!(config.drain_settle_secs, 5);
 }
 
 #[test]
@@ -1951,6 +1953,422 @@ fn a_stall_written_through_a_retired_worker_is_read() {
     assert!(replacement.routing_state().stalled);
 }
 
+fn assert_no_publish_on<T: Send + 'static>(
+    worker: &Arc<BasicWorker>,
+    call: impl FnOnce(Arc<BasicWorker>) -> T + Send + 'static,
+) -> T {
+    use std::sync::mpsc;
+
+    let rt = worker.runtime.load_full();
+    let publish = rt.publish_lock();
+    let (tx, rx) = mpsc::channel();
+    let w = Arc::clone(worker);
+    let handle = thread::spawn(move || {
+        let out = call(w);
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(out) => {
+            drop(publish);
+            handle.join().expect("reader thread finished");
+            out
+        }
+        Err(_) => {
+            drop(publish);
+            handle.join().expect("reader thread finished");
+            panic!("call acquired publish_lock when state did not change");
+        }
+    }
+}
+
+#[test]
+fn circuit_breaker_state_publishes_on_timeout_and_skips_unchanged_reads() {
+    use crate::runtime::published_word;
+
+    let unpublished_recorder = PrometheusBuilder::new().build_recorder();
+    let unpublished_handle = unpublished_recorder.handle();
+    metrics::with_local_recorder(&unpublished_recorder, || {
+        let unpublished = Arc::new(
+            BasicWorkerBuilder::new("http://worker:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert_eq!(
+            assert_no_publish_on(&unpublished, |w| w.circuit_breaker_state()),
+            CircuitState::Closed
+        );
+        assert_eq!(unpublished.circuit_breaker_state(), CircuitState::Closed);
+        assert_eq!(unpublished.runtime.load().published_state(), 0);
+        assert!(state_series(&unpublished_handle.render()).is_empty());
+
+        let unexpired = Arc::new(
+            BasicWorkerBuilder::new("http://worker:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::from_secs(60),
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        unexpired.set_status(WorkerStatus::Ready);
+        assert_eq!(
+            assert_no_publish_on(&unexpired, |w| w.circuit_breaker_state()),
+            CircuitState::Closed
+        );
+        unexpired.record_circuit_breaker_outcome(false);
+        assert_eq!(
+            unexpired.runtime.load().published_state(),
+            CIRCUIT_OPEN_CODE
+        );
+        assert_eq!(
+            current_state(&unpublished_handle.render()),
+            "excluded/circuit_open"
+        );
+        assert!(!unexpired.published_available());
+        assert_eq!(
+            assert_no_publish_on(&unexpired, |w| w.circuit_breaker_state()),
+            CircuitState::Open
+        );
+        let idle = PrometheusBuilder::new().build_recorder();
+        let idle_handle = idle.handle();
+        metrics::with_local_recorder(&idle, || {
+            assert_eq!(unexpired.circuit_breaker_state(), CircuitState::Open);
+            assert!(state_series(&idle_handle.render()).is_empty());
+        });
+        assert_eq!(
+            unexpired.runtime.load().published_state(),
+            CIRCUIT_OPEN_CODE
+        );
+    });
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let worker = Arc::new(
+            BasicWorkerBuilder::new("http://worker:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        assert_eq!(current_state(&handle.render()), "available/none");
+        assert!(worker.published_available());
+
+        worker.record_circuit_breaker_outcome(false);
+        assert_eq!(
+            worker.circuit_breaker.load().peek_state(),
+            CircuitState::Open
+        );
+        assert_eq!(worker.runtime.load().published_state(), CIRCUIT_OPEN_CODE);
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+        assert!(!worker.published_available());
+
+        let before = published_word();
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+        assert_eq!(current_state(&handle.render()), "available/none");
+        assert!(worker.published_available());
+        assert_eq!(worker.runtime.load().published_state(), AVAILABLE_CODE);
+        assert!(published_word() > before);
+
+        assert_eq!(
+            assert_no_publish_on(&worker, |w| w.circuit_breaker_state()),
+            CircuitState::HalfOpen
+        );
+        let again = PrometheusBuilder::new().build_recorder();
+        let again_handle = again.handle();
+        metrics::with_local_recorder(&again, || {
+            assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+            assert!(state_series(&again_handle.render()).is_empty());
+        });
+
+        worker.record_circuit_breaker_outcome(true);
+        assert_eq!(
+            assert_no_publish_on(&worker, |w| w.circuit_breaker_state()),
+            CircuitState::Closed
+        );
+    });
+}
+
+#[test]
+fn registry_stats_publishes_worker_state_on_breaker_timeout() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let registry = crate::test_support::WorkerRegistry::new();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://worker:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        registry
+            .register(Arc::clone(&worker))
+            .expect("register worker");
+
+        worker.record_circuit_breaker_outcome(false);
+        assert!(!worker.published_available());
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+
+        let stats = registry.stats();
+        assert_eq!(stats.circuit_breaker_open, 0);
+        assert_eq!(stats.circuit_breaker_half_open, 1);
+        assert!(worker.published_available());
+        assert_eq!(current_state(&handle.render()), "available/none");
+
+        worker.set_status(WorkerStatus::NotReady);
+        worker.record_circuit_breaker_outcome(false);
+        worker.set_status(WorkerStatus::Ready);
+        assert!(!worker.published_available());
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+
+        let stats = registry.stats();
+        assert_eq!(stats.circuit_breaker_open, 0);
+        assert_eq!(stats.circuit_breaker_half_open, 1);
+        assert!(!worker.readmit_circuit_breaker());
+        assert!(worker.published_available());
+        assert_eq!(current_state(&handle.render()), "available/none");
+    });
+}
+
+#[test]
+fn circuit_breaker_state_repairs_state_after_concurrent_open_publish() {
+    use std::sync::mpsc;
+
+    use metrics::{
+        Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+    };
+
+    struct SignalOnGauge<'a, R> {
+        inner: &'a R,
+        name: &'static str,
+        tx: mpsc::SyncSender<()>,
+    }
+
+    impl<R: Recorder> Recorder for SignalOnGauge<'_, R> {
+        fn describe_counter(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_counter(key, unit, description);
+        }
+
+        fn describe_gauge(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_gauge(key, unit, description);
+        }
+
+        fn describe_histogram(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_histogram(key, unit, description);
+        }
+
+        fn register_counter(&self, key: &Key, metadata: &Metadata<'_>) -> Counter {
+            self.inner.register_counter(key, metadata)
+        }
+
+        fn register_gauge(&self, key: &Key, metadata: &Metadata<'_>) -> Gauge {
+            if key.name() == self.name {
+                let _ = self.tx.try_send(());
+            }
+            self.inner.register_gauge(key, metadata)
+        }
+
+        fn register_histogram(&self, key: &Key, metadata: &Metadata<'_>) -> Histogram {
+            self.inner.register_histogram(key, metadata)
+        }
+    }
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let worker = BasicWorkerBuilder::new("http://worker:8000")
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                timeout_duration: Duration::ZERO,
+                ..CircuitBreakerConfig::default()
+            })
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        assert_eq!(current_state(&handle.render()), "available/none");
+
+        worker.circuit_breaker.load().record_failure();
+        assert_eq!(
+            worker.circuit_breaker.load().peek_state(),
+            CircuitState::Open
+        );
+        let rt = worker.runtime.load_full();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let recorder_ref = &recorder;
+        let worker_ref = &worker;
+        let (early, returned) = thread::scope(|scope| {
+            let guard = rt.publish_lock();
+            let reader = scope.spawn(move || {
+                let signaling = SignalOnGauge {
+                    inner: recorder_ref,
+                    name: "smg_worker_cb_state",
+                    tx: entered_tx,
+                };
+                let out =
+                    metrics::with_local_recorder(&signaling, || worker_ref.circuit_breaker_state());
+                let _ = done_tx.send(out);
+                out
+            });
+            let entered = entered_rx.recv_timeout(Duration::from_secs(2));
+            if entered.is_err() {
+                drop(guard);
+                let _ = reader.join();
+                panic!("reader exited or timed out before transitioning the breaker: {entered:?}");
+            }
+            let early = done_rx.recv_timeout(Duration::from_millis(50));
+            rt.swap_published_state(CIRCUIT_OPEN_CODE);
+            Metrics::set_worker_state(worker.url(), "excluded", "circuit_open", true);
+            Metrics::set_worker_state(worker.url(), "available", "none", false);
+            drop(guard);
+            let returned = reader.join().expect("reader thread finished");
+            (early, returned)
+        });
+
+        assert!(
+            early.is_err(),
+            "reader must wait on publish_lock before returning"
+        );
+        assert_eq!(returned, CircuitState::HalfOpen);
+        assert!(worker.published_available());
+        assert_eq!(rt.published_state(), AVAILABLE_CODE);
+        assert_eq!(current_state(&handle.render()), "available/none");
+    });
+}
+
+#[test]
+fn readmit_circuit_breaker_clears_stale_open_bit_when_already_half_open() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let worker = Arc::new(
+            BasicWorkerBuilder::new("http://worker:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker.record_circuit_breaker_outcome(false);
+        assert_eq!(worker.runtime.load().published_state(), CIRCUIT_OPEN_CODE);
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+
+        assert_eq!(
+            worker.circuit_breaker.load().state(),
+            CircuitState::HalfOpen
+        );
+        assert_eq!(worker.runtime.load().published_state(), CIRCUIT_OPEN_CODE);
+        assert!(!worker.published_available());
+
+        assert!(!worker.readmit_circuit_breaker());
+        assert!(worker.published_available());
+        assert_eq!(worker.runtime.load().published_state(), AVAILABLE_CODE);
+        assert_eq!(current_state(&handle.render()), "available/none");
+        assert!(!assert_no_publish_on(&worker, |w| {
+            w.readmit_circuit_breaker()
+        }));
+    });
+}
+
+#[test]
+fn circuit_breaker_state_clears_stale_open_bit_when_already_half_open() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let worker = Arc::new(
+            BasicWorkerBuilder::new("http://worker:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker.record_circuit_breaker_outcome(false);
+        assert_eq!(worker.runtime.load().published_state(), CIRCUIT_OPEN_CODE);
+        assert_eq!(current_state(&handle.render()), "excluded/circuit_open");
+
+        assert_eq!(
+            worker.circuit_breaker.load().state(),
+            CircuitState::HalfOpen
+        );
+        assert_eq!(worker.runtime.load().published_state(), CIRCUIT_OPEN_CODE);
+        assert!(!worker.published_available());
+
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::HalfOpen);
+        assert!(worker.published_available());
+        assert_eq!(worker.runtime.load().published_state(), AVAILABLE_CODE);
+        assert_eq!(current_state(&handle.render()), "available/none");
+        assert_eq!(
+            assert_no_publish_on(&worker, |w| w.circuit_breaker_state()),
+            CircuitState::HalfOpen
+        );
+    });
+}
+
+#[test]
+fn a_retired_worker_circuit_breaker_state_does_not_publish_over_its_replacement() {
+    let retired = BasicWorkerBuilder::new("http://worker:8000")
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            timeout_duration: Duration::ZERO,
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    retired.set_status(WorkerStatus::Ready);
+    let replacement = BasicWorkerBuilder::new("http://worker:8000")
+        .health_config(no_health_check())
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 2,
+            timeout_duration: Duration::from_secs(60),
+            ..CircuitBreakerConfig::default()
+        })
+        .build();
+    assert!(replacement.inherit_shared_state_from(&retired));
+    retired.abort_background_tasks();
+
+    retired.record_circuit_breaker_outcome(false);
+    replacement.record_circuit_breaker_outcome(false);
+    replacement.record_circuit_breaker_outcome(false);
+    assert_eq!(
+        replacement.runtime.load().published_state(),
+        CIRCUIT_OPEN_CODE
+    );
+
+    assert_eq!(retired.circuit_breaker_state(), CircuitState::HalfOpen);
+    let published = replacement.runtime.load().published_state();
+    assert_ne!(
+        published, AVAILABLE_CODE,
+        "a retired instance does not publish"
+    );
+    assert_eq!(
+        published,
+        CIRCUIT_OPEN_CODE | STALE_BIT,
+        "it marks the code stale"
+    );
+    assert!(!replacement.is_available());
+    assert_eq!(
+        replacement.runtime.load().published_state(),
+        CIRCUIT_OPEN_CODE
+    );
+}
+
 #[tokio::test]
 async fn a_failed_http_admin_call_names_the_worker_once_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
@@ -2094,4 +2512,239 @@ fn basic_worker_card_provider_index_tracks_spec_and_overrides() {
 
     let wildcard = BasicWorkerBuilder::new("http://proxy:8003").build();
     assert_eq!(wildcard.single_spec_provider(), None);
+}
+
+#[test]
+fn test_worker_models_find_prefers_canonical_id_over_earlier_alias() {
+    let models = WorkerModels::Multi(vec![
+        ModelCard::new("a")
+            .with_alias("b")
+            .with_alias("shared")
+            .with_context_length(1024),
+        ModelCard::new("b")
+            .with_alias("shared")
+            .with_context_length(4096),
+        ModelCard::new("a").with_context_length(9999),
+    ]);
+
+    let card_b = models.find("b").expect("canonical b must resolve");
+    assert_eq!(card_b.id, "b");
+    assert_eq!(card_b.context_length, Some(4096));
+
+    let card_a = models.find("a").expect("first canonical a must win");
+    assert_eq!(card_a.id, "a");
+    assert_eq!(card_a.context_length, Some(1024));
+
+    let shared = models
+        .find("shared")
+        .expect("first alias match must win when no canonical ID matches");
+    assert_eq!(shared.id, "a");
+
+    assert!(models.find("missing").is_none());
+    assert!(WorkerModels::Wildcard.find("a").is_none());
+    assert!(WorkerModels::Wildcard.supports("a"));
+    assert!(!WorkerModels::Multi(vec![]).supports("a"));
+}
+
+#[test]
+fn test_basic_worker_card_index_prefers_canonical_id_and_tracks_set_models() {
+    use crate::worker::ProviderType;
+
+    let native_b = BasicWorkerBuilder::new("http://proxy:8004")
+        .models(vec![
+            ModelCard::new("a")
+                .with_alias("b")
+                .with_provider(ProviderType::OpenAI)
+                .with_context_length(1024),
+            ModelCard::new("b").with_context_length(4096),
+        ])
+        .build();
+
+    assert_eq!(native_b.known_card_provider("b"), Some(None));
+    assert_eq!(native_b.provider_for_model("b"), None);
+    assert_eq!(
+        native_b.provider_for_model("a"),
+        Some(&ProviderType::OpenAI)
+    );
+    assert_eq!(native_b.context_length("b"), Some(4096));
+    assert!(native_b.supports_model("b"));
+    assert!(!native_b.supports_model("missing"));
+
+    let worker = BasicWorkerBuilder::new("http://proxy:8005")
+        .models(vec![
+            ModelCard::new("a")
+                .with_alias("b")
+                .with_alias("shared")
+                .with_provider(ProviderType::OpenAI)
+                .with_context_length(1024),
+            ModelCard::new("b")
+                .with_alias("shared")
+                .with_provider(ProviderType::Anthropic)
+                .with_context_length(4096),
+        ])
+        .build();
+    let cloned = worker.clone();
+
+    assert_eq!(
+        worker.provider_for_model("b"),
+        Some(&ProviderType::Anthropic)
+    );
+    assert_eq!(
+        worker.provider_for_model("shared"),
+        Some(&ProviderType::OpenAI)
+    );
+    assert_eq!(
+        worker.known_card_provider("shared"),
+        Some(Some(ProviderType::OpenAI))
+    );
+    assert_eq!(
+        worker.known_card_provider("b"),
+        Some(Some(ProviderType::Anthropic))
+    );
+    assert_eq!(worker.context_length("b"), Some(4096));
+    assert_eq!(worker.context_length("missing"), Some(1024));
+    assert!(worker.models_override().is_wildcard());
+
+    worker.set_models(vec![
+        ModelCard::new("a")
+            .with_alias("b")
+            .with_provider(ProviderType::OpenAI)
+            .with_context_length(2048),
+        ModelCard::new("b")
+            .with_provider(ProviderType::Gemini)
+            .with_context_length(8192),
+    ]);
+    assert_eq!(cloned.models_override().all().len(), 2);
+    assert_eq!(
+        cloned
+            .models_override()
+            .find("b")
+            .and_then(|c| c.provider.as_ref()),
+        Some(&ProviderType::Gemini)
+    );
+    assert_eq!(cloned.context_length("b"), Some(8192));
+    assert_eq!(cloned.context_length("missing"), Some(2048));
+    assert!(cloned.supports_model("b"));
+    assert!(!cloned.supports_model("shared"));
+    assert_eq!(
+        cloned.known_card_provider("b"),
+        Some(Some(ProviderType::Gemini))
+    );
+
+    worker.set_models(vec![]);
+    assert!(cloned.models_override().is_wildcard());
+    assert_eq!(cloned.context_length("b"), Some(4096));
+    assert!(cloned.supports_model("shared"));
+    assert_eq!(
+        cloned.known_card_provider("b"),
+        Some(Some(ProviderType::Anthropic))
+    );
+    assert_eq!(cloned.models().len(), 2);
+}
+
+#[test]
+fn test_basic_worker_known_card_provider_follows_winning_card_on_shared_alias_and_duplicate_id() {
+    use crate::worker::ProviderType;
+
+    let shared_alias = BasicWorkerBuilder::new("http://proxy:8006")
+        .models(vec![
+            ModelCard::new("a")
+                .with_alias("shared")
+                .with_context_length(1024),
+            ModelCard::new("b")
+                .with_alias("shared")
+                .with_provider(ProviderType::Anthropic)
+                .with_context_length(4096),
+        ])
+        .build();
+
+    assert_eq!(shared_alias.known_card_provider("shared"), Some(None));
+    assert_eq!(shared_alias.provider_for_model("shared"), None);
+    assert_eq!(shared_alias.context_length("shared"), Some(1024));
+
+    let dup_canonical = BasicWorkerBuilder::new("http://proxy:8007")
+        .models(vec![
+            ModelCard::new("a").with_context_length(1024),
+            ModelCard::new("a")
+                .with_provider(ProviderType::Anthropic)
+                .with_context_length(4096),
+        ])
+        .build();
+
+    assert_eq!(dup_canonical.known_card_provider("a"), Some(None));
+    assert_eq!(dup_canonical.provider_for_model("a"), None);
+    assert_eq!(dup_canonical.context_length("a"), Some(1024));
+
+    let wildcard = BasicWorkerBuilder::new("http://proxy:8008").build();
+    wildcard.set_models(vec![
+        ModelCard::new("a").with_alias("shared"),
+        ModelCard::new("b")
+            .with_alias("shared")
+            .with_provider(ProviderType::Anthropic),
+    ]);
+    assert_eq!(wildcard.known_card_provider("shared"), Some(None));
+}
+
+#[test]
+fn test_basic_worker_single_card_fast_path_with_and_without_aliases() {
+    use crate::worker::ProviderType;
+
+    let single = BasicWorkerBuilder::new("http://local:8009")
+        .model(
+            ModelCard::new("llama")
+                .with_provider(ProviderType::OpenAI)
+                .with_context_length(8192),
+        )
+        .build();
+
+    assert!(single.supports_model("llama"));
+    assert!(!single.supports_model("other"));
+    assert_eq!(
+        single.provider_for_model("llama"),
+        Some(&ProviderType::OpenAI)
+    );
+    assert_eq!(single.provider_for_model("other"), None);
+    assert_eq!(
+        single.known_card_provider("llama"),
+        Some(Some(ProviderType::OpenAI))
+    );
+    assert_eq!(single.known_card_provider("other"), None);
+    assert_eq!(single.context_length("llama"), Some(8192));
+    assert_eq!(single.context_length("other"), Some(8192));
+
+    single.set_models(vec![ModelCard::new("qwen")
+        .with_provider(ProviderType::Gemini)
+        .with_context_length(4096)]);
+    assert!(single.supports_model("qwen"));
+    assert!(!single.supports_model("llama"));
+    assert_eq!(
+        single.known_card_provider("qwen"),
+        Some(Some(ProviderType::Gemini))
+    );
+    assert_eq!(single.context_length("qwen"), Some(4096));
+
+    single.set_models(vec![ModelCard::new("qwen")
+        .with_alias("qwen-alias")
+        .with_provider(ProviderType::Anthropic)
+        .with_context_length(16384)]);
+    assert!(single.supports_model("qwen"));
+    assert!(single.supports_model("qwen-alias"));
+    assert_eq!(
+        single.known_card_provider("qwen-alias"),
+        Some(Some(ProviderType::Anthropic))
+    );
+    assert_eq!(single.context_length("qwen-alias"), Some(16384));
+
+    single.set_models(vec![]);
+    assert!(single.supports_model("llama"));
+    assert!(!single.supports_model("qwen-alias"));
+
+    let single_in_multi = BasicWorkerBuilder::new("http://local:8010")
+        .models(WorkerModels::Multi(vec![
+            ModelCard::new("solo").with_context_length(2048)
+        ]))
+        .build();
+    assert!(single_in_multi.supports_model("solo"));
+    assert!(!single_in_multi.supports_model("other"));
+    assert_eq!(single_in_multi.context_length("solo"), Some(2048));
 }

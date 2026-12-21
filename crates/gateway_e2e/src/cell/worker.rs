@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
     expectations::COUNT_WORDS, first_named, first_written, not_supported_yet, HarnessFlag, Step,
@@ -162,11 +163,44 @@ pub(super) fn unsupported_over_grpc(workers: &[Worker], script: &[Step]) -> Opti
             sends().any(|send| send.to.is_some()),
             "a send `to` a gRPC worker",
         ),
-        (
-            sends().any(|send| send.open && send.body.is_some()),
-            "an open send of a `body` to a gateway of gRPC workers",
-        ),
     ])
+    .or_else(|| {
+        let pair = workers.iter().any(Worker::is_pair_side);
+        sends()
+            .filter(|send| send.open)
+            .find_map(|s| unsupported_open_body(s.path.as_deref(), s.body.as_ref()?, pair))
+    })
+}
+
+fn unsupported_open_body(path: Option<&str>, body: &Value, pair: bool) -> Option<&'static str> {
+    if !body.is_object() {
+        return Some("an open send of a non-object `body` to a gateway of gRPC workers");
+    }
+    let route = path.unwrap_or(crate::script::CHAT);
+    let route = route.split(['?', '#']).next()?;
+    let is_id = |x: &Value| x.as_u64().is_some_and(|n| n <= u64::from(u32::MAX));
+    let is_ids =
+        |v: &Value| matches!(v, Value::Array(xs) if !xs.is_empty() && xs.iter().all(is_id));
+    let (ok, err) = match route {
+        "/v1/chat/completions" => (
+            body["messages"].as_array().is_some_and(|m| !m.is_empty()),
+            "an open send of a `body` without `messages` to a gateway of gRPC workers",
+        ),
+        "/v1/completions" => (
+            body["prompt"].is_string() || is_ids(&body["prompt"]),
+            "an open send of a batched or non-single `prompt` to a gateway of gRPC workers",
+        ),
+        _ => {
+            return Some(
+                "an open send of a `body` on a route other than `/v1/chat/completions` or `/v1/completions` to a gateway of gRPC workers",
+            );
+        }
+    };
+    if !ok {
+        return Some(err);
+    }
+    let bad_n = !body["n"].is_null() && body["n"].as_u64() != Some(1);
+    (pair && bad_n).then_some("an open send with `n` other than 1 to disaggregated gRPC workers")
 }
 
 pub(crate) fn is_plain_name(name: &str) -> bool {

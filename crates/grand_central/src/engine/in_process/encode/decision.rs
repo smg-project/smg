@@ -14,15 +14,16 @@ use crate::engine::{
     },
     in_process::{
         hold::Step,
+        made::AskFlags,
         overlap,
+        overlap::Column,
         pair::{
             count_sides, issued, not_decided, undecided, NoStep, PairStep, Room, SidesSaid, StepBy,
         },
         single, Loaded, PoolMembers,
     },
     records::with_shadow::Lends,
-    view::{AffinityFacts, Constraints, RequestFacts, SessionCountedUnder},
-    TokenKey,
+    view::{Constraints, RequestFacts, SessionCountedUnder},
 };
 
 #[inline]
@@ -38,7 +39,7 @@ pub(super) fn decide<'p>(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -65,7 +66,7 @@ pub(super) fn decide<'p>(
     }
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
-    let passed = late.is_some_and(|made| made.passed());
+    let flags = late.map_or(AskFlags::NONE, super::super::made::Made::flags);
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_over::<true>(
             own,
@@ -81,7 +82,7 @@ pub(super) fn decide<'p>(
             sends_to_encoder,
             counted,
             room,
-            passed,
+            flags,
             stepped,
             into,
         );
@@ -101,7 +102,7 @@ pub(super) fn decide<'p>(
         sends_to_encoder,
         counted,
         room,
-        passed,
+        flags,
         stepped,
         into,
     );
@@ -212,6 +213,29 @@ pub(super) fn asked_sizing<'m>(
 ) -> Step<'m> {
     let room = Some(sized);
     asked_or_sized(own, lists, request, asked, loads, late, None, now, room)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn sized_unleased<'m>(
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'m>,
+    (request, items): (&Request<'_>, &EncodeItems<'_>),
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<SizedRoad<'m>> {
+    let pair = lists.asked(own);
+    if left_to_its_pair(&request.constraints) || declined_ahead(own, lists, pair, request, items) {
+        return None;
+    }
+    let gated = own.document.load_limits_encoders && pair.0.may_gate_encoders();
+    let item = !items.keys.is_empty();
+    let third = gated && item && own.members_of(lists.encoders).may_size(2);
+    if !(pair.0.may_size(0) || pair.1.may_size(1) || third) {
+        return None;
+    }
+    let sides = ([pair.0, pair.1], gated, item);
+    sized_over(own, lists, request, sides, None, loads, now)
 }
 
 #[inline(always)]
@@ -468,7 +492,7 @@ pub(super) fn decided_unfiled<'p>(
         Option<Room<'_, '_>>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -516,7 +540,7 @@ pub(super) fn decided_keeping<'p>(
         Option<Room<'_, '_>>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -586,12 +610,16 @@ fn decided_booked<'p>(
         Lends<'_>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
     ),
-    (booking, answer): (super::super::hold::Booking<'_>, &mut DecideOutcome),
+    (late, booking, answer): (
+        Option<&super::super::made::Made<'_, '_>>,
+        super::super::hold::Booking<'_>,
+        &mut DecideOutcome,
+    ),
 ) {
     let own = booking.loaded(own);
     let shadowed = own.document.any_shadow;
@@ -611,7 +639,7 @@ fn decided_booked<'p>(
         sends_to_encoder,
         counted,
         room,
-        None,
+        late,
         NoStep,
         &mut answer.decision,
     );
@@ -621,6 +649,7 @@ fn decided_booked<'p>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     booking.keep_pair(own, later, answer);
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -639,7 +668,7 @@ fn decided_settling<'p>(
         Lends<'_>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -697,6 +726,7 @@ fn decided_settling<'p>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     super::super::hold::keep_pair_charged(own, booking, later, answer, word);
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -715,7 +745,7 @@ fn decided_sizing<'p>(
         Lends<'_>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -763,9 +793,9 @@ fn decided_sizing<'p>(
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &Column, _: &Constraints<'_>| {
             super::super::hold::once(&mut taken, || {
-                let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills);
                 super::super::hold::sized_step(own, load_limits, facts, road, late, now, left)
             })
         },
@@ -813,6 +843,7 @@ fn decided_sizing<'p>(
     } else if let Some(booking) = booking {
         booking.keep_pair(own, later, answer);
     }
+    own.wake_owed(own.document);
 }
 
 #[expect(
@@ -827,7 +858,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -877,7 +908,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
             Step::Booked(booked) => {
                 let calls = (token_key, sends_to, sends_to_encoder, counted);
                 let (by, of) = ((own, lists, loads, now), (request, items, placed, lends));
-                decided_booked(by, of, calls, (booked, answer));
+                decided_booked(by, of, calls, (late, booked, answer));
                 return;
             }
         }
@@ -906,4 +937,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
         count_sides(own, &said, false);
     }
     issued(own, request, answer, None, now, true);
+    if own.document.admits {
+        own.wake_owed(own.document);
+    }
 }

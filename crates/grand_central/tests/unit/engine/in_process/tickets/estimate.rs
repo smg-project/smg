@@ -1,14 +1,14 @@
 use super::*;
 
-fn estimated(seed: u64, held_blocks: u16) -> Asked<'static> {
+fn estimated(seed: u64, held_tokens: u32) -> Asked<'static> {
     Asked {
-        held_blocks,
+        held_tokens,
         ..asked(-100, seed)
     }
 }
 
-fn kept(tickets: &Tickets, id: u64) -> Option<u16> {
-    tickets.held_blocks(id, GatewayId::LOCAL, MODEL)
+fn kept(tickets: &Tickets, id: u64) -> Option<u32> {
+    tickets.held_tokens(id, GatewayId::LOCAL, MODEL)
 }
 
 fn one_ticket() -> (Tickets, Spec, u64, Instant) {
@@ -27,9 +27,9 @@ fn a_ticket_keeps_the_count_its_request_stated() {
     assert_eq!(kept(&tickets, zero), Some(0));
     assert_eq!(kept(&tickets, seven), Some(7), "a read takes nothing");
 
-    let elsewhere = tickets.held_blocks(seven, GatewayId::LOCAL, "model-b");
+    let elsewhere = tickets.held_tokens(seven, GatewayId::LOCAL, "model-b");
     assert_eq!(elsewhere, None, "another model's request");
-    let theirs = tickets.held_blocks(seven, GatewayId(7), MODEL);
+    let theirs = tickets.held_tokens(seven, GatewayId(7), MODEL);
     assert_eq!(theirs, None, "another gateway's request");
     assert_eq!(kept(&tickets, seven + 100), None, "never issued");
 
@@ -55,7 +55,7 @@ fn a_tickets_count_leaves_the_file_with_the_ticket() {
     assert_eq!(kept(&tickets, id), None, "the turn was taken up");
 
     let (tickets, spec, id, now) = one_ticket();
-    assert!(tickets.waited(id, &spec, now).is_some());
+    assert!(matches!(tickets.waited(id, &spec, now), Waited::Hint(_)));
     assert_eq!(kept(&tickets, id), None, "its longest wait passed");
 
     let (tickets, spec, id, now) = one_ticket();

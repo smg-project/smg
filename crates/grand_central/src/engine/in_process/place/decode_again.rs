@@ -40,10 +40,10 @@ impl InProcess {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
-        // Reuse the first call's block count. This call takes no uncached-token estimate.
+        // Reuse the first call's held tokens. This call takes no uncached-token estimate.
         let mut made = Made {
             decode_alone: true,
-            held_first: held.held_blocks(),
+            held_tokens_first: held.held_tokens(),
             ..Made::new(engine, request, &[])
         };
         let (prefills, decodes) = match request.lists {
@@ -90,6 +90,7 @@ impl InProcess {
             if let Some(key) = lease_events::booked(held.decision, held.lease) {
                 engine.decode_stands_again((held.lease.generation, key));
             }
+            engine.listings.decode_stands_again(held.lease.id.0);
         };
         let first = held.decision().trace().lifted;
         let placed = held.decode_placed_under(now, decide, walk, stands_again);
@@ -112,7 +113,9 @@ impl InProcess {
     #[cold]
     #[inline(never)]
     fn decode_stands_again(&self, key: BookingKey) {
-        let document = self.in_force();
+        // A thread's kept document can trail the cell between an apply's two stores, and the
+        // pair's booking may stand in the newer one.
+        let document = self.document.load_full();
         hold::decode_stands_again(self.under(&document), key);
     }
 

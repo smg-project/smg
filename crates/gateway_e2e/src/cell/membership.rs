@@ -22,6 +22,7 @@ pub(super) struct Tracker<'a> {
     gateways: &'a [String],
     leader: Option<&'a str>,
     replica: Replica,
+    replica_gen: u32,
 }
 
 impl<'a> Tracker<'a> {
@@ -57,7 +58,12 @@ impl<'a> Tracker<'a> {
             gateways,
             leader: cell.leader(),
             replica: Replica::Running,
+            replica_gen: 0,
         })
+    }
+
+    pub(super) fn controller_generation(&self) -> Option<u32> {
+        (self.replica == Replica::Running).then_some(self.replica_gen)
     }
 
     pub(super) fn freeze_or_wake(
@@ -123,6 +129,7 @@ impl<'a> Tracker<'a> {
     ) -> Result<()> {
         if self.leader == Some(name) {
             self.replica = Replica::Running;
+            self.replica_gen += 1;
             return Ok(());
         }
         self.refuse_non_worker("`restart`", name)?;
@@ -215,6 +222,7 @@ impl<'a> Tracker<'a> {
                 _ => {}
             },
             Step::StateLoad(state) => self.require_running(&state.worker)?,
+            Step::Health(health) => self.require_running(&health.worker)?,
             // Under a controller the gateways hear of a worker from the controller alone.
             Step::Join(_) | Step::Leave(_) | Step::Replace(_) | Step::Restart(_) => ensure!(
                 self.replica == Replica::Running,

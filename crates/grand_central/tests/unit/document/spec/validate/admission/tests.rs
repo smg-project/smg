@@ -10,6 +10,7 @@ mod rate_limits;
 mod refusal;
 mod sent_metrics;
 mod share;
+mod tenant_amounts;
 
 /// The least admission as a document writes it: one load limit that counts sends, and a scheduler
 /// with the retry range and one queue at priority -1 that states its size and longest wait.
@@ -64,7 +65,6 @@ fn under_role(role: &str, mut written: Value) -> Value {
 fn document(admissions: Value, bindings: Value) -> PolicySpec {
     let written = json!({
         "apiVersion": "smg.policy/v1",
-        "view": { "max_report_age_ms": 15000 },
         "profiles": {
             "p": { "score": ["least-load"], "pick": "best" },
             "d": { "score": ["least-load"], "pick": "best" }
@@ -137,7 +137,7 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
         "scheduler": {
             "mode": "count-only",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000, "reserved_share": 0.0 }]
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000, "limit_percent": 100 }]
         }
     });
     assert_eq!(&listing(written).admissions["held"], held);

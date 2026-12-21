@@ -14,6 +14,8 @@ use crate::{
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
+mod concurrent_recovery;
+
 async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     for _ in 0..200 {
         if condition() {
@@ -625,6 +627,71 @@ fn a_new_subscription_publishes_its_series_at_zero() {
             }
             monitor.stop().await;
         });
+    });
+}
+
+/// A full index has no row for a worker until one frees. The host says so in
+/// a warning, and counts the refusal under `intern_failed` each time it is
+/// asked: at the worker's add, and at a retry that finds no row.
+#[test]
+fn a_refused_row_warns_that_the_worker_waits_and_counts_each_refusal() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::observability::logging::test_support::every_line;
+
+    const MODEL: &str = "full-model";
+    let logs = every_line();
+    let block_sizes = Arc::new(DashMap::new());
+    let host = IndexHost {
+        indexers: Arc::new(DashMap::new()),
+        sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+        block_sizes,
+        shared_engines: false,
+    };
+    let worker = refusing_grpc_worker_at("grpc://127.0.0.1:8");
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        drop(host.enroll(&worker, MODEL));
+        let index = host.indexers.get(MODEL).map(|index| Arc::clone(&index));
+        let index = index.expect("the enroll made the model's index");
+        let mut filled = 0;
+        while index
+            .intern_worker(&format!("grpc://filler:{filled}"))
+            .is_ok()
+        {
+            filled += 1;
+        }
+        for _ in 0..2 {
+            let ticket = host.enroll(&worker, MODEL);
+            assert!(matches!(
+                host.open_stream(ticket, &worker, MODEL),
+                KvEventOpen::LoadsOnly
+            ));
+        }
+    });
+
+    let body = handle.render();
+    let counted = body.lines().find(|line| {
+        line.starts_with("smg_kv_event_subscription_failures_total{")
+            && line.contains("reason=\"intern_failed\"")
+            && line.contains(&format!("worker=\"{}\"", worker.url()))
+    });
+    assert!(
+        counted.is_some_and(|line| line.ends_with(" 2")),
+        "each refused open counts once under intern_failed:\n{body}"
+    );
+    logs.assert(|lines: &[&str]| {
+        let waits = lines
+            .iter()
+            .filter(|line| line.contains("until a row frees"))
+            .filter(|line| line.contains("WARN") && line.contains(MODEL));
+        match waits.count() {
+            2 => Ok(()),
+            n => Err(format!(
+                "{n} of the 2 refusals warned that the worker waits for a row"
+            )),
+        }
     });
 }
 

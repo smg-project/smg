@@ -3,11 +3,11 @@ use std::{path::Path, time::Instant};
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::process::Command;
 
 use super::{rows, tokenizer::TOKENIZER, topology::WorkerPlace, Bed, HOST};
-use crate::{cell, http, receipts::Receipt};
+use crate::{cell, http, invariants::rate_limit::flag_value, receipts::Receipt};
 
 const RECEIPTS_PAGE_LIMIT: usize = 100_000;
 
@@ -47,6 +47,23 @@ impl Worker {
 
     pub(crate) fn role(&self) -> cell::Role {
         self.place.spec.role()
+    }
+
+    pub(crate) fn expected_urls(&self, gateway_args: &[String]) -> Vec<String> {
+        let flag = match self.role() {
+            cell::Role::Single => None,
+            cell::Role::Prefill => Some("--prefill-dp-aware"),
+            cell::Role::Decode => Some("--decode-dp-aware"),
+            cell::Role::Encode => Some("--encode-dp-aware"),
+        };
+        let dp_aware = flag.is_none_or(|f| flag_value(gateway_args, f) != Some("false"));
+        let dp_size = flag_value(&self.place.spec.args, "--grpc-dp-size")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 1 && self.place.spec.speaks_grpc() && dp_aware);
+        match dp_size {
+            Some(n) => (0..n).map(|r| format!("{}@{r}", self.url)).collect(),
+            None => vec![self.url.clone()],
+        }
     }
 
     pub(crate) fn prior_before_registration(&self) -> u64 {
@@ -144,6 +161,15 @@ impl Bed {
         post_load(client, &worker.admin, &worker.listener, load).await
     }
 
+    /// Makes a worker's health check answer as `serving` from now on. The
+    /// mock worker keeps that word by port and takes it for a port that
+    /// nothing serves on, so the call names the port this worker started on.
+    pub async fn set_serving(&self, client: &Client, worker: &Worker, serving: bool) -> Result<()> {
+        let url = format!("{}/admin/serving/{}", worker.admin, worker.place.ports.0);
+        let body = json!({ "serving": serving });
+        http::post_json(client, &url, &body).await.map(drop)
+    }
+
     /// How many generation requests a worker says it received, whoever sent
     /// them, across any restarts or kills in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
@@ -208,13 +234,20 @@ impl Bed {
     }
 }
 
+pub(crate) fn strip_dp_rank(url: &str) -> &str {
+    url.rsplit_once('@')
+        .filter(|(_, rank)| !rank.is_empty() && rank.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(url, |(base, _)| base)
+}
+
 pub(crate) fn name_of_url<'a>(
     mut workers: impl Iterator<Item = (&'a str, &'a str)>,
     routed: &str,
 ) -> Option<&'a str> {
     let routed = routed.trim_end_matches('/');
+    let base = strip_dp_rank(routed);
     workers
-        .find(|(_, url)| *url == routed)
+        .find(|(_, url)| *url == routed || *url == base)
         .map(|(name, _)| name)
 }
 

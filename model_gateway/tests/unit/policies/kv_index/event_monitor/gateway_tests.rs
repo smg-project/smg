@@ -19,11 +19,25 @@ use smg_grpc_client::{
         token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
     },
 };
-use tokio::task::JoinHandle;
+use smg_worker::kv_events::stats::KvBatchDisposition;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 use tonic::{transport::Server, Request, Response, Status};
 
 use super::*;
 use crate::routers::grpc::{backend_client::BasicWorkerBuilder, test_engine::serve_on_loopback};
+
+impl KvEventMonitor {
+    pub(crate) async fn slot_ids_for_test(&self, worker_url: &str) -> (Option<u64>, Option<u64>) {
+        self.collector.slot_ids(worker_url).await
+    }
+
+    pub(crate) async fn hold_reservation(&self, worker_url: &str) -> watch::Sender<()> {
+        self.collector.hold_reservation(worker_url).await
+    }
+}
 
 async fn second_request(
     seen: &Mutex<Vec<common::SubscribeKvEventsRequest>>,
@@ -108,6 +122,8 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
     assert_eq!(learned(&sizes), Some(128));
 }
 
+type FeedStreams = Arc<Mutex<Vec<mpsc::UnboundedSender<Result<KvEventBatch, Status>>>>>;
+
 enum Subscribe {
     Hang,
     Unimplemented,
@@ -119,6 +135,10 @@ enum Subscribe {
     StreamOpen(
         Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
         Vec<Result<KvEventBatch, Status>>,
+    ),
+    Feed(
+        Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
+        FeedStreams,
     ),
 }
 
@@ -205,6 +225,15 @@ impl TokenSpeedScheduler for TestScheduler {
                 Ok(Response::new(Box::pin(
                     futures::stream::iter(script.clone()).chain(futures::stream::pending()),
                 )))
+            }
+            Subscribe::Feed(seen, streams) => {
+                seen.lock().unwrap().push(request.into_inner());
+                let (tx, rx) = mpsc::unbounded_channel();
+                streams.lock().unwrap().push(tx);
+                Ok(Response::new(Box::pin(futures::stream::unfold(
+                    rx,
+                    |mut rx| async move { rx.recv().await.map(|item| (item, rx)) },
+                ))))
             }
         }
     }
@@ -328,7 +357,9 @@ async fn a_rank_worker_indexes_its_ranks_batches_only() {
             Ok(ranked(44, 3_000, 2, None)),
         ]
     };
-    for (pinned, indexed) in [(Some(1), 2), (Some(0), 2), (None, 3)] {
+    // Shared rows map unranked batches (`dp_rank = None`) to rank 0, so a lone
+    // rank-1 worker indexes only rank 1's batch.
+    for (pinned, indexed) in [(Some(1), 1), (Some(0), 2), (None, 3)] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (addr, server) = serve(Subscribe::Once(Arc::clone(&seen), batches())).await;
         let worker = match pinned {
@@ -602,6 +633,122 @@ async fn a_removed_workers_blocks_leave_the_index_off_the_runtime() {
     server.abort();
 }
 
+type Requests = Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>;
+
+/// A worker of `model` behind a scheduler that answers every subscribe call
+/// with a stream that stays open, with the calls that scheduler noted.
+async fn served_worker(model: &str) -> (Arc<dyn Worker>, Requests, JoinHandle<()>) {
+    let seen = Requests::default();
+    let (addr, server) = serve(Subscribe::StreamOpen(Arc::clone(&seen), Vec::new())).await;
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(model))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    (Arc::new(worker), seen, server)
+}
+
+async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !holds() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A worker that a full index refused is interned once the row of another
+/// worker of its model frees, one refused worker for each freed row, and asks
+/// its engine for events from then on. The other keeps its loads-only stream
+/// until a row is its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_refused_by_a_full_index_is_interned_once_a_row_frees() {
+    const MODEL: &str = "crowded-model";
+    let monitor = KvEventMonitor::new();
+    let mut holders = Vec::new();
+    for _ in 0..2 {
+        let (worker, _, server) = served_worker(MODEL).await;
+        monitor
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        holders.push((worker, server));
+    }
+    until("both holders have their rows", || {
+        monitor.get_indexer(MODEL).is_some_and(|index| {
+            holders
+                .iter()
+                .all(|(worker, _)| index.worker_id(worker.url()).is_some())
+        })
+    })
+    .await;
+    let index = monitor.get_indexer(MODEL).expect("the model's index");
+    let mut filled = 0;
+    while index
+        .intern_worker(&format!("grpc://filler:{filled}"))
+        .is_ok()
+    {
+        filled += 1;
+    }
+    assert_eq!(filled, 1022, "the holders have the other two rows");
+
+    let mut refused = Vec::new();
+    for _ in 0..2 {
+        let (worker, seen, server) = served_worker(MODEL).await;
+        monitor
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        refused.push((worker, seen, server));
+    }
+    let asked = |nth: usize| -> Vec<bool> {
+        let seen = refused[nth].1.lock().unwrap();
+        seen.iter().map(|request| request.loads_only).collect()
+    };
+    let interned = |nth: usize| index.worker_id(refused[nth].0.url()).is_some();
+    until("each refused worker streams its loads alone", || {
+        asked(0) == [true] && asked(1) == [true]
+    })
+    .await;
+
+    monitor.on_worker_removed(holders[0].0.url()).await;
+    until("a refused worker takes the freed row", || {
+        interned(0) || interned(1)
+    })
+    .await;
+    let (first, second) = if interned(0) { (0, 1) } else { (1, 0) };
+    until("the interned worker asks its engine for events", || {
+        asked(first) == [true, false]
+    })
+    .await;
+    assert!(!interned(second), "one freed row takes one worker");
+
+    monitor.on_worker_removed(holders[1].0.url()).await;
+    until("the other worker takes the second freed row", || {
+        interned(second)
+    })
+    .await;
+    until("it asks its engine a second time", || {
+        asked(second).len() == 2
+    })
+    .await;
+    assert_eq!(
+        asked(second),
+        [true, false],
+        "it kept its loads stream through the first freed row"
+    );
+
+    for (worker, _, server) in &refused {
+        monitor.on_worker_removed(worker.url()).await;
+        server.abort();
+    }
+    for (_, server) in &holders {
+        server.abort();
+    }
+}
+
 /// When a model's chain KV index has exhausted its worker capacity, an added
 /// worker records `intern_failed` and still falls back to a `loads_only` stream
 /// so pushed load reports reach `WorkerMonitor`.
@@ -695,3 +842,157 @@ async fn an_exhausted_kv_index_falls_back_to_a_loads_only_stream() {
     monitor.on_worker_removed(&worker_url).await;
     server.abort();
 }
+
+#[test]
+fn a_data_parallel_engine_shares_one_events_stream_with_zero_other_rank_drops() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::kv_events::{MAX_CONCURRENT_SINK_REMOVALS, SINK_REMOVAL_PERMITS};
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let ranked = |hash: i64, first_token: u32, seq: u64, dp_rank: i32| {
+                let mut batch = stored_batch(&[(hash, 16)]);
+                if let Some(kv_cache_event::Data::Stored(stored)) = batch.events[0].data.as_mut() {
+                    stored.blocks[0].token_ids = (first_token..first_token + 16).collect();
+                }
+                batch.sequence_number = seq;
+                batch.dp_rank = Some(dp_rank);
+                batch
+            };
+
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let streams = Arc::new(Mutex::new(Vec::new()));
+            let (addr, server) =
+                serve(Subscribe::Feed(Arc::clone(&seen), Arc::clone(&streams))).await;
+            let send = |batch: KvEventBatch| {
+                for tx in streams.lock().unwrap().iter() {
+                    let _ = tx.send(Ok(batch.clone()));
+                }
+            };
+
+            let monitor = KvEventMonitor::new();
+            let ranks: Vec<_> = (0..4).map(|r| rank_worker(addr, r, 4)).collect();
+            for worker in &ranks {
+                monitor
+                    .on_worker_added(worker, SubscriptionKind::Events)
+                    .await;
+            }
+            until("the shared stream subscribes", || {
+                !streams.lock().unwrap().is_empty()
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(seen.lock().unwrap().len(), 1);
+
+            for r in 0..4 {
+                send(ranked(100 + r, 10_000 + r as u32 * 100, 1, r as i32));
+            }
+            let indexer = index_of(&monitor, &ranks[0]);
+            until(
+                "every rank's block enters and carrier counts 4 applied",
+                || {
+                    let all_indexed = ranks.iter().all(|w| {
+                        indexer
+                            .worker_id(w.url())
+                            .is_some_and(|id| indexer.worker_block_count(id) == 1)
+                    });
+                    let applied = ranks[0]
+                        .runtime_state()
+                        .and_then(|s| s.kv_event_totals())
+                        .is_some_and(|t| t.batches[KvBatchDisposition::Applied as usize] == 4);
+                    all_indexed && applied
+                },
+            )
+            .await;
+            assert_eq!(seen.lock().unwrap().len(), 1);
+
+            let rendered = handle.render();
+            for w in &ranks {
+                assert!(
+                    rendered.contains(&format!(
+                        "smg_kv_event_batches_total{{worker=\"{}\",disposition=\"applied\"}} 1",
+                        w.url()
+                    )),
+                    "expected applied=1 for {} in:\n{rendered}",
+                    w.url()
+                );
+                assert!(
+                    rendered.contains(&format!(
+                        "smg_kv_event_gaps_total{{worker=\"{}\",outcome=\"replay_requested\"}}",
+                        w.url()
+                    )),
+                    "expected initialized gap series for {} in:\n{rendered}",
+                    w.url()
+                );
+            }
+            assert!(
+                !rendered.contains("disposition=\"other_rank\""),
+                "0 other_rank drops while all 4 ranks attached:\n{rendered}"
+            );
+
+            // Same-URL non-carrier Events replacement keeps the stream and every rank's blocks.
+            let rank1_replacement = rank_worker(addr, 1, 4);
+            monitor
+                .on_worker_added(&rank1_replacement, SubscriptionKind::Events)
+                .await;
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            for w in &ranks {
+                let id = indexer.worker_id(w.url()).expect("rank stays interned");
+                assert_eq!(indexer.worker_block_count(id), 1);
+            }
+
+            // Exhaust permits and remove non-carrier rank 1: sibling rank 2's batch still lands.
+            let permits = SINK_REMOVAL_PERMITS
+                .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
+                .await
+                .expect("semaphore open");
+            let mut removal = std::pin::pin!(monitor.on_worker_removed(ranks[1].url()));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut removal)
+                    .await
+                    .is_err(),
+                "rank 1's removal waits for a permit"
+            );
+            send(ranked(202, 20_200, 2, 2));
+            let rank2_id = indexer.worker_id(ranks[2].url()).expect("rank 2 interned");
+            until(
+                "sibling rank 2's batch lands while rank 1 waits on permit",
+                || indexer.worker_block_count(rank2_id) == 2,
+            )
+            .await;
+
+            drop(permits);
+            tokio::time::timeout(Duration::from_secs(5), removal)
+                .await
+                .expect("rank 1's removal completes once a permit frees");
+            assert_eq!(
+                indexer
+                    .worker_id(ranks[1].url())
+                    .map_or(0, |id| indexer.worker_block_count(id)),
+                0
+            );
+            assert_eq!(indexer.worker_block_count(rank2_id), 2);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+
+            // Positive control: a batch for the now-removed rank 1 increments other_rank.
+            send(ranked(201, 20_100, 2, 1));
+            until("recorder sees other_rank for detached rank 1", || {
+                handle.render().contains("disposition=\"other_rank\"")
+            })
+            .await;
+
+            monitor.stop().await;
+            server.abort();
+        });
+    });
+}
+
+#[path = "mixed_fleet_recovery.rs"]
+mod mixed_fleet_recovery;

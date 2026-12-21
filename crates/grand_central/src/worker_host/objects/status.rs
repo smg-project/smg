@@ -11,7 +11,7 @@ use smg_worker::{
 
 use super::{
     super::object::{row_status, status},
-    host_count, Laid, Objects, RowRevision, Since,
+    host_count, place_of, Laid, Objects, RowRevision, Since,
 };
 #[cfg(feature = "controller")]
 use crate::worker_host::Lead;
@@ -357,10 +357,23 @@ impl<G: Generation> Objects<G> {
             self.copy_status_alone(store, row, &id);
             return;
         };
+        let copy_overload = self.follows_published_overload();
         let write = |object: &Arc<dyn Worker>| {
-            let next = self
-                .standing_of(&id, object)
-                .and_then(|standing| Self::table_status(store, standing));
+            let row = self
+                .held
+                .read()
+                .rows
+                .get(&id)
+                .filter(|laid| Arc::ptr_eq(&laid.object, object))
+                .map(|laid| (laid.remainder.standing, laid.remainder.overload));
+            let next = row.and_then(|(standing, overload)| {
+                let (told, veto) = store.told_health(standing.row, standing.revision)?;
+                if copy_overload {
+                    let overloaded = self.overload_from_row(overload, veto);
+                    self.registry.set_worker_overloaded(object, overloaded);
+                }
+                Some(status(told))
+            });
             ((), next)
         };
         let revision = object.revision();
@@ -390,13 +403,18 @@ impl<G: Generation> Objects<G> {
         let mut read = standing.remainder.row(standing.object.as_ref());
         read.status = told;
         let object = self.build_again(&read);
+        #[cfg(feature = "in-process")]
+        let stated = self.stated_of(&standing.remainder, object.as_ref());
         let laid = Laid {
             count: host_count::of(&object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
+            #[cfg(feature = "in-process")]
+            stated,
             ..standing
         };
-        self.held.write().replace(row, Some((id.clone(), laid)));
+        let displaced = self.held.write().replace(row, Some((id.clone(), laid)));
+        self.unstage(displaced.as_ref().map(|old| place_of(&old.object)));
     }
 
     pub(super) fn date_status(&self, id: &ObjectId, revision: u64, dating: Dating) {

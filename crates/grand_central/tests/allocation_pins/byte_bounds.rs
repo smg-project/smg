@@ -150,13 +150,13 @@ fn a_pinned_session_key_stays_within_its_byte_bound() {
 #[cfg(feature = "in-process")]
 mod in_process {
     use smg_grand_central::{
-        document::{AppliedSpec, PolicySpec},
-        engine::{InProcess, LentList, ListCell, PlaceRequest, WorkerLists},
+        document::{AppliedSpec, PolicySpec, TenantSpec},
+        engine::{fingerprint, InProcess, LentList, ListCell, PlaceRequest, WorkerLists},
         stages::StageRegistry,
     };
 
     use crate::{
-        bytes_held,
+        allocations_during, bytes_held,
         in_process::{ready_list, MODEL},
     };
 
@@ -220,5 +220,63 @@ mod in_process {
             }
         }
         assert!(outside.is_empty(), "{}", outside.join("; "));
+    }
+
+    /// A limit keeps the amounts of the tenants it names beside its counters: a full limit that
+    /// names a tenant holds each counter within the plain bound, and the named tenant's request
+    /// allocates as another tenant's does.
+    #[test]
+    #[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
+    fn a_limit_that_names_a_tenant_keeps_each_counter_within_the_plain_bound() {
+        const TENANTS: u64 = 65_536;
+        const WARM: usize = 512;
+        let list = ready_list(2);
+        let limit =
+            r#"{"requests_per_minute":1000,"tenants":{"team-a":{"requests_per_minute":2000}}}"#;
+        let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+        let admission =
+            serde_json::from_str(&format!(r#"{{"share":1.0,"rate_limits":[{limit}]}}"#))
+                .expect("an admission whose limit names a tenant");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let listed = ("team-a".to_owned(), TenantSpec::default());
+        document.tenants.extend([listed]);
+        let stages = StageRegistry::builtin().stating_tenants();
+        let spec = AppliedSpec::validate_in(&document, &stages, &[])
+            .expect("the limit that names a tenant validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        let named = fingerprint(b"team-a");
+        let hash_of = |tenant: u64| tenant.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        request.tenant_hash = named;
+        for _ in 0..WARM {
+            drop(engine.place(&request).expect("warm-up places"));
+        }
+        let added = TENANTS - 1;
+        let before = bytes_held();
+        for tenant in 2..=TENANTS {
+            request.tenant_hash = hash_of(tenant);
+            drop(engine.place(&request).expect("tenant places"));
+        }
+        let held = bytes_held() - before;
+        let a_tenant = u64::try_from(held).expect("a count of bytes") / added;
+        println!(
+            "RESULT metric=gc_tenant_counter_beside_named_bytes value={a_tenant} unit=bytes spread=0 total={held}"
+        );
+        assert!(
+            (60..=72).contains(&a_tenant),
+            "{held} bytes for {added} added tenants, {a_tenant} a tenant"
+        );
+        let mut allocations = |tenant: u64| {
+            request.tenant_hash = tenant;
+            allocations_during(|| drop(engine.place(&request).expect("a placement"))).1
+        };
+        assert_eq!(
+            allocations(named),
+            allocations(hash_of(2)),
+            "the named tenant's amounts are found with no allocation"
+        );
     }
 }

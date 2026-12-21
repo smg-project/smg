@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 
 use super::{
     basic::{
-        BasicWorker, CardProviders, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
+        BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
         WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
@@ -71,6 +71,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
+    /// The operator's raw card from registration; carried by `carrying`,
+    /// cleared by `from_spec`.
+    pub(crate) operator_card: Option<Arc<ModelCard>>,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -103,6 +106,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            operator_card: None,
         }
     }
 
@@ -135,6 +139,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
+            builder.operator_card.clone_from(&previous.operator_card);
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
@@ -482,7 +487,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let resilience = self.resilience.unwrap_or_default();
 
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
-        let card_providers = Arc::new(CardProviders::from_spec(metadata.spec.models.all()));
+        let card_index = Arc::new(CardIndex::from_spec(metadata.spec.models.all()));
 
         BasicWorker {
             grpc_dial: Default::default(),
@@ -507,14 +512,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             superseded: AtomicBool::new(false),
             reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
-            models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
-            card_providers,
+            card_index,
             http_client,
             http_request_base_url: self.http_request_base_url,
             status_tables: StatusTables::of(&resilience),
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
+            operator_card: self.operator_card,
         }
     }
 }

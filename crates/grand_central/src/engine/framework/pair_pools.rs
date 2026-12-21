@@ -1,5 +1,7 @@
 use rustc_hash::FxHashMap;
 
+#[cfg(feature = "in-process")]
+use super::pair_classes::PartnerClasses;
 #[cfg(doc)]
 use super::Engine;
 use super::{column_fits, debug_assert_cells, debug_assert_indexed, ClassBits};
@@ -31,6 +33,8 @@ pub struct PairPools<'a> {
     pub(crate) prefill_places: Option<&'a FxHashMap<WorkerId, u32>>,
     /// `None` when duplicate ids exist.
     pub(crate) decode_places: Option<&'a FxHashMap<WorkerId, u32>>,
+    #[cfg(feature = "in-process")]
+    pub(crate) classes: Option<&'a PartnerClasses>,
 }
 
 /// Maps each prefill class to its partner decode classes.
@@ -38,6 +42,19 @@ pub struct PairPools<'a> {
 pub struct PairTable<'a> {
     ends: &'a [u32],
     classes: &'a [u32],
+}
+
+#[inline]
+fn extend_key(classes: &mut Vec<u32>, open: impl Iterator<Item = u32>) -> u32 {
+    let hash = open.fold(0x811c_9dc5_u32, |h, class| {
+        classes.push(class);
+        (h ^ class).wrapping_mul(0x0100_0193)
+    });
+    if classes.is_empty() {
+        0
+    } else {
+        hash.max(1)
+    }
 }
 
 impl<'a> PairTable<'a> {
@@ -158,13 +175,20 @@ impl<'a> PairTable<'a> {
         open: impl Iterator<Item = u32>,
         classes: &mut Vec<u32>,
         marks: &mut ClassBits,
-    ) {
+    ) -> u32 {
         classes.clear();
         if self.is_empty() {
             classes.extend(open);
             classes.sort_unstable();
-            classes.dedup();
-            return;
+            let (mut last, mut hash) = (None, 0x811c_9dc5_u32);
+            classes.retain(|&class| {
+                let keep = last.replace(class) != Some(class);
+                if keep {
+                    hash = (hash ^ class).wrapping_mul(0x0100_0193);
+                }
+                keep
+            });
+            return last.map_or(0, |_| hash.max(1));
         }
         let width = self.width();
         marks.reset(width);
@@ -183,11 +207,13 @@ impl<'a> PairTable<'a> {
             }
         }
         if any {
-            classes.extend(
+            return extend_key(
+                classes,
                 self.prefill_classes()
                     .filter(|class| self.of(class).iter().any(|&listed| marks.has(listed))),
             );
         }
+        0
     }
 
     pub(super) fn listed(&self, classes: &mut Vec<u32>, marks: &mut ClassBits) {
@@ -249,14 +275,13 @@ impl<'a> FirstPartners<'a> {
         table: &PairTable<'_>,
         marks: &ClassBits,
         classes: &mut Vec<u32>,
-    ) -> bool {
+    ) -> u32 {
         if table.is_empty() {
-            return false;
+            return 0;
         }
         classes.clear();
         let open = |class: &u32| self.of(*class).iter().any(|&listed| marks.has(listed));
-        classes.extend(self.lists.prefill_classes().filter(open));
-        !classes.is_empty()
+        extend_key(classes, self.lists.prefill_classes().filter(open))
     }
 
     /// Checks this subset's layout and that each first partner pairs with its prefill class in
@@ -309,6 +334,18 @@ impl<'a> PairPools<'a> {
         } else {
             self.table.of(class)
         }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(super) fn partner_id(&self, class: u32, firsts: bool) -> u32 {
+        self.classes.map_or(
+            if !firsts && self.table.is_empty() {
+                class
+            } else {
+                0
+            },
+            |c| c.partner_id(class, firsts),
+        )
     }
 
     /// Returns `None` for a nonempty column of the wrong length.

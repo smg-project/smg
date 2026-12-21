@@ -6,53 +6,72 @@ use std::{collections::HashSet, fmt};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{map::Entry, Map, Number, Value};
 
+#[cold]
+#[inline(never)]
+fn duplicate_field_error<E: Error>(key: &str) -> E {
+    Error::custom(format_args!("duplicate field `{key}`"))
+}
+
 /// The entries of an object, each value read by [`StrictValue`]: the read
 /// costs what the plain value read costs.
+#[inline(never)]
 pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
     entries: &mut A,
 ) -> Result<Map<String, Value>, A::Error> {
-    entries_with(entries, |_, entries| entries.next_value_seed(StrictValue))
-}
-
-/// The entries of an object, each value read by `read`, which is given the
-/// value's key. A repeated key is refused when it is met, before its value is read.
-pub(crate) fn entries_with<'de, A, F>(
-    entries: &mut A,
-    mut read: F,
-) -> Result<Map<String, Value>, A::Error>
-where
-    A: MapAccess<'de>,
-    F: FnMut(&str, &mut A) -> Result<Value, A::Error>,
-{
+    let Some(first_key) = entries.next_key::<String>()? else {
+        return Ok(Map::new());
+    };
+    let first_value = entries.next_value_seed(StrictValue)?;
     let mut fields = Map::new();
+    fields.insert(first_key, first_value);
     while let Some(key) = entries.next_key::<String>()? {
         let slot = match fields.entry(key) {
-            Entry::Occupied(slot) => {
-                return Err(Error::custom(format!("duplicate field `{}`", slot.key())));
-            }
+            Entry::Occupied(slot) => return Err(duplicate_field_error(slot.key())),
             Entry::Vacant(slot) => slot,
         };
-        let value = read(slot.key().as_str(), entries)?;
+        let value = entries.next_value_seed(StrictValue)?;
         slot.insert(value);
     }
     Ok(fields)
 }
 
+#[inline(never)]
+fn strict_fields_hashed<'de, A: MapAccess<'de>>(
+    entries: &mut A,
+    mut fields: Vec<(String, Value)>,
+    mut key: String,
+) -> Result<Vec<(String, Value)>, A::Error> {
+    let mut hashed: HashSet<String> = HashSet::with_capacity(fields.len() + 1);
+    for (known, _) in &fields {
+        hashed.insert(known.clone());
+    }
+    loop {
+        if !hashed.insert(key.clone()) {
+            return Err(duplicate_field_error(&key));
+        }
+        fields.push((key, entries.next_value_seed(StrictValue)?));
+        let Some(next) = entries.next_key::<String>()? else {
+            return Ok(fields);
+        };
+        key = next;
+    }
+}
+
 pub(crate) fn strict_fields<'de, A: MapAccess<'de>>(
     entries: &mut A,
 ) -> Result<Vec<(String, Value)>, A::Error> {
+    let Some(first_key) = entries.next_key::<String>()? else {
+        return Ok(Vec::new());
+    };
+    let first_value = entries.next_value_seed(StrictValue)?;
     let mut fields: Vec<(String, Value)> = Vec::with_capacity(8);
-    let mut hashed: Option<HashSet<String>> = None;
+    fields.push((first_key, first_value));
     while let Some(key) = entries.next_key::<String>()? {
-        let repeated = if fields.len() < WALKED_KEYS {
-            fields.iter().any(|(known, _)| *known == key)
-        } else {
-            let hashed = hashed
-                .get_or_insert_with(|| fields.iter().map(|(known, _)| known.clone()).collect());
-            !hashed.insert(key.clone())
-        };
-        if repeated {
-            return Err(Error::custom(format!("duplicate field `{key}`")));
+        if fields.len() == WALKED_KEYS {
+            return strict_fields_hashed(entries, fields, key);
+        }
+        if fields.iter().any(|(known, _)| *known == key) {
+            return Err(duplicate_field_error(&key));
         }
         fields.push((key, entries.next_value_seed(StrictValue)?));
     }
@@ -68,6 +87,7 @@ pub(crate) struct StrictValue;
 impl<'de> DeserializeSeed<'de> for StrictValue {
     type Value = Value;
 
+    #[inline]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
         deserializer.deserialize_any(self)
     }
@@ -80,50 +100,69 @@ impl<'de> Visitor<'de> for StrictValue {
         formatter.write_str("any valid JSON value")
     }
 
+    #[inline]
     fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
         Ok(Value::Bool(value))
     }
 
+    #[inline]
     fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
         Ok(Value::Number(value.into()))
     }
 
+    #[inline]
     fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
         Ok(Value::Number(value.into()))
     }
 
+    #[inline]
     fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
         Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
     }
 
+    #[inline]
     fn visit_str<E>(self, value: &str) -> Result<Value, E> {
         Ok(Value::String(value.to_owned()))
     }
 
+    #[inline]
+    fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    #[inline]
     fn visit_string<E>(self, value: String) -> Result<Value, E> {
         Ok(Value::String(value))
     }
 
+    #[inline]
     fn visit_none<E>(self) -> Result<Value, E> {
         Ok(Value::Null)
     }
 
+    #[inline]
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
         deserializer.deserialize_any(self)
     }
 
+    #[inline]
     fn visit_unit<E>(self) -> Result<Value, E> {
         Ok(Value::Null)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut elements: A) -> Result<Value, A::Error> {
-        let mut values = Vec::new();
+        const MAX_PREALLOC: usize = 1usize << (4096 / size_of::<Value>()).ilog2();
+        let mut values = match elements.size_hint() {
+            Some(hint) => Vec::with_capacity(hint.min(MAX_PREALLOC)),
+            None => Vec::new(),
+        };
         while let Some(value) = elements.next_element_seed(StrictValue)? {
             values.push(value);
         }
         Ok(Value::Array(values))
     }
 
+    #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
         strict_entries(&mut entries).map(Value::Object)
     }
@@ -186,6 +225,77 @@ mod tests {
                     .starts_with(&format!("duplicate field `{key}`")),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn strict_fields_and_entries_handle_empty_boundary_and_duplicate_before_value() {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = Vec<(String, Value)>;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+                strict_fields(&mut entries)
+            }
+        }
+        let read_fields = |text: &str| {
+            let mut de = serde_json::Deserializer::from_str(text);
+            de.deserialize_map(Fields)
+        };
+        let read_value = |text: &str| {
+            let mut de = serde_json::Deserializer::from_str(text);
+            DeserializeSeed::deserialize(StrictValue, &mut de)
+        };
+
+        assert!(read_fields("{}").unwrap().is_empty());
+        assert_eq!(read_value("{}").unwrap(), Value::Object(Map::new()));
+        assert_eq!(read_value("[]").unwrap(), Value::Array(Vec::new()));
+
+        let sixteen: String = (0..WALKED_KEYS)
+            .map(|i| format!(r#""k{i}":{i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ok16 = read_fields(&format!("{{{sixteen}}}")).unwrap();
+        assert_eq!(ok16.len(), WALKED_KEYS);
+        let ok17 = read_fields(&format!(r#"{{{sixteen},"k16":16}}"#)).unwrap();
+        assert_eq!(ok17.len(), WALKED_KEYS + 1);
+
+        let dup17 = read_fields(&format!(r#"{{{sixteen},"k0":99}}"#)).unwrap_err();
+        assert!(
+            dup17.to_string().starts_with("duplicate field `k0`"),
+            "{dup17}"
+        );
+
+        let dup_before_bad_val_fields = read_fields(r#"{"a":1,"a":@}"#).unwrap_err();
+        assert!(
+            dup_before_bad_val_fields
+                .to_string()
+                .starts_with("duplicate field `a`"),
+            "{dup_before_bad_val_fields}"
+        );
+        let dup_before_bad_val_entries = read_value(r#"{"a":1,"a":@}"#).unwrap_err();
+        assert!(
+            dup_before_bad_val_entries
+                .to_string()
+                .starts_with("duplicate field `a`"),
+            "{dup_before_bad_val_entries}"
+        );
+
+        for len in [0usize, 1, 16, 32, 33, 64, 225, 256] {
+            let input = Value::Array((0..len).map(|i| Value::from(i as u64)).collect());
+            let parsed = DeserializeSeed::deserialize(StrictValue, input).unwrap();
+            let Value::Array(items) = parsed else {
+                panic!("expected array");
+            };
+            assert_eq!(items.len(), len);
+            let want_cap = if len <= 32 {
+                len
+            } else {
+                len.next_power_of_two()
+            };
+            assert_eq!(items.capacity(), want_cap, "len={len}");
         }
     }
 }

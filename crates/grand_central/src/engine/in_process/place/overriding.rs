@@ -15,7 +15,7 @@
 use super::{declined, encode, pair, placed_under, single, Call, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
-        decision::PROFILE_OVERRIDE,
+        decision::{ShedReason, PROFILE_OVERRIDE},
         decision_engine::DecisionRefused,
         in_process::{
             document::{InForce, Nameable},
@@ -76,6 +76,11 @@ impl InProcess {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
+        if let Err(Unplaced::Shed { reason, .. }) = placed {
+            if reason == ShedReason::Saturated {
+                super::super::refusal::told_overload(request.refusal_block_kept);
+            }
+        }
         #[cfg(feature = "follower")]
         let placed = self.marked(request.without_controller, placed);
         // A match, not `?`: a shed is counted on the other arm.
@@ -96,7 +101,7 @@ impl InProcess {
         document: &'d InForce,
         request: &PlaceRequest<'_>,
         profile: &[u8],
-    ) -> Result<(Option<Nameable<'d>>, Option<u16>), Unplaced> {
+    ) -> Result<(Option<Nameable<'d>>, Option<u32>), Unplaced> {
         let (binding, held) = self.naming_binding(document, request)?;
         match binding.map(|binding| document.named(binding, profile)) {
             Some(Ok(named)) => Ok((named, held)),
@@ -110,7 +115,7 @@ impl InProcess {
         &'static self,
         document: &InForce,
         request: &PlaceRequest<'_>,
-    ) -> Result<(Option<u32>, Option<u16>), Unplaced> {
+    ) -> Result<(Option<u32>, Option<u32>), Unplaced> {
         let engine = document.spec.engine();
         match engine.binding_position(request.model, request.phase()) {
             None if engine.names_any() && engine.matches_requests() => {
@@ -141,10 +146,10 @@ impl InProcess {
         &'static self,
         document: &InForce,
         request: &PlaceRequest<'_>,
-    ) -> Result<(Option<u32>, Option<u16>), Unplaced> {
+    ) -> Result<(Option<u32>, Option<u32>), Unplaced> {
         let maker = Made::new(self, request, &[]);
         let found = self.taker_by(document, &maker).map_err(Unplaced::Refused)?;
-        let held = maker.hashes.get().and_then(PromptHashes::held_blocks);
+        let held = maker.hashes.get().and_then(PromptHashes::held_tokens);
         Ok((found, held))
     }
 
@@ -168,7 +173,7 @@ impl InProcess {
 fn placed_by_count<'a>(
     own: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
-    held: u16,
+    held: u32,
 ) -> Result<Placement<'a>, Unplaced> {
     let _made = own.band_made(request, true);
     let spec = &own.document.spec;
@@ -180,7 +185,7 @@ fn placed_by_count<'a>(
     let mut call = Call::default();
     let kept = own.caught(|| {
         let maker = Made::asked(own, request, &call);
-        maker.hashes_of_call(spec, false).keep_held_blocks(held);
+        maker.hashes_of_call(spec, false).keep_held_tokens(held);
         Ok(())
     });
     kept.map_err(Unplaced::Refused)?;

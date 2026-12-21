@@ -11,6 +11,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     health::circuit_breaker::CircuitBreaker,
     identity::basic::{BasicWorker, Worker},
+    load::state::LoadReceiver,
 };
 use tonic::Status;
 use tracing::{debug, error};
@@ -81,7 +82,7 @@ pub(crate) fn released(
         Some(lease) => store.hand(hand, lease, Said::Released(side, reason)),
         None => {
             if let Some(What::Ticket(ticket)) = frame.what {
-                ticket_given_up(store, hand.gateway(), ticket);
+                ticket_given_up(store, hand.gateway(), ticket, reason);
             }
         }
     }
@@ -91,9 +92,15 @@ pub(crate) fn released(
 /// Gives up `ticket` in the engine's file at the word of `gateway`: its `Released` names the
 /// ticket, or the answer that minted it did not leave. Such an answer tells its gateway no number,
 /// so nobody holds the ticket; it would keep its place to its turn, and that turn's booking to the
-/// dispatch deadline.
-pub(crate) fn ticket_given_up(store: &MemoryStore, gateway: GatewayId, ticket: u64) {
-    store.with_snapshot(|world| world.front().given_up_by(gateway, ticket));
+/// dispatch deadline. `reason` is the frame's, and abandoned for such an answer: an expired ticket
+/// is counted as `waited`, and any other as `client`.
+pub(crate) fn ticket_given_up(
+    store: &MemoryStore,
+    gateway: GatewayId,
+    ticket: u64,
+    reason: ReleaseReason,
+) {
+    store.with_snapshot(|world| world.front().given_up_by(gateway, ticket, reason));
 }
 
 /// Whether `lease` is a gateway's own id ([`LeaseId::OWN`]).
@@ -105,9 +112,16 @@ pub(super) const fn own(lease: LeaseId) -> bool {
 
 /// Give it before the deciders start; the first word a store is given stays, the answer says
 /// whether this one was kept, and a replica's own must be.
-pub(crate) fn tells(store: &MemoryStore, objects: &Arc<Objects<Members>>) -> bool {
+pub(crate) fn tells(
+    store: &MemoryStore,
+    objects: &Arc<Objects<Members>>,
+    loads: LoadReceiver,
+) -> bool {
     let objects = Arc::clone(objects);
     store.tell_through(move |store, world, found, said, by| {
+        if let Said::Completed(outcome) = &said {
+            super::frame_loads::completed(store, world, (&objects, &loads), (found, outcome));
+        }
         told(store, world, found, said, by, |id, rank| {
             objects.lists_rank(id, rank)
         });

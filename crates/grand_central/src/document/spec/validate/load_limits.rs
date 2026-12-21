@@ -18,12 +18,12 @@
 //! in its own mode. The words of a load limit are asked of an admission that states one: an
 //! admission with no load limit holds no request, reads no pool, and keeps no count of sends.
 
-use std::sync::Arc;
+use std::{array, sync::Arc};
 
 use super::{
     admission::{
-        bands_of, keep_one_tally, limit_of, profile_of, reached, whole_percent, LIMIT_FORMS, UNSET,
-        WHOLE_HEADROOM, WHOLE_REOPEN,
+        bands_of, keep_one_tally, limit_of, profile_of, reached, reads_sent_tally, whole_percent,
+        LIMIT_FORMS, UNSET, WHOLE_HEADROOM, WHOLE_REOPEN,
     },
     named_term,
     profile::mean_prefill,
@@ -35,11 +35,15 @@ use crate::{
         BindingSpec, PolicySpec, QueueOrder, QueuePreemptible, SpecError,
         MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
     },
-    engine::framework::{
-        admission::{
-            percent_of, put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule, OwnLimit,
+    engine::{
+        framework::{
+            admission::{
+                percent_of, put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule,
+                OwnLimit,
+            },
+            limits::Limit,
         },
-        limits::Limit,
+        view::fingerprint,
     },
     load::signals::SignalColumn,
     stages::cost_terms::{Coefficients, CostTerm},
@@ -85,9 +89,8 @@ pub(super) fn admitted_of(
     host: HostShare,
     deferred: &mut Deferred,
 ) -> Result<Option<Admitted>, SpecError> {
-    let max_age = spec.view.max_report_age_ms;
-    let max_age_micros = max_age.map_or(u64::MAX, |ms| ms.saturating_mul(1000));
-    let mut admitted = Admitted::new(spec.bindings.len(), max_age_micros);
+    let mut admitted = Admitted::new(spec.bindings.len());
+    admitted.set_generation(spec.generation);
     let (mut any, mut reads) = (false, false);
     for (name, admission) in &spec.admissions {
         let bindings = spec.bindings.iter().enumerate();
@@ -102,7 +105,7 @@ pub(super) fn admitted_of(
         for (place, binding) in &named {
             let path = || format!("bindings[{place}].admission");
             // A load limit reads one count of sends a side: the first binding's.
-            if admission.scheduler.is_some() && !keep_one_tally(first, binding, &spec.profiles) {
+            if reads_sent_tally(admission) && !keep_one_tally(first, binding, &spec.profiles) {
                 deferred.note(path(), SECOND_TALLY);
             }
         }
@@ -212,9 +215,10 @@ pub(super) fn admitted_of(
             });
         }
         let places = || named.iter().map(|(place, _)| *place);
+        let reads_sends = rules.iter().any(LoadLimitRule::reads_sends);
         // Under `auto`, a host that states its count of hosts follows it; a host that states no
         // count is one host alone.
-        let stated = if admission.scheduler.is_none() && admission.rate_limits.is_empty() {
+        let stated = if !reads_sends && admission.rate_limits.is_empty() {
             Some(1.0)
         } else {
             admission.share_stated()
@@ -229,14 +233,19 @@ pub(super) fn admitted_of(
         };
         if !admission.rate_limits.is_empty() {
             let built = |limit: &AdmissionRateLimit| {
-                let [(_, requests), (_, tokens), kinds @ ..] = limit.amounts();
-                let kinds = kinds.map(|(_, amount)| amount);
+                let stated = limit.amounts().map(|(_, amount)| amount);
+                let [requests, tokens, kinds @ ..] = stated;
+                let named = limit.tenants.iter().map(|(id, entry)| {
+                    let own = entry.amounts();
+                    let amounts = array::from_fn(|at| own[at].or(stated[at]));
+                    (fingerprint(id.as_bytes()), amounts)
+                });
                 let enforces = limit.mode == AdmissionMode::Enforce;
                 let seconds = limit.burst_s;
                 let limit = Limit::new(limit.by, requests, tokens, share);
                 let limit = limit.with_kinds(kinds, share).bursting(seconds);
                 let limit = if follows { limit.following() } else { limit };
-                limit.enforcing(enforces)
+                limit.naming(named, share).enforcing(enforces)
             };
             admitted.limit(
                 name,
@@ -245,9 +254,24 @@ pub(super) fn admitted_of(
             );
         }
         if load_limited {
+            let load_share = if reads_sends {
+                if follows {
+                    Hold::FOLLOWS
+                } else {
+                    share
+                }
+            } else {
+                1.0
+            };
             let (bands, hold) = match &admission.scheduler {
-                Some(scheduler) => hold_of(scheduler, if follows { Hold::FOLLOWS } else { share }),
-                None => ((i32::MAX, i32::MIN), Hold::NONE),
+                Some(scheduler) => hold_of(scheduler, load_share),
+                None => (
+                    (i32::MAX, i32::MIN),
+                    Hold {
+                        share: load_share,
+                        ..Hold::NONE
+                    },
+                ),
             };
             admitted.admit(name, bands, rules, hold, places());
         }
@@ -278,8 +302,7 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         }
     };
     let plain = |queue: &&AdmissionQueue| {
-        queue.reserved_share == 0.0
-            && queue.starvation_threshold_ms.is_none()
+        queue.starvation_threshold_ms.is_none()
             && queue.order.unwrap_or_default() == QueueOrder::Fifo
             && queue.size == Some(queue_size)
             && !queue.can_preempt
@@ -294,11 +317,16 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         starvation_threshold_ms: queue.starvation_threshold_ms.unwrap_or(0),
         queue_size: queue.size.unwrap_or(0),
         queue_order: queue.order.unwrap_or_default(),
-        reserved_share: queue.reserved_share,
+        limit_percent: queue.limit_percent,
     };
     let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
     let entries = BandEntries::of(queues.iter().filter(gives_entry).map(entry));
-    let entries = entries.over(queues.iter().map(|queue| bands_of(queues, queue).1));
+    let ceilings = queues
+        .iter()
+        .map(|queue| (bands_of(queues, queue), queue.limit_percent));
+    let entries = entries
+        .over(queues.iter().map(|queue| bands_of(queues, queue).1))
+        .lowering(ceilings);
     let rights = queues.iter().filter(gives_entry);
     let rights = rights.map(|queue| (queue.can_preempt && enforce, reach(queue)));
     let hold = Hold {

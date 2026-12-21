@@ -27,6 +27,7 @@ use zeromq::{
     DealerSocket, Endpoint, SocketOptions, SubSocket, ZmqError, ZmqMessage,
 };
 
+pub(crate) use crate::load_report::Sample;
 use crate::{
     engine_link::EngineLink,
     kv_history::{EncodedBatch, History, Window},
@@ -447,9 +448,76 @@ pub(crate) fn install_handshake_relay(
     boot_replay_endpoint: &str,
     boot_topic: &str,
 ) {
-    if locality == EndpointLocality::SameHost {
+    let (managed, _) = crate::engine_link::client_managed_ranks(client);
+    let expected = client.engine_count();
+    let same_host = locality == EndpointLocality::SameHost;
+    let covers = |r: Arc<KvEventRelay>| {
+        managed.len() == expected
+            && managed
+                .iter()
+                .all(|&rank| r.sources().iter().any(|s| s.rank == rank))
+    };
+    if same_host && shared.kv_relay().is_none_or(covers) {
         return;
     }
+    if same_host {
+        let boot_ranks: Vec<i32> = shared
+            .kv_relay()
+            .map(|r| r.sources().iter().map(|s| s.rank).collect())
+            .unwrap_or_default();
+        warn!(?boot_ranks, managed_ranks = ?managed, "reconciling same-host boot KV-event relay");
+    }
+    let install_offset = || {
+        let replay = (!boot_replay_endpoint.is_empty()).then_some(boot_replay_endpoint);
+        let mut sources = Vec::with_capacity(managed.len());
+        let (mut endpoints, mut replays) = (BTreeSet::new(), BTreeSet::new());
+        let mut duplicate = false;
+        for &rank in &managed {
+            if let Ok(off) = u32::try_from(rank) {
+                let endpoint = endpoint_for_rank(boot_endpoint, off);
+                let replay_endpoint = replay.map(|ep| endpoint_for_rank(ep, off));
+                duplicate |= !endpoints.insert(endpoint.clone())
+                    || replay_endpoint
+                        .as_ref()
+                        .is_some_and(|ep| !replays.insert(ep.clone()));
+                sources.push(RankSource {
+                    rank,
+                    endpoint,
+                    replay_endpoint,
+                    topic: None,
+                });
+            }
+        }
+        if !boot_endpoint.is_empty()
+            && !sources.is_empty()
+            && sources.len() == expected
+            && !duplicate
+        {
+            if !same_host {
+                warn!(
+                    endpoint = %boot_endpoint,
+                    ranks = expected,
+                    "connected engines reported no kv_events_config at handshake; \
+                     falling back to port-offsetting kv_events_endpoint on a \
+                     single host"
+                );
+            }
+            shared.install_kv_relay(KvEventRelay::new(RelayConfig::from_sources(
+                sources, boot_topic,
+            )));
+        } else {
+            warn!(
+                endpoint = %boot_endpoint,
+                replay_endpoint = %boot_replay_endpoint,
+                managed_ranks = ?managed,
+                engines = expected,
+                duplicate,
+                "fallback KV-event sources are not one distinct publisher per connected engine; \
+                 disabling relay"
+            );
+            shared.disable_kv_relay();
+        }
+    };
     match sources_from_engines(client.engines(), locality) {
         HandshakeKvSources::Ready { sources } => {
             let relay = KvEventRelay::new(RelayConfig::from_sources(sources, ""));
@@ -458,6 +526,7 @@ pub(crate) fn install_handshake_relay(
         HandshakeKvSources::Unroutable => {
             shared.disable_kv_relay();
         }
+        HandshakeKvSources::NoneReported if same_host => install_offset(),
         HandshakeKvSources::NoneReported => {
             if shared.kv_relay().is_none() && !boot_endpoint.is_empty() {
                 if let Some(reason) = fallback_refusal_reason(
@@ -476,27 +545,27 @@ pub(crate) fn install_handshake_relay(
                     );
                     shared.disable_kv_relay();
                 } else {
-                    warn!(
-                        endpoint = %boot_endpoint,
-                        ranks = client.engine_count(),
-                        "connected engines reported no kv_events_config at handshake; \
-                         falling back to port-offsetting kv_events_endpoint on a \
-                         single host"
-                    );
-                    if let Some(relay) = KvEventRelay::for_publisher(
-                        boot_endpoint,
-                        Some(boot_replay_endpoint),
-                        boot_topic,
-                        u32::try_from(client.engine_count()).unwrap_or(1),
-                    ) {
-                        shared.install_kv_relay(relay);
-                    } else {
-                        shared.disable_kv_relay();
-                    }
+                    install_offset();
                 }
             } else if shared.kv_relay().is_none() {
                 shared.disable_kv_relay();
             }
+        }
+    }
+}
+
+pub(crate) struct LoadSample {
+    pub(crate) record: common::EngineLoad,
+    pub(crate) sampled_at: Option<Instant>,
+    pub(crate) measured_at: Option<tokio::time::Instant>,
+}
+
+impl LoadSample {
+    pub(crate) fn measured_now(record: common::EngineLoad) -> Self {
+        Self {
+            record,
+            sampled_at: None,
+            measured_at: Some(tokio::time::Instant::now()),
         }
     }
 }
@@ -506,6 +575,11 @@ pub(crate) trait LoadSource: Send + Sync {
     /// relay's to set.
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad>;
 
+    /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+        self.load(dp_rank).map(LoadSample::measured_now)
+    }
+
     /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
     /// snapshot chunk or a `load_only` batch.
     fn note_engine_progress(&self) {}
@@ -513,9 +587,9 @@ pub(crate) trait LoadSource: Send + Sync {
 
 pub(crate) trait RankLoads: Send + Sync {
     /// Status and record come from a single lookup so a snapshot arriving between two reads cannot
-    /// certify an earlier placeholder; `None` while the engine is not connected or past the
-    /// connected ranks.
-    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)>;
+    /// certify an earlier placeholder; `None` while the engine is not connected or for an
+    /// unmanaged rank.
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, Sample)>;
 
     #[cfg(test)]
     fn rank_load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
@@ -526,17 +600,44 @@ pub(crate) trait RankLoads: Send + Sync {
     fn engine_link(&self) -> &EngineLink;
 
     fn rank_count(&self) -> usize;
+
+    fn managed_ranks(&self) -> std::borrow::Cow<'_, [i32]> {
+        self.engine_link().managed_ranks(self.rank_count())
+    }
+
+    fn rank_mask(&self) -> Option<u64> {
+        match self.engine_link().connected_ranks() {
+            Some((_, mask)) => mask,
+            None => {
+                smg_grpc_client::engine_load::dp_rank_mask_of(self.managed_ranks().iter().copied())
+            }
+        }
+    }
 }
 
 /// Sets `waiting_uncached_tokens` from `queued`, the queued token-work each wire puts on its
-/// entry's `num_waiting_uncached_tokens`.
-pub(crate) fn record_with_queue<L>(load: &L, queued: i32) -> common::EngineLoad
+/// entry's `num_waiting_uncached_tokens`, and `age_ms` from `sample` (0 for placeholders).
+pub(crate) fn record_with_queue<L>(load: &L, queued: i32, sample: Sample) -> common::EngineLoad
 where
     common::EngineLoad: for<'a> From<&'a L>,
 {
     let mut record = common::EngineLoad::from(load);
     record.waiting_uncached_tokens = Some(u32::try_from(queued).unwrap_or(0));
+    if let Some(sample) = sample {
+        record.age_ms = ceil_millis(sample.age);
+    }
     record
+}
+
+/// Adds rounded-up time elapsed since `at` to `batch.load.age_ms`.
+pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::time::Instant>) {
+    if let (Some(load), Some(at)) = (batch.load.as_mut(), at) {
+        load.age_ms = load.age_ms.saturating_add(ceil_millis(at.elapsed()));
+    }
+}
+
+fn ceil_millis(duration: Duration) -> u32 {
+    u32::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 
 /// The relay's load source over a servicer state, held weakly (the relay
@@ -548,20 +649,29 @@ pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
     fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.load_sample(dp_rank).map(|sample| sample.record)
+    }
+
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
         let state = self.0.upgrade()?;
         let (mut record, reported) = state.rank_load_with_status(dp_rank)?;
         let engine = state.engine_link();
         record.engine_silence_ms = engine.output_silence_ms();
         record.engine_reports_steps = engine.reports_steps();
         record.prefill_pending_tokens = engine.prefill_pending_tokens();
-        record.dp_rank_count = if reported {
+        record.dp_rank_count = if reported.is_some() {
             u32::try_from(state.rank_count()).ok()
         } else {
             // 0 marks a zero-filled placeholder for an unreported rank so the
             // gateway never certifies it as verified active KV.
             Some(0)
         };
-        Some(record)
+        record.dp_rank_mask = state.rank_mask();
+        Some(LoadSample {
+            record,
+            sampled_at: reported.map(|sample| sample.received_at),
+            measured_at: reported.map(|sample| sample.measured_at),
+        })
     }
 
     fn note_engine_progress(&self) {
@@ -573,6 +683,7 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
 
 pub(crate) struct RankClock {
     last_record: Option<common::EngineLoad>,
+    last_sampled_at: Option<Instant>,
     last_sent_at: Option<tokio::time::Instant>,
     idle_heartbeats: u32,
 }
@@ -581,6 +692,7 @@ impl RankClock {
     pub(crate) const fn new() -> Self {
         Self {
             last_record: None,
+            last_sampled_at: None,
             last_sent_at: None,
             idle_heartbeats: 0,
         }
@@ -589,14 +701,22 @@ impl RankClock {
     pub(crate) fn due(
         &mut self,
         record: &common::EngineLoad,
+        sampled_at: Option<Instant>,
         now: tokio::time::Instant,
         heartbeat_interval: Duration,
         heartbeat_backoff: Duration,
     ) -> bool {
+        let prefill = record
+            .estimated_running_prefill_tokens
+            .zip(record.estimated_prefill_token_rate);
         let changed = self
             .last_record
             .as_ref()
-            .is_none_or(|last| load_changed(last, record));
+            .is_none_or(|last| load_changed(last, record))
+            || (sampled_at.is_some()
+                && sampled_at != self.last_sampled_at
+                && prefill
+                    .is_some_and(|(w, r)| w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0));
         let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
@@ -633,8 +753,14 @@ impl RankClock {
         self.last_sent_at.map(|at| at + after)
     }
 
-    pub(crate) fn sent(&mut self, record: &common::EngineLoad, now: tokio::time::Instant) {
+    pub(crate) fn sent(
+        &mut self,
+        record: &common::EngineLoad,
+        sampled_at: Option<Instant>,
+        now: tokio::time::Instant,
+    ) {
         self.last_record = Some(record.clone());
+        self.last_sampled_at = sampled_at;
         self.last_sent_at = Some(now);
     }
 
@@ -670,6 +796,7 @@ pub(crate) fn load_changed(last: &common::EngineLoad, current: &common::EngineLo
         || last.engine_reports_steps != current.engine_reports_steps
         || last.prefill_pending_tokens != current.prefill_pending_tokens
         || last.dp_rank_count != current.dp_rank_count
+        || last.dp_rank_mask != current.dp_rank_mask
 }
 
 /// Ignore rate noise while publishing meaningful absolute or relative movement.
@@ -1180,7 +1307,6 @@ impl KvEventRelay {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn sources(&self) -> &[RankSource] {
         &self.config.sources
     }
@@ -1736,7 +1862,7 @@ struct Subscriber {
     /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
     /// keep the other ranks' records waiting.
     next_tick: tokio::time::Instant,
-    due: VecDeque<common::KvEventBatch>,
+    due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
 }
@@ -1765,21 +1891,24 @@ impl Subscriber {
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
         let now = tokio::time::Instant::now();
         let rank = batch.dp_rank;
-        batch.load = self
-            .current(rank)
-            .map(|record| self.record(rank, record, false, now));
+        let current = self.current(rank);
+        let (sampled_at, measured_at) = current.as_ref().map_or((None, None), |sample| {
+            (sample.sampled_at, sample.measured_at)
+        });
+        batch.load = current.map(|sample| self.record(rank, sample.record, false, now));
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
             clock.published(now);
             if let Some(record) = &batch.load {
-                clock.sent(record, now);
+                clock.sent(record, sampled_at, now);
             }
         }
+        add_queue_age(&mut batch, measured_at);
         batch
     }
 
-    fn current(&self, rank: Option<i32>) -> Option<common::EngineLoad> {
-        self.source.as_ref()?.load(rank)
+    fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
+        self.source.as_ref()?.load_sample(rank)
     }
 
     fn record(
@@ -1820,30 +1949,32 @@ impl Subscriber {
                 None if self.records_before_first_batch => 0,
                 None => continue,
             };
-            let Some(current) = self.current(Some(rank)) else {
+            let Some(sample) = self.current(Some(rank)) else {
                 continue;
             };
+            let (current, sampled_at) = (sample.record, sample.sampled_at);
             let (interval, backoff) = (self.heartbeat_interval, self.heartbeat_backoff);
             let due = self
                 .clocks
                 .get_mut(index)
-                .is_some_and(|clock| clock.due(&current, now, interval, backoff));
+                .is_some_and(|clock| clock.due(&current, sampled_at, now, interval, backoff));
             if !due {
                 continue;
             }
             // The record read for the change check is the one sent: one build per rank and tick.
             let record = self.record(Some(rank), current, true, now);
             if let Some(clock) = self.clocks.get_mut(index) {
-                clock.sent(&record, now);
+                clock.sent(&record, sampled_at, now);
             }
-            self.due.push_back(common::KvEventBatch {
+            let batch = common::KvEventBatch {
                 sequence_number,
                 timestamp: unix_seconds(),
                 events: Vec::new(),
                 dp_rank: Some(rank),
                 snapshot: None,
                 load: Some(record),
-            });
+            };
+            self.due.push_back((batch, sample.measured_at));
         }
     }
 
@@ -1852,7 +1983,8 @@ impl Subscriber {
             return None;
         }
         loop {
-            if let Some(batch) = self.due.pop_front() {
+            if let Some((mut batch, measured_at)) = self.due.pop_front() {
+                add_queue_age(&mut batch, measured_at);
                 return Some(Ok(batch));
             }
             match &mut self.snapshot {

@@ -347,7 +347,7 @@ fn the_named_rows_replay_answer_for_answer() {
 }
 
 pub const INLINE: &str = r#"{
-  "recorded_from": "4541c6c312394e13b49ae89b91c7321a78ddd270",
+  "recorded_from": "beb90858007f246ae9462bd7c41be89f7c678db9",
   "policy": "pair-named",
   "rows": [
     {
@@ -465,6 +465,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "consistent_hashing",
       "decode_policy": "consistent_hashing",
       "shed": false,
+      "wire": "grpc",
       "target": "0",
       "prefills": [
         {"in_flight": 0, "state": "free", "transport": null},
@@ -591,6 +592,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "consistent_hashing",
       "decode_policy": "power_of_two:least_requests",
       "shed": false,
+      "wire": "grpc",
       "target": "1",
       "prefills": [
         {"in_flight": 0, "state": "free", "transport": null},
@@ -705,6 +707,7 @@ pub const INLINE: &str = r#"{
       "prefill_policy": "power_of_two:least_requests",
       "decode_policy": "consistent_hashing",
       "shed": false,
+      "wire": "grpc",
       "target": "0",
       "prefills": [
         {"in_flight": 1, "state": "free", "transport": null},

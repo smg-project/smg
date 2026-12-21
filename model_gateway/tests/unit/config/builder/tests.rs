@@ -85,7 +85,7 @@ fn a_key_with_nothing_under_it_is_refused_with_its_cure() {
         refusal_of("routing.yaml", text),
         "not a policy spec in yaml: profiles.default.score: invalid type: null, \
              expected a sequence: a key with nothing under it is a null: take the key out, \
-             or write [] or {}"
+             or write []"
     );
 }
 

@@ -1,5 +1,7 @@
 use super::*;
-use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
+#[cfg(feature = "controller")]
+use crate::document::spec::QueuePreemptible;
+use crate::engine::framework::admission::BandTerms;
 
 const NORTH: GatewayId = GatewayId(7);
 const SOUTH: GatewayId = GatewayId(8);
@@ -261,18 +263,18 @@ fn a_request_answered_again_after_a_take_is_no_longer_charged_here() {
 }
 
 #[test]
-fn a_dropped_ticket_keeps_its_count_of_held_blocks_for_its_gateway_only() {
+fn a_dropped_ticket_keeps_its_count_of_held_tokens_for_its_gateway_only() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let asked = Asked {
-        held_blocks: 5,
+        held_tokens: 5,
         ..under(1, NORTH, 1)
     };
     let id = held(tickets.admit(&asked, spec.pool(), &spec, now));
     assert!(tickets.lead_taken(&spec, led(3), now));
 
-    assert_eq!(tickets.held_blocks(id, NORTH, MODEL), Some(5));
-    assert_eq!(tickets.held_blocks(id, SOUTH, MODEL), None);
-    assert_eq!(tickets.held_blocks(id, NORTH, "model-b"), None);
+    assert_eq!(tickets.held_tokens(id, NORTH, MODEL), Some(5));
+    assert_eq!(tickets.held_tokens(id, SOUTH, MODEL), None);
+    assert_eq!(tickets.held_tokens(id, NORTH, "model-b"), None);
 }
 
 #[test]
@@ -479,10 +481,10 @@ fn a_gateway_stating_the_number_of_a_dropped_ticket_of_another_is_given_a_new_nu
 }
 
 #[test]
-fn a_ticket_of_an_earlier_lead_asked_again_keeps_its_count_of_held_blocks() {
+fn a_ticket_of_an_earlier_lead_asked_again_keeps_its_count_of_held_tokens() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let first = Asked {
-        held_blocks: 5,
+        held_tokens: 5,
         ..under(1, NORTH, 1)
     };
     let id = held(tickets.admit(&first, spec.pool(), &spec, now));
@@ -493,7 +495,7 @@ fn a_ticket_of_an_earlier_lead_asked_again_keeps_its_count_of_held_blocks() {
         ..under(3, NORTH, 1)
     };
     assert_eq!(held(tickets.admit(&again, spec.pool(), &spec, now)), id);
-    assert_eq!(tickets.held_blocks(id, NORTH, MODEL), Some(5));
+    assert_eq!(tickets.held_tokens(id, NORTH, MODEL), Some(5));
 }
 
 #[test]
@@ -520,9 +522,9 @@ fn a_charge_of_a_dropped_ticket_goes_when_its_gateway_gives_it_up_or_lets_go() {
     let theirs = held(tickets.admit(&under(1, SOUTH, 3), spec.pool(), &spec, now));
     assert!(tickets.lead_taken(&spec, led(3), now));
 
-    assert!(tickets.give_up_of(SOUTH, given_up, &spec, now));
+    assert!(tickets.give_up_of(SOUTH, given_up, TicketEnd::Client, &spec, now));
     assert!(tickets.own_for(given_up, NORTH, ADMISSION, MODEL, 1));
-    assert!(tickets.give_up_of(NORTH, given_up, &spec, now));
+    assert!(tickets.give_up_of(NORTH, given_up, TicketEnd::Client, &spec, now));
     assert!(!tickets.own_for(given_up, NORTH, ADMISSION, MODEL, 1));
 
     assert!(tickets.let_go(NORTH, &spec, now));
@@ -561,7 +563,7 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
     };
     let held_again_then_given_up: GoesOn = |tickets, spec, id, at| {
         held(asks_again(tickets, spec, id, at));
-        assert!(tickets.give_up_of(NORTH, id, spec, at));
+        assert!(tickets.give_up_of(NORTH, id, TicketEnd::Client, spec, at));
     };
     let held_again_then_swept: GoesOn = |tickets, spec, id, at| {
         held(asks_again(tickets, spec, id, at));
@@ -576,7 +578,14 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
         held(tickets.admit(&again, spec.pool(), spec, at));
     };
     let given_up: GoesOn = |tickets, spec, id, at| {
-        assert!(tickets.give_up_of(NORTH, id, spec, at));
+        assert!(tickets.give_up_of(NORTH, id, TicketEnd::Client, spec, at));
+    };
+    let given_up_as_expired: GoesOn = |tickets, spec, id, at| {
+        assert!(tickets.give_up_of(NORTH, id, TicketEnd::Waited, spec, at));
+    };
+    let given_up_as_expired_late: GoesOn = |tickets, spec, id, at| {
+        let late = at + TERMS.queue_timeout;
+        assert!(tickets.give_up_of(NORTH, id, TicketEnd::Waited, spec, late));
     };
     let let_go: GoesOn = |tickets, spec, _, at| {
         assert!(tickets.let_go(NORTH, spec, at));
@@ -586,7 +595,7 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
     };
     let nothing: GoesOn = |_, _, _, _| {};
     let later = Duration::from_millis(30);
-    let cases: [Case; 10] = [
+    let cases: [Case; 12] = [
         ("fits", fits, Some((TicketEnd::Turn, later))),
         (
             "full",
@@ -614,6 +623,16 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
             Some((TicketEnd::Client, later)),
         ),
         ("given up", given_up, Some((TicketEnd::Client, later))),
+        (
+            "given up as expired",
+            given_up_as_expired,
+            Some((TicketEnd::Waited, later)),
+        ),
+        (
+            "given up as expired, behind its deadline",
+            given_up_as_expired_late,
+            Some((TicketEnd::Waited, TERMS.queue_timeout)),
+        ),
         ("let go", let_go, Some((TicketEnd::Client, later))),
         (
             "swept",
@@ -639,6 +658,28 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
     }
 }
 
+/// A dropped ticket turned before the take counts `waited` to its turn on `Expired`.
+#[cfg(feature = "controller")]
+#[test]
+fn a_dropped_ticket_whose_turn_came_before_the_take_ends_expired_with_its_wait_to_the_turn() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    let turn = now + Duration::from_millis(20);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), turn);
+    assert!(tickets.lead_taken(&spec, led(3), turn));
+
+    let word = turn + Duration::from_secs(1);
+    assert!(tickets.give_up_of(NORTH, id, TicketEnd::Waited, &spec, word));
+    let named = by_name(&spec).into_iter();
+    let ends: Vec<_> = named.map(|(.., end, waited)| (end, waited)).collect();
+    assert_eq!(ends, [(TicketEnd::Waited, turn - now)]);
+    assert!(
+        ended(spec.pool()).is_empty(),
+        "counted once, under its name"
+    );
+}
+
 /// A turn that came starved before a take keeps its request off the eviction list and ends aged.
 #[test]
 fn a_turn_that_came_starved_before_a_take_keeps_its_request_starved() {
@@ -648,7 +689,7 @@ fn a_turn_that_came_starved_before_a_take_keeps_its_request_starved() {
         starvation_threshold_ms: 500,
         queue_size: 3,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let pool = Pool {
         entries: BandEntries::of([ages]),
@@ -719,12 +760,13 @@ fn a_dropped_ticket_whose_admission_a_later_spec_holds_no_more_ends_at_that_spec
                 "{answer:?}"
             );
         } else {
-            assert!(tickets.give_up_of(NORTH, id, &back, applied));
+            assert!(tickets.give_up_of(NORTH, id, TicketEnd::Client, &back, applied));
             assert!(by_name(&back).is_empty(), "its end was counted at the spec");
         }
     }
 }
 
+#[cfg(feature = "controller")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Counted {
     Never,
@@ -741,7 +783,7 @@ fn a_request_whose_turn_came_starved_before_a_take_is_never_put_out() {
         starvation_threshold_ms: 500,
         queue_size: 3,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let spec = || {
         let entries = BandEntries::of([ages]).putting_out([(true, QueuePreemptible::Never)]);
@@ -827,4 +869,65 @@ fn a_request_whose_turn_came_starved_before_a_take_is_never_put_out() {
             .collect();
         assert_eq!(ends, [TicketEnd::Turn], "{case}");
     }
+}
+
+#[test]
+fn leave_all_keeps_waits_for_a_ticket_filed_during_an_unlocked_refresh() {
+    struct FileInGap<'a> {
+        spec: Spec,
+        tickets: &'a Tickets,
+        now: Instant,
+        calls: Cell<u32>,
+    }
+
+    impl Rooms for FileInGap<'_> {
+        type Room<'a>
+            = &'a Pool
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.spec.room(admission, model, pools)
+        }
+
+        fn needs_unobservable_refresh(&self, _room: &&Pool) -> bool {
+            self.calls.get() == 0
+        }
+
+        fn refresh_unobservable(&self, room: &&Pool) {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call == 0 {
+                let put_back = Asked {
+                    minted_under: PUT_BACK,
+                    ..asked(-100, 99)
+                };
+                let _ = self.tickets.admit(&put_back, *room, &self.spec, self.now);
+            }
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let wrapped = FileInGap {
+        spec: Spec::of(0),
+        tickets: &tickets,
+        now,
+        calls: Cell::new(0),
+    };
+    let _first = held(tickets.admit(&under(1, NORTH, 1), wrapped.spec.pool(), &wrapped.spec, now));
+    let _second = held(tickets.admit(&under(1, NORTH, 2), wrapped.spec.pool(), &wrapped.spec, now));
+    assert!(tickets.lead_taken(&wrapped, led(2), now));
+    assert_eq!(wrapped.calls.get(), 1);
+    assert!(
+        wrapped.spec.pool().waits.get(),
+        "ticket filed during unlocked refresh in leave_all must keep room WAITS set"
+    );
 }

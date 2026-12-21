@@ -1,22 +1,16 @@
 //! The words an engine hears, and how it tells them to its session table and stages.
 
 #[cfg(feature = "in-process")]
-use super::admission::booked::pool_of;
-// `Takers` is named only by doc links of this module.
-#[cfg(doc)]
-use super::Takers;
+use super::admission::booked::{pool_of, BookingKey};
 use super::{Engine, StagePlace, Tells};
 #[cfg(feature = "in-process")]
 use crate::engine::decision_engine::HeldDecision;
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
-// `DispatchCredit` is named only by doc links of this module.
-#[cfg(doc)]
+#[cfg(feature = "controller")]
 use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
-#[cfg(all(doc, feature = "in-process"))]
-use crate::{document::spec::Needs, engine::sticky_sessions::SessionTable};
 use crate::{
     engine::{
         decision::{Decision, Target},
@@ -137,6 +131,17 @@ impl Engine {
         self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decode_issued_booked(
+        &self,
+        decode: &Lease,
+        target: &Target,
+        present: impl Fn() -> bool,
+        booked: (BookingKey, bool),
+    ) {
+        self.dispatched_held(decode, target, Side::Decode, 0, present, booked);
+    }
+
     /// Any load limit, even a report-only one, sets `ends_sends` so a later push to a send-reading
     /// limit trusts this engine to have ended every send it counted.
     #[cfg(feature = "controller")]
@@ -236,7 +241,12 @@ impl Engine {
         stated: &impl Stated,
     ) {
         let since = since_decision_micros;
-        if self.tells == Tells::LoadLimitsHolding {
+        let admitted = if self.tells_load_limits() {
+            self.admitted.as_deref()
+        } else {
+            None
+        };
+        if self.ends_by_holding() {
             let held = stated.holding();
             let told = (self.generation, held);
             for credit in &self.sent_credits {
@@ -246,7 +256,7 @@ impl Engine {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
             }
-            if let Some(admitted) = &self.admitted {
+            if let Some(admitted) = admitted {
                 Self::load_limits_take(admitted, lease, target, side, stated, Some(held));
             }
         } else {
@@ -258,7 +268,7 @@ impl Engine {
                     credit.dispatched_from::<false>(told, lease, target, side, since, present);
                 }
             }
-            if let Some(admitted) = &self.admitted {
+            if let Some(admitted) = admitted {
                 Self::load_limits_take(admitted, lease, target, side, stated, None);
             }
         }
@@ -283,11 +293,10 @@ impl Engine {
         let whole = side == Side::Decode;
         let held = held.filter(|_| admitted.sized());
         let held = held.map(|held| if whole { 0 } else { held });
-        if admitted.holds() {
-            if let Some(key) = stated.booked() {
-                if admitted.sent_booked(key, pool_of(side), (worker, rank), (part, held)) {
-                    return;
-                }
+        if let Some(key) = stated.booked() {
+            let pool = (pool_of(side), stated.keeps_booking());
+            if admitted.sent_booked(key, pool, (worker, rank), (part, held)) {
+                return;
             }
         }
         match held {
@@ -382,7 +391,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn ends_by_holding(&self) -> bool {
-        self.tells == Tells::LoadLimitsHolding
+        matches!(self.tells, Tells::EndedHolding | Tells::LoadLimitsHolding)
     }
 
     #[cfg(feature = "in-process")]
@@ -391,6 +400,25 @@ impl Engine {
         for credit in &self.sent_credits {
             credit.send_ended(self.generation, went, lease, side, held);
         }
+        if let Some(admitted) = &self.admitted {
+            admitted.ended_on(went);
+        }
+    }
+
+    /// Profile send counts that track ended requests, paired with this generation's report delay
+    /// in microseconds ([`Self::sent_settings`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn counting_ended(&self) -> impl Iterator<Item = (&DispatchCredit, u64)> {
+        self.sent_credits
+            .iter()
+            .enumerate()
+            .filter_map(|(at, count)| {
+                let delay = self
+                    .sent_settings(at)
+                    .report_delay_ms
+                    .map_or(0, |ms| u64::from(ms) * 1_000);
+                self.sent_counts_ended_at(at).then_some((&**count, delay))
+            })
     }
 
     #[cfg(feature = "in-process")]
@@ -404,6 +432,9 @@ impl Engine {
         };
         for credit in &self.sent_credits {
             credit.sent_ended(self.generation, sent, held);
+        }
+        if let Some(admitted) = &self.admitted {
+            admitted.ended_on(sent.counted().0);
         }
     }
 
@@ -444,14 +475,16 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn sent_admitted(&self, sent: RankSend, present: &impl Fn() -> bool) {
-        let holding = self.tells == Tells::LoadLimitsHolding;
+        let holding = self.ends_by_holding();
         for credit in &self.sent_credits {
             credit.sent_from(self.generation, sent, present, holding);
         }
-        if holding {
-            self.lines_sent(sent, Some(sent.held()));
-        } else {
-            self.lines_sent(sent, None);
+        if self.tells_load_limits() {
+            if holding {
+                self.lines_sent(sent, Some(sent.held()));
+            } else {
+                self.lines_sent(sent, None);
+            }
         }
     }
 
@@ -573,8 +606,13 @@ pub(crate) trait Stated {
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    fn booked(&self) -> Option<super::admission::booked::Key> {
+    fn booked(&self) -> Option<BookingKey> {
         None
+    }
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn keeps_booking(&self) -> bool {
+        false
     }
 }
 
@@ -582,6 +620,19 @@ impl<F: Fn() -> u32> Stated for F {
     #[inline(always)]
     fn holding(&self) -> u32 {
         self()
+    }
+}
+
+#[cfg(feature = "in-process")]
+impl Stated for (BookingKey, bool) {
+    fn holding(&self) -> u32 {
+        0
+    }
+    fn booked(&self) -> Option<BookingKey> {
+        Some(self.0)
+    }
+    fn keeps_booking(&self) -> bool {
+        self.1
     }
 }
 
@@ -627,14 +678,14 @@ impl Issuing for &Engine {
     #[inline(always)]
     fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.ended(held, pools);
+            admitted.bookings().ended(held, pools);
         }
     }
 
     #[inline(always)]
     fn left(self, held: &HeldDecision<'_>) {
         if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
-            admitted.left(held);
+            admitted.bookings().left(held);
         }
     }
 
@@ -723,6 +774,7 @@ impl Issuing for Apart<'_> {
 // of. A word's stages are the ones that take it and whose profile stood.
 #[cfg(feature = "in-process")]
 impl Issuing for Stood<'_> {
+    const BOOKS: bool = true;
     #[inline]
     fn dispatched_table(self, lease: &Lease, target: &Target, side: Side) {
         self.engine.dispatched_table(lease, target, side);

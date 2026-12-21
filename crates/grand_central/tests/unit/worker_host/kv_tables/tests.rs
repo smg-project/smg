@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering;
 use std::{collections::BTreeMap, ops::Deref, sync::Arc};
 
 use kv_index::{chain_prefix_hash, ApplyError, ContentHash, GroupKind, ReferenceIndexer};
@@ -16,6 +18,9 @@ use crate::{
     worker_host::kv_cursor::{RankCursor, GAP_CLEAR_THRESHOLD},
 };
 
+mod concurrent_recovery;
+mod hybrid_and_namespaces;
+mod memory_reclaim;
 mod new_life;
 mod reference;
 
@@ -28,6 +33,23 @@ impl KvTables {
 
     pub(in crate::worker_host) fn holds_lane(&self, id: WorkerId, rank: u16) -> bool {
         self.lane(id, Some(rank)).is_some()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn drop_block_size_shard_before_epoch_bump(&self, model: &str) {
+        let epoch = self.block_sizes_epoch();
+        self.forget_block_size(model);
+        assert_eq!(
+            self.block_sizes_epoch(),
+            epoch.wrapping_add(1),
+            "forget_block_size should remove the model and advance block_sizes_epoch"
+        );
+        self.block_sizes_epoch.store(epoch, Ordering::Release);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn finish_block_size_epoch_bump(&self) {
+        self.block_sizes_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn overlaps(&self, model: &str, hashes: &[u64]) -> Vec<(WorkerId, u32)> {
@@ -1093,6 +1115,144 @@ fn a_forgotten_block_size_is_gone_and_a_new_one_stands() {
     assert_eq!(tables.block_size("other"), Some(64));
     tables.set_block_size(model, 16);
     assert_eq!(tables.block_size(model), Some(16));
+}
+
+#[test]
+fn the_count_of_block_size_changes_moves_only_where_a_size_is_set_or_dropped() {
+    let tables = KvTables::default();
+    let moves = || tables.block_sizes_epoch();
+    tables.set_block_size("m", 32);
+    assert_eq!(moves(), 1, "a size set");
+    tables.set_block_size("m", 16);
+    assert_eq!(moves(), 1, "the setter only raises");
+    tables.forget_block_size("other");
+    assert_eq!(moves(), 1, "a model with no size of record drops none");
+    tables.forget_block_size("m");
+    assert_eq!(moves(), 2, "a size dropped");
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn block_sizes_and_its_epoch_are_read_under_one_lock() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    let tables = KvTables::default();
+    let start = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..5_000 {
+                tables.set_block_size("m", 64);
+                tables.forget_block_size("m");
+            }
+            done.store(true, Ordering::Release);
+        });
+        start.wait();
+        for read in 0..50_000 {
+            let (epoch, sizes) = tables.block_sizes();
+            let expected = if epoch % 2 == 1 {
+                vec![("m".to_owned(), 64)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(sizes, expected, "epoch {epoch} disagreed with sizes");
+            if done.load(Ordering::Acquire) && read >= 100 {
+                break;
+            }
+        }
+    });
+}
+
+#[test]
+fn block_size_reads_without_taking_the_table_lock() {
+    use std::{sync::mpsc, time::Duration};
+
+    let tables = KvTables::default();
+    tables.set_block_size("m", 256);
+    let held = tables.table.lock();
+    let (tx, rx) = mpsc::channel();
+    let found = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = tx.send((tables.block_size("m"), tables.block_size("other")));
+        });
+        let found = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        found
+    });
+    assert_eq!(
+        found,
+        Ok((Some(256), None)),
+        "first block_size lookup after set must read without taking the table lock"
+    );
+
+    tables.forget_block_size("m");
+    let held = tables.table.lock();
+    let (tx, rx) = mpsc::channel();
+    let cleared = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = tx.send(tables.block_size("m"));
+        });
+        let cleared = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        cleared
+    });
+    assert_eq!(
+        cleared,
+        Ok(None),
+        "first block_size lookup after forget must read without taking the table lock"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn block_size_record_generation_advances_across_forget_and_restore() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    let tables = KvTables::default();
+    assert!(!tables.has_block_sizes());
+    tables.set_block_size("m", 256);
+    assert!(tables.has_block_sizes());
+    let first = tables.block_size_entry("m").expect("recorded");
+    assert_eq!(first.1, 256);
+    tables.forget_block_size("m");
+    assert!(!tables.has_block_sizes());
+    assert_eq!(tables.block_size_entry("m"), None);
+    tables.set_block_size("m", 256);
+    let second = tables.block_size_entry("m").expect("restored");
+    assert_eq!(second.1, 256);
+    assert!(second.2 > first.2, "restore must advance generation");
+
+    let start = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..5_000 {
+                tables.set_block_size("c", 64);
+                tables.forget_block_size("c");
+            }
+            done.store(true, Ordering::Release);
+        });
+        start.wait();
+        let mut last_rev = 0;
+        for read in 0..50_000 {
+            if let Some((_, size, rev)) = tables.block_size_entry("c") {
+                assert_eq!(size, 64);
+                assert!(rev >= last_rev, "generation moved backwards");
+                last_rev = rev;
+            }
+            if done.load(Ordering::Acquire) && read >= 100 {
+                break;
+            }
+        }
+    });
 }
 
 #[test]

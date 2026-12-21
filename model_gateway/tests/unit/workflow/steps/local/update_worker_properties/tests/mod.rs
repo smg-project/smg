@@ -2139,3 +2139,277 @@ async fn discovered_bootstrap_port_follows_refresh_and_respects_configured_port(
         Some(9100)
     );
 }
+
+async fn created_local_worker(
+    app_ctx: &Arc<AppContext>,
+    url: &str,
+    own: Option<ModelCard>,
+    discovered: &[(&str, &str)],
+) -> Arc<dyn Worker> {
+    use openai_protocol::worker::WorkerModels;
+    use smg_worker::workflow::{CreateLocalWorkerStep, WorkerKind};
+
+    use crate::workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data};
+
+    let mut spec = WorkerSpec::new(url);
+    if let Some(card) = own {
+        spec.models = WorkerModels::Single(Box::new(card));
+    }
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(app_ctx),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Http);
+    data.http_client_handle = Some(Arc::new(http_client()));
+    data.discovered_labels = labels_of(discovered);
+    let mut registration = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep
+            .execute(&mut registration)
+            .await
+            .unwrap(),
+        StepResult::Success
+    );
+    Arc::clone(&registration.data.actual_workers.as_ref().unwrap()[0])
+}
+
+#[tokio::test]
+async fn a_context_window_set_by_hand_stands_over_a_label_refresh() {
+    let mut windows = Vec::new();
+    for (url, before, now) in [
+        (
+            "http://hand-first:8000",
+            &[("context_length", "4096")][..],
+            &[("context_length", "8192")][..],
+        ),
+        (
+            "http://hand-fallback:8000",
+            &[("context_length", "abc"), ("max_model_len", "4096")][..],
+            &[("context_length", "abc"), ("max_model_len", "8192")][..],
+        ),
+    ] {
+        let app_ctx = make_app_context(&[]);
+        let worker = created_local_worker(
+            &app_ctx,
+            url,
+            Some(ModelCard::new("m").with_context_length(4096)),
+            before,
+        )
+        .await;
+        app_ctx
+            .worker_registry
+            .register(Arc::clone(&worker))
+            .unwrap();
+        let mut refresh = make_refresh_context(Arc::clone(&app_ctx), worker, labels_of(now));
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+        let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+        windows.push((url, rebuilt.context_length("m")));
+    }
+    assert_eq!(
+        windows,
+        vec![
+            ("http://hand-first:8000", Some(4096)),
+            ("http://hand-fallback:8000", Some(4096)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_label_derived_context_window_follows_a_label_refresh_while_an_operator_parser_stands() {
+    let url = "http://derived-window:8000";
+    let app_ctx = make_app_context(&[]);
+    let worker = created_local_worker(
+        &app_ctx,
+        url,
+        Some(ModelCard::new("m").with_tool_parser("json")),
+        &[
+            ("context_length", "abc"),
+            ("max_model_len", "4096"),
+            ("tool_parser", "json"),
+        ],
+    )
+    .await;
+    assert_eq!(worker.context_length("m"), Some(4096));
+    app_ctx
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .unwrap();
+    let fresh = labels_of(&[
+        ("context_length", "abc"),
+        ("max_model_len", "8192"),
+        ("tool_parser", "steptml"),
+    ]);
+    let mut refresh = make_refresh_context(Arc::clone(&app_ctx), worker, fresh);
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+    let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(rebuilt.context_length("m"), Some(8192));
+    assert_eq!(
+        rebuilt.models().remove(0).tool_parser.as_deref(),
+        Some("json")
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_carries_the_card_record_and_a_replacement_drops_it() {
+    let url = "http://carry-replace:8000";
+    let app_ctx = make_app_context(&[]);
+    let worker = created_local_worker(
+        &app_ctx,
+        url,
+        Some(ModelCard::new("m").with_context_length(4096)),
+        &[],
+    )
+    .await;
+    let id = app_ctx
+        .worker_registry
+        .register(Arc::clone(&worker))
+        .unwrap();
+
+    // First refresh adds a matching label and rebuilds via carrying; second moves it.
+    let mut first = make_refresh_context(
+        Arc::clone(&app_ctx),
+        worker,
+        labels_of(&[("context_length", "abc"), ("max_model_len", "4096")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut first).await);
+    let rebuilt = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(
+        rebuilt
+            .metadata()
+            .spec
+            .labels
+            .get("max_model_len")
+            .map(String::as_str),
+        Some("4096")
+    );
+    let mut second = make_refresh_context(
+        Arc::clone(&app_ctx),
+        rebuilt,
+        labels_of(&[("context_length", "abc"), ("max_model_len", "8192")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut second).await);
+    let carried = app_ctx.worker_registry.get_by_url(url).unwrap();
+    assert_eq!(
+        carried
+            .metadata()
+            .spec
+            .labels
+            .get("max_model_len")
+            .map(String::as_str),
+        Some("8192")
+    );
+    assert_eq!(carried.context_length("m"), Some(4096));
+
+    // Full replacement without a hand-set window drops the old record with the old card.
+    let replacement = created_local_worker(
+        &app_ctx,
+        url,
+        None,
+        &[
+            ("served_model_name", "m"),
+            ("context_length", "abc"),
+            ("max_model_len", "4096"),
+        ],
+    )
+    .await;
+    assert!(app_ctx
+        .worker_registry
+        .replace_claiming_local_unless_draining(&id, replacement, carried.revision()));
+    let replaced = app_ctx.worker_registry.get_by_url(url).unwrap();
+    let mut after_replace = make_refresh_context(
+        Arc::clone(&app_ctx),
+        replaced,
+        labels_of(&[
+            ("served_model_name", "m"),
+            ("context_length", "abc"),
+            ("max_model_len", "8192"),
+        ]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut after_replace).await);
+    assert_eq!(
+        app_ctx
+            .worker_registry
+            .get_by_url(url)
+            .unwrap()
+            .context_length("m"),
+        Some(8192)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_update_failure_retires_already_replaced_rank_stalls() {
+    use smg_worker::{identity::basic::StallReason, kv_events::SubscriptionKind};
+
+    use crate::policies::kv_index::event_monitor::KvEventMonitor;
+
+    let make = |rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new("m"))
+                .dp_config(rank, 2)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+    let rank0 = make(0);
+    let rank1 = make(1);
+    let base = make_app_context(&[Arc::clone(&rank0), Arc::clone(&rank1)]);
+    let mut ctx = AppContext::clone(&base);
+    let monitor = Arc::new(KvEventMonitor::new());
+    monitor.set_worker_registry(&ctx.worker_registry);
+    ctx.kv_event_monitor = Some(Arc::clone(&monitor));
+    let app_context = Arc::new(ctx);
+
+    monitor
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    assert!(rank0.set_stall(Some(StallReason::Wedged)));
+    rank0.runtime_state().unwrap().note_engine_stall(true);
+
+    let mut snapshot = snapshot_of(&app_context, &[Arc::clone(&rank0), Arc::clone(&rank1)]);
+    snapshot[1].1 += 1;
+    let data = WorkerUpdateWorkflowData {
+        asker: WorkerJobAsker::Api,
+        config: WorkerUpdateRequest {
+            priority: None,
+            cost: None,
+            labels: Some(labels_of(&[("k", "v")])),
+            api_key: None,
+            health: None,
+        },
+        worker_url: rank0.base_url().to_string(),
+        app_context: Some(Arc::clone(&app_context)),
+        workers_to_update: Some(vec![Arc::clone(&rank0), Arc::clone(&rank1)]),
+        updated_workers: None,
+        refresh_discovered_labels: false,
+        fresh_engine_labels: None,
+        expanded_zmq_source: None,
+        snapshot: Some(snapshot),
+    };
+    let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert!(UpdateWorkerPropertiesStep
+        .execute(&mut context)
+        .await
+        .is_err());
+
+    let replaced0 = app_context
+        .worker_registry
+        .get_by_url(rank0.url())
+        .expect("rank0 was replaced before rank1 failed");
+    assert_eq!(
+        replaced0.stall_reason(),
+        None,
+        "partial failure in UpdateWorkerPropertiesStep must retire already-replaced rank's engine wedge"
+    );
+    assert!(!replaced0.runtime_state().unwrap().engine_stalled());
+    monitor.stop().await;
+}

@@ -1032,6 +1032,136 @@ fn an_applied_batch_renders_as_its_separate_records() {
 }
 
 #[test]
+fn clear_pd_admission_window_removes_from_series_and_resets_on_plain_recorder() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        test_support::no_health_check,
+    };
+
+    let grpc_decode = <BasicWorkerBuilder>::new("grpc://pd-clear:9001")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .label("max_running_requests", "64")
+        .health_config(no_health_check())
+        .build();
+    let http_decode = <BasicWorkerBuilder>::new("http://pd-clear:9002")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Http)
+        .label("max_running_requests", "16")
+        .health_config(no_health_check())
+        .build();
+
+    let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
+    let series_recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(&workers),
+    );
+    metrics::with_local_recorder(&series_recorder, || {
+        gauge!(PD_ADMISSION_WINDOW, "worker" => grpc_decode.url().to_owned()).set(64.0);
+        Metrics::clear_pd_admission_window_with(&grpc_decode, Some(&workers));
+        let mut rendered = String::new();
+        workers.render_into(&mut rendered);
+        assert!(!rendered.contains(PD_ADMISSION_WINDOW), "{rendered}");
+    });
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        Metrics::set_pd_admission_window(&grpc_decode, Some(64));
+        Metrics::clear_pd_admission_window_with(&grpc_decode, None);
+        Metrics::clear_pd_admission_window_with(&http_decode, None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        rendered.contains("smg_pd_admission_window{worker=\"grpc://pd-clear:9001\"} 0"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("http://pd-clear:9002"), "{rendered}");
+}
+
+#[test]
+fn plain_recorder_cleanup_skips_decoder_that_never_published_a_window() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        test_support::no_health_check,
+    };
+
+    let unpublished = <BasicWorkerBuilder>::new("grpc://pd-never-published:9003")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .label("max_running_requests", "32")
+        .health_config(no_health_check())
+        .build();
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        Metrics::clear_pd_admission_window_with(&unpublished, None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        !rendered.contains("grpc://pd-never-published:9003"),
+        "clearing an unpublished decoder must not mint a zero gauge:\n{rendered}"
+    );
+}
+
+#[test]
+fn rebuilt_decode_worker_removed_before_republication_resets_plain_recorder_gauge() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        registry::WorkerRegistry,
+        test_support::{no_health_check, Members},
+    };
+
+    const URL: &str = "grpc://pd-rebuilt-remove:9004";
+    let first: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "64")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let rebuilt: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "64")
+            .health_config(no_health_check())
+            .build(),
+    );
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        let registry = WorkerRegistry::<Members>::new();
+        let id = registry.register(Arc::clone(&first)).expect("registers");
+        Metrics::set_pd_admission_window(first.as_ref(), Some(64));
+        assert!(registry.replace(&id, Arc::clone(&rebuilt)));
+        Metrics::clear_pd_admission_window_with(rebuilt.as_ref(), None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 0")),
+        "removing a rebuilt decoder before republication must reset plain-recorder gauge to 0:\n{rendered}"
+    );
+}
+
+#[test]
 fn kept_kv_event_handles_follow_the_workers_registrations() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
     let recorder = WorkerSeriesRecorder::new(
@@ -1071,4 +1201,202 @@ fn kept_kv_event_handles_follow_the_workers_registrations() {
         assert_eq!(value("smg_kv_index_blocks").as_deref(), Some("2"));
     });
     handles::reset();
+}
+
+#[test]
+fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use metrics::{
+        Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+    };
+
+    use crate::worker::RankPdLoad;
+
+    struct CountingGaugeRecorder<R> {
+        inner: R,
+        gauge_registrations: AtomicUsize,
+    }
+
+    impl<R: Recorder> Recorder for CountingGaugeRecorder<R> {
+        fn describe_counter(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_counter(key, unit, description);
+        }
+
+        fn describe_gauge(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_gauge(key, unit, description);
+        }
+
+        fn describe_histogram(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_histogram(key, unit, description);
+        }
+
+        fn register_counter(&self, key: &Key, metadata: &Metadata<'_>) -> Counter {
+            self.inner.register_counter(key, metadata)
+        }
+
+        fn register_gauge(&self, key: &Key, metadata: &Metadata<'_>) -> Gauge {
+            self.gauge_registrations.fetch_add(1, Ordering::Relaxed);
+            self.inner.register_gauge(key, metadata)
+        }
+
+        fn register_histogram(&self, key: &Key, metadata: &Metadata<'_>) -> Histogram {
+            self.inner.register_histogram(key, metadata)
+        }
+    }
+
+    let prometheus = PrometheusBuilder::new().build_recorder();
+    let handle = prometheus.handle();
+    let recorder = CountingGaugeRecorder {
+        inner: prometheus,
+        gauge_registrations: AtomicUsize::new(0),
+    };
+    fn view_of<'a>(pd: &'a [RankPdLoad<'a>]) -> RankMetricsView<'a> {
+        RankMetricsView {
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            token_usage: 0.5,
+            gen_throughput: 10.0,
+            cache_hit_rate: 0.25,
+            kv_capacity_tokens: Some(4096),
+            pd,
+        }
+    }
+    let mut rank = handles::EngineRankHandles::default();
+    let kept_roles: Vec<String> = (0..handles::MAX_KEPT_PD_ROLES)
+        .map(|i| format!("pd-role-unit-{i}"))
+        .collect();
+    let overflow_role = "pd-role-unit-overflow";
+
+    metrics::with_local_recorder(&recorder, || {
+        for (i, pd_role) in kept_roles.iter().enumerate() {
+            let pd = [RankPdLoad {
+                role: pd_role,
+                kv_transfer_latency_ms: None,
+                kv_transfer_speed_gb_s: None,
+                prefill_queue_reqs: Some((i + 1) as i64),
+                decode_queue_reqs: None,
+            }];
+            Metrics::set_engine_rank_gauges(
+                Some(&mut rank),
+                "http://pd-unit:1",
+                "m",
+                "null",
+                0,
+                &view_of(&pd),
+            );
+        }
+        let after_warmup = recorder.gauge_registrations.load(Ordering::Relaxed);
+        assert_eq!(after_warmup, 6 + handles::MAX_KEPT_PD_ROLES);
+
+        let mixed = [
+            RankPdLoad {
+                role: &kept_roles[0],
+                kv_transfer_latency_ms: None,
+                kv_transfer_speed_gb_s: None,
+                prefill_queue_reqs: Some(100),
+                decode_queue_reqs: None,
+            },
+            RankPdLoad {
+                role: &kept_roles[1],
+                kv_transfer_latency_ms: None,
+                kv_transfer_speed_gb_s: None,
+                prefill_queue_reqs: Some(200),
+                decode_queue_reqs: None,
+            },
+        ];
+        Metrics::set_engine_rank_gauges(
+            Some(&mut rank),
+            "http://pd-unit:1",
+            "m",
+            "null",
+            0,
+            &view_of(&mixed),
+        );
+        assert_eq!(
+            recorder.gauge_registrations.load(Ordering::Relaxed),
+            after_warmup,
+            "mixed roles within cap must not rebuild handles"
+        );
+
+        let overflow = [RankPdLoad {
+            role: overflow_role,
+            kv_transfer_latency_ms: None,
+            kv_transfer_speed_gb_s: None,
+            prefill_queue_reqs: Some(999),
+            decode_queue_reqs: None,
+        }];
+        Metrics::set_engine_rank_gauges(
+            Some(&mut rank),
+            "http://pd-unit:1",
+            "m",
+            "null",
+            0,
+            &view_of(&overflow),
+        );
+        assert!(!is_interned(overflow_role));
+        let after_overflow = recorder.gauge_registrations.load(Ordering::Relaxed);
+        assert_eq!(after_overflow, after_warmup + 1);
+
+        for (i, pd_role) in kept_roles.iter().enumerate() {
+            let pd = [RankPdLoad {
+                role: pd_role,
+                kv_transfer_latency_ms: None,
+                kv_transfer_speed_gb_s: None,
+                prefill_queue_reqs: Some((i + 10) as i64),
+                decode_queue_reqs: None,
+            }];
+            Metrics::set_engine_rank_gauges(
+                Some(&mut rank),
+                "http://pd-unit:1",
+                "m",
+                "null",
+                0,
+                &view_of(&pd),
+            );
+        }
+        assert_eq!(
+            recorder.gauge_registrations.load(Ordering::Relaxed),
+            after_overflow,
+            "overflow role must not evict kept PD handles"
+        );
+    });
+
+    let rendered = handle.render();
+    for (i, pd_role) in kept_roles.iter().enumerate() {
+        let expected = format!(
+            "smg_engine_pd_prefill_queue_reqs{{worker=\"http://pd-unit:1\",role=\"{pd_role}\",dp_rank=\"0\"}} {}",
+            i + 10
+        );
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+    let expected_overflow = format!(
+        "smg_engine_pd_prefill_queue_reqs{{worker=\"http://pd-unit:1\",role=\"{overflow_role}\",dp_rank=\"0\"}} 999"
+    );
+    assert!(
+        rendered.lines().any(|line| line == expected_overflow),
+        "missing {expected_overflow} in:\n{rendered}"
+    );
+}
+
+#[test]
+fn pd_role_label_reuses_known_roles_and_does_not_intern_unknown_ones() {
+    for known in ["prefill", "decode", "encode", "null"] {
+        let first = pd_role_label(known);
+        let second = pd_role_label(known);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "{known} should reuse static Arc"
+        );
+        assert_eq!(&*first, known);
+    }
+    let unknown = "pd-role-label-unknown-test";
+    let first = pd_role_label(unknown);
+    let second = pd_role_label(unknown);
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(&*first, unknown);
+    assert!(!is_interned(unknown));
 }
