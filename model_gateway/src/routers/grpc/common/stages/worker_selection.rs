@@ -1271,6 +1271,7 @@ impl WorkerSelectionStage {
                     asked_again: false,
                     missed: None,
                 };
+                let pd_stated = ctx.pd_stated;
                 let before = &ctx.workers;
                 let policies = &self.policy_registry;
                 let caller = ctx.caller.as_ref();
@@ -1278,7 +1279,7 @@ impl WorkerSelectionStage {
                     let kept = before
                         .as_ref()
                         .and_then(WorkerSelection::decode)
-                        .map_or_else(placement::Stated::nothing, Placed::stated);
+                        .map_or(pd_stated, Placed::stated);
                     policies.callers().states(kept, caller)
                 };
                 let (pair, guard) = self
@@ -7889,6 +7890,7 @@ mod tests {
             constraint_decided_on: None,
             tokenizer: None,
             workers: None,
+            pd_stated: placement::Stated::nothing(),
             sticky_key: None,
             clients: None,
             encode_outputs: None,

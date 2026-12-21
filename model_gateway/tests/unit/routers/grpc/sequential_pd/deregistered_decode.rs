@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -33,18 +34,19 @@ use tonic::{transport::Server, Request as TonicRequest, Response as TonicRespons
 
 use crate::{
     config::types::{PolicyConfig, RetryConfig},
+    observability::metrics::metrics_labels,
     policies::PolicyRegistry,
     routers::{
-        common::snapshot::WorkerRegistry,
+        common::{placement::tests::hearing_pairs_on, snapshot::WorkerRegistry},
         error::extract_error_code_from_response,
         grpc::{
-            backend_client::BasicWorkerBuilder,
+            backend_client::{get_backend_client, BasicWorkerBuilder},
             context::SharedComponents,
             mode::Mode,
             pipeline::{Endpoint, PipelineDeps, RequestPipeline},
             regular::symphony::template::Templates,
             test_engine::serve_on_loopback,
-            utils,
+            utils::{self, error_reason_for_response},
         },
     },
 };
@@ -247,22 +249,58 @@ async fn build_components(worker_registry: Arc<WorkerRegistry>) -> Arc<SharedCom
     })
 }
 
-fn build_pipeline(registry: Arc<WorkerRegistry>) -> RequestPipeline {
-    let policies = Arc::new(
+fn strict_policies() -> Arc<PolicyRegistry> {
+    Arc::new(
         PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(PdPairingMode::Strict),
-    );
+    )
+}
+
+fn build_pipeline_with(
+    registry: Arc<WorkerRegistry>,
+    policies: Arc<PolicyRegistry>,
+) -> RequestPipeline {
     let deps = PipelineDeps::new(registry, policies, None, None, Duration::from_secs(60));
     RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
         .expect("sequential PD completion pipeline")
 }
 
-fn single_attempt_retry() -> RetryConfig {
+fn build_pipeline(registry: Arc<WorkerRegistry>) -> RequestPipeline {
+    build_pipeline_with(registry, strict_policies())
+}
+
+fn retry_config(max_retries: u32) -> RetryConfig {
     RetryConfig {
-        max_retries: 1,
+        max_retries,
         initial_backoff_ms: 1,
         max_backoff_ms: 1,
         ..Default::default()
     }
+}
+
+async fn served_beside<T>(
+    served: impl Future<Output = axum::response::Response>,
+    meanwhile: impl Future<Output = T>,
+) -> (axum::response::Response, T) {
+    const LIMIT: Duration = Duration::from_secs(10);
+    tokio::pin!(served, meanwhile);
+    let stepped = tokio::time::timeout(LIMIT, async {
+        tokio::select! {
+            biased;
+            stepped = &mut meanwhile => stepped,
+            response = &mut served => {
+                panic!(
+                    "answered {} before the coordination steps ended",
+                    response.status()
+                )
+            }
+        }
+    })
+    .await
+    .expect("coordination steps timed out");
+    let response = tokio::time::timeout(LIMIT, served)
+        .await
+        .expect("request timed out after coordination steps");
+    (response, stepped)
 }
 
 fn completion_request() -> Arc<CompletionRequest> {
@@ -310,7 +348,7 @@ async fn grpc_sequential_pd_rejects_deregistered_and_replaced_decode_at_same_url
 
     let pipeline = build_pipeline(Arc::clone(&registry));
     let components = build_components(Arc::clone(&registry)).await;
-    let retry = single_attempt_retry();
+    let retry = retry_config(1);
 
     let served = send_completion(&pipeline, &components, &retry);
     let meanwhile = async {
@@ -334,11 +372,15 @@ async fn grpc_sequential_pd_rejects_deregistered_and_replaced_decode_at_same_url
         d2
     };
 
-    let (response, d2) = tokio::join!(served, meanwhile);
+    let (response, d2) = served_beside(served, meanwhile).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         extract_error_code_from_response(&response),
         "decode_worker_failed_to_start"
+    );
+    assert_eq!(
+        error_reason_for_response(&response),
+        metrics_labels::REASON_NO_AVAILABLE_WORKERS
     );
     assert_eq!(decode_stub.hits.load(Ordering::SeqCst), 0);
     assert_eq!((prefill.load(), d1.load(), d2.load()), (0, 0, 0));
@@ -361,7 +403,7 @@ async fn grpc_sequential_pd_succeeds_when_decode_stays_registered() {
 
     let pipeline = build_pipeline(Arc::clone(&registry));
     let components = build_components(Arc::clone(&registry)).await;
-    let retry = single_attempt_retry();
+    let retry = retry_config(1);
 
     let served = send_completion(&pipeline, &components, &retry);
     let meanwhile = async {
@@ -369,8 +411,246 @@ async fn grpc_sequential_pd_succeeds_when_decode_stays_registered() {
         prefill_stub.release.notify_one();
     };
 
-    let (response, ()) = tokio::join!(served, meanwhile);
+    let (response, ()) = served_beside(served, meanwhile).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(decode_stub.hits.load(Ordering::SeqCst), 1);
     assert_eq!((prefill.load(), d1.load()), (0, 0));
+}
+
+#[tokio::test]
+async fn grpc_deregistered_decode_releases_grand_central_booking_without_dispatching() {
+    for later in [false, true] {
+        let prefill_stub = HeldVllmStub::held(Some(r#"{"remote_engine_id":"eng0"}"#));
+        let decode_stub = HeldVllmStub::immediate();
+        let prefill_port = serve_vllm(prefill_stub.clone()).await;
+        let decode_port = serve_vllm(decode_stub.clone()).await;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let prefill = grpc_vllm_worker(prefill_port, WorkerType::Prefill, "v1");
+        let d1 = grpc_vllm_worker(decode_port, WorkerType::Decode, "v1");
+        registry.register(Arc::clone(&prefill));
+        registry.register(Arc::clone(&d1));
+
+        let policies = strict_policies();
+        let heard = hearing_pairs_on(&policies, later);
+        let pipeline = build_pipeline_with(Arc::clone(&registry), policies);
+        let components = build_components(Arc::clone(&registry)).await;
+        let retry = retry_config(1);
+
+        let served = send_completion(&pipeline, &components, &retry);
+        let meanwhile = async {
+            prefill_stub.reached.notified().await;
+            assert_eq!((prefill.load(), d1.load()), (1, 1));
+
+            let removed = registry.remove_by_url(d1.url());
+            assert!(removed.is_some());
+            let d2 = grpc_vllm_worker(decode_port, WorkerType::Decode, "v2");
+            registry.register(Arc::clone(&d2));
+
+            prefill_stub.release.notify_one();
+            d2
+        };
+
+        let (response, d2) = served_beside(served, meanwhile).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "later={later}"
+        );
+        assert_eq!(
+            extract_error_code_from_response(&response),
+            "decode_worker_failed_to_start"
+        );
+        assert_eq!(
+            error_reason_for_response(&response),
+            metrics_labels::REASON_NO_AVAILABLE_WORKERS
+        );
+        assert_eq!(decode_stub.hits.load(Ordering::SeqCst), 0);
+        assert_eq!((prefill.load(), d1.load(), d2.load()), (0, 0, 0));
+
+        let mut events = heard.lock().expect("stage heard").clone();
+        events.sort();
+        let expected: &[&str] = if later {
+            &[
+                "completed Ok 200",
+                "dispatched Prefill",
+                "issued",
+                "limit 1",
+            ]
+        } else {
+            &[
+                "completed Ok 200",
+                "dispatched Prefill",
+                "issued",
+                "issued",
+                "limit 1",
+                "released Abandoned",
+            ]
+        };
+        assert_eq!(events, expected, "later={later}");
+    }
+}
+
+#[tokio::test]
+async fn grpc_moved_decode_after_original_deregistration_still_succeeds() {
+    let prefill_stub = HeldVllmStub::held(Some(r#"{"remote_engine_id":"eng0"}"#));
+    let old_decode_stub = HeldVllmStub::immediate();
+    let live_decode_stub = HeldVllmStub::immediate();
+    let prefill_port = serve_vllm(prefill_stub.clone()).await;
+    let old_decode_port = serve_vllm(old_decode_stub.clone()).await;
+    let live_decode_port = serve_vllm(live_decode_stub.clone()).await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill = grpc_vllm_worker(prefill_port, WorkerType::Prefill, "v1");
+    let d1 = grpc_vllm_worker(old_decode_port, WorkerType::Decode, "v1");
+    registry.register(Arc::clone(&prefill));
+    registry.register(Arc::clone(&d1));
+
+    let policies = strict_policies();
+    let _heard = hearing_pairs_on(&policies, true);
+    let pipeline = build_pipeline_with(Arc::clone(&registry), policies);
+    let components = build_components(Arc::clone(&registry)).await;
+    let retry = retry_config(1);
+
+    let served = send_completion(&pipeline, &components, &retry);
+    let meanwhile = async {
+        prefill_stub.reached.notified().await;
+        assert_eq!((prefill.load(), d1.load()), (1, 1));
+
+        let removed = registry.remove_by_url(d1.url());
+        assert!(removed.is_some());
+        let d_live = grpc_vllm_worker(live_decode_port, WorkerType::Decode, "v1");
+        let connected = get_backend_client(d_live.as_ref())
+            .await
+            .expect("connect live decode client");
+        assert!(connected.is_some());
+        registry.register(Arc::clone(&d_live));
+
+        prefill_stub.release.notify_one();
+        d_live
+    };
+
+    let (response, d_live) = served_beside(served, meanwhile).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(old_decode_stub.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(live_decode_stub.hits.load(Ordering::SeqCst), 1);
+    assert_eq!((prefill.load(), d1.load(), d_live.load()), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn grpc_retried_sequential_pd_reselects_live_compatible_decode_after_replacement() {
+    let prefill_stub = HeldVllmStub::held(Some(r#"{"remote_engine_id":"eng0"}"#));
+    let replaced_stub = HeldVllmStub::immediate();
+    let survivor_stub = HeldVllmStub::immediate();
+    let prefill_port = serve_vllm(prefill_stub.clone()).await;
+    let replaced_port = serve_vllm(replaced_stub.clone()).await;
+    let survivor_port = serve_vllm(survivor_stub.clone()).await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill = grpc_vllm_worker(prefill_port, WorkerType::Prefill, "v1");
+    let d1 = grpc_vllm_worker(replaced_port, WorkerType::Decode, "v1");
+    registry.register(Arc::clone(&prefill));
+    registry.register(Arc::clone(&d1));
+
+    let pipeline = build_pipeline(Arc::clone(&registry));
+    let components = build_components(Arc::clone(&registry)).await;
+    let retry = retry_config(2);
+
+    let served = send_completion(&pipeline, &components, &retry);
+    let meanwhile = async {
+        prefill_stub.reached.notified().await;
+        let removed = registry.remove_by_url(d1.url());
+        assert!(removed.is_some());
+        let d2 = grpc_vllm_worker(replaced_port, WorkerType::Decode, "v2");
+        let d3 = grpc_vllm_worker(survivor_port, WorkerType::Decode, "v1");
+        registry.register(Arc::clone(&d2));
+        registry.register(Arc::clone(&d3));
+        prefill_stub.release.notify_one();
+
+        prefill_stub.reached.notified().await;
+        prefill_stub.release.notify_one();
+        (d2, d3)
+    };
+
+    let (response, (d2, d3)) = served_beside(served, meanwhile).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(prefill_stub.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(replaced_stub.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(survivor_stub.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        (prefill.load(), d1.load(), d2.load(), d3.load()),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(prefill.circuit_breaker_state(), CircuitState::Closed);
+    assert_eq!(d2.circuit_breaker_state(), CircuitState::Closed);
+}
+
+#[tokio::test]
+async fn grpc_sequential_pd_retry_releases_grand_central_booking_before_reselection() {
+    let prefill_stub = HeldVllmStub::held(Some(r#"{"remote_engine_id":"eng0"}"#));
+    let replaced_stub = HeldVllmStub::immediate();
+    let survivor_stub = HeldVllmStub::immediate();
+    let prefill_port = serve_vllm(prefill_stub.clone()).await;
+    let replaced_port = serve_vllm(replaced_stub.clone()).await;
+    let survivor_port = serve_vllm(survivor_stub.clone()).await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill = grpc_vllm_worker(prefill_port, WorkerType::Prefill, "v1");
+    let d1 = grpc_vllm_worker(replaced_port, WorkerType::Decode, "v1");
+    registry.register(Arc::clone(&prefill));
+    registry.register(Arc::clone(&d1));
+
+    let policies = strict_policies();
+    let heard = hearing_pairs_on(&policies, false);
+    let pipeline = build_pipeline_with(Arc::clone(&registry), policies);
+    let components = build_components(Arc::clone(&registry)).await;
+    let retry = retry_config(2);
+
+    let served = send_completion(&pipeline, &components, &retry);
+    let meanwhile = async {
+        prefill_stub.reached.notified().await;
+        let removed = registry.remove_by_url(d1.url());
+        assert!(removed.is_some());
+        let d2 = grpc_vllm_worker(replaced_port, WorkerType::Decode, "v2");
+        let d3 = grpc_vllm_worker(survivor_port, WorkerType::Decode, "v1");
+        registry.register(Arc::clone(&d2));
+        registry.register(Arc::clone(&d3));
+        prefill_stub.release.notify_one();
+
+        prefill_stub.reached.notified().await;
+        prefill_stub.release.notify_one();
+        (d2, d3)
+    };
+
+    let (response, (d2, d3)) = served_beside(served, meanwhile).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(prefill_stub.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(replaced_stub.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(survivor_stub.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        (prefill.load(), d1.load(), d2.load(), d3.load()),
+        (0, 0, 0, 0)
+    );
+
+    let events = heard.lock().expect("stage heard").clone();
+    let released = events
+        .iter()
+        .position(|e| e == "released Abandoned")
+        .expect("unsent decode booking released");
+    let retry_issued = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| *e == "issued")
+        .nth(2)
+        .map(|(i, _)| i)
+        .expect("retry pair issued");
+    assert!(
+        released < retry_issued,
+        "Grand Central must hear decode release before retry admission: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| *e == "limit 1").count(),
+        2,
+        "retry preserves stated output limit: {events:?}"
+    );
 }

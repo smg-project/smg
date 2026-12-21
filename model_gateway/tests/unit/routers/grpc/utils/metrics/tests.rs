@@ -340,3 +340,22 @@ fn a_gateway_capacity_refusal_counts_as_unavailable() {
         );
     }
 }
+
+#[test]
+fn deregistered_decode_response_uses_no_available_workers_reason() {
+    use smg_worker::identity::basic::WorkerType;
+
+    use crate::routers::{
+        common::pd_failure::deregistered_decode_response, grpc::backend_client::BasicWorkerBuilder,
+    };
+
+    let worker = BasicWorkerBuilder::new("http://127.0.0.1:9001")
+        .worker_type(WorkerType::Decode)
+        .build();
+    let response = deregistered_decode_response(&worker);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error_reason_for_response(&response),
+        metrics_labels::REASON_NO_AVAILABLE_WORKERS
+    );
+}

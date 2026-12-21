@@ -385,10 +385,13 @@ async fn a_pair_counts_at_its_prefills_call() {
     let (client, engine) = mock_backend_client("test-model").await;
     for (runtime, expected) in [(RuntimeType::Vllm, 1), (RuntimeType::Trtllm, 0)] {
         let pair = Pair::placed().await;
+        let decode = side("grpc://d:1", WorkerType::Decode, runtime);
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::clone(&decode));
         let workers = pair_of(
             runtime,
             side("grpc://p:1", WorkerType::Prefill, runtime),
-            side("grpc://d:1", WorkerType::Decode, runtime),
+            decode,
             &[],
         );
         let mut clients = ClientSelection::Disaggregated {
@@ -407,7 +410,7 @@ async fn a_pair_counts_at_its_prefills_call() {
             None,
             None,
             false,
-            &WorkerRegistry::new(),
+            &registry,
         )
         .await;
         assert_eq!(
@@ -426,10 +429,13 @@ async fn a_batch_counts_once_at_its_first_sub_requests_call() {
     let (client, engine) = mock_backend_client("test-model").await;
     for (runtime, expected) in [(RuntimeType::Vllm, 1), (RuntimeType::Trtllm, 0)] {
         let pair = Pair::placed().await;
+        let decode = side("grpc://d:1", WorkerType::Decode, runtime);
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::clone(&decode));
         let workers = pair_of(
             runtime,
             side("grpc://p:1", WorkerType::Prefill, runtime),
-            side("grpc://d:1", WorkerType::Decode, runtime),
+            decode,
             &[],
         );
         let clients = ClientSelection::Disaggregated {
@@ -448,7 +454,7 @@ async fn a_batch_counts_once_at_its_first_sub_requests_call() {
             &CacheSessionHeaders::new(None),
             &mut None,
             false,
-            &WorkerRegistry::new(),
+            &registry,
         )
         .await;
         assert_eq!(
@@ -503,10 +509,13 @@ async fn a_push_request_counts_at_its_encoders_call() {
             encoder = encoder.engine_connection(encoder_client.clone());
         }
         let encoder: Arc<dyn Worker> = Arc::new(encoder.build());
+        let decode = side("grpc://d:1", WorkerType::Decode, runtime);
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::clone(&decode));
         let workers = pair_of(
             runtime,
             side("grpc://p:1", WorkerType::Prefill, runtime),
-            side("grpc://d:1", WorkerType::Decode, runtime),
+            decode,
             std::slice::from_ref(&encoder),
         );
         let mut clients = ClientSelection::Disaggregated {
@@ -529,7 +538,7 @@ async fn a_push_request_counts_at_its_encoders_call() {
             &AttemptLedger::default(),
             None,
             false,
-            &WorkerRegistry::new(),
+            &registry,
         )
         .await;
         assert_eq!(

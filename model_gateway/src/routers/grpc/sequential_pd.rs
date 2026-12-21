@@ -19,7 +19,7 @@ use crate::{
                 connector_mode_for_worker, is_moriio_worker, mooncake_decode_params,
                 mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
             },
-            pd_failure::{deregistered_decode_response, is_current_worker, PdSide, SidePhase},
+            pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{self, CountAtSend, Placed},
             prefill_admission::PrefillLoadGuard,
             retry::mark_non_retryable,
@@ -732,7 +732,7 @@ pub(crate) async fn execute_sequential_pd(
     }
     sides.workers = workers;
     if let Some(decode) = workers.decode_worker() {
-        if !is_current_worker(worker_registry, decode) {
+        if !worker_registry.is_current_handle(decode) {
             return Err(deregistered_decode_response(decode.as_ref()));
         }
     }

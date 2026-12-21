@@ -80,7 +80,7 @@ use crate::{
             },
             overload,
             pair_index::{PdPairIndex, PdWire},
-            pd_failure::{deregistered_decode_response, is_current_worker, PdSide, SidePhase},
+            pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{
                 self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
                 PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
@@ -105,9 +105,9 @@ use crate::{
             route_to_endpoint,
         },
         http::router::{
-            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry, stated_of_body,
-            worker_answered, worker_body_too_large, BodyReadError, BodyTokens, RerankResponseSpec,
-            Router,
+            convert_reqwest_error, read_body_capped, send_with_stale_conn_retry,
+            send_with_stale_conn_retry_if, stated_of_body, worker_answered, worker_body_too_large,
+            BodyReadError, BodyTokens, RerankResponseSpec, Router,
         },
         inference_pool::{pool_unsupported_mode, scope_of_extensions, scope_of_meta},
         prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
@@ -2188,7 +2188,7 @@ impl PDRouter {
             },
             _ => decode,
         };
-        if !is_current_worker(&self.worker_registry, decode.worker_arc()) {
+        if !self.worker_registry.is_current_handle(decode.worker_arc()) {
             return deregistered_decode_response(decode.worker());
         }
         // The decode's rank is read here, behind the ask: a decode that
@@ -2202,8 +2202,20 @@ impl PDRouter {
         );
         let (decode, decode_guard) = decode.sent();
         decode_count.count();
-        let decode_response = match send_with_stale_conn_retry(decode_request).await {
+        let mut stale_on_retry = false;
+        let decode_response = match send_with_stale_conn_retry_if(decode_request, || {
+            let current = self.worker_registry.is_current_handle(&decode);
+            stale_on_retry = !current;
+            current
+        })
+        .await
+        {
             Ok(response) => response,
+            Err(_) if stale_on_retry => {
+                RequestEnd::of(&decode_guard)
+                    .report(StatusCode::SERVICE_UNAVAILABLE.as_u16(), || false);
+                return deregistered_decode_response(decode.as_ref());
+            }
             Err(e) => {
                 return Self::decode_transport_failed(ledger, decode.as_ref(), &decode_guard, &e);
             }

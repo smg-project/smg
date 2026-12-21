@@ -3049,9 +3049,16 @@ async fn untraced<F: Future>(future: F) -> F::Output {
 pub(crate) async fn send_with_stale_conn_retry(
     builder: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    send_with_stale_conn_retry_if(builder, || true).await
+}
+
+pub(crate) async fn send_with_stale_conn_retry_if(
+    builder: reqwest::RequestBuilder,
+    should_retry: impl FnOnce() -> bool,
+) -> Result<reqwest::Response, reqwest::Error> {
     let retry = builder.try_clone();
     match untraced(builder.send()).await {
-        Err(e) if is_pre_response_transport_error(&e) => match retry {
+        Err(e) if is_pre_response_transport_error(&e) && should_retry() => match retry {
             Some(retry) => {
                 Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
                 untraced(retry.send()).await

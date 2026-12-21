@@ -1,5 +1,8 @@
 use std::{
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -20,11 +23,12 @@ use super::{
 };
 use crate::{
     config::types::{PolicyConfig, RetryConfig},
+    observability::metrics::metrics_labels,
     policies::PolicyRegistry,
     routers::{
         common::{pd_failure::PdSide, placement::tests::hearing_pairs_on},
         error::extract_error_code_from_response,
-        grpc::backend_client::BasicWorkerBuilder,
+        grpc::{backend_client::BasicWorkerBuilder, utils::error_reason_for_response},
     },
 };
 
@@ -224,19 +228,13 @@ async fn retried_sequential_pd_reselects_live_compatible_decode_after_replacemen
         router.worker_registry.register(Arc::clone(&d3));
 
         prefill_stub.answers.notify_one();
-        // On retry, prefill is hit a second time; let it finish immediately.
-        loop {
-            prefill_stub.reached.notified().await;
-            prefill_stub.answers.notify_one();
-        }
+        prefill_stub.reached.notified().await;
+        prefill_stub.answers.notify_one();
     };
 
-    let served = chat_through(&router, false);
-    let response = tokio::select! {
-        response = served => response,
-        () = meanwhile => unreachable!(),
-    };
+    let (response, ()) = served_beside(chat_through(&router, false), meanwhile).await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(prefill_stub.hits.load(Ordering::SeqCst), 2);
     assert_eq!(replaced_sent.lock().expect("replaced hits").len(), 0);
     assert_eq!(survivor_sent.lock().expect("survivor hits").len(), 1);
     assert_eq!((prefill.load(), d1.load()), (0, 0));
@@ -274,4 +272,136 @@ async fn registered_and_draining_decode_still_succeeds_sequential_pd() {
         assert_eq!(decode_stub.hits.load(Ordering::SeqCst), 1);
         assert_eq!((prefill.load(), d1.load()), (0, 0));
     }
+}
+
+#[tokio::test]
+async fn moved_decode_after_original_deregistration_still_succeeds() {
+    let prefill_stub = spawn_held_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
+    let (decode_url, old_decode_sent) =
+        spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+    let (live_url, live_decode_sent) =
+        spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
+
+    let router = strict_router(1);
+    let _heard = hearing_pairs_on(&router.policy_registry, true);
+    let prefill = vllm_worker(&prefill_stub.url, WorkerType::Prefill, "v1");
+    let d1 = vllm_worker(&decode_url, WorkerType::Decode, "v1");
+    router.worker_registry.register(Arc::clone(&prefill));
+    router.worker_registry.register(Arc::clone(&d1));
+
+    let meanwhile = async {
+        prefill_stub.reached.notified().await;
+        assert_eq!((prefill.load(), d1.load()), (1, 1));
+
+        let removed = router.worker_registry.remove_by_url(&decode_url);
+        assert!(removed.is_some());
+        let d_live = vllm_worker(&live_url, WorkerType::Decode, "v1");
+        router.worker_registry.register(Arc::clone(&d_live));
+
+        prefill_stub.answers.notify_one();
+        d_live
+    };
+
+    let (response, d_live) = served_beside(chat_through(&router, false), meanwhile).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(old_decode_sent.lock().expect("old decode hits").len(), 0);
+    assert_eq!(live_decode_sent.lock().expect("live decode hits").len(), 1);
+    assert_eq!((prefill.load(), d1.load(), d_live.load()), (0, 0, 0));
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.expect("read request");
+        if n == 0 {
+            return;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&data[..header_end]);
+    let content_len = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while data.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).await.expect("read body");
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[tokio::test]
+async fn stale_connection_retry_does_not_resend_to_replaced_decode() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    let (prefill_url, _prefill_sent) =
+        spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let decode_url = format!("http://{}", listener.local_addr().expect("addr"));
+
+    let router = strict_router(1);
+    let prefill = vllm_worker(&prefill_url, WorkerType::Prefill, "v1");
+    let d1 = vllm_worker(&decode_url, WorkerType::Decode, "v1");
+    let d2 = vllm_worker(&decode_url, WorkerType::Decode, "v2");
+    router.worker_registry.register(Arc::clone(&prefill));
+    router.worker_registry.register(Arc::clone(&d1));
+
+    let registry = Arc::clone(&router.worker_registry);
+    let replacement = Arc::clone(&d2);
+    let replacement_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&replacement_hits);
+    let reply_body = healthy_answer(Shape::Sequential, PdSide::Decode);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "local TCP stub closes the first decode socket after replacing the worker"
+    )]
+    let server = tokio::spawn(async move {
+        if let Ok((mut first, _)) = listener.accept().await {
+            read_http_request(&mut first).await;
+            registry.register_or_replace(replacement);
+            drop(first);
+        }
+        if let Ok((mut second, _)) = listener.accept().await {
+            hits.fetch_add(1, Ordering::SeqCst);
+            read_http_request(&mut second).await;
+            let len = reply_body.len();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{reply_body}"
+            );
+            let _ = second.write_all(response.as_bytes()).await;
+            let _ = second.shutdown().await;
+        }
+    });
+
+    let response = tokio::time::timeout(Duration::from_secs(10), chat_through(&router, false))
+        .await
+        .expect("request timed out");
+    server.abort();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&response),
+        "decode_worker_failed_to_start"
+    );
+    assert_eq!(
+        error_reason_for_response(&response),
+        metrics_labels::REASON_NO_AVAILABLE_WORKERS
+    );
+    assert_eq!(replacement_hits.load(Ordering::SeqCst), 0);
+    assert_eq!((prefill.load(), d1.load(), d2.load()), (0, 0, 0));
+    assert_eq!(d2.circuit_breaker_state(), CircuitState::Closed);
 }

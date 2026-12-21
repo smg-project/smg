@@ -702,6 +702,13 @@ impl RequestPipeline {
                 for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
                     placement::note_tried(&mut dctx.tried, engine);
                 }
+                if let Some(stated) = dctx
+                    .workers
+                    .take()
+                    .and_then(|workers| workers.decode().map(Placed::stated))
+                {
+                    dctx.pd_stated = stated;
+                }
 
                 let next_attempt = attempt + 1;
                 let delay = BackoffCalculator::calculate_delay(config, attempt);
