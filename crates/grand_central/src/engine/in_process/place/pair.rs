@@ -760,7 +760,8 @@ pub(super) fn again<'a>(
         }
         super::Named::Neither | super::Named::Prefill => {}
     }
-    let (mut prefills, mut decodes, mut unjudged) = (None::<Vec<u32>>, None, None);
+    let (mut prefills, mut decodes, mut unjudged, mut shed_block) =
+        (None::<Vec<u32>>, None, None, None);
     if call.spent.get() == 0 {
         let demands = demands_alone(request);
         let whole = request.demands == demands
@@ -781,8 +782,10 @@ pub(super) fn again<'a>(
             unjudged = Some(first.no_decode(none, |over| stands(lists, taken, over))?);
             decodes = Some(Vec::new());
         }
+        shed_block = first.block;
     }
     if let (Some(shed), None) = (shed, &prefills) {
+        super::super::refusal::restore_overload_block(shed_block);
         return Err(shed);
     }
     let lent = match (request.lists, &prefills, &decodes) {
@@ -808,9 +811,9 @@ pub(super) fn again<'a>(
 }
 
 /// Captures the first ask's `shed_over` ahead of the rule and retry asks on this call.
-#[derive(Clone, Copy)]
 struct FirstShed {
     over: Option<(Unplaced, ShedOver)>,
+    block: Option<super::super::refusal::RefusalBlock>,
     no_endpoint: Option<Unplaced>,
     whole: bool,
     names_prefill: bool,
@@ -830,9 +833,14 @@ impl FirstShed {
         if let Some((shed, ShedOver::Encoders)) = over {
             return Err(shed);
         }
+        let block = shed
+            .as_ref()
+            .filter(|s| saturated(s))
+            .and_then(|_| super::super::refusal::take_overload_block());
         let no_endpoint = shed.filter(|shed| reason_of(shed) == Some(ShedReason::NoEndpoints));
         Ok(Self {
             over: over.filter(|_| whole),
+            block,
             no_endpoint: no_endpoint.map(|shed| sided(shed, None)),
             whole,
             names_prefill,
@@ -851,6 +859,7 @@ impl FirstShed {
     ) -> Result<(), Unplaced> {
         if let Some((shed, ShedOver::Prefills)) = self.over {
             if asked.is_err() || !pairs() {
+                super::super::refusal::restore_overload_block(self.block.clone());
                 return Err(shed);
             }
         }
@@ -864,6 +873,7 @@ impl FirstShed {
     ) -> Result<Unplaced, Unplaced> {
         if let Some((shed, over)) = self.over {
             if let Some(side) = standing(over) {
+                super::super::refusal::restore_overload_block(self.block.clone());
                 return Err(sided(shed, Some(side)));
             }
         }
@@ -889,7 +899,10 @@ fn answer_of_decision_more(
         {
             judged
         }
-        Some(_) | None => told,
+        Some(_) | None => {
+            let _ = super::super::refusal::take_overload_block();
+            told
+        }
     }
 }
 
