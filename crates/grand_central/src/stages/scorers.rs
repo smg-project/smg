@@ -714,8 +714,8 @@ impl LeastCost {
     }
 
     #[inline(always)]
-    fn add_sent(&self, sum: &mut f64, sent: DispatchCounts) {
-        self.terms.add_sent(sum, sent);
+    fn add_sent_for_row(&self, sum: &mut f64, sent: DispatchCounts, row: Option<&LoadRow>) {
+        self.terms.add_sent_for_row::<true>(sum, sent, row);
     }
 
     #[inline(always)]
@@ -962,8 +962,12 @@ impl ReadsLoad for LeastCostWithDispatches {
             let mut bounds = CostBounds::EMPTY;
             for (&row, cost) in kept.iter().zip(costs.iter_mut()) {
                 if let RowCost::Sum(sum) = cost {
-                    let sent = sends.counts(&candidates[row as usize]);
-                    self.cost.add_sent(sum, sent);
+                    let candidate = &candidates[row as usize];
+                    let sent = sends.counts(candidate);
+                    let row_load = (!facts.no_placeholder_waiting)
+                        .then(|| load(candidate))
+                        .flatten();
+                    self.cost.add_sent_for_row(sum, sent, row_load);
                     bounds.include(*sum);
                 }
             }
@@ -1057,7 +1061,8 @@ impl ReadsLoad for LeastCostSignals {
                 let row = &candidates[i as usize];
                 if let Some(sends) = &sends {
                     let sent = sends.counts(row);
-                    self.cost.add_sent(sum, sent);
+                    let row_load = (!facts.no_placeholder_waiting).then(|| load(row)).flatten();
+                    self.cost.add_sent_for_row(sum, sent, row_load);
                 }
                 let (priced, whole) = signals.add(*sum, signals.row(row));
                 *sum = priced;

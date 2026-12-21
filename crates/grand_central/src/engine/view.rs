@@ -376,6 +376,8 @@ pub struct LoadRow {
     /// Token-work of the queue, when the engine reports it (`0` when it
     /// reports a depth alone).
     pub waiting_uncached_tokens: u32,
+    /// Portion of [`Self::waiting_uncached_tokens`] carried by unreported placeholder ranks.
+    pub(crate) placeholder_waiting_uncached_tokens: u32,
     /// KV-cache usage, in permille.
     pub kv_usage_permille: u16,
     /// The share of the KV cache the running requests hold, in permille.
@@ -407,6 +409,12 @@ impl LoadRow {
     /// report merely happened to contain an idle rank.
     pub(crate) fn complete_queue_tokens(&self) -> Option<u32> {
         self.queue_complete.then_some(self.waiting_uncached_tokens)
+    }
+
+    #[inline(always)]
+    pub(crate) fn reported_waiting_uncached_tokens(&self) -> u32 {
+        self.waiting_uncached_tokens
+            .saturating_sub(self.placeholder_waiting_uncached_tokens)
     }
 
     pub(crate) fn queue_idle(&self) -> bool {
@@ -1534,6 +1542,8 @@ pub struct RequestFacts<'a> {
     pub(crate) held_tokens: u32,
     /// Worker-owned measurements for the decode side of a PD placement.
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
+    /// True when the snapshot carries no positive placeholder waiting tokens.
+    pub(crate) no_placeholder_waiting: bool,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

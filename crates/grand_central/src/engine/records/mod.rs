@@ -331,6 +331,12 @@ impl<'a> Live<'a> {
         self.now_micros
     }
 
+    #[inline(always)]
+    pub(crate) fn no_placeholder_waiting(&self) -> bool {
+        self.loads
+            .is_some_and(|loads| !loads.has_placeholder_waiting())
+    }
+
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         self.object_as::<REST>(None, worker.as_ref(), row);

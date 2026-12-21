@@ -46,10 +46,12 @@ pub(crate) fn sampled_row(
     sampled_at: Instant,
     source: SignalSource,
 ) -> (LoadRow, Instant) {
-    let mut oldest = None;
+    let mut oldest_reported = None;
+    let mut oldest_placeholder = None;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
-    let mut uncached: i64 = 0;
+    let mut reported_uncached: i64 = 0;
+    let mut placeholder_uncached: i64 = 0;
     let mut max_running: i64 = 0;
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
@@ -88,10 +90,15 @@ pub(crate) fn sampled_row(
             }
         }
         let own = rank.sampled_at.unwrap_or(sampled_at);
-        oldest = Some(own.min(oldest.unwrap_or(own)));
+        if rank.is_placeholder {
+            oldest_placeholder = Some(own.min(oldest_placeholder.unwrap_or(own)));
+            placeholder_uncached += i64::from(rank.num_waiting_uncached_tokens);
+        } else {
+            oldest_reported = Some(own.min(oldest_reported.unwrap_or(own)));
+            reported_uncached += i64::from(rank.num_waiting_uncached_tokens);
+        }
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
-        uncached += i64::from(rank.num_waiting_uncached_tokens);
         max_running += i64::from(rank.max_running_requests);
         kv_usage += rank.token_usage;
         active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
@@ -115,11 +122,15 @@ pub(crate) fn sampled_row(
         live_rate = prefill_rate.unwrap_or(0.0);
     }
     let ranks = counted.max(1) as f64;
+    let waiting_uncached_tokens = narrow(reported_uncached + placeholder_uncached);
+    let placeholder_waiting_uncached_tokens =
+        narrow(placeholder_uncached).min(waiting_uncached_tokens);
     let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
         queue_complete: queue_complete && (queue_ordered || queue_distinct),
-        waiting_uncached_tokens: narrow(uncached),
+        waiting_uncached_tokens,
+        placeholder_waiting_uncached_tokens,
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),
         live_rate: if live_rate.is_finite() && live_rate > 0.0 {
@@ -136,7 +147,8 @@ pub(crate) fn sampled_row(
         source,
         max_running: narrow(max_running),
     };
-    (row, oldest.unwrap_or(sampled_at))
+    let oldest = oldest_reported.or(oldest_placeholder).unwrap_or(sampled_at);
+    (row, oldest)
 }
 
 fn narrow(count: impl Into<i128>) -> u32 {
@@ -153,6 +165,7 @@ pub(crate) enum ReportSample {
         id: i32,
         at: Option<Instant>,
         excluded: bool,
+        placeholder: bool,
     },
 }
 
@@ -172,6 +185,7 @@ pub(crate) fn report_samples(
             id: rank.dp_rank,
             at: rank.sampled_at,
             excluded: rank.verdict_excluded,
+            placeholder: rank.is_placeholder,
         })
     };
     let mut changed = true;

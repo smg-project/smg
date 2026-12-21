@@ -1196,8 +1196,16 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         file.sync_rank_count();
+        let has_reported = file
+            .report
+            .loads
+            .iter()
+            .zip(&file.samples)
+            .any(|(row, sample)| !row.is_placeholder && !sample.verdict_excluded);
         let report = &mut file.report;
-        report.sampled_at = Some(sampled_at);
+        if !report.loads[at].is_placeholder || !has_reported || report.sampled_at.is_none() {
+            report.sampled_at = Some(sampled_at);
+        }
         report.timestamp.clear();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
         // Keep the receipt and its row under the same lock.

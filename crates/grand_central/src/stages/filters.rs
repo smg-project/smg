@@ -284,7 +284,9 @@ impl HasRoomRule {
         }
         used += asked;
         if let Some(sent) = sent() {
-            self.terms.add_sent(&mut used, sent);
+            let row_load = (!facts.no_placeholder_waiting).then_some(load).flatten();
+            self.terms
+                .add_sent_for_row::<WAITING>(&mut used, sent, row_load);
         }
         within(used)
     }

@@ -26,6 +26,7 @@ fn candidate_row() -> Candidate {
             running: 8,
             queued: 9,
             waiting_uncached_tokens: 10,
+            placeholder_waiting_uncached_tokens: 0,
             kv_usage_permille: 11,
             active_kv_permille: 12,
             live_rate: 13,
@@ -519,6 +520,7 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         session_key_from_rid: false,
         held_tokens: 6,
         decode_kv: None,
+        no_placeholder_waiting: false,
     };
     let exposure = Exposure {
         tenant: Reveal::Plain,

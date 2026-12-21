@@ -152,10 +152,10 @@ pub(crate) fn all() -> Vec<Probe> {
     let outcome = Outcome::reported(0, TransportClass::Ok);
     vec![
         probe!("load", before [], LoadRow {
-            running, queued, waiting_uncached_tokens, kv_usage_permille, active_kv_permille,
-            live_rate, resident_tokens, resident_counted, report_age_ms, source, max_running,
-            queue_complete,
-        } host [resident_counted, queue_complete], &load),
+            running, queued, waiting_uncached_tokens, placeholder_waiting_uncached_tokens,
+            kv_usage_permille, active_kv_permille, live_rate, resident_tokens, resident_counted,
+            report_age_ms, source, max_running, queue_complete,
+        } host [resident_counted, queue_complete, placeholder_waiting_uncached_tokens], &load),
         probe!("candidate", before [],
             Candidate {
                 position, id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector,
@@ -180,11 +180,13 @@ pub(crate) fn all() -> Vec<Probe> {
             session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
             decode_ring_positions, session_key_from_rid, held_tokens, decode_kv,
+            no_placeholder_waiting,
         } host [
             prompt_chars, prompt_bytes, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv,
+            no_placeholder_waiting
         ],
         &request),
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),

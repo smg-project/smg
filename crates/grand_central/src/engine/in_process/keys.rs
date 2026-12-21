@@ -47,6 +47,7 @@ pub(super) fn decide(
     late: Option<&Made<'_, '_>>,
 ) -> Option<Decision> {
     facts.now_micros = live.now_micros();
+    facts.no_placeholder_waiting = live.no_placeholder_waiting();
     let rows = ListRows {
         records,
         workers,
@@ -66,6 +67,7 @@ pub(super) fn decide_pin(
     cx: &Constraints<'_>,
 ) -> Option<Decision> {
     facts.now_micros = live.now_micros();
+    facts.no_placeholder_waiting = live.no_placeholder_waiting();
     let rows = ListRows {
         records,
         workers,
