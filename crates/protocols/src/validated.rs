@@ -885,14 +885,14 @@ where
             }
             // Parsed once directly; axum's extractor parses again only on failure, so the rejection
             // names the failing field's path.
-            let data = if has_plain_json_content_type(&req) {
+            if has_plain_json_content_type(&req) {
                 let bytes = read_body_bytes(axum::RequestExt::into_limited_body(req))
                     .await
                     .map_err(json_rejection)?;
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                     return read_on_pool(bytes, typed::<T>).await;
                 }
-                typed(&bytes)?
+                typed(bytes)
             } else {
                 Box::pin(json_type_taken(req.headers().get(CONTENT_TYPE).cloned()))
                     .await
@@ -903,9 +903,8 @@ where
                 if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                     return read_on_pool(bytes, stock::<T>).await;
                 }
-                stock(&bytes)?
-            };
-            checked(data)
+                stock(bytes)
+            }
         }
     }
 }
@@ -1306,17 +1305,45 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
     })
 }
 
+/// Plain-JSON body parsed, normalized, and validated in place (`#[inline(always)]`,
+/// `&mut parsed`, and `check(&mut T)` keep `T` in one stack slot).
 #[cfg(feature = "axum")]
-fn typed<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, Response> {
-    let direct = std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|text| crate::kind_read::direct::<T, _>(|| serde_json::from_str::<T>(text)).ok());
-    match direct {
-        Some(data) => Ok(data),
-        None => Json::<T>::from_bytes(bytes)
-            .map(|Json(data)| data)
-            .map_err(json_rejection),
+#[inline(always)]
+fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> Result<ValidatedJson<T>, Response> {
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let guard = crate::kind_read::enter_direct::<T>();
+        let mut parsed = T::deserialize(&mut de);
+        drop(guard);
+        if let Ok(data) = &mut parsed {
+            if de.end().is_ok() {
+                // Drop de's scratch and this reader's Bytes handle before check.
+                drop(de);
+                drop(bytes);
+                check(data)?;
+                return match parsed {
+                    Ok(data) => Ok(ValidatedJson(data)),
+                    Err(err) => Err(json_parse_rejection(&err)),
+                };
+            }
+        }
     }
+    stock(bytes)
+}
+
+/// Serves only the `Err` arm in `typed`, which never runs: `check` only
+/// borrows the payload. Shares the `"JSON syntax error: "` prefix with `json_rejection`.
+#[cfg(feature = "axum")]
+#[cold]
+fn json_parse_rejection(err: &serde_json::Error) -> Response {
+    rejection(
+        StatusCode::BAD_REQUEST,
+        "invalid_json",
+        None,
+        format!("JSON syntax error: {err}"),
+    )
 }
 
 /// Axum's extractor decides by this header alone before it reads a body, so the probe needs no
@@ -1334,18 +1361,33 @@ async fn json_type_taken(content_type: Option<HeaderValue>) -> Result<(), JsonRe
 }
 
 #[cfg(feature = "axum")]
-fn stock<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Response> {
-    Json::<T>::from_bytes(bytes)
+fn stock<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> Result<ValidatedJson<T>, Response> {
+    let mut data = Json::<T>::from_bytes(&bytes)
         .map(|Json(data)| data)
-        .map_err(json_rejection)
+        .map_err(json_rejection)?;
+    drop(bytes);
+    check(&mut data)?;
+    Ok(ValidatedJson(data))
 }
 
 #[cfg(feature = "axum")]
-fn checked<T: Validate + Normalizable + 'static>(
-    mut data: T,
-) -> Result<ValidatedJson<T>, Response> {
+#[cold]
+fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
+    let (param, code) = first_violation(validation_errors);
+    rejection(
+        StatusCode::BAD_REQUEST,
+        &code,
+        param,
+        message_of(validation_errors),
+    )
+}
+
+#[cfg(feature = "axum")]
+fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
     let validated = if let Some(chat) =
-        (&mut data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
+        (data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
     {
         chat.normalize_and_validate()
     } else {
@@ -1353,17 +1395,7 @@ fn checked<T: Validate + Normalizable + 'static>(
         data.validate()
     };
 
-    validated.map_err(|validation_errors| {
-        let (param, code) = first_violation(&validation_errors);
-        rejection(
-            StatusCode::BAD_REQUEST,
-            &code,
-            param,
-            message_of(&validation_errors),
-        )
-    })?;
-
-    Ok(ValidatedJson(data))
+    validated.map_err(|validation_errors| validation_rejection(&validation_errors))
 }
 
 /// The permit rides in the job, so a dropped request still counts its running parse; a job the pool
@@ -1371,10 +1403,10 @@ fn checked<T: Validate + Normalizable + 'static>(
 #[cfg(feature = "axum")]
 async fn read_on_pool<T>(
     bytes: Bytes,
-    parse: fn(&[u8]) -> Result<T, Response>,
+    read: fn(Bytes) -> Result<ValidatedJson<T>, Response>,
 ) -> Result<ValidatedJson<T>, Response>
 where
-    T: Validate + Normalizable + Send + 'static,
+    T: Send + 'static,
 {
     // The semaphore is never closed, so a permit is always handed.
     let permit = parse_permits().acquire().await.ok();
@@ -1383,13 +1415,13 @@ where
     let job = tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
         let _permit = permit;
-        parse(&shared).and_then(checked)
+        read(shared)
     });
     match job.await {
-        Ok(read) => read,
+        Ok(answer) => answer,
         Err(failed) => match failed.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => parse(&bytes).and_then(checked),
+            Err(_) => read(bytes),
         },
     }
 }
@@ -1711,6 +1743,69 @@ mod tests {
             assert!(
                 extract(content_type, skipped).await.is_ok(),
                 "a byte that is not UTF-8 inside a string the type skips does not refuse the body: {content_type}"
+            );
+        }
+    }
+
+    /// Refuses trailing bytes (400 `invalid_json`, `param: null`), accepts
+    /// trailing whitespace, and validates non-UTF-8 fallback bodies.
+    #[tokio::test]
+    async fn typed_refuses_trailing_bytes_and_validates_utf8_fallback() {
+        for trailing in [
+            r#"{"value":0.5,"name":"x"} {}"#,
+            r#"{"value":0.5,"name":"x"} x"#,
+        ] {
+            let (status, body) = extract("application/json", trailing)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{trailing}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_json", "{trailing}: {body}");
+            assert_eq!(
+                body["error"].get("param"),
+                Some(&Value::Null),
+                "{trailing}: {body}"
+            );
+            assert!(
+                body["error"]["message"].as_str().is_some_and(|msg| {
+                    msg.starts_with("JSON syntax error: ") && msg.contains("trailing characters")
+                }),
+                "{trailing}: {body}"
+            );
+        }
+        assert!(
+            extract("application/json", "{\"value\":0.5,\"name\":\"x\"} \n\t")
+                .await
+                .is_ok()
+        );
+
+        let chat_trailing = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]} {}"#;
+        let (status, body) = rejected::<ChatCompletionRequest>(chat_trailing).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_json", "{body}");
+        assert_eq!(body["error"].get("param"), Some(&Value::Null), "{body}");
+        assert!(
+            body["error"]["message"].as_str().is_some_and(|msg| {
+                msg.starts_with("JSON syntax error: ") && msg.contains("trailing characters")
+            }),
+            "{body}"
+        );
+
+        let chat_whitespace =
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]} \n\t";
+        let (status, body) = rejected::<ChatCompletionRequest>(chat_whitespace).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let utf8_invalid = b"{\"value\":1.5,\"name\":\"x\",\"extra\":\"\xff\"}";
+        for content_type in ["application/json", "application/vnd.api+json"] {
+            let (status, body) = extract(content_type, utf8_invalid)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{content_type}: {body}");
+            assert_eq!(
+                body["error"]["code"], "decimal_above_max_value",
+                "{content_type}: {body}"
             );
         }
     }
