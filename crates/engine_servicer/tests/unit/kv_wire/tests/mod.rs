@@ -1407,8 +1407,36 @@ fn extra_keys_preserve_opaque_multimodal_blob_and_non_seq_slots() {
 
 #[test]
 fn counts_dropped_fixed_array_and_self_ref_scratch_reuse() {
-    let mut a = Counts::default();
-    let mut b = Counts::default();
+    let mut a = Counts {
+        forwarded_stored: 20,
+        forwarded_removed: 21,
+        forwarded_cleared: 22,
+        duplicate_stores: 23,
+        bigram_stores: 24,
+        hash_checked: 25,
+        hash_mismatch: 26,
+        hash_unverifiable: 27,
+        window_only_stores: 28,
+        tail_aligned_stores: 29,
+        group_stores: 30,
+        group_removals: 31,
+        dropped: [0; 8],
+    };
+    let mut b = Counts {
+        forwarded_stored: 3,
+        forwarded_removed: 4,
+        forwarded_cleared: 5,
+        duplicate_stores: 6,
+        bigram_stores: 7,
+        hash_checked: 8,
+        hash_mismatch: 9,
+        hash_unverifiable: 10,
+        window_only_stores: 11,
+        tail_aligned_stores: 12,
+        group_stores: 13,
+        group_removals: 14,
+        dropped: [0; 8],
+    };
     let all = [
         DropReason::UnknownType,
         DropReason::UnsupportedOwnership,
@@ -1424,6 +1452,24 @@ fn counts_dropped_fixed_array_and_self_ref_scratch_reuse() {
         b.dropped[reason as usize] = 10;
     }
     a.add(&b);
+    assert_eq!(
+        a,
+        Counts {
+            forwarded_stored: 23,
+            forwarded_removed: 25,
+            forwarded_cleared: 27,
+            duplicate_stores: 29,
+            bigram_stores: 31,
+            hash_checked: 33,
+            hash_mismatch: 35,
+            hash_unverifiable: 37,
+            window_only_stores: 39,
+            tail_aligned_stores: 41,
+            group_stores: 43,
+            group_removals: 45,
+            dropped: a.dropped,
+        }
+    );
     for (idx, reason) in all.into_iter().enumerate() {
         assert_eq!(a.dropped(reason), idx as u64 + 11);
     }
@@ -1505,8 +1551,17 @@ fn positional_events_decode_via_deserialize_owned_and_binary_tags() {
     ]);
     let mut bad_bytes = Vec::new();
     rmpv::encode::write_value(&mut bad_bytes, &bad_utf8).expect("encodes");
-    assert!(rmp_serde::from_slice::<WireBatch>(&bad_bytes).is_err());
-    assert!(rmp_serde::from_read::<_, WireBatch>(bad_bytes.as_slice()).is_err());
+    let slice_err = rmp_serde::from_slice::<WireBatch>(&bad_bytes)
+        .err()
+        .expect("invalid UTF-8 tag fails from_slice");
+    assert!(
+        slice_err.to_string().contains("an event tag"),
+        "{slice_err}"
+    );
+    let read_err = rmp_serde::from_read::<_, WireBatch>(bad_bytes.as_slice())
+        .err()
+        .expect("invalid UTF-8 tag fails from_read");
+    assert!(read_err.to_string().contains("an event tag"), "{read_err}");
 }
 
 #[test]
@@ -1573,6 +1628,31 @@ fn any_handles_option_visitors_and_read_pair_stops_at_none() {
         Deserialize::deserialize(OptionDe(Some(vec![7, 8]))).expect("visit_some");
     assert_eq!(some.0, Some(vec![BlockHash(7), BlockHash(8)]));
 
+    let any_res: Result<Any<Hashes>, ValError> =
+        Deserialize::deserialize(1u128.into_deserializer());
+    let any_err = any_res.err().expect("128-bit integer is rejected by Any");
+    assert!(
+        any_err.to_string().contains("a KV event field"),
+        "{any_err}"
+    );
+
+    let tag_err = serde_json::from_str::<EventTag>("5")
+        .err()
+        .expect("numeric event tag is rejected");
+    assert!(tag_err.to_string().contains("an event tag"), "{tag_err}");
+
+    struct DefaultField;
+    impl DecodeField for DefaultField {
+        type Out = Option<u64>;
+    }
+    assert_eq!(DefaultField::atom(Raw::U(7)), None);
+    let mut drain = StrictSeq {
+        items: vec![1, 2, 3].into_iter(),
+        done: false,
+    };
+    assert_eq!(DefaultField::seq(&mut drain).expect("default seq"), None);
+    assert!(drain.done, "default DecodeField::seq drains its SeqAccess");
+
     assert_eq!(tier_of(Some("gpu")), Some(KvCacheTier::Device));
     assert_eq!(tier_of(Some("cpu_pinned")), Some(KvCacheTier::Host));
     assert_eq!(tier_of(Some("disk")), Some(KvCacheTier::Disk));
@@ -1580,4 +1660,14 @@ fn any_handles_option_visitors_and_read_pair_stops_at_none() {
     assert_eq!(tier_of(Some("VERY_LONG_UNKNOWN_MEDIUM")), None);
     assert_eq!(tier_of(Some("g\u{00e9}u")), None);
     assert_eq!(tier_of(Some("")), None);
+}
+
+#[test]
+fn prealloc_caps_hints_by_one_mib_budget() {
+    assert_eq!(prealloc::<u32>(None), 0);
+    assert_eq!(prealloc::<u32>(Some(0)), 0);
+    assert_eq!(prealloc::<u32>(Some(8)), 8);
+    assert_eq!(prealloc::<u64>(Some(usize::MAX)), (1 << 20) / 8);
+    assert_eq!(prealloc::<[u8; 3]>(Some(usize::MAX)), (1 << 20) / 3);
+    assert_eq!(prealloc::<()>(Some(usize::MAX)), 1 << 20);
 }
