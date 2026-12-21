@@ -1353,13 +1353,17 @@ impl BasicWorker {
     #[cold]
     #[inline(never)]
     fn routing_state_slow(&self, rt: &WorkerRuntime) -> RoutingState {
-        use crate::runtime::published_word;
         loop {
-            let word = published_word();
+            let word = crate::runtime::published_word();
             let healthy = rt.status() == WorkerStatus::Ready;
             let can_execute = self.breaker_allows(rt);
             let (overloaded, stalled) = self.veto_state(rt);
-            if !healthy || !can_execute || overloaded || stalled || published_word() == word {
+            let eligible = healthy && can_execute && !overloaded && !stalled;
+            if !eligible
+                || (rt.status() == WorkerStatus::Ready
+                    && self.circuit_breaker.load().peek_state() != CircuitState::Open
+                    && crate::runtime::published_word() == word)
+            {
                 return RoutingState {
                     healthy,
                     can_execute,

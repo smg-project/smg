@@ -408,7 +408,7 @@ async fn a_native_read_that_fails_counts_its_reason_once_an_engine() {
     fetch(&counts, &gauge_dp_worker(&closed, 1, 2)).await;
     fetch(&counts, &no_table_worker(&closed)).await;
     let ranks = two_ranks(&closed);
-    let answers =
+    let (answers, _) =
         WorkerMonitor::fetch_engine_loads(ranks, ConnectionMode::Http, &DashMap::new(), &counts)
             .await;
     assert!(
@@ -578,7 +578,7 @@ async fn a_read_of_a_worker_with_no_client_counts_the_hosts_failure() {
         clientless(url, RuntimeType::Vllm, Some((0, 2))),
         clientless(url, RuntimeType::Vllm, Some((1, 2))),
     ];
-    let answers =
+    let (answers, _) =
         WorkerMonitor::fetch_engine_loads(ranks, ConnectionMode::Http, &DashMap::new(), &counts)
             .await;
     assert!(

@@ -3930,4 +3930,119 @@ mod tests {
             "monitor failure after request failure must drop REQUEST_ONLY_BIT so veto does not expire"
         );
     }
+
+    #[test]
+    fn routing_state_never_reports_eligible_across_unpublished_unreachable_to_breaker_handoff() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        };
+
+        use crate::health::circuit_breaker::CircuitState;
+
+        let basic = Arc::new(
+            BasicWorkerBuilder::new("http://race-unpublished-handoff:8000")
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::from_secs(30),
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        let cb = basic.circuit_breaker.load_full();
+        let w: Arc<dyn Worker> = basic;
+        w.set_status(WorkerStatus::Ready);
+        on_transport_failure(&w, "request stream");
+        let rt = w.runtime_state().unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let b_start = Arc::new(Barrier::new(3));
+        let b_end = Arc::new(Barrier::new(3));
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let w_r = Arc::clone(&w);
+                let done_r = Arc::clone(&done);
+                let failed_r = Arc::clone(&failed);
+                thread::spawn(move || {
+                    while !done_r.load(Ordering::Relaxed) {
+                        let s = w_r.routing_state();
+                        if s.eligible() {
+                            failed_r.store(true, Ordering::Release);
+                            panic!(
+                                "worker must never look eligible across unpublished unreachable->breaker handoff: {s:?}"
+                            );
+                        }
+                        if w_r.is_available() {
+                            failed_r.store(true, Ordering::Release);
+                            panic!(
+                                "is_available must never return true across unpublished unreachable->breaker handoff"
+                            );
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let (w1, s1, e1, st1) = (
+            Arc::clone(&w),
+            Arc::clone(&b_start),
+            Arc::clone(&b_end),
+            Arc::clone(&stop),
+        );
+        let t_breaker = thread::spawn(move || loop {
+            s1.wait();
+            if st1.load(Ordering::Acquire) {
+                break;
+            }
+            w1.record_outcome(502);
+            e1.wait();
+        });
+
+        let (w2, rt2, cb2, s2, e2, st2) = (
+            Arc::clone(&w),
+            Arc::clone(&rt),
+            Arc::clone(&cb),
+            Arc::clone(&b_start),
+            Arc::clone(&b_end),
+            Arc::clone(&stop),
+        );
+        let t_contact = thread::spawn(move || loop {
+            s2.wait();
+            if st2.load(Ordering::Acquire) {
+                break;
+            }
+            while cb2.peek_state() != CircuitState::Open {
+                std::hint::spin_loop();
+            }
+            clear_for_contact(&w2, Some(&rt2), false, "probe", false);
+            e2.wait();
+        });
+
+        for _ in 0..8_000 {
+            if failed.load(Ordering::Acquire) {
+                break;
+            }
+            rt.note_contact();
+            let hold = rt.publish_lock();
+            b_start.wait();
+            while w.stall_reason().is_some() {
+                std::hint::spin_loop();
+            }
+            drop(hold);
+            b_end.wait();
+            on_transport_failure(&w, "request stream");
+            w.reset_circuit_breaker();
+        }
+        stop.store(true, Ordering::Release);
+        b_start.wait();
+        done.store(true, Ordering::Relaxed);
+        t_breaker.join().expect("breaker thread finished");
+        t_contact.join().expect("contact thread finished");
+        for reader in readers {
+            reader.join().expect("reader never observed eligible");
+        }
+    }
 }

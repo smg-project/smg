@@ -637,6 +637,8 @@ impl LoadTimeline {
 const STALL_MASK: u64 = 0b11;
 const REQUEST_ONLY_BIT: u64 = 1 << 2;
 const OVERLOADED_BIT: u64 = 1 << 3;
+/// Cleared on entering `Unreachable`: the channel the engine's silence came on is gone with the
+/// transport, so the next record speaks for the engine again.
 const ENGINE_STALLED_BIT: u64 = 1 << 4;
 const POLLED_LOADS_BIT: u64 = 1 << 5;
 const FAILED_MS_SHIFT: u32 = 6;
