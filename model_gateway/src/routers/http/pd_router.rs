@@ -6361,7 +6361,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_count_beside_quiet_sides_is_placed_with_no_text_under_either_kind() {
+    async fn a_count_beside_quiet_sides_reads_text_only_where_its_single_binding_sizes_prompts() {
         use smg_grand_central::document::AppliedSpec;
 
         use crate::{
