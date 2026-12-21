@@ -11,8 +11,8 @@ use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
-            AtomicBool, AtomicU32, AtomicU64,
-            Ordering::{Acquire, Relaxed, Release},
+            AtomicBool, AtomicU32, AtomicU64, AtomicU8,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
         Arc,
     },
@@ -77,7 +77,7 @@ use crate::{
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
-    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
+    store::{GatewayId, MemoryStore, Overload, Reachability, Registrant, WorkerFacts, WorkerRow},
     tracking::HostCount,
 };
 
@@ -271,6 +271,7 @@ pub struct Objects<G> {
     model_aliases: HashMap<String, String>,
     overload_defaults: Option<OverloadThresholds>,
     defaults_on: AtomicBool,
+    follows_overload: AtomicU8,
     #[cfg(feature = "in-process")]
     numbers_wires: bool,
     turn: Mutex<()>,
@@ -345,6 +346,7 @@ impl<G: Generation> Objects<G> {
             model_aliases: HashMap::new(),
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
+            follows_overload: AtomicU8::new(FOLLOW_OFF),
             #[cfg(feature = "in-process")]
             numbers_wires: false,
             turn: Mutex::new(()),
@@ -357,6 +359,54 @@ impl<G: Generation> Objects<G> {
             #[cfg(feature = "in-process")]
             rings: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn follow_overload(&self) {
+        if self.overload_defaults.is_none() {
+            self.follows_overload.store(FOLLOW_LIVE, Release);
+        }
+    }
+
+    fn switch_follow(&self, from: u8, to: u8) -> bool {
+        self.overload_defaults.is_none()
+            && self
+                .follows_overload
+                .compare_exchange(from, to, AcqRel, Acquire)
+                .is_ok()
+    }
+
+    #[cfg_attr(not(any(test, feature = "follower")), expect(dead_code))]
+    pub(crate) fn pause_followed_overload(&self) {
+        let _turn = self.turn.lock();
+        if self.switch_follow(FOLLOW_LIVE, FOLLOW_PAUSED) {
+            self.registry.clear_all_overload_flags();
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn resume_followed_overload(&self, store: &MemoryStore) {
+        let _turn = self.turn.lock();
+        self.resume_followed_overload_locked(store);
+    }
+
+    pub(super) fn mark_followed_live(&self) -> bool {
+        self.switch_follow(FOLLOW_PAUSED, FOLLOW_LIVE)
+    }
+
+    pub(super) fn resume_followed_overload_locked(&self, store: &MemoryStore) -> bool {
+        let resumed = self.mark_followed_live();
+        if resumed {
+            self.reconcile_followed_overload(store, true);
+        }
+        resumed
+    }
+
+    pub(super) fn follows_published_overload(&self) -> bool {
+        self.overload_defaults.is_none() && self.follows_overload.load(Acquire) == FOLLOW_LIVE
+    }
+
+    pub(super) fn overload_from_row(&self, overload: Overload, published: bool) -> bool {
+        published && (self.defaults_on.load(Acquire) || has_own_overload(overload))
     }
 
     #[cfg_attr(
@@ -488,10 +538,13 @@ impl<G: Generation> Objects<G> {
         leads: &dyn Fn() -> bool,
     ) -> usize {
         let _turn = self.turn.lock();
-        if self.defaults_on.swap(on, Relaxed) == on {
+        if self.defaults_on.swap(on, AcqRel) == on {
             return 0;
         }
         let Some(defaults) = self.overload_defaults else {
+            if self.follows_overload.load(Acquire) == FOLLOW_LIVE {
+                self.reconcile_followed_overload(store, false);
+            }
             return 0;
         };
         let changed: Vec<WorkerId> = {
@@ -521,6 +574,20 @@ impl<G: Generation> Objects<G> {
             laid += 1;
         }
         laid
+    }
+
+    pub(super) fn reconcile_followed_overload(&self, store: &MemoryStore, all: bool) {
+        let rows: Vec<WorkerId> = self
+            .held
+            .read()
+            .objects
+            .iter()
+            .filter(|(_, (_, laid))| all || !has_own_overload(laid.remainder.overload))
+            .map(|(&row, _)| row)
+            .collect();
+        for row in rows {
+            self.copy_status(store, row);
+        }
     }
 
     /// The registry the objects stand in.
@@ -881,7 +948,7 @@ impl<G: Generation> Objects<G> {
         };
         if let Some(defaults) = self.overload_defaults {
             worker = worker.overload(thresholds(&row.facts.overload));
-            if !external(&row.facts.engine_kind) && self.defaults_on.load(Relaxed) {
+            if !external(&row.facts.engine_kind) && self.defaults_on.load(Acquire) {
                 worker = worker.overload_defaults(defaults);
             }
         }
@@ -1003,9 +1070,17 @@ impl<G: Generation> Objects<G> {
         };
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
+        let follows = self.follows_published_overload();
+        if follows && self.overload_from_row(row.facts.overload, row.overloaded) {
+            if let Some(state) = object.runtime_state() {
+                state.set_overloaded(true);
+            }
+        }
         #[cfg(feature = "controller")]
         if let Some(old) = standing.as_ref().filter(|old| {
-            self.judges_overload(object.as_ref()) && same_thresholds(&old.object, &object)
+            !follows
+                && self.judges_overload(object.as_ref())
+                && same_thresholds(&old.object, &object)
         }) {
             let previous = &old.object;
             // Read under the old object's mutation lock: a verdict being written on it lands first.
@@ -1061,6 +1136,14 @@ impl<G: Generation> Objects<G> {
         };
         self.held.write().replace(row.id, Some((id, laid)));
     }
+}
+
+const FOLLOW_OFF: u8 = 0;
+const FOLLOW_PAUSED: u8 = 1;
+const FOLLOW_LIVE: u8 = 2;
+
+fn has_own_overload(overload: Overload) -> bool {
+    overload.waiting_requests.is_some() || overload.kv_usage_permille.is_some()
 }
 
 #[cfg(feature = "controller")]
