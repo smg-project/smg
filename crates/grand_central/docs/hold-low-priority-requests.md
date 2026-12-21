@@ -510,7 +510,7 @@ With another size no block of a prompt matches the controller's index of cache e
 
 Some rules of a load limit:
 
-- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric or `candidate.in_flight`.
+- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`.
   Such a load limit counts a request from the moment it is sent, ahead of the next report.
 - A load limit that reads `sent.` names alone bounds what is sent between two load reports, not the work in flight.
   A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.

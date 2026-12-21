@@ -44,7 +44,7 @@ An admission's fields:
 
 **An admission states `load_limits`, `rate_limits` or both.**
 The filter `has-capacity` checks each worker against every limit for its role, at every priority.
-A limit with a `sent.` metric also controls the queue, even if it reads a report too.
+A limit with a `sent.` metric or `candidate.in_flight` also controls the queue, even if it reads a report too.
 With only reports or signals, omit `scheduler`.
 
 For example, a `single` limit of 3 on `load.queued` steers requests away from workers with three queued requests.

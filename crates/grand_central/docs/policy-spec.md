@@ -439,7 +439,7 @@ It places the request at once.
 
 Each worker is overloaded if any limit for its role closes at the request's priority.
 At every priority, `has-capacity` and `not-overloaded` read that verdict.
-Only limits with a `sent.` metric affect the queue.
+Only limits with a `sent.` metric or `candidate.in_flight` affect the queue.
 Each required pool needs a worker with room under all such limits.
 
 A limit of one that is on runs in the same three hosts.
@@ -585,7 +585,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric
+    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric, or candidate.in_flight on single or prefill
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:
@@ -608,7 +608,7 @@ admissions:                          # at most 16
 | Field | What it holds | Default |
 |---|---|---|
 | `load_limits` | Up to six load limits across all roles. | None |
-| `scheduler` | Queues for limits that count sends or requests in flight. | None (optional; requires a `sent.` metric or `candidate.in_flight` per non-`encode` role) |
+| `scheduler` | Queues for limits that count sends or requests in flight. | None (optional; requires a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, per non-`encode` role) |
 | `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -711,7 +711,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   One that is on with neither is refused.
 
 - Load limits may stand without a scheduler.
-  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric or `candidate.in_flight`.
+  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`.
 
 - Six words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.
@@ -790,7 +790,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   Of those that fit, the one leaving the least room under the tightest load limit goes.
   A tie goes to the earliest.
 
-- For each limit that names a `sent.` metric, take the worker with the most room for the band.
+- For each limit that names a `sent.` metric or `candidate.in_flight`, take the worker with the most room for the band.
   The tightest limit leaves the smallest fraction of that worker's mark.
   Ties follow role order (`single`, `prefill`, `decode`, `encode`), then list order.
 
@@ -881,7 +881,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under load limits of `sent.` metrics alone, a request put out whose send a report already let go frees no room at its end.
   It was put out for nothing, and the arrival waits on.
 
-- A limit with no `sent.` metric never causes preemption.
+- A limit with no `sent.` metric or `candidate.in_flight` never causes preemption.
 
 - A request put out whose worker the load limit counts no more frees no room.
 
