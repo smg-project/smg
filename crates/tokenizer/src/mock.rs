@@ -1,5 +1,3 @@
-//! Mock tokenizer implementation for testing
-
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
@@ -15,28 +13,22 @@ use crate::{
     },
 };
 
-/// Mock tokenizer for testing purposes
+/// Mock tokenizer for testing purposes.
 pub struct MockTokenizer {
     vocab: HashMap<String, u32>,
     reverse_vocab: HashMap<u32, String>,
     special_tokens: SpecialTokens,
-    /// When set, `apply_chat_template_with_encoding` hands back these ids as
-    /// a deferred encode, standing in for a renderer that encodes itself.
     deferred_chat_ids: Option<Vec<u32>>,
     /// Runs inside the deferred job, on whatever thread the caller runs it.
     deferred_chat_probe: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Reported as the rendering's `unbilled_prompt_tokens`.
     unbilled_prompt_tokens: u32,
-    /// Renderer-shaped trait hooks, so a test can stand in for a native renderer without a
-    /// checkpoint.
     thinking_toggle: ThinkingToggle,
     thinking_key_name: Option<ThinkingKeyName>,
     native_reasoning_effort_values: &'static [&'static str],
     native_reasoning_effort_off_values: &'static [&'static str],
     renderer_capabilities: RendererCapabilities,
     content_format: ChatTemplateContentFormat,
-    /// Reported for a request that declares tools; `None` reports
-    /// `content_format`, as a tokenizer with one template does.
+    /// `None` reports `content_format`, as a tokenizer with one template does.
     tool_content_format: Option<ChatTemplateContentFormat>,
     /// Reported from `think_in_prefill`: the generation prompt opens the
     /// think block.
@@ -44,11 +36,8 @@ pub struct MockTokenizer {
     /// Reported from `prefill_opens_think_block`; `None` mirrors
     /// `think_in_prefill`, as the trait's default does.
     prefill_opens_think_block: Option<bool>,
-    /// When set, `apply_chat_template` renders the messages and the generation-prompt flag as
-    /// JSON, so a test can assert what reached the template.
     json_chat_template: bool,
     response_template: Option<serde_json::Value>,
-    /// When set, `apply_chat_template` renders with this template, as a checkpoint's would.
     chat_template: Option<ChatTemplateProcessor>,
 }
 
@@ -118,16 +107,14 @@ impl MockTokenizer {
         }
     }
 
-    /// Make `apply_chat_template_with_encoding` return `ids` as a deferred
-    /// encode, the way a renderer whose ids are not a function of its text
-    /// does. The rendered text is unchanged.
+    /// Make `apply_chat_template_with_encoding` return `ids` as a deferred encode, the way a
+    /// renderer whose ids are not a function of its text does.
     pub fn with_deferred_chat_ids(mut self, ids: Vec<u32>) -> Self {
         self.deferred_chat_ids = Some(ids);
         self
     }
 
-    /// Run `probe` inside the deferred job, so a test can observe where the
-    /// caller ran it.
+    /// Run `probe` inside the deferred job, so a test can observe where the caller ran it.
     pub fn with_deferred_chat_probe(mut self, probe: impl Fn() + Send + Sync + 'static) -> Self {
         self.deferred_chat_probe = Some(Arc::new(probe));
         self
@@ -144,8 +131,7 @@ impl MockTokenizer {
         self
     }
 
-    /// Report `value` from `prefill_opens_think_block()` instead of
-    /// mirroring `think_in_prefill()`.
+    /// Report `value` from `prefill_opens_think_block()` instead of mirroring `think_in_prefill()`.
     pub fn with_prefill_opens_think_block(mut self, value: bool) -> Self {
         self.prefill_opens_think_block = Some(value);
         self
@@ -184,16 +170,15 @@ impl MockTokenizer {
         self
     }
 
-    /// Report `format` for a request that declares tools, as a checkpoint
-    /// whose tools template differs from its default one does.
+    /// Report `format` for a request that declares tools, as a checkpoint whose tools template
+    /// differs from its default one does.
     pub fn with_tool_content_format(mut self, format: ChatTemplateContentFormat) -> Self {
         self.tool_content_format = Some(format);
         self
     }
 
-    /// Render `{"messages": [...], "add_generation_prompt": bool}`, plus `"tools": [...]` when
-    /// the call carries tools and `"template_kwargs": {...}` when it carries kwargs, instead of
-    /// the `role: content` lines, so a test can assert on what the template received.
+    /// Render the chat as JSON of the messages, `add_generation_prompt`, and any tools and template
+    /// kwargs, so a test can assert on what the template received.
     pub fn with_json_chat_template(mut self) -> Self {
         self.json_chat_template = true;
         self
@@ -208,8 +193,8 @@ impl MockTokenizer {
         self
     }
 
-    /// Name `text` as the end-of-sequence token: the one `eos_token_ids` reports, in the
-    /// vocabulary under the `<eos>` id.
+    /// Name `text` as the end-of-sequence token: the one `eos_token_ids` reports, in the vocabulary
+    /// under the `<eos>` id.
     pub fn with_eos_token(mut self, text: &str) -> Self {
         self.vocab.insert(text.to_string(), 999);
         self.reverse_vocab.insert(999, text.to_string());
@@ -285,7 +270,6 @@ impl TokenizerTrait for MockTokenizer {
     }
 
     fn eos_token_ids(&self) -> &[u32] {
-        // `<eos>` in the mock vocab.
         &[999]
     }
 
@@ -331,8 +315,6 @@ impl TokenizerTrait for MockTokenizer {
             .unwrap_or(self.content_format)
     }
 
-    /// Unless `with_chat_template` or `with_json_chat_template` is set: one `role: content`
-    /// line per message, plus an `assistant:` tail when a generation prompt is requested.
     fn apply_chat_template(
         &self,
         messages: &[serde_json::Value],

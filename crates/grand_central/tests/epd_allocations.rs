@@ -1,12 +1,5 @@
-//! Counts cover only the deciding thread. `Beside` makes a process-wide count fail even
-//! with an idle harness. After warmup, these `epd` cases must also allocate nothing.
-//!
-//! - With rows excluded, the pair uses admitted positions in the full lists. The mask follows
-//!   the offered encoders, including a masked encoder if no hard filter reads the mask.
-//! - With a lent ring, distinct first bytes give text keys different positions. Each item's
-//!   walk needs its key's position.
-//! - Prepared input here spreads chunks across light encoders, one per encoder. Both the
-//!   light encoders and those under the load bound need scratch space.
+//! Counts cover only the deciding thread. `Beside` makes a process-wide count fail even with an
+//! idle harness.
 
 mod common;
 
@@ -50,7 +43,6 @@ fn encoders(n: u32) -> Vec<Candidate> {
         .collect()
 }
 
-/// Drop stops and joins the allocating thread even if an assertion fails.
 struct Beside {
     stop: Arc<AtomicBool>,
     made: Arc<AtomicUsize>,
@@ -133,7 +125,6 @@ fn an_encode_items_decision_allocates_nothing_after_the_first() {
             pool_facts.generation = 1;
             let cx = Constraints::default();
             let mut scratch = Scratch::new();
-            // The first decision sizes the scratch and teaches the ring.
             engine
                 .decide(&facts_of(1), &pool_facts, &pool, &cx, &mut scratch)
                 .pick()
@@ -173,7 +164,6 @@ fn side(role: Role, first: u32, n: u32) -> Vec<Candidate> {
         .collect()
 }
 
-/// Walking IDs in pool order without hashing or per-walk storage isolates engine allocations.
 #[derive(Debug)]
 struct ByRow(Vec<WorkerId>);
 
@@ -192,8 +182,6 @@ impl LentRing for ByRow {
 
 const TEXTS: [&str; 8] = ["a0", "b1", "c2", "d3", "e4", "f5", "g6", "h7"];
 
-/// Warm up scratch, side positions, placements and the ring for both classes without masks.
-/// From measured decision 100, mask all sides and reuse scratch to renumber the encoder mask.
 #[test]
 fn an_encode_pair_decision_allocates_nothing_after_its_first_32() {
     let beside = Beside::start();

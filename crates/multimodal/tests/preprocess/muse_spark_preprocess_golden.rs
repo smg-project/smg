@@ -1,17 +1,3 @@
-//! Muse Spark image and video preprocessing pinned to the family's reference
-//! processors (transformers' `MuseGlimmerImageProcessor` and
-//! `MuseGlimmerVideoProcessor`, the torchvision backend) and to the prompt
-//! rewriting of its `MuseSparkProcessor`.
-//!
-//! `scripts/generate_muse_spark_preprocess_fingerprints.py` runs the reference
-//! over synthetic seeded images (rebuilt here with the same formula), PNG
-//! fixtures (PNG so PIL and the `image` crate decode identical pixels) and
-//! synthetic frame clips sampled by the reference's own `sample_frames`,
-//! recording the grid, the token count, the shape, FNV-1a fingerprints of the
-//! exact float32 patch bytes and of the bfloat16 bits the engine receives,
-//! and the prompt expansion. This test reproduces every one of them: the
-//! processor's bytes, the connector's frame sampling and the spec's
-//! replacement, stamps included.
 #![allow(clippy::expect_used, clippy::panic)]
 
 use image::DynamicImage;
@@ -93,9 +79,6 @@ struct ClipSource {
     fps: f64,
 }
 
-/// The reference's media tokens, and plain text as one id per byte above
-/// `TEXT_BASE`, so a replacement decodes back to the string the reference
-/// writes.
 struct ByteTokenizer;
 
 const TEXT_BASE: u32 = 1_000_000;
@@ -299,7 +282,6 @@ fn images_match_the_reference_fingerprints_and_expansions() {
         }
     }
 
-    // The family's spec, resolved by model_type and by id, builds its processor.
     for (model_id, model_config) in [
         (
             "/models/local-checkpoint",
@@ -355,7 +337,6 @@ fn clips_match_the_reference_sampling_fingerprints_and_stamps() {
 
     for case in &document.video_cases {
         let name = &case.name;
-        // The connector's pick of source frames is the reference's.
         let indices = sampled_frame_indices(case.source.frames, case.source.fps, fetch);
         assert_eq!(indices, case.frame_indices, "{name}: sampled frames");
         let frames: Vec<DynamicImage> = indices
@@ -383,7 +364,6 @@ fn clips_match_the_reference_sampling_fingerprints_and_stamps() {
         );
         check_bytes(name, &out, &case.shape, &case.fnv1a_f32, &case.fnv1a_bf16);
 
-        // The spec's replacement from the decoder's record of the sampling.
         let media = [MediaItemInfo {
             video_sampling: Some(VideoSamplingInfo {
                 source_fps: case.source.fps,

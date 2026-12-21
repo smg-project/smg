@@ -1,0 +1,15 @@
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: { model: "*" }
+    profile: default
+    sessions: sticky

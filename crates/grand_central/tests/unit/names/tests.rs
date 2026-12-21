@@ -42,9 +42,6 @@ fn a_name_is_interned_once() {
     assert_ne!(intern("plugin-b"), a);
 }
 
-/// A name keeps one number however often it is asked for, and two names
-/// bear two. The numbers start at one and end at 65,535: a name past them
-/// is given none, and the names numbered before it keep theirs.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_name_is_numbered_once_and_the_numbers_end() {
@@ -66,15 +63,12 @@ fn a_name_is_numbered_once_and_the_numbers_end() {
     assert_eq!(first.map(std::num::NonZeroU16::get), Some(1));
 }
 
-/// Custom profile names are interned up to the cap, returning names reuse their allocation,
-/// built-in names consume no slots, and overflow or oversized names collapse to `other`.
 #[cfg(feature = "in-process")]
 #[test]
 fn custom_profile_names_are_bounded_and_returning_names_reuse_their_entry() {
     use std::ptr;
 
-    use super::{MAX_INTERNED_PROFILES, MAX_PROFILE_LABEL_BYTES, PROFILE_OTHER};
-    use crate::document::spec::PRESETS;
+    use super::{MAX_INTERNED_PROFILES, MAX_PROFILE_LABEL_BYTES, PRESETS, PROFILE_OTHER};
 
     let mut names = HashSet::new();
     for preset in PRESETS {
@@ -104,7 +98,6 @@ fn custom_profile_names_are_bounded_and_returning_names_reuse_their_entry() {
     assert!(ptr::eq(first, returned), "returning name reuses its entry");
     assert_eq!(MAX_INTERNED_PROFILES, 1024);
 
-    // Pin the exact 256-byte boundary and verify the limit counts UTF-8 bytes, not chars.
     let mut fresh = HashSet::new();
     let longest = "x".repeat(MAX_PROFILE_LABEL_BYTES);
     assert_eq!(intern_profile_among(&mut fresh, &longest, 4).0, longest);
@@ -122,8 +115,6 @@ fn custom_profile_names_are_bounded_and_returning_names_reuse_their_entry() {
     );
 }
 
-/// Built-in EPD side names (`encode`, `prefill`, `decode`) take no custom slots and
-/// remain distinct even when the custom table is full.
 #[cfg(feature = "in-process")]
 #[test]
 fn epd_side_profiles_bypass_custom_profile_cap() {
@@ -147,9 +138,6 @@ fn epd_side_profiles_bypass_custom_profile_cap() {
     assert_eq!(names.len(), 2);
 }
 
-/// Collapsing custom profile names to `other` (for overflow or byte length) aggregates into
-/// one warning carrying the generation, collapse count, table size, cap, byte length, and a
-/// bounded UTF-8 prefix.
 #[cfg(feature = "in-process")]
 #[test]
 fn profile_label_collapse_logs_warning_with_bounded_prefix() {
@@ -167,7 +155,6 @@ fn profile_label_collapse_logs_warning_with_bounded_prefix() {
                 intern_profile("overflow-profile", 2, &mut collapses),
                 PROFILE_OTHER
             );
-            // Repeating the same profile index (as override variants do) does not recount it.
             assert_eq!(
                 intern_profile("overflow-profile", 2, &mut collapses),
                 PROFILE_OTHER

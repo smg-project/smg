@@ -1,12 +1,7 @@
-//! A decision panic affects only its request. Panics in lease, join or leave callbacks count
-//! as unheard events. A panic on lease issue still leaves the pick and lease intact.
-
 use super::*;
 
-/// For this text, lease and request sizes must agree on bytes divided by four.
 #[test]
 fn a_whole_passs_lease_states_the_requests_three_sizes() {
-    // The stock sessions rule takes a word on a lease.
     let engine = preset("manual");
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -20,7 +15,6 @@ fn a_whole_passs_lease_states_the_requests_three_sizes() {
     assert_eq!((lease.prompt_size(), size), (200, 200));
 }
 
-/// The full pass must write `decode_later` alongside the decision with or without a lease.
 #[test]
 fn a_whole_pass_answers_the_later_decode_its_request_states() {
     let list = pool(2);
@@ -28,7 +22,6 @@ fn a_whole_pass_answers_the_later_decode_its_request_states() {
     for (name, leased) in [("manual", true), ("round_robin", false)] {
         let engine = preset(name);
         for later in [true, false] {
-            // A keyed retry forces the full pass under both presets.
             let mut stated = request();
             stated.facts.session_key = Identity::hashed(9);
             stated.facts.attempt = 1;
@@ -43,8 +36,6 @@ fn a_whole_pass_answers_the_later_decode_its_request_states() {
     }
 }
 
-/// A tree walk writes into the caller's slot. Without an entry the pass returns by value.
-/// Both must agree on lease issuance and `decode_later`.
 #[test]
 fn a_whole_pass_over_a_lent_tree_answers_the_later_decode_and_a_lease() {
     let (engine, _tree) = lent("cache_aware", Also::Nothing);
@@ -73,8 +64,6 @@ fn a_whole_pass_over_a_lent_tree_answers_the_later_decode_and_a_lease() {
     }
 }
 
-/// `bucket` needs no row ordering for singles, but lease issue still books the pick's tokens.
-/// Above 64 booked tokens here, the first idle worker takes the next prefill of that bucket.
 #[test]
 fn a_single_picked_alone_under_bucket_is_booked_as_one_decided_whole() {
     use crate::engine::{view::Health, PoolFacts, Scratch};
@@ -116,7 +105,6 @@ fn a_single_picked_alone_under_bucket_is_booked_as_one_decided_whole() {
                 let pick = decision.pick().expect("a pick");
                 pick.targets.first().expect("the target").position
             };
-            // With nothing booked, each of the four workers owns 1,024 of the 4,096 prefill sizes.
             let own = |place: u32| place * 1_024;
             for place in 0..4 {
                 assert_eq!(led(own(place)), place);
@@ -145,7 +133,6 @@ fn a_single_picked_alone_under_bucket_is_booked_as_one_decided_whole() {
     }
 }
 
-/// Here even a plain pick has alternates. The host must notify stages under the lease it files.
 #[test]
 fn a_decision_without_a_lease_takes_no_id_and_tells_no_stage() {
     let (engine, heard) = hearing_as(false, true, EventSet::LEASE);
@@ -197,7 +184,6 @@ fn a_decision_without_a_lease_takes_no_id_and_tells_no_stage() {
     assert_eq!(heard.lock().as_slice(), [("issued", first.id, 0)]);
 }
 
-/// Matched engines keep rotations in step. `Whole` hides the plain request from the leasing entry.
 #[test]
 fn a_decision_without_a_lease_is_the_leasing_entrys_whole_decision() {
     use crate::document::spec::PRESETS;
@@ -249,7 +235,6 @@ fn a_decision_without_a_lease_is_the_leasing_entrys_whole_decision() {
     }
 }
 
-/// A pair's decode sent alone is refused even though a standalone decode with no list is shed.
 #[test]
 fn a_decision_without_a_lease_over_no_list_names_no_worker() {
     use smg_worker::{test_support::worker_with_model_aliases, worker::WorkerType};
@@ -348,7 +333,6 @@ fn a_decision_without_a_lease_over_no_list_names_no_worker() {
     assert_eq!(refused.err(), Some(DecisionRefused::PairSide));
 }
 
-/// A stage requesting lifecycle callbacks without naming events defaults to all lease events.
 #[derive(Debug)]
 struct Declares(Hears);
 
@@ -392,7 +376,6 @@ impl Picker for Declares {
     }
 }
 
-/// Exercise completion and unsent release. `unheard` counts expected callback panics.
 fn told(engine: &InProcess, heard: &Heard, unheard: u64) -> Vec<&'static str> {
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
@@ -425,8 +408,6 @@ fn told(engine: &InProcess, heard: &Heard, unheard: u64) -> Vec<&'static str> {
     words
 }
 
-/// The guard lends the lease without filing it. Completion follows the dispatched target.
-/// Unsent release uses the lease as issued.
 #[test]
 fn the_stages_hear_a_singles_words_from_what_its_guard_lends() {
     let (engine, heard) = hearing(false);
@@ -553,13 +534,10 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
     placement.ended(Side::Single, ended(Side::Decode, WorkerId(0)));
     assert!(!placement.owes_events());
     drop(placement);
-    // Sent and dropped: a cancelled end.
     let mut placement = taken_at(0).0.expect("a placement");
     placement.sent(Side::Single);
     drop(placement);
-    // Dropped unsent: a release.
     drop(taken_at(0).0.expect("a placement"));
-    // A missing target must release the lease even though no placement is returned.
     assert!(taken_at(9).0.is_none());
     let (heard_of_placements, through_placements) = words();
 
@@ -655,8 +633,6 @@ fn hearing_ends() -> (&'static InProcess, Heard, Arc<Mutex<Vec<Outcome>>>) {
     (Box::leak(Box::new(engine)), heard, ends)
 }
 
-/// For a single, prefill and decode labels still count as dispatch. A subsequent drop cancels it.
-/// Encode has no lease for this placement.
 #[test]
 fn a_single_requests_placement_is_sent_under_the_side_its_host_names() {
     let (engine, heard, ends) = hearing_ends();
@@ -697,7 +673,6 @@ fn a_single_requests_placement_is_sent_under_the_side_its_host_names() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encode end cannot discharge the single's own completion, even after dispatch.
 #[test]
 fn an_encode_sides_end_through_a_placement_says_nothing() {
     let (heard, ends) = (Heard::default(), Arc::new(Mutex::new(Vec::new())));
@@ -771,7 +746,6 @@ fn an_encode_sides_end_through_a_placement_says_nothing() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A spare profile at index zero catches accidental use of the first label on a lease-free pick.
 #[test]
 fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -810,7 +784,6 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
     );
     assert!(placement.decode.is_none() && placement.routing_key.is_none());
 
-    // A retry is decided whole, and under this document with no lease.
     let tried = [worker_id(list[0].as_ref())];
     let mut retry = request();
     retry.facts.tried = &tried;
@@ -848,7 +821,6 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Dispatch delays in microseconds.
 #[derive(Debug)]
 struct Spans(Hears, Arc<Mutex<Vec<u32>>>);
 
@@ -880,7 +852,6 @@ impl Picker for Spans {
     }
 }
 
-/// The host supplies the decision instant. The placement reads the clock at dispatch.
 #[test]
 fn a_placements_dispatch_counts_from_the_decisions_instant() {
     let spans = Arc::new(Mutex::new(Vec::new()));
@@ -927,7 +898,6 @@ fn a_placements_dispatch_counts_from_the_decisions_instant() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// With `Outcome::reported`, the caller supplies measurements. The placement names the worker.
 #[test]
 fn a_placement_ends_under_an_outcome_that_names_no_worker() {
     let (engine, _, ends) = hearing_ends();
@@ -1086,7 +1056,6 @@ fn told_past(word: EventKind, alone: bool, unheard: u64) -> Vec<&'static str> {
     told(&engine, &heard, unheard)
 }
 
-/// The classic gateway asks for a pick without notifying the policy of lease issue.
 #[test]
 fn a_stage_that_panics_at_a_first_issue_costs_the_request_nothing() {
     for alone in [false, true] {
@@ -1133,7 +1102,6 @@ fn a_decision_that_panics_is_refused_and_counted() {
     assert!(heard.lock().is_empty());
 }
 
-/// Join and leave events must preserve host order and use the same worker IDs as decisions.
 #[test]
 fn a_worker_that_joins_or_leaves_is_told_to_the_documents_stages() {
     let list = pool(2);

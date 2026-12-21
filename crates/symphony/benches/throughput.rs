@@ -1,24 +1,5 @@
-//! What a table costs: the bytes per second of an output fed whole and in small pieces, the bytes
-//! per second of prose with no marker in it (the common streaming case), and the construction of
-//! an engine, which is the parser's per-request setup. One subject per call syntax, each a turn as
-//! the table's own tests spell it: a thought, an answer and two calls, the tools declared as a
-//! request declares them. The parse and prose rows time the reading alone: the engine is made
-//! before the timed closure and dropped after it, and the setup rows time the making and the drop.
-//!
-//! The recorded slices of bellwether's hand-written sets (`tests/common/slices.rs`: per table
-//! family, plain text, one call, parallel calls, a thought and a call, and a malformed call cut
-//! from the one call's) add the cost of the output fed whole, one character at a time and in
-//! pieces of about a token (`slice/<family>/{whole,chars,tokens}`, in bytes per second or tokens
-//! per second), the parts of the per-request setup (`setup/{table,validate,scanner,declared,
-//! engine}`) and the adapters over the events a slice produces
-//! (`adapt/{chat_deltas,chat_message,messages_stream}`, per event). A slice row is the reading
-//! alone, the engine built outside the timing; `setup/engine` states the per-request setup. The
-//! slices are read from the tree `BELLWETHER_FIXTURES` names (the one `bellwether unpack` writes
-//! from the commit CI pins); without it the `slice` and `adapt` groups are skipped, and the run
-//! says so once.
-//!
-//! `cargo bench -p smg-symphony --bench throughput`; a filter narrows it (`-- parse/whole`). The
-//! README's evidence section says how a change produces its throughput row from these.
+//! Measures a table's throughput on whole and chunked output, prose with no marker, and engine
+//! construction (the per-request setup). Run: `cargo bench -p smg-symphony --bench throughput`.
 #![allow(clippy::expect_used)]
 
 use std::{hint::black_box, sync::OnceLock, time::Duration};
@@ -36,8 +17,6 @@ use symphony::{
 #[path = "../tests/common/slices.rs"]
 mod slices;
 
-/// One table under measurement: the prompt tail that places the output, the output, and the prompt
-/// tail that leaves the model in its answer, for the prose rows.
 struct Subject {
     table: Table,
     prompt: &'static str,
@@ -159,8 +138,6 @@ const SUBJECTS: &[Subject] = &[
         ),
         content_prompt: "<|im_start|>assistant\n",
     },
-    // Llama 3.1's calls alone in the turn: no thought and no answer, the call token, two calls
-    // with `; ` between them, as the model writes them.
     Subject {
         table: Table::Json,
         prompt: "",
@@ -173,7 +150,6 @@ const SUBJECTS: &[Subject] = &[
     },
 ];
 
-/// Prose of about four kilobytes with no marker of any table in it: what most deltas carry.
 fn prose() -> String {
     let sentence = "The forecast for the week stays mild, with light wind from the west and a chance of rain on Thursday afternoon; ";
     let mut text = String::new();
@@ -183,9 +159,6 @@ fn prose() -> String {
     text
 }
 
-/// The slices of the eight tables that stand for the call syntaxes, read once from the tree
-/// `BELLWETHER_FIXTURES` names; empty, with the reason printed once, without the tree, and a
-/// group the tree has not recorded is named and left out.
 #[expect(
     clippy::print_stderr,
     reason = "the skip notice is the bench's diagnostic output"
@@ -209,7 +182,6 @@ fn recorded() -> &'static [(Table, Slice)] {
     })
 }
 
-/// The table's terminals, longest first, so that the longest matches first.
 fn terminals(table: Table) -> Vec<String> {
     let format = table.format();
     let mut terminals: Vec<String> = format.terminal_texts().map(str::to_owned).collect();
@@ -218,9 +190,6 @@ fn terminals(table: Table) -> Vec<String> {
     terminals
 }
 
-/// `text` cut as a tokenizer would, near enough for a cost per token: a terminal of the table is
-/// one piece, and the text between is cut into pieces of up to four characters that end before a
-/// space, a newline or a terminal.
 fn tokens<'a>(text: &'a str, terminals: &[String]) -> Vec<&'a str> {
     let terminal_at = |at: usize| {
         terminals
@@ -249,9 +218,6 @@ fn tokens<'a>(text: &'a str, terminals: &[String]) -> Vec<&'a str> {
     out
 }
 
-/// The events `slice` produces through `table` read in token pieces: the stream an adapter
-/// renders, the prompt's own events first (a prompt that opens the thought starts the stream
-/// with its reasoning event, which the adapters render before any delta).
 fn events_of(table: Table, slice: &Slice, declared: &Declared) -> Vec<Event<'static>> {
     let terminals = terminals(table);
     let mut engine = Engine::new(table.format(), declared.clone());
@@ -292,7 +258,6 @@ fn events_of(table: Table, slice: &Slice, declared: &Declared) -> Vec<Event<'sta
     events
 }
 
-/// The request's tools: a string and an integer, a string and an object.
 fn declared() -> Declared {
     let tool = |name: &str, parameters: serde_json::Value| Tool {
         tool_type: "function".to_string(),
@@ -322,7 +287,6 @@ fn declared() -> Declared {
     ])
 }
 
-/// `text` cut into pieces of at least `size` bytes, each ending on a character boundary.
 fn pieces(text: &str, size: usize) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -338,7 +302,6 @@ fn pieces(text: &str, size: usize) -> Vec<&str> {
     out
 }
 
-/// An engine over `table`, seeded with the subject's prompt.
 fn engine(table: Table, prompt: &str, declared: &Declared) -> Engine {
     let mut engine = Engine::new(table.format(), declared.clone());
     let mut out = Events::new();
@@ -354,12 +317,8 @@ fn engine(table: Table, prompt: &str, declared: &Declared) -> Engine {
     engine
 }
 
-/// Feeds `pieces` and the end of the stream; the events consumed out of `out` after every piece,
-/// as a stream's reader consumes them, the buffer's storage kept (a vector per delta would be the
-/// bench's own allocation, not the engine's). The buffer lives outside the bench closure, so it
-/// is kept across Criterion's samples as across the deltas, and a row prices the reading alone: a
-/// stream's one buffer and its first growth are per-request setup, which these rows leave out as
-/// they leave out the engine's build (the `setup` group's side).
+/// The buffer lives outside the bench closure so rows price the reading alone; a stream's one
+/// buffer and its first growth are per-request setup.
 fn read<'d>(engine: &mut Engine, pieces: &[&'d str], out: &mut Events<'d>) {
     for piece in pieces {
         engine
@@ -416,8 +375,6 @@ fn parse(c: &mut Criterion) {
     group.finish();
 }
 
-/// The prose rows: every subject's table with the output placed in its answer, and the table with
-/// no markers at all, which is the floor.
 fn prose_only(c: &mut Criterion) {
     let declared = declared();
     let text = prose();
@@ -535,8 +492,6 @@ fn slices(c: &mut Criterion) {
             let by_token = tokens(&slice.output, &terminals);
             let by_char = pieces(&slice.output, 1);
             group.throughput(Throughput::Bytes(slice.output.len() as u64));
-            // The engine is built outside the timing: a slice is short, and its row is the
-            // reading alone; `setup/engine` states the per-request setup on its own.
             let mut out = Events::new();
             // The loop's `slice` outlives the buffer; the closure's own parameter would not.
             group.bench_with_input(BenchmarkId::new("whole", name), slice, |b, _| {

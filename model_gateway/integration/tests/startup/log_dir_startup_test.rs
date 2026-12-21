@@ -1,5 +1,3 @@
-//! Run the binary because `--log-dir` validation must precede the runtime, log appender
-//! and listener. For a missing path, the nearest existing ancestor must be a writable directory.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
 use std::{
@@ -17,7 +15,6 @@ const IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Launch {
-    /// `None` if the harness tried to kill the child after it served or timed out.
     status: Option<ExitStatus>,
     listened: bool,
     log: String,

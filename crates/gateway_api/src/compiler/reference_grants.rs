@@ -1,10 +1,5 @@
-//! Cross-namespace reference authorization backed by `ReferenceGrant`
-//! (`gateway.networking.k8s.io/v1beta1`).
-//!
-//! Same-namespace references are always permitted. Cross-namespace references
-//! fail closed unless a `ReferenceGrant` in the target namespace explicitly
-//! permits both the referrer `(group, kind, namespace)` and the target
-//! `(group, kind, name)`.
+//! Cross-namespace references fail closed unless a `ReferenceGrant` in the target namespace permits
+//! both the referrer `(group, kind, namespace)` and the target `(group, kind, name)`.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -12,15 +7,12 @@ use kube::ResourceExt;
 
 use crate::crds::ReferenceGrant;
 
-/// Indexed `ReferenceGrant`s grouped by their target namespace.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReferenceGrantIndex {
     by_namespace: BTreeMap<String, Vec<Arc<ReferenceGrant>>>,
 }
 
 impl ReferenceGrantIndex {
-    /// Index the given `ReferenceGrant`s by namespace. Grants without a
-    /// namespace are ignored (fail-closed).
     pub(crate) fn new(grants: &[Arc<ReferenceGrant>]) -> Self {
         let mut by_namespace: BTreeMap<String, Vec<Arc<ReferenceGrant>>> = BTreeMap::new();
         for grant in grants {
@@ -32,8 +24,6 @@ impl ReferenceGrantIndex {
         Self { by_namespace }
     }
 
-    /// Whether referrer `from = (group, kind, namespace)` may reference
-    /// target `to = (group, kind, namespace, name)`.
     pub(crate) fn is_allowed(
         &self,
         from: (&str, &str, &str),

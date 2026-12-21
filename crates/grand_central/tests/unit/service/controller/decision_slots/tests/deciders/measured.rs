@@ -1,5 +1,3 @@
-//! Idle watch cost, handoff latency and stale counts in a closed loop.
-
 use super::*;
 
 #[derive(Debug)]
@@ -33,7 +31,6 @@ impl Picker for Heard {
     }
 }
 
-/// Count wakes and CPU time on `decide-*` threads between the two markers.
 /// The first 100 ms let watches reach their maximum wait. A lone decider keeps no watch.
 async fn idle(deciders: usize) {
     use std::io::Write as _;
@@ -138,9 +135,6 @@ async fn a_lulls_lag_measured() {
     }
 }
 
-/// The sole client reports completion before asking again, so a positive in-flight count is stale.
-/// Within a two-model run, consecutive requests use different files but share workers.
-/// `under` labels the stage that reads the counts.
 async fn closed_loop<P: Picker + 'static>(
     stage: impl Fn(Seen) -> P + Send + Sync + 'static,
     under: &str,
@@ -192,7 +186,6 @@ async fn closed_loop<P: Picker + 'static>(
                     .expect("the frame reads");
                 pause(think);
             }
-            // The first decision may follow a completion from another cell.
             let rows = rows.lock();
             let behind = rows.iter().skip(1);
             let late = behind.filter(|read| read.iter().any(|(count, _)| *count > 0));

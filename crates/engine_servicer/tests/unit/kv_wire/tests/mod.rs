@@ -4,9 +4,6 @@ use serde_json::{json, Value};
 
 use super::*;
 
-/// A publisher batch from JSON: objects become msgpack maps (the engines'
-/// tagged-map events), arrays become arrays (the batch envelope and the
-/// legacy event layout).
 fn batch_from(value: Value) -> WireBatch {
     let bytes = rmp_serde::to_vec_named(&value).expect("encodes");
     rmp_serde::from_slice(&bytes).expect("decodes")
@@ -211,10 +208,6 @@ fn media_map_to_tiers_and_cache_levels() {
     assert_eq!(normalizer.counts().dropped(DropReason::UnknownMedium), 1);
 }
 
-/// On a rank with a main-attention group, every other group's event is
-/// forwarded on its own lane: a store with its hashes, parent and group
-/// fields and no tokens, a removal as it came; the groups are remembered
-/// for the events that omit the kind.
 #[test]
 fn non_main_groups_are_forwarded_on_their_own_lane_and_remembered() {
     let sliding = |hash: i64| {
@@ -255,12 +248,9 @@ fn non_main_groups_are_forwarded_on_their_own_lane_and_remembered() {
             ),
         ]),
         one(vec![
-            // Removals carry no kind: the learned groups decide.
             with(remove(&[1]), "group_idx", json!(1)),
             with(remove(&[2]), "group_idx", json!(0)),
-            // An unlearned group without a kind counts as main.
             with(remove(&[7]), "group_idx", json!(9)),
-            // A kind-less store on a learned non-main group follows the group.
             with(
                 with(store(&[8], None, &[1, 2, 3, 4]), "group_idx", json!(4)),
                 "kv_cache_spec_kind",
@@ -308,13 +298,6 @@ fn non_main_groups_are_forwarded_on_their_own_lane_and_remembered() {
     assert!(counts.dropped.is_empty(), "{:?}", counts.dropped);
 }
 
-/// An engine that resets its prefix cache and stores the next prompt in
-/// one step publishes the clear and the stores in one batch, the window
-/// groups' stores ahead of the main group's. The clear empties the block
-/// records but not the groups, so the window stores go on their group lane
-/// as on every other step (not as a window-only rank's main signal) and
-/// the main group's store is forwarded whole; the records cleared, the
-/// prompt's blocks are new, not duplicates.
 #[test]
 fn a_clear_in_the_batch_keeps_the_learned_groups() {
     let window = |hashes: &[i64], tokens: &[u32]| {
@@ -324,19 +307,15 @@ fn a_clear_in_the_batch_keeps_the_learned_groups() {
     };
     let prompt: Vec<u32> = (1..=12).collect();
     let (batches, normalizer) = normalize_all(vec![
-        // The groups are learned on the first step.
         one(vec![
             window(&[1], &[1, 2, 3, 4]),
             store(&[1], None, &[1, 2, 3, 4]),
         ]),
-        // The reset and the next prompt in one step: the window group
-        // names the prompt's last two blocks, the main group all three.
         one(vec![
             json!({"type": "AllBlocksCleared"}),
             window(&[2, 3], &prompt),
             store(&[1, 2, 3], None, &prompt),
         ]),
-        // The step after is judged the same way.
         one(vec![
             window(&[4], &[13, 14, 15, 16]),
             store(&[4], Some(3), &[13, 14, 15, 16]),
@@ -380,13 +359,6 @@ fn a_clear_in_the_batch_keeps_the_learned_groups() {
     );
 }
 
-/// The relay's record of the reset step, as a snapshot hands it to a
-/// subscriber that joins afterwards: one of the window group's blocks as a
-/// store of its own lane first, the whole prompt as one run under the main
-/// group, then the window group's other block. (Recorded as copies of the
-/// main lane, the blocks the window named would be left out of the main
-/// group's run: a fresh subscriber would score the prompt's first blocks
-/// only.)
 #[test]
 fn a_snapshot_after_a_reset_step_holds_the_prompt_under_the_main_group() {
     use crate::kv_state::{LiveState, SnapshotChunks};
@@ -524,8 +496,6 @@ fn stores_and_removals_are_forwarded_one_for_one() {
 
 #[test]
 fn namespaces_come_from_the_event_its_extra_keys_or_its_parent() {
-    // (A prompt-embeddings digest is msgpack bin, which JSON cannot
-    // express; the generated fixtures cover it.)
     let lora = |value: Value| with(value, "lora_name", json!("adapter"));
     let (batches, _) = normalize_all(vec![
         one(vec![
@@ -554,7 +524,6 @@ fn namespaces_come_from_the_event_its_extra_keys_or_its_parent() {
                 json!(""),
             ),
         ]),
-        // Another rank does not inherit from this one.
         json!([1700000001.0, [store(&[6], Some(3), &[13, 14, 15, 16])], 1]),
     ]);
     let events = &batches[0].events;
@@ -677,11 +646,8 @@ fn array_and_map_layouts_decode_alike() {
 
 #[test]
 fn a_group_mask_after_the_layouts_last_slot_is_forwarded() {
-    // A publisher that reports a boundary once for every group appends the
-    // mask after the reference layout's last slot: the sixteenth of a store,
-    // the seventh of a removal. It rides through to the gateway beside
-    // group_idx, which names the lowest group the event is about; a map
-    // layout carries it under its name.
+    // A publisher that reports a boundary once for every group appends the mask after the reference
+    // layout's last slot: the sixteenth of a store, the seventh of a removal.
     let array = json!([
         1700000000.5,
         [
@@ -731,7 +697,6 @@ fn a_group_mask_after_the_layouts_last_slot_is_forwarded() {
     assert_eq!(first.group_mask, Some(3));
     assert_eq!(removed(&from_array[0].events[1]).group_mask, Some(2));
 
-    // A publisher that reports each group on its own carries no mask.
     let (plain, _) = normalize_all(vec![one(vec![store(&[1], None, &[1, 2, 3, 4])])]);
     assert_eq!(stored(&plain[0].events[0]).group_mask, None);
 }
@@ -774,9 +739,7 @@ fn hash_check_verifies_sglang_chains_and_counts_mismatches() {
         one(vec![
             store(&[first], None, &[1, 2, 3, 4]),
             store(&[second], Some(first), &[5, 6, 7, 8]),
-            // Tampered: still forwarded, counted.
             store(&[second + 1], Some(first), &[5, 6, 7, 8]),
-            // A parent this stream never saw: nothing to chain on.
             store(&[99], Some(12345), &[9, 10, 11, 12]),
         ]),
         1,
@@ -793,8 +756,6 @@ fn hash_check_verifies_sglang_chains_and_counts_mismatches() {
         (3, 1, 1)
     );
 
-    // A salted request seeds its chain; a coalesced two-page store
-    // chains page to page.
     let seed = sglang_salt_seed("tenant-a");
     let salted = sglang_chain(&[1, 2, 3, 4, 5, 6, 7, 8], 4, Some(&seed));
     let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
@@ -811,7 +772,6 @@ fn hash_check_verifies_sglang_chains_and_counts_mismatches() {
     let counts = normalizer.counts();
     assert_eq!((counts.hash_checked, counts.hash_mismatch), (2, 0));
 
-    // An Eagle bigram page hashes both words of every pair.
     let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
     normalize(
         &mut normalizer,
@@ -831,7 +791,6 @@ fn hash_check_verifies_sglang_chains_and_counts_mismatches() {
 fn hash_check_verifies_vllm_sha256_cbor_chains() {
     use crate::engine_hash::{vllm_block, vllm_event_int};
 
-    // Vectors A and B from the reference run.
     let (a, b) = (-8885242862429187823i64, -3153830497298837583i64);
     let mut normalizer = Normalizer::with_hash_check(EngineHash::VllmSha256Cbor);
     let batch = normalize(
@@ -844,7 +803,6 @@ fn hash_check_verifies_vllm_sha256_cbor_chains() {
                 "lora_name",
                 json!("adapter"),
             ),
-            // Unaligned: dropped before the check runs.
             store(&[8], Some(b), &[9, 10, 11, 12, 13]),
         ]),
         1,
@@ -861,8 +819,6 @@ fn hash_check_verifies_vllm_sha256_cbor_chains() {
         (2, 0, 1)
     );
 
-    // Multimodal, salt and prompt-embeddings keys rebuild the tagged hash
-    // input (vectors E, F, G); the events carry the bytes JSON cannot.
     let embeds: Vec<u8> = (0..32).collect();
     let e = vllm_block(
         None,
@@ -933,7 +889,6 @@ fn hash_check_verifies_vllm_sha256_cbor_chains() {
             vec![9, 10, 11, 12],
             None,
         ),
-        // A key shape the hash input cannot be rebuilt from.
         stored(
             vec![5],
             Some(vllm_event_int(&g)),
@@ -977,13 +932,10 @@ fn hash_check_is_off_unless_asked() {
         Normalizer::with_hash_check(EngineHash::Sglang).hash_check(),
         Some(EngineHash::Sglang)
     );
-    // Without the check, a wrong hash is nobody's business here.
     let (_, normalizer) = normalize_all(vec![one(vec![store(&[1], None, &[1, 2, 3, 4])])]);
     assert_eq!(normalizer.counts().hash_checked, 0);
 }
 
-/// A sliding-window group's store: the window's blocks against the whole
-/// span the step computed.
 fn window(hashes: &[i64], parent: Option<i64>, tokens: &[u32]) -> Value {
     let event = with(store(hashes, parent, tokens), "group_idx", json!(1));
     let event = with(event, "kv_cache_spec_kind", json!("sliding_window"));
@@ -994,9 +946,6 @@ fn remove_in(hashes: &[i64], group: u32) -> Value {
     with(remove(hashes), "group_idx", json!(group))
 }
 
-/// A publisher that reports a boundary once for every group puts the group
-/// mask on a window group's store too. The group lane forwards it as the
-/// main lane does.
 #[test]
 fn a_group_lanes_store_carries_its_group_mask() {
     let (batches, _) = normalize_all(vec![one(vec![
@@ -1016,13 +965,6 @@ fn a_group_lanes_store_carries_its_group_mask() {
 
 #[test]
 fn two_groups_with_identical_hashes_keep_their_lanes_apart() {
-    // vLLM's hybrid manager publishes every block in both groups under
-    // the same hash, the window group's store first in the step and its
-    // removals as the window moves on. The main group's events go through
-    // whole; the window group's go through on their own lane, hashes only,
-    // and never touch the relay's record of the main lane: the main group's
-    // second store is still the one duplicate, and the window group's
-    // removal takes no copy off the record.
     let (batches, normalizer) = normalize_all(vec![
         one(vec![
             window(&[2], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
@@ -1072,16 +1014,11 @@ fn two_groups_with_identical_hashes_keep_their_lanes_apart() {
 
 #[test]
 fn a_window_groups_hashes_take_the_tail_of_its_tokens() {
-    // A rank with only a sliding-window group: a store spans the whole
-    // range the step computed and names the window's last blocks, so the
-    // hashes get the tail of the tokens, and the group rides along.
     let span: Vec<u32> = (1..=12).collect();
     let (batches, normalizer) = normalize_all(vec![one(vec![
         window(&[5], None, &span),
         window(&[6, 7], Some(5), &span),
-        // A span that is not whole blocks is unreadable.
         window(&[8], Some(7), &(1..=13).collect::<Vec<u32>>()),
-        // The window moved on without caching anything new.
         window(&[], Some(7), &(1..=16).collect::<Vec<u32>>()),
     ])]);
     assert_eq!(batches[0].events.len(), 2);
@@ -1154,9 +1091,8 @@ fn a_window_only_rank_is_forwarded_until_a_main_group_appears() {
 
 #[test]
 fn one_copy_removals_pass_through_uncollapsed() {
-    // vLLM keeps up to two physical blocks per hash and publishes a
-    // removal when one copy goes; the gateway counts copies, so both
-    // stores and both removals must reach it as they are.
+    // vLLM keeps up to two physical blocks per hash and publishes a removal when one copy goes; the
+    // gateway counts copies, so both stores and both removals must reach it as they are.
     let (batches, normalizer) = normalize_all(vec![one(vec![
         store(&[1], None, &[1, 2, 3, 4]),
         store(&[1], None, &[1, 2, 3, 4]),
@@ -1175,12 +1111,6 @@ fn one_copy_removals_pass_through_uncollapsed() {
     );
 }
 
-/// The engine keeps up to two physical copies of a block and removes
-/// them one at a time; the check's parent memory counts the copies the
-/// way the gateway does, so a child stored after the first copy went
-/// still chains on its parent's digest, and only after the last copy is
-/// the parent gone and the child unverifiable. Both removals are
-/// forwarded either way.
 #[test]
 fn the_hash_checks_parent_memory_counts_physical_copies() {
     let root = engine_hash::sglang_chain(&[1, 2, 3, 4], 4, None)[0].1;
@@ -1223,8 +1153,6 @@ fn the_hash_checks_parent_memory_counts_physical_copies() {
     assert_eq!((counts.forwarded_stored, counts.forwarded_removed), (4, 2));
 }
 
-/// A batch whose one event is a map of one pair, the key as the caller
-/// encodes it.
 fn batch_keyed(key: rmpv::Value) -> Vec<u8> {
     let event = rmpv::Value::Map(vec![(key, rmpv::Value::from("AllBlocksCleared"))]);
     let batch = rmpv::Value::Array(vec![
@@ -1237,8 +1165,6 @@ fn batch_keyed(key: rmpv::Value) -> Vec<u8> {
     bytes
 }
 
-/// A key sent as msgpack bytes reads as the same key sent as text: the
-/// keys of a tagged map are told in place from either.
 #[test]
 fn a_map_key_sent_as_bytes_reads_as_the_key_sent_as_text() {
     let text: WireBatch =
@@ -1253,8 +1179,6 @@ fn a_map_key_sent_as_bytes_reads_as_the_key_sent_as_text() {
     assert_eq!(bytes.events, text.events);
 }
 
-/// A key that is no text is refused in the words an owned `String` key is
-/// refused in: an integer, and bytes that are no UTF-8.
 #[test]
 fn a_map_key_that_is_no_text_is_refused_as_a_string_is() {
     let refusal = |key: rmpv::Value| {

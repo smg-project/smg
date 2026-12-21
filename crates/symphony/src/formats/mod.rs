@@ -1,15 +1,5 @@
-//! The formats: how each model family writes reasoning and tool calls, each a [`Format`] table
-//! the [`Engine`] runs. One module per table, named after the family that writes it; the README's
-//! models table, held to the registry by `tests/readme.rs`, lists every checkpoint each table
-//! reads, and `docs/tables.md` holds the notes on each table: what its template writes, what the
-//! table decides beyond the others, and what it leaves open.
-//!
-//! [`for_model()`] picks the table for a model id: the registry of the checkpoints bellwether has
-//! recorded, each with the table that reads it and its own turn opener where the table's is not
-//! its template's.
-//!
-//! [`Format`]: crate::Format
-//! [`Engine`]: crate::Engine
+//! The formats: how each model family writes reasoning and tool calls, each a `Format` table the
+//! `Engine` runs.
 
 use crate::shape::{Layout, Message};
 
@@ -109,13 +99,8 @@ pub use steptml::steptml;
 pub use xlam::xlam;
 pub use zaya::zaya;
 
-/// The parts of its chat template's layout a registry table that thinks carries: the thought
-/// closed by `close`, `after` written after the close before the content or the first call
-/// (Qwen3's two newlines, GLM 4.6's one, Seed-OSS's one), and `between`, what the template writes
-/// between two calls of one turn, as `calls_layout` says it. The structural tags write `after`,
-/// so a forced call written where the close left the engine begins as the template does there and
-/// not with the call's marker ([`Format::grammar_for`](crate::Format::grammar_for)); parsing does
-/// not read it.
+/// The structural tags write `after`, so a forced call written where the close left the engine
+/// begins as the template does there; parsing does not read it.
 fn thought_layout(close: &str, after: &str, between: &str) -> Layout {
     Layout {
         thought: Some(Message {
@@ -128,14 +113,9 @@ fn thought_layout(close: &str, after: &str, between: &str) -> Layout {
     }
 }
 
-/// The one part of its chat template's layout a registry table carries where the template writes
-/// every call in a tag of its own and the table has no other use for a layout: `between`, what
-/// the template writes between two calls of one turn (nothing, or one newline). The tag of a
-/// required turn that may hold several calls then takes the calls, that text after each and no
-/// other text ([`Format::grammar_for`](crate::Format::grammar_for)); parsing does not read it.
-/// A table whose template writes the calls of a turn in one block says it the same way
-/// (DeepSeek V3.1, DeepSeek V3, Hy V3, Hy4, K2-Horizon): the block holds that text between its
-/// calls, and the tag takes the block and no other text.
+/// The tag of a required turn that may hold several calls takes the calls with `between` after each
+/// and no other text, or, for a table writing its calls in one block, the block holding `between`
+/// between its calls; parsing does not read it.
 fn calls_layout(between: &str) -> Layout {
     Layout {
         between_calls: Some(between.into()),

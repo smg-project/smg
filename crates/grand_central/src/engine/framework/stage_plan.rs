@@ -1,5 +1,3 @@
-//! Build-time filter partition and scorer weight shares for one [`Profile`].
-
 use std::{ops::Deref, slice::Iter};
 
 use super::{Engine, Filter, Profile};
@@ -51,13 +49,11 @@ impl StagePlan {
     }
 }
 
-/// Hard/soft partition: contiguous slices (`InOrder`) or spec-ordered indices (`Reordered`).
 pub(super) enum FilterParts<'a> {
     InOrder(&'a [Box<dyn Filter>], &'a [Box<dyn Filter>]),
     Reordered(&'a [u32], &'a [u32]),
 }
 
-/// A [`Profile`] paired with its precomputed [`StagePlan`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Planned<'a>(&'a Profile, &'a StagePlan);
 
@@ -102,7 +98,6 @@ impl<'a> Planned<'a> {
     }
 }
 
-/// Hard-filter iterator over a profile's filters in spec order.
 #[derive(Clone)]
 pub(super) enum HardFilters<'a> {
     Slice(Iter<'a, Box<dyn Filter>>),

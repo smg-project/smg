@@ -1,13 +1,5 @@
-//! Churn generator for the chain index: workers with block-LRU caches serving prefix requests
-//! over a shared chain pool, the way the mock engines do in a soak, so the index sees the
-//! stores, evictions and heals that fragment runs over hours. Shared by the churn bench
-//! (timing, series, JSON) and the gate test (a few minutes of events, a bound on runs live).
-//!
-//! Every request is one lookup (timed by the caller through the report) routed to the worker
-//! with the longest prefix, which then "computes" the blocks it lacks and stores them under the
-//! last block it holds, touches the whole prefix in its LRU, and evicts past its capacity in
-//! the configured order: least recently used first, equal-age blocks tail-first (the mock's
-//! order, which frees suffixes) or by hash (which frees middle stretches).
+//! Churn generator for the chain index: workers with block-LRU caches serving prefix requests over
+//! a shared chain pool, as the mock engines do in a soak.
 
 #![expect(clippy::expect_used)]
 
@@ -21,9 +13,7 @@ use crate::{
 /// Order among equal-age blocks when a worker frees past its capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreeOrder {
-    /// Highest position of the chain first: an eviction takes a suffix.
     TailFirst,
-    /// By block hash: an eviction takes stretches anywhere, holes included.
     Hash,
 }
 
@@ -31,30 +21,21 @@ pub enum FreeOrder {
 pub struct ChurnConfig {
     pub workers: usize,
     pub chains: usize,
-    /// Blocks per chain, drawn uniformly from `min_chain_len..=max_chain_len`.
     pub min_chain_len: usize,
     pub max_chain_len: usize,
-    /// Chains after the first share a prefix with an earlier chain with this probability; the
-    /// shared length is uniform over the parent's length, which is where runs branch.
     pub share: f64,
-    /// Blocks a worker keeps before it evicts.
     pub cache_blocks: usize,
     pub free_order: FreeOrder,
-    /// Blocks a request generates after its prompt prefix, as the mock's decode does: private
-    /// content stored block by block under the prefix, released to the LRU with the rest.
     pub decode_blocks: usize,
-    /// Probability that a request decodes at all (an output shorter than a block stores none).
     pub decode_probability: f64,
-    /// Every this many requests one worker restarts: its cache is emptied (`apply_cleared`) and
-    /// the next `refill_requests` requests are routed to it whatever the holders, as a balancing
-    /// router does with a cold engine. Zero: never.
+    /// Zero: never.
     pub restart_every: u64,
     pub refill_requests: u64,
     pub seed: u64,
 }
 
-/// A chain of the pool with the offset where it diverged from its parent (its own length when
-/// it has none): the content's branch points, which bound how many runs the index needs.
+/// A chain of the pool with the offset where it diverged from its parent (its own length when it
+/// has none): the content's branch points, which bound how many runs the index needs.
 pub struct Chain {
     pub contents: Vec<ContentHash>,
     pub blocks: Vec<StoredBlock>,
@@ -109,10 +90,8 @@ impl Pool {
         Self { chains }
     }
 
-    /// Distinct branch points of the content: pairs (parent chain, offset) where a chain leaves
-    /// its parent, counted once each. With every chain stored whole, the index needs at most one
-    /// run per chain plus one per branch point; the gate test holds runs live to a multiple of
-    /// that.
+    /// Distinct branch points of the content: pairs (parent chain, offset) where a chain leaves its
+    /// parent, counted once each.
     pub fn divergence_points(&self) -> usize {
         let mut points = BTreeSet::new();
         for chain in &self.chains {
@@ -151,17 +130,14 @@ impl Rng {
     }
 }
 
-/// A block in a worker's cache: where it sits and when it was last touched.
 #[derive(Clone, Copy)]
 struct Held {
     chain: usize,
     position: usize,
     age: u64,
-    /// A decode block (private tail) rather than pool content.
     decode: bool,
 }
 
-/// Eviction order key: age first, then the configured tie-break.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct EvictKey {
     age: u64,
@@ -180,7 +156,6 @@ struct Worker {
 impl Worker {
     fn tie(free_order: FreeOrder, _chain: usize, position: usize, hash: SequenceHash) -> u64 {
         match free_order {
-            // Tail first: a higher position sorts earlier among equal ages.
             FreeOrder::TailFirst => u64::MAX - position as u64,
             FreeOrder::Hash => hash.0,
         }
@@ -222,7 +197,6 @@ impl Worker {
         self.order.insert(key, hash);
     }
 
-    /// Blocks past the capacity, least recently used first, equal ages in the configured order.
     fn victims(&mut self, capacity: usize) -> Vec<SequenceHash> {
         let excess = self.held.len().saturating_sub(capacity);
         let mut out = Vec::with_capacity(excess);
@@ -237,8 +211,7 @@ impl Worker {
         out
     }
 
-    /// Longest held prefix of `chain`: the engine's own prefix match stops at the first block
-    /// it lacks, whatever it holds beyond.
+    /// The engine's own prefix match stops at the first block it lacks, whatever it holds beyond.
     fn held_prefix(&self, chain: &Chain) -> usize {
         chain
             .blocks
@@ -257,12 +230,8 @@ pub struct StepReport {
     pub best_score: u32,
     pub stored_blocks: usize,
     pub removed_blocks: usize,
-    /// Stored blocks that lay before a block the worker still held: a hole healed.
     pub healed_blocks: usize,
-    /// Decode blocks stored (private tails).
     pub decoded_blocks: usize,
-    /// Blocks of stores the index declined at an arena cap (a run's fan-out or length): the
-    /// worker does not hold them as far as the index knows, so it does not hold them here.
     pub refused_blocks: usize,
 }
 
@@ -273,7 +242,6 @@ pub struct Churn {
     rng: Rng,
     clock: u64,
     scores: Vec<(u32, u32)>,
-    /// A restarted worker still being refilled: its index and the requests left to send it.
     refill: Option<(usize, u64)>,
     pub restarts: u64,
 }
@@ -319,7 +287,7 @@ impl Churn {
     }
 
     /// One request: a lookup over a random prefix of a random chain, routed to the best holder,
-    /// which stores what it lacks and evicts past capacity. `reference` receives the same events.
+    /// which stores what it lacks and evicts past capacity.
     pub fn step(
         &mut self,
         index: &ShardedChainIndex,
@@ -327,7 +295,6 @@ impl Churn {
     ) -> StepReport {
         self.clock += 1;
         if self.cfg.restart_every > 0 && self.clock.is_multiple_of(self.cfg.restart_every) {
-            // A worker restarts: everything it held is gone, and it is refilled cold.
             let which = self.rng.below(self.workers.len());
             let worker = &mut self.workers[which];
             index.apply_cleared(worker.id, &mut worker.map);
@@ -363,7 +330,6 @@ impl Churn {
                 .unwrap_or_else(|| self.rng.below(self.workers.len())),
             None => self.rng.below(self.workers.len()),
         };
-        // A cold worker being refilled takes the request instead of the best holder.
         let worker_index = match self.refill {
             Some((which, left)) if left > 0 => {
                 self.refill = Some((which, left - 1));
@@ -387,15 +353,14 @@ impl Churn {
         if known < prefix {
             let blocks = &chain.blocks[known..prefix];
             let parent = (known > 0).then(|| chain.blocks[known - 1].seq_hash);
-            // A block stored before one the worker still holds further along is a heal.
             report.healed_blocks = blocks
                 .iter()
                 .filter(|b| worker.held.contains_key(&b.seq_hash))
                 .count();
             match index.apply_stored(worker.id, blocks, parent, &mut worker.map) {
                 // Declined at an arena cap past `placed` leading blocks: those are held as any
-                // store's (mirrored and touched like one), the rest by neither index and not
-                // by the worker, so a later request stores them again.
+                // store's, the rest by neither index nor the worker, so a later request stores them
+                // again.
                 Err(ApplyError::ArenaCapReached { placed }) => {
                     let placed_blocks = &blocks[..placed];
                     if let Some(reference) =
@@ -432,8 +397,6 @@ impl Churn {
                 false,
             );
         }
-        // Decode: private blocks appended under the prefix, one store per block as the mock
-        // emits them, touched with the request and released with it.
         if !refused && self.cfg.decode_blocks > 0 && self.rng.unit() < self.cfg.decode_probability {
             let mut previous = chain.blocks[prefix - 1].seq_hash;
             for k in 0..self.cfg.decode_blocks {
@@ -452,7 +415,6 @@ impl Churn {
                     Some(previous),
                     &mut worker.map,
                 ) {
-                    // One block: nothing of it was placed.
                     Err(ApplyError::ArenaCapReached { .. }) => {
                         report.refused_blocks += 1;
                         break;

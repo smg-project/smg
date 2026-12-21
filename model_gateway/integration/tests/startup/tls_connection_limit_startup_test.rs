@@ -1,6 +1,5 @@
-//! The binary wraps each TLS acceptor in `ConnectionLimitAcceptor`. Excess connections must
-//! close at accept as for plain HTTP, before the TLS handshake. Testing data and admin
-//! separately catches swapped listener arguments in the WARN naming the listener and its flag.
+//! The binary wraps each TLS acceptor in `ConnectionLimitAcceptor`. Excess connections must close
+//! at accept as for plain HTTP, before the TLS handshake.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -25,7 +24,6 @@ use smg_test_harness::test_certs::TestCertificates;
 
 use crate::gateway_launch;
 
-/// Every wait on a client socket.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Listener {
@@ -106,7 +104,6 @@ enum Handshake {
 }
 
 fn tls_handshake(addr: SocketAddr, certs: &TestCertificates) -> Handshake {
-    // Builder and CA errors belong to the harness. The server certificate covers `localhost`.
     let mut builder = SslConnector::builder(SslMethod::tls()).expect("a TLS connector");
     builder
         .set_ca_file(&certs.ca_cert_path)

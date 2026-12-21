@@ -3,8 +3,9 @@
 # `per_candidate_under` (`(instructions at 512 / 512) / (instructions at 64 / 64)`).
 #
 # A cell fails only where no repeat of the head is within its bound. Every cell not
-# listed under `full_pass` is judged as flat; known scaling offenders stand under
-# `[[allow]]` with their tracking issue.
+# listed under `full_pass` is judged as flat. A `[[bound]]` entry replaces its cell's
+# bound of that kind (`per_candidate_under` for a `full_pass` cell, else `flat_under`),
+# and known scaling offenders stand under `[[allow]]` with their tracking issue.
 
 flat_under = 1.02
 per_candidate_under = 1.02
@@ -14,6 +15,9 @@ full_pass = [
   "all-overloaded",
   "has-capacity-all",
   "sessions-held",
+  "least-load",
+  "pair-bucket",
+  "prefix-hash",
   "pick-best-with-temperature",
   "pick-count-first",
   "filter-healthy",
@@ -26,6 +30,7 @@ full_pass = [
   "score-least-requests",
   "score-fewest-sessions",
   "score-session-affinity",
+  "score-session-affinity-pinned",
   "score-prefix-affinity",
   "score-kv-pressure",
   "score-warmup-slice",
@@ -42,6 +47,11 @@ full_pass = [
   "list-new",
   "served",
 ]
+
+[[bound]]
+cell = "cache-aware-held"
+under = 1.12
+note = "scoring saturates under the holder cap: a decision scores capped named holders beside its drawn rows, and the index's lookup reads more coverage words of the head's holders"
 
 [[allow]]
 cell = "pair"

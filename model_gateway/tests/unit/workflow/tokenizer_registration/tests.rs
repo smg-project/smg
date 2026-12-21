@@ -12,6 +12,7 @@ use smg_grpc_client::{
     },
 };
 use smg_worker::test_support::no_health_check;
+use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
 use wfaas::WorkflowInstanceId;
 
@@ -1036,6 +1037,8 @@ struct CountingTokenizerEngine {
     calls: Arc<AtomicUsize>,
     bundle: Option<Arc<StreamBundle>>,
     expected_api_key: Option<String>,
+    /// Set for an engine that takes `GetTokenizer`, says so here and never answers.
+    never_answers: Option<mpsc::UnboundedSender<()>>,
 }
 
 #[tonic::async_trait]
@@ -1122,6 +1125,10 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
         request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(asked) = &self.never_answers {
+            let _ = asked.send(());
+            return std::future::pending().await;
+        }
         if let Some(expected) = &self.expected_api_key {
             let expected_header = format!("Bearer {expected}");
             let authorized = request
@@ -1153,13 +1160,87 @@ async fn spawn_tokenizer_engine(
     bundle: Option<Arc<StreamBundle>>,
     expected_api_key: Option<String>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let service = TokenSpeedSchedulerServer::new(CountingTokenizerEngine {
+    serve(CountingTokenizerEngine {
         calls,
         bundle,
         expected_api_key,
-    });
+        never_answers: None,
+    })
+    .await
+}
+
+async fn serve(
+    engine: CountingTokenizerEngine,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let service = TokenSpeedSchedulerServer::new(engine);
     let router = tonic::transport::Server::builder().add_service(service);
     serve_on_loopback(router).await
+}
+
+/// Three workers take `GetTokenizer` and never answer, ahead of one that serves its bundle.
+/// Each is given up when it has sent nothing for the client's bound, so the fourth is asked
+/// three bounds into the step. Kept for its whole call, each would leave the fourth to be
+/// asked past the step's timeout.
+///
+/// The clock jumps one bound at a time, and only while a worker that never answers is the
+/// one asked: no answer waits on a clock that jumps.
+#[tokio::test]
+async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
+    use WorkerStatus::{Pending, Ready};
+
+    let dir = test_support::tokenizer_dir();
+    let bundle = Arc::new(bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+    )]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (asked, mut asked_in_vain) = mpsc::unbounded_channel();
+    let workers = WorkerRegistry::new();
+    let mut servers = Vec::new();
+    // The ready workers are asked before the pending one, which serves the bundle.
+    for status in [Ready, Ready, Ready, Pending] {
+        let (addr, server) = serve(CountingTokenizerEngine {
+            calls: Arc::clone(&calls),
+            bundle: Some(Arc::clone(&bundle)),
+            expected_api_key: None,
+            never_answers: (status == Ready).then(|| asked.clone()),
+        })
+        .await;
+        servers.push(server);
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(status)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+    let app_context = app_context(workers);
+
+    let bound = tokenizer_bundle::MAX_STREAM_SILENCE;
+    let fetch = fetch_tokenizer_from_worker(&app_context, "t", "m", None);
+    tokio::pin!(fetch);
+    for worker in 1..=3 {
+        tokio::select! {
+            Some(()) = asked_in_vain.recv() => {}
+            ended = &mut fetch => panic!("the fetch ended at worker {worker}: {:?}", ended.err()),
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("{:?} into the fetch, worker {worker} is not asked", bound * (worker - 1))
+            }
+        }
+        tokio::time::pause();
+        tokio::time::advance(bound).await;
+        tokio::time::resume();
+    }
+    let tokenizer = fetch.await.expect("the fourth worker serves its tokenizer");
+    for server in servers {
+        server.abort();
+    }
+
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 #[test]

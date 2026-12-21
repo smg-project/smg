@@ -1,7 +1,3 @@
-//! Allocation calls, bytes allocated, and instruction-count driver for
-//! publishing one worker's load report across fleet sizes while a reader holds
-//! the previous snapshot.
-
 #![cfg(feature = "test-util")]
 #![expect(
     unsafe_code,
@@ -150,7 +146,6 @@ fn measure_single_publish(size: usize, rounds: usize) -> (f64, f64) {
     let now = Instant::now();
     let mut held = monitor.load_snapshot();
 
-    // Warm up every worker's pushed file and load timeline before counting.
     let warm = SampleRecord { waiting_tokens: 2 };
     for worker in &workers {
         monitor.apply_pushed_load(worker, 0, &warm, now);
@@ -179,7 +174,6 @@ fn measure_single_publish(size: usize, rounds: usize) -> (f64, f64) {
                 .map(WorkerLoadResponse::total_waiting_uncached_tokens),
             Some(i64::from(record.waiting_tokens))
         );
-        // The older snapshot kept its earlier view while the new one published.
         let expected_old = if round < size {
             2
         } else {

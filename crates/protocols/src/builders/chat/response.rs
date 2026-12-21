@@ -1,19 +1,14 @@
-//! Builder for `ChatCompletionResponse`.
-
 use crate::{chat::*, common::Usage};
 
-/// The wall clock as a `created` stamp, for a builder nobody gave one.
 pub(super) fn now_unix_seconds() -> u64 {
     chrono::Utc::now().timestamp() as u64
 }
 
-/// Fluent builder for `ChatCompletionResponse`, with defaults for every field but `id` and `model`.
 #[must_use = "Builder does nothing until .build() is called"]
 #[derive(Clone, Debug)]
 pub struct ChatCompletionResponseBuilder {
     id: String,
     object: String,
-    /// `None` until set: `build()` reads the wall clock only then.
     created: Option<u64>,
     model: String,
     choices: Vec<ChatChoice>,
@@ -23,7 +18,6 @@ pub struct ChatCompletionResponseBuilder {
 }
 
 impl ChatCompletionResponseBuilder {
-    /// `id` is the completion ID (e.g. "chatcmpl_abc123"); `model` the model that generated it.
     pub fn new(id: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -37,19 +31,16 @@ impl ChatCompletionResponseBuilder {
         }
     }
 
-    /// Copies the request's `model`.
     pub fn copy_from_request(mut self, request: &ChatCompletionRequest) -> Self {
         self.model.clone_from(&request.model);
         self
     }
 
-    /// Default: "chat.completion".
     pub fn object(mut self, object: impl Into<String>) -> Self {
         self.object = object.into();
         self
     }
 
-    /// Default: the time of `build()`.
     pub fn created(mut self, timestamp: u64) -> Self {
         self.created = Some(timestamp);
         self
@@ -70,7 +61,6 @@ impl ChatCompletionResponseBuilder {
         self
     }
 
-    /// Sets the usage only for `Some`; `None` keeps the current one.
     pub fn maybe_usage(mut self, usage: Option<Usage>) -> Self {
         if let Some(u) = usage {
             self.usage = Some(u);
@@ -78,7 +68,6 @@ impl ChatCompletionResponseBuilder {
         self
     }
 
-    /// Sets the fingerprint only for `Some`; `None` keeps the current one.
     pub fn maybe_system_fingerprint(mut self, fingerprint: Option<impl Into<String>>) -> Self {
         if let Some(fp) = fingerprint {
             self.system_fingerprint = Some(fp.into());
@@ -86,7 +75,6 @@ impl ChatCompletionResponseBuilder {
         self
     }
 
-    /// Default: `default`.
     pub fn service_tier(mut self, service_tier: impl Into<String>) -> Self {
         self.service_tier = service_tier.into();
         self
@@ -221,8 +209,6 @@ mod tests {
         assert_eq!(response.model, "gpt-3.5-turbo"); // Copied from request
     }
 
-    /// Every field the OpenAI API always sends is present, `null` or zero when empty, so typed
-    /// clients need no presence check.
     #[test]
     fn completion_object_carries_the_always_present_fields() {
         let response = ChatCompletionResponse::builder("chatcmpl_1", "m")
@@ -275,7 +261,6 @@ mod tests {
         );
     }
 
-    /// `created` is the build time unless the caller set it.
     #[test]
     fn created_is_the_build_time_unless_set() {
         let before = now_unix_seconds();
@@ -287,7 +272,6 @@ mod tests {
         assert_eq!(set.created, 1_700_000_000);
     }
 
-    /// Counters a backend did report survive the fill.
     #[test]
     fn complete_details_keep_reported_counters() {
         let usage = Usage::from_counts(10, 4)

@@ -1,5 +1,3 @@
-//! Integration tests for workflow engine
-
 use std::{
     future::Future,
     pin::Pin,
@@ -22,12 +20,9 @@ use wfaas::{
     WorkflowEvent, WorkflowInstanceId, WorkflowResult, WorkflowState, WorkflowStatus,
 };
 
-/// Test workflow data type for integration tests.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct TestWorkflowData {
-    /// Execution count for tracking step invocations
     pub execution_count: u32,
-    /// Test key for context sharing tests
     pub test_key: Option<String>,
 }
 
@@ -37,7 +32,6 @@ impl WorkflowData for TestWorkflowData {
     }
 }
 
-// Test step that counts invocations
 struct CountingStep {
     counter: Arc<AtomicU32>,
     should_succeed_after: u32,
@@ -51,7 +45,6 @@ impl StepExecutor<TestWorkflowData> for CountingStep {
     ) -> WorkflowResult<StepResult> {
         let count = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
 
-        // Store count in context
         context.data.execution_count = count;
 
         if count >= self.should_succeed_after {
@@ -65,7 +58,6 @@ impl StepExecutor<TestWorkflowData> for CountingStep {
     }
 }
 
-// Test step that always succeeds
 struct AlwaysSucceedStep;
 
 #[async_trait::async_trait]
@@ -90,7 +82,6 @@ impl StepExecutor<TestWorkflowData> for AlwaysFailStep {
     }
 }
 
-/// A step that counts its executions and succeeds.
 struct TrackingStep {
     counter: Arc<AtomicU32>,
 }
@@ -110,13 +101,11 @@ impl StepExecutor<TestWorkflowData> for TrackingStep {
 async fn test_simple_workflow_execution() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
-    // Subscribe to events for logging
     engine
         .event_bus()
         .subscribe(Arc::new(LoggingSubscriber))
         .await;
 
-    // Create a simple workflow
     let workflow = WorkflowDefinition::new("test_workflow", "Simple Test Workflow")
         .add_step(StepDefinition::new(
             "step1",
@@ -131,10 +120,8 @@ async fn test_simple_workflow_execution() {
 
     let instance_id = started(&engine, workflow).await.unwrap();
 
-    // Wait for completion
     sleep(Duration::from_millis(100)).await;
 
-    // Check status
     let state = engine.get_status(instance_id).await.unwrap();
     assert_eq!(state.status, WorkflowStatus::Completed);
     assert_eq!(state.step_states.len(), 2);
@@ -150,7 +137,6 @@ async fn test_workflow_with_retry() {
 
     let counter = Arc::new(AtomicU32::new(0));
 
-    // Create workflow with retry logic
     let workflow = WorkflowDefinition::new("retry_workflow", "Workflow with Retry").add_step(
         StepDefinition::new(
             "retry_step",
@@ -169,10 +155,8 @@ async fn test_workflow_with_retry() {
 
     let instance_id = started(&engine, workflow).await.unwrap();
 
-    // Wait for completion
     sleep(Duration::from_millis(500)).await;
 
-    // Check that step was retried and eventually succeeded
     let state = engine.get_status(instance_id).await.unwrap();
     assert_eq!(state.status, WorkflowStatus::Completed);
 
@@ -180,7 +164,6 @@ async fn test_workflow_with_retry() {
     assert_eq!(step_state.status, StepStatus::Succeeded);
     assert_eq!(step_state.attempt, 3); // Should have taken 3 attempts
 
-    // Verify counter
     assert_eq!(counter.load(Ordering::SeqCst), 3);
 }
 
@@ -194,7 +177,6 @@ async fn test_workflow_failure_after_max_retries() {
 
     let counter = Arc::new(AtomicU32::new(0));
 
-    // Create workflow that will fail
     let workflow = WorkflowDefinition::new("failing_workflow", "Workflow that Fails").add_step(
         StepDefinition::new(
             "failing_step",
@@ -213,10 +195,8 @@ async fn test_workflow_failure_after_max_retries() {
 
     let instance_id = started(&engine, workflow).await.unwrap();
 
-    // Wait for completion
     sleep(Duration::from_millis(500)).await;
 
-    // Check that workflow failed
     let state = engine.get_status(instance_id).await.unwrap();
     assert_eq!(state.status, WorkflowStatus::Failed);
 
@@ -224,11 +204,9 @@ async fn test_workflow_failure_after_max_retries() {
     assert_eq!(step_state.status, StepStatus::Failed);
     assert_eq!(step_state.attempt, 3); // Should have tried 3 times
 
-    // Verify counter
     assert_eq!(counter.load(Ordering::SeqCst), 3);
 }
 
-/// A step that panics with words of its own.
 struct PanickingStep;
 
 #[async_trait::async_trait]
@@ -242,9 +220,6 @@ impl StepExecutor<TestWorkflowData> for PanickingStep {
     }
 }
 
-/// A step that panics fails its attempt, and its run ends as failed after
-/// that one attempt. Left to unwind its task, the step read as running for
-/// ever, and a wait on its run lasted the whole timeout.
 #[tokio::test]
 async fn a_step_that_panics_ends_its_run_as_failed() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
@@ -282,7 +257,6 @@ async fn a_step_that_panics_ends_its_run_as_failed() {
     assert!(!format!("{state:?}").contains("the step's own words"));
 }
 
-/// Where a step author's other code panics.
 #[derive(Debug, Clone, Copy)]
 enum PanicsIn {
     RunIf,
@@ -291,8 +265,6 @@ enum PanicsIn {
     OnFailure,
 }
 
-/// A step whose named code panics. It fails where that code needs a failure,
-/// and counts each entry into the code that panics.
 struct HookPanics {
     at: PanicsIn,
     entered: Arc<AtomicU32>,
@@ -345,10 +317,6 @@ impl StepExecutor<TestWorkflowData> for HookPanics {
     }
 }
 
-/// A panic in a step author's other code ends the run too: the condition,
-/// the retry answer and the two end hooks. A hook's panic is logged like its
-/// error and leaves what the step came to. Each row hung its run before. The
-/// case reads that the code ran, so it fails where the engine calls it no more.
 #[tokio::test]
 async fn a_panic_in_a_steps_condition_or_hooks_ends_its_run() {
     const FAILURE: &str = "Step failed: hooked_step - its own failure";
@@ -423,8 +391,6 @@ async fn a_panic_in_a_steps_condition_or_hooks_ends_its_run() {
     }
 }
 
-/// Which method of a step panics as it is called, before it returns its
-/// future.
 #[derive(Debug, Clone, Copy)]
 enum Call {
     Execute,
@@ -432,11 +398,8 @@ enum Call {
     OnFailure,
 }
 
-/// A step's future, as a method written without the async sugar returns it.
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// A step written without the async sugar: the named method panics in the
-/// call itself. It fails where the failure hook needs a failure.
 struct PanicsAtCall(Call);
 
 impl StepExecutor<TestWorkflowData> for PanicsAtCall {
@@ -501,9 +464,6 @@ impl StepExecutor<TestWorkflowData> for PanicsAtCall {
     }
 }
 
-/// A method that panics as it is called, before it returns its future, is
-/// caught as a panic inside the future is. The engine makes the call inside
-/// its guard. Each row hung its run before.
 #[tokio::test]
 async fn a_method_that_panics_as_it_is_called_is_caught() {
     let rows = [
@@ -551,10 +511,6 @@ async fn a_method_that_panics_as_it_is_called_is_caught() {
     }
 }
 
-/// A condition that panics ends its run by its step's failure action, as a
-/// panic in `execute` does, and the run's outcome names the step and failure.
-/// Under `ContinueNextStep` the step is skipped with the failure kept, and the
-/// workflow goes on to its end.
 #[tokio::test]
 async fn a_condition_that_panics_ends_its_run_by_the_steps_failure_action() {
     const FAILURE: &str = "Step failed";
@@ -611,7 +567,6 @@ async fn a_condition_that_panics_ends_its_run_by_the_steps_failure_action() {
     }
 }
 
-/// A step that fails for good, with words of its own.
 struct FailsForGood;
 
 #[async_trait::async_trait]
@@ -631,9 +586,6 @@ impl StepExecutor<TestWorkflowData> for FailsForGood {
     }
 }
 
-/// `fails` fails for good at once. `retries`, on a branch of its own, fails
-/// once and begins its second attempt after its backoff, so it is the last
-/// step an attempt named. It then succeeds.
 fn a_failure_beside_a_later_attempt(id: &str) -> WorkflowDefinition<TestWorkflowData> {
     WorkflowDefinition::new(id, "A failure beside a later attempt")
         .add_step(StepDefinition::new(
@@ -679,8 +631,6 @@ async fn a_failed_runs_outcome_names_the_step_that_failed() {
 
 #[tokio::test]
 async fn a_blocked_runs_outcome_names_the_step_that_failed() {
-    // A third step waits on the one that fails, so it never runs and the
-    // run ends by the blocked verdict.
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
     let workflow = a_failure_beside_a_later_attempt("a_blocked_branch").add_step(
         StepDefinition::new(
@@ -704,7 +654,6 @@ async fn a_blocked_runs_outcome_names_the_step_that_failed() {
     );
 }
 
-/// A step that fails for good after a wait.
 struct FailsLater(Duration);
 
 #[async_trait::async_trait]
@@ -725,7 +674,6 @@ impl StepExecutor<TestWorkflowData> for FailsLater {
     }
 }
 
-/// Keeps the step each failed event names.
 #[derive(Default)]
 struct FailedSteps(parking_lot::Mutex<Vec<StepId>>);
 
@@ -740,9 +688,7 @@ impl EventSubscriber for FailedSteps {
 
 #[tokio::test]
 async fn a_run_of_two_failed_steps_is_named_by_the_first_to_fail() {
-    // Two steps fail for good on branches of their own, one of them later.
-    // A set of the failed steps gives either first, so one run proves
-    // little: sixteen do.
+    // A set of the failed steps gives either first, so one run proves little: sixteen do.
     const RUNS: usize = 16;
     let failed = Arc::new(FailedSteps::default());
     for run in 0..RUNS {
@@ -770,8 +716,7 @@ async fn a_run_of_two_failed_steps_is_named_by_the_first_to_fail() {
         );
     }
 
-    // Each run's failed event names the same step. The bus tells its
-    // subscribers on tasks of their own, so the events are waited for.
+    // The bus tells its subscribers on tasks of their own, so the events are waited for.
     timeout(Duration::from_secs(5), async {
         while failed.0.lock().len() < RUNS {
             sleep(Duration::from_millis(5)).await;
@@ -784,9 +729,6 @@ async fn a_run_of_two_failed_steps_is_named_by_the_first_to_fail() {
 
 #[tokio::test]
 async fn a_step_that_fails_at_its_condition_is_the_current_step_at_once() {
-    // `gated` fails at its condition after `before` ran. A delayed step
-    // keeps the run going, so the run is read while it runs and then
-    // cancelled: neither read passes the run's end.
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
     let workflow = WorkflowDefinition::new("failed_gate", "A failed gate in a running workflow")
         .add_step(StepDefinition::new(
@@ -844,7 +786,6 @@ async fn test_workflow_continue_on_failure() {
 
     let counter = Arc::new(AtomicU32::new(0));
 
-    // Create workflow where first step fails but workflow continues
     let workflow = WorkflowDefinition::new("continue_workflow", "Continue on Failure")
         .add_step(
             StepDefinition::new(
@@ -869,18 +810,14 @@ async fn test_workflow_continue_on_failure() {
 
     let instance_id = started(&engine, workflow).await.unwrap();
 
-    // Wait for completion
     sleep(Duration::from_millis(500)).await;
 
-    // Workflow should complete despite first step failing
     let state = engine.get_status(instance_id).await.unwrap();
     assert_eq!(state.status, WorkflowStatus::Completed);
 
-    // First step should be skipped
     let step1_state = state.step_states.get(&StepId::new("failing_step")).unwrap();
     assert_eq!(step1_state.status, StepStatus::Skipped);
 
-    // Second step should succeed
     let step2_state = state.step_states.get(&StepId::new("success_step")).unwrap();
     assert_eq!(step2_state.status, StepStatus::Succeeded);
 }
@@ -955,14 +892,8 @@ async fn test_workflow_context_sharing() {
     assert_eq!(state.status, WorkflowStatus::Completed);
 }
 
-// ============================================================================
-// DAG / Parallel Execution Tests
-// ============================================================================
-
-/// The (step name, instant) records the timing steps of one test share.
 type Timeline = Arc<parking_lot::RwLock<Vec<(String, std::time::Instant)>>>;
 
-// Step that records when it starts and ends (for testing parallel execution)
 struct TimingStep {
     step_name: String,
     duration_ms: u64,
@@ -990,8 +921,6 @@ impl StepExecutor<TestWorkflowData> for TimingStep {
     }
 }
 
-/// A timing step named `name` that sleeps `duration_ms`, recording into the
-/// test's timelines.
 fn timing_step(
     name: &str,
     duration_ms: u64,
@@ -1006,9 +935,6 @@ fn timing_step(
     })
 }
 
-/// Registers `workflow` with `engine` and starts an instance of it with the
-/// default data: the instance id, or the registration's or the start's error
-/// as text (a helper outside the test functions neither unwraps nor panics).
 async fn started(
     engine: &WorkflowEngine<TestWorkflowData>,
     workflow: WorkflowDefinition<TestWorkflowData>,
@@ -1023,9 +949,6 @@ async fn started(
         .map_err(|error| error.to_string())
 }
 
-/// Poll until the workflow is neither pending nor running (without the
-/// engine's waiter, which cleans the state up), bounded at 5s total; the last
-/// state read comes back for inspection, or the status read's error.
 async fn wait_until_settled(
     engine: &WorkflowEngine<TestWorkflowData>,
     instance_id: WorkflowInstanceId,
@@ -1043,15 +966,11 @@ async fn wait_until_settled(
 
 #[tokio::test]
 async fn test_parallel_execution_no_dependencies() {
-    // Steps without dependencies should run in parallel
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
     let start_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
     let end_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
 
-    // Three steps, each taking 100ms, no dependencies
-    // If parallel: ~100ms total
-    // If sequential: ~300ms total
     let workflow = WorkflowDefinition::new("parallel_workflow", "Parallel Test")
         .add_step(StepDefinition::new(
             "step_a",
@@ -1083,22 +1002,18 @@ async fn test_parallel_execution_no_dependencies() {
     let overall_duration = overall_start.elapsed();
     assert_eq!(state.status, WorkflowStatus::Completed);
 
-    // Check that all steps completed
     assert_eq!(end_times.read().len(), 3);
 
-    // Verify parallel execution: all steps should start around the same time
     let starts = start_times.read();
     let first_start = starts.iter().map(|(_, t)| t).min().unwrap();
     let last_start = starts.iter().map(|(_, t)| t).max().unwrap();
 
-    // All starts should be within 100ms of each other (allowing for scheduling variance)
     let start_spread = last_start.duration_since(*first_start);
     assert!(
         start_spread < Duration::from_millis(100),
         "Steps did not start in parallel, spread: {start_spread:?}",
     );
 
-    // Total duration should be less than sequential (300ms) - use generous threshold
     assert!(
         overall_duration < Duration::from_millis(500),
         "Parallel execution took too long: {overall_duration:?}",
@@ -1107,10 +1022,6 @@ async fn test_parallel_execution_no_dependencies() {
 
 #[tokio::test]
 async fn test_dag_with_dependencies() {
-    // DAG: A and B run in parallel, C waits for both
-    //   A ──┐
-    //       ├──> C
-    //   B ──┘
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
     let start_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
@@ -1141,7 +1052,6 @@ async fn test_dag_with_dependencies() {
     let state = wait_until_settled(&engine, instance_id).await.unwrap();
     assert_eq!(state.status, WorkflowStatus::Completed);
 
-    // Verify step C started after both A and B finished
     let starts = start_times.read();
     let ends = end_times.read();
 
@@ -1155,7 +1065,6 @@ async fn test_dag_with_dependencies() {
 
 #[tokio::test]
 async fn test_dag_dependency_failure_blocks_dependents() {
-    // If step A fails with FailWorkflow, step B (depends on A) should not run
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
     let b_executed = Arc::new(AtomicU32::new(0));
@@ -1200,17 +1109,11 @@ async fn test_dag_dependency_failure_blocks_dependents() {
     let state = wait_until_settled(&engine, instance_id).await.unwrap();
     assert_eq!(state.status, WorkflowStatus::Failed);
 
-    // Step B should not have executed
     assert_eq!(b_executed.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn test_dag_failed_step_leaves_its_independent_sibling_running() {
-    // A root, then two steps that depend on the root alone: step B fails under
-    // FailWorkflow, step C runs. The failure does not skip the sibling: C ran
-    // once, and the workflow ends Failed. B and C launch together when A ends,
-    // and C ends at once, so this does not show what a failure does to a step
-    // that becomes ready after it, or to one still under way.
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
     let c_executed = Arc::new(AtomicU32::new(0));
@@ -1273,7 +1176,6 @@ async fn test_dag_failed_step_leaves_its_independent_sibling_running() {
 
 #[test]
 fn test_dag_validation_cycle_detection() {
-    // Create a workflow with a cycle: A -> B -> C -> A
     let mut workflow = WorkflowDefinition::new("cyclic_workflow", "Cyclic Test")
         .add_step(
             StepDefinition::new("step_a", "Step A", Arc::new(AlwaysSucceedStep))
@@ -1298,7 +1200,6 @@ fn test_dag_validation_cycle_detection() {
 
 #[test]
 fn test_dag_validation_missing_dependency() {
-    // Create a workflow with a missing dependency
     let mut workflow = WorkflowDefinition::new("missing_dep_workflow", "Missing Dep Test")
         .add_step(StepDefinition::new(
             "step_a",
@@ -1320,7 +1221,6 @@ fn test_dag_validation_missing_dependency() {
 
 #[test]
 fn test_dag_validation_valid_workflow() {
-    // Create a valid DAG workflow
     let mut workflow = WorkflowDefinition::new("valid_workflow", "Valid Test")
         .add_step(StepDefinition::new(
             "step_a",
@@ -1345,18 +1245,11 @@ fn test_dag_validation_valid_workflow() {
     assert!(result.is_ok());
 }
 
-// ============================================================================
-// Scheduled/Delayed Steps Tests (#24)
-// ============================================================================
-
-/// The delay (or lead time) the timed tests give their one step. Each test
-/// judges it on the step's recorded start against a clock taken before the
-/// run, not on the run's length, which the completion waiter's polls (the
-/// first of them 100 ms in) set with or without the delay.
+/// Each test judges the delay on the step's recorded start against a clock taken before the run,
+/// not on the run's length, which the completion waiter's polls (the first 100 ms in) set
+/// regardless.
 const STEP_DELAY: Duration = Duration::from_millis(100);
 
-/// Register `workflow`, start it and wait for its completion, or the
-/// registration's, the start's or the wait's error as text.
 async fn completed(
     engine: &WorkflowEngine<TestWorkflowData>,
     workflow: WorkflowDefinition<TestWorkflowData>,
@@ -1374,7 +1267,6 @@ async fn test_step_delay() {
     let start_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
     let end_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
 
-    // A workflow with one step delayed by STEP_DELAY, recording when it ran.
     let workflow = WorkflowDefinition::new("delay_workflow", "Delay Test").add_step(
         StepDefinition::new(
             "delayed_step",
@@ -1387,8 +1279,6 @@ async fn test_step_delay() {
     let clock = std::time::Instant::now();
     completed(&engine, workflow).await.unwrap();
 
-    // The delay was applied: the step started no sooner than STEP_DELAY after
-    // the clock, which was taken before the registration.
     let waited = start_times.read()[0].1.duration_since(clock);
     assert!(
         waited >= STEP_DELAY,
@@ -1404,8 +1294,6 @@ async fn test_step_scheduled_at() {
     let start_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
     let end_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
 
-    // Schedule the step STEP_DELAY ahead, with the clock taken before the
-    // schedule is computed.
     let clock = std::time::Instant::now();
     let scheduled_time = Utc::now() + chrono::Duration::from_std(STEP_DELAY).unwrap();
 
@@ -1420,18 +1308,12 @@ async fn test_step_scheduled_at() {
 
     completed(&engine, workflow).await.unwrap();
 
-    // The schedule was respected: the step started no sooner than STEP_DELAY
-    // after the clock.
     let waited = start_times.read()[0].1.duration_since(clock);
     assert!(
         waited >= STEP_DELAY,
         "Scheduled time not respected, the step started after {waited:?}",
     );
 }
-
-// ============================================================================
-// Conditional Branching Tests (#25)
-// ============================================================================
 
 #[tokio::test]
 async fn test_run_if_true() {
@@ -1440,7 +1322,6 @@ async fn test_run_if_true() {
     let executed = Arc::new(AtomicU32::new(0));
     let executed_clone = Arc::clone(&executed);
 
-    // Step with run_if that always returns true
     let workflow = WorkflowDefinition::new("run_if_true_workflow", "Run If True Test").add_step(
         StepDefinition::new(
             "conditional_step",
@@ -1457,8 +1338,6 @@ async fn test_run_if_true() {
         .await
         .unwrap();
 
-    // Step should have executed (condition was true)
-    // Note: wait_for_completion cleans up state, so we verify via counter
     assert_eq!(executed_clone.load(Ordering::SeqCst), 1);
 }
 
@@ -1469,7 +1348,6 @@ async fn test_run_if_false() {
     let executed = Arc::new(AtomicU32::new(0));
     let executed_clone = Arc::clone(&executed);
 
-    // Step with run_if that always returns false
     let workflow = WorkflowDefinition::new("run_if_false_workflow", "Run If False Test").add_step(
         StepDefinition::new(
             "conditional_step",
@@ -1485,10 +1363,8 @@ async fn test_run_if_false() {
 
     assert_eq!(state.status, WorkflowStatus::Completed);
 
-    // Step should NOT have executed (skipped due to run_if)
     assert_eq!(executed_clone.load(Ordering::SeqCst), 0);
 
-    // Verify step was marked as skipped
     let step_state = state
         .step_states
         .get(&StepId::new("conditional_step"))
@@ -1500,7 +1376,6 @@ async fn test_run_if_false() {
 async fn test_run_if_context_based() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
-    // Step that sets test_key in context
     struct SetKeyStep;
 
     #[async_trait::async_trait]
@@ -1517,7 +1392,6 @@ async fn test_run_if_context_based() {
     let executed = Arc::new(AtomicU32::new(0));
     let executed_clone = Arc::clone(&executed);
 
-    // Workflow where second step only runs if first step sets the right key
     let workflow = WorkflowDefinition::new("context_run_if_workflow", "Context Run If Test")
         .add_step(StepDefinition::new(
             "set_key_step",
@@ -1541,14 +1415,10 @@ async fn test_run_if_context_based() {
         .await
         .unwrap();
 
-    // Step should have executed because context had the right value
-    // Note: wait_for_completion cleans up state, so we verify via counter
     assert_eq!(executed_clone.load(Ordering::SeqCst), 1);
 }
 
-/// Regression test: instantly-skipped run_if steps feeding a dependent chain
-/// must not trigger a spurious "Workflow deadlocked" failure. The skip signal
-/// must be sent in the same tracker lock scope as the removal from `running`,
+/// The skip signal must be sent in the same tracker lock scope as the removal from `running`,
 /// otherwise the scheduler can observe running == 0 with the completion unsent.
 #[tokio::test]
 async fn test_run_if_skip_chain_no_spurious_deadlock() {
@@ -1580,7 +1450,6 @@ async fn test_run_if_skip_chain_no_spurious_deadlock() {
     }
 }
 
-/// A -> B(run_if=false) -> C: the chain completes with B skipped and C executed.
 #[tokio::test]
 async fn test_run_if_false_mid_chain_completes() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
@@ -1614,17 +1483,11 @@ async fn test_run_if_false_mid_chain_completes() {
 
 #[tokio::test]
 async fn test_depends_on_any() {
-    // DAG: A and B run in parallel, C waits for ANY (not both)
-    //   A ──┐
-    //       ├──> C (any_of)
-    //   B ──┘
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
     let start_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
     let end_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
 
-    // A takes 50ms, B takes 200ms
-    // C should start after A finishes (not wait for B)
     let workflow = WorkflowDefinition::new("depends_on_any_workflow", "Depends On Any Test")
         .add_step(StepDefinition::new(
             "step_a",
@@ -1652,8 +1515,6 @@ async fn test_depends_on_any() {
         .await
         .unwrap();
 
-    // Verify step C started after A finished but before B finished
-    // Note: wait_for_completion cleans up state, so we verify via timing
     let starts = start_times.read();
     let ends = end_times.read();
 
@@ -1673,9 +1534,6 @@ async fn test_depends_on_any() {
 
 #[tokio::test]
 async fn test_depends_on_any_combined_with_depends_on() {
-    // DAG: C requires ALL of [A] AND ANY of [B, D]
-    // A takes 50ms, B takes 100ms, D takes 200ms
-    // C should start after A AND (B or D) complete
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
     let start_times: Timeline = Arc::new(parking_lot::RwLock::new(Vec::new()));
@@ -1714,9 +1572,6 @@ async fn test_depends_on_any_combined_with_depends_on() {
         .await
         .unwrap();
 
-    // Verify step C started after both A AND B finished
-    // (B finishes at 100ms, which is after A at 50ms)
-    // Note: wait_for_completion cleans up state, so we verify via timing
     let starts = start_times.read();
     let ends = end_times.read();
 
@@ -1733,7 +1588,6 @@ async fn test_depends_on_any_combined_with_depends_on() {
         c_start >= b_end || c_start >= d_end,
         "Step C should start after at least one of B or D (depends_on_any)"
     );
-    // Since B finishes first (100ms) and A finishes before B, C should start around 100ms
     assert!(
         c_start < d_end,
         "Step C should start before D finishes (any_of semantics)"
@@ -1742,7 +1596,6 @@ async fn test_depends_on_any_combined_with_depends_on() {
 
 #[test]
 fn test_dag_validation_depends_on_any_missing() {
-    // Create a workflow with a missing depends_on_any dependency
     let mut workflow = WorkflowDefinition::new("missing_any_dep_workflow", "Missing Any Dep Test")
         .add_step(StepDefinition::new(
             "step_a",
@@ -1764,10 +1617,6 @@ fn test_dag_validation_depends_on_any_missing() {
 
 #[tokio::test]
 async fn test_depends_on_any_all_fail() {
-    // When ALL depends_on_any dependencies fail, the step should be blocked
-    // Workflow: A and B both fail, C depends_on_any([A, B])
-    // Expected: C should not run, workflow should fail
-
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
     let c_executed = Arc::new(AtomicU32::new(0));
@@ -1799,28 +1648,20 @@ async fn test_depends_on_any_all_fail() {
 
     let state = wait_until_settled(&engine, instance_id).await.unwrap();
 
-    // Workflow should have failed (because all depends_on_any deps failed)
     assert_eq!(state.status, WorkflowStatus::Failed);
 
-    // Step C should NOT have executed
     assert_eq!(c_executed_clone.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn test_depends_on_any_one_fails_one_succeeds() {
-    // When only SOME depends_on_any dependencies fail (but at least one succeeds),
-    // the step should still run
-    // Workflow: A fails, B succeeds, C depends_on_any([A, B])
-    // Expected: C should run (B succeeded)
-
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
     let c_executed = Arc::new(AtomicU32::new(0));
     let c_executed_clone = Arc::clone(&c_executed);
 
-    // Note: Step A uses ContinueNextStep so its failure doesn't fail the workflow.
-    // This is the correct way to model "any of" semantics where a failing path
-    // shouldn't fail the entire workflow if another path succeeds.
+    // Step A uses ContinueNextStep so its failure does not fail the workflow while another path
+    // succeeds.
     let workflow = WorkflowDefinition::new("one_any_fail_workflow", "One Any Fail Test")
         .add_step(
             StepDefinition::new("step_a", "Step A (fails)", Arc::new(AlwaysFailStep))
@@ -1846,26 +1687,19 @@ async fn test_depends_on_any_one_fails_one_succeeds() {
 
     let state = wait_until_settled(&engine, instance_id).await.unwrap();
 
-    // Workflow should have completed (B succeeded, so C could run)
     assert_eq!(state.status, WorkflowStatus::Completed);
 
-    // Step C SHOULD have executed (because B succeeded)
     assert_eq!(c_executed_clone.load(Ordering::SeqCst), 1);
 }
 
-/// Regression: a `Skip` step must not persist its (stale) context copy back to
-/// shared state. The engine snapshots the whole context per step and writes it
-/// back wholesale, so a parallel branch that skips after a sibling committed a
-/// mutation would otherwise clobber it (last-writer-wins). See engine.rs.
+/// A `Skip` step must not persist its stale context copy back to shared state: the engine writes
+/// the whole context back, so a skip after a sibling's commit would clobber it.
 #[tokio::test]
 async fn test_skip_does_not_clobber_parallel_context_mutation() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
 
-    // Both steps snapshot the context at ~t0 (both see test_key=None). The
-    // writer then commits its mutation at ~t40; the skipping step wakes at ~t120
-    // and, with the pre-fix bug, writes its stale (None) snapshot back last —
-    // clobbering the writer. The delays make that ordering deterministic:
-    //   skip reads None (t0) < writer persists Some (t40) < skip persists (t120)
+    // The delays order the writes: skip reads None (t0), writer persists Some (t40), skip persists
+    // (t120).
 
     struct WriterStep;
     #[async_trait::async_trait]
@@ -1892,7 +1726,6 @@ async fn test_skip_does_not_clobber_parallel_context_mutation() {
         }
     }
 
-    // No dependency between the two steps → they run in parallel.
     let workflow = WorkflowDefinition::new("skip_clobber", "Skip must not clobber")
         .add_step(StepDefinition::new(
             "writer",
@@ -1918,11 +1751,6 @@ async fn test_skip_does_not_clobber_parallel_context_mutation() {
     );
 }
 
-// ============================================================================
-// Terminal State Reclamation Tests
-// ============================================================================
-
-/// Poll until the workflow reaches `Completed`, bounded at 1s total.
 async fn wait_until_completed(
     engine: &WorkflowEngine<TestWorkflowData>,
     instance_id: WorkflowInstanceId,
@@ -1988,8 +1816,6 @@ async fn test_sweep_reclaims_state_after_waiter_timeout() {
         "expected timeout error, got: {err}"
     );
 
-    // The timed-out waiter must not remove a still-running workflow's state,
-    // and the sweep must not reclaim non-terminal state even with a zero TTL.
     assert_eq!(
         engine.get_status(instance_id).await.unwrap().status,
         WorkflowStatus::Running
@@ -2008,7 +1834,6 @@ async fn test_sweep_reclaims_state_after_waiter_timeout() {
         "workflow did not complete after notify"
     );
 
-    // The workflow outlived its waiter; the sweep reclaims the terminal state.
     assert_eq!(
         engine
             .state_store()
@@ -2030,10 +1855,8 @@ async fn test_waiter_reads_the_end_of_a_run_that_ends_in_its_last_sleep() {
     let workflow = blocked_workflow("timeout_terminal", Arc::clone(&notify));
     let instance_id = started(&engine, workflow).await.unwrap();
 
-    // On the paused clock the order holds under any load: the waiter sees
-    // Running at t=0 and sleeps 100ms, past its 50ms timeout; the workflow
-    // terminates mid-sleep (notify at t=20ms), so the read after the sleep
-    // finds it ended: the waiter answers its end and reclaims it.
+    // On the paused clock the order holds under any load: the waiter reads Running at t=0, sleeps
+    // 100ms past its 50ms timeout, and the workflow ends mid-sleep (notify at 20ms).
     let (result, ()) = tokio::join!(
         engine.wait_for_completion(instance_id, "test", Duration::from_millis(50)),
         async {
@@ -2078,7 +1901,6 @@ async fn test_cleanup_task_reclaims_state_and_stops_on_shutdown() {
     let workflow = single_step_workflow("cleanup_task");
     let instance_id = started(&engine, workflow).await.unwrap();
 
-    // No waiter runs; only the cleanup task can reclaim the terminal state.
     let mut reclaimed = false;
     for _ in 0..50 {
         if matches!(
@@ -2099,8 +1921,6 @@ async fn test_cleanup_task_reclaims_state_and_stops_on_shutdown() {
         .unwrap();
 }
 
-/// A step that fails on every attempt, tells the test when its first attempt
-/// runs, and holds that attempt until the test releases it.
 struct HeldFailingStep {
     attempts: Arc<AtomicU32>,
     first_attempt_running: Arc<Notify>,
@@ -2124,8 +1944,6 @@ impl StepExecutor<TestWorkflowData> for HeldFailingStep {
     }
 }
 
-/// A workflow cancelled while a step's attempt is under way is not attempted
-/// again: the retry loop reads the cancellation before every attempt.
 #[tokio::test]
 async fn a_cancelled_workflow_stops_before_the_next_attempt() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
@@ -2159,7 +1977,6 @@ async fn a_cancelled_workflow_stops_before_the_next_attempt() {
     engine.cancel_workflow(instance_id).await.unwrap();
     release.notify_one();
 
-    // The workflow's task ends once the loop reads the cancellation.
     for _ in 0..250 {
         if engine.active_workflow_count() == 0 {
             break;
@@ -2180,8 +1997,6 @@ async fn a_cancelled_workflow_stops_before_the_next_attempt() {
     assert_eq!(state.status, WorkflowStatus::Cancelled);
 }
 
-/// A workflow cancelled while a step waits out its backoff ends then, not
-/// when the backoff does: the wait reads the cancellation.
 #[tokio::test]
 async fn a_cancelled_workflow_ends_its_step_s_backoff_wait() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
@@ -2213,7 +2028,6 @@ async fn a_cancelled_workflow_ends_its_step_s_backoff_wait() {
         .expect("the first attempt runs");
     release.notify_one();
 
-    // The first attempt's failure puts the step into its 30 s backoff.
     let mut retrying = false;
     for _ in 0..250 {
         let state = engine.get_status(instance_id).await.unwrap();
@@ -2228,7 +2042,6 @@ async fn a_cancelled_workflow_ends_its_step_s_backoff_wait() {
     let cancelled_at = std::time::Instant::now();
     engine.cancel_workflow(instance_id).await.unwrap();
 
-    // The workflow's task ends inside the backoff, not after it.
     for _ in 0..100 {
         if engine.active_workflow_count() == 0 {
             break;
@@ -2250,8 +2063,6 @@ async fn a_cancelled_workflow_ends_its_step_s_backoff_wait() {
     assert_eq!(state.status, WorkflowStatus::Cancelled);
 }
 
-/// A `RetryIndefinitely` step keeps retrying past its policy's attempts: the
-/// policy's `max_attempts` bounds the other failure actions only.
 #[tokio::test]
 async fn a_retry_indefinitely_step_keeps_retrying_past_the_policy_s_attempts() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
@@ -2301,9 +2112,6 @@ async fn a_retry_indefinitely_step_keeps_retrying_past_the_policy_s_attempts() {
     assert_eq!(counter.load(Ordering::SeqCst), 5);
 }
 
-/// The terminal state a waiter reads of a cancelled workflow still carries
-/// the steps that completed before the cancellation, and the outcome line
-/// reads the cancellation.
 #[tokio::test]
 async fn a_cancelled_workflow_s_terminal_state_keeps_its_completed_steps() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
@@ -2360,7 +2168,6 @@ async fn a_cancelled_workflow_s_terminal_state_keeps_its_completed_steps() {
     );
 }
 
-/// A step held in its attempt, released after the cancellation, succeeds.
 struct HeldSucceedingStep {
     running: Arc<Notify>,
     release: Arc<Notify>,
@@ -2378,10 +2185,6 @@ impl StepExecutor<TestWorkflowData> for HeldSucceedingStep {
     }
 }
 
-/// The cancellation is written at once, while a step past its cancel read
-/// is still on its task: the terminal state a waiter reads carries that
-/// step's own end, not the running record the cancellation found, and the
-/// step's end is written before the state is cleaned up.
 #[tokio::test]
 async fn a_cancelled_workflow_s_terminal_state_waits_for_a_step_past_its_cancel_read() {
     let engine = WorkflowEngine::<TestWorkflowData>::new();
@@ -2405,8 +2208,6 @@ async fn a_cancelled_workflow_s_terminal_state_waits_for_a_step_past_its_cancel_
         .await
         .expect("the held step runs");
     engine.cancel_workflow(instance_id).await.unwrap();
-    // The waiter polls the cancelled state while the step is still held;
-    // the release comes 300 ms into its wait.
     let (state, ()) = tokio::join!(
         timeout(
             Duration::from_secs(5),
@@ -2434,8 +2235,6 @@ async fn a_cancelled_workflow_s_terminal_state_waits_for_a_step_past_its_cancel_
     );
 }
 
-/// A deadline read can precede completion while the cancellation update
-/// follows it. That stale timeout must not overwrite the settled outcome.
 #[tokio::test]
 async fn completion_after_the_deadline_read_wins_over_late_cancellation() {
     let engine = WorkflowEngine::<TestWorkflowData>::new();
@@ -2475,7 +2274,6 @@ async fn completion_after_the_deadline_read_wins_over_late_cancellation() {
     assert!(wfaas::completion_outcome(&settled, "deadline").is_ok());
 }
 
-/// A step whose attempt skips.
 struct AttemptSkipStep;
 
 #[async_trait::async_trait]
@@ -2488,10 +2286,6 @@ impl StepExecutor<TestWorkflowData> for AttemptSkipStep {
     }
 }
 
-/// A step that skips in its attempt is recorded as skipped, as one its
-/// `run_if` gate skipped is: its record does not keep the running status
-/// its attempt began with, which a waiter on a cancelled workflow would
-/// take for a step still on its task.
 #[tokio::test]
 async fn a_step_that_skips_in_its_attempt_reads_skipped() {
     let engine = WorkflowEngine::<TestWorkflowData>::new();
@@ -2522,15 +2316,14 @@ async fn a_step_that_skips_in_its_attempt_reads_skipped() {
     );
 }
 
-/// A store that writes the workflow's cancel right after the step's cancel
-/// read. The engine reads the cancel once in its scheduler before it
-/// dispatches the step and once in the step's attempt loop before the first
-/// attempt; the cancel lands between that second read and the attempt's
-/// start.
+/// Cancels the workflow just after the engine's cancel read number `cancel_on_read`, counted from
+/// 0, which still returns false. Read 0 is the scheduler's before it dispatches the step, read 1
+/// the step's before its first attempt.
 #[derive(Clone)]
 struct CancelAfterTheStepsRead {
     inner: InMemoryStore<TestWorkflowData>,
     reads: Arc<AtomicU32>,
+    cancel_on_read: u32,
 }
 
 #[async_trait::async_trait]
@@ -2567,7 +2360,7 @@ impl StateStore<TestWorkflowData> for CancelAfterTheStepsRead {
 
     async fn is_cancelled(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<bool> {
         let read = self.inner.is_cancelled(instance_id).await?;
-        if self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+        if self.reads.fetch_add(1, Ordering::SeqCst) == self.cancel_on_read {
             self.inner
                 .update(instance_id, |state| {
                     state.status = WorkflowStatus::Cancelled;
@@ -2593,7 +2386,6 @@ impl StateStore<TestWorkflowData> for CancelAfterTheStepsRead {
     }
 }
 
-/// A step that records that it ran.
 struct RanStep {
     ran: Arc<AtomicU32>,
 }
@@ -2609,16 +2401,12 @@ impl StepExecutor<TestWorkflowData> for RanStep {
     }
 }
 
-/// A cancel that lands between a step's cancel read and its first attempt's
-/// start: the attempt's start reads the cancel inside its own store update
-/// and the step never runs. Before this, the step past its read ran on under
-/// the cancelled workflow, and a waiter whose snapshot fell in that window
-/// read the step pending and the workflow over.
 #[tokio::test]
 async fn a_step_whose_cancel_lands_after_its_read_does_not_start() {
     let store = CancelAfterTheStepsRead {
         inner: InMemoryStore::new(),
         reads: Arc::new(AtomicU32::new(0)),
+        cancel_on_read: 1,
     };
     let engine: WorkflowEngine<TestWorkflowData, CancelAfterTheStepsRead> =
         WorkflowEngine::with_store(store.clone());
@@ -2658,5 +2446,361 @@ async fn a_step_whose_cancel_lands_after_its_read_does_not_start() {
         state.step_states[&StepId::new("only_step")].status,
         StepStatus::Succeeded,
         "the step did not run on under the cancelled workflow"
+    );
+}
+
+#[tokio::test]
+async fn on_failure_runs_once_when_workflow_is_cancelled_before_retry() {
+    struct CountingRetryFailStep {
+        failed_once: Arc<Notify>,
+        on_failure_calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl StepExecutor<TestWorkflowData> for CountingRetryFailStep {
+        async fn execute(
+            &self,
+            _context: &mut WorkflowContext<TestWorkflowData>,
+        ) -> WorkflowResult<StepResult> {
+            self.failed_once.notify_one();
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("retry_step"),
+                message: "transient".into(),
+            })
+        }
+
+        async fn on_failure(
+            &self,
+            _context: &WorkflowContext<TestWorkflowData>,
+            _error: &WorkflowError,
+        ) -> WorkflowResult<()> {
+            self.on_failure_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let engine = WorkflowEngine::<TestWorkflowData>::new();
+    let failed_once = Arc::new(Notify::new());
+    let on_failure_calls = Arc::new(AtomicU32::new(0));
+    let workflow = WorkflowDefinition::new("cancel_before_retry", "Cancel Before Retry").add_step(
+        StepDefinition::new(
+            "retry_step",
+            "Step cancelled during backoff",
+            Arc::new(CountingRetryFailStep {
+                failed_once: Arc::clone(&failed_once),
+                on_failure_calls: Arc::clone(&on_failure_calls),
+            }),
+        )
+        .with_retry(RetryPolicy {
+            max_attempts: 3,
+            backoff: BackoffStrategy::Fixed(Duration::from_secs(5)),
+        }),
+    );
+    let instance_id = started(&engine, workflow).await.unwrap();
+    timeout(Duration::from_secs(5), failed_once.notified())
+        .await
+        .expect("attempt 1 ran");
+    engine.cancel_workflow(instance_id).await.unwrap();
+    let state = engine
+        .wait_for_terminal_state(instance_id, "cancel before retry", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(state.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        state.step_states[&StepId::new("retry_step")].status,
+        StepStatus::Cancelled
+    );
+    assert_eq!(
+        on_failure_calls.load(Ordering::SeqCst),
+        1,
+        "on_failure must run once when a failed attempt will not be retried due to cancellation"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_waiter_timeout_on_cancelled_retrying_workflow_retains_state_and_runs_on_failure() {
+    struct OnRetrying(Arc<Notify>);
+    #[async_trait::async_trait]
+    impl EventSubscriber for OnRetrying {
+        async fn on_event(&self, event: &WorkflowEvent) {
+            if matches!(event, WorkflowEvent::StepRetrying { .. }) {
+                self.0.notify_one();
+            }
+        }
+    }
+
+    struct RetryFailHookStep {
+        on_failure_calls: Arc<AtomicU32>,
+        on_failure_done: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl StepExecutor<TestWorkflowData> for RetryFailHookStep {
+        async fn execute(
+            &self,
+            _context: &mut WorkflowContext<TestWorkflowData>,
+        ) -> WorkflowResult<StepResult> {
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("retry_step"),
+                message: "transient".into(),
+            })
+        }
+
+        async fn on_failure(
+            &self,
+            _context: &WorkflowContext<TestWorkflowData>,
+            _error: &WorkflowError,
+        ) -> WorkflowResult<()> {
+            self.on_failure_calls.fetch_add(1, Ordering::SeqCst);
+            self.on_failure_done.notify_one();
+            Ok(())
+        }
+    }
+
+    let engine = WorkflowEngine::<TestWorkflowData>::new();
+    let retrying = Arc::new(Notify::new());
+    engine
+        .event_bus()
+        .subscribe(Arc::new(OnRetrying(Arc::clone(&retrying))))
+        .await;
+    let on_failure_calls = Arc::new(AtomicU32::new(0));
+    let on_failure_done = Arc::new(Notify::new());
+    let workflow = WorkflowDefinition::new("short_wait_cancel_retry", "Short Wait Cancel Retry")
+        .add_step(
+            StepDefinition::new(
+                "retry_step",
+                "Step cancelled with short waiter timeout during backoff",
+                Arc::new(RetryFailHookStep {
+                    on_failure_calls: Arc::clone(&on_failure_calls),
+                    on_failure_done: Arc::clone(&on_failure_done),
+                }),
+            )
+            .with_retry(RetryPolicy {
+                max_attempts: 3,
+                backoff: BackoffStrategy::Fixed(Duration::from_secs(30)),
+            }),
+        );
+    let instance_id = started(&engine, workflow).await.unwrap();
+    timeout(Duration::from_secs(5), retrying.notified())
+        .await
+        .expect("step entered retry backoff");
+    engine.cancel_workflow(instance_id).await.unwrap();
+
+    let err = engine
+        .wait_for_terminal_state(instance_id, "short cancel wait", Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(err.contains("timeout"), "expected short timeout, got {err}");
+    assert!(
+        !engine.state_store().cleanup_if_terminal(instance_id).await,
+        "cleanup_if_terminal must retain cancelled state while a step is Retrying"
+    );
+    assert_eq!(
+        engine
+            .state_store()
+            .cleanup_old_workflows(Duration::ZERO)
+            .await,
+        0,
+        "cleanup sweep must retain cancelled state while a step is Retrying"
+    );
+    let pending = engine
+        .get_status(instance_id)
+        .await
+        .expect("cancelled state must remain while retry step settles");
+    assert_eq!(pending.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        pending.step_states[&StepId::new("retry_step")].status,
+        StepStatus::Retrying
+    );
+
+    let state = engine
+        .wait_for_terminal_state(instance_id, "settle cancel", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(state.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        state.step_states[&StepId::new("retry_step")].status,
+        StepStatus::Cancelled
+    );
+    assert_eq!(
+        on_failure_calls.load(Ordering::SeqCst),
+        1,
+        "on_failure must run once after a short waiter timeout on a cancelled retrying workflow"
+    );
+    assert!(matches!(
+        engine.get_status(instance_id).await,
+        Err(WorkflowError::NotFound(_))
+    ));
+
+    let running = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let running_wf = WorkflowDefinition::new("short_wait_cancel_running", "Short Wait Running")
+        .add_step(StepDefinition::new(
+            "held_step",
+            "Step held while cancelled",
+            Arc::new(HeldSucceedingStep {
+                running: Arc::clone(&running),
+                release: Arc::clone(&release),
+            }),
+        ));
+    let running_id = started(&engine, running_wf).await.unwrap();
+    timeout(Duration::from_secs(5), running.notified())
+        .await
+        .expect("held step running");
+    engine.cancel_workflow(running_id).await.unwrap();
+    let err = engine
+        .wait_for_terminal_state(running_id, "short running wait", Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(err.contains("timeout"), "expected short timeout, got {err}");
+    assert!(
+        !engine.state_store().cleanup_if_terminal(running_id).await,
+        "cleanup_if_terminal must retain cancelled state while a step is Running"
+    );
+    assert_eq!(
+        engine
+            .state_store()
+            .cleanup_old_workflows(Duration::ZERO)
+            .await,
+        0,
+        "cleanup sweep must retain cancelled state while a step is Running"
+    );
+    assert_eq!(
+        engine.get_status(running_id).await.unwrap().status,
+        WorkflowStatus::Cancelled
+    );
+    release.notify_one();
+    for _ in 0..50 {
+        if engine.get_status(running_id).await.unwrap().step_states[&StepId::new("held_step")]
+            .status
+            == StepStatus::Succeeded
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        engine
+            .state_store()
+            .cleanup_old_workflows(Duration::ZERO)
+            .await,
+        1,
+        "settled cancelled workflow is reclaimed by cleanup sweep"
+    );
+
+    let deleted_calls = Arc::new(AtomicU32::new(0));
+    let deleted_done = Arc::new(Notify::new());
+    let deleted_wf = WorkflowDefinition::new("deleted_during_backoff", "Deleted During Backoff")
+        .add_step(
+            StepDefinition::new(
+                "retry_step",
+                "Step whose state is removed during backoff",
+                Arc::new(RetryFailHookStep {
+                    on_failure_calls: Arc::clone(&deleted_calls),
+                    on_failure_done: Arc::clone(&deleted_done),
+                }),
+            )
+            .with_retry(RetryPolicy {
+                max_attempts: 3,
+                backoff: BackoffStrategy::Fixed(Duration::from_secs(30)),
+            }),
+        );
+    let deleted_id = started(&engine, deleted_wf).await.unwrap();
+    timeout(Duration::from_secs(5), retrying.notified())
+        .await
+        .expect("step entered backoff before delete");
+    engine.state_store().delete(deleted_id).await.unwrap();
+    timeout(Duration::from_secs(5), deleted_done.notified())
+        .await
+        .expect("on_failure still runs if state disappears during retry backoff");
+    assert_eq!(deleted_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn on_failure_runs_when_cancel_lands_before_retry_begin_attempt() {
+    struct CountingRetryFailStep {
+        attempts: Arc<AtomicU32>,
+        on_failure_calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl StepExecutor<TestWorkflowData> for CountingRetryFailStep {
+        async fn execute(
+            &self,
+            _context: &mut WorkflowContext<TestWorkflowData>,
+        ) -> WorkflowResult<StepResult> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("retry_step"),
+                message: "transient".into(),
+            })
+        }
+
+        async fn on_failure(
+            &self,
+            _context: &WorkflowContext<TestWorkflowData>,
+            _error: &WorkflowError,
+        ) -> WorkflowResult<()> {
+            self.on_failure_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let store = CancelAfterTheStepsRead {
+        inner: InMemoryStore::new(),
+        reads: Arc::new(AtomicU32::new(0)),
+        cancel_on_read: 2,
+    };
+    let engine: WorkflowEngine<TestWorkflowData, CancelAfterTheStepsRead> =
+        WorkflowEngine::with_store(store.clone());
+    let attempts = Arc::new(AtomicU32::new(0));
+    let on_failure_calls = Arc::new(AtomicU32::new(0));
+    let workflow = WorkflowDefinition::new(
+        "cancel_before_retry_begin_attempt",
+        "Cancel Before Retry Begin Attempt",
+    )
+    .add_step(
+        StepDefinition::new(
+            "retry_step",
+            "Step cancelled between attempt 2 is_cancelled read and begin_attempt",
+            Arc::new(CountingRetryFailStep {
+                attempts: Arc::clone(&attempts),
+                on_failure_calls: Arc::clone(&on_failure_calls),
+            }),
+        )
+        .with_retry(RetryPolicy {
+            max_attempts: 3,
+            // Zero, so the backoff makes no cancel read and read 2 is the second attempt's check.
+            backoff: BackoffStrategy::Fixed(Duration::ZERO),
+        }),
+    );
+    let workflow_id = workflow.id.clone();
+    engine.register_workflow(workflow).unwrap();
+    let instance_id = engine
+        .start_workflow(workflow_id, TestWorkflowData::default())
+        .await
+        .unwrap();
+    let state = engine
+        .wait_for_terminal_state(
+            instance_id,
+            "cancel before retry begin_attempt",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.reads.load(Ordering::SeqCst) >= 3,
+        "retry attempt read cancellation before begin_attempt rejected it"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(state.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        state.step_states[&StepId::new("retry_step")].status,
+        StepStatus::Cancelled
+    );
+    assert_eq!(
+        on_failure_calls.load(Ordering::SeqCst),
+        1,
+        "on_failure must run when begin_attempt stops a retry after a failed attempt"
     );
 }

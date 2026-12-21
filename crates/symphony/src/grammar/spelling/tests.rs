@@ -106,11 +106,6 @@ fn xgrammar_spelling_is_the_structural_tag_byte_for_byte() {
     }
 }
 
-/// The outlines backend builds a regular expression from one JSON schema and nothing wider: a
-/// schema alone, in the plain JSON style and with no excluded words, is spelled as its text (the
-/// whitespace bound left to the backend); a schema the template's text leads or follows, a tag, a
-/// schema in an XML style or one with excluded words is refused by the backend's name. Over the
-/// registry, the answers an engine starts at the schema spell and every call grammar is refused.
 #[test]
 fn outlines_takes_a_json_schema_alone_and_refuses_the_rest() {
     let backend = GrammarBackend::Outlines;

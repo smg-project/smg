@@ -1,14 +1,8 @@
-//! At rest, round robin can use the admitted set's rotation key from the list's rows
-//! without a pass, even on the first pick. Narrow rules still run a pass.
-//! Either way the rotation must match a whole decision's.
-
 use super::*;
 use crate::engine::framework::HeldAhead;
 
-/// Arguments are the worker's index and the list size.
 type Takes = fn(usize, usize) -> bool;
 
-/// Overload the last admitted worker for part of the run to exercise both transitions.
 fn held_run(fresh: Fresh, size: usize, takes: Takes) -> Vec<usize> {
     let list = pool(size);
     let members = PublishedList::new(Arc::clone(&list));
@@ -33,7 +27,6 @@ fn held_run(fresh: Fresh, size: usize, takes: Takes) -> Vec<usize> {
         .collect()
 }
 
-/// The preset and whole decisions must still agree while overload forces a pass.
 #[test]
 fn a_held_requests_turn_at_rest_is_the_whole_decisions_at_every_size() {
     let rules: [(&str, Takes); 4] = [
@@ -85,8 +78,6 @@ fn a_held_request_over_a_list_at_rest_is_picked_by_no_pass() {
     }
 }
 
-/// After a published state changes, checking the list can cost a read of every worker.
-/// A narrow rule scans its own workers even if a wider rule just checked the list.
 #[test]
 fn a_rule_that_takes_few_workers_of_a_long_list_asks_the_list_nothing() {
     for size in [16, 64] {
@@ -122,7 +113,6 @@ fn a_rule_that_takes_few_workers_of_a_long_list_asks_the_list_nothing() {
     }
 }
 
-/// Keep the default [`Picker::pick_among`], which always takes the first worker.
 #[derive(Debug, Default)]
 struct HostTurns(RoundRobin);
 
@@ -166,8 +156,6 @@ impl Picker for HostTurns {
     }
 }
 
-/// Only the built-in rotation picks directly among held workers. A host picker like
-/// `HostTurns` must rotate them through its own `pick` in a whole decision.
 #[test]
 fn a_hosts_own_picker_that_takes_turns_still_turns_its_ruled_requests() {
     let mut stages = StageRegistry::builtin();
@@ -194,8 +182,6 @@ fn a_hosts_own_picker_that_takes_turns_still_turns_its_ruled_requests() {
     assert_eq!(six[..2], six[4..], "turn about: {six:?}");
 }
 
-/// A refusal at the pick overrides acceptance during the hold. The next decision
-/// uses the held set and skips the refused pick while another worker remains.
 #[test]
 fn a_held_pick_its_rule_refuses_is_decided_again_among_the_workers_held() {
     let engine = hosted(preset("round_robin"));

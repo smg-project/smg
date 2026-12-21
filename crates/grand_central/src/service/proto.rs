@@ -1,8 +1,3 @@
-//! The controller's protocol as Rust (package `smg.policy.v1`): the messages
-//! of the two contract files, the service ([`grand_central_server`]) and
-//! its client ([`grand_central_client`]), written by the build script
-//! from `contracts/` in one step.
-
 #![allow(
     clippy::all,
     clippy::absolute_paths,

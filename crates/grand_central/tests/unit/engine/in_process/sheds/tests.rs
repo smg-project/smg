@@ -1,6 +1,3 @@
-//! Local placement counts the shed it returns, including a refusal of stray encode items.
-//! A whole decision from `decide_at` counts its shed on handoff to the host.
-
 use std::{sync::Arc, thread, time::Instant};
 
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
@@ -28,12 +25,10 @@ fn told(sheds: &Sheds) -> Vec<(ShedReason, &'static str, u64)> {
     rows
 }
 
-/// A name with an address of its own, as a document's stage has one.
 fn named(name: String) -> &'static str {
     Box::leak(name.into_boxed_str())
 }
 
-/// Show nonzero counts by name in first-shed order (`other` last), then by reason within each name.
 #[test]
 fn a_shed_counts_under_its_reason_and_its_name() {
     let sheds = Sheds::new();
@@ -78,7 +73,6 @@ fn a_name_behind_the_sixty_fourth_counts_as_other() {
     assert_eq!(rows[NAMES], (ShedReason::Saturated, OTHER, 6));
 }
 
-/// A literal `other` shares the overflow row without using a name slot.
 #[test]
 fn a_stage_named_other_counts_in_the_last_row() {
     let sheds = Sheds::new();
@@ -138,7 +132,6 @@ fn a_shed_taken_back_counts_one_less() {
     );
 }
 
-/// An extra take-back leaves no debt against the next shed.
 #[test]
 fn a_take_back_at_zero_stays_at_zero() {
     let sheds = Sheds::new();
@@ -191,7 +184,6 @@ fn engine() -> &'static InProcess {
     )))
 }
 
-/// In these cases only sheds contribute to `render_admissions`.
 fn page(engine: &InProcess) -> String {
     let mut page = String::new();
     engine.render_admissions(&mut page);
@@ -211,7 +203,6 @@ pub(in crate::engine::in_process) fn rows(engine: &InProcess) -> Vec<String> {
     page.lines().filter(family).map(str::to_owned).collect()
 }
 
-/// An empty override delegates to `place`. Here a nonempty name leaves the locked binding in force.
 #[test]
 fn a_placing_call_counts_the_shed_it_answers_and_no_placement() {
     let engine = engine();
@@ -259,7 +250,6 @@ fn a_placing_call_counts_the_shed_it_answers_and_no_placement() {
     drop(placed);
 }
 
-/// On retry the host takes back the discarded shed at either entry. Other misses undo no shed.
 #[test]
 fn a_host_takes_back_a_shed_that_is_not_its_answer() {
     let engine = engine();

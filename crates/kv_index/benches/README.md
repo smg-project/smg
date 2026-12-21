@@ -3,9 +3,12 @@
 | File | What it is |
 | --- | --- |
 | `throughput_bench.rs` | Criterion micro-benchmarks of the indexers (see its module doc). |
-| `match_insert.rs` | Criterion benchmarks of single operations: a store that extends a shared chain, a store that diverges from it, a lookup over a chain many workers hold; and of each of those two stores followed by the removal of the same blocks. |
+| `match_insert.rs` | Criterion benchmarks of single operations: a store that extends a shared chain, a store that diverges from it, a lookup over a chain many workers hold, and the gateway's lookup (`find_matches`) on that chain and on a fleet of 128 workers that the churn generator fills; and of each of those two stores followed by the removal of the same blocks. |
 | `churn.rs` | The churn bench: workers with block-LRU caches over a shared chain pool, as engines behave, with decode tails and restarts; records the index's shape over time and checks exactness against the reference indexer at every sample. |
 | `mooncake_replay.rs` | Open-loop replay of an indexer corpus (an exported Mooncake-style trace schedule) against this crate's indexers: `cargo bench -p kv-index --bench mooncake_replay -- --help`. |
+| `reads.rs` | Reads a second from 1 to 64 threads, and the percent of linear at each thread count: the event index's `find_matches` and the fused hit of both trees (see its module doc). Run it on idle cores, one CPU of a core for every thread: `taskset -c <cpus> cargo bench -p kv-index --bench reads`. |
+| `read_tail.rs` | Per-lookup latency percentiles (p50, p99, p99.9, max) of `find_matches` on eight pinned readers alone and beside 1 and 8 pinned writers on one shard (`ShardedChainIndex::new(1, 1024)`, 88-block chain). Same-socket placement: index, writers and readers are pinned to distinct physical cores of one socket (refused under `--bench` when allowed CPUs cannot provide that). Reports empty two-clock `Instant::now()` calibration and keeps it inside every latency reading without subtracting it: `taskset -c <cpus> cargo bench -p kv-index --bench read_tail`. |
+| `applies.rs` | Applies a second from 1 to 64 threads on `ShardedChainIndex` (88-block store+remove cycles): shared chain on one shard, disjoint chains on one shard, one locally constructed and warmed shard per pinned core, and writers beside eight `find_matches` readers. Single-shard rows are built while pinned to the first physical core of the lowest-numbered allowed socket (socket 0 when socket 0 is in the affinity mask); `--bench` pins one thread per distinct physical core and refuses if fewer are available: `taskset -c <cpus> cargo bench -p kv-index --bench applies`. |
 
 Build the replay once and run the binary directly, one process per trial:
 
@@ -134,7 +137,21 @@ result record can be compared with it.
 
 `cargo bench -p kv-index --bench churn -- --help`: workers, chains, cache blocks, decode blocks
 per request, eviction order (tail-first or by hash), restart schedule, request count and sample
-interval. The series it prints per sample: lookup p50/p99, runs walked per lookup, runs and blocks
-live, mean run length, splits by cause, mergeable adjacent pairs, memory, and the exactness
-verdict. `--json <file>` writes the series and the run's figures as JSON; nothing is written
-without it.
+interval (`--sample-every-requests`, at least 1). The series it records per sample: lookup p50/p99,
+runs walked per lookup, runs and blocks live (`runs_allocated`, `runs_free`, `runs_live`), mean run
+length, splits by cause, mergeable adjacent pairs, index memory (`arena_bytes`, `arena_free_bytes`,
+`arena_chunk_bytes`, `header_bytes`, `slab_bytes`), process resident memory from
+`/proc/self/status` (`vm_rss_kib`, `vm_hwm_kib`, `vm_rss_mib`, `vm_hwm_mib`), and the exactness
+verdict. `--json <file>` streams the series and summary figures to disk as JSON without retaining
+rows in memory; nothing is written without it.
+
+`--no-reference` skips allocating and checking `ReferenceIndexer` so `VmRSS` and `VmHWM` reflect
+the index and generator alone, and prints `RESULT metric=vm_hwm_mib value=<...> unit=MiB` when
+`/proc/self/status` is readable. Because `--no-reference` skips `check_exact` (which shares
+`Churn`'s RNG), compare `--no-reference` runs against `--no-reference` baselines rather than
+checked runs. When `/proc/self/status` is unreadable or lacks `VmRSS`/`VmHWM`, the bench prints a
+notice, writes `-` in the table and `null` in JSON, omits `RESULT`, and exits 0 unless exactness
+fails. `vm_rss_slope_kib_per_mreq` is the incremental ordinary least squares slope of `VmRSS` over
+checkpoints in the second half of the run (`null` when fewer than two valid readings fall in the
+second half); treat it as a coarse leak alarm rather than a tight gate because glibc `VmRSS` moves
+in allocator steps.

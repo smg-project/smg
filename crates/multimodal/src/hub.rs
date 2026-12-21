@@ -1,8 +1,3 @@
-//! HuggingFace Hub integration: downloads a model's `config.json` and processor configs.
-//!
-//! For a HuggingFace model ID (e.g. `Qwen/Qwen3-VL-8B-Instruct`) rather than a local
-//! directory, the files go to the local HF cache and the resolved path is returned.
-
 #[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 #[cfg(unix)]
@@ -22,15 +17,11 @@ use hf_hub::{
 
 const HF_TOKEN_ENV: &str = "HF_TOKEN";
 
-/// Bound on one Hub object fetch of this crate (metadata request and download). The Hub client
-/// has no timeout of its own. Sized like a cold fetch (the order of the gateway's start-up and
-/// health bounds), not a few seconds: a failure is not cached, so a bound under a slow Hub's
-/// cold fetch would refuse every request for that model while the Hub stays slow.
-/// An elapsed bound drops the fetch, and with it the request in flight and its connection.
+/// The Hub client has no timeout of its own; a failure is not cached, so a bound under a slow Hub's
+/// cold fetch would refuse every request for that model.
 const HUB_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Ceiling on the size a Hub file's metadata announces: above it the fetch fails, nothing
-/// downloaded or cached. Each file is JSON, far below it.
+/// Above this announced size the fetch fails, nothing downloaded or cached.
 const MAX_HUB_FILE_BYTES: usize = 64 << 20;
 
 /// Resolve a model source to a local directory containing `config.json`.
@@ -109,9 +100,6 @@ async fn resolve_within(source: &str, bound: Duration) -> anyhow::Result<PathBuf
         .ok_or_else(|| anyhow::anyhow!("Invalid HF cache path for model '{source}'"))
 }
 
-/// Whether `source` names a path rather than a repository id:
-/// absolute or explicitly relative, more than one separator (a repository id
-/// is `owner/name`), or present on disk.
 fn is_local_source(source: &str) -> bool {
     let path = Path::new(source);
     path.is_absolute()
@@ -122,8 +110,6 @@ fn is_local_source(source: &str) -> bool {
         || path.exists()
 }
 
-/// A checkpoint's repository on the Hub and in the local Hub cache, as this
-/// crate's resolution reads it.
 struct HubRepo {
     api: Api,
     repo: ApiRepo,
@@ -221,9 +207,8 @@ fn write_whole(path: &Path, content: &[u8]) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("a blob path has no directory"))?;
     fs::create_dir_all(dir)?;
-    // The mode a created file gets (0o666 under the umask), as the client's
-    // own blobs have, not a temporary file's owner-only one: the cache is
-    // read by every user of it.
+    // The mode a created file gets (0o666 under the umask), as the client's own blobs have: the
+    // cache is read by every user of it.
     #[cfg(unix)]
     let mut file = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o666))
@@ -235,10 +220,6 @@ fn write_whole(path: &Path, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Links `pointer`, a file of a snapshot directory, to `blob` by a relative
-/// path, as the Hub cache keeps its snapshots; a pointer already there (the
-/// file linked by an earlier fetch of this snapshot, or by another process
-/// now) stays.
 fn link_pointer(pointer: &Path, blob: &Path) -> io::Result<()> {
     let dir = pointer
         .parent()
@@ -257,8 +238,6 @@ fn link_pointer(pointer: &Path, blob: &Path) -> io::Result<()> {
     }
 }
 
-/// `target` relative to the directory `from`: a step up for each component
-/// of `from` below their common ancestor, then the rest of `target`.
 #[cfg(unix)]
 fn relative_path(target: &Path, from: &Path) -> PathBuf {
     let mut target = target.components().peekable();
@@ -272,26 +251,16 @@ fn relative_path(target: &Path, from: &Path) -> PathBuf {
     relative
 }
 
-/// A file of a checkpoint the Hub failed to serve: no answer, a 5xx, a 429, a transport failure,
-/// a size announced above `MAX_HUB_FILE_BYTES` or a body of another length than announced. Never
-/// its 404 (the checkpoint does not ship the file) nor a 401/403 (see `is_refused`). The message
-/// names the model, the file and the cause (the Hub's answer or the transport failure, URL
-/// included) for the log; a client is told only that the model's configuration could not be
-/// fetched. Nothing is kept, so the next resolution asks again: a passing fault may clear, while
-/// a file announced above the ceiling is refused the same way.
+/// The message names the model, the file and the cause (URL included) for the log; a client is told
+/// only that the model's configuration could not be fetched.
 #[derive(Debug)]
 pub struct HubFetchError {
-    /// The checkpoint, as the source named it.
     pub model: String,
-    /// The file the Hub did not serve.
     pub file: &'static str,
-    /// The failure with its causes, each written once.
     pub cause: String,
 }
 
 impl HubFetchError {
-    /// The Hub answered the fetch of `file` with `error`, which is not its 404
-    /// nor a 401/403.
     fn failed(model: &str, file: &'static str, error: &ApiError) -> Self {
         Self {
             model: model.to_string(),
@@ -300,7 +269,6 @@ impl HubFetchError {
         }
     }
 
-    /// The fetch of `file` outlived `bound`.
     fn elapsed(model: &str, file: &'static str, bound: Duration) -> Self {
         Self {
             model: model.to_string(),
@@ -327,10 +295,8 @@ impl fmt::Display for HubFetchError {
 
 impl std::error::Error for HubFetchError {}
 
-/// A source that names a path, not a repository id, and has no `config.json`
-/// on this host: a directory here without the file, or a path this host does
-/// not have. The message names the path for the log; a client is told only
-/// that the model's local source has no `config.json`.
+/// Error for a source that names a local path, not a repository id, where this host finds no
+/// `config.json`.
 #[derive(Debug)]
 pub struct LocalSourceWithoutConfig {
     source: String,
@@ -366,10 +332,6 @@ impl fmt::Display for LocalSourceWithoutConfig {
 
 impl std::error::Error for LocalSourceWithoutConfig {}
 
-/// `true` when the Hub answered that the file is not in the repository (HTTP
-/// 404): the expected answer of a checkpoint without that processor config.
-/// A 401/403 is [`is_refused`]'s; every other failure (no answer, a 5xx, a
-/// proxy error) is a fetch that should have succeeded.
 fn is_absent(error: &ApiError) -> bool {
     matches!(
         error,
@@ -378,10 +340,8 @@ fn is_absent(error: &ApiError) -> bool {
     )
 }
 
-/// `true` when the Hub refused the request (HTTP 401 or 403). Without access the Hub answers every
-/// file of a repository that does not exist or is gated with one of these, whether or not the file
-/// exists: a checkpoint the caller cannot read, not a Hub failure, and no retry mends it. (The
-/// client keeps the status but not the header that tells a missing repository from a bad token.)
+/// Without access the Hub answers 401/403 for every file of a missing or gated repository, whether
+/// or not the file exists: the caller's error, not a Hub failure.
 fn is_refused(error: &ApiError) -> bool {
     matches!(
         error,
@@ -392,17 +352,12 @@ fn is_refused(error: &ApiError) -> bool {
     )
 }
 
-/// The plain error of a file this caller cannot read (the Hub's 404 on
-/// `config.json`, a 401/403 on any file): the request's error, with the
-/// Hub's answer in its chain.
 fn unreadable(model: &str, file: &str, error: ApiError) -> anyhow::Error {
     anyhow::Error::new(error).context(format!("Failed to download {file} for model '{model}'"))
 }
 
-/// The error's own message followed by the causes below it that the message does not already end
-/// with: each `ApiError` variant embeds its source's message (`request error: {0}`), as
-/// `io::Error` does, so a plain walk of the chain would write those twice; the deeper causes (the
-/// connect error, the OS error) are what the description is for.
+/// Each `ApiError` variant embeds its source's message, as `io::Error` does, so a plain walk of the
+/// chain would write those twice.
 fn describe(error: &ApiError) -> String {
     let mut message = error.to_string();
     let mut cause = std::error::Error::source(error);
@@ -440,8 +395,7 @@ mod tests {
         describe, is_absent, is_refused, resolve_within, HubFetchError, MAX_HUB_FILE_BYTES,
     };
 
-    /// The error `repo.get` returns when the Hub answers `status` to the
-    /// file's request (hf-hub runs `error_for_status` on the answer).
+    /// hf-hub runs `error_for_status` on the answer.
     fn hub_answer(status: u16) -> ApiError {
         let answer = http::Response::builder()
             .status(status)
@@ -458,9 +412,6 @@ mod tests {
         assert!(is_absent(&hub_answer(404)));
     }
 
-    /// The refusal that picks the plain error over the retryable typed one on
-    /// every file: the 401 of a repository that does not exist or is gated,
-    /// the 403 of a gate without access; nothing else.
     #[test]
     fn a_401_or_403_is_a_refusal_and_nothing_else_is() {
         for status in [401, 403] {
@@ -489,8 +440,6 @@ mod tests {
         )))));
     }
 
-    /// The typed failure is found through the contexts a caller wraps it in,
-    /// and its message names the file, the model and the cause.
     #[test]
     fn a_file_the_hub_failed_to_serve_is_found_through_the_chain() {
         let failed = anyhow::Error::from(HubFetchError {
@@ -508,8 +457,6 @@ mod tests {
         assert!(!HubFetchError::is(&anyhow::anyhow!("decode failed")));
     }
 
-    /// An error whose message is its own and whose cause is the next one
-    /// down: the shape of a connect failure's chain, without a network.
     #[derive(Debug)]
     struct Layered(&'static str, Option<Box<Layered>>);
 
@@ -527,8 +474,6 @@ mod tests {
         }
     }
 
-    /// Each message of the chain is written once: a cause already at the end of the message is not
-    /// repeated, every deeper cause is (hf-hub, `io::Error` and connect errors embed theirs).
     #[test]
     fn the_description_writes_each_cause_once() {
         let status = describe(&hub_answer(503));
@@ -559,9 +504,6 @@ mod tests {
         );
     }
 
-    /// The relative link a snapshot's file gets to its blob: up out of the
-    /// snapshot directory (and the file's own directories) to the
-    /// repository's, then into its blobs.
     #[cfg(unix)]
     #[test]
     fn a_pointer_links_to_its_blob_relative_to_its_snapshot() {
@@ -576,36 +518,21 @@ mod tests {
         );
     }
 
-    /// The commit and etag the stub Hub names, and the length it announces
-    /// for the file (never sent whole) where a case names no other.
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const ETAG: &str = "etag-of-the-withheld-file";
     const ANNOUNCED_LEN: usize = 42;
 
-    /// What the stub Hub makes of the file's own request.
     #[derive(Clone, Copy)]
     enum Body {
-        /// The status line and the announced length, then nothing: the
-        /// connection stays open until the client closes it.
         Withheld,
-        /// A close-delimited answer (no length) cut after a quarter of the announced bytes, then
-        /// closed: the client reads it as a complete body.
+        /// A close-delimited answer cut short, then closed: the client reads it as a complete body.
         Cut,
-        /// A close-delimited answer twice the announced bytes long, then
-        /// nothing: the connection stays open until the client closes it.
         Long,
     }
 
-    /// A Hub on loopback that answers a file's metadata request (`Range:
-    /// bytes=0-0`) with the commit, etag and content range the client reads
-    /// (the file `announced` long), and the file's own request as `body`
-    /// says; it records the file's request arriving and, for a withheld body,
-    /// the client closing the connection.
     struct StubHub {
         endpoint: String,
-        /// The file's request arrived.
         requested: Arc<AtomicBool>,
-        /// The client closed the connection a withheld body was on.
         closed: Arc<AtomicBool>,
     }
 
@@ -630,7 +557,6 @@ mod tests {
         }
     }
 
-    /// One connection's answer: the metadata, or the file's `body`.
     fn answer(
         mut stream: TcpStream,
         body: Body,
@@ -670,7 +596,6 @@ mod tests {
         }
     }
 
-    /// A request's head off `stream`, up to and including the blank line.
     fn request_head(stream: &mut TcpStream) -> String {
         let mut head = Vec::new();
         let mut buf = [0u8; 1024];
@@ -683,9 +608,7 @@ mod tests {
         String::from_utf8_lossy(&head).into_owned()
     }
 
-    /// `HF_HOME` and `HF_ENDPOINT` pointed at a test's cache and Hub while
-    /// this lives, then put back. The variables are process-wide: the tests
-    /// that set them take turns.
+    /// The variables are process-wide: the tests that set them take turns.
     struct HubEnv {
         previous: Vec<(&'static str, Option<OsString>)>,
         _turn: MutexGuard<'static, ()>,
@@ -722,9 +645,8 @@ mod tests {
         }
     }
 
-    /// Whether `condition` holds within `wait`, the runtime running meanwhile
-    /// (the client closes a dropped request's connection from a task of its
-    /// own, which needs the runtime).
+    /// The client closes a dropped request's connection from a task of its own, which needs the
+    /// runtime.
     async fn holds_within(wait: Duration, mut condition: impl FnMut() -> bool) -> bool {
         let until = Instant::now() + wait;
         loop {
@@ -738,8 +660,6 @@ mod tests {
         }
     }
 
-    /// A Hub that answers the metadata request and withholds the body holds the fetch for its bound
-    /// only: the request drops with it, the Hub sees the close, no task remains, nothing is cached.
     #[tokio::test]
     async fn a_fetch_whose_body_the_hub_withholds_ends_at_its_bound_with_nothing_behind() {
         let hub = StubHub::start(Body::Withheld, ANNOUNCED_LEN);
@@ -785,8 +705,6 @@ mod tests {
         );
     }
 
-    /// A close-delimited answer cut short of the announced size is a failed fetch naming the sizes;
-    /// nothing is written, so the next resolution asks again instead of serving the cut file.
     #[tokio::test]
     async fn a_body_cut_short_of_the_announced_size_is_not_cached() {
         let hub = StubHub::start(Body::Cut, ANNOUNCED_LEN);
@@ -810,8 +728,6 @@ mod tests {
         );
     }
 
-    /// A body that runs past the announced size, its connection held open, fails once it passes
-    /// that size, with an error naming it, not at the bound; nothing is cached.
     #[tokio::test]
     async fn a_body_longer_than_announced_fails_past_the_announced_size() {
         let hub = StubHub::start(Body::Long, ANNOUNCED_LEN);
@@ -835,8 +751,6 @@ mod tests {
         );
     }
 
-    /// A file announced above the ceiling is a failed fetch before its own request: the Hub never
-    /// sees the file's request, and nothing is cached.
     #[tokio::test]
     async fn a_file_announced_above_the_ceiling_is_refused_before_its_request() {
         let announced = MAX_HUB_FILE_BYTES + 1;
@@ -865,8 +779,6 @@ mod tests {
         );
     }
 
-    /// A tokenizer source may be a file: the model's `config.json` is the one
-    /// beside it. A file with none beside it is a local source without one.
     #[tokio::test]
     async fn a_source_that_is_a_file_resolves_to_its_directory() {
         let model = tempfile::tempdir().expect("a model directory");

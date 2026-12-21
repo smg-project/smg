@@ -26,9 +26,6 @@ mod ring_depths;
 mod routing_key_override;
 mod short_rings;
 
-/// The settings of a gateway that sets none, as its configuration
-/// defaults them, with no overload threshold: the document they mean is the
-/// `random` preset, with no load limit. The overload cases state theirs.
 fn defaults() -> RoutingSettings {
     RoutingSettings {
         worker_overload_waiting_requests: None,
@@ -37,13 +34,8 @@ fn defaults() -> RoutingSettings {
     }
 }
 
-/// The stock catalog's word, as a case hands it to the settings' writer:
-/// a host that lends no ring.
 const LENDS_NO_RING: bool = false;
 
-/// The cache-aware policy with these five settings, and every other at
-/// the value a gateway's configuration file gets where it leaves the
-/// setting out.
 fn cache_aware(
     cache_threshold: f32,
     balance_abs_threshold: usize,
@@ -72,12 +64,8 @@ fn cache_aware(
     }
 }
 
-/// The check a gateway passes a document through before it runs it, with
-/// the header a gateway keeps to itself denied to the view.
-/// The document as a host checks it. A build without the engine in process
-/// refuses every admission as not in it, and the load limits the overload
-/// settings write are an admission's: there the document is refused for that
-/// alone, and is checked again with no admission.
+/// Without the `in-process` feature every admission is refused as not in the build, so a document
+/// with admissions is then checked again with the admissions removed.
 fn validated(document: &PolicySpec) -> Result<AppliedSpec, SpecError> {
     let checked = AppliedSpec::validate_with(document, &["x-smg-tenant-id"]);
     if cfg!(feature = "in-process") || document.admissions.is_empty() {
@@ -102,8 +90,6 @@ fn config(policy: PolicySettings) -> RoutingSettings {
     }
 }
 
-/// The policy of a preset's name with every setting at its flag's
-/// default.
 fn at_flag_defaults(name: &str) -> PolicySettings {
     match name {
         "random" => PolicySettings::Random,
@@ -155,7 +141,6 @@ fn without_thresholds(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// A document with places of its JSON form written over.
 fn edited(document: PolicySpec, edit: impl FnOnce(&mut Value)) -> PolicySpec {
     let mut form = serde_json::to_value(document).expect("a document serializes");
     edit(&mut form);
@@ -222,8 +207,6 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
     assert_eq!(pinned, edited(preset("manual"), for_ever));
     assert!(pinned.validate().is_ok(), "the controller takes the rule");
 
-    // The sweep at zero beside an idle time: the gateway starts no
-    // sweep, so the key stays pinned for ever too.
     let unswept = config(PolicySettings::Manual {
         eviction_interval_secs: 0,
         max_idle_secs: 3600,
@@ -233,9 +216,6 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
     .expect("a document");
     assert_eq!(unswept, edited(preset("manual"), for_ever));
 
-    // A pair of manual sides: the pair of presets names no rule, and the
-    // manual preset's own is the one written. The single binding behind
-    // the pair is the regular document's, under the same rule.
     let mut pair = PolicySpec::pair_presets("manual", "manual").expect("a pair of presets");
     pair.bindings[0].sessions = Some("manual".into());
     let both = RoutingSettings {
@@ -250,11 +230,6 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
         Ok(with_single(pair, edited(preset("manual"), rule)))
     );
 
-    // One manual side of a pair: the same rule, with that side named. It
-    // covers the named side alone, and the other side is placed by its
-    // own policy, as the gateway's own routing places each side by its
-    // own. The view lists the rule's header whichever side is manual,
-    // and the gateway's check takes the document.
     let other = || Some(PolicySettings::RoundRobin);
     for (prefill, decode, presets, side) in [
         (None, other(), ("manual", "round_robin"), "prefill"),
@@ -282,10 +257,6 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
     }
 }
 
-/// The policies under which the sticky override lands as a session
-/// rule: each places a single request by nothing its key hands it. The
-/// gateway's answers with the override are recorded under the first
-/// two.
 const PLACED: [&str; 7] = [
     "random",
     "power_of_two",
@@ -296,8 +267,6 @@ const PLACED: [&str; 7] = [
     "cache_aware",
 ];
 
-/// The policy of a preset's name at its flags' defaults, under the
-/// sticky override.
 fn sticky(policy: &str) -> RoutingSettings {
     let mut sticky = config(at_flag_defaults(policy));
     sticky.routing_key_override.enabled = true;
@@ -315,7 +284,6 @@ fn the_sides_of_a_spec_share_one_list_of_key_sources() {
         ..config(PolicySettings::RoundRobin)
     };
 
-    // A keyed side supplies the view's sources, whichever side it is.
     for (prefill, decode) in [
         ("consistent_hashing", "least_load"),
         ("least_load", "consistent_hashing"),
@@ -331,9 +299,6 @@ fn the_sides_of_a_spec_share_one_list_of_key_sources() {
         );
     }
 
-    // Two sides that read two lists are refused by their policies: with
-    // no header configured the prefix ring reads none, and the hash ring
-    // still reads the routing key header.
     let mut bare = pair("prefix_hash", "consistent_hashing");
     bare.routing_key_override.headers = Vec::new();
     let clash = unsupported(
@@ -343,8 +308,6 @@ fn the_sides_of_a_spec_share_one_list_of_key_sources() {
     );
     assert_eq!(bare.policy_document().expect_err("two lists"), clash);
 
-    // The same two lists on separate bindings cost the plan its single
-    // binding. The pair's own plan stands, with no configured header.
     let mut apart = pair("prefix_hash", "least_load");
     apart.policy = PolicySettings::ConsistentHashing;
     apart.routing_key_override.headers.clear();
@@ -358,11 +321,6 @@ fn the_sides_of_a_spec_share_one_list_of_key_sources() {
         }])
     );
 
-    // A manual side beside the hash ring: the two read one list of a
-    // session's sources, and the view names the ring's whole list in
-    // its block, its client sources and its target source behind them.
-    // The manual policy's rule names its side and no header, and the view
-    // lists the session's header alone.
     let ring = preset("consistent_hashing").view.routing_key;
     assert!(ring.is_some(), "the hash ring's block");
     for (prefill, decode, side) in [
@@ -373,13 +331,10 @@ fn the_sides_of_a_spec_share_one_list_of_key_sources() {
         let document = document.expect("a document of the two sides");
         let rule = document.rule(0).expect("the manual policy's rule");
         assert_eq!(rule.sides, Some(vec![side.to_string()]), "{side}");
-        assert!(rule.sticky_header.is_empty() && rule.headers.is_empty());
         assert_eq!(document.view.routing_key, ring, "{side}");
         assert_eq!(document.view.headers, ["x-smg-routing-key"], "{side}");
         assert_eq!(validated(&document).err(), None, "{side}");
 
-        // The sticky override places neither of the two: each keeps the
-        // key's handling to itself. The rule stands with its side named.
         let mut overridden = pair(prefill, decode);
         overridden.routing_key_override.enabled = true;
         let document = overridden.policy_document();
@@ -390,18 +345,13 @@ fn the_sides_of_a_spec_share_one_list_of_key_sources() {
         assert_eq!(validated(&document).err(), None, "{side}");
     }
 
-    // Beside the prefix ring the two read the one configured header, and
-    // the rule names it. With none configured the prefix ring reads none
-    // and the manual policy still reads the routing key header: the two
-    // lists differ, and the settings are refused by the two policies.
     let mut keyed = pair("manual", "prefix_hash");
     keyed.routing_key_override.headers = vec!["x-smg-routing-key".to_string()];
     let document = keyed.policy_document().expect("a document of the two");
     let rule = document.rule(0);
     let rule = rule.expect("the manual policy's rule");
     assert_eq!(rule.sides, Some(vec!["prefill".to_string()]));
-    assert_eq!(rule.sticky_header, "x-smg-routing-key");
-    assert_eq!(document.view.routing_key, None);
+    assert_eq!(document.view.routing_key, preset("manual").view.routing_key);
     assert_eq!(validated(&document).err(), None);
     let mut bare = pair("manual", "prefix_hash");
     bare.routing_key_override.headers = Vec::new();
@@ -444,8 +394,6 @@ fn a_setting_no_document_says_is_refused_by_its_name() {
     }
 }
 
-/// What a host asks ahead of the document: a provider mode of a gateway
-/// of one router is named, and no other configuration is.
 #[test]
 fn a_provider_mode_of_one_router_is_named_alone() {
     let named = |mode: ModeSettings, enable_igw: bool| {
@@ -458,8 +406,6 @@ fn a_provider_mode_of_one_router_is_named_alone() {
     };
     let provider = || ModeSettings::Provider("a_provider");
     assert_eq!(named(provider(), false), Some("a_provider"));
-    // Under the multi-router setting the document plans the gateway's
-    // self-hosted workers.
     assert_eq!(named(provider(), true), None);
     for many in [false, true] {
         let pair = ModeSettings::PrefillDecode {
@@ -479,8 +425,6 @@ fn a_provider_mode_of_one_router_is_named_alone() {
 
 #[test]
 fn the_pin_to_an_engine_of_a_grouped_worker_moves_no_document() {
-    // The dispatch pins a sticky key behind the decision, on the worker
-    // the decision names: the document is the same with the pin on.
     let pinned = RoutingSettings {
         grouped_dp_sticky: Some("hash"),
         ..config(PolicySettings::RoundRobin)
@@ -490,8 +434,6 @@ fn the_pin_to_an_engine_of_a_grouped_worker_moves_no_document() {
         pinned.policy_document_in_force(&defaults()),
         Ok(preset("round_robin"))
     );
-    // The pin reads the gateway's own key, and a supplied document names
-    // its own key sources: beside one the pin is refused by its name.
     let given = RoutingSettings {
         grouped_dp_sticky: Some("hash"),
         policy_spec: Some(preset("least_load")),
@@ -506,7 +448,6 @@ fn the_pin_to_an_engine_of_a_grouped_worker_moves_no_document() {
     ));
 }
 
-/// `config` as a gateway of many routers runs it.
 fn many_routers(config: RoutingSettings) -> RoutingSettings {
     RoutingSettings {
         enable_igw: true,
@@ -521,11 +462,6 @@ fn pair_mode(prefill: Option<PolicySettings>, decode: Option<PolicySettings>) ->
     }
 }
 
-/// `both`, a document of pairs and single requests, with the encode
-/// side a gateway of many routers plans ahead of them: the side's
-/// default profile, and the pair's binding under the plan of three
-/// sides, over the encode phase too. Nothing else of the document
-/// differs: the pair's two profiles are the pair plan's.
 fn with_encode_side(mut both: PolicySpec) -> PolicySpec {
     let ring = preset("consistent_hashing")
         .profiles
@@ -541,9 +477,6 @@ fn with_encode_side(mut both: PolicySpec) -> PolicySpec {
     both
 }
 
-/// The document `settings` said before a gateway of many routers
-/// planned three sides: the plan of two families where it stands, and
-/// the mode's own behind it.
 fn before_three_sides(settings: &RoutingSettings) -> Result<PolicySpec, RoutingSettingsError> {
     refuse_unsupported(settings)?;
     if let Some(both) = both_families(settings)? {
@@ -560,15 +493,10 @@ fn before_three_sides(settings: &RoutingSettings) -> Result<PolicySpec, RoutingS
     written(settings, presets(settings)?, LENDS_NO_RING)
 }
 
-/// The pair's own document alone, as `presets` plans it: what a pair
-/// mode says where its main policy's single binding has no document.
 fn pair_alone(config: &RoutingSettings) -> Result<PolicySpec, RoutingSettingsError> {
     presets(config).and_then(|planned| written(config, planned, LENDS_NO_RING))
 }
 
-/// A document of two families: `pairs`, a pair's own document, bound over
-/// the two phases of a pair, and behind it the binding and the profile
-/// of `single`, the main policy's regular document.
 fn with_single(mut pairs: PolicySpec, single: PolicySpec) -> PolicySpec {
     pairs.profiles.extend(single.profiles);
     pairs.sessions.extend(single.sessions);
@@ -576,11 +504,6 @@ fn with_single(mut pairs: PolicySpec, single: PolicySpec) -> PolicySpec {
     without_thresholds(pairs)
 }
 
-/// A gateway of one router and the encode mode plan no third side of
-/// this kind: each says, to the byte, the document it said before a
-/// gateway of many routers planned three sides. One router mounts the
-/// three-sided router under the encode mode alone, and the encode
-/// mode's plan holds its three sides already.
 #[test]
 fn one_router_and_the_encode_mode_say_the_document_they_said() {
     let named = |name: &str| Some(at_flag_defaults(name));
@@ -632,28 +555,12 @@ fn one_router_and_the_encode_mode_say_the_document_they_said() {
         }
     }
     assert_eq!(said, 210, "documents were said");
-    // The encode mode under the manual policy says twelve of them: six
-    // with the policy on its prefill and its decode side, six with it on
-    // the prefill side alone, each of one router and of many, over each
-    // connection mode.
+    // The encode mode under the manual policy says twelve documents.
     assert_eq!(manual_pairs, 12);
 }
 
-/// The plan of three sides falls back to the plan that stood before it,
-/// setting by setting. Such a gateway says the document it said, and an
-/// encode request meets no binding with an encode side. One kind of
-/// setting that falls back so is held here: a main policy the
-/// controller's check refuses leaves the plan as it leaves the encode
-/// mode's. It does under one manual side of the pair too: the plan of
-/// two families then names that side in the manual policy's rule, as
-/// the plan of three sides would. Two more have cases of their own: a
-/// value the document holds once for every side, as a block size, where
-/// the main policy names another than the pair's sides, and a main
-/// policy that reads a setting no document says.
 #[test]
 fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
-    // A ring of more blocks than a request carries: 4,097 of the default
-    // size. The settings name no size for it, and the check refuses it.
     let mut ring = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
         prefix_token_count, ..
@@ -675,8 +582,6 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
         ),
         ..config(ring)
     });
-    // What the plan of three sides says alone: a document the check
-    // refuses.
     let three = |settings: &RoutingSettings| {
         let plan = three_sided(&settings.mode, &settings.policy, settings.enable_igw);
         let plan = plan.expect("the plan's presets");
@@ -702,10 +607,6 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
             .and_then(|document| document.bindings.first().map(|binding| binding.plan));
         assert_ne!(leads, Some(Some(PlanName::Epd)), "{setting}");
     }
-    // The main ring keeps its two families, which the controller's check
-    // refuses where it is applied. Behind one manual side of the pair the
-    // two families stand too, and the pair's binding names that side in
-    // the manual policy's rule.
     let pairs = unchecked
         .policy_document()
         .expect("the plan of two families");
@@ -719,42 +620,12 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
     let rule = named.rule(0);
     let rule = rule.expect("the manual policy's rule");
     assert_eq!(rule.sides, Some(vec!["prefill".to_string()]));
-    // A label is written into the plan that stands: the pair's binding
-    // stays ahead of the label's, and no refusal of three sides is its.
     let labelled = with_labels(&unchecked, &[("m", "random")]).expect("a labelled one");
     assert_eq!(labelled.bindings.len(), 3);
     assert_eq!(labelled.bindings[0], pairs.bindings[0]);
     assert_eq!(labelled.bindings[2], pairs.bindings[1]);
 }
 
-/// The manual policy on both sides of a pair runs under a plan of three
-/// sides. Its rule is the binding's one, and places the pair's two
-/// sides: the encode side places an item by its own policy. So a gateway
-/// of many routers in a pair mode plans its three sides under that policy
-/// as under any other. It does so where both sides name it, and where
-/// neither names a policy and the main one is manual. The encode mode
-/// says a document, of one router as of many.
-///
-/// Under the sticky override the pair keeps that plan and its own rule:
-/// the override places no manual side. The main policy's single binding
-/// behind it takes the override's rule where the override places that
-/// policy. The override's header list holds the routing key header, or
-/// the settings are refused by that setting's name.
-///
-/// One manual side of the two is planned as well: the rule names that
-/// side and covers it alone. Beside a side the sticky override places it
-/// is refused by the override's name, since a binding holds one rule.
-/// A manual encode side is refused by its setting's name ahead of the
-/// document's check, whatever the pair's two sides run. A regular
-/// configuration under the manual policy names no side, so in a gateway
-/// of many routers it plans the same three sides, each side of the pair
-/// under the main policy, and so does a provider's.
-///
-/// The gateway's own check starts the encode mode under any policy on
-/// its prefill and its decode side: `validate_mode`
-/// (`model_gateway/src/config/validation.rs`). It holds the encode side
-/// to three policies, the manual one not among them:
-/// `validate_encode_policy`, in the same file.
 #[test]
 fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     let manual = || Some(at_flag_defaults("manual"));
@@ -767,14 +638,9 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
             decode_policy: decode,
         }
     };
-    // The stock controller checks a document in a catalog whose leases
-    // are on file. It takes each plan of three sides below: the manual
-    // policy's rule tells its stages.
     let served = StageRegistry::builtin();
     let on_file = |document: &PolicySpec| document.validate_in(&served, &[]).err();
 
-    // A pair mode of many routers: the document it said under two
-    // families, with the encode side ahead of the pair's two.
     let pairs = many_routers(RoutingSettings {
         mode: pair_mode(manual(), manual()),
         ..config(PolicySettings::RoundRobin)
@@ -786,15 +652,11 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     assert_eq!(three.rule(0), rule.as_ref());
     assert_eq!(validated(&three).err(), None);
     assert_eq!(on_file(&three), None);
-    // A label is written into that plan, between its two bindings.
     let labelled = with_labels(&pairs, &[("m", "random")]).expect("a labelled one");
     assert_eq!(labelled.bindings.len(), 3);
     assert_eq!(labelled.bindings[0], three.bindings[0]);
     assert_eq!(labelled.bindings[2], three.bindings[1]);
 
-    // The same plan under a manual main policy whose pair mode names no
-    // side. Each side takes the main policy, and the main policy's single
-    // binding behind the plan runs under the rule too.
     let unnamed = many_routers(RoutingSettings {
         mode: pair_mode(None, None),
         ..config(at_flag_defaults("manual"))
@@ -809,20 +671,10 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     assert_eq!(validated(&three).err(), None);
     assert_eq!(on_file(&three), None);
 
-    // Under the sticky override both keep the plan and their own rule:
-    // the override places no manual side. The rule names no header of
-    // its own there: its key is read from the view's sources. Behind
-    // the named pair the main policy's single binding takes the
-    // override's rule, and behind the unnamed one it keeps the manual
-    // rule. The override's header list holds the routing key header, or
-    // that setting is named.
     let placed = sticky("round_robin").policy_document();
     let placed = placed.expect("the main policy's document under the override");
     let overrides = placed.rule(0).cloned();
-    let keyed = rule.clone().map(|mut rule| {
-        rule.sticky_header.clear();
-        rule
-    });
+    let keyed = rule.clone();
     assert!(overrides.is_some() && overrides != keyed);
     for (settings, single) in [(&pairs, &overrides), (&unnamed, &keyed)] {
         let mut overridden = settings.clone();
@@ -844,8 +696,6 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
         );
     }
 
-    // The encode mode of one router: the mode's three presets, with the
-    // manual preset's rule on their one binding.
     let one_router = RoutingSettings {
         mode: encode_mode(None, manual()),
         ..config(PolicySettings::RoundRobin)
@@ -859,7 +709,6 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     assert_eq!(one_router.policy_document().as_ref(), Ok(&own));
     assert_eq!(validated(&own).err(), None);
     assert_eq!(on_file(&own), None);
-    // Of many routers the main policy's single binding stands behind it.
     let many = many_routers(one_router.clone())
         .policy_document()
         .expect("the document of both families");
@@ -870,11 +719,6 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     assert_eq!(validated(&many).err(), None);
     assert_eq!(on_file(&many), None);
 
-    // One manual side of the two, in each mode that plans three sides:
-    // the encode mode's prefill side, then the prefill side alone and the
-    // decode side alone of a pair mode of many routers. Each says its
-    // plan of three sides, and the manual policy's rule names that side
-    // and covers it alone. Both checks take the document.
     let one_side = [
         (
             RoutingSettings {
@@ -911,9 +755,6 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
         assert_eq!(validated(&document).err(), None, "{:?}", settings.mode);
         assert_eq!(on_file(&document), None, "{:?}", settings.mode);
 
-        // Under the sticky override the other side is the override's to
-        // place, and a binding holds one rule: the settings are refused
-        // by the override's name.
         let mut overridden = settings.clone();
         overridden.routing_key_override.enabled = true;
         assert_eq!(
@@ -928,8 +769,9 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
         );
     }
 
-    // A manual encode side, beside two manual sides, beside one and
-    // beside none: its own setting is named whatever the pair's sides run.
+    // The gateway's check (`validate_mode`, `validate_encode_policy`) accepts any prefill and
+    // decode policy but holds the encode side to three policies, and the manual one is not among
+    // them.
     let other = || Some(PolicySettings::RoundRobin);
     for (prefill, decode) in [
         (manual(), manual()),
@@ -959,12 +801,6 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
         }
     }
 
-    // A regular configuration under the manual policy names no side, so
-    // each side of a pair takes the main policy. In a gateway of many
-    // routers it says the document of the pair mode that names no side:
-    // the plan of three sides, and its single requests behind it. A
-    // gateway's own routing places such a pair the same way: a side with
-    // no policy of its own is placed by the main one.
     let pairs_unnamed = unnamed.policy_document();
     let regular = many_routers(config(at_flag_defaults("manual")));
     let said = regular.policy_document();
@@ -973,24 +809,17 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     assert_eq!(said.bindings[0].plan, Some(PlanName::Epd));
     assert_eq!(said.rule(0), rule.as_ref());
     assert_eq!(said.rule(1), rule.as_ref());
-    // A provider's configuration under it, the same: of many routers it
-    // plans the gateway's own workers as a regular configuration does.
     let provider = many_routers(RoutingSettings {
         mode: ModeSettings::Provider("a_provider"),
         ..config(at_flag_defaults("manual"))
     });
     assert_eq!(provider.policy_document(), pairs_unnamed);
-    // Of one router the regular configuration serves no pair, and its
-    // document binds its single requests alone.
     let alone = config(at_flag_defaults("manual")).policy_document();
     assert_eq!(alone.map(|document| document.bindings.len()), Ok(1));
 }
 
 #[test]
 fn many_routers_plan_one_family_where_the_other_has_no_document() {
-    // A main policy of `cache_aware` that names a selection policy has
-    // no document, while the hash ring on both sides of the pair has
-    // one. The pair configuration's document then plans pairs alone.
     let mut unsaid = at_flag_defaults("cache_aware");
     if let PolicySettings::CacheAware {
         selection_policy, ..
@@ -1008,17 +837,12 @@ fn many_routers_plan_one_family_where_the_other_has_no_document() {
     let pairs_alone = pair_alone(&keyed);
     assert!(pairs_alone.is_ok(), "{pairs_alone:?}");
     assert_eq!(many_routers(keyed.clone()).policy_document(), pairs_alone);
-    // The same main policy alone is refused by the setting's name.
     keyed.mode = ModeSettings::Regular;
     assert_eq!(
         refusal(&many_routers(keyed)),
         ("selection_policy", "another".to_string())
     );
 
-    // Under the sticky override the pairs are planned alone the same way.
-    // A main hash ring reads the routing key header as sent behind the
-    // override's headers where they leave it unnamed, and no document
-    // says that read: the sides the override places keep their rule.
     let mut unnamed = many_routers(round_robin_pairs_under(PolicySettings::ConsistentHashing));
     unnamed.routing_key_override.enabled = true;
     unnamed.routing_key_override.headers = vec!["x-other".to_string()];
@@ -1028,11 +852,8 @@ fn many_routers_plan_one_family_where_the_other_has_no_document() {
     unnamed.mode = ModeSettings::Regular;
     assert_eq!(refusal(&unnamed).0, "routing_key_override.headers");
 
-    // A main prefix ring of 65,552 tokens holds more blocks than a request
-    // carries, and the controller's check refuses its profile. Beside
-    // sides that read the key themselves such a gateway said the pair's
-    // own document before the override's rule had one under many routers,
-    // and it keeps it.
+    // A prefix ring of 65,552 tokens holds more blocks than a request carries, so the controller's
+    // check refuses its profile.
     let mut uncarried = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
         prefix_token_count, ..
@@ -1053,8 +874,6 @@ fn many_routers_plan_one_family_where_the_other_has_no_document() {
     assert_eq!(kept.policy_document(), pairs_alone);
     let own = pairs_alone.expect("the pair's own document");
     assert_eq!(validated(&own).err(), None);
-    // Beside sides the override places, the same main policy leaves the
-    // pair's plan alone too, with the rule on it: main refused that start.
     kept.mode = pair_mode(
         Some(PolicySettings::RoundRobin),
         Some(PolicySettings::RoundRobin),
@@ -1064,11 +883,6 @@ fn many_routers_plan_one_family_where_the_other_has_no_document() {
     assert_eq!(kept.policy_document(), ruled_alone);
 }
 
-/// A gateway of many routers in the encode mode serves single workers
-/// beside its encoders and pairs: a model of single workers is placed
-/// by the main policy. So its document binds the mode's three sides
-/// over their phases and every other request behind them, in that
-/// order: the first binding that matches a request decides it.
 #[test]
 fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     let encode_mode = |encode: Option<PolicySettings>, sides: Option<PolicySettings>| {
@@ -1105,10 +919,6 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         Place::Unbound
     );
 
-    // A prefix ring keeps the depth its key ends at. Where the main
-    // policy names a size that depth does not end on, blocks of 512
-    // under 256 tokens, the mode's own document stands, as it does
-    // under one router, and the controller takes it.
     let ringed = RoutingSettings {
         mode: encode_mode(None, Some(at_flag_defaults("prefix_hash"))),
         ..config(cache_aware_over(512))
@@ -1117,14 +927,6 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     assert!(validated(&own).is_ok());
     assert_eq!(many_routers(ringed).policy_document().as_ref(), Ok(&own));
 
-    // A main policy the controller's check refuses is no document of
-    // the single family: a prefix ring the view carries no block for
-    // (its depth past the blocks a request carries, or a boundary under
-    // one block). The mode's own document stands there too, the
-    // controller takes it, and no binding takes a single request under
-    // it. A ring under one block is no such policy: the settings name the
-    // size it counts in, unless a boundary would then count more blocks
-    // than a request carries.
     let mut mains = Vec::new();
     for (depth, boundaries, alone) in [
         (15, vec![], false),
@@ -1147,10 +949,6 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         }
         mains.push((named, main, alone));
     }
-    // A selection temperature, an overlap decay, an accounting time and
-    // the uncached credit are settings the build runs, the credit beside
-    // a hash index too: the check takes each, as it takes a policy that
-    // sets none.
     for (setting, alone) in [
         ("", false),
         ("overlap_decay", false),
@@ -1203,21 +1001,6 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         assert_eq!((said == own, unplaced), (alone, alone), "{named}");
     }
 
-    // No configuration of the mode loses its document to its single
-    // request. Every policy is the main one in turn, the encode side
-    // and the pair's sides are unnamed or of one policy, and the sticky
-    // override is off and on. Where the mode's own document, as
-    // `presets` plans it, is refused, the settings' is refused by the
-    // same sentence. Where the controller's check takes the mode's
-    // own, it takes the settings', which binds a single request behind
-    // the mode's sides. Under the override the rule stands on that
-    // second binding for every main policy the override places,
-    // whatever the mode's sides: the gateway's sticky map places the
-    // single request. The mode's binding holds the rule too, on the
-    // sides of its pair the override places. Beside sides of the hash
-    // ring the second binding's is the document's one rule, and beside
-    // sides of the manual policy the mode's binding holds that policy's
-    // own rule.
     let unnamed_or_each = || std::iter::once(None).chain(PRESETS.iter().copied().map(Some));
     let placed = [
         "random",
@@ -1257,14 +1040,9 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
                     }
                     assert_eq!(both.bindings.len(), 2, "{named}");
                     let ruled = |at: usize| both.bindings[at].sessions.is_some();
-                    // Under each encode side, so none of them alone can
-                    // lose the rule.
                     if sticky && placed.contains(&main) {
                         assert!(ruled(1), "{named}");
                     }
-                    // A rule on the single request's binding that is not
-                    // the manual policy's own: the override's, with
-                    // whether the mode's binding holds a rule beside it.
                     if sticky && main != "manual" && ruled(1) {
                         let behind = (main, sides, ruled(0));
                         if !ruled_behind.contains(&behind) {
@@ -1275,9 +1053,6 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
             }
         }
     }
-    // Beside the ring's sides the mode's binding holds no rule. Beside
-    // the manual policy's sides it holds that policy's, and beside every
-    // other the override's.
     let behind = |main| {
         let ruled = move |sides| (main, sides, sides != Some("consistent_hashing"));
         unnamed_or_each().map(ruled)
@@ -1286,8 +1061,6 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     assert_eq!(ruled_behind, expected);
 }
 
-/// The labels of these models, each with the preset name its label
-/// resolves to.
 fn labels(named: &[(&str, &str)]) -> BTreeMap<String, String> {
     named
         .iter()
@@ -1295,7 +1068,6 @@ fn labels(named: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The settings' document with these labels.
 fn with_labels(
     settings: &RoutingSettings,
     named: &[(&str, &str)],
@@ -1303,7 +1075,6 @@ fn with_labels(
     settings.policy_document_with_labels(&labels(named))
 }
 
-/// A label's refusal, in its three parts.
 fn label_error(model: &str, policy: &str, reason: &str) -> RoutingSettingsError {
     RoutingSettingsError::Label {
         model: model.to_owned(),
@@ -1312,8 +1083,6 @@ fn label_error(model: &str, policy: &str, reason: &str) -> RoutingSettingsError 
     }
 }
 
-/// A main policy that is not the label's: round robin, and `random`
-/// beside a label of round robin.
 fn main_beside(label: &str) -> PolicySettings {
     at_flag_defaults(if label == "round_robin" {
         "random"
@@ -1322,8 +1091,6 @@ fn main_beside(label: &str) -> PolicySettings {
     })
 }
 
-/// The profile the document binds a single request of `model` to, as
-/// the controller's check builds the document.
 fn single_profile(document: &PolicySpec, model: &str) -> String {
     let engine = document
         .validate_with(&["x-smg-tenant-id"])
@@ -1334,14 +1101,11 @@ fn single_profile(document: &PolicySpec, model: &str) -> String {
     engine.profiles()[usize::from(binding.profile)].name.clone()
 }
 
-/// The index the document answers for `model`: its most specific entry,
-/// or the defaults where no entry names the model.
 fn index_of(document: &PolicySpec, model: &str) -> IndexSpec {
     let entry = document.index_for(model);
     entry.map_or_else(IndexSpec::default, |(_, index)| index.clone())
 }
 
-/// A pair configuration with round robin on both sides, under `main`.
 fn round_robin_pairs_under(main: PolicySettings) -> RoutingSettings {
     RoutingSettings {
         mode: pair_mode(
@@ -1352,7 +1116,6 @@ fn round_robin_pairs_under(main: PolicySettings) -> RoutingSettings {
     }
 }
 
-/// The cache-aware policy at its flags' defaults, over blocks of `blocks`.
 fn cache_aware_over(blocks: usize) -> PolicySettings {
     let mut policy = at_flag_defaults("cache_aware");
     if let PolicySettings::CacheAware { block_size, .. } = &mut policy {
@@ -1361,12 +1124,6 @@ fn cache_aware_over(blocks: usize) -> PolicySettings {
     policy
 }
 
-/// No pair mode loses its document to its single request. Every policy
-/// is the main one in turn, the sides are unnamed or both of one policy,
-/// and the sticky override is off and on. Where the pair's own document
-/// is refused, the mode's is refused by the same sentence. Where the
-/// controller's check takes the pair's own document, it takes the
-/// mode's, which binds a single request behind the pair in every one.
 #[test]
 fn no_pair_mode_loses_its_document_to_its_single_request() {
     for main in PRESETS {

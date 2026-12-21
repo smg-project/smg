@@ -1,5 +1,3 @@
-//! Gateway clients share one session. Only gateway rows report picks through it.
-
 use std::{
     mem,
     net::SocketAddr,
@@ -35,11 +33,9 @@ use super::{
 
 const GATEWAY: &str = "bench-gateway";
 
-/// Size above every row's in-flight count. A later request can still reuse a slow
-/// request's slot, so check the ID before timing its answer.
+/// A later request can still reuse a slow request's slot, so check the ID before timing its answer.
 const RING: u64 = 1_024;
 const BUDGET_MICROS: u32 = 5_000_000;
-/// Cycle through prompts at the default decision depth in blocks of 16 tokens.
 const PROMPTS: u64 = 64;
 const BLOCKS: u64 = 4_096;
 const BLOCK_TOKENS: u64 = 16;
@@ -47,17 +43,13 @@ const BLOCK_TOKENS: u64 = 16;
 const BODY: u32 = 64;
 const TOKENS_IN: u32 = 64;
 const TOKENS_OUT: u32 = 16;
-/// The load limit's admission must cover this priority.
+/// The load limit's admission (`served::sending`) must cover this priority.
 const HELD_BAND: i32 = -100;
-/// A stream's window of credit, as the `Welcome` states it.
-const WINDOW: u64 = 128;
-/// Only measured open-loop handoffs with lag above this threshold count as late.
+const WINDOW: u64 = 1_024;
 const LATE: Duration = Duration::from_micros(100);
 
-/// Batch reports to avoid measuring a session thread wake per request.
 pub(super) const REPORTS: usize = 16;
 
-/// The gateway listener accepts the stated identity.
 fn stated<T>(message: T) -> Request<T> {
     let mut request = Request::new(message);
     request
@@ -72,10 +64,8 @@ async fn connect(addr: SocketAddr) -> GrandCentralClient<Channel> {
         .expect("the listener accepts")
 }
 
-/// Hold both ends to keep the welcomed session open.
 async fn hello(addr: SocketAddr) -> (mpsc::Sender<GatewayFrame>, Streaming<ControllerFrame>) {
     let mut client = connect(addr).await;
-    // Room for the frames of one hand-over of reports: they leave together.
     let (frames, sent) = mpsc::channel(2 * REPORTS);
     let mut answers = client
         .session(stated(ReceiverStream::new(sent)))
@@ -112,30 +102,19 @@ async fn hello(addr: SocketAddr) -> (mpsc::Sender<GatewayFrame>, Streaming<Contr
     (frames, answers)
 }
 
-/// One stream's measured results. Busy answers include warmup.
 pub(super) struct Tally {
     /// Round trips in nanoseconds, omitted for count runs.
     pub(super) nanos: Vec<u64>,
-    /// The measured answers, whether their round trips were kept.
     pub(super) answered: u64,
     pub(super) busy: u64,
-    /// First measured receipt and end of the answer loop, before flushing reports.
     pub(super) opened: Instant,
     pub(super) closed: Instant,
-    /// The allocator's calls over the measured decisions, where it counted.
     pub(super) calls: u64,
-    /// The measured requests an open loop handed over late.
     pub(super) late: u64,
-    /// Due without credit in the open loop.
     pub(super) local: u64,
-    /// Closed-loop answers whose send times were overwritten in the ring.
     pub(super) overtaken: u64,
-    /// Measured picks grouped by the top three scores. The counts are for all distinct,
-    /// last two tied, first two tied and all tied, in that order.
     pub(super) ties: [u64; 4],
-    /// The measured picks whose trace held fewer than three rows.
     pub(super) short: u64,
-    /// The measured picks whose answer carried a lease.
     pub(super) leases: u64,
 }
 
@@ -158,12 +137,9 @@ fn gateway() -> GatewayId {
 }
 
 struct Answered {
-    /// Its place in the stream's tally of ties ([`Tally::ties`]).
     place: usize,
-    /// Its trace held fewer than the three rows a place reads.
     short: bool,
     lease: Option<u64>,
-    /// The pick's first target: the member a gateway dispatches to.
     served: u64,
     decode: Option<u64>,
 }
@@ -175,11 +151,8 @@ pub(super) struct Over {
     served: u64,
 }
 
-/// How a stream reports an answered request as over.
 pub(super) enum Ends {
-    /// Each stream creates its own hand on its first lease report.
     Door(Arc<MemoryStore>, Option<Hand>),
-    /// Send up to [`REPORTS`] picks together for the session to report as dispatch and completion.
     Session {
         reports: mpsc::Sender<Vec<Over>>,
         held: Vec<Over>,
@@ -199,10 +172,8 @@ impl Clone for Ends {
 }
 
 impl Ends {
-    /// At the store, release any lease as a departed client unless a limit needs a good end.
-    /// For token limits report worker counts. On a token-limited pair, including encode,
-    /// end prefill with zero output first. Decode carries the counts for the true-up.
-    /// Load limits ignore token counts. Report dispatch first so completion returns its charge.
+    /// Report dispatch first so completion returns its charge. On a token-limited pair, end prefill
+    /// with zero output first; decode carries the counts for the true-up.
     async fn over(&mut self, gateway: GatewayId, pick: &Answered, road: Road) {
         match self {
             Self::Door(store, hand) => {
@@ -282,7 +253,6 @@ fn counts(side: LeaseSide, served: u64, tokens_out: u32) -> tracking::Outcome {
     ended
 }
 
-/// A non-pick decision would measure another path. Ties require bitwise equal scores.
 fn answered(decision: &Decision) -> Answered {
     let first = match &decision.outcome {
         Some(Outcome::Pick(pick)) => pick.targets.first(),
@@ -308,7 +278,6 @@ fn answered(decision: &Decision) -> Answered {
     }
 }
 
-/// Without the item's encoder the row would measure a plain pair.
 fn item_placed(answer: &DecideAnswer, road: Road) {
     if road.encodes() {
         let encoders = answer
@@ -326,14 +295,12 @@ fn slot(id: u64) -> usize {
     usize::try_from(id % RING).expect("a slot of the ring")
 }
 
-/// Within the prompt set, blocks have distinct hashes. Repeating a prompt reuses all of them.
 fn blocks(prompt: u64) -> Vec<u64> {
     (0..BLOCKS)
         .map(|block| ((prompt << 32) | block).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         .collect()
 }
 
-/// Each encode request has its own item key.
 fn item(id: u64) -> EncodeItems {
     let mut key = Identity::default();
     key.form = Some(identity::Form::Hash((id << 8) | 1));
@@ -342,7 +309,6 @@ fn item(id: u64) -> EncodeItems {
     items
 }
 
-/// For a decode call, reuse the original request under its first answer's lease.
 /// Append one byte to the eight-byte ID so `ask` can distinguish the two answers.
 fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideRequest {
     let name = models
@@ -424,14 +390,11 @@ async fn hand(
         .expect("the stream takes the request");
 }
 
-/// Closed-loop latency runs from handoff to answer receipt. In `Call`, a first pick
-/// requires a lease. Count the decode answer as the decision. A refused decode call
-/// counts as Busy and leaves the pair's lease in place, invalidating the count.
 pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tally {
     let gateway = gateway();
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let mut client = connect(addr).await;
-    let (requests, sent) = mpsc::channel(256);
+    let (requests, sent) = mpsc::channel(1_024);
     let mut answers = client
         .decide(stated(ReceiverStream::new(sent)))
         .await
@@ -475,7 +438,6 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
             }
             _ => continue,
         };
-        // Without a first pick there is no decode call.
         let first = shape.road == Road::Call && answer.request_id.len() == 8;
         if let (true, Some(pick)) = (first, &pick) {
             let lease = pick.lease.expect("a pair's pick carries its lease");
@@ -499,7 +461,6 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
             tally.answered += 1;
             tally.count(pick.as_ref());
         }
-        // Sorting latencies would add a nonlinear cost to the difference between runs.
         if done >= shape.warm && !shape.counted {
             let id = id_of(&answer.request_id);
             match sent_at.get(slot(id)) {
@@ -513,8 +474,6 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
             }
         }
         done += 1;
-        // Count whole exchanges, from before the first measured handoff through the final
-        // answer. Send no request after that answer.
         if done == shape.warm + shape.measured {
             break;
         }
@@ -532,16 +491,11 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
     tally
 }
 
-/// Offer requests at the stream's rate regardless of answers. Time from the scheduled
-/// instant (start plus request number divided by rate) to receipt so client lag counts.
-/// Without credit, model an immediate local decision as in the gateway. Skip the send
-/// and count it as local after warmup. Spin because the gaps are under a millisecond,
-/// yielding to let the runtime handle I/O.
 pub(super) async fn offer(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tally {
     let gateway = gateway();
     let models: Vec<String> = (0..shape.models).map(model).collect();
     let mut client = connect(addr).await;
-    let (requests, sent) = mpsc::channel(256);
+    let (requests, sent) = mpsc::channel(1_024);
     let mut answers = client
         .decide(stated(ReceiverStream::new(sent)))
         .await
@@ -637,12 +591,10 @@ pub(super) async fn offer(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Ta
     tally
 }
 
-/// Frames sent and session thread usage.
 type Told = (u64, Option<Spent>);
 
-/// Returns after Welcome. Drop all report senders before joining. The session thread
-/// then closes its send side and drains replies. A status instead of a clean end
-/// means the final frames weren't applied.
+/// Drop all report senders before joining; the session thread then closes its send side and drains
+/// replies. A status instead of a clean end means the final frames weren't applied.
 pub(super) fn session(
     addr: SocketAddr,
     core: Option<usize>,
@@ -683,7 +635,6 @@ pub(super) fn session(
                                     gateway_frame
                                 })
                                 .await;
-                            // Look for the controller's status if it closed the session.
                             let ended = if taken.is_err() {
                                 answers.message().await.err()
                             } else {

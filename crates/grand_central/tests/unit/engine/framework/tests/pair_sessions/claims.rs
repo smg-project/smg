@@ -1,9 +1,5 @@
-//! A pair can move or withdraw only its own prefill claim. A prefill respill moves the pin once,
-//! when the pair forms, before dispatch. A respill that sheds leaves the pins in place.
-
 use super::*;
 
-/// Declines when the first surviving decode partner has class 7.
 fn declining_decode_profile() -> Profile {
     Profile {
         name: "decode".into(),
@@ -13,7 +9,6 @@ fn declining_decode_profile() -> Profile {
     }
 }
 
-/// The next decision sees the claim on the paired prefill before dispatch settles it.
 #[test]
 fn a_claim_on_a_prefill_that_is_passed_over_moves_to_the_one_that_pairs() {
     let mut sides = two_sides(&[0, 5], &[0, 0]);
@@ -69,7 +64,6 @@ fn a_full_table_counts_a_declined_decode_fallback_once() {
     };
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
     let mut scratch = Scratch::new();
-    // Prefill takes the last slot; decode then meets a full table on both prefill targets.
     engine.sessions.one_room_left();
     let first = engine.decide_pair(&keyed, &pool, pools, &cx, &cx, &mut scratch);
     let first = first.pick().expect("a pair");
@@ -123,7 +117,6 @@ fn a_pair_that_sheds_withdraws_the_claim_its_prefill_side_made() {
     assert_eq!(verdicts.0, SessionVerdict::Claimed(sides[0][1].id));
 }
 
-/// If a commit refuses every target, release both sides in the session table before calling stages.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_stage_that_unwinds_at_a_pairs_release_leaves_no_claim_behind() {
@@ -193,7 +186,6 @@ fn a_stage_that_unwinds_at_a_pairs_release_leaves_no_claim_behind() {
     let pins = || sessions.map(|side| engine.sessions.pins(side));
     let none = Some([WorkerId(0); 2]);
     assert!(pins().iter().all(|side| *side != none), "each side claims");
-    // Both sides are issued: the decode's lease is the target's.
     let prefill = Lease {
         side: Side::Prefill,
         session: sessions[0],
@@ -222,7 +214,6 @@ fn a_stage_that_unwinds_at_a_pairs_release_leaves_no_claim_behind() {
     assert_eq!(pins(), [none; 2]);
 }
 
-/// Naming a decode limits the attempt to one prefill.
 #[test]
 fn a_pair_whose_named_decode_is_shed_withdraws_the_claim_too() {
     let sides = two_sides(&[0, 5], &[0, 0]);
@@ -252,8 +243,6 @@ fn a_pair_whose_named_decode_is_shed_withdraws_the_claim_too() {
     assert_eq!(engine.sessions.pins(prefill_session), none);
 }
 
-/// The first pin is capped. A respill tries the idle prefill first, but `declining_decode_profile`
-/// rejects its class, leaving the third prefill to pair.
 fn capped_prefill_sides(engine: &Engine, keyed: &RequestFacts<'_>) -> [Vec<Candidate>; 2] {
     let mut sides = two_sides(&[9, 0, 3], &[0, 0]);
     let [prefills, decodes] = &mut sides;
@@ -275,7 +264,6 @@ fn capped_prefill_sides(engine: &Engine, keyed: &RequestFacts<'_>) -> [Vec<Candi
     sides
 }
 
-/// Using the failover pin while the leading prefill is down must preserve pin order.
 #[test]
 fn a_respill_on_a_prefill_that_is_passed_over_moves_to_the_one_that_pairs() {
     let profiles = vec![least_requests_profile(), declining_decode_profile()];
@@ -347,7 +335,6 @@ fn a_pair_that_sheds_moves_no_pin_for_its_prefill_sides_respill() {
     assert_eq!(engine.sessions.pins(prefill_session), stands);
 }
 
-/// A dispatch during pairing can pin the skipped prefill. The pair must keep it as the second pin.
 #[test]
 fn a_request_decided_inside_a_pairs_decision_reads_no_move_and_keeps_its_pin() {
     let beside = Arc::new(Mutex::new(Beside::default()));
@@ -394,7 +381,6 @@ const IDLES: SessionRule = SessionRule {
 /// The last field is the later decision's timestamp in microseconds.
 type LaterClaim = (Arc<SessionTable>, Session, WorkerId, u64);
 
-/// On the first refusal, stage the later claim after idle expiry but before the pair forms.
 #[derive(Debug)]
 struct ClaimsBeside(RefusesClass, Arc<Mutex<Option<LaterClaim>>>);
 
@@ -430,7 +416,6 @@ impl Picker for ClaimsBeside {
     }
 }
 
-/// The later decision claims the same idle prefill, so only the timestamp distinguishes the claims.
 fn pair_with_a_later_claim(
     classes: [u32; 2],
 ) -> (Engine, [Vec<Candidate>; 2], RequestFacts<'static>) {

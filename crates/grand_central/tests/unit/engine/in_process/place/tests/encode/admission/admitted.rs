@@ -1,8 +1,3 @@
-//! Here admission runs once before the first decision. Each rate limit with room charges
-//! once per request. Load limits judge the pair by role. Without items, the pair path
-//! handles admission even with three lists. `count-only` records what would have been
-//! held or refused and allows placement either way.
-
 use serde_json::{json, Value};
 
 use super::*;
@@ -28,7 +23,6 @@ pub(super) fn admitting(mut document: PolicySpec, written: Value) -> &'static In
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// The scheduler defaults to `count-only`. The queue covers priorities below zero.
 pub(super) fn load_limited(load_limits: Value) -> Value {
     json!({
         "load_limits": load_limits,
@@ -39,7 +33,6 @@ pub(super) fn load_limited(load_limits: Value) -> Value {
     })
 }
 
-/// Passed and would-hold counts for `batch` at priority -100.
 pub(super) fn counted(engine: &InProcess) -> (u64, u64) {
     let mut counts = (0, 0);
     engine.admission_counts(|row| {
@@ -65,8 +58,6 @@ fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64)> {
     load_limits
 }
 
-/// In this `count-only` case the decode counts at issue and the prefill at send. A request
-/// outside the queue's priorities skips this check but its sends still count.
 #[test]
 fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
     let load_limits = json!({
@@ -131,8 +122,6 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
     drop((first, second, third, other, bare));
 }
 
-/// Labels restrict the prefill and decode ceilings independently. Placement still checks
-/// labels on all three lists.
 #[test]
 fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels() {
     let load_limits = json!({
@@ -183,7 +172,6 @@ fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels()
     drop((first, second, third));
 }
 
-/// The lighter encoder's open breaker forces a second decision after admission.
 #[test]
 fn an_encode_requests_call_that_decides_again_judges_it_once() {
     let load_limits =
@@ -233,7 +221,6 @@ fn an_encode_request_is_charged_at_its_first_decision() {
     }
 }
 
-/// The rate limit defaults to `count-only` when the spec omits its mode.
 #[test]
 fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
@@ -317,7 +304,6 @@ fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
     );
     assert_eq!(load_limits_of(engine), [(2.0, 4.0)], "neither books a part");
 
-    // A lease's word ends its booking: the host gives one placement up.
     drop(with_item.pop());
     assert_eq!(
         load_limits_of(engine),

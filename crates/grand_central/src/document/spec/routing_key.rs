@@ -1,17 +1,10 @@
-//! In-process hosts and gateways calling a controller share the rules in [`KeySources::derive`].
-//! The engine receives the [session key](crate::engine::RequestFacts::session_key) without raw
-//! headers. A proxy or browser header can supply a
-//! [client key](crate::engine::RequestFacts::client_key) for ring placement alone, used only
-//! when there is no session key.
-//!
-//! Use [`KeySources::derive_keys`] to compute a position on a lent ring while the key text is
-//! available. A target source names a worker by number and supplies no key. In-process
-//! placement reads the target separately (see [`KeySources::target`]).
+//! Hosts and gateways share the rules in [`KeySources::derive`]; a client key serves ring placement
+//! alone, only when there is no session key.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
-    document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
+    document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, ViewSpec, KEY_BYTES},
     engine::view::{fingerprint, Identity},
     names::intern,
     policies::consistent_hashing::LentRing,
@@ -21,7 +14,6 @@ use crate::{
 /// header. Colons keep the lookup name distinct from any request or spec header.
 pub const ISSUED_SESSION: &str = ":session";
 
-/// Return the suffix after [`ISSUED_SESSION`] and a colon, or `None` without that prefix.
 #[cfg(feature = "in-process")]
 pub(crate) fn issued_under(asked: &str) -> Option<&str> {
     asked.strip_prefix(ISSUED_SESSION)?.strip_prefix(':')
@@ -32,12 +24,9 @@ fn is_issued(name: &str) -> bool {
     name.starts_with(ISSUED_SESSION)
 }
 
-/// The return header must accept this many bytes from the engine's ID issuer.
 pub(crate) const ISSUED_BYTES: usize = 32;
 
-/// A binding's ordered key sources (see
-/// [`AppliedSpec::key_sources_for`](crate::document::AppliedSpec::key_sources_for)). All bindings
-/// use `view.routing_key` when present. Otherwise each uses its sessions rule's headers, if any.
+/// All bindings derive keys from `view.routing_key`.
 /// Client sources never supply session keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeySources {
@@ -49,7 +38,6 @@ pub struct KeySources {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Source {
-    /// Intern header names because a key can outlive its spec. `None` denotes the request ID.
     header: Option<&'static str>,
     kept: KeptName,
     max_bytes: usize,
@@ -82,15 +70,12 @@ impl Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeySource<'a> {
-    /// The request header name or the full lookup name beginning with [`ISSUED_SESSION`].
     Header(&'a str),
-    /// The request's own id.
     Rid,
 }
 
-/// The request ID and headers listed in `view.headers` can supply plain keys. Other request
-/// headers yield only fingerprints, keeping their text out of views, plugins and records.
-/// An issued ID inherits the visibility of its return header.
+/// Only the request ID and headers in `view.headers` give plain keys; other headers yield only
+/// fingerprints, keeping their text out of views, plugins and records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DerivedKey<'a> {
@@ -98,13 +83,12 @@ pub struct DerivedKey<'a> {
     pub source: KeySource<'a>,
 }
 
-/// [`KeySources::derive_keys`] returns these together. The default has neither key nor position.
+/// A request's session key, client-header fingerprint and ring position, as
+/// [`KeySources::derive_keys`] returns them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DerivedKeys<'a> {
-    /// The routing key from [`KeySources::derive`], if any.
     pub session: Option<DerivedKey<'a>>,
-    /// [`KeySources::derive_client`] if there is no session key. Zero with a session key.
     pub client_key: u64,
     /// For a plain ring, supply this position, if present, as the sole entry in
     /// [`RequestFacts::ring_positions`](crate::engine::RequestFacts::ring_positions).
@@ -112,7 +96,6 @@ pub struct DerivedKeys<'a> {
 }
 
 impl<'a> DerivedKeys<'a> {
-    /// Pass the position of the session key's text, or `None` without a lent ring.
     pub(crate) const fn keyed(key: DerivedKey<'a>, ring_position: Option<u64>) -> Self {
         Self {
             session: Some(key),
@@ -121,8 +104,6 @@ impl<'a> DerivedKeys<'a> {
         }
     }
 
-    /// For a request without a session key, pass the result of [`KeySources::client`].
-    /// `place` receives the client's text only if present.
     pub(crate) fn of_client(
         client: Option<&'a str>,
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
@@ -177,11 +158,9 @@ impl KeptName {
     }
 }
 
-/// Read request headers by lowercase name. A function of the name suffices.
 pub(crate) trait SourceRead<'a> {
     fn by_name(&self, name: &str) -> Option<&'a [u8]>;
 
-    /// Read by parsed name. The default calls [`Self::by_name`] with the spec's spelling.
     #[cfg(feature = "in-process")]
     fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
         self.by_name(name.as_str())
@@ -194,47 +173,32 @@ impl<'a, F: Fn(&str) -> Option<&'a [u8]>> SourceRead<'a> for F {
     }
 }
 
-/// Cache sources for bindings of this spec only. Build on demand so a failed check needn't
-/// intern header names for bindings it never reaches. With `view.routing_key`, bindings share
-/// the list and target name by `issue_session_id` (at most two forms). Without it, bindings
-/// that use a sessions rule's headers share one list per rule.
 pub(crate) struct BindingSources<'a> {
     document: &'a PolicySpec,
     by_view: [Option<Option<KeySources>>; 2],
-    by_rule: BTreeMap<&'a str, Option<KeySources>>,
 }
 
 impl<'a> BindingSources<'a> {
     pub(crate) fn of(document: &'a PolicySpec) -> Self {
-        let (by_view, by_rule) = ([None, None], BTreeMap::new());
         Self {
             document,
-            by_view,
-            by_rule,
+            by_view: [None, None],
         }
     }
 
     pub(crate) fn of_binding(&mut self, binding: &'a BindingSpec) -> Option<KeySources> {
         let document = self.document;
-        let built = || KeySources::of_binding(binding, document);
-        if document.view.routing_key.is_some() {
-            let rule = document.sessions_of(binding);
-            let issues = rule.is_some_and(|rule| rule.issue_session_id);
-            return self.by_view[usize::from(issues)]
-                .get_or_insert_with(built)
-                .clone();
-        }
-        let rule = binding.sessions.as_ref()?;
-        self.by_rule
-            .entry(rule.as_str())
-            .or_insert_with(built)
+        document.view.routing_key.as_ref()?;
+        let issues = document
+            .sessions_of(binding)
+            .is_some_and(|rule| rule.issue_session_id);
+        self.by_view[usize::from(issues)]
+            .get_or_insert_with(|| KeySources::of_binding(binding, document))
             .clone()
     }
 }
 
 impl KeySources {
-    /// Match binding order, including one slot for the implicit binding of a spec with a single
-    /// profile and no explicit bindings. It reads `view.routing_key` like an explicit binding.
     pub(crate) fn of_bindings(document: &PolicySpec) -> Box<[Option<Self>]> {
         if document.bindings.is_empty() {
             return Box::new([Self::of_binding(&BindingSpec::default(), document)]);
@@ -246,22 +210,16 @@ impl KeySources {
             .collect()
     }
 
-    /// Without `view.routing_key`, return `None` unless the binding's sessions rule names a
-    /// sticky header. An unknown rule counts as absent here but fails validation.
     pub(crate) fn of_binding(binding: &BindingSpec, document: &PolicySpec) -> Option<Self> {
-        let (rule, view) = (document.sessions_of(binding), &document.view);
-        let sources = match (&view.routing_key, rule) {
-            (Some(block), _) => Self::of_block(block, view),
-            (None, Some(rule)) if !rule.sticky_header.is_empty() => Self::of_rule(rule),
-            _ => return None,
-        };
-        let issues = rule.is_some_and(|rule| rule.issue_session_id);
+        let block = document.view.routing_key.as_ref()?;
+        let sources = Self::of_block(block, &document.view);
+        let issues = document
+            .sessions_of(binding)
+            .is_some_and(|rule| rule.issue_session_id);
         Some(if issues { sources.issuing() } else { sources })
     }
 
     /// Give the issued ID the return header's byte limit so it yields the same key on return.
-    /// Read the synthetic name by text. Without an eligible header, leave the sources unchanged
-    /// and let validation reject the rule.
     fn issuing(mut self) -> Self {
         let Some(under) = self.returned() else {
             return self;
@@ -288,8 +246,8 @@ impl KeySources {
         })
     }
 
-    /// The host sends an issued ID under the first non-target session header that accepts
-    /// 32 bytes. Use the same header to return it. `None` if the rule issues no IDs.
+    /// The header the host sends an issued ID under: the first non-target session header that
+    /// accepts 32 bytes, if any.
     pub fn issues(&self) -> Option<&str> {
         let last = self.sources.last()?;
         let issues = last.header.is_some_and(is_issued);
@@ -326,31 +284,6 @@ impl KeySources {
         }
     }
 
-    /// Validation requires a rule's own headers in `view.headers`, so their keys are plain.
-    fn of_rule(rule: &SessionsSpec) -> Self {
-        let named = if rule.headers.is_empty() {
-            std::slice::from_ref(&rule.sticky_header)
-        } else {
-            rule.headers.as_slice()
-        };
-        let sources = named
-            .iter()
-            .map(|name| Source {
-                header: Some(intern(name)),
-                kept: KeptName::of(name),
-                max_bytes: bytes(KEY_BYTES),
-                plain: true,
-                client: false,
-            })
-            .collect();
-        Self {
-            sources,
-            strip_lineage: false,
-            target: None,
-            target_kept: KeptName::default(),
-        }
-    }
-
     /// Key headers to retain in order, excluding the synthetic [`ISSUED_SESSION`] name.
     pub fn headers(&self) -> impl Iterator<Item = &str> {
         let named = self.sources.iter().filter_map(|source| source.header);
@@ -362,14 +295,9 @@ impl KeySources {
         self.sources.iter().any(|source| source.header.is_none())
     }
 
-    /// Take the first usable session source, or `None` if all fail. Supply headers by lowercase
-    /// name and the request's own ID as `rid`. Skip absent, empty, non-UTF-8 or oversized values
-    /// without error. With [`strip_lineage`], check each header's byte cap before stripping turn
-    /// and retry suffixes. Check the request ID's cap after stripping the gateway's suffixes.
-    ///
-    /// With `issue_session_id`, try [`ISSUED_SESSION`] only if no earlier session source yielded
-    /// a key. `header` receives the prefix, a colon and the name from [`Self::issues`] together.
-    /// Return the issued ID for that lookup, or `None` if no ID is issued.
+    /// Take the first usable session source; skip absent, empty, non-UTF-8 or oversized values
+    /// without error, and try [`ISSUED_SESSION`] only if no earlier source yielded a key.
+    /// `header` is asked by lowercase name, and by the [`ISSUED_SESSION`] lookup for an issued ID.
     pub fn derive<'a>(
         &self,
         header: impl Fn(&str) -> Option<&'a [u8]>,
@@ -378,9 +306,6 @@ impl KeySources {
         self.session(&header, rid).map(|(key, _)| key)
     }
 
-    /// [`Self::derive`] plus the key text for a lent ring. Reuse an early lookup for the same
-    /// request and spec generation via [`Self::derive_keys_from`] or [`DerivedKeys::keyed`].
-    /// Keep one inline loop to avoid a shared function or iterator call even on a miss.
     #[inline(always)]
     pub(crate) fn session<'a>(
         &self,
@@ -435,16 +360,12 @@ impl KeySources {
         }
     }
 
-    /// Fingerprint the first present client header in full, including suffixes. Return `0` if
-    /// none is present or the first is empty or contains anything outside printable ASCII and
-    /// tab. Even an invalid value ends the search. The result exposes no client text.
+    /// Fingerprints the first present client header in full, including suffixes; `0` when none is.
     pub fn derive_client<'a>(&self, header: impl Fn(&str) -> Option<&'a [u8]>) -> u64 {
         self.client(&header)
             .map_or(0, |value| fingerprint(value.as_bytes()))
     }
 
-    /// For the same request and spec generation, reuse the text selected for
-    /// [`Self::derive_client`] via [`DerivedKeys::of_client`]. Inline as in [`Self::session`].
     #[inline(always)]
     pub(crate) fn client<'a>(&self, header: &impl SourceRead<'a>) -> Option<&'a str> {
         for source in self.sources.iter() {
@@ -458,7 +379,6 @@ impl KeySources {
         None
     }
 
-    /// If true, a plain header key matches the full header text.
     pub(crate) const fn hands_values_whole(&self) -> bool {
         !self.strip_lineage
     }
@@ -468,18 +388,13 @@ impl KeySources {
         self.target.is_some()
     }
 
-    /// Target header name configured on `view.routing_key`, if any.
     #[cfg(all(feature = "in-process", debug_assertions))]
     pub(crate) fn target_name(&self) -> Option<&str> {
         self.target.as_deref()
     }
 
-    /// The caller decides which workers to count and whether to honor the target. In-process
-    /// placement uses it only for a hash ring without prefix keys.
-    /// - `None` if the source or header is missing, or the value is empty or contains a byte
-    ///   outside printable ASCII and tab.
-    /// - `Some(Some(n))` for decimal digits with an optional leading `+` that fit in a `u32`.
-    /// - `Some(None)` for other text, which names no worker on any list.
+    /// `None` without a target header or with its value missing or invalid, `Some(Some(n))` for a
+    /// decimal `u32` with optional `+`, `Some(None)` for other text, which names no worker.
     pub fn target<'a>(&self, header: impl Fn(&str) -> Option<&'a [u8]>) -> Option<Option<u32>> {
         self.target_by(&header)
     }
@@ -491,15 +406,6 @@ impl KeySources {
     }
 
     /// Read sources once for [`Self::derive`], falling back to [`Self::derive_client`] on a miss.
-    /// Pass the [lent ring](crate::engine::RequestFacts::ring) only for requests it places when
-    /// [`Engine::states_key_place`](crate::engine::Engine::states_key_place) is true for the
-    /// request's model and phase. Otherwise pass `None`.
-    ///
-    /// [`LentRing::position`] hashes the session key text or, in its absence, the client value.
-    /// A walk from the same text finds the same owner. With no ring or neither key, the position
-    /// is `None` without a ring lookup. Callers placing by different text must supply its position
-    /// themselves. For the gateway's `prefix_hash`, the lender places the 16-digit hex hash of
-    /// the key bytes via [`LentRing::head_position`].
     pub fn derive_keys<'a>(
         &self,
         header: impl Fn(&str) -> Option<&'a [u8]>,
@@ -509,9 +415,6 @@ impl KeySources {
         self.derive_keys_by(header, rid, |text, _| ring.map(|ring| ring.position(text)))
     }
 
-    /// Like [`Self::derive_keys`], calling `place` once with session text and source, or client
-    /// text and `None`. With neither value, skip `place`. For prefix placement, ask the ring for
-    /// a head position only for a header's session key, never for a client value or request ID.
     pub(crate) fn derive_keys_by<'a>(
         &self,
         header: impl Fn(&str) -> Option<&'a [u8]>,
@@ -522,8 +425,6 @@ impl KeySources {
         self.derive_keys_from(session, header, place)
     }
 
-    /// Pass [`Self::session`]'s result for this request to avoid rereading session sources.
-    /// As in [`Self::derive_keys_by`], read client sources only if the session key is absent.
     pub(crate) fn derive_keys_from<'a>(
         &self,
         session: Option<(DerivedKey<'a>, &'a str)>,
@@ -547,9 +448,8 @@ fn bytes(count: u32) -> usize {
     usize::try_from(count).unwrap_or(usize::MAX)
 }
 
-/// Match the gateway by stripping one trailing `_r<n>` retry, then one `_t<n>` turn, so
-/// `conv_t2_r1` shares the key `conv`. Counters accept any nonempty run of ASCII digits.
-/// Keep the original key if stripping would leave it empty.
+/// Matches the gateway: strip one trailing `_r<n>`, then one `_t<n>`; keep the original key if
+/// stripping would leave it empty.
 pub fn strip_lineage(key: &str) -> &str {
     let stripped = strip_suffix(strip_suffix(key, b'r'), b't');
     if stripped.is_empty() {

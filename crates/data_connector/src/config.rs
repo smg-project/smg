@@ -1,7 +1,5 @@
-//! Remote backends require a positive `op_timeout_secs` (default 5 seconds). It covers
-//! pool wait, connection and execution together. The API reports timeouts as
-//! `503 storage_unavailable`. The factory checks numeric bounds before connecting for
-//! all callers, including the CLI, Python bindings and hand-built configurations.
+//! Remote backends require a positive `op_timeout_secs` covering pool wait, connection and
+//! execution together; the API reports timeouts as `503 storage_unavailable`.
 
 use std::time::Duration;
 
@@ -21,14 +19,13 @@ pub enum HistoryBackend {
     Redis,
 }
 
-/// The gateway checks limits on insertion, evicting oldest first. With short exchanges,
-/// default limits use roughly a few hundred MB at about 12 KB per response and 1.5 KB per item.
+/// Limits of the in-memory history stores; a store checks them on insertion and evicts the oldest
+/// records first.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MemoryConfig {
     /// Count eviction spares running background responses.
     pub max_responses: usize,
-    /// Eviction unlinks the item from every conversation that lists it.
     pub max_items: usize,
     /// Retention in seconds. `None` or 0 disables expiry. Conversations have no count limit
     /// and age from their last use (creation, read or update).
@@ -55,7 +52,7 @@ impl MemoryConfig {
         Ok(())
     }
 
-    /// The retention as a duration; `None` for no retention.
+    /// The retention as a duration; `None` when `retention_secs` is unset or 0, so nothing expires.
     pub fn retention(&self) -> Option<Duration> {
         self.retention_secs
             .filter(|secs| *secs > 0)
@@ -65,10 +62,8 @@ impl MemoryConfig {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct OracleConfig {
-    /// ATP wallet or TLS config files directory
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wallet_path: Option<String>,
-    /// DSN (e.g. `tcps://host:port/service`)
     pub connect_descriptor: String,
     #[serde(default)]
     pub external_auth: bool,
@@ -80,17 +75,14 @@ pub struct OracleConfig {
     pub pool_max: usize,
     #[serde(default = "default_pool_timeout_secs")]
     pub pool_timeout_secs: u64,
-    /// Store call limit in seconds. See the [shared timeout rules](crate::config).
     #[serde(default = "default_op_timeout_secs")]
     pub op_timeout_secs: u64,
-    /// Optional schema customization (table names, column names, extra columns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<SchemaConfig>,
 }
 
 impl OracleConfig {
-    /// The pool's wait for a connection, and the bound on the start-up
-    /// connection; `None` when `pool_timeout_secs` is 0 (no wait bound).
+    /// `None` when `pool_timeout_secs` is 0 (no wait bound); also bounds the start-up connection.
     pub fn pool_timeout(&self) -> Option<Duration> {
         (self.pool_timeout_secs > 0).then(|| Duration::from_secs(self.pool_timeout_secs))
     }
@@ -157,16 +149,11 @@ impl std::fmt::Debug for OracleConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PostgresConfig {
-    /// Database connection URL,
-    /// `postgres://[user[:password]@][netloc][:port][/dbname][?param1=value1&...]`.
     pub db_url: String,
-    /// Most connections in the pool; 16 unless set. Must be > 0.
     #[serde(default = "PostgresConfig::default_pool_max")]
     pub pool_max: usize,
-    /// Store call limit in seconds. See the [shared timeout rules](crate::config).
     #[serde(default = "default_op_timeout_secs")]
     pub op_timeout_secs: u64,
-    /// Optional schema customization (table names, column names, extra columns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<SchemaConfig>,
 }
@@ -184,8 +171,8 @@ impl PostgresConfig {
         Duration::from_secs(self.op_timeout_secs)
     }
 
-    /// Leave connection strings to the driver, including socket paths and `key=value`
-    /// strings. [`Self::validate`] checks CLI URLs.
+    /// Check that `pool_max` and `op_timeout_secs` are above 0; the connection string is left to
+    /// the driver.
     pub fn validate_bounds(&self) -> Result<(), String> {
         if self.pool_max == 0 {
             return Err("pool_max must be greater than 0".to_string());
@@ -228,19 +215,14 @@ impl PostgresConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RedisConfig {
-    /// Redis connection URL, `redis://[:password@]host[:port][/db]`.
     pub url: String,
-    /// Most connections in the pool; 16 unless set. Must be > 0.
     #[serde(default = "default_redis_pool_max")]
     pub pool_max: usize,
-    /// Store call limit in seconds. See the [shared timeout rules](crate::config).
     #[serde(default = "default_op_timeout_secs")]
     pub op_timeout_secs: u64,
-    /// Optional schema customization (key prefix, field names, extra fields).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<SchemaConfig>,
-    /// Data retention in days, at least 1; 30 unless set. `None` keeps every
-    /// record for good.
+    /// Retention in days, at least 1; `None` keeps every record for good.
     #[serde(default = "default_redis_retention_days")]
     pub retention_days: Option<u64>,
 }
@@ -249,7 +231,6 @@ fn default_redis_pool_max() -> usize {
     16
 }
 
-/// Allow slow calls without tying up stateful requests indefinitely on an unresponsive store.
 fn default_op_timeout_secs() -> u64 {
     5
 }
@@ -271,8 +252,8 @@ impl RedisConfig {
         Duration::from_secs(self.op_timeout_secs)
     }
 
-    /// Leave connection strings, including socket paths, to the driver.
-    /// [`Self::validate`] checks CLI URLs.
+    /// Check that `pool_max` and `op_timeout_secs` are above 0 and `retention_days` is not 0; the
+    /// connection string is left to the driver.
     pub fn validate_bounds(&self) -> Result<(), String> {
         if self.pool_max == 0 {
             return Err("pool_max must be greater than 0".to_string());

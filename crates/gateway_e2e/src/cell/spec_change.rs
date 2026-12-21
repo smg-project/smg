@@ -1,5 +1,3 @@
-//! The `spec` step's words in `cell.yaml`, their check, and loading its files.
-
 use std::{collections::BTreeMap, ffi::OsStr, path::Path};
 
 use anyhow::{ensure, Context, Result};
@@ -9,13 +7,10 @@ use serde_json::{Map, Value};
 use super::{read_spec, Cell, Step, CELL_FILE, SPEC_FILE};
 use crate::files;
 
-/// The policy spec replaced by another file of the cell's folder.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecChange {
-    /// A plain file name in the cell's folder, other than `cell.yaml`, read at load.
     pub file: String,
-    /// Whether the new spec is to be refused, and the old one kept.
     #[serde(default)]
     pub refused: bool,
 }
@@ -45,8 +40,6 @@ pub(super) fn check_not_under_file(file: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reads every file named by a `spec` step or `not_under` entry of `cell` from
-/// `dir`, refusing any entry that repeats the spec in force.
 pub(super) fn read_specs(
     dir: &Path,
     cell: &Cell,
@@ -78,8 +71,6 @@ pub(super) fn read_specs(
     Ok(specs)
 }
 
-/// Checks that every `spec` step and `not_under` file is in `specs` and
-/// differs from the spec in force.
 pub(super) fn check_loaded(
     cell: &Cell,
     spec_text: &[u8],
@@ -124,8 +115,7 @@ pub(super) fn check_loaded(
     Ok(())
 }
 
-/// Optional top-level spec sections whose empty map `{}` serializes identically
-/// to omitting the section in Grand Central's canonical digest.
+/// The sections whose empty map Grand Central's canonical digest omits, as it omits a missing one.
 const EMPTY_DEFAULT_SECTIONS: &[&str] = &[
     "view",
     "index",
@@ -138,12 +128,8 @@ const EMPTY_DEFAULT_SECTIONS: &[&str] = &[
     "explain",
 ];
 
-/// Whether `candidate` matches `standing` closely enough that the gateway treats
-/// it as unchanged: identical bytes, or valid YAML values equal once comments,
-/// key order, valid `generation` integers, empty optional top-level sections,
-/// and the `view.engines` alias for `view.runtimes` are normalized. Malformed
-/// fixtures (including locally tagged keys or values and invalid `generation`
-/// types) fall back to byte equality so `refused: true` tests stay allowed.
+/// Malformed fixtures (including locally tagged keys or values and invalid `generation` types) fall
+/// back to byte equality so `refused: true` tests stay allowed.
 fn same_spec(candidate: &[u8], standing: &[u8]) -> bool {
     if candidate == standing {
         return true;

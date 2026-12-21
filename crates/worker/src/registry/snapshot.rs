@@ -1,5 +1,3 @@
-//! Static routing pools and adapter counts for one membership generation.
-
 use std::{fmt, sync::Arc};
 
 use rustc_hash::FxHashMap;
@@ -13,20 +11,17 @@ use crate::{
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// A worker's runtime and transport.
 type Wire = (RuntimeType, ConnectionMode);
 
-/// A pool's workers by base URL: each engine's ranks.
 type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
 
-/// Whether `worker` shows a model `pick` takes: one of its cards, or its
-/// primary model, under which a request that names no model is placed even
-/// where its cards leave that model out.
+/// A request that names no model is placed under the primary model even where its cards leave that
+/// model out.
 pub(super) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) -> bool) -> bool {
     worker.any_model(&mut |card| pick(&card.id)) || pick(worker.model_id())
 }
 
-/// Transport and role determine one pool. External providers also belong to `External`.
+/// A routing pool, set by a worker's transport and role, with external providers in a pool apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoutingPool {
     HttpRegular,
@@ -73,7 +68,8 @@ impl RoutingPool {
     }
 }
 
-/// IGW weights regular families. A single router recognizes adapters on every role.
+/// Counts of one inference pool's regular HTTP and gRPC workers, and whether the pool shows more
+/// than one model.
 #[derive(Debug, Default)]
 pub struct InferencePoolCounts {
     http: usize,
@@ -132,7 +128,8 @@ impl InferencePoolCounts {
     }
 }
 
-/// The registry builds the lists and their counts together, before any request can read them.
+/// A generation's workers sorted into routing pools, with their counts, built whole before any
+/// request reads it.
 pub struct RoutingSnapshot {
     members: Workers,
     pools: [Workers; RoutingPool::COUNT],
@@ -275,8 +272,8 @@ impl RoutingSnapshot {
         self.pool_summaries[pool.index()].as_ref()
     }
 
-    /// The part of `pool` on `runtime` over `connection`, in the pool's
-    /// order: the pool's own list where all of it is on that wire.
+    /// The workers of `pool` on `runtime` over `connection`, in the pool's order; empty when there
+    /// are none.
     pub fn pool_on(
         &self,
         pool: RoutingPool,
@@ -288,8 +285,7 @@ impl RoutingSnapshot {
             .unwrap_or(&self.empty)
     }
 
-    /// The wire [`Self::pool_on`] files `worker` under: its runtime and
-    /// its transport.
+    /// The wire [`Self::pool_on`] files `worker` under: its runtime and its transport.
     pub fn wire_of(worker: &dyn Worker) -> (RuntimeType, ConnectionMode) {
         (
             worker.metadata().spec.runtime_type,
@@ -297,8 +293,8 @@ impl RoutingSnapshot {
         )
     }
 
-    /// The workers of `pool` at `base_url`, each rank of a data-parallel
-    /// engine, in the pool's order.
+    /// The workers of `pool` at `base_url`, each rank of a data-parallel engine, in the pool's
+    /// order.
     pub fn ranks_at(&self, pool: RoutingPool, base_url: &str) -> &[Arc<dyn Worker>] {
         self.ranks[pool.index()]
             .get(base_url)
@@ -317,9 +313,8 @@ impl RoutingSnapshot {
         self.scoped.get(key)
     }
 
-    /// Whether the members show more than one model, untagged ones
-    /// `unknown`. A reader that places by the fleet's sole model asks the
-    /// fleet it places over, not a count kept beside it.
+    /// Whether the snapshot's workers show more than one model, a worker without a model counting
+    /// as `unknown`.
     pub fn several_models(&self) -> bool {
         self.several_models
     }
@@ -620,7 +615,6 @@ mod tests {
         let ext_rt = ext.runtime_state().expect("basic worker runtime");
         assert_eq!(ext_rt.live_routing_summary_count(), 0);
 
-        // All-external fleet: HttpRegular and External share the same list and summary Arc.
         let snapshot = RoutingSnapshot::of(Arc::from([Arc::clone(&ext)]));
         assert_eq!(
             ext_rt.live_routing_summary_count(),
@@ -641,8 +635,6 @@ mod tests {
         drop(snapshot);
         assert_eq!(ext_rt.live_routing_summary_count(), 0);
 
-        // Mixed fleet (external HTTP + non-external gRPC): HttpRegular and External have the
-        // same elements in separate Arcs and still deduplicate to one summary.
         let grpc: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://g:8000")
                 .runtime_type(RuntimeType::Sglang)
@@ -659,7 +651,6 @@ mod tests {
         drop(mixed);
         assert_eq!(ext_rt.live_routing_summary_count(), 0);
 
-        // Local HTTP + external HTTP: HttpRegular (2) != External (1), so distinct summaries.
         let local: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://local:8000")
                 .runtime_type(RuntimeType::Sglang)
@@ -691,7 +682,6 @@ mod tests {
         drop(both_http);
         assert_eq!(ext_rt.live_routing_summary_count(), 0);
 
-        // Non-BasicWorker pool returns None without attaching to sibling BasicWorkers.
         let custom = without_runtime_state(Arc::clone(&local));
         let custom_snap = RoutingSnapshot::of(Arc::from([Arc::clone(&ext), custom]));
         assert!(custom_snap.pool_summary(RoutingPool::HttpRegular).is_none());
@@ -740,7 +730,6 @@ mod tests {
         assert_eq!(sum2.len(), 2);
         assert!(sum2.all_available());
 
-        // Live transition updates both the active generation and any held prior generation.
         assert!(w1.set_overloaded(true));
         assert!(!sum2.all_available());
         assert_eq!(
@@ -753,7 +742,6 @@ mod tests {
         drop(gen1);
         assert_eq!(rt1.live_routing_summary_count(), 2);
 
-        // Removing w1 leaves only w2 (still Available) in gen3.
         registry.remove(&id1).expect("remove w1");
         let gen3 = registry.generation("m");
         let sum3 = gen3
@@ -764,7 +752,6 @@ mod tests {
         drop(gen2);
         assert_eq!(rt1.live_routing_summary_count(), 0);
 
-        // Replacing w2 keeps the new generation summary tracking the replacement's state.
         let replacement = make("grpc://m2:8000");
         assert!(registry.replace(&id2, Arc::clone(&replacement)));
         let gen4 = registry.generation("m");

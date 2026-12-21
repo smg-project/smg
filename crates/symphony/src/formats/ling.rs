@@ -1,18 +1,11 @@
 //! Ling: reasoning between `<think>` and `</think>`, each call between `<tool_call>` and
-//! `</tool_call>` as its name and keyed arguments (`<arg_key>`, `<arg_value>`), typed by the
-//! request's tools, with the template's newline after the name and after `</arg_key>`. Everything
-//! else is content. The prompt opens the thought, and a turn opens with `<role>ASSISTANT</role>`,
-//! so the prompt's replay starts there. Recorded as `ling-3.0-flash` (inclusionAI/Ling-3.0-flash);
-//! GLM 4.5 and 4.6 write it with the newline after each `</arg_value>` instead of before the close
-//! ([`glm4()`](super::glm4())); GLM 4.7 and later write it with nothing between the tags, under
-//! their own turn opener ([`glm()`](super::glm())).
+//! `</tool_call>` as its name and keyed arguments typed by the request's tools.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::keyed,
 };
 
-/// The Ling table.
 pub fn ling() -> Format {
     Format::new("ling")
         .terminal("think_open", "<think>")
@@ -60,9 +53,6 @@ mod tests {
 
     #[test]
     fn the_prompt_is_replayed_from_lings_own_turn_opener() {
-        // A call marker quoted in the user's turn, then the generation prompt opening the thought:
-        // the replay starts at Ling's own turn opener, so the output is the thought and then
-        // content (smg #2842, Alex's probe with the rendered prompt).
         let prompt = "user: Why did you print <tool_call> there?\n<role>ASSISTANT</role><think>\n";
         let output = "The user asks about the tag.</think>It opens a call.";
         let events = run(prompt, output);

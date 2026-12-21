@@ -256,7 +256,6 @@ fn a_slice_being_deleted_drops_its_endpoints() {
     let mut deleting = live.clone();
     deleting.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
 
-    // A watch update that sets the timestamp drops what was published.
     let store = EndpointSliceStore::new();
     store.apply(&live);
     assert_eq!(
@@ -268,14 +267,12 @@ fn a_slice_being_deleted_drops_its_endpoints() {
     assert!(store.snapshot().is_empty());
     assert!(store.lock().by_service.is_empty());
 
-    // A re-list that still sees the slice under its finalizer drops it too.
     store.apply(&live);
     store.apply_event(Event::Init);
     store.apply_event(Event::InitApply(deleting.clone()));
     store.apply_event(Event::InitDone);
     assert!(store.endpoints("ml", "svc").is_empty());
 
-    // So does a full replacement.
     store.apply(&live);
     store.replace_all([&deleting]);
     assert!(store.endpoints("ml", "svc").is_empty());
@@ -356,7 +353,6 @@ fn an_update_replaces_a_slice_and_a_delete_drops_it() {
         authorities(&store.endpoints("ml", "svc")),
         ["10.0.0.9:8000"]
     );
-    // A snapshot already taken does not change under its reader.
     assert_eq!(authorities(before["ml"]["svc"].all()), ["10.0.0.1:8000"]);
 
     store.delete(&first);
@@ -442,7 +438,6 @@ fn orphan_init_done_without_init_is_a_noop() {
     ));
     assert!(!store.is_synced());
 
-    // Without a preceding Init, InitDone must not wipe the store or mark it synced.
     store.apply_event(Event::InitDone);
     assert_eq!(authorities(&store.endpoints("ml", "svc")), ["10.0.0.1:80"]);
     assert!(!store.is_synced());
@@ -481,12 +476,10 @@ async fn sync_readiness_transitions_on_init_done_and_replace_all() {
         .expect("wait_until_synced should wake after InitDone")
         .expect("waiter task should succeed");
 
-    // Calling wait_until_synced after already synced returns immediately.
     tokio::time::timeout(std::time::Duration::from_secs(2), store.wait_until_synced())
         .await
         .expect("already-synced wait_until_synced should return immediately");
 
-    // replace_all also transitions sync readiness from false -> true and wakes waiters.
     let store2 = Arc::new(EndpointSliceStore::new());
     assert!(!store2.is_synced());
     let waiter_store2 = Arc::clone(&store2);
@@ -537,7 +530,6 @@ fn a_relist_replaces_the_store_at_its_end() {
         vec![endpoint(&["10.0.0.2"], None)],
         vec![port(None, 80)],
     )));
-    // The list is not yet whole: readers keep the last good state.
     assert_eq!(authorities(&store.endpoints("ml", "svc")), ["10.0.0.1:80"]);
     store.apply_event(Event::InitDone);
     assert_eq!(authorities(&store.endpoints("ml", "svc")), ["10.0.0.2:80"]);
@@ -608,9 +600,7 @@ fn a_write_shares_untouched_namespaces_and_services() {
     ));
     let after = store.snapshot();
 
-    // The untouched namespace is the same map, not a copy.
     assert!(Arc::ptr_eq(&before["other"], &after["other"]));
-    // In the touched namespace only the touched Service is rebuilt.
     assert!(!Arc::ptr_eq(&before["ml"], &after["ml"]));
     assert!(Arc::ptr_eq(&before["ml"]["two"], &after["ml"]["two"]));
     assert!(!Arc::ptr_eq(&before["ml"]["one"], &after["ml"]["one"]));

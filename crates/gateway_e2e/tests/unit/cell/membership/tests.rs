@@ -1,6 +1,5 @@
 use crate::cell::parse;
 
-/// A cell under the controller `lead` whose script is `script`.
 fn under_a_controller(script: &str) -> String {
     format!(
         "shows: A cell.\ncontroller: {{ replicas: [lead] }}\nworkers: [{{ name: a }}]\n\
@@ -19,7 +18,6 @@ fn a_script_ends_freezes_wakes_and_starts_the_controller_replica_again() {
                  { restart: lead }, { pause: lead }, { restart: lead }, { pause: lead }, \
                  { kill: lead }, { restart: lead }, { send: { as: s } }]";
     parse(&under_a_controller(whole)).unwrap();
-    // A gateway's page is read whatever the controller's process does.
     let gateway_read =
         "[{ kill: lead }, { until: { metric: { name: smg_policy_hosts, is: 1 } } }, \
                         { restart: lead }, { send: { as: s } }]";
@@ -80,7 +78,6 @@ fn only_the_controller_replica_is_frozen_and_woken() {
             "{step}"
         );
     }
-    // With no controller, the name is no process of the cell.
     let alone =
         "shows: A cell.\nworkers: [{ name: a }]\nscript: [{ pause: lead }, { send: { as: s } }]\n\
                  expect: [{ answers: { of: s, status: 200 } }]";
@@ -88,9 +85,8 @@ fn only_the_controller_replica_is_frozen_and_woken() {
     assert_eq!(refused, "step 1 of the script: no worker is named `lead`");
 }
 
-/// Under a controller a worker's change reaches a gateway through the
-/// controller alone, and so does a restarted worker's health: behind a `kill`
-/// or a `pause` the step would wait out its time on the gateways.
+/// Behind a `kill` or a `pause` of the controller replica, a worker change or a restarted worker's
+/// health reaches no gateway, so the step would wait out its time.
 #[test]
 fn a_worker_joins_leaves_restarts_or_is_replaced_only_while_the_controller_replica_runs() {
     let cell = |script: &str| {
@@ -118,18 +114,14 @@ fn a_worker_joins_leaves_restarts_or_is_replaced_only_while_the_controller_repli
             assert_eq!(format!("{refusal:#}"), refused, "{script}");
         }
     }
-    // Once the replica runs again, each of the four loads.
     let behind = "[{ kill: lead }, { restart: lead }, { pause: lead }, { resume: lead }, \
                   { join: b }, { restart: a }, { replace: a }, { leave: a }, { send: { as: s } }]";
     parse(&cell(behind)).unwrap();
-    // A worker ends at any time: no gateway is asked.
     let ended = "[{ kill: lead }, { kill: a }, { restart: lead }, { restart: a }, { join: b }, \
                  { send: { as: s } }]";
     parse(&cell(ended)).unwrap();
 }
 
-/// A `kill` or a `restart` of a name reaches the controller replica of that
-/// name first: a worker of the same name could not be told apart from it.
 #[test]
 fn no_worker_bears_the_name_of_the_controller_replica() {
     let named = |controller: &str| {
@@ -145,6 +137,5 @@ fn no_worker_bears_the_name_of_the_controller_replica() {
         format!("{refused:#}"),
         "a worker and the controller replica are both named `lead`"
     );
-    // With no controller the name is the worker's own.
     parse(&named("")).unwrap();
 }

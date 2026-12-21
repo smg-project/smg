@@ -1,22 +1,25 @@
-//! The collector's subscription slots: under each key, the workers that asked
-//! for a stream and the task that streams for them.
-
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
 };
 
-use super::subscription::SubscriptionKind;
-use crate::identity::basic::Worker;
+use tokio::sync::watch;
 
-/// A worker that asked for its slot's stream. A slot keeps no worker alive.
-struct Member {
-    worker: Weak<dyn Worker>,
-    model_id: String,
-    kind: SubscriptionKind,
+use super::subscription::SubscriptionKind;
+use crate::{identity::basic::Worker, metrics::writers::Metrics, runtime::WorkerRuntime};
+
+pub(super) struct Member {
+    pub worker: Weak<dyn Worker>,
+    pub runtime: Option<Weak<WorkerRuntime>>,
+    pub unavailable: Option<metrics::Gauge>,
+    pub model_id: String,
+    pub kind: SubscriptionKind,
 }
 
-/// One slot: its members by worker URL, and its task.
+/// Whether a stream may reach a worker object: the registry holds it.
+pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
+type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
+
 struct EngineSlot<T> {
     members: HashMap<String, Member>,
     task: Option<T>,
@@ -32,13 +35,12 @@ impl<T> Default for EngineSlot<T> {
 }
 
 impl<T> EngineSlot<T> {
-    /// The stream the members ask for, its carrier and the carrier's model:
-    /// events where a member asks for them, carried by the lowest rank that
-    /// asks for that kind. A member whose object is gone asks for nothing.
-    fn wants(&self) -> Option<(SubscriptionKind, Arc<dyn Worker>, String)> {
+    /// Events where a member asks for them, carried by the lowest rank that asks for that kind;
+    /// only a member whose object `held` passes asks.
+    fn wants(&self, held: Held<'_>) -> Option<Wanted> {
         self.members
             .iter()
-            .filter_map(|(url, member)| Some((url, member, member.worker.upgrade()?)))
+            .filter_map(|(url, member)| Some((url, member, member.worker.upgrade().filter(held)?)))
             .min_by_key(|(url, member, worker)| {
                 let loads = member.kind != SubscriptionKind::Events;
                 (loads, worker.dp_rank(), *url)
@@ -52,12 +54,17 @@ impl<T> EngineSlot<T> {
 /// map of them would.
 pub(super) struct Slots<T> {
     engines: HashMap<String, EngineSlot<T>>,
+    /// Each member's slot, by the member's URL: a URL has one member.
+    keys: HashMap<String, String>,
+    pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
 }
 
 impl<T> Default for Slots<T> {
     fn default() -> Self {
         Self {
             engines: HashMap::new(),
+            keys: HashMap::new(),
+            leaving: HashMap::new(),
         }
     }
 }
@@ -87,6 +94,7 @@ impl<T> Slots<T> {
 
     /// Empty every slot: the members are dropped and the tasks handed out.
     pub(super) fn drain(&mut self) -> Vec<(String, T)> {
+        self.keys.clear();
         self.engines
             .drain()
             .filter_map(|(key, slot)| Some((key, slot.task?)))
@@ -94,7 +102,7 @@ impl<T> Slots<T> {
     }
 
     /// `worker` asks for a `kind` stream of the slot under `key`, in place of
-    /// the member the slot had under its URL.
+    /// the member under its URL, whichever slot held it.
     pub(super) fn join(
         &mut self,
         key: &str,
@@ -104,18 +112,63 @@ impl<T> Slots<T> {
     ) {
         let member = Member {
             worker: Arc::downgrade(worker),
+            runtime: worker.runtime_state().as_ref().map(Arc::downgrade),
+            unavailable: (kind == SubscriptionKind::Events)
+                .then(|| Metrics::kv_events_unavailable_gauge(worker.url())),
             model_id,
             kind,
         };
+        let filed = self.keys.get(worker.url()).filter(|old| *old != key);
+        if let Some(old) = filed.cloned() {
+            self.leave(&old, worker.url());
+        }
+        self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
         slot.members.insert(worker.url().to_string(), member);
     }
 
-    pub(super) fn leave(&mut self, key: &str, worker_url: &str) {
-        if let Some(slot) = self.engines.get_mut(key) {
-            slot.members.remove(worker_url);
-            self.prune(key);
-        }
+    pub(super) fn member(&self, key: &str, url: &str) -> Option<&Member> {
+        self.engines.get(key)?.members.get(url)
+    }
+
+    pub(super) fn leave(&mut self, key: &str, worker_url: &str) -> Option<Member> {
+        let left = self.engines.get_mut(key)?.members.remove(worker_url)?;
+        self.keys.remove(worker_url);
+        self.prune(key);
+        Some(left)
+    }
+
+    pub(super) fn key_of(&self, worker_url: &str) -> Option<&str> {
+        self.keys.get(worker_url).map(String::as_str)
+    }
+
+    pub(super) fn workers(&self, key: &str, held: Held<'_>) -> Vec<Arc<dyn Worker>> {
+        let slot = self.engines.get(key);
+        let members = slot.into_iter().flat_map(|slot| slot.members.values());
+        let live = members.filter_map(|member| member.worker.upgrade().filter(held));
+        live.collect()
+    }
+
+    pub(super) fn events_members(&self, key: &str, held: Held<'_>) -> Vec<Arc<dyn Worker>> {
+        self.engines
+            .get(key)
+            .into_iter()
+            .flat_map(|s| s.members.values())
+            .filter(|m| m.kind == SubscriptionKind::Events)
+            .filter_map(|m| m.worker.upgrade().filter(held))
+            .collect()
+    }
+
+    pub(super) fn has_events_member(&self, model: &str, held: Held<'_>) -> bool {
+        let ok = |m: &Member| {
+            m.kind == SubscriptionKind::Events
+                && m.model_id == model
+                && m.worker.upgrade().as_ref().is_some_and(held)
+        };
+        self.engines
+            .values()
+            .flat_map(|s| s.members.values())
+            .any(ok)
     }
 
     /// Whether the slot's member under `worker`'s URL is this object (the
@@ -127,9 +180,8 @@ impl<T> Slots<T> {
             .is_some_and(|member| std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)))
     }
 
-    /// [`EngineSlot::wants`] of the slot under `key`.
-    pub(super) fn wants(&self, key: &str) -> Option<(SubscriptionKind, Arc<dyn Worker>, String)> {
-        self.engines.get(key)?.wants()
+    pub(super) fn wants(&self, key: &str, held: Held<'_>) -> Option<Wanted> {
+        self.engines.get(key)?.wants(held)
     }
 
     fn prune(&mut self, key: &str) {
@@ -144,7 +196,7 @@ impl<T> Slots<T> {
 mod tests {
     use std::sync::Arc;
 
-    use super::Slots;
+    use super::{Held, Slots};
     use crate::{
         identity::basic::{ConnectionMode, Worker},
         kv_events::SubscriptionKind::{self, Events, Loads},
@@ -153,7 +205,6 @@ mod tests {
 
     const ENGINE: &str = "grpc://slots:9000";
 
-    /// The worker of `rank` of the engine at [`ENGINE`], at the URL `ENGINE@rank`.
     fn rank_worker(rank: usize) -> Arc<dyn Worker> {
         Arc::new(
             BasicWorkerBuilder::new(ENGINE)
@@ -164,14 +215,11 @@ mod tests {
         )
     }
 
-    /// What the slot under [`ENGINE`] wants: the kind, the carrier's rank and the model.
     fn wanted(slots: &Slots<u8>) -> Option<(SubscriptionKind, Option<usize>, String)> {
-        let (kind, carrier, model) = slots.wants(ENGINE)?;
+        let (kind, carrier, model) = slots.wants(ENGINE, &|_| true)?;
         Some((kind, carrier.dp_rank(), model))
     }
 
-    /// A member is the object that joined under its URL: another object under
-    /// the same URL is not held until it joins, and then it takes the place.
     #[test]
     fn a_slot_holds_the_object_that_joined_under_its_url() {
         let mut slots = Slots::<u8>::default();
@@ -191,6 +239,76 @@ mod tests {
 
         slots.leave(ENGINE, replacement.url());
         assert!(!slots.holds(ENGINE, &replacement));
+    }
+
+    /// A URL has one member, in one slot: a worker that joins under another
+    /// key leaves the slot that held its URL, which goes with its last member.
+    #[test]
+    fn a_url_has_one_member_in_one_slot() {
+        let mut slots = Slots::<u8>::default();
+        let (first, second) = (rank_worker(0), rank_worker(0));
+        let url = first.url();
+        assert_eq!(slots.key_of(url), None);
+
+        slots.join(ENGINE, &first, "m".to_string(), Loads);
+        assert_eq!(slots.key_of(url), Some(ENGINE));
+        slots.join(url, &second, "m".to_string(), Events);
+        assert_eq!(
+            slots.key_of(url),
+            Some(url),
+            "the URL moved with its worker"
+        );
+        assert!(slots.holds(url, &second) && !slots.holds(ENGINE, &first));
+        assert!(
+            !slots.engines.contains_key(ENGINE),
+            "the slot it left went with its last member"
+        );
+
+        slots.leave(ENGINE, url);
+        assert_eq!(slots.key_of(url), Some(url), "another slot's leave");
+        slots.leave(url, url);
+        assert_eq!(slots.key_of(url), None);
+
+        slots.join(ENGINE, &first, "m".to_string(), Loads);
+        assert!(slots.drain().is_empty(), "no task");
+        assert_eq!(slots.key_of(url), None, "a drain forgets the URLs too");
+    }
+
+    /// The workers of a slot are its members whose objects are alive and
+    /// held: no other is reached by a stream, and no other carries one.
+    #[test]
+    fn a_slots_workers_are_its_live_members_that_are_held() {
+        let mut slots = Slots::<u8>::default();
+        assert!(slots.workers(ENGINE, &|_| true).is_empty(), "no slot");
+
+        let mut workers: Vec<_> = (0..3).map(rank_worker).collect();
+        for worker in &workers {
+            slots.join(ENGINE, worker, "m".to_string(), Loads);
+        }
+        let elsewhere = rank_worker(3);
+        slots.join("grpc://elsewhere:9000", &elsewhere, "m".to_string(), Loads);
+        let ranks = |slots: &Slots<u8>, held: Held<'_>| {
+            let workers = slots.workers(ENGINE, held);
+            let mut ranks: Vec<_> = workers.iter().map(|worker| worker.dp_rank()).collect();
+            ranks.sort_unstable();
+            ranks
+        };
+        assert_eq!(ranks(&slots, &|_| true), [Some(0), Some(1), Some(2)]);
+        let not_rank_two: Held<'_> = &|worker| worker.dp_rank() != Some(2);
+        assert_eq!(ranks(&slots, not_rank_two), [Some(0), Some(1)]);
+        let carrier = slots.wants(ENGINE, &|worker| worker.dp_rank() != Some(0));
+        assert_eq!(
+            carrier.and_then(|(_, carrier, _)| carrier.dp_rank()),
+            Some(1),
+            "a member that is not held carries nothing"
+        );
+
+        workers.remove(1);
+        assert_eq!(
+            ranks(&slots, &|_| true),
+            [Some(0), Some(2)],
+            "a member whose object is gone is no worker of the slot"
+        );
     }
 
     /// A slot wants events as soon as one member asks for them, carried by the
@@ -226,8 +344,6 @@ mod tests {
         assert_eq!(wanted(&slots), None, "no member's object is left");
     }
 
-    /// A slot stands while it has a member or a task, and goes with the last
-    /// of them. A drain empties every slot and hands out the tasks.
     #[test]
     fn a_slot_stands_while_it_has_a_member_or_a_task() {
         let mut slots = Slots::<u8>::default();
@@ -266,5 +382,32 @@ mod tests {
         assert_eq!(slots.values().copied().collect::<Vec<_>>(), [2]);
         assert_eq!(slots.drain(), [("grpc://elsewhere:9000".to_string(), 2)]);
         assert!(slots.engines.is_empty(), "a drain takes the members too");
+    }
+
+    #[test]
+    fn events_members_and_leave_track_kind_and_runtime() {
+        let mut slots = Slots::<u8>::default();
+        let (events, loads) = (rank_worker(0), rank_worker(1));
+        let events_rt = events.runtime_state().expect("runtime");
+
+        slots.join(ENGINE, &events, "m".to_string(), Events);
+        slots.join(ENGINE, &loads, "m".to_string(), Loads);
+        assert!(slots.has_events_member("m", &|_| true));
+        assert!(!slots.has_events_member("other", &|_| true));
+        assert_eq!(slots.events_members(ENGINE, &|_| true).len(), 1);
+        assert_eq!(
+            slots.member(ENGINE, events.url()).map(|m| m.kind),
+            Some(Events)
+        );
+
+        let left = slots.leave(ENGINE, events.url()).expect("member left");
+        assert_eq!(left.kind, Events);
+        assert!(left
+            .runtime
+            .and_then(|r| r.upgrade())
+            .is_some_and(|rt| Arc::ptr_eq(&rt, &events_rt)));
+        assert!(!slots.has_events_member("m", &|_| true));
+        assert!(slots.events_members(ENGINE, &|_| true).is_empty());
+        assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
     }
 }

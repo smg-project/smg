@@ -1,5 +1,3 @@
-//! Both production ends of an idle gRPC stream, under Tokio's virtual clock.
-
 use tokio::{sync::mpsc, time};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
@@ -9,7 +7,6 @@ use crate::{
     tests::test_utils::connect_gossip, transport::limits::STREAM_IDLE_TIMEOUT,
 };
 
-/// Real stream endpoints keep heartbeats periodic without echoing replies.
 #[tokio::test(start_paused = true)]
 async fn heartbeats_do_not_echo_and_keep_an_idle_stream_open() {
     let addr = "127.0.0.1:0".parse().unwrap();
@@ -34,8 +31,6 @@ async fn heartbeats_do_not_echo_and_keep_an_idle_stream_open() {
     );
     let handler = dialer.spawn_sync_stream_handler(inbound, tx, "A".into(), "B".into());
 
-    // Observe beyond the idle timeout on the same connection. An echo arrives
-    // too early; a missing periodic heartbeat or reply eventually ends it.
     let rounds = STREAM_IDLE_TIMEOUT.as_secs() / STREAM_HEARTBEAT_INTERVAL.as_secs() + 1;
     for round in 0..=rounds {
         let start = time::Instant::now();

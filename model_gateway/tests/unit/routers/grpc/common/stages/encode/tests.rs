@@ -32,8 +32,6 @@ const CONSUMER: [(&str, &str); 2] = [
     ("ec_zmq_addrs", r#"["tcp://127.0.0.1:9101"]"#),
 ];
 
-/// A push handoff plans the one encoder and the consumer's destination;
-/// a pull connector plans no destination.
 #[test]
 fn a_push_handoff_plans_one_encoder_and_the_consumers_destination() {
     let encoder = ec_worker("grpc://127.0.0.1:9000", "ec_producer", &[]);
@@ -56,10 +54,6 @@ fn a_push_handoff_plans_one_encoder_and_the_consumers_destination() {
     assert!(plan.destination.is_none());
 }
 
-/// The push arm refuses what the handoff cannot carry: more than one
-/// sample, more than one encoder without an anchor to fan out on, a
-/// consumer without the transfer; under an anchor the encoders are the
-/// fan-out.
 #[test]
 fn a_push_handoff_refuses_what_it_cannot_carry() {
     use axum::http::StatusCode;
@@ -109,11 +103,6 @@ fn empty_plan_is_empty_and_yields_no_jobs() {
     assert!(dispatch.into_jobs().is_empty());
 }
 
-/// An EPD plan whose encode server is on the direct ZMQ lane assembles
-/// its items inline (no /dev/shm), targets the server over its own
-/// connection with the rendezvous its engine declared, and the dispatch
-/// sends the encode frame on that connection with the rendezvous in it;
-/// a prefill side on the same lane takes the TokenSpeed items.
 #[tokio::test]
 async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous() {
     use std::time::Duration;
@@ -136,8 +125,6 @@ async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous()
     };
 
     let dir = tempfile::tempdir().unwrap();
-    // A rank that declared `ready`, behind a direct-ZMQ worker of `role`,
-    // the backend injected as the connect driver leaves it.
     let connected = |name: &'static str, role: WorkerType, ready: EngineCoreReadyResponse| {
         let dir = dir.path().join(name);
         async move {
@@ -262,9 +249,6 @@ async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous()
     );
 }
 
-/// A rendezvous plan's encode call ends with its request: once the
-/// request has let go of the dispatch's watch, a call the encoder still
-/// holds is cancelled there.
 #[tokio::test]
 async fn an_encode_call_ends_with_its_request() {
     use std::{collections::HashMap, time::Duration};
@@ -281,8 +265,6 @@ async fn an_encode_call_ends_with_its_request() {
         test_engine::serve_on_loopback,
     };
 
-    /// An encoder that holds every call, and hands out what closes when
-    /// the held call is dropped.
     struct Encoder {
         calls: mpsc::UnboundedSender<oneshot::Receiver<()>>,
     }
@@ -328,7 +310,6 @@ async fn an_encode_call_ends_with_its_request() {
         .expect("the encoder holds the call");
     assert_eq!(worker.load(), 1, "a call in flight counts in the load");
 
-    // While the request holds the watch, its call stays open.
     assert!(
         tokio::time::timeout(Duration::from_millis(200), &mut dropped)
             .await
@@ -336,7 +317,6 @@ async fn an_encode_call_ends_with_its_request() {
         "the call was dropped while its request still held the watch"
     );
 
-    // The request is over.
     drop(watch);
     tokio::time::timeout(Duration::from_secs(5), dropped)
         .await
@@ -345,12 +325,6 @@ async fn an_encode_call_ends_with_its_request() {
     assert_eq!(worker.load(), 0, "the load goes with the call");
 }
 
-/// An encode send that fails names its worker with the address masked:
-/// its text is the line the dispatch's supervisor writes at error level.
-/// Every worker here is registered with a password and a token in its
-/// query. The encoder call meets a refused connection, a failed call and
-/// a declined request; the frame's sender meets a worker out of reach,
-/// one without a backend connection and one off the ZMQ lane.
 #[tokio::test]
 async fn a_failed_encode_send_names_its_worker_masked() {
     use tokenspeed_encoder::token_speed_encoder_server::{
@@ -360,7 +334,6 @@ async fn a_failed_encode_send_names_its_worker_masked() {
 
     use crate::routers::grpc::test_engine::serve_on_loopback;
 
-    /// An encoder that fails every call, or declines it.
     struct Encoder {
         fails: bool,
     }
@@ -387,7 +360,6 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         address.port()
     };
     let (failing, declining) = (serving(true).await, serving(false).await);
-    // Nothing listens on port 1: the connection is refused.
     let refusing = 1;
     let with_secrets = |port: u16| format!("http://user:s3cret@127.0.0.1:{port}/?token=s3cret");
     let worker = |port, mode| {
@@ -463,7 +435,6 @@ fn grpc_encode_item() -> PreparedEncodeItem {
     PreparedEncodeItem::tokenspeed(image, false, 0)
 }
 
-/// Ranks sharing a dial address must never inherit a previous registration's key.
 #[tokio::test]
 async fn an_encode_call_sends_the_workers_api_key() {
     use mock_worker::overrides::for_port;
@@ -490,6 +461,8 @@ async fn an_encode_call_sends_the_workers_api_key() {
     assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
     assert_eq!(encoder.key_refusals(), 0);
     let message = credential_refusal(tonic::Code::Unauthenticated).expect("redacted refusal");
+    // The rows share one cached endpoint in order, so a refused row after a keyed one shows no
+    // registration inherits a previous one's key.
     for (rank, key, accepted) in [
         (None, Some(KEY), true),
         (Some(0), Some(KEY), true),
@@ -582,8 +555,6 @@ async fn a_queued_encode_rechecks_its_own_pool_before_sending() {
     engine.abort();
 }
 
-/// A keyed encode worker whose pool no longer allows plaintext gets no
-/// encode call: the call would carry its key in clear text.
 #[tokio::test]
 async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
     use smg_worker::{
@@ -612,8 +583,6 @@ async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
     engine.abort();
 }
 
-/// Encode sends that reach a new endpoint together dial its pool of four
-/// connections between them, not a pool each.
 #[tokio::test]
 async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
     use std::time::Duration;
@@ -622,7 +591,6 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
         .await
         .expect("a loopback listener");
     let endpoint = format!("http://{}", listener.local_addr().expect("its address"));
-    // The peer answers nothing, so each send ends at its bound.
     let sends = futures::future::join_all((0..32).map(|_| {
         tokio::time::timeout(
             Duration::from_millis(200),
@@ -634,8 +602,7 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
             ),
         )
     }));
-    // Every dialled connection is taken and held: one the peer closed
-    // would be dialled again.
+    // Every dialled connection is held open, because one the peer closed would be dialled again.
     let dialled = async {
         let mut held = Vec::new();
         while let Ok(Ok((socket, _))) =
@@ -649,10 +616,6 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
     assert_eq!(dialled, 4);
 }
 
-/// Real `/dev/shm` segments back the encode jobs, so these run only on
-/// Linux. They prove the encode jobs' SHM Drop guards move with the owning
-/// state: dropping it before dispatch reclaims the segment, while a
-/// dispatched item transfers ownership off the guard.
 #[cfg(target_os = "linux")]
 mod shm_lifecycle {
     use std::collections::HashMap;
@@ -671,9 +634,6 @@ mod shm_lifecycle {
         std::path::PathBuf::from("/dev/shm").join(name)
     }
 
-    /// Build a `PreparedEncodeItem` whose encoder input is a freshly-created
-    /// `/dev/shm` segment, plus the path to that segment. The item's `Drop`
-    /// (cleanup_on_drop=true) is expected to unlink the segment.
     fn tokenspeed_item_backed_by_shm() -> (PreparedEncodeItem, std::path::PathBuf) {
         let payload = vec![7u8; 4096];
         let handle: ShmHandle = write_tokenspeed_shm_with(payload.len(), |out| {
@@ -700,13 +660,9 @@ mod shm_lifecycle {
         )
     }
 
-    /// Dropping the owning `ProcessingState` (as a `RequestContext` drop
-    /// would, on early return / cancellation) before dispatch must reclaim
-    /// the encode jobs' `/dev/shm` segments via `PreparedEncodeItem`'s `Drop`.
     #[test]
     fn dropping_state_before_dispatch_reclaims_encode_shm() {
         if !mm_shm_dev_writable() {
-            // Linux container without a usable /dev/shm; skip rather than fail.
             return;
         }
 
@@ -727,13 +683,11 @@ mod shm_lifecycle {
             ..ProcessingState::default()
         };
 
-        // Segment is still live while the state owns the plan.
         assert!(
             path.exists(),
             "SHM segment must stay live until the owning state drops"
         );
 
-        // Drop the state without ever dispatching (cancellation / early return).
         drop(state);
 
         assert!(
@@ -742,10 +696,6 @@ mod shm_lifecycle {
         );
     }
 
-    /// dispatch() disarms the item's own Drop (cleanup_on_drop=false) and
-    /// hands cleanup to the send-path guard, which reclaims the segment after
-    /// the send attempt — so even a failed dispatch reclaims exactly once
-    /// (no leak, and the disarmed Drop cannot double-unlink).
     #[tokio::test]
     async fn dispatch_reclaims_shm_via_send_path_guard() {
         if !mm_shm_dev_writable() {
@@ -754,8 +704,6 @@ mod shm_lifecycle {
 
         let (item, path) = tokenspeed_item_backed_by_shm();
 
-        // Bogus endpoint: the encode RPC fails, but the send-path guard still
-        // reclaims the segment when dispatch() returns.
         let worker = BasicWorkerBuilder::new("http://127.0.0.1:1").build();
         let _ = item
             .dispatch(&worker, EncodeTarget::Grpc, 7, CountAtSend::default())
@@ -768,12 +716,8 @@ mod shm_lifecycle {
     }
 }
 
-/// A prepared input's handoff may take this budget ahead of the pair's send.
-/// A controller's file remembers a lease that its dispatch deadline gave up
-/// for 120 seconds and no longer: Grand Central's
-/// `tracking::lease::REMEMBERED_FOR`, private to that crate. A send said
-/// behind that span is not counted. So the budget stays at that span or
-/// under it, and the two are raised together.
+/// PREPARED_INPUT_TIMEOUT must stay at or under 120 seconds, the span Grand Central's
+/// `tracking::lease::REMEMBERED_FOR` remembers a late lease; raise the two together.
 #[test]
 fn a_prepared_inputs_budget_stays_inside_the_span_a_controller_remembers_a_late_lease() {
     assert!(
@@ -782,7 +726,6 @@ fn a_prepared_inputs_budget_stays_inside_the_span_a_controller_remembers_a_late_
     );
 }
 
-/// The prepared-input handoff: its plan, its job and what both read.
 mod prepared_input_plan {
     use axum::http::StatusCode;
     use openai_protocol::worker::WorkerStatus;
@@ -920,8 +863,6 @@ mod prepared_input_plan {
         assert!(pipeline_ready(&ok, PdPairingMode::Lenient, false));
         assert!(pipeline_ready(&ok, PdPairingMode::Off, false));
 
-        // Overloaded encoders remain ready when `--worker-overload-shed` is off (steering-only),
-        // matching selection's overload fallback, and report not-ready when shedding is enabled.
         let overloaded_registry = WorkerRegistry::new();
         for w in &ok {
             overloaded_registry.register(Arc::clone(w)).unwrap();
@@ -977,8 +918,6 @@ mod prepared_input_plan {
     const IMAGE: common::Modality = common::Modality::Image;
     const VIDEO: common::Modality = common::Modality::Video;
 
-    /// A prepared request over `media`: each reference in prompt order with
-    /// the detail it named.
     fn prepared_over(media: &[(common::Modality, &str, Option<ImageDetail>)]) -> PreparedInputPlan {
         PreparedInputPlan {
             refs: vllm::MediaRefs {
@@ -997,10 +936,6 @@ mod prepared_input_plan {
         }
     }
 
-    /// Make the job of `media` for a ready triplet and compare what goes on the
-    /// wire with `control` and `parts`. The attempt id and the time left are
-    /// drawn inside `job`: both are checked, then set to fixed values, before
-    /// the bytes are compared.
     fn assert_wire_bytes(
         media: &[(common::Modality, &str, Option<ImageDetail>)],
         control: &[u8],
@@ -1039,11 +974,6 @@ mod prepared_input_plan {
         assert_eq!(sent, parts);
     }
 
-    /// A job over three selected encoders, the first of them selected twice
-    /// ahead of the third: each part goes to the encoder the wire module
-    /// names by its place among the selected encoders taken once each, the
-    /// control lists those encoders in that order, and an encoder holds one
-    /// unit of load a part until the job is dropped.
     #[test]
     fn a_job_over_several_encoders_sends_each_part_to_the_encoder_of_its_place() {
         let registry = WorkerRegistry::new();
@@ -1117,9 +1047,6 @@ mod prepared_input_plan {
         assert_eq!([first.load(), second.load(), third.load()], [0, 0, 0]);
     }
 
-    /// Encoders selected as c, a, c, b, a are taken once each, in the order
-    /// of their first selection: c, a, b, which is neither the order of their
-    /// addresses nor the order of their last selection.
     #[test]
     fn a_job_takes_each_encoder_once_in_the_order_of_its_first_selection() {
         let registry = WorkerRegistry::new();
@@ -1185,9 +1112,6 @@ mod prepared_input_plan {
         );
     }
 
-    /// The control and the encode parts of one prepared request, to the byte:
-    /// images and a video with a low detail among them, images that name no
-    /// low or high detail, and a video alone.
     #[test]
     fn build_writes_the_control_and_the_encode_parts_to_the_byte() {
         const A: &str = "https://example.test/a.png";
@@ -1223,8 +1147,6 @@ mod prepared_input_plan {
         );
     }
 
-    /// An encoder the gateway holds no engine connection for fails the send
-    /// with the words the encode watch reports.
     #[tokio::test]
     async fn dispatch_to_an_encoder_without_a_connection_says_so() {
         let encoder: Arc<dyn Worker> = Arc::new(
@@ -1292,7 +1214,6 @@ mod prepared_input_plan {
         }))
         .unwrap()
         .unwrap();
-        // The same image with and without a detail word: its digest differs.
         assert_ne!(plain.hashes()[0], detailed.hashes()[0]);
 
         let workers = selection(ready_workers(|role| {
@@ -1349,7 +1270,6 @@ mod prepared_input_plan {
             ]
         );
 
-        // Text-only requests (even with n > 1) bypass prepared-input completely.
         assert!(prepare_chat_json(serde_json::json!({
             "model": "qwen3-vl",
             "n": 2,
@@ -1437,7 +1357,6 @@ mod prepared_input_plan {
             ("video", 1, 2, 0)
         );
 
-        // Video detail forwards positional `ImageOption.detail` and alters routing digests.
         let video_detailed = prepare_chat_json(serde_json::json!({
             "model": "qwen3-vl",
             "messages": [{"role": "user", "content": [
@@ -1513,11 +1432,6 @@ mod prepared_input_plan {
         }
     }
 
-    /// A chat with media that names a LoRA adapter is refused by the plan,
-    /// before an encoder works: a prepared request holds no adapter, and the
-    /// engine would refuse it behind the encode. A blank name is left to the
-    /// wire builder, more than one sample stays planned, and so does a
-    /// messages request, whose wire request carries no adapter.
     #[test]
     fn a_chat_with_media_and_a_lora_adapter_is_refused_before_an_encoder_works() {
         let chat = |extra: serde_json::Value| {

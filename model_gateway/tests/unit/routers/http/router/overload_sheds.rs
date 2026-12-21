@@ -56,7 +56,6 @@ use crate::{
     tenant::TenantKey,
 };
 
-/// A router over `workers` with no engine yet.
 fn unplaced(workers: Vec<BasicWorker>, shedding: bool) -> Router {
     let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
     router.retry_config.max_retries = 1;
@@ -78,8 +77,6 @@ fn overload_all(router: &Router) {
     }
 }
 
-/// Starts `router`'s engine under `document` with each worker at 8 waiting requests, the flags'
-/// queue limit, so the load limits of the flags' spec find every worker overloaded.
 async fn at_queue_limit(router: &Router, document: &PolicySpec) {
     assert!(
         router.policy_registry.engine().is_none(),
@@ -133,8 +130,6 @@ fn shedding_policy(policy: PolicyConfig) -> PolicySpec {
         .expect("a policy with overload shedding")
 }
 
-/// [`shedding_policy`] bound to `tier=gold`, a label no worker of [`overloaded_fleet`] carries,
-/// so its shed is not an overload shed.
 fn gold_only() -> PolicySpec {
     let mut labelled = shedding_policy(PolicyConfig::RoundRobin);
     labelled.view.labels = vec!["tier=gold".to_owned()];
@@ -153,7 +148,6 @@ fn pool_member(url: &str, pool: &str) -> BasicWorkerBuilder {
         .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
 }
 
-/// Both workers serve `m` and count the chats they receive.
 async fn overloaded_fleet(
     shedding: bool,
     document: &PolicySpec,
@@ -169,7 +163,6 @@ async fn overloaded_fleet(
     (router, [first_taken, second_taken])
 }
 
-/// The chats that reached either worker.
 fn at_workers(taken: &[Arc<AtomicUsize>; 2]) -> usize {
     taken.iter().map(|count| count.load(Ordering::SeqCst)).sum()
 }
@@ -205,7 +198,6 @@ fn told(answer: &Response) -> (StatusCode, &str) {
     (answer.status(), extract_error_code_from_response(answer))
 }
 
-/// A second model makes the body's model necessary even after a placement.
 #[tokio::test(start_paused = true)]
 async fn a_chat_placed_as_a_second_model_registers_is_decided_again_on_its_body() {
     let mut spec = json!(holding_spec(60_000, false));
@@ -256,7 +248,6 @@ async fn a_chat_placed_as_a_second_model_registers_is_decided_again_on_its_body(
     }
 }
 
-/// A carried shed counts only for its model. Only a different model with workers is placed.
 #[tokio::test]
 async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
     let (first, first_taken, first_go) = holding_worker().await;
@@ -270,7 +261,6 @@ async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
         worker_of(&second, "m"),
         worker_of(&other, "other"),
     ];
-    // Every worker is free: only the carried shed refuses a chat of `m`.
     let spec = PolicySpec::preset("round_robin").expect("a stock preset");
     let router = under_spec(workers, true, &spec).await;
     let taken_by_m = [first_taken, second_taken];
@@ -285,7 +275,7 @@ async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
         let mut request = streamed(&chat);
         let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         request.extensions_mut().insert(caller);
-        HandedBackRefusal::carry(&mut request, "m", SelectionRefusal::AllOverloaded);
+        HandedBack::carry_refusal(&mut request, "m", SelectionRefusal::AllOverloaded(None));
         let send = cache_trace::scope(true, async {
             let answer = buffered_chat(&router, request).await;
             (answer, cache_trace::captured_selections())
@@ -302,7 +292,6 @@ async fn a_carried_overload_shed_answers_only_a_body_of_its_model() {
     assert_eq!(at_workers(&taken_by_m), 0);
 }
 
-/// The catch-all binding must not bypass the label when `/generate` names no model.
 #[tokio::test]
 async fn a_request_of_no_model_is_shed_where_no_worker_carries_its_models_label() {
     let (workers, counts) = two_counting_workers(Some("model-a")).await;
@@ -379,15 +368,11 @@ async fn saturation_is_judged_by_the_binding_even_when_the_pool_has_unflagged_wo
             spec["bindings"][0]["labels"] = json!(["tier=gold"]);
         }
         if by_queue {
-            spec["view"]["max_report_age_ms"] = json!(60_000);
             spec["admissions"] = json!({"batch": {"load_limits": {
                 "single": [{"limit": 1, "metrics": [{"name": "load.queued"}]}]
             }}});
             spec["bindings"][0]["admission"] = json!("batch");
         } else {
-            // The flags' spec judges its workers by the load limits it writes,
-            // over a worker's own flag. This case reads the flag, so the
-            // binding names no load limit.
             spec["admissions"] = json!({});
             spec["bindings"][0]["admission"] = json!(null);
             let gold = registry.get_by_url(&first).expect("gold worker");
@@ -541,7 +526,7 @@ async fn a_hidden_filter_keeps_its_shed_reason_and_a_named_refusal_keeps_its_ans
         assert!(rows.is_empty(), "the body may still name another model");
         let counted = (expected == SHED).then_some(SELECTION_SHED);
         assert_eq!(
-            matches!(refusal, SelectionRefusal::AllOverloaded),
+            matches!(refusal, SelectionRefusal::AllOverloaded(_)),
             counted.is_some()
         );
         let send = async { router.selection_answer(STREAMED_SITE, "m", refusal) };
@@ -699,7 +684,6 @@ async fn an_overload_shed_requires_a_routable_worker_in_the_requested_pool() {
         for (pool, code) in [("down", NO_AVAILABLE_WORKERS_CODE), ("busy", SHED.1)] {
             assert_pool_refusal(&router, pool, code).await;
         }
-        // The health filter can also empty the model before the pool rule runs.
         let worker = router
             .worker_registry
             .get_by_url(&busy)
@@ -710,7 +694,6 @@ async fn an_overload_shed_requires_a_routable_worker_in_the_requested_pool() {
     }
 }
 
-/// A pool rule asked only at the pick does not let another pool's worker turn a shed into overload.
 #[cfg(feature = "gateway-api")]
 #[tokio::test(start_paused = true)]
 async fn an_overload_shed_requires_a_ready_worker_of_the_binding_in_the_requested_pool() {
@@ -771,7 +754,7 @@ async fn assert_pool_refusal(router: &Arc<Router>, pool: &str, code: &str) {
             .extensions_mut()
             .insert(caller.with_extension(Arc::clone(&scope)));
         if entry == Entry::CarriedFromAnotherModel {
-            HandedBackRefusal::carry(&mut request, "other", SelectionRefusal::AllOverloaded);
+            HandedBack::carry_refusal(&mut request, "other", SelectionRefusal::AllOverloaded(None));
         }
         let send = cache_trace::scope(true, async {
             let answer = if entry == Entry::Streamed {
@@ -853,7 +836,6 @@ async fn a_streamed_chat_of_another_model_is_not_answered_by_the_shed_of_the_ser
     assert_eq!(at_workers(&taken), 0);
 }
 
-/// A streamed chat is shed as a buffered one, unsent and its body unread.
 #[tokio::test]
 async fn a_streamed_chat_is_shed_as_a_buffered_one_where_every_worker_is_overloaded() {
     let (router, taken) = overloaded_fleet(true, &health_only()).await;
@@ -886,8 +868,6 @@ async fn a_streamed_chat_is_shed_as_a_buffered_one_where_every_worker_is_overloa
     );
     assert_eq!(at_workers(&taken), 0, "a shed chat reaches no worker");
 
-    // A body still open is not read: the refusal comes without its end, and
-    // the body is let go with it.
     let (open, body) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     let request = Request::builder()
         .method(Method::POST)
@@ -906,7 +886,6 @@ async fn a_streamed_chat_is_shed_as_a_buffered_one_where_every_worker_is_overloa
     assert_eq!(at_workers(&taken), 0, "a shed chat reaches no worker");
 }
 
-/// The buffered path checks the body before shedding the chat.
 #[tokio::test]
 async fn a_streamed_chat_whose_worker_edits_the_body_goes_back_unshed() {
     let edits = BasicWorkerBuilder::new("http://127.0.0.1:9")
@@ -943,7 +922,6 @@ async fn a_streamed_chat_whose_worker_edits_the_body_goes_back_unshed() {
     assert_eq!(told(&buffered), SHED);
 }
 
-/// With the gateway's shedding off, a streamed chat is sent on.
 #[tokio::test]
 async fn a_streamed_chat_is_sent_on_to_an_overloaded_worker_where_the_gateway_does_not_shed() {
     let (router, taken) = overloaded_fleet(false, &health_only()).await;
@@ -955,9 +933,6 @@ async fn a_streamed_chat_is_sent_on_to_an_overloaded_worker_where_the_gateway_do
     assert_eq!(at_workers(&taken), 1, "the chat reaches one worker");
 }
 
-/// An IGW gateway whose fleet is regular HTTP alone (as under `--grand-central-address`)
-/// streams through `HTTP_REGULAR` and refuses an overloaded open body unread; once a
-/// non-HTTP-regular worker joins, the layer buffers under `model_selection`.
 #[tokio::test]
 async fn an_igw_gateway_over_regular_http_workers_refuses_an_overloaded_open_body_unread() {
     use crate::{
@@ -1045,7 +1020,6 @@ async fn an_igw_gateway_over_regular_http_workers_refuses_an_overloaded_open_bod
         [r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#]
     );
 
-    // Once a gRPC worker joins the fleet, dispatch is multi-family again and must buffer.
     let grpc_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:10")
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Grpc)
@@ -1066,8 +1040,6 @@ async fn an_igw_gateway_over_regular_http_workers_refuses_an_overloaded_open_bod
     );
 }
 
-/// On an untagged IGW fleet, `StreamBodyState` passes the request route to the
-/// gateway so `/generate` buffers for `missing_model` while chat still streams.
 #[tokio::test]
 async fn an_igw_layer_on_an_untagged_fleet_buffers_generate_and_streams_chat() {
     use crate::{
@@ -1146,9 +1118,6 @@ async fn an_igw_layer_on_an_untagged_fleet_buffers_generate_and_streams_chat() {
     );
 }
 
-/// If an external worker joins under the same model and is selected during
-/// streamed routing, the unconsumed request returns to typed provider dispatch
-/// instead of being forwarded through the regular HTTP router.
 #[tokio::test]
 async fn a_streamed_chat_whose_selected_worker_is_external_returns_to_typed_dispatch() {
     let (url, taken, let_go) = holding_worker().await;
@@ -1180,8 +1149,6 @@ async fn a_streamed_chat_whose_selected_worker_is_external_returns_to_typed_disp
     );
 }
 
-/// A streamed request in IGW mode stays preemptible before its first response
-/// byte so a higher-priority arrival can take the worker slot instead of timing out.
 #[tokio::test]
 async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_priority_arrival() {
     use crate::{
@@ -1306,9 +1273,6 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
     assert_eq!(high_answer.status(), StatusCode::OK);
 }
 
-/// A single-router (non-IGW) HTTP gateway has no separate external provider
-/// router, so a streamed chat placed on an external worker must forward once
-/// instead of handing back and charging admission a second time.
 #[tokio::test]
 async fn a_non_igw_http_gateway_streams_to_an_external_worker_without_double_charging() {
     use crate::{

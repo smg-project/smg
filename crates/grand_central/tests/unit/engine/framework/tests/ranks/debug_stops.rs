@@ -1,5 +1,3 @@
-//! The parent gates these scorer contract checks on `debug_assertions`.
-
 use super::*;
 
 #[derive(Debug)]
@@ -40,7 +38,6 @@ impl Scorer for Says {
     }
 }
 
-/// The following stage accepts a front so the engine checks the rank's declared count.
 fn told(scores: &[f32], said: ScoreFront) {
     let stages = vec![
         WeightedScorer {
@@ -60,7 +57,6 @@ fn a_rank_that_miscounts_its_front_fails_a_debug_build() {
     told(&[1.0, 1.0, 1.0, 1.0], ScoreFront::At(5));
 }
 
-/// Rows behind the front must be at least one spread step below the ceiling.
 #[test]
 #[should_panic(expected = "says said At(4) of scores that read otherwise")]
 fn a_rank_with_a_row_within_a_step_of_its_ceiling_fails_a_debug_build() {
@@ -87,8 +83,6 @@ impl Scorer for Banded {
     }
 }
 
-/// A ranked pass can skip a leading [`ScoreSpread::Alike`] stage. A nonzero band there
-/// would widen ties only in the whole pass.
 #[test]
 #[should_panic(expected = "banded orders nothing and returned a band")]
 fn a_stage_that_orders_nothing_and_returns_a_band_fails_a_debug_build() {
@@ -105,7 +99,6 @@ fn a_stage_that_orders_nothing_and_returns_a_band_fails_a_debug_build() {
     whole_pass(&engine, &request(17), &pool);
 }
 
-/// After an ordering stage, the ranked pass asks `Banded` too.
 fn banded_behind(levels: &[f32]) {
     let stages = vec![
         rank(levels, 8.0, true),
@@ -123,14 +116,12 @@ fn banded_behind(levels: &[f32]) {
     reported(&engine, &request(7), &ranked_pool(9));
 }
 
-/// Four of nine rows at the ceiling fill the targets and let later stages score just the front.
 #[test]
 #[should_panic(expected = "banded orders nothing and returned a band")]
 fn a_band_from_a_stage_that_orders_nothing_fails_a_debug_build_behind_a_front() {
     banded_behind(&[1.0, 0.5, 1.0, 0.0, 1.0, 0.5, 1.0, 0.0, 0.5]);
 }
 
-/// Three of nine cannot fill the targets, so later stages score every row.
 #[test]
 #[should_panic(expected = "banded orders nothing and returned a band")]
 fn a_band_from_a_stage_that_orders_nothing_fails_a_debug_build_where_every_row_is_asked_on() {

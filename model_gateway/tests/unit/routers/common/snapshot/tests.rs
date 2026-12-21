@@ -1,8 +1,3 @@
-//! The gateway's cases over the registry: the routing pools of its value and
-//! their window floors, what the workers of a generation say together, what a
-//! refresh of a worker's cards leaves a reader, and the end of a ZMQ worker's
-//! handshake at its removal (the handshake is the gateway's connector's).
-
 use std::{
     collections::HashSet,
     sync::atomic::{AtomicUsize, Ordering},
@@ -21,8 +16,6 @@ use crate::routers::{
     grpc::backend_client::BasicWorkerBuilder,
 };
 
-/// A gRPC worker of `model` whose card names `window` as its context
-/// window.
 fn worker_with_a_window(url: &str, model: &str, window: u32) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -33,7 +26,6 @@ fn worker_with_a_window(url: &str, model: &str, window: u32) -> Arc<dyn Worker> 
     )
 }
 
-/// The floor of a regular pool whose narrowest window is `window`.
 fn a_regular_floor_of(window: u32) -> WindowFloor {
     WindowFloor {
         budget: Some(window),
@@ -41,9 +33,6 @@ fn a_regular_floor_of(window: u32) -> WindowFloor {
     }
 }
 
-/// A reader of a pool's floor for `model_id`: the narrowest window any
-/// worker names, as the budget's. The pipeline's own rule is its context
-/// check's to hold; these cases hold what the snapshot keeps of a reading.
 fn the_narrowest_window(model_id: &str) -> impl Fn(&[Arc<dyn Worker>]) -> WindowFloor + '_ {
     move |workers| WindowFloor {
         budget: workers
@@ -75,8 +64,6 @@ fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
         &worker,
         vec![ModelCard::new("qwen").with_context_length(4_096)],
     ));
-    // The snapshots drawn before the refresh keep what they answered; the
-    // ones a request draws now read the cards again.
     assert_eq!(floor(&model), Some(a_regular_floor_of(8_192)));
     assert_eq!(floor(&global), Some(a_regular_floor_of(8_192)));
     let model = registry.model_routing_snapshot("qwen").unwrap();
@@ -87,10 +74,6 @@ fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
     );
 }
 
-/// A reader of what a list's workers say together for qwen: the reasoning
-/// parser the first card names, with nothing else said, counted in
-/// `readings`. The stage's own rules are its to hold; the case below holds
-/// what the snapshot keeps of a reading.
 fn the_reasoning_parser_named(
     readings: &AtomicUsize,
 ) -> impl Fn(&[Arc<dyn Worker>]) -> ModelLabels + '_ {
@@ -132,8 +115,6 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
         assert_eq!(parser(&model, "qwen"), Some(Some("qwen3".to_string())));
     }
     assert_eq!(readings.load(Ordering::Relaxed), 1);
-    // A spelling no card answers to is read once and kept; the snapshot
-    // every unknown model shares is the caller's to read.
     for _request in 0..2 {
         assert_eq!(parser(&model, "Qwen"), Some(Some("qwen3".to_string())));
     }
@@ -147,8 +128,6 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
         &worker,
         vec![ModelCard::new("qwen").with_reasoning_parser("olmo3")],
     ));
-    // The snapshot drawn before the refresh keeps what it answered; the one
-    // a request draws now reads the cards again, once.
     assert_eq!(parser(&model, "qwen"), Some(Some("qwen3".to_string())));
     let model = registry.model_routing_snapshot("qwen").unwrap();
     for _request in 0..3 {
@@ -157,9 +136,6 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
     assert_eq!(readings.load(Ordering::Relaxed), 3);
 }
 
-/// A reader that counts the workers it is given in `walked` and says the
-/// spelling it was asked for as the reasoning parser, so a snapshot that
-/// answers one spelling with another's cell shows.
 fn the_spelling_read<'a>(
     spelling: &'a str,
     walked: &'a AtomicUsize,
@@ -190,7 +166,6 @@ fn a_second_spelling_reads_its_labels_without_walking_the_workers() {
         registry.register(Arc::new(worker)).unwrap();
     }
     let walked = AtomicUsize::new(0);
-    // As the stage asks: the kept answer, or the workers read again.
     let parser = |snapshot: &ModelWorkerSnapshot, spelling: &str| {
         let read = the_spelling_read(spelling, &walked);
         let labels = snapshot.labels(spelling, &read).cloned();
@@ -207,8 +182,7 @@ fn a_second_spelling_reads_its_labels_without_walking_the_workers() {
     }
     assert_eq!(walked.load(Ordering::Relaxed), 0, "workers walked");
 
-    // The kept spellings are a fixed few: one past them is the caller's to
-    // read, so what a client writes cannot grow the snapshot.
+    // The kept spellings are a fixed few, so what a client writes cannot grow the snapshot.
     let others = (KEPT_SPELLINGS - 2..KEPT_SPELLINGS).map(|at| format!("qwen-{at}"));
     for spelling in others {
         let read = the_spelling_read(&spelling, &walked);
@@ -251,8 +225,6 @@ fn a_refresh_publishes_the_snapshot_of_every_model_that_holds_the_worker() {
     }
 
     assert!(registry.refresh_models(&worker, cards(4_096)));
-    // One worker under two models: each model's snapshot is published
-    // again, so the next answer of each is read from the new cards.
     for model_id in ["qwen", "llama"] {
         assert_eq!(
             floor(model_id),
@@ -284,8 +256,6 @@ fn a_pools_window_floor_is_kept_with_the_spelling_it_was_read_for() {
         snapshot.window_floor(pool, "qwen", the_narrowest_window("qwen")),
         Some(a_regular_floor_of(8_192))
     );
-    // Another spelling of the model is not answered from the kept figure,
-    // and takes no place: the first spelling stays.
     assert_eq!(
         snapshot.window_floor(pool, "qwen-latest", the_narrowest_window("qwen-latest")),
         None
@@ -294,15 +264,12 @@ fn a_pools_window_floor_is_kept_with_the_spelling_it_was_read_for() {
         snapshot.window_floor(pool, "qwen", the_narrowest_window("qwen")),
         Some(a_regular_floor_of(8_192))
     );
-    // Kept, not read again: cards written past the registry leave this
-    // snapshot's figure as it was read.
     worker.set_models(vec![card(4_096)]);
     assert_eq!(worker.context_length("qwen"), Some(4_096));
     assert_eq!(
         snapshot.window_floor(pool, "qwen", the_narrowest_window("qwen")),
         Some(a_regular_floor_of(8_192))
     );
-    // A pool with no worker binds nothing under any spelling, and keeps none.
     for spelling in ["qwen", "qwen-latest"] {
         assert_eq!(
             snapshot.window_floor(
@@ -323,7 +290,6 @@ fn a_refresh_that_repeats_the_cards_publishes_nothing() {
     let model = registry.model_routing_snapshot("qwen").unwrap();
     let global = registry.global_generation();
 
-    // The cards of its registration, then the cards of an earlier refresh.
     for window in [8_192, 4_096, 4_096] {
         let changed = worker.context_length("qwen") != Some(window);
         let model = registry.model_routing_snapshot("qwen").unwrap();
@@ -366,9 +332,6 @@ fn a_refresh_keeps_the_list_its_order_and_its_handles() {
     let list = registry.get_by_model("qwen");
     let fleet = registry.get_routing_workers();
 
-    // The first and the middle worker: neither moves to the list's end. The
-    // second refresh renames the model: the worker stays where its
-    // registration indexed it and is found there by its handle.
     for (refreshed, card) in [
         (
             &workers[1],
@@ -398,11 +361,6 @@ fn a_refresh_keeps_the_list_its_order_and_its_handles() {
         .all(|(listed, registered)| Arc::ptr_eq(listed, registered)));
 }
 
-/// A pool's list is lent to Grand Central with what the gateway states
-/// of each worker, in the list's order ([`stated_facts`]): the number of
-/// its runtime and transport among it. The list, its cell and its facts
-/// are made at the pool's first lending and handed again at every later
-/// one, and each pool has its own.
 #[test]
 fn a_pool_is_lent_with_the_wire_each_of_its_workers_is_on() {
     let registry = WorkerRegistry::new();
@@ -628,12 +586,8 @@ fn concurrent_global_snapshot_updates_preserve_all_workers() {
     );
 }
 
-/// The writer replaces the prefill worker before the decode worker on
-/// every generation, so in every membership state that ever truly
-/// existed, generation(prefill) >= generation(decode). A rebuild scan
-/// that interleaved with the writer could publish the reverse — an old
-/// prefill paired with a newer decode — which is exactly the torn pair a
-/// live PD selection must never draw from.
+/// The writer replaces the prefill worker before the decode worker, so generation(prefill) >=
+/// generation(decode) in every real state; a torn pair must never be published.
 #[test]
 fn global_snapshot_never_publishes_a_torn_generation() {
     use std::sync::atomic::AtomicBool;
@@ -812,10 +766,8 @@ fn routing_pools_filter_regular_workers_by_transport() {
         urls(RoutingPool::GrpcPipelineRegular),
         HashSet::from(["grpc://regular".to_string(), "zmq://regular".to_string()])
     );
-    // The disaggregated pools hold gRPC workers and the direct-ZMQ engines
-    // whose wire carries the rendezvous and the encode request: a ZMQ
-    // prefill worker on another wire that slipped past registration
-    // must not appear.
+    // The disaggregated pools hold gRPC workers and direct-ZMQ engines whose wire carries the
+    // rendezvous and the encode request.
     assert_eq!(
         urls(RoutingPool::GrpcPrefill),
         HashSet::from(["grpc://prefill".to_string(), "zmq://ts-prefill".to_string()])
@@ -881,9 +833,8 @@ fn connecting_zmq_worker(dir: &std::path::Path) -> Arc<BasicWorker> {
     worker
 }
 
-/// A removed worker's ZMQ handshake driver must not outlive its registry
-/// entry: it holds the worker's socket binds until it lands, which would
-/// fail a re-registration at the same URL.
+/// A removed worker's ZMQ handshake driver must not outlive its registry entry: it holds the
+/// worker's socket binds until it lands, which would fail a re-registration at the same URL.
 #[tokio::test]
 async fn remove_aborts_the_zmq_handshake_driver() {
     let dir = tempfile::tempdir().unwrap();
@@ -901,8 +852,6 @@ async fn remove_aborts_the_zmq_handshake_driver() {
     );
 }
 
-/// Same for a replacement: it brings its own backend-client slot, so the
-/// old instance's driver could only collide with the new worker's connect.
 #[tokio::test]
 async fn replace_aborts_the_replaced_workers_zmq_handshake_driver() {
     let dir = tempfile::tempdir().unwrap();
@@ -927,9 +876,6 @@ async fn replace_aborts_the_replaced_workers_zmq_handshake_driver() {
     );
 }
 
-/// The registry holds no generation for a model it never saw, where the
-/// routing read answers the empty one: a reader that asks whether a model
-/// has a generation is told of none that nobody published.
 #[test]
 fn a_model_the_registry_never_saw_has_no_generation() {
     let registry = WorkerRegistry::new();
@@ -942,7 +888,6 @@ fn a_model_the_registry_never_saw_has_no_generation() {
     assert!(registry.get_routing_snapshot("never-seen").is_empty());
 }
 
-/// `EncodeColumns::prepared_input` is computed once per generation and reads 0 workers per decision.
 #[test]
 fn encode_columns_prepared_input_reads_do_not_grow_with_encoders() {
     let make_encoder = |url: &str, runtime: RuntimeType| -> Arc<dyn Worker> {
@@ -1077,7 +1022,6 @@ fn cold_list_on_request_path_takes_no_routing_summaries_lock_and_builds_no_summa
         "RoutingSnapshot::of must build summaries off the request path: {counts_before:?}"
     );
 
-    // Hold every worker's routing_summaries mutex across cold list lending and cold ListCell fills.
     let guards: Vec<_> = runtimes
         .iter()
         .map(|rt| rt.lock_routing_summaries_for_test())
@@ -1197,7 +1141,6 @@ fn repeated_spec_reloads_on_unchanged_snapshot_keep_one_summary_per_worker() {
         .iter()
         .map(|rt| rt.live_routing_summary_count())
         .collect();
-    // Steady state is `models served + 1` (each indexed model generation plus the fleet generation).
     assert_eq!(steady_counts, vec![2, 3, 5, 2, 2]);
     let steady_overflow: Vec<_> = runtimes
         .iter()
@@ -1226,7 +1169,6 @@ fn repeated_spec_reloads_on_unchanged_snapshot_keep_one_summary_per_worker() {
     let single_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(first_single)));
     let pair_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(first_pair)));
 
-    // Exercise both unchanged-snapshot ListCell reloads and production `publish_again()` reloads.
     let mut prev_cell = std::ptr::null();
     for gen in 1..=9u64 {
         if gen > 1 {

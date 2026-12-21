@@ -3,14 +3,16 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-canary, x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   stable:
     pick: round-robin
   next:
     pick: round-robin
 sessions:
-  sticky:
-    sticky_header: x-session-id
+  sticky: {}
 bindings:
   - match: { model: "*" }
     profile: stable

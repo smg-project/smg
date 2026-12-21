@@ -31,8 +31,7 @@ use crate::{
     lane_map::ChainBlockMap,
 };
 
-/// Bits of a worker id below the shard number; a shard holds at most `1 << SHARD_SHIFT` worker
-/// slots (the chain index allows 1,024).
+/// A shard holds at most `1 << SHARD_SHIFT` worker slots (the chain index allows 1,024).
 pub const SHARD_SHIFT: u32 = 16;
 
 const LOCAL_MASK: u32 = (1 << SHARD_SHIFT) - 1;
@@ -40,7 +39,6 @@ const LOCAL_MASK: u32 = (1 << SHARD_SHIFT) - 1;
 /// A chain index per shard; see the module documentation.
 pub struct ShardedChainIndex {
     shards: Box<[ChainIndex]>,
-    /// Where the next worker interned without a shard goes (round robin).
     next_shard: AtomicUsize,
 }
 
@@ -79,7 +77,6 @@ impl ShardedChainIndex {
         &self.shards[shard]
     }
 
-    /// Lowers every shard's arena cap so a test reaches the caps in a few stores.
     #[cfg(test)]
     pub(crate) fn lower_arena_cap(&mut self, words: usize) {
         for shard in &mut self.shards {
@@ -124,8 +121,8 @@ impl ShardedChainIndex {
             .map(|local| Self::global(shard, local))
     }
 
-    /// Intern `name`, in the shard it already has or else the next one round robin: for a
-    /// caller without a placement of its own.
+    /// Intern `name`, in the shard it already has or else the next one round robin: for a caller
+    /// without a placement of its own.
     pub fn intern_worker(&self, name: &str) -> Result<u32, WorkerIdExhausted> {
         if let Some(id) = self.worker_id(name) {
             return Ok(id);
@@ -138,7 +135,6 @@ impl ShardedChainIndex {
         self.intern_worker_in(shard, name)
     }
 
-    /// The id of an interned worker.
     pub fn worker_id(&self, name: &str) -> Option<u32> {
         self.shards.iter().enumerate().find_map(|(shard, index)| {
             index
@@ -182,7 +178,6 @@ impl ShardedChainIndex {
         self.index_of(worker).is_held(map, key)
     }
 
-    /// Blocks `worker` holds.
     pub fn worker_block_count(&self, worker: u32) -> usize {
         self.index_of(worker)
             .worker_block_count(Self::local_id(worker))
@@ -203,8 +198,7 @@ impl ShardedChainIndex {
         self.shards.iter().map(ChainIndex::entry_count).sum()
     }
 
-    /// Score every worker by how many leading blocks of the request it holds; the union over
-    /// the shards. With `early_exit`, the workers holding the first block, each scored 1.
+    /// With `early_exit`, only the workers holding the first block are scored, each scored 1.
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
         if let [only] = &*self.shards {
             return only.find_matches(content_hashes, early_exit);
@@ -221,9 +215,9 @@ impl ShardedChainIndex {
         out
     }
 
-    /// The lookup behind [`find_matches`](Self::find_matches) for callers with their own hash
-    /// type and result shape, over every shard: `report` receives `(worker, score)` once per
-    /// worker with a non-empty prefix. Returns the runs walked, summed over the shards.
+    /// The lookup behind [`find_matches`](Self::find_matches) for callers with their own hash type
+    /// and result shape, over every shard: `report` receives `(worker, score)` once per worker with
+    /// a non-empty prefix.
     pub fn score_into<T>(
         &self,
         content_hashes: &[T],
@@ -240,7 +234,6 @@ impl ShardedChainIndex {
         let first = hash_of(first);
         let mut walked = 0;
         for (shard, index) in self.shards.iter().enumerate() {
-            // If no root run starts with the first block, the shard holds none of the request.
             let Some(entry) = index.head_entry(first) else {
                 continue;
             };
@@ -257,11 +250,8 @@ impl ShardedChainIndex {
         walked
     }
 
-    /// The lookup over one shard alone, for a caller that fans a lookup out to one thread per
-    /// shard (one per socket) and merges. It walks only that shard's memory; `report` receives
-    /// `(worker, score)` with the worker's global id, the pairs [`score_into`](Self::score_into)
-    /// would report for the shard. Worker sets are disjoint, so the concatenation of every
-    /// shard's reports is `score_into`'s answer. Returns the runs walked on the shard.
+    /// Worker sets are disjoint, so the concatenation of every shard's reports is `score_into`'s
+    /// answer.
     pub fn score_shard_into<T>(
         &self,
         shard: usize,
@@ -329,8 +319,8 @@ impl ShardedChainIndex {
         self.shards.iter().map(ChainIndex::stats).collect()
     }
 
-    /// Every block every worker holds, as `(worker, position, content hash, prefix hash)`,
-    /// with the workers' ids as the caller knows them.
+    /// Every block every worker holds, as `(worker, position, content hash, prefix hash)`, with the
+    /// workers' ids as the caller knows them.
     pub fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
         self.shards
             .iter()

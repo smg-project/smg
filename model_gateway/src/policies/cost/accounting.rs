@@ -1,10 +1,5 @@
-//! Optimistic accounting covers the gap between dispatch and the engine's first KV event or
-//! load report, when a burst of sibling requests could all choose the same worker.
-//!
-//! Book predicted uncached prefill until release or expiry and predict prefix placement.
-//! Choose a `ttl` just above the engine's event lag for both. Key prefixes by chain hash
-//! at block counts 1, 2, 4, … and full length. This probes the deepest shared power of two
-//! with logarithmically many lookups and no per-block index.
+//! Optimistic accounting covers the gap between dispatch and the engine's first KV event or load
+//! report; choose a `ttl` just above the engine's event lag.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,7 +24,6 @@ struct Placement {
 #[derive(Debug, Default)]
 struct State {
     booked: HashMap<Arc<str>, VecDeque<Booking>>,
-    /// Prefix chain hash → workers predicted to hold that prefix, newest last.
     predicted: HashMap<u64, Vec<Placement>>,
     predicted_order: VecDeque<(u64, Instant)>,
 }
@@ -121,9 +115,8 @@ impl OptimisticAccounting {
                 }
             }
         }
-        // Over the bound, evict oldest keys even if live. Otherwise an expired head with
-        // refreshed placements goes to the tail at its latest expiry, beyond `now`, so
-        // this pass cannot revisit it.
+        // Over the bound, evict oldest keys even if live; otherwise an expired head with refreshed
+        // placements goes to the tail at its latest expiry, so this pass cannot revisit it.
         while let Some(&(hash, expiry)) = predicted_order.front() {
             let over_bound = predicted_order.len() > MAX_PREDICTED_KEYS;
             if !over_bound && expiry > now {
@@ -147,7 +140,8 @@ impl OptimisticAccounting {
         }
     }
 
-    /// A request on `url` finished (or produced its first token): release its oldest booking.
+    /// Release the oldest booking on `url`; call it when a request there finishes or produces its
+    /// first token.
     pub fn release(&self, url: &str) {
         let mut state = self.state.lock();
         if let Some(queue) = state.booked.get_mut(url) {
@@ -158,9 +152,8 @@ impl OptimisticAccounting {
         }
     }
 
-    /// Each dispatch books once and each completion releases once. To cover missed completions,
-    /// release the oldest live bookings beyond the router's in-flight count. Return the number
-    /// released, excluding expired bookings already omitted from sums.
+    /// Release the oldest live bookings beyond the router's in-flight count to cover missed
+    /// completions; returns the number released, excluding expired bookings.
     pub fn reconcile(&self, url: &str, in_flight: usize) -> usize {
         let now = Instant::now();
         let mut state = self.state.lock();
@@ -211,7 +204,6 @@ impl OptimisticAccounting {
         found
     }
 
-    /// Drop prefix predictions for `url` while keeping in-flight prefill bookings.
     pub(crate) fn clear_predictions(&self, url: &str) {
         Self::drop_predictions(&mut self.state.lock(), url);
     }

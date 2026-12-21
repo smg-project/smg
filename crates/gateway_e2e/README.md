@@ -62,6 +62,7 @@ A run drains open requests and writes `seen.json` once its script ends, even whe
 A cell whose bed never came up leaves the spec's copy and the logs its programs had written.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 On SIGINT or SIGTERM, the harness ends every running program, waits for it to exit, keeps the run folder, and exits with a failure.
+If its final lines block, it still exits with the signal's code after 2 s, or at once on a second signal.
 Each program's process id is written to `<name>.pid` in the cell's run folder as it starts and removed once the harness has reaped it.
 If the harness is killed outright (for example with SIGKILL) or a program cannot be reaped, its `.pid` file remains so any surviving programs can be found and stopped.
 A later run removes stale `.pid` files and refuses a cell's run folder while a `.pid` file there names a live process.
@@ -157,5 +158,4 @@ Its first request still goes in that band: the idle record can reach the engine 
 
 - A controller runs one replica; a standby follows.
 - A cell runs single workers or prefill/decode pairs; `encode` workers (EPD), disaggregated roles under `controller` and a send `to` a pair worker follow.
-- No word reads the order in which a pair's prefill workers serve: `in_turn` reads the decode worker an answer names (#13259).
 - No check yet holds the cells against the spec's schema, word by word.

@@ -1,15 +1,10 @@
-//! The gateway applies sticky overrides per role. `sticky_for` leaves routing keys to
-//! policies that handle them directly, including `manual` and `consistent_hashing`.
-
 use super::*;
 
-/// An uncapped rule with least requests on both sides. Times are idle TTL and sweep
-/// interval in microseconds, in that order.
+/// Times are idle TTL and sweep interval in microseconds, in that order.
 fn sided_engine(sides: SessionSides, times: Option<(u64, u64)>) -> Engine {
     sided_engine_under(Plan::PdPair, sides, times)
 }
 
-/// Like [`sided_engine`], with the same profile for encode under the three-side plan.
 fn sided_engine_under(plan: Plan, sides: SessionSides, times: Option<(u64, u64)>) -> Engine {
     let rule = SessionRule {
         sides,
@@ -31,7 +26,6 @@ fn sided_engine_under(plan: Plan, sides: SessionSides, times: Option<(u64, u64)>
 const ONE_SIDE: [(SessionSides, usize); 2] =
     [(SessionSides::Decode, 0), (SessionSides::Prefill, 1)];
 
-/// An earlier spec may have left pins on both sides. Here only the named side's expiry moves.
 #[test]
 fn a_rule_reads_no_pin_on_a_side_of_a_pair_it_does_not_name() {
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
@@ -94,7 +88,6 @@ fn a_rule_reads_no_pin_on_a_side_of_a_pair_it_does_not_name() {
     }
 }
 
-/// The named side's claim is visible before either dispatch.
 #[test]
 fn a_rule_claims_no_pin_on_a_side_of_a_pair_it_does_not_name() {
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
@@ -147,7 +140,6 @@ fn a_rule_writes_no_pin_on_a_side_of_a_pair_it_does_not_name() {
     }
 }
 
-/// The same side selection applies to the pair in an EPD plan, including a later decode.
 #[test]
 fn a_rule_names_the_side_of_the_pair_it_covers_under_the_plan_of_three_sides() {
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
@@ -184,10 +176,8 @@ fn a_rule_names_the_side_of_the_pair_it_covers_under_the_plan_of_three_sides() {
     }
 }
 
-/// Delegation lets the profile place this fresh key in either pass. Only the named side claims it.
 #[test]
 fn a_side_the_rule_does_not_name_is_its_profiles_in_both_prefill_runs() {
-    // Only prefill class 1 has a first partner, decode class 1.
     let table = PairTable::new(&[2, 3], &[1, 2, 2]);
     let first = FirstPartners::new(&[1, 1], &[1]);
     let rows = |first_id: u64| -> Vec<Candidate> {
@@ -198,7 +188,6 @@ fn a_side_the_rule_does_not_name_is_its_profiles_in_both_prefill_runs() {
         rows
     };
     let (mut prefills, decodes) = (rows(100), rows(200));
-    // An unhealthy class 1 prefill forces a second pass over all open partners.
     for (healthy, place) in [(true, 0), (false, 1)] {
         prefills[0].health.healthy = healthy;
         let claimed = SessionVerdict::Claimed(WorkerId(100 + u64::from(place)));
@@ -224,8 +213,6 @@ fn a_side_the_rule_does_not_name_is_its_profiles_in_both_prefill_runs() {
     }
 }
 
-/// For one manual side, routing settings give it the rule even without a key. The other
-/// side uses its own profile, as in the gateway's per-role routing (`set_side_policy`).
 #[test]
 fn a_manual_side_the_rule_names_stands_beside_a_side_left_to_its_profile() {
     for (sides, left) in ONE_SIDE {
@@ -269,7 +256,6 @@ fn a_manual_side_the_rule_names_stands_beside_a_side_left_to_its_profile() {
     }
 }
 
-/// If the host shares the table across specs, the omitted side keeps its last expiry.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_side_taken_out_of_the_rules_list_leaves_its_pins_to_the_sweep() {
@@ -301,8 +287,6 @@ fn a_side_taken_out_of_the_rules_list_leaves_its_pins_to_the_sweep() {
     assert_eq!(after.sessions.len(), 1);
 }
 
-/// Spec validation rejects an omitted side that needs the rule. A binding built in code
-/// can bypass validation, so construction checks both sides in debug builds.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "on a side the rule's sides leave out")]
@@ -333,15 +317,14 @@ fn a_decode_side_left_out_under_a_picker_that_waits_for_the_rule_stops_a_debug_b
     let _ = Engine::new(vec![manual_profile()], vec![binding], 1, Needs::default());
 }
 
-/// Without debug assertions the rule still places the omitted manual side because its
-/// picker cannot. Here `Delegate` uses the same in-flight count as `MinLoad`.
 #[test]
 #[cfg_attr(
     debug_assertions,
     should_panic(expected = "on a side the rule's sides leave out")
 )]
 fn a_side_left_out_under_a_picker_that_waits_for_the_rule_is_the_rules_with_no_debug_stop() {
-    // Exercise the non-debug case with
+    // No hosted job builds with debug assertions off, so past the first `Engine::new` this body
+    // runs only by hand, under
     // `--config profile.dev.package.smg-grand-central.debug-assertions=false`.
     for assignment in [Assignment::Delegate, Assignment::MinLoad] {
         for (sides, _) in ONE_SIDE {

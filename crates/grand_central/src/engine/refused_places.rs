@@ -3,9 +3,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 const BLOCK_BITS: u32 = 9;
 const BLOCK: usize = 1 << BLOCK_BITS;
 
-/// Lock-free atomic bitmap of refused positions with a 512-place Fenwick index.
-/// Counts trail the bits while a flip is in flight, and racing flips of one place can push
-/// them out of bounds; reads clamp to bounds.
+/// Counts trail the bits while a flip is in flight, and racing flips of one place can push them out
+/// of bounds; reads clamp to bounds.
 #[derive(Debug)]
 pub struct RefusedSet {
     words: Box<[AtomicU64]>,
@@ -86,7 +85,6 @@ impl super::RefusedPlaces for RefusedSet {
             let skip = except.filter(|&p| {
                 p < places && bits[p / 64].load(Ordering::Acquire) & (1 << (p % 64)) == 0
             });
-            // Resolve the high 23 bits of a u32 position, then inspect at most eight words.
             for bit in (BLOCK_BITS..u32::BITS).rev() {
                 let width = 1 << bit;
                 let middle = first + width;

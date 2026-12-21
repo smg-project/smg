@@ -1,18 +1,5 @@
-//! The names the two wire contracts mirror, each list held by the
-//! compiler: a pattern that names every field of a record with no `..`,
-//! and a `match` that names every case of an enum with no arm for the
-//! rest. A type that gains, loses or renames one stops the build of
-//! whatever states its list.
-//!
-//! The contracts' own check (`tests/plugin/contracts.rs`) states the lists of
-//! the types it holds to the two wires by the two macros here. No such pattern
-//! of a type marked non-exhaustive builds outside this crate, so the lists
-//! of the marked types are stated here, beside the macros, and the check
-//! reads them: a new case of [`TransportClass`] still stops that check
-//! until both wires carry it.
-//!
-//! The package's own tests build this module (`test-util`); no build of a
-//! product has it.
+//! Each list is held by the compiler: a pattern naming every field without `..`, or a `match`
+//! naming every case with no wildcard arm, so a changed type stops the build.
 
 use crate::{
     engine::{
@@ -23,12 +10,8 @@ use crate::{
     tracking::{Lease, LeaseKind, Membership, Outcome, ReleaseReason, Signal, TransportClass},
 };
 
-/// A record's field names in declaration order. The pattern names every
-/// field without `..`, so the type cannot gain, lose or rename one without
-/// the list failing to compile: a wire table held to the list cannot drift
-/// from the record silently. A field written `name as "spelled"` is listed
-/// under the name the contracts spell, the pattern still naming the
-/// struct's own: a pair, both sides checked.
+/// A field written `name as "spelled"` is listed under the name the contracts spell, while the
+/// pattern still names the struct's own field.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! record {
@@ -44,8 +27,6 @@ macro_rules! record {
     }};
 }
 
-/// An enum's variant names in declaration order, by the same proof: a match
-/// without a wildcard arm.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! cases {
@@ -58,7 +39,6 @@ macro_rules! cases {
     }};
 }
 
-/// The fields of [`Outcome`].
 #[must_use]
 pub fn outcome() -> &'static [&'static str] {
     record!(
@@ -77,7 +57,6 @@ pub fn outcome() -> &'static [&'static str] {
     )
 }
 
-/// The cases of [`TransportClass`].
 #[must_use]
 pub fn transport_class() -> &'static [&'static str] {
     cases!(
@@ -93,7 +72,6 @@ pub fn transport_class() -> &'static [&'static str] {
     )
 }
 
-/// The cases of [`ReleaseReason`].
 #[must_use]
 pub fn release_reason() -> &'static [&'static str] {
     cases!(
@@ -110,7 +88,6 @@ pub fn release_reason() -> &'static [&'static str] {
     )
 }
 
-/// The cases of [`Membership`].
 #[must_use]
 pub fn membership() -> &'static [&'static str] {
     cases!(
@@ -127,7 +104,6 @@ pub fn membership() -> &'static [&'static str] {
     )
 }
 
-/// The cases of [`Signal`].
 #[must_use]
 pub fn signal() -> &'static [&'static str] {
     cases!(
@@ -140,7 +116,6 @@ pub fn signal() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`Candidate`].
 #[must_use]
 pub fn candidate() -> &'static [&'static str] {
     record!(
@@ -159,6 +134,7 @@ pub fn candidate() -> &'static [&'static str] {
             load,
             load_sampled_at_micros,
             decode_slot,
+            load_publication,
             session_hit,
             session_in_flight,
             pair_class,
@@ -176,7 +152,6 @@ pub fn candidate() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`AffinityFacts`].
 #[must_use]
 pub fn affinity_facts() -> &'static [&'static str] {
     record!(
@@ -191,7 +166,6 @@ pub fn affinity_facts() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`RequestFacts`].
 #[must_use]
 pub fn request_facts() -> &'static [&'static str] {
     record!(
@@ -228,13 +202,12 @@ pub fn request_facts() -> &'static [&'static str] {
             ring,
             ring_positions,
             decode_ring_positions,
-            held_blocks,
+            held_tokens,
             decode_kv,
         }
     )
 }
 
-/// The fields of [`LoadRow`].
 #[must_use]
 pub fn load_row() -> &'static [&'static str] {
     record!(
@@ -256,7 +229,6 @@ pub fn load_row() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`Constraints`].
 #[must_use]
 pub fn constraints() -> &'static [&'static str] {
     record!(
@@ -278,7 +250,6 @@ pub fn constraints() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`PoolFacts`].
 #[must_use]
 pub fn pool_facts() -> &'static [&'static str] {
     record!(
@@ -299,7 +270,6 @@ pub fn pool_facts() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`ZoneCapacity`].
 #[must_use]
 pub fn zone_capacity() -> &'static [&'static str] {
     record!(
@@ -312,7 +282,6 @@ pub fn zone_capacity() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`MediaCounts`].
 #[must_use]
 pub fn media_counts() -> &'static [&'static str] {
     record!(
@@ -326,7 +295,6 @@ pub fn media_counts() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`Health`].
 #[must_use]
 pub fn health() -> &'static [&'static str] {
     record!(
@@ -341,13 +309,11 @@ pub fn health() -> &'static [&'static str] {
     )
 }
 
-/// The cases of [`HashKind`].
 #[must_use]
 pub fn hash_kind() -> &'static [&'static str] {
     cases!(HashKind, HashKind { Token, Text })
 }
 
-/// The cases of [`SignalSource`].
 #[must_use]
 pub fn signal_source() -> &'static [&'static str] {
     cases!(
@@ -362,7 +328,6 @@ pub fn signal_source() -> &'static [&'static str] {
     )
 }
 
-/// The cases of [`OverloadRegime`].
 #[must_use]
 pub fn overload_regime() -> &'static [&'static str] {
     cases!(
@@ -375,7 +340,6 @@ pub fn overload_regime() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`Target`].
 #[must_use]
 pub fn target() -> &'static [&'static str] {
     record!(
@@ -389,7 +353,6 @@ pub fn target() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`Pair`].
 #[must_use]
 pub fn pair() -> &'static [&'static str] {
     record!(
@@ -404,7 +367,6 @@ pub fn pair() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`Shed`].
 #[must_use]
 pub fn shed() -> &'static [&'static str] {
     record!(
@@ -421,7 +383,6 @@ pub fn shed() -> &'static [&'static str] {
     )
 }
 
-/// The cases of [`LimitAmount`].
 #[must_use]
 pub fn limit_amount() -> &'static [&'static str] {
     cases!(
@@ -437,7 +398,6 @@ pub fn limit_amount() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`Queue`].
 #[must_use]
 pub fn queue() -> &'static [&'static str] {
     record!(
@@ -450,7 +410,6 @@ pub fn queue() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`Trace`].
 #[must_use]
 pub fn trace() -> &'static [&'static str] {
     record!(
@@ -467,7 +426,6 @@ pub fn trace() -> &'static [&'static str] {
     )
 }
 
-/// The fields of [`Lease`].
 #[must_use]
 pub fn lease() -> &'static [&'static str] {
     record!(
@@ -489,7 +447,6 @@ pub fn lease() -> &'static [&'static str] {
     )
 }
 
-/// The cases of [`LeaseKind`].
 #[must_use]
 pub fn lease_kind() -> &'static [&'static str] {
     cases!(
@@ -501,7 +458,6 @@ pub fn lease_kind() -> &'static [&'static str] {
     )
 }
 
-/// The cases of [`LiftedVeto`].
 #[must_use]
 pub fn lifted_veto() -> &'static [&'static str] {
     cases!(

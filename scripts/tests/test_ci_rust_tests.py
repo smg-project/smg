@@ -154,6 +154,22 @@ def closure(members: dict[str, dict], names: list[str]) -> set[str]:
     return seen
 
 
+def feature_closure(manifest: dict, seeds: list[str]) -> set[str]:
+    features = manifest.get("features", {})
+    todo, on = list(seeds), set()
+    while todo:
+        feature = todo.pop()
+        if feature in on:
+            continue
+        on.add(feature)
+        todo.extend(
+            name
+            for name in features.get(feature, [])
+            if not name.startswith("dep:") and "/" not in name
+        )
+    return on
+
+
 class ShardTableTests(unittest.TestCase):
     def test_every_package_is_tested_by_exactly_one_shard(self):
         members = workspace()
@@ -333,18 +349,7 @@ class ShardTableTests(unittest.TestCase):
             for feature in re.search(r"--features ([^\s\"]+)", line).group(1).split(",")
             if feature.startswith(f"{package}/")
         ]
-        features = manifest.get("features", {})
-        on = set()
-        while todo:
-            feature = todo.pop()
-            if feature in on:
-                continue
-            on.add(feature)
-            todo.extend(
-                name
-                for name in features.get(feature, [])
-                if not name.startswith("dep:") and "/" not in name
-            )
+        on = feature_closure(manifest, todo)
         for target in manifest.get("test", []):
             for need in target.get("required-features", []):
                 self.assertIn(need, on, f"the kv shard would skip tests/{target['name']}.rs")
@@ -421,10 +426,10 @@ class ShardTableTests(unittest.TestCase):
             # The crate's reference client, which asks the started binary its
             # decisions: a feature the tests alone turn on, in the example's
             # manifest and in the copy's.
-            client = {"git": "file:///a/checkout", "features": ["client"]}
-            self.assertEqual(dev["smg-grand-central"], client)
+            follower = {"git": "file:///a/checkout", "features": ["follower"]}
+            self.assertEqual(dev["smg-grand-central"], follower)
             ours = own_manifest["dev-dependencies"]["smg-grand-central"]
-            self.assertEqual(ours["features"], ["client"])
+            self.assertEqual(ours["features"], ["follower"])
             # The release profile the stock controller is built with, without
             # its per-package entries: a copy with none builds on cargo's
             # default profile, not the stock build's full LTO in one unit.
@@ -746,6 +751,75 @@ class RunModeTests(unittest.TestCase):
             gc_calls = calls.read_text().splitlines()
             self.assertEqual(len(gc_calls), len(plain_calls) - 1, gc_calls)
             self.assertFalse(any(" --doc " in f" {c} " for c in gc_calls), gc_calls)
+
+
+class LintModeTests(unittest.TestCase):
+    """`lint default-build` checks `smg-grand-central` under the gateway's feature set."""
+
+    def _run_lint_default_build(self) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            calls = Path(tmp) / "calls"
+            calls.write_text("")
+            stub = stubs / "cargo"
+            stub.write_text(
+                '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$CARGO_STUB_CALLS"\nexit 0\n'
+            )
+            stub.chmod(0o755)
+            done = subprocess.run(
+                ["bash", str(SCRIPT), "lint", "default-build"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={
+                    "PATH": f"{stubs}:/usr/bin:/bin",
+                    "CARGO_STUB_CALLS": str(calls),
+                },
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return calls.read_text().splitlines()
+
+    def test_default_build_lints_grand_central_under_the_gateways_feature_set(self):
+        root = tomllib.loads((REPO / "Cargo.toml").read_text())
+        ws_dep = root["workspace"]["dependencies"]["smg-grand-central"]
+        gw_manifest = tomllib.loads((REPO / "model_gateway/Cargo.toml").read_text())
+        gw_dep = gw_manifest["dependencies"]["smg-grand-central"]
+        gc_manifest = tomllib.loads((REPO / "crates/grand_central/Cargo.toml").read_text())
+
+        use_defaults = gw_dep.get("default-features", ws_dep.get("default-features", True))
+        self.assertFalse(use_defaults, "gateway disables smg-grand-central default features")
+        # A gateway default feature can name the crate's features too (`smg-grand-central/<f>`).
+        forwarded = [
+            entry.split("/", 1)[1]
+            for feature in feature_closure(gw_manifest, ["default"])
+            for entry in gw_manifest.get("features", {}).get(feature, [])
+            if entry.split("/", 1)[0].rstrip("?") == "smg-grand-central"
+        ]
+        gw_seeds = list(ws_dep.get("features", [])) + list(gw_dep.get("features", [])) + forwarded
+        gw_closure = feature_closure(gc_manifest, gw_seeds)
+        self.assertNotIn("controller", gw_closure)
+
+        calls = self._run_lint_default_build()
+        operator_call = (
+            "clippy -p smg-grand-central --no-default-features"
+            " --features operator --all-targets -- -D warnings"
+        )
+        self.assertIn(operator_call, calls)
+        pattern = (
+            r"clippy -p smg-grand-central --no-default-features"
+            r" --features (\S+) --all-targets -- -D warnings"
+        )
+        matched = []
+        for call in calls:
+            m = re.fullmatch(pattern, call)
+            if m and feature_closure(gc_manifest, m.group(1).split(",")) == gw_closure:
+                matched.append(call)
+        self.assertTrue(
+            matched,
+            "lint default-build does not clippy smg-grand-central with --all-targets under the "
+            f"gateway's feature set ({sorted(gw_closure)}); calls: {calls}",
+        )
 
 
 class SetupRustParallelismTests(unittest.TestCase):

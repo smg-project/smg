@@ -1,9 +1,3 @@
-//! Responses API routing orchestration.
-//!
-//! Mirrors the delegation pattern in `chat.rs`: the `ExternalRouter` method in
-//! `router.rs` packs borrowed references into [`ResponsesRouterContext`] and
-//! delegates to [`route_responses`].
-
 use std::{sync::Arc, time::Instant};
 
 use axum::{http::HeaderMap, response::Response};
@@ -31,7 +25,6 @@ use crate::{
     worker::{SelectWorkerRequest, WorkerSource},
 };
 
-/// Shared context passed to responses routing functions.
 pub(in crate::openai) struct ResponsesRouterContext<'a> {
     pub workers: &'a Arc<dyn WorkerSource>,
     pub provider_registry: &'a ProviderRegistry,
@@ -80,10 +73,7 @@ pub(in crate::openai) async fn route_responses(
         }
     };
 
-    // Validate mutual exclusivity of conversation and previous_response_id
-    // Treat empty strings as unset to match other metadata paths. The
-    // `conversation` field is a `Option<ConversationRef>` union (bare string
-    // or `{ id }` object); `ConversationRef::is_empty` covers both shapes.
+    // Empty strings count as unset, matching other metadata paths.
     let conversation = body.conversation.as_ref().filter(|c| !c.is_empty());
     let has_previous_response = body
         .previous_response_id

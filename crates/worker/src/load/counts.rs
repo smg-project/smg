@@ -1,19 +1,11 @@
-//! What a load monitor's polls did, as counts its host reads
-//! ([`WorkerMonitor::poll_totals`]).
-//!
-//! The monitor writes series of its own through the process recorder. A host that renders a
-//! recorder of its own cannot read those, so the monitor keeps these counts beside them. Every
-//! count moves in a group's tick alone: no request, no decision and no pushed record adds to one.
-//!
-//! [`WorkerMonitor::poll_totals`]: super::monitor::WorkerMonitor::poll_totals
+//! Every count moves in a group's tick alone: no request, no routing decision and no pushed record
+//! adds to one.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::port::PollMode;
 use crate::metrics::writers::Metrics;
 
-/// Why one fetch of an engine's load brought no report. Each variant is counted under the field
-/// of [`FailureTotals`] with the same name, which describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FetchFailure {
     Transport,
@@ -28,54 +20,28 @@ pub(crate) enum FetchFailure {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FailureTotals {
-    /// The connect, the request or the read of the answer failed on the way: no answer of the
-    /// engine's.
     pub transport: u64,
-    /// The engine (or the host's load source in its place) answered with an error or a
-    /// body that is no load report, among them one past the size the monitor reads.
+    /// Includes a body past the size the monitor reads.
     pub answer: u64,
-    /// The poll's deadline, or the request's own, ended the fetch.
     pub deadline: u64,
-    /// The engine's metrics stated no load gauge.
     pub no_load: u64,
-    /// The engine has no load read for the worker: the call is not implemented, or no native
-    /// load route is there and the worker has no gauges to read instead (its runtime has no gauge
-    /// table, or it is one rank of a data-parallel engine).
     pub unsupported: u64,
-    /// The host had no client for the worker, or no word of its load source in time: not the
-    /// engine's failure.
+    /// Not the engine's failure.
     pub client: u64,
 }
 
-/// What a load monitor's polls did since it was built, as one read answers it
-/// ([`WorkerMonitor::poll_totals`]). The numbers stand through a stop and a start of the monitor:
-/// they are the monitor's, not one run's.
-///
-/// A worker on a connection is one asked over gRPC or ZMQ. A worker over HTTP has no stream and
-/// no arbitration: its read is counted by outcome.
-///
-/// [`WorkerMonitor::poll_totals`]: super::monitor::WorkerMonitor::poll_totals
+/// The numbers stand through a stop and a start of the monitor: they are the monitor's, not one
+/// run's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PollTotals {
-    /// Ticks at which a worker on a connection was polled with no pushed record on file
-    /// ([`PollMode::Poll`]).
     pub polls: u64,
-    /// Ticks at which a worker on a connection was polled because a pushing rank's records went
-    /// quiet ([`PollMode::Fallback`]).
     pub fallbacks: u64,
-    /// Ticks at which a worker on a connection was left to its stream ([`PollMode::Suppressed`]):
-    /// no call was made.
     pub suppressed: u64,
-    /// Fetches over a connection that brought no report.
     pub poll_failures: FailureTotals,
-    /// Reads over HTTP that brought a report.
     pub scrapes: u64,
-    /// Reads over HTTP that brought no report.
     pub scrape_failures: FailureTotals,
-    /// Rank rows of polled answers the monitor published.
     pub rows: u64,
-    /// Named values the report's bounds took out of polled answers.
     pub values_dropped: u64,
 }
 
@@ -109,7 +75,6 @@ impl Failures {
     }
 }
 
-/// The counts behind [`PollTotals`]: one a monitor, added to by its ticks.
 #[derive(Debug, Default)]
 pub(crate) struct PollCounts {
     polls: AtomicU64,
@@ -123,8 +88,6 @@ pub(crate) struct PollCounts {
 }
 
 impl PollCounts {
-    /// One worker's poll decision at a tick, in one step: the monitor's series, and the count
-    /// where the worker is on a connection.
     pub(crate) fn decided(&self, url: &str, mode: PollMode, on_connection: bool) {
         Metrics::record_engine_load_poll(url, mode.as_str());
         if on_connection {

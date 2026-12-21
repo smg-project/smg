@@ -1,7 +1,3 @@
-//! In these pairs, a scorer ordering either side by its rows triggers `Ahead` for
-//! both lists. The first decision must score only workers the route accepts.
-//! The classic gateway's `pair_pass` likewise filters each list before its policy runs.
-
 use tokio::{task::yield_now, time::advance};
 
 use super::{
@@ -39,9 +35,6 @@ async fn loads_kept(engine: &InProcess) {
     panic!("the task keeps no load snapshot");
 }
 
-/// Compare refusing the empty queue by rule with omitting that worker altogether.
-/// `list` selects the side under `least_load` (0 for prefill, 1 for decode).
-/// Its second worker holds four requests. Neither it nor the other side reports load.
 async fn silent_sent_to(list: usize, ruled: bool, names_prefill: bool) -> usize {
     let prefill = if names_prefill {
         "consistent_hashing"

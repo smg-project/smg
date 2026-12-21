@@ -1,5 +1,3 @@
-//! One string tree and one token tree per model.
-
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -7,26 +5,16 @@ use rustc_hash::FxBuildHasher;
 
 use crate::{TenantId, TokenTree, Tree};
 
-/// The trees of one router, by model: a string tree for text prompts and a
-/// token tree for tokenized ones. A model's tree is made on first sight and
-/// never replaced, so a handle on it stays the model's tree.
-///
-/// A tenant is a worker, by the name its router sends to. The owner bounds
-/// the trees ([`Self::evict_string_trees`], [`Self::evict_token_trees`]) and
-/// removes a worker that left ([`Self::remove_tenant`],
-/// [`Self::remove_tenants_from_model`]).
+/// A model's tree is never replaced, so a caller may keep its handle.
 #[derive(Debug)]
 pub struct ModelTrees {
     string_trees: DashMap<String, Arc<Tree>, FxBuildHasher>,
     token_trees: DashMap<String, Arc<TokenTree>, FxBuildHasher>,
-    /// The page of every token tree made here, in tokens.
     page_size: usize,
 }
 
-/// The per-model tree, created on first sight. Reads first: `DashMap::entry` takes the
-/// shard's *exclusive* lock (and allocates a `String` key) on every call, and every request
-/// for a model lands on the same shard, so they would serialize. A shared read plus an `Arc`
-/// clone is uncontended; only a model's first request pays for the insert.
+/// Reads first: `DashMap::entry` takes the shard's exclusive lock on every call, and all requests
+/// for a model hit one shard, so they would serialize.
 fn tree_for_model<V>(
     trees: &DashMap<String, Arc<V>, FxBuildHasher>,
     model_id: &str,
@@ -43,10 +31,8 @@ fn tree_for_model<V>(
 }
 
 impl ModelTrees {
-    /// No tree yet. A token tree made here holds pages of `page_size`
-    /// tokens, one at least.
+    /// No tree yet.
     pub fn new(page_size: usize) -> Self {
-        // Fx hasher: keys are the operator's model ids, read on every request.
         Self {
             string_trees: DashMap::with_hasher(FxBuildHasher),
             token_trees: DashMap::with_hasher(FxBuildHasher),
@@ -105,20 +91,16 @@ impl ModelTrees {
             .collect()
     }
 
-    /// Inserts the empty prompt for `tenant` in the two trees of `model_id`,
-    /// making them if the model is new. The string tree then holds the tenant
-    /// at its root and routes to it before it has served a request. The token
-    /// tree stores no prompt under one page, so it holds nothing for the tenant yet.
+    /// Inserts the empty prompt for `tenant` in the two trees of `model_id`, making them if the
+    /// model is new.
     pub fn add_tenant(&self, model_id: &str, tenant: &str) {
         self.string_tree_or_new(model_id).insert_text("", tenant);
         self.token_tree_or_new(model_id).insert_tokens(&[], tenant);
     }
 
-    /// Purges `tenant` from every model's string and token tree. A removed
-    /// worker's tenant count never grows again, so size-based eviction alone
-    /// would retain its subtree forever.
+    /// A removed worker's tenant count never grows again, so size-based eviction alone would retain
+    /// its subtree forever.
     pub fn remove_tenant(&self, tenant: &TenantId) {
-        // Copied out: a purge can make three passes over a tree, under no lock of this store.
         for tree in self.string_trees() {
             tree.remove_tenant_all(tenant);
         }
@@ -127,8 +109,7 @@ impl ModelTrees {
         }
     }
 
-    /// Purges `tenants` from the two trees of `model_id`, and from no other
-    /// model's.
+    /// Purges `tenants` from the two trees of `model_id`, and from no other model's.
     pub fn remove_tenants_from_model(&self, model_id: &str, tenants: &[TenantId]) {
         if let Some(tree) = self.string_tree(model_id) {
             for tenant in tenants {
@@ -142,10 +123,8 @@ impl ModelTrees {
         }
     }
 
-    /// Evicts every model's string tree down to the size `max_size`
-    /// ([`Tree::evict_tenant_by_size`]) and hands each tree to `each` once
-    /// its own eviction is done. `each` runs under the read guard of the
-    /// model's map entry: it must not make a tree of this store.
+    /// `each` runs under the read guard of the model's map entry: it must not make a tree of this
+    /// store.
     pub fn evict_string_trees(&self, max_size: usize, mut each: impl FnMut(&str, &Tree)) {
         for tree_ref in &self.string_trees {
             let tree = tree_ref.value();
@@ -154,8 +133,7 @@ impl ModelTrees {
         }
     }
 
-    /// [`Self::evict_string_trees`] for the token trees, `max_size` in
-    /// tokens ([`TokenTree::evict_tenant_by_size`]).
+    /// As [`Self::evict_string_trees`], `each` must not make a tree of this store.
     pub fn evict_token_trees(&self, max_size: usize, mut each: impl FnMut(&str, &TokenTree)) {
         for tree_ref in &self.token_trees {
             let tree = tree_ref.value();

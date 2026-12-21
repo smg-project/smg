@@ -35,7 +35,6 @@ async fn pd_router_fails_closed_with_503_for_scoped_inference_pool_requests() {
     let meta =
         RouteRequestMeta::new(TenantKey::from("tenant-a")).with_extension(Arc::clone(&scope));
 
-    // Chat (via route_pd).
     let chat: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "llama-3",
         "messages": [{"role": "user", "content": "hello"}]
@@ -50,7 +49,6 @@ async fn pd_router_fails_closed_with_503_for_scoped_inference_pool_requests() {
         "inference_pool_unsupported_mode"
     );
 
-    // count_tokens.
     let count: CountMessageTokensRequest = serde_json::from_value(json!({
         "model": "llama-3",
         "messages": [{"role": "user", "content": "hello"}]
@@ -65,7 +63,6 @@ async fn pd_router_fails_closed_with_503_for_scoped_inference_pool_requests() {
         "inference_pool_unsupported_mode"
     );
 
-    // health_generate / get_server_info / get_model_info.
     for kind in ["health", "server_info", "model_info"] {
         let mut req = Request::new(Body::empty());
         req.extensions_mut().insert(Arc::clone(&scope));

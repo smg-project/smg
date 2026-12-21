@@ -2,9 +2,6 @@ use serde_json::Value;
 
 use super::*;
 
-/// The media resolution of one image for model "m", which has no media
-/// spec, where a worker would process the media, through a template of
-/// `format`.
 async fn resolve_image_without_a_spec(
     format: ChatTemplateContentFormat,
 ) -> Result<ResolvedMedia, Response> {
@@ -33,12 +30,6 @@ async fn resolve_image_without_a_spec(
     .await
 }
 
-/// Media of a model without a media spec is refused before rendering
-/// when its template takes one string per message, with the capability
-/// code and a sentence naming the modality and the model: neither the
-/// template nor the gateway would write an anchor for it. A template
-/// that takes content parts writes the engine's own placeholders, and
-/// the request goes on to a worker that processes its media.
 #[tokio::test]
 async fn media_nothing_would_anchor_is_refused_before_rendering() {
     let Err(refused) = resolve_image_without_a_spec(ChatTemplateContentFormat::String).await else {
@@ -70,10 +61,6 @@ async fn media_nothing_would_anchor_is_refused_before_rendering() {
         .is_some_and(PlaceholderTokens::is_worker_only));
 }
 
-/// A generation request without media is observed once in
-/// `smg_mm_request_images`, with no images under `none`, ahead of the
-/// return that reads no registry for it. A token count resolves the
-/// same plan and is observed nowhere.
 #[test]
 fn a_request_without_media_is_observed_with_no_images_and_a_token_count_is_not() {
     use llm_tokenizer::mock::MockTokenizer;

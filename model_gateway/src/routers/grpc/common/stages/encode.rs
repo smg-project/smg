@@ -1,30 +1,3 @@
-//! EPD encode stage: plan the encode handoff the selection's runtime takes.
-//!
-//! Runs after client acquisition and before request building and lands its
-//! plan in `ProcessingState::encode_outputs`:
-//!
-//! - a rendezvous handoff: borrows the multimodal intermediate, mints one
-//!   bootstrap room per encode item and serializes the encode payload with
-//!   pixels for the encode workers; request building injects the per-item
-//!   bootstrap info into the prefill request and drops the prefill pixels,
-//!   request execution dispatches the encode jobs alongside the prefill/decode
-//!   dispatch;
-//! - a push handoff: names the encoder the built prompt goes to first (under
-//!   an image anchor, the encoders its images fan out to) and the consumer
-//!   destination its transfers go to, and refuses what the handoff cannot
-//!   carry; request execution runs that encode call before the
-//!   prefill/decode dispatch;
-//! - a prepared-input handoff: its plan is made ahead of preparation
-//!   ([`plan_prepared_input`], which the pipeline calls behind its switch),
-//!   so its refusals answer before tokenization and selection; the stage
-//!   itself only refuses a selection that names the handoff without that
-//!   plan, and request execution builds one job an attempt
-//!   ([`PreparedInputPlan::job`]) and starts it with the prefill/decode
-//!   dispatch.
-//!
-//! Also owns the rendezvous items' assembly and transport-specific tensor
-//! payloads; the sends to the encode workers live in the backend layer.
-
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -94,9 +67,6 @@ use crate::routers::{
     },
 };
 
-/// No-op unless the request is multimodal and worker selection produced encode
-/// assignments; otherwise `encode_outputs` stays `None` and downstream stages
-/// take the plain prefill path.
 pub(crate) struct EncodeStage;
 
 impl EncodeStage {
@@ -107,8 +77,6 @@ impl EncodeStage {
 
 #[async_trait]
 impl PipelineStage for EncodeStage {
-    /// Plan the handoff the selection takes: the rendezvous rooms and encode
-    /// jobs, or the push arm's encoder and destination.
     async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
         let Some(workers) = ctx.state.workers.as_ref() else {
             return Ok(());
@@ -120,11 +88,8 @@ impl PipelineStage for EncodeStage {
             return Ok(());
         }
 
-        // Under SGLang prepared-input EPD, media encoding is planned ahead of
-        // preparation and dispatched directly during request execution. If a
-        // prepared-input encoder is selected without the SGLang EPD adapter
-        // enabled (e.g., via dynamic registration without `--backend sglang`),
-        // refuse explicitly instead of falling through to Rendezvous.
+        // If a prepared-input encoder is selected without the SGLang EPD adapter enabled, refuse
+        // explicitly instead of falling through to Rendezvous.
         if workers.encode_handoff() == Some(EncodeHandoff::PreparedInput) {
             if matches!(
                 ctx.state.encode_outputs,
@@ -138,10 +103,6 @@ impl PipelineStage for EncodeStage {
             ));
         }
 
-        // Under a push handoff the encoder takes the built prompt during
-        // request execution; the stage names the encoder and the consumer
-        // destination and refuses what the handoff cannot carry. There is no
-        // per-item bootstrap rendezvous.
         if workers.encode_handoff() == Some(EncodeHandoff::Push) {
             let plan = plan_push(
                 ctx.input.request_type.sampling_n(),
@@ -166,9 +127,8 @@ impl PipelineStage for EncodeStage {
             assembly_error_response(&e)
         })?;
 
-        // No items resolved to encode work: leave `encode_outputs` unset so
-        // request building takes the plain prefill path (with pixels) rather
-        // than the pixel-drop encode path.
+        // No items resolved to encode work: leave `encode_outputs` unset so request building takes
+        // the plain prefill path (with pixels).
         if plan.is_empty() {
             return Ok(());
         }
@@ -198,20 +158,15 @@ pub(crate) struct EncodeDispatchPlan {
 pub(crate) struct PreparedEncodeJob {
     item: PreparedEncodeItem,
     target: EncodeTarget,
-    /// The encode worker the job is assigned to: the send goes to it, and
-    /// its load counts the send.
     worker: Arc<dyn Worker>,
     bootstrap_room: i64,
 }
 
-/// The transport that reaches the encode worker of a job.
 pub(crate) enum EncodeTarget {
     /// A gRPC encode worker, by its URL.
     Grpc,
-    /// A TokenSpeed encode server on the direct ZMQ lane: the worker's
-    /// connection carries the request, with the rendezvous the request names
-    /// (the server's own bootstrap address, which the prefill side pulls the
-    /// embedding from).
+    /// On the ZMQ lane the rendezvous is the server's own bootstrap address, which the prefill side
+    /// pulls the embedding from.
     Zmq { rendezvous: EncodeRendezvous },
 }
 
@@ -244,10 +199,7 @@ impl EncodeDispatchPlan {
 }
 
 impl PreparedEncodeJob {
-    /// Sends the job. `count` is made where the encoder's client is called.
     pub(crate) async fn dispatch(self, count: CountAtSend) -> std::result::Result<(), String> {
-        // Booked on its encode worker until the send ends, as a generate
-        // call is on its worker.
         let _load = WorkerLoadGuard::with_key(Arc::clone(&self.worker), None);
         self.item
             .dispatch(
@@ -297,9 +249,8 @@ impl PreparedEncodeItem {
                     .take()
                     .ok_or_else(|| "encode item was already dispatched".to_string())?;
                 *cleanup_on_drop = false;
-                // Stage with bootstrap_room as the slot key (load-bearing), so
-                // into_proto(false) below does not re-stage with a random key.
-                // The ZMQ lane carries the tensor inline, never a remote pull.
+                // Stage with bootstrap_room as the slot key (load-bearing), so into_proto(false)
+                // below does not re-stage with a random key.
                 if let (EncodeTarget::Grpc, Some(exporter)) = (&target, mm_rdma_exporter()) {
                     item.encoder_input =
                         stage_tokenspeed_tensor_rdma(exporter, bootstrap_room, item.encoder_input);
@@ -366,11 +317,6 @@ impl Drop for PreparedEncodeItem {
     }
 }
 
-/// The push arm's plan from the selection: the encoder of the prompt (under
-/// an image anchor, the encoders its images fan out to) and the consumer
-/// side's destination, refused where the handoff cannot carry the request
-/// (more than one sample, more than one encoder without an anchor to fan out
-/// on, a consumer without the transfer).
 fn plan_push(
     sampling_n: u32,
     workers: &WorkerSelection,
@@ -508,10 +454,6 @@ fn build_plan(
     })
 }
 
-/// The encode items of an EPD request, assembled for its encode workers
-/// (`inline`: without /dev/shm, for an encode server on the ZMQ lane). A
-/// TokenSpeed prefill worker takes the items' embeddings out of band over
-/// either transport.
 fn prepare_items(
     intermediate: &MultimodalIntermediate,
     clients: Option<&ClientSelection>,
@@ -555,9 +497,6 @@ fn prepare_tokenspeed_items(
         .collect())
 }
 
-/// Display name of the engine runtime behind a client, for diagnostics. Keyed on
-/// the runtime, not the transport: a ZMQ worker reports its engine runtime
-/// (vLLM or TokenSpeed) the same as a gRPC worker for that engine.
 fn backend_name(client: &BackendClient) -> &'static str {
     match client.runtime_type() {
         RuntimeType::Sglang => "SGLang",
@@ -565,33 +504,25 @@ fn backend_name(client: &BackendClient) -> &'static str {
         RuntimeType::Trtllm => "TRT-LLM",
         RuntimeType::Mlx => "MLX",
         RuntimeType::TokenSpeed => "TokenSpeed",
-        // A gRPC/ZMQ worker is always a local runtime; External (an upstream
-        // OpenAI-compatible API, HTTP-proxied), Generic (an unidentified
-        // OpenAI-compatible HTTP backend), and Unspecified never reach here.
+        // A gRPC/ZMQ worker is always a local runtime; External, Generic and Unspecified never
+        // reach here.
         RuntimeType::External | RuntimeType::Generic | RuntimeType::Unspecified => "unknown",
     }
 }
 
-/// Bounded handoff budget for E encode, P layout export, and D admission; once D is
-/// submitted, total decode duration (streaming or buffered) follows `--grpc-request-timeout-secs`.
 /// Grand Central's `tracking::lease::REMEMBERED_FOR` follows this budget: raise the two together.
 const PREPARED_INPUT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Maximum total media reference bytes accepted ahead of encoder dispatch (256 MiB encoder
-/// control budget minus 1 MiB protobuf/JSON framing headroom).
+/// 256 MiB encoder control budget minus 1 MiB protobuf/JSON framing headroom.
 const MAX_MEDIA_REF_BYTES: usize = 255 * 1024 * 1024;
 
-/// Failure preparing a request for SGLang managed EPD, preserving [`MmRefsError`] codes.
 #[derive(Debug)]
 pub(crate) enum PreparedInputError {
-    /// Media reference validation or assembly refusal with its own stable error code.
     MediaRefs(MmRefsError),
-    /// SGLang EPD capability or payload-budget refusal.
     Capability(tonic::Status),
 }
 
 impl PreparedInputError {
-    /// Convert into an HTTP response while preserving `MmRefsError` error codes.
     pub(crate) fn into_response(self) -> Response {
         match self {
             Self::MediaRefs(err) => err.into_response(),
@@ -602,8 +533,6 @@ impl PreparedInputError {
     }
 }
 
-/// Validated media references, standard OpenAI image detail options, routing digest,
-/// and handoff deadline captured ahead of preparation for one SGLang EPD request.
 #[derive(Clone)]
 pub(crate) struct PreparedInputPlan {
     refs: vllm::MediaRefs,
@@ -612,7 +541,6 @@ pub(crate) struct PreparedInputPlan {
     deadline: Instant,
 }
 
-/// Only media enters prepared-input; text keeps ordinary Generate semantics.
 pub(crate) fn plan_prepared_input(
     ctx: &RequestContext,
 ) -> Result<Option<PreparedInputPlan>, PreparedInputError> {
@@ -620,8 +548,6 @@ pub(crate) fn plan_prepared_input(
         RequestType::Chat(body) => (
             media_plan_chat(&body.messages, &body.other),
             body.session_params.is_some() || body.return_hidden_states,
-            // A chat's wire request carries its LoRA adapter. A blank name is
-            // left to the wire builder, which refuses it.
             body.lora_path
                 .as_deref()
                 .is_some_and(|name| !name.trim().is_empty()),
@@ -654,9 +580,8 @@ pub(crate) fn plan_prepared_input(
             "prepared-input requires at most {max_items} media items without session params or hidden states"
         ))));
     }
-    // A prepared request holds no LoRA adapter: the engine refuses one at the
-    // generate call, behind the encode. The refusal answers here instead,
-    // before an encoder works.
+    // The engine refuses a LoRA adapter on a prepared request at the generate call, behind the
+    // encode; refuse here before an encoder works.
     if names_adapter {
         return Err(PreparedInputError::Capability(
             tonic::Status::invalid_argument("prepared-input does not support a LoRA adapter"),
@@ -664,9 +589,8 @@ pub(crate) fn plan_prepared_input(
     }
     check_forwarded_references(&plan).map_err(PreparedInputError::MediaRefs)?;
     let refs = assemble_media_refs(&plan).map_err(PreparedInputError::MediaRefs)?;
-    // The prepared-input wire carries a reference's URL and detail alone:
-    // an item's sizing/sampling hints have no field there, so a hinted request
-    // is refused, never served unsized.
+    // The prepared-input wire carries only a reference's URL and detail, so a request with sizing
+    // hints is refused, never served unsized.
     if refs.items.iter().any(vllm::MediaRef::has_sizing_hints) {
         return Err(PreparedInputError::MediaRefs(MmRefsError::HintUnsupported));
     }
@@ -681,9 +605,6 @@ pub(crate) fn plan_prepared_input(
             ),
         ));
     }
-    // Compute deterministic per-item routing digests (including standard OpenAI detail)
-    // so single-item prompts keep exact cache affinity while multi-item prompts can fan out
-    // contiguous chunks across distinct lightly-loaded encoders.
     let digests: Vec<Vec<u8>> = refs
         .items
         .iter()
@@ -698,7 +619,6 @@ pub(crate) fn plan_prepared_input(
     }))
 }
 
-/// Convert a multimodal [`ImageDetail`] hint into the managed encoder wire enum.
 fn to_prepared_detail(detail: ImageDetail) -> PreparedDetail {
     match detail {
         ImageDetail::Low => PreparedDetail::Low,
@@ -707,7 +627,6 @@ fn to_prepared_detail(detail: ImageDetail) -> PreparedDetail {
     }
 }
 
-/// Compute a deterministic SHA-256 routing digest for one media item and its OpenAI detail level.
 fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(item.modality.to_le_bytes());
@@ -722,12 +641,10 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 }
 
 impl PreparedInputPlan {
-    /// Per-item routing hashes in prompt occurrence order.
     pub(crate) fn hashes(&self) -> &[Vec<u8>] {
         &self.digests
     }
 
-    /// Freeze the workers already chosen by the common EPD policies and populate prepared metadata.
     pub(crate) fn job(
         self,
         generation: &mut sglang_proto::GenerateRequest,
@@ -749,8 +666,6 @@ impl PreparedInputPlan {
         decode
             .prepared_input()
             .ok_or_else(|| tonic::Status::unavailable("missing D capability"))?;
-        // Deduplicate selected encoders while preserving assignment order and verify every
-        // encoder's managed contract against P and D.
         let mut seen_urls = HashSet::with_capacity(assignments.len());
         let mut encoders: Vec<Arc<dyn Worker>> = Vec::with_capacity(assignments.len());
         let mut encoder_receive_endpoints = Vec::with_capacity(assignments.len());
@@ -791,8 +706,6 @@ impl PreparedInputPlan {
                 "prepared input has no media items",
             ));
         }
-        // The wire module takes each item as an image or a video: a reference
-        // that is not a video is an image here.
         let media = self
             .refs
             .items
@@ -856,8 +769,6 @@ impl PreparedInputPlan {
     }
 }
 
-/// One encode part assigned to one native encoder, holding its worker load guard until
-/// the RPC completes or is cancelled.
 pub(crate) struct PreparedInputPart {
     worker: Arc<dyn Worker>,
     request: EncodeRequest,
@@ -865,7 +776,6 @@ pub(crate) struct PreparedInputPart {
 }
 
 impl PreparedInputPart {
-    /// Dispatch the part to its assigned encoder worker while holding its load guard.
     async fn dispatch(
         self,
         timeout: Duration,
@@ -875,8 +785,7 @@ impl PreparedInputPart {
     }
 }
 
-/// Prepared native encode plan spanning one or more encoders; dropping the dispatch future
-/// cancels all in-flight RPCs and releases every encoder's load guard.
+/// Dropping the dispatch future cancels all in-flight RPCs and releases every encoder's load guard.
 pub(crate) struct PreparedInputJob {
     parts: Vec<PreparedInputPart>,
     timeout: Duration,
@@ -884,13 +793,10 @@ pub(crate) struct PreparedInputJob {
 }
 
 impl PreparedInputJob {
-    /// Return the absolute handoff deadline anchored when this prepared request was built.
     pub(crate) fn deadline(&self) -> tokio::time::Instant {
         self.deadline
     }
 
-    /// Send all modality/chunk encode parts concurrently to their assigned SGLang encoders.
-    /// The first part handed to its encoder's client makes `count`.
     pub(crate) async fn dispatch(
         mut self,
         count: CountAtSend,
@@ -909,7 +815,6 @@ impl PreparedInputJob {
     }
 }
 
-/// Build a sample managed EPD capability descriptor for unit tests.
 #[cfg(test)]
 pub(crate) fn test_capability(role: WorkerType, tp_size: u32) -> proto::Capabilities {
     use smg_grpc_client::sglang_managed::{LAYOUT, VERSION};
@@ -934,7 +839,6 @@ pub(crate) fn test_capability(role: WorkerType, tp_size: u32) -> proto::Capabili
     }
 }
 
-/// Construct minimal `SharedComponents` for prepared-input unit tests.
 #[cfg(test)]
 pub(crate) fn test_components() -> Arc<context::SharedComponents> {
     use llm_tokenizer::TokenizerRegistry;

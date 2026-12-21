@@ -1,31 +1,6 @@
-//! Worker service discovery, split so a new source can be added without touching reconciliation.
-//!
-//! - `kubernetes`: the client, reflector lifecycle and Pod-to-desired-worker conversion.
-//! - `file`: rereads a JSON manifest of workers when it changes and on a fixed interval.
-//! - `fs_watch`: the directory watch `file` needs; public so a host's own file readers share it.
-//! - `slurm`: polls Slurm for running jobs whose names map to worker types; a worker per node.
-//! - `consul`: watches a Consul service by blocking query; a worker per instance whose checks pass.
-//! - `snapshot`: the last good snapshot the file, Slurm and Consul providers read; every pass
-//!   reconciles it, and it logs what a read left out.
-//! - `provider`: the contract every provider produces, a `provider::DiscoveredWorker` per worker
-//!   plus the provider's kind.
-//! - `reconciler`: ownership, the registry diff and what is asked of the host's job queue. It sees
-//!   only that contract, never a `Pod`, a Pod UID, or which provider runs beyond its kind.
-//! - `host`: what the providers ask of the hosting process (its registry and job queue).
-//! - `config`: the settings a host reads per provider, and the error a provider refuses them with.
-//! - `series`: the metric series the providers and the reconciler record.
-//! - `runtime`: checks configuration with `validation`, resolves it into the selected provider's
-//!   settings, and starts that provider.
-//!
-//! Each provider is a feature (`kubernetes`, `file`, `slurm`, `consul`); the directory watch has
-//! its own (`fs-watch`), which `file` names. `runtime` refuses settings for a provider the build
-//! does not hold.
-//!
-//! SMG mesh-router peer discovery discovers router peers, not inference workers, and lives in the
-//! gateway's `mesh::discovery` module.
+//! Worker service discovery: providers publish workers, and a shared reconciler diffs them against
+//! the registry.
 
-// A build with no provider leaves the provider contract, the reconciler and the series' recorders
-// uncalled; it serves a host that reads only the settings, the labels and the host trait.
 #![cfg_attr(
     not(any(
         test,

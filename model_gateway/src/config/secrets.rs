@@ -1,5 +1,3 @@
-//! CLI startup and key reload share the same file parsing rules.
-
 use std::path::Path;
 
 use smg_auth::{ApiKeyEntry, Role};
@@ -9,9 +7,7 @@ use super::{ConfigError, ConfigResult, TenantApiKeyEntry};
 #[derive(Debug, Clone, Copy)]
 pub struct SecretFile {
     pub what: &'static str,
-    /// The `ConfigError` field a bad file is reported under.
     pub field: &'static str,
-    /// Expected entry format for errors, empty for single values.
     pub entry: &'static str,
 }
 
@@ -48,8 +44,8 @@ impl SecretFile {
             .map_err(|e| self.bad_file(path, &format!("the file cannot be read: {e}")))
     }
 
-    /// Trim surrounding whitespace, including the newline editors often append. Require one
-    /// nonempty line to catch a misplaced key list or concatenated secrets.
+    /// The file's value with surrounding whitespace trimmed; an error when it is empty or holds
+    /// more than one line.
     pub fn value(&self, path: &Path) -> ConfigResult<String> {
         let content = self.read(path)?;
         let value = content.trim();
@@ -65,8 +61,7 @@ impl SecretFile {
         Ok(value.to_string())
     }
 
-    /// Read one entry per line with [`entries_of`]. Reject files with no entries because an
-    /// empty key list would leave guarded routes open.
+    /// Reject files with no entries because an empty key list would leave guarded routes open.
     pub fn entries(&self, path: &Path) -> ConfigResult<Vec<String>> {
         let content = self.read(path)?;
         let entries = entries_of(&content, &['\n']);
@@ -92,7 +87,8 @@ pub fn entries_of(text: &str, separators: &[char]) -> Vec<String> {
         .collect()
 }
 
-/// A language binding can build its own entry with the key as supplied.
+/// The fields of an `id:name:role:key` control-plane key entry, for a language binding that builds
+/// its own entry.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ControlPlaneApiKeyParts<'a> {
     pub id: &'a str,
@@ -101,7 +97,6 @@ pub struct ControlPlaneApiKeyParts<'a> {
     pub role: Role,
 }
 
-/// Redact the key in logs and assertion failures.
 impl std::fmt::Debug for ControlPlaneApiKeyParts<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ControlPlaneApiKeyParts")
@@ -113,8 +108,7 @@ impl std::fmt::Debug for ControlPlaneApiKeyParts<'_> {
     }
 }
 
-/// Reject malformed `id:name:role:key` entries without echoing them, as they contain the key.
-/// Dropping a key could leave the control plane open or lock out an operator.
+/// Reject malformed entries without echoing them, as they contain the key.
 pub fn control_plane_api_key_parts(key_str: &str) -> ConfigResult<ControlPlaneApiKeyParts<'_>> {
     let parts: Vec<&str> = key_str.splitn(4, ':').collect();
     if parts.len() != 4 {
@@ -144,7 +138,7 @@ pub fn control_plane_api_key_parts(key_str: &str) -> ConfigResult<ControlPlaneAp
     })
 }
 
-/// [`ApiKeyEntry`] stores only the hash of the key parsed by [`control_plane_api_key_parts`].
+/// Parses an `id:name:role:key` entry into an [`ApiKeyEntry`], which keeps only the key's hash.
 pub fn parse_control_plane_api_key(key_str: &str) -> ConfigResult<ApiKeyEntry> {
     let parts = control_plane_api_key_parts(key_str)?;
     Ok(ApiKeyEntry::new(
@@ -152,10 +146,8 @@ pub fn parse_control_plane_api_key(key_str: &str) -> ConfigResult<ApiKeyEntry> {
     ))
 }
 
-/// Check only the `:` in `tenant_id:key`. Reject a missing separator without echoing possible
-/// plaintext credentials. Dropping entries could disable auth entirely with an empty `AuthConfig`.
-/// At startup and reload, `ConfigValidator::tenant_credentials` checks the whole set for empty
-/// fields and duplicate keys, including entries from config files and language bindings.
+/// Checks only the `:`; `ConfigValidator::tenant_credentials` checks the whole set for empty fields
+/// and duplicate keys.
 pub fn parse_tenant_api_key(key_str: &str) -> ConfigResult<TenantApiKeyEntry> {
     let Some((tenant_id, key)) = key_str.split_once(':') else {
         return Err(ConfigError::InvalidValue {

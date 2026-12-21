@@ -3,7 +3,10 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+use smg_worker::{
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    worker::WorkerLoadResponse,
+};
 
 use super::*;
 use crate::engine::in_process::task::tests::{monitor, spawned};
@@ -24,31 +27,21 @@ fn stating(runs: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(|(at, report)| (url(at), report)).collect()
 }
 
-/// The cases' load limit: what each worker reports as running, and what
-/// this host sent it since. `limit` requests a worker.
 fn running_and_sent_of(limit: u32) -> Value {
     let metrics = json!([{ "name": "sent.requests" }, { "name": "load.running" }]);
     json!({ "single": [{ "limit": limit, "metrics": metrics }] })
 }
 
-/// The cases' load limit: what each worker reports as running, and what
-/// this host sent it since. Two requests a worker.
 fn running_and_sent() -> Value {
     running_and_sent_of(2)
 }
 
-/// `document` whose reports stay fresh for a minute.
-fn fresh(mut document: PolicySpec) -> PolicySpec {
-    document.view.max_report_age_ms = Some(60_000);
-    document
-}
-
 fn holding_limit(number: u64, limit: u32) -> PolicySpec {
     let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]);
-    fresh(queued(
+    queued(
         holding(stock("round_robin"), number, running_and_sent_of(limit), 8),
         queues,
-    ))
+    )
 }
 
 /// A request right behind a pushed spec is judged on the last report. The
@@ -61,12 +54,10 @@ fn holding_limit(number: u64, limit: u32) -> PolicySpec {
 /// the push among them.
 #[tokio::test(start_paused = true)]
 async fn a_request_right_behind_a_pushed_spec_is_judged_on_the_last_report() {
-    // Two workers of two requests each: the load limit's ceiling is four.
-    let document = |number| fresh(holding(stock("round_robin"), number, running_and_sent(), 8));
+    let document = |number| holding(stock("round_robin"), number, running_and_sent(), 8);
     let engine = hosted(&document(1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // The last report before the push: one request runs, on the first worker.
     let (feed, channel) = monitor(&stating(&[1, 0]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
@@ -93,7 +84,6 @@ async fn a_request_right_behind_a_pushed_spec_is_judged_on_the_last_report() {
         (vec![3.0], 0),
         "the report's one, the send from before the push and this one"
     );
-    // The ceiling is that report's workers': one more fits, and the next waits.
     let last = place().expect("the fourth part");
     let waits = place().map(|_| ());
     assert!(
@@ -104,13 +94,6 @@ async fn a_request_right_behind_a_pushed_spec_is_judged_on_the_last_report() {
     task.abort();
 }
 
-/// Behind a spec that read no load report the same holds. The task kept
-/// the newest snapshot of the host's channel under that spec too, though
-/// no decision of it read one. So a request right behind the push that
-/// turns a load limit on finds the report published before the push, with
-/// no upkeep between the two. The load limit reads the report's figure
-/// beside the request's own send, and hands out the room that report
-/// leaves.
 #[tokio::test(start_paused = true)]
 async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_report() {
     let mut plain = stock("round_robin");
@@ -118,7 +101,6 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
     let engine = hosted(&plain);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // The last report before the push: one request runs, on the first worker.
     let (feed, channel) = monitor(&stating(&[1, 0]));
     engine.set_loads(channel);
     let task = spawned(engine.run()).await;
@@ -127,8 +109,7 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
         engine.place(&request)
     };
 
-    // Two workers of two requests each: the load limit's ceiling is four.
-    let later = fresh(holding(stock("round_robin"), 2, running_and_sent(), 8));
+    let later = holding(stock("round_robin"), 2, running_and_sent(), 8);
     engine
         .apply(validated(&later))
         .expect("a number above the standing");
@@ -139,7 +120,6 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
         (vec![2.0], 0),
         "the report's one and this send"
     );
-    // The ceiling is that report's workers': two more fit, and the next waits.
     let more = [place(), place()].map(|placed| placed.expect("a part the report leaves"));
     let waits = place().map(|_| ());
     assert!(
@@ -196,13 +176,10 @@ fn a_waiting_ticket_swept_aged_at_the_file_takes_reserved_headroom() {
             })
         };
         let queues = json!([
-            { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-            { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+            { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+            { "priority": -1, "size": 4, "timeout_ms": 60_000 },
         ]);
-        let mut doc = fresh(queued(
-            holding(stock("round_robin"), 1, load_limits, 4),
-            queues,
-        ));
+        let mut doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
         doc.bindings[0]
             .overload
             .get_or_insert_default()
@@ -259,8 +236,6 @@ fn a_waiting_ticket_swept_aged_at_the_file_takes_reserved_headroom() {
     }
 }
 
-/// A local cancellation racing a policy push must retry under the new spec instead of
-/// stranding the departed ticket in order.
 #[test]
 fn a_local_give_up_racing_a_policy_push_removes_the_ticket_under_the_new_spec() {
     use smg_worker::load::state::LoadSnapshot;
@@ -314,91 +289,103 @@ fn a_local_give_up_racing_a_policy_push_removes_the_ticket_under_the_new_spec() 
     );
 }
 
-/// Closing admission between `for_ticket` and `admit` preserves the pre-close aged reservation.
+fn loads_at(runs: &[i32], at: Instant) -> Arc<LoadSnapshot> {
+    let mut map = HashMap::new();
+    for (i, &r) in runs.iter().enumerate() {
+        let mut report = WorkerLoadResponse {
+            sampled_at: Some(at),
+            ..one_rank_load_reqs_only(0, 0.0, 0.0)
+        };
+        report.loads[0].num_running_reqs = r;
+        map.insert(url(i), report);
+    }
+    LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+}
+
+fn aged_spec(sized: bool) -> PolicySpec {
+    let load_limits = if sized {
+        json!({
+            "single": [{
+                "limit": 200,
+                "metrics": [
+                    { "name": "load.running", "multiplier": 100.0 },
+                    { "name": "sent.uncached_tokens" }
+                ]
+            }]
+        })
+    } else {
+        json!({
+            "single": [{
+                "limit": 2,
+                "metrics": [
+                    { "name": "load.running" },
+                    { "name": "sent.requests" }
+                ]
+            }]
+        })
+    };
+    let queues = json!([
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
+    ]);
+    let mut doc = queued(holding(stock("round_robin"), 1, load_limits, 4), queues);
+    doc.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+    doc
+}
+
+fn aged_bed(
+    sized: bool,
+) -> (
+    &'static InProcess,
+    PublishedList,
+    Instant,
+    Arc<LoadSnapshot>,
+) {
+    let engine = hosted(&aged_spec(sized));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    let loads = loads_at(&[1], t0);
+    engine.reported(&loads, t0);
+    (engine, members, t0, loads)
+}
+
+fn ask_aged(
+    engine: &InProcess,
+    members: &PublishedList,
+    loads: &Arc<LoadSnapshot>,
+    ticket: Option<u64>,
+    at: Instant,
+) -> Decision {
+    let mut asks = Asks::of(stated(), Some(members));
+    asks.request.facts.priority = -100;
+    asks.request.facts.prompt_tokens = 10;
+    asks.loads = Some(Arc::clone(loads));
+    let asker = Asker {
+        ticket,
+        wait_left: None,
+        minted_under: LeaseId::OWN,
+        holds: true,
+        gateway: GatewayId::LOCAL,
+        body_tokens: 0,
+    };
+    let doc = engine.in_force();
+    let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
+    own.decide_without_lease_beside(&asks, Some(&asker), at, None)
+        .expect("decision succeeds")
+        .0
+}
+
 #[test]
 fn closing_admission_after_for_ticket_preserves_an_aged_turns_reserved_headroom() {
-    use smg_worker::load::state::LoadSnapshot;
-
     use crate::engine::{decision::Decision, in_process::tickets::tests::at_the_file};
 
-    let snapshot = |runs: &[i32], at: Instant| {
-        let mut map = HashMap::new();
-        for (i, &r) in runs.iter().enumerate() {
-            let mut report = WorkerLoadResponse {
-                sampled_at: Some(at),
-                ..one_rank_load_reqs_only(0, 0.0, 0.0)
-            };
-            report.loads[0].num_running_reqs = r;
-            map.insert(url(i), report);
-        }
-        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
-    };
-
-    let spec_for = |sized: bool| {
-        let load_limits = if sized {
-            json!({
-                "single": [{
-                    "limit": 200,
-                    "metrics": [
-                        { "name": "load.running", "multiplier": 100.0 },
-                        { "name": "sent.uncached_tokens" }
-                    ]
-                }]
-            })
-        } else {
-            json!({
-                "single": [{
-                    "limit": 2,
-                    "metrics": [
-                        { "name": "load.running" },
-                        { "name": "sent.requests" }
-                    ]
-                }]
-            })
-        };
-        let queues = json!([
-            { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-            { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
-        ]);
-        let mut doc = fresh(queued(
-            holding(stock("round_robin"), 1, load_limits, 4),
-            queues,
-        ));
-        doc.bindings[0]
-            .overload
-            .get_or_insert_default()
-            .shed_when_all_vetoed = true;
-        doc
-    };
-
     for sized in [false, true] {
-        let engine = hosted(&spec_for(sized));
-        let members = PublishedList::new(pool(1));
-        let t0 = Instant::now();
-        let loads = snapshot(&[1], t0);
-        engine.reported(&loads, t0);
+        let (engine, members, t0, loads) = aged_bed(sized);
 
-        let ask = |ticket: Option<u64>, at: Instant| {
-            let mut asks = Asks::of(stated(), Some(&members));
-            asks.request.facts.priority = -100;
-            asks.request.facts.prompt_tokens = 10;
-            asks.loads = Some(Arc::clone(&loads));
-            let asker = Asker {
-                ticket,
-                wait_left: None,
-                minted_under: LeaseId::OWN,
-                holds: true,
-                gateway: GatewayId::LOCAL,
-                body_tokens: 0,
-            };
-            let doc = engine.in_force();
-            let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
-            own.decide_without_lease_beside(&asks, Some(&asker), at, None)
-                .expect("decision succeeds")
-                .0
-        };
-
-        let Decision::Queue(queued) = ask(None, t0) else {
+        let Decision::Queue(queued) = ask_aged(engine, &members, &loads, None, t0) else {
             panic!("sized={sized}: band -100 must be held at load 1");
         };
         let id = queued.ticket;
@@ -410,7 +397,7 @@ fn closing_admission_after_for_ticket_preserves_an_aged_turns_reserved_headroom(
             let doc = engine.in_force();
             engine.tickets.close(&*doc, t51);
         });
-        let decision = ask(Some(id), t51);
+        let decision = ask_aged(engine, &members, &loads, Some(id), t51);
         assert!(
             matches!(decision, Decision::Pick(_)),
             "sized={sized}: aged turn must keep pre-close reserved headroom across close, got {decision:?}"
@@ -418,8 +405,69 @@ fn closing_admission_after_for_ticket_preserves_an_aged_turns_reserved_headroom(
     }
 }
 
-/// A sized single retry inspects its returning ticket ahead of holder filtering and verdicts
-/// so a late aged turn runs one decision pass instead of repeating candidate scans.
+#[test]
+fn closing_admission_before_place_preserves_an_aged_turns_reserved_headroom() {
+    use crate::engine::{
+        decision::Decision,
+        in_process::{request::Prompt, tickets::tests::at_the_file},
+        Unplaced,
+    };
+
+    let tokens = [1u32; 10];
+    for sized in [false, true] {
+        let (engine, members, _, _) = aged_bed(sized);
+        let place_req = |ticket: Option<Ticket>| PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+        };
+        let Err(Unplaced::Held(ticket)) = engine.place(&place_req(None)).map(|_| ()) else {
+            panic!("sized={sized}: band -100 must be held at load 1");
+        };
+        let after_hold = Instant::now();
+        engine.sweep(after_hold + Duration::from_millis(51));
+        engine.close_admission();
+        let placed = engine.place(&place_req(Some(ticket)));
+        assert!(
+            placed.is_ok(),
+            "sized={sized}: in-process place must keep reserved headroom after close_admission, got {:?}",
+            placed.err()
+        );
+
+        let (engine, members, t0, loads) = aged_bed(sized);
+        let Decision::Queue(queued) = ask_aged(engine, &members, &loads, None, t0) else {
+            panic!("sized={sized}: band -100 must be held at load 1");
+        };
+        let t51 = t0 + Duration::from_millis(51);
+        engine.sweep(t51);
+        engine.tickets.close(&*engine.in_force(), t51);
+        let decision = ask_aged(engine, &members, &loads, Some(queued.ticket), t51);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "sized={sized}: for_ticket after close must keep reserved headroom, got {decision:?}"
+        );
+
+        let (engine, members, t0, loads) = aged_bed(sized);
+        let Decision::Queue(queued) = ask_aged(engine, &members, &loads, None, t0) else {
+            panic!("sized={sized}: band -100 must be held at load 1");
+        };
+        let t49 = t0 + Duration::from_millis(49);
+        let t51 = t0 + Duration::from_millis(51);
+        at_the_file(move || {
+            engine.sweep(t51);
+            let doc = engine.in_force();
+            engine.tickets.close(&*doc, t51);
+        });
+        let decision = ask_aged(engine, &members, &loads, Some(queued.ticket), t49);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "sized={sized}: turn swept aged and closed before file lock must keep reserved headroom, got {decision:?}"
+        );
+    }
+}
+
 #[test]
 fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
     use smg_worker::load::state::LoadSnapshot;
@@ -452,13 +500,10 @@ fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
         }]
     });
     let queues = json!([
-        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
     ]);
-    let mut doc = fresh(queued(
-        holding(stock("cache_aware"), 1, load_limits, 4),
-        queues,
-    ));
+    let mut doc = queued(holding(stock("cache_aware"), 1, load_limits, 4), queues);
     doc.bindings[0]
         .overload
         .get_or_insert_default()
@@ -529,8 +574,6 @@ fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
     );
 }
 
-/// A sized single retry swept aged ahead of holder filtering preserves its placement-map head
-/// so `sent.uncached_tokens` credits the cached prefix in one decision pass.
 #[test]
 fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
     use smg_worker::load::state::LoadSnapshot;
@@ -539,7 +582,7 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
         decision::{Decision, Overlap},
         framework::admission::{booked::Key, Part, FIRST},
         in_process::{
-            single::tests::{hashed_document, lending_map_of},
+            single::tests::placement_map::{hashed_document, lending_map_of},
             tickets::tests::at_the_file,
         },
     };
@@ -571,13 +614,10 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
         }]
     });
     let queues = json!([
-        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
-        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "limit_percent": 25, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000 },
     ]);
-    let mut doc = fresh(queued(
-        holding(hashed_document(None), 1, load_limits, 4),
-        queues,
-    ));
+    let mut doc = queued(holding(hashed_document(None), 1, load_limits, 4), queues);
     doc.bindings[0]
         .overload
         .get_or_insert_default()
@@ -657,8 +697,8 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
     };
     let held_tokens = overlap.share().held_of(PROMPT);
     assert!(admitted.sent_booked(
-        Key::Seed(pick.trace.seed),
-        FIRST,
+        (doc.spec.generation(), Key::Seed(pick.trace.seed)),
+        (FIRST, false),
         (target.id, target.dp_rank),
         (part, Some(held_tokens)),
     ));
@@ -670,10 +710,6 @@ fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
     );
 }
 
-/// Because `prepare_ticket` leaves granted turns on file until the admission step, a row-wise
-/// filter panic during full KV sample testing (`overlap.rs:name_kept`, ahead of `SteppedBy`)
-/// preserves the ticket and its paid status across unwind without extra unwind bookkeeping,
-/// and unretried tickets still expire at `DISPATCH_TTL`.
 #[test]
 fn a_panicking_filter_on_a_full_kv_sample_preserves_the_tickets_paid_status() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -689,7 +725,9 @@ fn a_panicking_filter_on_a_full_kv_sample_preserves_the_tickets_paid_status() {
         engine::{
             decision::Decision,
             framework::Filter,
-            in_process::{overlap, single::tests::hashed_document, HashSeeds, InProcess},
+            in_process::{
+                overlap, single::tests::placement_map::hashed_document, HashSeeds, InProcess,
+            },
             view::{Candidate, Constraints, RequestFacts},
         },
         stages::StageRegistry,

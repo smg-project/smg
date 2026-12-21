@@ -10,9 +10,8 @@ use crate::{
     },
 };
 
-/// Model persistence belongs to the gateway. Reject model requests with `store=true` (501)
-/// and set `store=false` on model payloads sent upstream. Leave agent requests' `store`
-/// unchanged because the upstream API requires `true` for background agents.
+/// Reject model requests with `store=true` (501) and send `store=false` upstream; leave agent
+/// requests' `store` unchanged because the upstream API requires `true` for background agents.
 pub(crate) async fn request_building(ctx: &mut RequestContext) -> Result<StepResult, Response> {
     if ctx.input.original_request.agent.is_none() && ctx.input.original_request.store {
         return Err(error::not_implemented(
@@ -29,9 +28,6 @@ pub(crate) async fn request_building(ctx: &mut RequestContext) -> Result<StepRes
 
     transform_payload(&mut payload, ctx);
 
-    // For requests with `McpServer` tools, the plan is to validate connectivity before
-    // creating a request-scoped `McpToolSession`. Keep it and the tool loop state on the
-    // context and expose MCP tools upstream only as functions.
     let has_mcp_tools = false;
 
     ctx.processing.payload = Some(payload);

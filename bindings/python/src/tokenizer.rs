@@ -132,10 +132,6 @@ fn caught<T>(work: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Fork safety: the calls in flight, and the hooks around `os.fork()`
-// ---------------------------------------------------------------------------
-
 /// The tokenizer calls running with the GIL released, and the process they
 /// run in: the process id in the high half, the count in the low one. A
 /// count another process left behind (copied into a child forked from C,
@@ -283,10 +279,6 @@ fn register_fork_hooks(py: Python<'_>) -> PyResult<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// The thread pool
-// ---------------------------------------------------------------------------
-
 /// The process a pool was built in: its id and its count of forks.
 type Owner = (u32, u64);
 
@@ -323,9 +315,8 @@ fn pool() -> Result<&'static ThreadPool, Failure> {
     let pool = match current {
         Some((built_in, pool)) if built_in == owner => pool,
         _ => {
-            // Built outside the lock, which a fork must never find held; of
-            // two threads that build at once, the second drops its own pool,
-            // idle.
+            // Built outside the lock, which a fork must never find held; of two threads that build
+            // at once, the second drops its own pool, idle.
             let built = build_pool()?;
             let mut slot = POOL.lock().unwrap_or_else(PoisonError::into_inner);
             match *slot {
@@ -377,9 +368,8 @@ fn build_pool() -> Result<ThreadPool, Failure> {
                  size)"
             ))
         })?;
-    // A worker names its thread when it first runs, so right after `build`
-    // a reader of the process's threads can find a worker still under its
-    // parent's name. One broadcast returns once every worker has run.
+    // A worker names its thread only when it first runs; the broadcast returns once every worker
+    // has run, so each thread carries its name when the pool is returned.
     pool.broadcast(|_| ());
     Ok(pool)
 }
@@ -388,10 +378,6 @@ fn build_pool() -> Result<ThreadPool, Failure> {
 fn in_pool<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, Failure> {
     Ok(pool()?.install(work))
 }
-
-// ---------------------------------------------------------------------------
-// The gateway's warnings during a render
-// ---------------------------------------------------------------------------
 
 /// The warnings the gateway logs while it renders a request (tool-call
 /// `arguments` that are not a JSON object rendered as `{}`, another
@@ -496,10 +482,6 @@ fn captured<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
     let warnings = CAPTURED.replace(outer).unwrap_or_default();
     (result, warnings)
 }
-
-// ---------------------------------------------------------------------------
-// Encode, decode, load
-// ---------------------------------------------------------------------------
 
 /// The ids of an encoding, without copying the plain variants' vectors.
 fn into_ids(encoding: Encoding) -> Vec<u32> {
@@ -682,12 +664,10 @@ fn fingerprint(
         path.parent(),
         path.file_name().and_then(|name| name.to_str()),
     ) {
-        // The file loads whatever its name; and unlike a directory source, a
-        // file source discovers no chat template file beside it.
+        // Unlike a directory source, a file source discovers no chat template file beside it.
         field("source_file", name.as_bytes());
         (dir, Some(name))
     } else {
-        // A model name tiktoken loads: no files.
         field("source", location.as_bytes());
         return Ok(hasher.finalize().to_hex().to_string());
     };
@@ -714,10 +694,6 @@ fn fingerprint(
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
-
-// ---------------------------------------------------------------------------
-// Chat
-// ---------------------------------------------------------------------------
 
 /// What chat rendering reads beyond the tokenizer: the model id requests
 /// render under, and the checkpoint's card.
@@ -1005,17 +981,9 @@ impl PyTokenizer {
         register_fork_hooks(py)?;
         let chat_template = chat_template.map(resolve_chat_template).transpose()?;
         let path = Path::new(source);
-        // A path, made absolute; a name that can only be a path (absolute,
-        // relative to `.` or `~`, or of more than two segments), refused when
-        // it is not there, rather than read as a model name; an OpenAI model
-        // name tiktoken knows, as given (see [`openai_tokenizer`]); any other
-        // name, a Hub id, downloaded here and loaded from its snapshot, which a
-        // pickle then names. The download releases the GIL but counts as no
-        // call in flight: it holds none of this module's locks, and a stalled
-        // one must not stall every fork; it stays off the pool, whose threads
-        // it must not hold.
+        // The download releases the GIL but counts as no call in flight, so a stalled one does not
+        // stall every fork; it stays off the pool, whose threads it must not hold.
         let (location, hub, openai) = if path.exists() {
-            // Read off the absolute path: `.` inside a snapshot is one too.
             let location = absolute(path)?;
             let hub = hub_snapshot(Path::new(&location));
             (location, hub, None)
@@ -1251,8 +1219,6 @@ impl PyTokenizer {
     fn render_chat(&self, py: Python<'_>, request: &str, tokenize: bool) -> PyResult<Rendered> {
         let tokenizer = &*self.inner;
         let chat = &self.chat;
-        // The rendering reaches no rayon: a short request renders here with
-        // the GIL held, a long one with it released.
         let render = || captured(|| caught(|| prepare(tokenizer, chat, request)));
         let (prepared, mut warnings) = if request.len() < INLINE_ENCODE_MAX_BYTES {
             render()
@@ -1274,7 +1240,6 @@ impl PyTokenizer {
             warnings.extend(more);
             Some(token_ids?)
         } else {
-            // The renderer's encode is not needed: dropped unrun.
             drop(encoding);
             None
         };
@@ -1337,8 +1302,6 @@ mod tests {
         );
         assert_eq!(hub_snapshot(Path::new("/models/Qwen3-8B")), None);
         assert_eq!(hub_snapshot(Path::new("/models/snapshots/abc")), None);
-        // `..` counts by name: out of the snapshot, no Hub id; into another
-        // revision, that one's.
         assert_eq!(
             hub_snapshot(&snapshot.join("../../../../models/my-ckpt")),
             None
@@ -1376,8 +1339,6 @@ mod tests {
         assert_eq!(read_card(&file), card);
         fs::write(&config, "not json").expect("config");
         assert_eq!(read_card(dir.path()), (Vec::new(), None));
-        // A name that is no path reads no config.json, not even the one in
-        // the directory it would sit in.
         fs::write(&config, r#"{"architectures": ["GptOssForCausalLM"]}"#).expect("config");
         assert_eq!(read_card(&dir.path().join("gpt-4o")), (Vec::new(), None));
     }
@@ -1392,20 +1353,15 @@ mod tests {
         let first = digest(Some("m"));
         assert_eq!(digest(Some("m")), first);
         assert_ne!(digest(Some("n")), first);
-        // Weights and other files are not the tokenizer's.
         fs::write(dir.path().join("model.safetensors"), "weights").expect("weights");
         fs::write(dir.path().join("README.md"), "readme").expect("readme");
         assert_eq!(digest(Some("m")), first);
-        // A tokenizer file edited in place, or one added, is.
         fs::write(dir.path().join("config.json"), r#"{"eos_token_id": 2}"#).expect("config");
         let edited = digest(Some("m"));
         assert_ne!(edited, first);
         fs::create_dir(dir.path().join("encoding")).expect("encoding dir");
         fs::write(dir.path().join("encoding").join("encoding.py"), "x").expect("encoding");
         assert_ne!(digest(Some("m")), edited);
-        // A file source is fingerprinted by its directory's files and by
-        // itself, whatever its name: an in-place edit of `tok_v2.json` changes
-        // it, and a file source is not its directory.
         let file = |name: &str| {
             let path = dir.path().join(name);
             fingerprint(path.to_str().expect("utf-8"), None, Some("m"))
@@ -1494,8 +1450,6 @@ mod tests {
         let pid = std::process::id();
         assert_eq!(count_for(u64::from(pid) << 32 | 2, pid), 2);
         assert_eq!(count_for(u64::from(pid + 1) << 32 | 2, pid), 0);
-        // A count taken over from another process starts from none, and
-        // never goes below it.
         let counter = AtomicU64::new(u64::from(pid + 1) << 32 | 2);
         count_up(&counter, pid);
         assert_eq!(count_for(counter.load(Ordering::SeqCst), pid), 1);

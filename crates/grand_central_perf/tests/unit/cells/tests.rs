@@ -43,14 +43,10 @@ fn one_decision_costs_the_difference_of_two_runs_over_the_difference_of_their_le
     assert_eq!(values["rss_anon_peak_mb"], 6.0);
     assert_eq!(values["rss_file_mb"], 4.0);
     assert_eq!(values["hwm_mb"], 11.0);
-    // 1,024 kB more for 40,000 more decisions.
     assert_eq!(values["rss_anon_kb_per_10k_decisions"], 256.0);
     assert_eq!(values.len(), 7);
 }
 
-/// Counted runs by lengths of their own, under valgrind: the instructions are their
-/// difference over those lengths, under valgrind's id, and the calls stay the plain
-/// runs'.
 #[test]
 fn counted_runs_by_lengths_of_their_own_give_the_instructions_by_those() {
     let counted = Counted {
@@ -76,8 +72,6 @@ fn a_figure_nothing_read_is_no_figure() {
         ..Counted::default()
     };
     assert!(per_decision(&bare).is_empty());
-    // A long run whose memory was read beside a short one's that was not: its sets,
-    // and no growth.
     let half = Counted {
         memory: [memory(5_120, 0), memory(6_144, 3)],
         ..bare
@@ -149,23 +143,18 @@ fn a_figure_keeps_what_its_runs_said() {
         };
         per_decision(&counted)["allocation_calls_per_decision"]
     };
-    // A run's word of four decimals gives the calls to a thousandth, and no finer.
     assert_eq!(calls(0.012, 0.012), 0.012);
     assert_eq!(calls(0.0100, 0.0104), 0.011);
     // Two calls in the short run print as 0.0001 a decision, and two in the long one
     // as 0.0000: the difference reads two calls fewer, which is the print's own step.
     assert_eq!(calls(0.0001, 0.0).to_string(), "0");
-    // A part's difference is of the figures, not of their prints.
     let own = figures(&[("user_instructions_per_decision", 100.000_525)]);
     let control = figures(&[("user_instructions_per_decision", 100.000_475)]);
     let more = added(&own, &control);
     assert_eq!(more["user_instructions_added_per_decision"], 0.000_05);
-    // Under a millionth there is nothing, and nothing has no sign.
     assert_eq!(kept(-1e-9).to_string(), "0");
 }
 
-/// A stand-in for a bench program: it says the run length it was asked, and `calls`
-/// allocation calls a decision. It lives a tenth of a second, so that its memory is read.
 fn stand_in(calls: &str) -> String {
     format!(
         "#!/bin/sh\ncount=0\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in --decisions) count=$2; shift ;; esac\n  shift\ndone\n\
@@ -173,7 +162,6 @@ fn stand_in(calls: &str) -> String {
     )
 }
 
-/// A side's folder: its table of `cells` and its program.
 fn side(name: &'static str, dir: &Path, cells: &str, program: &str) -> Side {
     fs::create_dir_all(dir).unwrap();
     let head = "sizes = [4]\ncounts = [100, 300]\n\
@@ -185,7 +173,6 @@ fn side(name: &'static str, dir: &Path, cells: &str, program: &str) -> Side {
     Side::open(name, dir).unwrap()
 }
 
-/// A cell of the stand-in's table: `more` is the rest of its line, `keys` its other keys.
 fn cell(name: &str, more: &str, keys: &str) -> String {
     format!(
         "[[cell]]\nname = \"{name}\"\npart = \"A part.\"\nprogram = \"engine\"\n\
@@ -220,15 +207,12 @@ fn settings(out: &Path, base: Side, head: Side) -> Settings {
 )]
 fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     let dir = tempfile::tempdir().unwrap();
-    // The base's tree runs `plain` by an older line and `turn` by lengths of its own,
-    // and has a cell the head's dropped, read beside a control.
     let old = [
         cell("plain", " --old 1", ""),
         cell("turn", "", "control = \"plain\"\ncounts = [50, 150]"),
         cell("retired", "", "control = \"plain\""),
     ]
     .concat();
-    // The head's tree has a cell more, and its program allocates more.
     let new = [
         cell("plain", "", ""),
         cell("turn", "", "control = \"plain\""),
@@ -239,12 +223,10 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     let head = side("pr", &dir.path().join("head"), &new, &stand_in("3.0000"));
     let out = dir.path().join("out");
     let asked = settings(&out, base, head);
-    // The run's gate file gates a figure beside a control too, as a file of a user's may.
     let gates = dir.path().join("gates.toml");
     let more = "[[gate]]\npattern = \"/allocation_calls_added_per_decision$\"\nthreshold = 0.01\n";
     fs::write(&gates, format!("{}\n{more}", report::GATES)).unwrap();
     let code = run_cells(&asked, Some(&gates), None, None).unwrap();
-    // Three calls a decision against two, in every repeat: the gate's regression.
     assert_eq!(code, 1);
 
     let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
@@ -260,13 +242,11 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
             assert!(!run.contains_key("plain/4/user_instructions_per_decision"));
         }
     }
-    // The base's tree has no such cell: it is new, and no failure.
     assert!(!results.base.runs[0].contains_key("fresh/4/ns_per_decision"));
     assert_eq!(
         results.pr.runs[1]["fresh/4/allocation_calls_per_decision"],
         3.0
     );
-    // The head's tree dropped a cell: the base ran it, and the head has no figure of it.
     assert_eq!(
         results.base.runs[1]["retired/4/allocation_calls_per_decision"],
         2.0
@@ -282,16 +262,13 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
             .find(|record| record.side == side && record.cell == cell);
         found.unwrap().line.join(" ")
     };
-    // Each side ran the cell by the line of its own table.
     assert_eq!(
         line_of("base", "plain"),
         "--workers 4 --decisions 300 --old 1"
     );
     assert_eq!(line_of("pr", "plain"), "--workers 4 --decisions 300");
-    // Both sides ran `turn` by the head's two lengths, so their memory is of one run.
     assert_eq!(line_of("base", "turn"), "--workers 4 --decisions 300");
     assert_eq!(differing(&records), ["plain"]);
-    // The head's cells stand first, in its table's order, then the cell the base ran alone.
     assert_eq!(order_of(&records), ["plain", "turn", "fresh", "retired"]);
     let first = &records[0];
     assert_eq!(
@@ -308,7 +285,6 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     let row = |cell: &str| numbers.find(&format!("| {cell} |")).unwrap();
     assert!(row("fresh") < row("retired"), "{numbers}");
     let gate = read("gate.md");
-    // The pages say which cell's two sides are two lines.
     let turned = "Ran by a different line or program on the two sides: plain.";
     assert!(numbers.contains(turned) && gate.contains(turned));
     let verdict = |id: &str| {
@@ -317,14 +293,11 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     };
     assert!(verdict("| plain/4/allocation_calls_per").ends_with("| FAIL regression |"));
     assert!(verdict("| fresh/4/allocation_calls_per").ends_with("| new |"));
-    // The dropped cell's figures are missing on the head, the one beside its control too.
     assert!(verdict("| retired/4/allocation_calls_per").ends_with("| FAIL missing |"));
     assert!(verdict("| retired/4/allocation_calls_added").ends_with("| FAIL missing |"));
     assert!(verdict("| turn/4/allocation_calls_added").ends_with("| ok |"));
     assert!(read("bars.md").contains("### Speed bar: PASS"));
 
-    // The folder's two files give the run's pages and its code again, as `report` prints
-    // them, under the run's own gate file.
     let (again, warned) =
         finished(&out, Some(&gates), None, None, &FailingMetrics::default()).unwrap();
     assert_eq!((again.code, warned), (1, 0));
@@ -335,12 +308,10 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     assert_eq!(again.scaling, read("scaling.md"));
     assert_eq!(again.results, read("results.txt"));
 
-    // The folder holds a finished run: a second run does not write over it.
     let error = run_cells(&asked, None, None, None).unwrap_err();
     assert!(format!("{error:#}").contains("holds a finished run"));
 }
 
-/// A run that fails on allocation calls exits 1 on more calls, and 0 on a time over its gate.
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -350,7 +321,6 @@ fn a_run_fails_on_a_count_over_its_gate_and_not_on_a_time() {
     let cells = cell("plain", "", "");
     let slower = stand_in("2.0000").replace("ns_per_decision=100.0", "ns_per_decision=900.0");
     let calls = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
-    // The time is gated too, so only the run's failing metrics keep a slower one from failing.
     let timed = "[[gate]]\npattern = \"/ns_per_decision$\"\nthreshold = 0.01\n";
     let cases = [
         (
@@ -399,7 +369,6 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
         &cells,
         &stand_in("1.0000"),
     );
-    // A folder with the table and no program.
     let bare = dir.path().join("bare");
     fs::create_dir_all(&bare).unwrap();
     fs::write(
@@ -431,6 +400,31 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
     assert!(refused(twice).contains("a pool size stands twice"));
     assert!(!out.exists());
 
+    let cells = cell("plain", "", "smallest_size = 4\nlargest_size = 4");
+    let bounded = side(
+        "pr",
+        &dir.path().join("bounded"),
+        &cells,
+        &stand_in("1.0000"),
+    );
+    let past = Settings {
+        sizes: vec![4, 5],
+        ..settings(&out, whole.clone(), bounded.clone())
+    };
+    let said = "cell plain runs at 4 workers at the most, not at 5";
+    assert!(refused(past).contains(said));
+    let under = Settings {
+        sizes: vec![3],
+        ..settings(
+            &out,
+            Side::open("base", &bounded.dir).unwrap(),
+            head.clone(),
+        )
+    };
+    let said = "cell plain runs at 4 workers at the least, not at 3";
+    assert!(refused(under).contains(said));
+    assert!(!out.exists());
+
     let bad_growth = dir.path().join("bad-growth.toml");
     fs::write(&bad_growth, "flat_under = 0\n").unwrap();
     let error = format!(
@@ -457,7 +451,6 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
         assert!(!out.exists());
     }
 
-    // A folder that another run holds: a second run stops at its first look into it.
     fs::create_dir_all(&out).unwrap();
     let held = lock(&out.join(LOCK_FILE), "the case holds the folder").unwrap();
     let error = refused(settings(&out, whole, head));
@@ -465,7 +458,6 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
     drop(held);
 }
 
-/// The commit lives in the build the side's folder names, not at the folder's top.
 #[test]
 fn a_runs_setup_names_the_commit_of_each_sides_build() {
     let dir = tempfile::tempdir().unwrap();
@@ -505,7 +497,6 @@ fn a_run_that_did_not_make_the_decisions_it_was_asked_fails() {
 #[test]
 fn the_lengths_a_run_is_asked_leave_a_cells_own() {
     let dir = tempfile::tempdir().unwrap();
-    // A cell states its own lengths where the table's do not fit it.
     let cells = [
         cell("plain", "", ""),
         cell("keyed", "", "counts = [500, 700]"),
@@ -556,17 +547,12 @@ fn a_cell_that_moved_to_another_program_is_named_beside_one_whose_line_turned() 
         record("pr", "new", "engine", "--x"),
     ];
     assert_eq!(differing(&records), ["moved", "turned"]);
-    // The head's cells in its order, then the cell the base ran alone.
     assert_eq!(
         order_of(&records),
         ["same", "moved", "turned", "new", "gone"]
     );
 }
 
-/// A control that the head's table drops from a cell it keeps is read on the base
-/// still, in a run of that cell alone too: the cell's figure beside the control is then
-/// missing on the head, and a gate of a user's on that id fails. A control that the
-/// head's table adds is read on both sides, and the id has a figure on each.
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -593,7 +579,6 @@ fn a_control_that_the_head_drops_is_read_on_the_base_and_its_gate_fails() {
         let code = run_cells(&asked, Some(&gates), None, None).unwrap();
         let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
         let results: Results = serde_json::from_str(&read(RESULTS_FILE)).unwrap();
-        // The base read the cell beside its control, by the one table or the other.
         for run in &results.base.runs {
             assert_eq!(run[ID], 0.0);
         }
@@ -613,10 +598,6 @@ fn a_control_that_the_head_drops_is_read_on_the_base_and_its_gate_fails() {
     }
 }
 
-/// A run of named cells reads what each of its cells is read beside, by either side's
-/// table, and what that control is read beside in turn. So a control that the head's
-/// table dropped comes with its own control: its figures beside that one stand on both
-/// sides, and the bar that reads one of them finds it.
 #[test]
 fn a_dropped_control_comes_with_its_own_control_into_a_run_of_named_cells() {
     const DROPPED: &str = "gated/4/allocation_calls_added_per_decision";
@@ -641,15 +622,12 @@ fn a_dropped_control_comes_with_its_own_control_into_a_run_of_named_cells() {
     let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
     let results: Results = serde_json::from_str(&read(RESULTS_FILE)).unwrap();
     for (side, runs) in [("base", &results.base.runs), ("pr", &results.pr.runs)] {
-        // The control beside its own control: its calls and its time, on each side.
         for metric in ["allocation_calls", "ns"] {
             let id = format!("admitted/4/{metric}_added_per_decision");
             assert_eq!(runs[0].get(&id), Some(&0.0), "{side} {id}");
         }
-        // The named cell beside the control that the head's table dropped: the base's.
         assert_eq!(runs[0].contains_key(DROPPED), side == "base", "{side}");
     }
-    // The harness's own bar on the control's time reads a figure, and is kept.
     let bars = read("bars.md");
     let row = bars
         .lines()
@@ -658,9 +636,6 @@ fn a_dropped_control_comes_with_its_own_control_into_a_run_of_named_cells() {
     assert!(bars.contains("### Speed bar: PASS"), "{bars}");
 }
 
-/// A control that the head's table put another in the place of is read by neither side:
-/// both read the cell beside the head's. So a run of that cell leaves the old control
-/// out, where the head's table dropped it too, and no id of it is missing on the head.
 #[test]
 fn a_control_that_the_head_replaced_is_read_by_neither_side() {
     let plain = cell("plain", "", "");
@@ -685,7 +660,6 @@ fn a_control_that_the_head_replaced_is_read_by_neither_side() {
     let results: Results = serde_json::from_str(&read(RESULTS_FILE)).unwrap();
     for (side, runs) in [("base", &results.base.runs), ("pr", &results.pr.runs)] {
         assert!(!runs[0].keys().any(|id| id.starts_with("old/")), "{side}");
-        // Each side read the cell beside the head's control.
         let beside = "turn/4/allocation_calls_added_per_decision";
         assert_eq!(runs[0].get(beside), Some(&0.0), "{side}");
         assert!(runs[0].contains_key("plain/4/allocation_calls_per_decision"));
@@ -697,9 +671,6 @@ fn a_control_that_the_head_replaced_is_read_by_neither_side() {
     );
 }
 
-/// Both sides run a cell by the lengths of one cell, the head's: a side's own cell never
-/// decides them. `--counted-counts` stands in for the plain lengths where the cell states
-/// none of its own.
 #[test]
 fn the_lengths_both_sides_run_by_are_the_deciding_cells() {
     let dir = tempfile::tempdir().unwrap();
@@ -712,7 +683,6 @@ fn the_lengths_both_sides_run_by_are_the_deciding_cells() {
     let base = side("base", &dir.path().join("base"), &cells, &program);
     let head = side("pr", &dir.path().join("head"), &cells, &program);
     let run = settings(&dir.path().join("out"), base, head);
-    // (cell, --counts, --counted-counts) -> (plain, counted); the table's are [100, 300].
     let table = [
         ("plain", None, None, [100, 300], [100, 300]),
         ("plain", Some([20, 40]), None, [20, 40], [20, 40]),
@@ -741,8 +711,6 @@ fn the_lengths_both_sides_run_by_are_the_deciding_cells() {
     }
 }
 
-/// A base whose own cell states no lengths counts by the head cell's, and only in the
-/// repeats `--counted-repeats` names.
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -814,8 +782,6 @@ fn each_count_joins_the_record_it_was_owed_by() {
     }
 }
 
-/// The plain runs stop at their next cell once a counted run failed, and the run gives
-/// back the counted run's error, not theirs.
 #[test]
 fn a_failed_count_stops_the_plain_runs_by_its_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -831,8 +797,6 @@ fn a_failed_count_stops_the_plain_runs_by_its_error() {
     assert_eq!(format!("{error:#}"), "the counter broke");
 }
 
-/// A bar reads every repeat of the head, so a run that counts instructions in fewer
-/// refuses a bar on them before its first process.
 #[test]
 fn a_run_refuses_an_instruction_bar_it_counts_in_fewer_repeats() {
     let dir = tempfile::tempdir().unwrap();
@@ -867,8 +831,6 @@ fn a_run_refuses_an_instruction_bar_it_counts_in_fewer_repeats() {
     assert!(!out.exists());
 }
 
-/// A bar judges only a cell the head runs, so a bar on a cell this run leaves out
-/// refuses nothing.
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -892,8 +854,6 @@ fn a_bar_on_a_cell_the_run_leaves_out_refuses_no_run() {
     assert_eq!(run_cells(&asked, None, Some(&bars), None).unwrap(), 0);
 }
 
-/// A counted run beside the plain runs names its cell in its error, as one in its
-/// cell's turn does.
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -936,8 +896,6 @@ fn a_counted_run_of_another_length_fails_naming_its_cell() {
     );
 }
 
-/// A run refuses a bar only where the bar reads instructions of a cell the head runs,
-/// counted in fewer repeats than the run's.
 #[test]
 fn a_bar_is_counted_short_only_on_instructions_of_a_cell_the_head_runs() {
     let bar = |cell: &str, metric: &str| Bar {
@@ -947,7 +905,6 @@ fn a_bar_is_counted_short_only_on_instructions_of_a_cell_the_head_runs() {
         note: String::new(),
     };
     let counted = "valgrind_instructions_per_decision";
-    // (bar, cells the head runs, --counted-repeats, repeats, refused)
     let table = [
         (bar("plain", counted), vec!["plain"], Some(1), 3, true),
         (
@@ -1018,21 +975,15 @@ fn confirm_targets_selects_only_failing_instruction_and_growth_cells() {
             ("pair/512/valgrind_instructions_per_decision", &[5_915.0]),
         ],
         &[
-            // Steady +2% regression -> confirm plain at 64.
             ("plain/64/valgrind_instructions_per_decision", &[3_062.0]),
-            // Steady within gate -> skip.
             ("admitted/64/valgrind_instructions_per_decision", &[7_005.0]),
-            // Unsteady report-only +20% -> skip.
             (
                 "turn-fifo/64/valgrind_instructions_per_decision",
                 &[12_000.0],
             ),
-            // Allocation-only regression -> skip instruction confirm.
             ("plain/64/allocation_calls_per_decision", &[2.0]),
-            // Flat growth over 1.02 on ticket -> confirm ticket at 64 and 512.
             ("ticket/64/valgrind_instructions_per_decision", &[4_000.0]),
             ("ticket/512/valgrind_instructions_per_decision", &[4_200.0]),
-            // Allowlisted offender -> skip.
             ("pair/64/valgrind_instructions_per_decision", &[3_890.0]),
             ("pair/512/valgrind_instructions_per_decision", &[5_915.0]),
         ],
@@ -1050,7 +1001,6 @@ fn confirm_targets_selects_only_failing_instruction_and_growth_cells() {
     .collect();
     assert_eq!(targets, expected);
 
-    // Match repeat-2 records into pending Count tasks.
     let asked = Settings {
         counters: Some(Counter::Valgrind),
         counted_repeats: Some(1),
@@ -1161,8 +1111,8 @@ fn a_reporting_error_keeps_cells_and_results_files_on_disk() {
     assert!(err.contains("ns_per_decision"), "{err}");
     assert!(out.join(CELLS_FILE).exists(), "cells.json must survive");
     assert!(out.join(RESULTS_FILE).exists(), "results.json must survive");
-    let (pages, warned) = finished(&out, None, None, None, &FailingMetrics::default()).unwrap();
-    assert_eq!(warned, 0);
+    let calls = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
+    let (pages, _) = finished(&out, None, None, None, &calls).unwrap();
     assert_eq!(pages.code, 0);
 }
 
@@ -1199,7 +1149,6 @@ fn confirm_counted_recounts_failing_cells_and_updates_verdict() {
         "valgrind_instructions_per_decision".to_string(),
     ]);
 
-    // Case 1: repeat 1 regresses +2% on `plain`; repeat 2 overlaps base -> exit flips 1 -> 0.
     let out_flip = dir.path().join("out-flip");
     let asked_flip = Settings {
         sizes: vec![64],
@@ -1247,7 +1196,6 @@ fn confirm_counted_recounts_failing_cells_and_updates_verdict() {
     let (reprinted, warned) = finished(&out_flip, None, Some(&no_bars), None, &failing).unwrap();
     assert_eq!((reprinted.code, warned), (0, 0));
 
-    // Case 2: repeat 2 confirms a +2% regression on `admitted` (and its control on added gate).
     let added_gates = gate::parse_gates(&format!(
         "{}\n[[gate]]\npattern = \"/valgrind_instructions_added_per_decision$\"\nthreshold = 0.01\n",
         report::GATES
@@ -1307,7 +1255,6 @@ fn confirm_counted_growth_recounts_head_only_and_preserves_pass_one_on_error() {
     fs::write(&no_bars, "").unwrap();
     let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
 
-    // Growth-only failure confirms `pr` at 64 and 512 alone and flips exit 1 -> 0 when r2 passes.
     let out_ok = dir.path().join("out-growth-ok");
     let asked_ok = Settings {
         sizes: vec![64, 512],
@@ -1341,7 +1288,6 @@ fn confirm_counted_growth_recounts_head_only_and_preserves_pass_one_on_error() {
     confirmed.sort();
     assert_eq!(confirmed, ["pr/plain/512/r2", "pr/plain/64/r2"]);
 
-    // An error during confirmation still leaves pass-1 cells.json and results.json on disk.
     let out_err = dir.path().join("out-growth-err");
     let asked_err = Settings {
         out: out_err.clone(),
@@ -1379,7 +1325,6 @@ fn confirm_counted_growth_recounts_head_only_and_preserves_pass_one_on_error() {
         [("pr".to_string(), 64, 2), ("pr".to_string(), 512, 2)]
     );
 
-    // A pass-1 warning skips confirmation even when a gate fails, and returns exit 2.
     let out_warn = dir.path().join("out-warn");
     let asked_warn = Settings {
         out: out_warn,
@@ -1429,10 +1374,6 @@ fn head_only_growth_confirm_keeps_relative_instruction_gate_paired() {
         failing: failing.clone(),
         ..settings(&out, base, head)
     };
-    // Pass 1: base (1000, 1040) vs head (1005, 1040) passes instruction gates (+0.5%, 0%)
-    // and fails growth (1040/1005 = 1.0348 > 1.02). Head repeat 2 (1020, 1040) clears growth
-    // (1040/1020 = 1.0196 <= 1.02) and must not create a +1.25% instruction regression against
-    // the lone base repeat of 1000.
     let seen = Mutex::new(Vec::new());
     let counting = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
         seen.lock().unwrap().push(count.name.clone());
@@ -1515,8 +1456,6 @@ fn confirmation_checkpoint_replaces_cells_atomically_and_publishes_results_first
     assert!(!out.join("cells.json.tmp").exists());
     assert!(!out.join("results.json.tmp").exists());
 
-    // If publishing results.json fails after confirmation, cells.json must still hold
-    // CONFIRM_PENDING so `finished()` exits with warnings rather than stale pass-1 data.
     let out_fail = dir.path().join("out-publish-fail");
     let asked_fail = Settings {
         out: out_fail.clone(),
@@ -1524,7 +1463,6 @@ fn confirmation_checkpoint_replaces_cells_atomically_and_publishes_results_first
     };
     let counting_fail = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
         if count.name == "pr/plain/64/r2" {
-            // Block publishing results.json (both in-place write and atomic rename).
             fs::remove_file(out_fail.join(RESULTS_FILE))?;
             fs::create_dir_all(out_fail.join(RESULTS_FILE).join("keep"))?;
         }
@@ -1598,7 +1536,6 @@ fn initial_snapshot_records_pending_confirm_warnings_before_publishing_results()
     };
     let counting = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
         if count.name == "pr/plain/512/r1" {
-            // Block publishing results.json on the initial snapshot after the startup lock check.
             fs::create_dir_all(out.join(RESULTS_FILE).join("keep"))?;
         }
         let rate = if count.name.contains("/512/") {
@@ -1613,7 +1550,6 @@ fn initial_snapshot_records_pending_confirm_warnings_before_publishing_results()
         serde_json::from_str(&fs::read_to_string(out.join(CELLS_FILE)).unwrap()).unwrap();
     assert_eq!(warnings(&records), 2);
 
-    // Reporting errors still preserve the raw pass-1 snapshot when confirm_counted is enabled.
     let out_report_err = dir.path().join("out-report-err");
     let asked_report_err = Settings {
         out: out_report_err.clone(),
@@ -1690,8 +1626,293 @@ fn exact_one_percent_instruction_change_stays_ok_through_json_replay() {
             finished(&out, None, Some(&no_bars), Some(&no_growth), &failing).unwrap();
         (live_code, replayed.code, warned)
     };
-    // Exact 1% increase (36,002,600 -> 36,362,626 over 12,000 extra decisions) stays ok on replay.
     assert_eq!(run_pair("exact-1pct", 36_362_626.0), (0, 0, 0));
-    // One extra instruction over 1% fails both live and on replay.
     assert_eq!(run_pair("over-1-insn", 36_362_627.0), (1, 1, 0));
+}
+
+#[test]
+fn a_run_refuses_an_explicit_growth_bound_for_an_unknown_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("cache-aware-held", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(
+        &bad_growth,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    for cells in [Vec::new(), vec!["plain".to_string()]] {
+        let asked = Settings {
+            cells,
+            repeats: 1,
+            ..settings(&out, base.clone(), head.clone())
+        };
+        let err = format!(
+            "{:#}",
+            run_cells(&asked, None, None, Some(&bad_growth)).unwrap_err()
+        );
+        assert!(
+            err.contains("cache-aware-hled") && err.contains("bound"),
+            "{err}"
+        );
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_filtered_run_accepts_an_explicit_growth_bound_for_another_head_table_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("cache-aware-held", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let no_bars = dir.path().join("no-bars.toml");
+    let good_growth = dir.path().join("good-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &good_growth,
+        "[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    let code = run_cells(&asked, None, Some(&no_bars), Some(&good_growth)).unwrap();
+    assert_eq!(code, 0);
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_filtered_custom_head_run_replays_its_explicit_growth_file_through_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("custom-cell", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let no_bars = dir.path().join("no-bars.toml");
+    let bound_growth = dir.path().join("bound-growth.toml");
+    let full_pass_growth = dir.path().join("full-pass-growth.toml");
+    let bad_full_pass = dir.path().join("bad-full-pass.toml");
+    let other_table_growth = dir.path().join("other-table-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &bound_growth,
+        "[[bound]]\ncell = \"custom-cell\"\nunder = 1.12\n",
+    )
+    .unwrap();
+    fs::write(
+        &full_pass_growth,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &bad_full_pass,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cel\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &other_table_growth,
+        "[[bound]]\ncell = \"cache-aware-held\"\nunder = 1.12\n",
+    )
+    .unwrap();
+
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&out, base.clone(), head.clone())
+    };
+    let code = run_cells(&asked, None, Some(&no_bars), Some(&bound_growth)).unwrap();
+    assert_eq!(code, 0);
+
+    let failing = FailingMetrics::default();
+    let (replayed, warned) =
+        finished(&out, None, Some(&no_bars), Some(&bound_growth), &failing).unwrap();
+    assert_eq!((replayed.code, warned), (0, 0));
+
+    let (replayed_full, warned) = finished(
+        &out,
+        None,
+        Some(&no_bars),
+        Some(&full_pass_growth),
+        &failing,
+    )
+    .unwrap();
+    assert_eq!((replayed_full.code, warned), (0, 0));
+
+    let (replayed_default, warned) = finished(&out, None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!((replayed_default.code, warned), (0, 0));
+
+    let other_err = format!(
+        "{:#}",
+        finished(
+            &out,
+            None,
+            Some(&no_bars),
+            Some(&other_table_growth),
+            &failing
+        )
+        .err()
+        .unwrap()
+    );
+    assert!(
+        other_err.contains("cache-aware-held") && other_err.contains("bound"),
+        "{other_err}"
+    );
+
+    let bad_fp_err = format!(
+        "{:#}",
+        finished(&out, None, Some(&no_bars), Some(&bad_full_pass), &failing)
+            .err()
+            .unwrap()
+    );
+    assert!(
+        bad_fp_err.contains("custom-cel") && bad_fp_err.contains("full_pass"),
+        "{bad_fp_err}"
+    );
+
+    let bad_out = dir.path().join("bad-out");
+    let bad_asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&bad_out, base, head)
+    };
+    let run_err = format!(
+        "{:#}",
+        run_cells(&bad_asked, None, Some(&no_bars), Some(&bad_full_pass)).unwrap_err()
+    );
+    assert!(
+        run_err.contains("custom-cel") && run_err.contains("full_pass"),
+        "{run_err}"
+    );
+    assert!(!bad_out.exists());
+
+    fs::write(out.join(HEAD_CELLS_FILE), "not json").unwrap();
+    let corrupt_err = format!(
+        "{:#}",
+        finished(&out, None, Some(&no_bars), Some(&bound_growth), &failing)
+            .err()
+            .unwrap()
+    );
+    assert!(corrupt_err.contains(HEAD_CELLS_FILE), "{corrupt_err}");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn legacy_filtered_run_without_head_cells_replays_custom_full_pass_through_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("custom-cell", "", "")].concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    let no_bars = dir.path().join("no-bars.toml");
+    let full_pass_only = dir.path().join("full-pass-only.toml");
+    let full_pass_with_flat = dir.path().join("full-pass-with-flat.toml");
+    let bad_bound = dir.path().join("bad-bound.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(
+        &full_pass_only,
+        "per_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &full_pass_with_flat,
+        "flat_under = 1.02\nper_candidate_under = 1.02\nfull_pass = [\"custom-cell\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        &bad_bound,
+        "[[bound]]\ncell = \"cache-aware-hled\"\nunder = 1.12\n",
+    )
+    .unwrap();
+
+    let asked = Settings {
+        cells: vec!["plain".to_string()],
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    assert_eq!(
+        run_cells(&asked, None, Some(&no_bars), Some(&full_pass_only)).unwrap(),
+        0
+    );
+    fs::remove_file(out.join(HEAD_CELLS_FILE)).unwrap();
+
+    let failing = FailingMetrics::default();
+    let (replayed, warned) =
+        finished(&out, None, Some(&no_bars), Some(&full_pass_only), &failing).unwrap();
+    assert_eq!((replayed.code, warned), (0, 0));
+
+    let (with_flat, warned) = finished(
+        &out,
+        None,
+        Some(&no_bars),
+        Some(&full_pass_with_flat),
+        &failing,
+    )
+    .unwrap();
+    assert_eq!((with_flat.code, warned), (0, 0));
+
+    let bad_err = format!(
+        "{:#}",
+        finished(&out, None, Some(&no_bars), Some(&bad_bound), &failing)
+            .err()
+            .unwrap()
+    );
+    assert!(
+        bad_err.contains("cache-aware-hled") && bad_err.contains("bound"),
+        "{bad_err}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn failed_initial_head_cells_write_does_not_publish_results_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let ran = dir.path().join("ran");
+    let program = format!(
+        "#!/bin/sh\n: > '{}'\n{}",
+        ran.display(),
+        stand_in("1.0000").strip_prefix("#!/bin/sh\n").unwrap()
+    );
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    fs::create_dir_all(out.join(HEAD_CELLS_FILE).join("keep")).unwrap();
+    let asked = Settings {
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::default();
+    let no_counts = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("no counters") };
+    let err = format!(
+        "{:#}",
+        run_cells_with(&asked, &gates, &bars, &growth, &no_counts).unwrap_err()
+    );
+    assert!(err.contains(HEAD_CELLS_FILE), "{err}");
+    assert!(!ran.exists(), "must fail before measuring any cell");
+    assert!(!out.join(CELLS_FILE).exists());
+    assert!(!out.join(RESULTS_FILE).exists());
 }

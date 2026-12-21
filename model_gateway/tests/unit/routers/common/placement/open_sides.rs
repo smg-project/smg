@@ -1,5 +1,3 @@
-//! Whole-side admission reporting for [`PairGates`] and [`ClaimedGates`].
-
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicU32, Ordering},
@@ -249,7 +247,6 @@ async fn a_side_with_one_refusing_gate_refuses_only_that_worker() {
     }
     p1.decrement_load();
 
-    // Decode 1 is full while decode 2 has room: prefill open, decode gated.
     let _on = pd_admission::disable_for_thread(false);
     assert!(d1.try_admit_pd(1, 1));
     for _ in 0..3 {
@@ -268,8 +265,6 @@ async fn a_side_with_one_refusing_gate_refuses_only_that_worker() {
         assert_eq!(pair.decode.url(), "grpc://d:2");
     }
 
-    // ClaimedGates in decode_again keeps the claimed full decode when the alternate is free,
-    // while an unclaimed full decode moves to the free alternate.
     d1.release_pd(1);
     let pairs_again = || pairs_of(&registry, &policies);
     {
@@ -360,7 +355,6 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
     let policies = pair_engine(DecodePick::WithPrefill);
     let pairs = pairs_of(&registry, &policies);
 
-    // Decode gate off -> both decodes are open despite d1 being full.
     assert!(d1.try_admit_pd(1, 1));
     {
         let _off = pd_admission::disable_for_thread(true);
@@ -396,7 +390,6 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
         assert_eq!(seen, ["grpc://d:1", "grpc://d:2"]);
     }
 
-    // Decode gate enabled before the next decision -> d1 is now refused.
     {
         let _on = pd_admission::disable_for_thread(false);
         for _ in 0..3 {
@@ -417,7 +410,6 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
     }
     d1.release_pd(1);
 
-    // Prefill side open on decision 1, then gated on decision 2 with p1 at capacity.
     let p1 = registry.get_by_url("grpc://p:1").expect("p1");
     p1.increment_load();
     {
@@ -480,8 +472,6 @@ async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
     assert_eq!(admitted.selected.prefill.url(), "grpc://p:2");
     p1.decrement_load();
 
-    // A decode that starts with no running window stays gated while the decode gate is on:
-    // once a load report installs a window and fills it, the next decision refuses it.
     let dynamic_registry = pd_registry(&[
         ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
         ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),

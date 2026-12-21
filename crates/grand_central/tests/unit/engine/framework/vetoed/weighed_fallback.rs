@@ -1,9 +1,5 @@
-//! Which worker a weighed profile takes where its filters leave none: the
-//! overload tier asks its own scorers, the liveness tier the count in flight.
-
 use super::*;
 
-/// A profile behind the overload veto that scores by `score` and picks `best`.
 fn scored_by(score: &str) -> Engine {
     let spec: PolicySpec = serde_yaml::from_str(&format!(
         r#"apiVersion: smg.policy/v1
@@ -20,7 +16,6 @@ bindings:
     spec.validate().expect("the profile builds")
 }
 
-/// `least-requests` and `fewest-sessions` at the weights given.
 fn weighed(requests: u8, sessions: u8) -> Engine {
     scored_by(&format!(
         "[{{least-requests: {{weight: {requests}}}}}, {{fewest-sessions: {{weight: {sessions}}}}}]"
@@ -34,8 +29,8 @@ fn holding(row: Candidate, sessions: u16) -> Candidate {
     }
 }
 
-/// Worker 0 leads on requests, worker 1 on sessions, and worker 2 sits at
-/// 0.6 on both: it wins only where the scores are averaged at equal weights.
+/// Worker 2 sits at 0.6 on requests and on sessions: it wins only where the scores are averaged
+/// at equal weights.
 fn three(row: fn(u32, u32) -> Candidate) -> [Candidate; 3] {
     [
         holding(row(0, 0), 10),
@@ -44,8 +39,6 @@ fn three(row: fn(u32, u32) -> Candidate) -> [Candidate; 3] {
     ]
 }
 
-/// The weighted average picks alike over workers all over their thresholds
-/// and over workers under them.
 #[test]
 fn weights_pick_alike_whether_or_not_every_worker_is_over_its_thresholds() {
     for (pool, lifted) in [
@@ -64,8 +57,6 @@ fn weights_pick_alike_whether_or_not_every_worker_is_over_its_thresholds() {
     }
 }
 
-/// Over workers all over their thresholds the profile's own scorer chooses,
-/// not the count in flight.
 #[test]
 fn the_overload_tier_takes_the_profiles_score_over_the_count_in_flight() {
     let engine = scored_by("[fewest-sessions]");
@@ -76,8 +67,6 @@ fn the_overload_tier_takes_the_profiles_score_over_the_count_in_flight() {
     }
 }
 
-/// Over workers all doubted the fewest in flight lead, whatever the
-/// profile's own scorer favors.
 #[test]
 fn the_liveness_tier_takes_the_count_in_flight_over_the_profiles_score() {
     let engine = scored_by("[fewest-sessions]");

@@ -1,7 +1,5 @@
-//! xLAM: the whole output is a JSON list of calls, `[{"name": …, "arguments": {…}}, …]`, or
-//! content, with no marker either way. The table has one state, an arguments state the output
-//! starts in, and the list assembler (`json::list`) decides at the first byte
-//! that is not whitespace. Recorded as `llama-xlam-2-8b-fc-r` (Salesforce/Llama-xLAM-2-8b-fc-r).
+//! xLAM: the whole output is a JSON list of calls or content, with no marker; the list assembler
+//! decides at the first byte that is not whitespace.
 
 use crate::format::{CallSyntax, Emits, Format};
 
@@ -56,8 +54,6 @@ mod tests {
         out.into_owned().drain()
     }
 
-    /// A call whose arguments are not JSON carries them as the model wrote them and says once,
-    /// with no bytes, that they are no JSON; nothing of the list leaks into content.
     #[test]
     fn arguments_that_are_not_json_stay_the_calls_own_and_are_said_to_be_no_json() {
         let list = "[{\"name\": \"plot_sine_wave\", \"arguments\": {\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}}]";

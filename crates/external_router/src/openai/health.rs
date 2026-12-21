@@ -1,6 +1,3 @@
-//! Health and server-info answers for the OpenAI-compatible router, judged
-//! over the workers that front third-party providers.
-
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},

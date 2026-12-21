@@ -1,13 +1,5 @@
-//! Cases of bindings in a spec: the start built by hand, the rules
-//! checked in shape and by the build, a canary's profiles, the view's
-//! routing key block, the matchers, a tenant and a priority band, and
-//! an overload block.
-
 use super::*;
 
-/// The start a binding is built from by hand ([`Binding::of`]) is the
-/// binding a document gets that states its model and its profile and
-/// nothing else: the two are held equal here.
 #[test]
 fn a_binding_of_a_model_and_a_profile_alone_is_the_start_built_by_hand() {
     let built = spec_with_binding(r#"{"match":{"model":"m"},"profile":"p"}"#)
@@ -22,9 +14,6 @@ fn a_binding_of_a_model_and_a_profile_alone_is_the_start_built_by_hand() {
 
 #[test]
 fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
-    // A block names no number, and a null is no number. Switched on or
-    // off, with a shed word or none, the binding validates, and so
-    // does a binding with no block.
     for block in [
         r#"{"profile":"p"}"#,
         r#"{"profile":"p","overload":{}}"#,
@@ -41,7 +30,7 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
 
     let sessions = spec_with_rule(
         r#""profile":"p""#,
-        r#"{"sticky_header":"x-session-id","ttl_s":600,"assignment":"min_load"}"#,
+        r#"{"ttl_s":600,"assignment":"min_load"}"#,
     );
     let built = sessions
         .validate()
@@ -54,61 +43,30 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         "the rule's needs are the binding's phase needs"
     );
     assert_eq!(
-        spec_with_rule(r#""profile":"p""#, r#"{"sticky_header":"x-other"}"#)
-            .validate()
-            .err(),
-        Some(SpecError::HeaderNotAllowed {
-            path: "sessions.sticky.sticky_header".into(),
-            name: "x-other".into()
-        })
-    );
-    assert_eq!(
-        bad_field(&spec_with_rule(
-            r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","headers":["x-session-id"],"ttl_s":0}"#
-        )),
+        bad_field(&spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":0}"#)),
         "sessions.sticky.ttl_s"
     );
     assert_eq!(
-        bad_field(&spec_with_rule(
-            r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","headers":["x-request-id"]}"#
-        )),
-        "sessions.sticky.sticky_header"
-    );
-    assert_eq!(
-        bad_field(&spec_with_rule(
-            r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","inflight_cap":0}"#
-        )),
+        bad_field(&spec_with_rule(r#""profile":"p""#, r#"{"inflight_cap":0}"#)),
         "sessions.sticky.inflight_cap"
     );
-    // A sweep for ever under a finite idle time would never forget a key.
     assert_eq!(
-        spec_with_rule(
-            r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}"#
-        )
-        .validate()
-        .err(),
+        spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":600,"sweep_s":4294967295}"#)
+            .validate()
+            .err(),
         Some(SpecError::BadField {
             path: "sessions.sticky.sweep_s".into(),
             value: "4294967295".into(),
             reason: "finite while ttl_s is",
         })
     );
-    // An idle time for ever keeps every key and sweeps nothing, whatever
-    // the sweep says; a finite pair maps to the rule in microseconds.
     let rule = |sessions: &str| {
-        spec_with_rule(
-            r#""profile":"p""#,
-            &format!(r#"{{"sticky_header":"x-session-id",{sessions}}}"#),
-        )
-        .validate()
-        .expect("a sessions rule")
-        .binding("m", Phase::Single)
-        .and_then(|binding| binding.sessions)
-        .map(|rule| (rule.ttl_micros, rule.sweep_micros))
+        spec_with_rule(r#""profile":"p""#, &format!("{{{sessions}}}"))
+            .validate()
+            .expect("a sessions rule")
+            .binding("m", Phase::Single)
+            .and_then(|binding| binding.sessions)
+            .map(|rule| (rule.ttl_micros, rule.sweep_micros))
     };
     assert_eq!(
         rule(r#""ttl_s":4294967295,"sweep_s":4294967295"#),
@@ -122,29 +80,24 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
     assert_eq!(
         not_in_build(&spec_with_rule(
             r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","issue_session_id":true}"#
+            r#"{"issue_session_id":true}"#
         )),
         (
             "sessions.sticky.issue_session_id".to_string(),
             "issuing a session id"
         )
     );
-    // A rule names its key's header, or the spec names `view.routing_key`.
+    let mut no_key = spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":1}"#);
+    no_key.view.routing_key = None;
     assert_eq!(
-        spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":1}"#)
-            .validate()
-            .err(),
-        Some(SpecError::BadSessions {
-            index: 0,
-            rule: "sticky".into(),
-            name: "sticky_header",
-            reason: "named while the spec names no view.routing_key",
+        no_key.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].sessions".into(),
+            value: r#""sticky""#.into(),
+            reason: "left out while the spec names no view.routing_key",
         })
     );
 
-    // The canary of a binding of one profile is decided: by a share, by a
-    // header of the view, and by tenants under a host that states each
-    // request's tenant. Every other canary is refused by its own path.
     let canary = r#""canary":{"profile":"q","percent":5}"#;
     let taken = spec_with_binding(&format!(r#"{{"profile":"p",{canary}}}"#));
     assert_eq!(taken.validate().err(), None);
@@ -159,7 +112,6 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
     );
     let stating = StageRegistry::builtin().stating_tenants();
     assert_eq!(tenants.validate_in(&stating, &[]).err(), None);
-    // A tenant is named by an id, as a binding's `match.tenant` names it.
     assert_eq!(
         spec_with_binding(r#"{"profile":"p","canary":{"profile":"q","tenants":["acme",""]}}"#)
             .validate_in(&stating, &[])
@@ -170,7 +122,6 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             reason: "a tenant id",
         })
     );
-    // A pair's canary names its profiles by side.
     let pair = format!(r#"{{"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},{canary}}}"#);
     assert_eq!(
         spec_with_binding(&pair).validate().err(),
@@ -182,10 +133,6 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             }),
         })
     );
-    // A binding names a shadow beside its canary: a third profile. The
-    // canary's own profile decides live, so no shadow names it. A canary
-    // of every request would leave the shadow none, and is refused at its
-    // share.
     let mut both = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"r",{canary}}}"#));
     let third = both.profiles["q"].clone();
     both.profiles.insert("r".into(), third);
@@ -244,7 +191,6 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         )),
         "bindings[0].canary.percent"
     );
-    // A canary by a header names a header of the view's list.
     let header = |name: &str| {
         spec_with_binding(&format!(
             r#"{{"profile":"p","canary":{{"profile":"q","header":{{"name":"{name}","values":["beta"]}}}}}}"#
@@ -260,10 +206,6 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
     );
 }
 
-/// A canary uses the same profile form as its binding. A side left out
-/// keeps the binding's profile. A form the plan refuses names the field
-/// under the canary. A host that decides a later decode from the first
-/// decision can run the canary on a pair or an encode request.
 #[test]
 fn a_canary_names_its_profiles_as_its_binding_does() {
     let single =
@@ -281,7 +223,6 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
         (refused.to_string(), refused.field_path())
     };
     let at = |field: &str| format!("bindings[0].canary{field}");
-    // Under `single`: one name, written one way.
     let taken = single(r#"{"profile":"q","percent":5}"#);
     assert_eq!(taken.validate().err(), None);
     let sentence =
@@ -299,9 +240,6 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
         unnamed.validate().err(),
         Some(SpecError::UnknownProfileAt { path, name })
     );
-    // Under `pd-pair`: by side, either side or both, over a catalog that
-    // says a later decode is handed its pair's first decision. The stock
-    // table does not say it, and refuses each by the canary's path.
     let says = StageRegistry::builtin().following_first_decisions();
     for sides in [
         r#"{"prefill":"q"}"#,
@@ -313,7 +251,6 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
         let lacks = "a canary under the pd-pair plan";
         assert_eq!(not_in_build(&taken), (at(""), lacks), "{sides}");
     }
-    // The form is checked before the name is looked up.
     let alone = r#"{"profile":"q","percent":5}"#;
     let sentence =
         "bindings[0].canary: the pd-pair plan takes a profile for each side, not one name";
@@ -329,7 +266,6 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
     let unnamed = pair(r#"{"profile":{},"percent":5}"#);
     let sentence = "bindings[0].canary: names no profile";
     assert_eq!(said(&unnamed), (sentence.to_owned(), at(".profile")));
-    // A side's profile is found by its own path.
     let lost = pair(r#"{"profile":{"decode":"nope"},"percent":5}"#);
     assert_eq!(
         lost.validate().err(),
@@ -338,9 +274,6 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
             name: "nope".into(),
         })
     );
-    // Under `epd` the canary names its pair's two sides and its encode
-    // side: any one of the three or several, over the same catalog. The
-    // stock table refuses each by the canary's path.
     let sides = r#""plan":"epd","profile":{"encode":"p","prefill":"p","decode":"p"}"#;
     let epd = |canary: &str| spec_with_binding(&format!(r#"{{{sides},"canary":{canary}}}"#));
     let lacks = "a canary under the epd plan";
@@ -355,9 +288,6 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
         assert_eq!(taken.validate_in(&says, &[]).err(), None, "{sides}");
         assert_eq!(not_in_build(&taken), (at(""), lacks), "{sides}");
     }
-    // The encode side's profile is found by its own path, as each side's
-    // is. A name is looked up ahead of what a build lacks, so the stock
-    // table answers the same.
     let lost = epd(r#"{"profile":{"encode":"nope"},"percent":5}"#);
     let unknown = || SpecError::UnknownProfileAt {
         path: at(".profile.encode"),
@@ -365,9 +295,6 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
     };
     assert_eq!(lost.validate_in(&says, &[]).err(), Some(unknown()));
     assert_eq!(lost.validate().err(), Some(unknown()));
-    // No rule places an item. So a picker that leaves the placement to the
-    // sessions rule is refused on the canary's encode side, by that side's
-    // path, as on the binding's own.
     let mut ruled = epd(r#"{"profile":{"encode":"sticky"},"percent":5}"#);
     let mut sticky = ruled.profiles["q"].clone();
     sticky.pick = "manual".into();
@@ -378,10 +305,6 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
     );
     let refused = ruled.validate_in(&says, &[]).err();
     assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
-    // A canary by tenants under `epd` is taken as a pair's is, over a
-    // catalog that states a request's tenant: an encode request states its
-    // caller as a pair does. Over a catalog that states none, the list is
-    // refused by its own path, as under every plan.
     let listed = r#"{"profile":{"decode":"q"},"tenants":["acme"]}"#;
     let (path, what) = (at(".tenants"), "a canary by tenants");
     let refused = epd(listed).validate_in(&says, &[]).err();
@@ -390,13 +313,10 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
     let stated = stated.stating_tenants();
     assert_eq!(epd(listed).validate_in(&stated, &[]).err(), None);
     assert_eq!(pair(listed).validate_in(&stated, &[]).err(), None);
-    // The list is a lack the check notes: a fault of the document's shape
-    // answers ahead of it, as ahead of every `epd` canary before.
     let stray = r#"{"profile":{"decode":"nope"},"tenants":["acme"]}"#;
     let (path, name) = (at(".profile.decode"), "nope".to_owned());
     let refused = epd(stray).validate_in(&says, &[]).err();
     assert_eq!(refused, Some(SpecError::UnknownProfileAt { path, name }));
-    // A scalar profile is refused under either sided plan, even if the host follows pairs.
     let sentence = "bindings[0].canary: the epd plan takes a profile for each side, not one name";
     assert_eq!(said(&epd(alone)), (sentence.to_owned(), at(".profile")));
     let scalar = pair(alone);
@@ -404,11 +324,8 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
         scalar.validate_in(&says, &[]).err(),
         scalar.validate().err()
     );
-    // The stock table takes a canary of one profile on a `single` binding.
     let share = single(r#"{"profile":"q","percent":5}"#);
     assert_eq!(share.validate().err(), None);
-    // A side's profile that reads another column than its live side's pool
-    // carries is refused by that side's path.
     let mut apart = pair(r#"{"profile":{"decode":"c"},"percent":5}"#);
     let preset = PolicySpec::preset("cache_aware").expect("a built-in preset");
     let reads_rows = preset.profiles.into_values().next();
@@ -423,26 +340,17 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
     assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
 }
 
-/// The view's `routing_key` block names one to eight session sources,
-/// each a header outside the credential names or the request's own id,
-/// each once, with a byte cap inside the schema's. Client and target
-/// sources have their own bounds. Beside the block a sessions rule names
-/// no header of its own.
 #[test]
 fn a_routing_key_block_is_checked_in_shape() {
     let block = |block: &str| spec_with_view(&format!(r#"{{"routing_key":{block}}}"#)).validate();
-    // Every form of a source, `cookie` among the headers: no value of
-    // these enters a view, so none is held to `view.headers`.
     assert!(block(
         r#"{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"x-forwarded-for","max_bytes":8192},{"header":"cookie"}],"strip_lineage":true}"#
     )
     .is_ok());
-    // A header named `rid` and the request's own id are two sources.
     assert!(block(r#"{"sources":[{"header":"rid"},{"rid":true}]}"#).is_ok());
     let refused = |text: &str| block(text).expect_err(text).to_string();
     let nine: Vec<String> = (0..9).map(|i| format!(r#"{{"header":"x-{i}"}}"#)).collect();
     let nine = format!(r#"{{"sources":[{}]}}"#, nine.join(","));
-    // Client sources are counted apart: four stand beside eight.
     let beside_eight = |clients: usize| {
         let listed: Vec<String> = (0..8)
             .map(|i| format!(r#"{{"header":"x-{i}"}}"#))
@@ -500,8 +408,6 @@ fn a_routing_key_block_is_checked_in_shape() {
     ] {
         assert_eq!(refused(text), message);
     }
-    // A host's own denied name, its tenant header, is refused as a
-    // credential is.
     let tenant = spec_with_view(r#"{"routing_key":{"sources":[{"header":"x-tenant-id"}]}}"#);
     assert!(tenant.validate().is_ok());
     assert_eq!(
@@ -511,14 +417,11 @@ fn a_routing_key_block_is_checked_in_shape() {
             name: "x-tenant-id".to_string(),
         })
     );
-    // A client source is a header read whole.
     let client = |source: &str| block(&format!(r#"{{"sources":[{source}]}}"#)).err();
     assert_eq!(
         client(r#"{"header":"x-a"},{"header":"cookie","client":true}"#),
         None
     );
-    // Client sources alone are no block: a sessions rule beside the
-    // block would have no source of a session's key.
     assert_eq!(
         client(r#"{"header":"cookie","client":true}"#).map(|refused| refused.to_string()),
         Some(
@@ -526,7 +429,6 @@ fn a_routing_key_block_is_checked_in_shape() {
                 .to_string()
         )
     );
-    // A header is named once each way.
     assert_eq!(
         client(r#"{"header":"x-forwarded-for"},{"header":"x-forwarded-for","client":true}"#),
         None
@@ -547,10 +449,6 @@ fn a_routing_key_block_is_checked_in_shape() {
             "{refused}"
         );
     }
-    // A target source stands beside the eight and the four. It hands
-    // no key, so it is no block alone, nor with client sources only: a
-    // sessions rule beside the block would have no source of a
-    // session's key.
     let with_target =
         |block: String| block.replace("]}", r#",{"header":"x-target","target":true}]}"#);
     assert!(block(&with_target(beside_eight(4))).is_ok());
@@ -567,8 +465,6 @@ fn a_routing_key_block_is_checked_in_shape() {
             "{alone}"
         );
     }
-    // A header is named once as the target's too, and a block names
-    // one target.
     assert_eq!(
         client(r#"{"header":"x-a"},{"header":"x-a","target":true}"#),
         None
@@ -581,7 +477,6 @@ fn a_routing_key_block_is_checked_in_shape() {
                 .to_string()
         )
     );
-    // A target source is a header alone.
     for refused in [
         r#"{"rid":true,"target":true}"#,
         r#"{"header":"x-target","max_bytes":64,"target":true}"#,
@@ -595,40 +490,12 @@ fn a_routing_key_block_is_checked_in_shape() {
             "{refused}"
         );
     }
-    // One spelling or the other beside a sessions rule.
     let beside = |sessions: &str| {
         spec_with_session_sources(sessions, r#"{"rid":true}"#)
             .validate()
             .err()
     };
     assert_eq!(beside(r#"{"ttl_s":600}"#), None);
-    let spelled_twice = || {
-        Some(SpecError::BadField {
-            path: "sessions.sticky.sticky_header".into(),
-            value: "x-session-id".into(),
-            reason: "left out while the spec names view.routing_key",
-        })
-    };
-    assert_eq!(
-        beside(r#"{"sticky_header":"x-session-id"}"#),
-        spelled_twice()
-    );
-    // A rule that no binding names is held to the same word: a check of
-    // the spec says so before a binding follows the rule.
-    let rule = r#"{"sticky_header":"x-session-id"}"#;
-    let mut unused = spec_with_session_sources(rule, r#"{"rid":true}"#);
-    unused.bindings[0].sessions = None;
-    assert_eq!(unused.validate().err(), spelled_twice());
-    // A rule that lists `headers` alone is refused at the rule, whatever
-    // the view names: no binding can follow it.
-    assert_eq!(
-        beside(r#"{"headers":["x-session-id"]}"#),
-        Some(SpecError::BadField {
-            path: "sessions.sticky.headers".into(),
-            value: r#"["x-session-id"]"#.into(),
-            reason: "left out while the rule names no sticky_header",
-        })
-    );
 }
 
 #[test]
@@ -654,9 +521,6 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
     // engine over worker lists, which makes a request's band itself.
     let band = matching(r#"{"priority":{"max":-1}}"#).validate();
     assert_eq!(band.is_ok(), cfg!(feature = "in-process"));
-    // A header is honoured: its name is checked in shape and each of its
-    // values is named once, and a binding that states it validates, with
-    // values and with none.
     assert_eq!(
         bad_field(&matching(r#"{"header":{"name":"X-Session-Id"}}"#)),
         "bindings[0].match.header.name"
@@ -685,8 +549,6 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
             name: "x-other".into()
         })
     );
-    // The prompt's size is honoured: its bounds are checked in shape, and
-    // a binding that states them validates.
     assert_eq!(
         bad_field(&matching(r#"{"prompt_tokens":{}}"#)),
         "bindings[0].match.prompt_tokens"
@@ -714,11 +576,6 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
     );
 }
 
-/// A binding matches by a tenant under a host that states each request's
-/// tenant, which its catalog says. Over any other catalog the field is
-/// refused by its own name: the stock catalog is one. A binding matches by
-/// a priority band over every catalog in a build with `in-process`: the
-/// band is the engine's own to make. A field's shape is checked over each.
 #[test]
 fn a_tenant_is_matched_under_a_host_that_states_it_and_a_priority_band_under_every_host() {
     let by_tenant = spec_with_binding(r#"{"match":{"tenant":"acme"},"profile":"p"}"#);
@@ -735,8 +592,6 @@ fn a_tenant_is_matched_under_a_host_that_states_it_and_a_priority_band_under_eve
         let validated = by_band.validate_in(&catalog, &[]);
         assert_eq!(validated.is_ok(), cfg!(feature = "in-process"));
     }
-    // A host that states the tenant takes a binding that states both
-    // fields, and a shape error stands over it as over any catalog.
     let both = StageRegistry::builtin().stating_tenants();
     let stating = |m: &str| {
         let binding = format!(r#"{{"match":{m},"profile":"p"}}"#);
@@ -755,11 +610,6 @@ fn a_tenant_is_matched_under_a_host_that_states_it_and_a_priority_band_under_eve
     }
 }
 
-/// A binding's overload block names no number. Either one is refused by
-/// its path, with the block switched on, switched off or left as it
-/// stands, at the crate's own number too, and the refusal says where a
-/// threshold is stated and states the number as it was written. A block
-/// that names both is refused by the count, switched off too.
 #[test]
 fn a_number_in_a_bindings_overload_block_is_refused_by_its_path() {
     const STATED: &str =
@@ -824,7 +674,6 @@ fn a_number_in_a_bindings_overload_block_is_refused_by_its_path() {
             "{block}"
         );
     }
-    // The refusal as a document's writer reads it.
     let named = spec_with_binding(r#"{"profile":"p","overload":{"token_usage":0.9}}"#);
     assert_eq!(
         named.validate().err().map(|refusal| refusal.to_string()),
@@ -834,8 +683,6 @@ fn a_number_in_a_bindings_overload_block_is_refused_by_its_path() {
     );
 }
 
-/// How the stock catalog refuses a document of one binding written in YAML
-/// over `profiles`, or none where it loads.
 fn overload_refusal(binding: &str, profiles: &str) -> Option<SpecError> {
     overload_refusal_in(&STOCK, &[binding], profiles)
 }
@@ -858,7 +705,6 @@ fn lacking(index: usize, profile: &str) -> SpecError {
     }
 }
 
-/// `chat` lists the filter and `spare` does not.
 const CHAT_AND_SPARE: &str = "  chat:\n    filter: [not-overloaded]\n    pick: round-robin\n  \
                               spare:\n    pick: random\n";
 
@@ -892,8 +738,6 @@ fn an_overload_block_loads_where_its_profile_lists_not_overloaded() {
     }
 }
 
-/// With the switch off a worker's own thresholds still veto, and the shed
-/// word acts only where the filter's veto empties a pool.
 #[test]
 fn a_block_that_sheds_with_the_switch_off_is_refused_without_the_filter() {
     let binding = "{ profile: chat, overload: { enabled: false, shed_when_all_vetoed: true } }";
@@ -913,8 +757,6 @@ fn a_binding_with_no_block_or_a_block_switched_off_loads_without_the_filter() {
     }
 }
 
-/// A request is decided by its binding's profile, its canary's, or under
-/// `override: allowed` by any profile but a shadow. A shadow decides none.
 #[test]
 fn an_overload_block_that_is_on_needs_the_filter_in_each_profile_a_request_can_be_decided_by() {
     let on = "overload: { shed_when_all_vetoed: true }";
@@ -954,7 +796,6 @@ fn a_pairs_sides_and_a_canarys_sides_each_need_the_filter() {
     );
     let canary = "{ plan: pd-pair, profile: { prefill: chat, decode: chat }, overload: {}, \
                   canary: { profile: { decode: spare }, percent: 5 } }";
-    // A pair's canary runs under a host that follows first decisions.
     let follows = StageRegistry::builtin().following_first_decisions();
     assert_eq!(
         overload_refusal_in(&follows, &[canary], CHAT_AND_SPARE),
@@ -972,7 +813,6 @@ fn of_two_bindings_that_lack_the_filter_the_first_is_named() {
     assert_eq!(refused, Some(lacking(0, "spare")));
 }
 
-/// The binding can name a profile where the document naming it there builds.
 #[cfg(feature = "in-process")]
 #[test]
 fn under_override_allowed_a_profile_needs_the_filter_where_the_binding_can_name_it() {
@@ -980,8 +820,6 @@ fn under_override_allowed_a_profile_needs_the_filter_where_the_binding_can_name_
     let on = "overload: { shed_when_all_vetoed: true }, override: allowed";
     let single = format!("{{ profile: chat, {on}, shadow: spare }}");
     let extra = format!("{CHAT_AND_SPARE}  extra:\n    pick: random\n");
-    // `manual` leaves a side to the sessions rule, so a pair can name it
-    // only where the rule covers both sides.
     let pair = format!(
         "{{ plan: pd-pair, profile: {{ prefill: chat, decode: chat }}, sessions: sticky, {on} }}"
     );
@@ -989,12 +827,11 @@ fn under_override_allowed_a_profile_needs_the_filter_where_the_binding_can_name_
                   sticky:\n    pick: manual\n";
     let rule = |sides: &str| {
         format!(
-            "view: {{ headers: [x-session-id] }}\nsessions:\n  \
-             sticky: {{ sticky_header: x-session-id, sides: {sides} }}\n"
+            "view: {{ headers: [x-session-id], routing_key: {{ sources: [{{ header: x-session-id }}] }} }}\nsessions:\n  \
+             sticky: {{ sides: {sides} }}\n"
         )
     };
     for (head, binding, profiles, refused) in [
-        // A shadow is no live profile: no request is decided by it.
         (String::new(), &single, CHAT_AND_SPARE, None),
         (
             String::new(),
@@ -1018,7 +855,6 @@ fn under_override_allowed_a_profile_needs_the_filter_where_the_binding_can_name_
     }
 }
 
-/// Rows: a document, the names each binding can take (`false`: its own), the builds.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
@@ -1049,21 +885,15 @@ fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
         &format!("{{ profile: chat, {on}, shadow: spare }}"),
         &extra,
     );
-    // `manual` leaves the decode side to a rule that covers only prefill,
-    // so the pair cannot name `sticky`.
     let pair = yaml(
-        "view: { headers: [x-session-id] }\nsessions:\n  \
-         sticky: { sticky_header: x-session-id, sides: [prefill] }\n",
+        "view: { headers: [x-session-id], routing_key: { sources: [{ header: x-session-id }] } }\nsessions:\n  \
+         sticky: { sides: [prefill] }\n",
         &format!(
             "{{ plan: pd-pair, profile: {{ prefill: chat, decode: chat }}, sessions: sticky, {on} }}"
         ),
         "  chat:\n    filter: [not-overloaded]\n    pick: random\n  \
          sticky:\n    pick: manual\n  extra:\n    filter: [not-overloaded]\n    pick: random\n",
     );
-    // Long prompts under the preset's profile, which sheds; the rest under
-    // `alike`, that profile less its last scorer. `apart` filters by health
-    // alone and reads the holders by rows of its own, so neither binding
-    // can name it beside the other's profile: the document stands.
     let mut matched = PolicySpec::preset("cache_aware").expect("a built-in preset");
     matched.generation = 1;
     let Some(ProfileNames::One(own)) = matched.bindings[0].profile.clone() else {
@@ -1087,15 +917,12 @@ fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
     matched.bindings = serde_json::from_str(&bindings).expect("two bindings");
 
     for (label, document, names, built) in [
-        // A shadow is no name, and its document is not built.
         (
             "shadow",
             &shadowed,
             vec![(0, "chat", false), (0, "extra", true)],
             2,
         ),
-        // The submitted document is built and asked of `sticky`; `extra` is
-        // built once more, and `sticky`, which lacks the filter, is not.
         (
             "pair",
             &pair,
@@ -1135,7 +962,6 @@ fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
     }
 }
 
-/// A profile the check could not name stays out when the judge takes it later.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_name_installed_for_an_overload_block_lists_the_filter_whatever_the_judge_said_first() {
@@ -1170,7 +996,6 @@ fn a_name_installed_for_an_overload_block_lists_the_filter_whatever_the_judge_sa
     assert_eq!(names, [(Box::<str>::from("chat"), false)]);
 }
 
-/// Rows: the bindings, the binding named on, the name, whether its document builds.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_named_profile_is_asked_the_overload_rule_of_its_binding_alone() {
@@ -1195,4 +1020,36 @@ fn a_named_profile_is_asked_the_overload_rule_of_its_binding_alone() {
         let named = spec.named_build(at, name, &naming, &[], &mut NamedBuilds::new());
         assert_eq!(named.is_some(), built, "{name} on {at} of\n{text}");
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn override_overload_filter_still_applies_when_base_sets_sent_timing_for_load_limit() {
+    let naming = StageRegistry::builtin().naming_profiles();
+    let text = "\
+apiVersion: smg.policy/v1
+profiles:
+  p1:
+    filter: [healthy, not-overloaded]
+    pick: random
+    sent_report_delay_ms: 100
+  p2:
+    filter: [healthy]
+    pick: random
+admissions:
+  adm:
+    load_limits:
+      single:
+        - metrics:
+            - name: sent.requests
+          limit: 2.0
+bindings:
+  - match: { model: \"*\" }
+    profile: p1
+    admission: adm
+    overload: { enabled: true }
+    override: allowed
+";
+    let spec: PolicySpec = serde_yaml::from_str(text).expect("a document");
+    assert_eq!(spec.validate_in(&naming, &[]).err(), Some(lacking(0, "p2")));
 }

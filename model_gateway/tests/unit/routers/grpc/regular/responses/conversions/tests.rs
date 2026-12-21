@@ -5,11 +5,40 @@ use openai_protocol::{
 };
 
 use super::*;
-use crate::routers::grpc::common::responses::utils::{
-    assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+use crate::{
+    observability::logging::test_support::traced_lines_assert,
+    routers::grpc::common::responses::utils::{
+        assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+    },
 };
 
+mod invalid_tool_index;
 mod logprobs;
+
+fn identity_indices(req: &ResponsesRequest) -> Vec<Option<usize>> {
+    match &req.input {
+        ResponseInput::Items(items) => (0..items.len()).map(Some).collect(),
+        ResponseInput::Text(_) => Vec::new(),
+    }
+}
+
+fn responses_to_chat_with_tools(
+    req: &ResponsesRequest,
+    mcp_chat_tools: Option<&[Tool]>,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    let indices = identity_indices(req);
+    responses_to_chat_with_tools_mapped(req, mcp_chat_tools, &indices).map(|(request, _)| request)
+}
+
+fn responses_to_chat_in_tool_loop(
+    req: &ResponsesRequest,
+    mcp_chat_tools: &[Tool],
+    folded: &mut FoldedInput,
+) -> Result<ChatCompletionRequest, ConversionError> {
+    let indices = identity_indices(req);
+    responses_to_chat_in_tool_loop_mapped(req, mcp_chat_tools, folded, &indices)
+        .map(|(request, _)| request)
+}
 
 #[test]
 fn chat_to_responses_serializes_responses_api_usage() {
@@ -43,10 +72,6 @@ fn chat_to_responses_serializes_responses_api_usage() {
     assert_responses_api_usage(&wire);
 }
 
-/// The public API returns these fields on every Response object (the
-/// schema marks `error`, `instructions`, `top_p` and both usage detail
-/// blocks required); a plain chat completion without reasoning or cache
-/// hits must still produce all of them.
 #[test]
 fn chat_to_responses_carries_the_always_present_fields() {
     let chat_response = ChatCompletionResponse::builder("chatcmpl_plain", "test-model")
@@ -124,9 +149,6 @@ fn chat_to_responses_carries_the_always_present_fields() {
     );
 }
 
-/// The assistant's reasoning is the turn's first output item, ahead of
-/// its message, and carries the opaque encrypted copy only when the
-/// request asked for it.
 #[test]
 fn a_reasoning_turn_leads_the_output_and_carries_its_encrypted_copy_only_when_asked() {
     let chat: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
@@ -170,21 +192,17 @@ fn a_reasoning_turn_leads_the_output_and_carries_its_encrypted_copy_only_when_as
     );
 }
 
-/// A Responses request for `model`, from its input items.
 fn items_request(model: &str, input: serde_json::Value) -> ResponsesRequest {
     serde_json::from_value(serde_json::json!({"model": model, "input": input}))
         .expect("a responses request")
 }
 
-/// The conversion's refusal of `input` for a model under the DeepSeek
-/// contract.
 fn refused_under_deepseek(input: serde_json::Value) -> String {
     responses_to_chat(&items_request("deepseek-flash", input))
         .expect_err("a tool result without its call is a malformed history")
         .to_string()
 }
 
-/// The call ids of the assistant turn at `index` of a converted history.
 fn issued_call_ids(chat: &ChatCompletionRequest, index: usize) -> Vec<&str> {
     match &chat.messages[index] {
         ChatMessage::Assistant {
@@ -195,7 +213,6 @@ fn issued_call_ids(chat: &ChatCompletionRequest, index: usize) -> Vec<&str> {
     }
 }
 
-/// The call id the tool message at `index` of a converted history answers.
 fn answered_call_id(chat: &ChatCompletionRequest, index: usize) -> &str {
     match &chat.messages[index] {
         ChatMessage::Tool { tool_call_id, .. } => tool_call_id,
@@ -203,11 +220,6 @@ fn answered_call_id(chat: &ChatCompletionRequest, index: usize) -> &str {
     }
 }
 
-/// A tool result under a call id the previous turn did not issue is a
-/// malformed history under the DeepSeek contract (as under OpenAI's): the
-/// conversion refuses it in the public API's words, naming the id; the
-/// right id converts, and a model under no such contract converts either
-/// way.
 #[test]
 fn a_tool_result_under_an_unknown_call_id_does_not_convert_under_the_deepseek_contract() {
     let with_call = |call_id: &str| {
@@ -230,12 +242,8 @@ fn a_tool_result_under_an_unknown_call_id_does_not_convert_under_the_deepseek_co
     .is_ok());
 }
 
-/// A result with no call before it answers nothing: refused in the same
-/// words after the user's message and as the only item. The stored turns
-/// a request continues arrive with their calls, and the loader drops a
-/// stored result whose call did not survive the reload, so such a result
-/// is the client's, not a reload that lost the call; a model under no
-/// such contract converts it either way.
+/// DeepSeek refuses a function output without a pending call; the loader drops a stored result
+/// whose call the reload lost, so an orphan result here is the client's.
 #[test]
 fn an_orphan_tool_result_does_not_convert_under_the_deepseek_contract() {
     let after_user = serde_json::json!([
@@ -254,8 +262,6 @@ fn an_orphan_tool_result_does_not_convert_under_the_deepseek_contract() {
     }
 }
 
-/// A result ahead of the call it names, or ahead of a later call and its
-/// result, has no call before it either.
 #[test]
 fn a_tool_result_ahead_of_its_call_does_not_convert_under_the_deepseek_contract() {
     let before_its_call = serde_json::json!([
@@ -276,8 +282,6 @@ fn a_tool_result_ahead_of_its_call_does_not_convert_under_the_deepseek_contract(
     }
 }
 
-/// The call and the result that answers it convert to the assistant's
-/// call and the tool message under its id.
 #[test]
 fn a_matching_call_and_result_convert_under_the_deepseek_contract() {
     let chat = responses_to_chat(&items_request(
@@ -295,10 +299,6 @@ fn a_matching_call_and_result_convert_under_the_deepseek_contract() {
     assert_eq!(answered_call_id(&chat, 2), "call_a");
 }
 
-/// A custom tool's output that holds an image or a file part converts for a
-/// model whose cards mark a table as it does for every other model: the
-/// text parts reach the tool message joined, the other parts are left out,
-/// and the request is not refused.
 #[test]
 fn a_custom_tool_output_with_media_converts_with_its_text_parts_alone() {
     for model in ["acme/gpt-oss-test", "local-model"] {
@@ -329,10 +329,6 @@ fn a_custom_tool_output_with_media_converts_with_its_text_parts_alone() {
     }
 }
 
-/// Two calls in one turn and a result for one of them: the result answers
-/// a call the turn issued, so it converts, both calls in the one assistant
-/// turn (the call still without a result is the model's to answer, not
-/// this rule's subject); a result for neither call is refused.
 #[test]
 fn a_result_for_one_of_two_calls_converts_under_the_deepseek_contract() {
     let two_calls = |call_id: &str| {
@@ -356,11 +352,6 @@ fn a_result_for_one_of_two_calls_converts_under_the_deepseek_contract() {
     );
 }
 
-/// A streamed turn with a client function call and multiple MCP calls stores
-/// `[C, A, B]`: replaying it with the client's result groups all calls of that
-/// generation into one assistant message before all tool results for both
-/// DeepSeek and OpenAI models, while still rejecting unknown result ids and
-/// duplicate outputs for already-completed MCP calls.
 #[test]
 fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
     let history = |result_call_id: &str| {
@@ -409,13 +400,6 @@ fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
     }
 }
 
-/// A streamed mixed turn that emits assistant text after the client call stores
-/// `[C, msg, A, B]`: merging `msg` (`Message` or `SimpleInputMessage`) into
-/// `C`'s assistant turn keeps the client call open so `A` and `B` stay in that
-/// generation (while still rejecting duplicate outputs for completed MCP calls),
-/// whereas a non-assistant message (including folded `developer` `Message` and
-/// `SimpleInputMessage` items) or a later assistant message after a deferred
-/// MCP result closes it.
 #[test]
 fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
     let text_after_client_call = |assistant_msg: serde_json::Value, result_call_id: &str| {
@@ -633,9 +617,6 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
     }
 }
 
-/// A reasoning item between an open client call and its MCP calls (with nothing
-/// deferred yet) merges into the same assistant turn and keeps the client call
-/// open so `[C, reasoning, A, B, out(C)]` groups all three calls together.
 #[test]
 fn reasoning_between_client_call_and_mcp_calls_keeps_turn_open() {
     let reasoning_after_client_call = |result_call_id: &str| {
@@ -694,10 +675,6 @@ fn reasoning_between_client_call_and_mcp_calls_keeps_turn_open() {
     }
 }
 
-/// Multi-iteration MCP loops and MCP-before-client handoffs store consecutive
-/// calls without generation boundaries: replaying them keeps each completed MCP
-/// call in its own assistant turn, so single-call templates keep rendering and
-/// bogus outputs for already-completed MCP calls stay rejected.
 #[test]
 fn multi_iteration_mcp_calls_and_preceding_handoffs_stay_separate_turns() {
     let pure_mcp_loop = serde_json::json!([
@@ -813,8 +790,6 @@ fn multi_iteration_mcp_calls_and_preceding_handoffs_stay_separate_turns() {
     }
 }
 
-/// An MCP call before an open client call stays in its own earlier turn, while
-/// an MCP call after an open client (or custom) call joins that client turn.
 #[test]
 fn mcp_calls_after_an_open_client_call_join_only_that_generation() {
     let split_then_mixed = serde_json::json!([
@@ -858,8 +833,6 @@ fn mcp_calls_after_an_open_client_call_join_only_that_generation() {
     }
 }
 
-/// Pending MCP results flush before later assistant messages, reasoning items,
-/// and incremental tool-loop appends, while single-call turns stay unchanged.
 #[test]
 fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged() {
     for model in ["deepseek-flash", "gpt-4o"] {
@@ -951,10 +924,12 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
         });
     }
     let mut folded = FoldedInput::default();
-    let sent_0 = Arc::new(
-        responses_to_chat_in_tool_loop(&turn_0, &[], &mut folded).expect("turn 0 converts"),
-    );
-    folded.take_back(sent_0);
+    let idx_0 = identity_indices(&turn_0);
+    let (sent_0, indices_0) =
+        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &idx_0)
+            .expect("turn 0 converts");
+    assert_eq!(indices_0, vec![Some(0), Some(1), Some(2)]);
+    folded.take_back(Arc::new(sent_0), Arc::new(indices_0));
     let incremental =
         responses_to_chat_in_tool_loop(&turn_1, &[], &mut folded).expect("turn 1 converts");
     let whole = responses_to_chat_with_tools(&turn_1, Some(&[])).expect("whole turn 1 converts");
@@ -1051,9 +1026,6 @@ fn test_text_input_conversion() {
     assert_eq!(chat_req.temperature, Some(0.7));
 }
 
-/// The stop sequences a Responses request sets are the chat request's, in
-/// the string form and in the list form: the engine's stop list and the
-/// gateway's own trim of a matched sequence both read them there.
 #[test]
 fn a_responses_request_s_stop_sequences_reach_the_chat_request_in_both_forms() {
     let as_string = ResponsesRequest {
@@ -1107,8 +1079,6 @@ fn test_reasoning_effort_flows_through() {
     assert_eq!(chat_req.reasoning_effort.as_deref(), Some("high"));
 }
 
-/// The outer OpenAI tiers reach the Chat pipeline verbatim, where `none`
-/// already means thinking off.
 #[test]
 fn test_reasoning_effort_outer_tiers_flow_through() {
     use openai_protocol::responses::ResponseReasoningParam;
@@ -1146,11 +1116,6 @@ fn test_reasoning_effort_absent_when_reasoning_none() {
     assert_eq!(chat_req.reasoning_effort, None);
 }
 
-/// The five sampling knobs a Responses request sets are the chat
-/// request's. Three of them are plain values with serde defaults on the
-/// Responses request (`top_k` -1, `min_p` 0, `repetition_penalty` 1) and
-/// cross only when set: an unset knob stays `None`, so the model's own
-/// defaults still fill it.
 #[test]
 fn a_responses_request_s_sampling_knobs_reach_the_chat_request_only_when_set() {
     let unset = ResponsesRequest {
@@ -1297,7 +1262,7 @@ fn the_output_text_carries_the_list_of_token_entries_only_when_requested() {
         assert_eq!(part["text"], text);
         assert_eq!(part.get("logprobs"), expected, "{output}");
         withheld += usize::from(include == scores && !stream && expected.is_none());
-        logs_assert(|lines| {
+        traced_lines_assert(|lines| {
             log_count(
                 lines,
                 &[
@@ -1405,8 +1370,6 @@ fn test_function_call_history_uses_call_id_for_chat_tool_messages() {
     }
 }
 
-/// A hosted tool call of a stored turn replays as the call and its result;
-/// the tools listing stored next to it says nothing to the model.
 #[test]
 fn stored_hosted_tool_calls_replay_as_a_call_and_its_result() {
     let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
@@ -1451,9 +1414,6 @@ fn stored_hosted_tool_calls_replay_as_a_call_and_its_result() {
     }
 }
 
-/// A hosted tool call that failed stores an empty output and the failure
-/// under `error`: it replays as the call and a result that says the call
-/// failed, not as a successful empty result.
 #[test]
 fn a_failed_stored_hosted_tool_call_replays_its_error_as_the_result() {
     for (error, expected) in [
@@ -1495,7 +1455,6 @@ fn a_failed_stored_hosted_tool_call_replays_its_error_as_the_result() {
             other => panic!("expected the failure as the result, got {other:?}"),
         }
     }
-    // A failed call with no error text still says it failed.
     let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
         "model": "m",
         "input": [
@@ -1513,8 +1472,6 @@ fn a_failed_stored_hosted_tool_call_replays_its_error_as_the_result() {
     );
 }
 
-/// A Responses request's `json_schema` text format keeps its description in
-/// the Chat request the gRPC path builds from it.
 #[test]
 fn a_json_schema_text_format_keeps_its_description() {
     let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
@@ -1548,15 +1505,12 @@ fn test_empty_input_error() {
         ..Default::default()
     };
 
-    // Empty text should still create a user message, so this should succeed
     let result = responses_to_chat(&req);
     assert!(result.is_ok());
 }
 
 #[test]
 fn test_stream_options_include_obfuscation_roundtrip() {
-    // Regression: ensure caller-provided stream_options (e.g. `include_obfuscation`)
-    // are preserved through the Responses → Chat conversion when streaming.
     let req = ResponsesRequest {
         input: ResponseInput::Text("hi".to_string()),
         stream: Some(true),
@@ -1573,16 +1527,12 @@ fn test_stream_options_include_obfuscation_roundtrip() {
     let opts = chat_req
         .stream_options
         .expect("stream_options populated when streaming");
-    // Caller-provided value is preserved verbatim.
     assert_eq!(opts.include_obfuscation, Some(false));
-    // include_usage defaults to true when absent so downstream consumers
-    // still emit the usage block at end-of-stream.
     assert_eq!(opts.include_usage, Some(true));
 }
 
 #[test]
 fn test_stream_options_caller_include_usage_preserved() {
-    // Caller-set `include_usage` must not be clobbered by the conversion layer.
     let req = ResponsesRequest {
         input: ResponseInput::Text("hi".to_string()),
         stream: Some(true),
@@ -1601,10 +1551,6 @@ fn test_stream_options_caller_include_usage_preserved() {
 
 #[test]
 fn test_stream_options_unknown_fields_survive_grpc_chat_builder() {
-    // Regression: the gRPC path rebuilds a ChatCompletionRequest field by
-    // field, so engine-specific streaming options carried in the catch-all
-    // map must survive the conversion and reach the SSE assembler, which is
-    // what renders usage chunks in gRPC mode.
     let mut extra = serde_json::Map::new();
     extra.insert(
         "step_usage_chunks".to_string(),
@@ -1631,7 +1577,6 @@ fn test_stream_options_unknown_fields_survive_grpc_chat_builder() {
 
 #[test]
 fn test_stream_options_non_streaming_dropped() {
-    // stream=false must produce None stream_options even if caller set it.
     let req = ResponsesRequest {
         input: ResponseInput::Text("hi".to_string()),
         stream: Some(false),
@@ -1650,12 +1595,6 @@ fn test_stream_options_non_streaming_dropped() {
 
 #[test]
 fn test_image_generation_call_input_rejected() {
-    // Regression: `image_generation_call` items are server-produced
-    // output (populated via the shared MCP transformer) and must not
-    // be round-tripped back into the chat conversion as input.
-    // The regular gRPC path — used by text LLMs that only do
-    // function calling — rejects this variant with the same contract as
-    // sibling hosted-tool items (Computer/Shell/Custom/ApplyPatch).
     let req = ResponsesRequest {
         input: ResponseInput::Items(vec![ResponseInputOutputItem::ImageGenerationCall {
             id: Some("ig_test".to_string()),
@@ -1677,12 +1616,6 @@ fn test_image_generation_call_input_rejected() {
     assert_eq!(result.unwrap_err(), ConversionError::UnsupportedItem);
 }
 
-/// A message item's `input_file`, and an `input_image` that names only a
-/// `file_id`, have no form in the chat pipeline: the conversion refuses
-/// the request under the chat route's `unsupported_content_part`, naming
-/// the part, instead of answering as if the part had not been sent. An
-/// `input_image` with a URL converts to an `image_url` part as before,
-/// and the refusal of an item kind keeps `convert_request_failed`.
 #[test]
 fn a_part_the_chat_pipeline_has_no_form_for_is_refused_not_dropped() {
     let message = |parts: serde_json::Value| serde_json::json!([{"type": "message", "role": "user", "content": parts}]);
@@ -1744,20 +1677,12 @@ fn a_part_the_chat_pipeline_has_no_form_for_is_refused_not_dropped() {
         "convert_request_failed"
     );
     assert_eq!(ConversionError::NoMessages.code(), "convert_request_failed");
-    // A function output with a part the text-only chat path cannot carry
-    // is a content-part refusal too (it used to answer convert_request_failed).
     assert_eq!(
         ConversionError::UnsupportedToolOutput("image".to_string()).code(),
         "unsupported_content_part"
     );
 }
 
-/// A `developer` item folds into the leading system message as text, so a
-/// media part in it has nowhere to go: the conversion refuses the request
-/// under `unsupported_content_part`, naming the part, instead of folding
-/// the text and dropping the image (the request used to answer 200 as if
-/// the part had not been sent). A text-only developer item folds as
-/// before, in the message form and in the simple-input form.
 #[test]
 fn a_media_part_in_a_developer_item_is_refused_not_folded_away() {
     let developer = |parts: serde_json::Value| serde_json::json!([{"type": "message", "role": "developer", "content": parts}]);
@@ -1804,10 +1729,6 @@ fn a_media_part_in_a_developer_item_is_refused_not_folded_away() {
     }
 }
 
-/// A function output with a part that has no text (an image, a file, a
-/// refusal) is refused under the chat route's `unsupported_content_part`,
-/// and the refusal names the part, as the refusal of a message part does;
-/// it used to answer one fixed message whatever the part was.
 #[test]
 fn a_function_output_part_without_text_is_refused_by_name() {
     let input = serde_json::json!([
@@ -1878,10 +1799,6 @@ fn generated_tool_calls_complete_the_response_without_executing_tools() {
     }
 }
 
-/// A call the parser did not read whole, delivered under `tool_calls` with arguments that
-/// are no JSON value (a tagged syntax that refused bytes inside the call writes no close for
-/// it): the item is `incomplete`, and so is the response, with no stated reason, as a call
-/// cut by an abort leaves it.
 #[test]
 fn a_generated_call_the_parser_did_not_read_whole_leaves_the_response_incomplete() {
     let request = ResponsesRequest::default();
@@ -1936,9 +1853,6 @@ fn failed_generation_does_not_complete_partial_messages_or_tool_calls() {
     }
 }
 
-/// A generation that fails while it still reasons leaves its reasoning in
-/// progress, as the streamed turn does; text or a call after the reasoning
-/// closed it, and a turn that ends well completes it.
 #[test]
 fn a_generation_that_fails_while_it_reasons_leaves_the_reasoning_in_progress() {
     let call = serde_json::json!([{"id":"call_weather","type":"function","function":{
@@ -2068,11 +1982,6 @@ fn a_cut_custom_tool_call_leaves_the_response_incomplete_too() {
     }
 }
 
-/// The MCP tool loop's conversion: the request's function tools and the
-/// MCP tools are one list (nothing is wrapped twice), `tool_choice: none`
-/// withholds the request's own tools and keeps the MCP tools offered, and a
-/// request without either still carries an (empty) list, as the loop has
-/// always sent one; the plain conversion carries none.
 #[test]
 fn the_tool_loop_offers_the_mcp_tools_in_one_list_with_the_request_s_function_tools() {
     use openai_protocol::responses::{ResponsesToolChoice, ToolChoiceOptions};
@@ -2111,9 +2020,6 @@ fn the_tool_loop_offers_the_mcp_tools_in_one_list_with_the_request_s_function_to
     assert_eq!(names(&responses_to_chat(&bare).unwrap()), None);
 }
 
-/// The message content of an input item's parts: no part is an empty
-/// string, one text part is that text, one part of another kind stays a
-/// one-part list, and several parts stay a list in their order.
 #[test]
 fn input_parts_become_text_or_an_ordered_list() {
     let text = |text: &str| ResponseContentPart::InputText {
@@ -2147,8 +2053,6 @@ fn input_parts_become_text_or_an_ordered_list() {
     assert!(matches!(&parts[2], ContentPart::Text { text } if text == "last"));
 }
 
-/// A merge keeps what both sides hold, in their order: two texts join by a
-/// line end, and a side that holds parts keeps each of them.
 #[test]
 fn a_merge_keeps_what_both_sides_hold_in_their_order() {
     let text = |text: &str| MessageContent::Text(text.to_string());
@@ -2196,8 +2100,6 @@ fn a_merge_keeps_what_both_sides_hold_in_their_order() {
     );
 }
 
-/// A merge onto a content that holds parts adds the new parts behind them
-/// and, while the list has room, leaves the held ones where they stand.
 #[test]
 fn a_merge_leaves_the_parts_it_holds_where_they_stand() {
     fn held_at(content: &MessageContent) -> *const ContentPart {
@@ -2272,16 +2174,10 @@ fn responses_to_chat_converts_plaintext_agent_message_and_rejects_encrypted() {
     assert_eq!(err.code(), "unsupported_content_part");
 }
 
-/// The requests of a tool loop's turns over one user message of four large
-/// parts, images or texts of the same bytes: turn `k` holds the message, then
-/// `k` calls with their outputs, appended as `build_next_request` appends
-/// them.
 fn tool_loop_requests(images: bool, part_bytes: usize, turns: usize) -> Vec<ResponsesRequest> {
     tool_loop_requests_with(false, images, part_bytes, turns)
 }
 
-/// The same turns; with `system`, every request holds `instructions` and a
-/// developer item ahead of the user message.
 fn tool_loop_requests_with(
     system: bool,
     images: bool,
@@ -2320,9 +2216,6 @@ fn tool_loop_requests_with(
     requests
 }
 
-/// A turn of the tool loop folds the items behind those the turns before it
-/// folded: the chat request of every turn equals the one the whole conversion
-/// builds.
 #[test]
 fn a_tool_loop_turn_folds_the_new_items_alone() {
     const IMAGE_TEXT: usize = 4 << 20;
@@ -2340,8 +2233,6 @@ fn a_tool_loop_turn_folds_the_new_items_alone() {
     }
 }
 
-/// A turn of the tool loop behind the first copies no image text again, by
-/// the allocator's own count of the calling thread.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -2379,9 +2270,6 @@ fn a_tool_loop_turn_behind_the_first_copies_no_image_text_again() {
     }
 }
 
-/// A tool loop over a message with no image keeps no list: the chat request
-/// of every turn equals the one the whole conversion builds and the state
-/// holds no message behind any turn.
 #[test]
 fn a_tool_loop_without_an_image_keeps_no_list() {
     let requests = tool_loop_requests(false, 1 << 20, 5);
@@ -2399,9 +2287,6 @@ fn a_tool_loop_without_an_image_keeps_no_list() {
     }
 }
 
-/// Five turns of a tool loop over a message with no image allocate what five
-/// whole conversions allocate, by the allocator's own count of the calling
-/// thread.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -2432,9 +2317,6 @@ fn a_tool_loop_without_an_image_allocates_as_whole_conversions_do() {
     );
 }
 
-/// A tool loop whose requests hold `instructions` and a developer item: the
-/// chat request of every turn opens with the system message and equals the
-/// one the whole conversion builds, so the kept list holds that message once.
 #[test]
 fn a_tool_loop_turn_with_instructions_folds_as_the_whole_conversion() {
     let requests = tool_loop_requests_with(true, true, 1 << 10, 4);
@@ -2455,9 +2337,6 @@ fn a_tool_loop_turn_with_instructions_folds_as_the_whole_conversion() {
     assert!(!folded.messages.is_empty(), "the loop kept no list");
 }
 
-/// A Responses request to a model the gpt-oss table reads hands the chat
-/// template its effort in the three tiers the template knows, the outer
-/// tiers clamped inward, as a Chat request does.
 #[tokio::test]
 async fn a_gpt_oss_responses_request_hands_its_template_the_effort_in_three_tiers() {
     use crate::routers::grpc::regular::stages::testing::effort_prompt_of;
@@ -2501,13 +2380,17 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
     let mut folded = FoldedInput::default();
     for (turn, request) in requests.iter().enumerate() {
         let whole = responses_to_chat_with_tools(request, Some(&[])).expect("the whole road");
+        let item_indices = identity_indices(request);
         let mut sent = None;
         let bytes = bytes_allocated_during(|| {
             sent = Some(
-                responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the loop's turn"),
+                responses_to_chat_in_tool_loop_mapped(request, &[], &mut folded, &item_indices)
+                    .expect("the loop's turn"),
             );
         });
-        let sent = Arc::new(sent.expect("a request"));
+        let (sent, indices) = sent.expect("a request");
+        let sent = Arc::new(sent);
+        let indices = Arc::new(indices);
         assert_eq!(
             serde_json::to_value(&whole).expect("a chat request"),
             serde_json::to_value(&*sent).expect("a chat request"),
@@ -2515,6 +2398,6 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
         if turn > 0 {
             assert!(bytes < TEXT as u64, "turn {turn} allocates {bytes} bytes");
         }
-        folded.take_back(sent);
+        folded.take_back(sent, indices);
     }
 }

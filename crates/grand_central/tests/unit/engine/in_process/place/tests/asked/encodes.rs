@@ -1,8 +1,3 @@
-//! With no items the three lists form a pair request. With items the host checks the
-//! answer against local encoder facts and restrictions that the frame does not carry.
-//! One unusable encoder invalidates the pick. References need an encoder that processes them.
-//! `one` requires push. Fewer encoders than keys without `one` means chunks of prepared input.
-
 use super::*;
 
 #[tokio::test(start_paused = true)]
@@ -67,7 +62,6 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
     drop(placement);
 
-    // References taken as one, on an encoder that pushes and processes them.
     let pushing = EncoderFacts {
         handoff: EncodeHandoff::Push,
         references: true,
@@ -107,7 +101,6 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(placement.encoders.workers().is_empty());
 }
 
-/// Dispatch encode on placement to keep the pair's lease live during encode. Prefill is still owed.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     let keys = [Identity::NONE; 2];
@@ -200,7 +193,6 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     }
 }
 
-/// Class zero names no handoff even if both columns agree.
 #[tokio::test(start_paused = true)]
 async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
     let mut peer = Peer::new(9);
@@ -301,7 +293,6 @@ async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
     assert!(silent(&mut peer));
 }
 
-/// Check both column lengths at ask and placement. Items without keys read neither column.
 #[tokio::test(start_paused = true)]
 async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it() {
     let mut peer = Peer::new(5);
@@ -361,7 +352,6 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
         assert!(silent(&mut peer), "ask {id:?}");
     }
 
-    // A mismatch after the wait overrides even a shed or queue. Only a pick has a lease to release.
     let fits = stated("\u{5}", open, items);
     let turned = stated("\u{5}", facts(&[HANDS; 3]), items);
     let own = host.engine.place(&turned).err();
@@ -415,7 +405,6 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
     assert!(placement.encoders.workers().is_empty());
 }
 
-/// Both rings read the number here, so the host must enforce it locally when items are present.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     let mut peer = Peer::new(1);
@@ -461,7 +450,6 @@ async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     assert_eq!((sent.named_worker, sent.encode.is_none()), (Some(1), true));
 }
 
-/// If neither side reads the number in view, send it for the controller to judge.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_whose_number_no_side_reads_is_asked() {
     let mut peer = Peer::new(1);

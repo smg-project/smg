@@ -28,7 +28,6 @@ fn the_first_open_numbers_and_seeds_and_later_opens_draw_the_same_remainder() {
     assert_ne!(first, 0, "a decision's number is never zero");
     assert_eq!(left_and_seed(&decision), (900, 900));
     decision.draw(400);
-    // The other side or another plugin shares the remainder even if its facts give another budget.
     assert_eq!(decision.open(700), first);
     assert_eq!(left_and_seed(&decision), (500, 900));
     decision.close();
@@ -72,7 +71,6 @@ fn the_widest_budget_is_read_whole_in_a_frames_width() {
     assert_eq!(budget.remaining_micros_u32(), u32::MAX);
 }
 
-/// With no decision to seed it, a zero seed makes every bound the plugin's own.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_budget_alone_holds_its_bound_and_a_seed_of_zero() {
@@ -165,7 +163,6 @@ fn equal_numbers_are_one_decision_to_a_part() {
 
 #[test]
 fn a_spend_and_a_grant_reach_the_budget_to_the_microsecond() {
-    // Count the plugin's prior spend and its full grant against the seed, in microseconds.
     let table = [
         (400, 599, 1_000, false),
         (400, 600, 1_000, true),
@@ -187,7 +184,6 @@ fn a_spend_and_a_grant_reach_the_budget_to_the_microsecond() {
     }
 }
 
-/// A partial frame counts as the plugin's own only if its spend plus the grant reaches the seed.
 #[test]
 fn a_bound_is_the_plugins_own_by_its_whole_frame_or_by_its_own_spend() {
     let table = [
@@ -209,7 +205,6 @@ fn a_bound_is_the_plugins_own_by_its_whole_frame_or_by_its_own_spend() {
     }
 }
 
-/// Cap fuel and wall time independently by the remainder, converting microseconds to fuel.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_call_may_spend_its_frames_or_what_is_left_where_that_is_less() {
@@ -266,7 +261,6 @@ fn a_sample_is_read_over_the_frames_at_most_the_budget_as_seeded() {
     }
 }
 
-/// A gRPC frame carries both the remainder and the plugin's frame capped at that remainder.
 #[cfg(feature = "controller")]
 #[test]
 fn a_frame_is_sent_with_its_grant_and_what_is_left() {
@@ -291,21 +285,17 @@ fn a_frame_is_sent_with_its_grant_and_what_is_left() {
             "a frame of {frame} under {left}"
         );
     }
-    // A plugin that states no frame takes the default one.
     let default = FrameBudget::DEFAULT_MICROS;
     let widest = budget(u32::MAX, u64::from(default) + 5);
     assert_eq!(widest.grant_frame(stated(0)), (default, default + 5));
 }
 
-/// A miss gets the time from send to wait plus the remaining budget, capped at the sent frame.
 #[cfg(feature = "controller")]
 #[test]
 fn a_wait_ends_at_its_deadline_or_with_what_is_left_and_a_miss_was_given_no_more() {
     use std::time::{Duration, Instant};
     let started = Instant::now();
     let after = |micros: u64| started + Duration::from_micros(micros);
-    // Times are in microseconds. `end` measures from wait start to the earlier of the frame
-    // deadline and budget exhaustion, or zero if the deadline has passed.
     let table = [
         (1_000, 400, 0, (400, 400)),
         (400, 400, 0, (400, 400)),

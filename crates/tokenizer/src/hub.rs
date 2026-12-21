@@ -13,17 +13,13 @@ use hf_hub::{
 
 use crate::factory::Readings;
 
-/// Environment variable for HuggingFace token
-/// Note: The hf-hub crate's from_env() doesn't read HF_TOKEN directly,
-/// it only reads from the token file. We explicitly read this env var
-/// to support CI environments where the token is set as an environment variable.
+/// hf-hub's from_env() reads only the token file, not HF_TOKEN, so this env var is read explicitly
+/// for CI environments.
 const HF_TOKEN_ENV: &str = "HF_TOKEN";
 
-/// Build an ApiBuilder with token from HF_TOKEN environment variable if set
 fn build_api() -> anyhow::Result<Api> {
     let mut builder = ApiBuilder::from_env().with_progress(true);
 
-    // Only override token if HF_TOKEN env var is set and non-empty
     if let Ok(token) = std::env::var(HF_TOKEN_ENV) {
         if !token.is_empty() {
             builder = builder.with_token(Some(token));
@@ -41,18 +37,14 @@ const IGNORED: [&str; 5] = [
     "USE_POLICY.md",
 ];
 
-/// The most files one snapshot of a tokenizer fetches from the Hub. The
-/// bundle a worker serves is held to the same value.
+/// The bundle a worker serves is held to the same value.
 const MAX_TOKENIZER_FILES: usize = 50;
 
-/// The most bytes the files of one snapshot of a tokenizer may announce
-/// together. The bundle a worker serves is held to the same value.
+/// The bundle a worker serves is held to the same value.
 const MAX_TOKENIZER_BYTES: u64 = 500 * 1024 * 1024;
 
-/// The config files a snapshot fetches by name beside the tokenizer files.
 const CONFIG_FILES: [&str; 2] = ["config.json", "generation_config.json"];
 
-/// Checks if a file is a model weight file
 fn is_weight_file(filename: &str) -> bool {
     filename.ends_with(".bin")
         || filename.ends_with(".safetensors")
@@ -61,14 +53,12 @@ fn is_weight_file(filename: &str) -> bool {
         || filename.ends_with(".ckpt.index")
 }
 
-/// Checks if a file is an image file
 fn is_image(filename: &str) -> bool {
     let lower = filename.to_lowercase();
     lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
 }
 
-/// Checks if a file is a tokenizer file. `pub` so that the Python binding
-/// fingerprints a checkpoint by the files this download fetches.
+/// `pub` so that the Python binding fingerprints a checkpoint by the files this download fetches.
 pub fn is_tokenizer_file(filename: &str) -> bool {
     filename.ends_with("tokenizer.json")
         || filename.ends_with("tokenizer_config.json")
@@ -83,14 +73,13 @@ pub fn is_tokenizer_file(filename: &str) -> bool {
         || is_chat_template_file(filename) // Include chat template files
 }
 
-/// Checks if a file is a chat template file
 fn is_chat_template_file(filename: &str) -> bool {
     filename.ends_with(".jinja")  // Direct Jinja files
         || filename == "chat_template.json" // JSON file containing Jinja template
 }
 
-/// Attempt to download tokenizer files from Hugging Face
-/// Returns the directory containing the downloaded tokenizer files
+/// Downloads the tokenizer files of `model_id` from Hugging Face and returns the directory that
+/// holds them.
 pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
     Ok(
         download_tokenizer_snapshot(model_id.as_ref(), Readings::Released)
@@ -135,8 +124,6 @@ pub(crate) async fn download_tokenizer_snapshot(
     snapshot_from(build_api()?, cache.path(), model_id, readings).await
 }
 
-/// The snapshot of `model_id` through `api`, reading a pinned snapshot that
-/// stands under the cache root `cache` from there.
 async fn snapshot_from(
     api: Api,
     cache: &Path,
@@ -174,7 +161,6 @@ async fn snapshot_from(
     let repo = api.repo(pinned);
     let mut cache_dir = None;
 
-    // First, identify all tokenizer files to download
     let tokenizer_files: Vec<_> = info
         .siblings
         .iter()
@@ -202,7 +188,6 @@ async fn snapshot_from(
     )
     .await?;
 
-    // Download all tokenizer files
     for sib in &tokenizer_files {
         match snapshot_file(&repo, cached_snapshot.as_deref(), &sib.rfilename).await {
             Ok(path) => {
@@ -334,8 +319,6 @@ async fn snapshot_file(
     repo.get(filename).await
 }
 
-/// The file `filename` names under the snapshot folder `dir`, where it
-/// stands there and its name holds no step out of the folder.
 fn cached_file(dir: &Path, filename: &str) -> Option<PathBuf> {
     let relative = Path::new(filename);
     let inside = relative
@@ -345,15 +328,8 @@ fn cached_file(dir: &Path, filename: &str) -> Option<PathBuf> {
     (inside && file.is_file()).then_some(file)
 }
 
-/// Holds what a snapshot is about to fetch to [`MAX_TOKENIZER_FILES`] and
-/// [`MAX_TOKENIZER_BYTES`] before a byte of any file is fetched: the count of
-/// the tokenizer files, and the sizes the Hub announces for them and for the
-/// config files beside them. A file that stands in the cached snapshot folder
-/// `cached` counts its size on the disk, and the Hub is asked only for the
-/// files the snapshot fetches. A config file the Hub answers 404 for counts
-/// nothing (the repository does not ship it); any other failure of a size
-/// request fails the snapshot, since the file's fetch would stand outside
-/// the bounds.
+/// A config file the Hub answers 404 for counts nothing; any other size request failure fails the
+/// snapshot.
 async fn hold_to_bounds(
     api: &Api,
     repo: &ApiRepo,
@@ -400,10 +376,8 @@ async fn hold_to_bounds(
     Ok(())
 }
 
-/// `true` when the Hub answered that the file is not in the repository (HTTP
-/// 404): the expected answer of a repository shipped as its tokenizer files
-/// alone. Every other failure (no answer, a 5xx, a proxy error, a denied
-/// token) is a fetch that should have succeeded.
+/// `true` when the Hub answered 404: the file is not in the repository. Every other failure is a
+/// fetch that should have succeeded.
 fn is_absent(error: &ApiError) -> bool {
     matches!(
         error,
@@ -411,12 +385,8 @@ fn is_absent(error: &ApiError) -> bool {
     )
 }
 
-/// The error's own message followed by the causes below it that the message
-/// does not already end with: each `ApiError` variant embeds its source's
-/// message in its own (`request error: {0}`), as `io::Error` does for the
-/// error it wraps, so a plain walk of the chain would write those twice while
-/// the deeper causes (the connect error, the OS error) are what the line is
-/// for.
+/// Each `ApiError` variant and `io::Error` embed their source's message, so causes the message
+/// already ends with are skipped.
 fn describe(error: &ApiError) -> String {
     let mut message = error.to_string();
     let mut cause = std::error::Error::source(error);
@@ -431,8 +401,7 @@ fn describe(error: &ApiError) -> String {
     message
 }
 
-/// One file of a Hub repository: served from the local HF cache when it is
-/// there (no network), fetched into it otherwise. Returns the file's path.
+/// Served from the local HF cache when present (no network), fetched into it otherwise.
 pub async fn fetch_file(model_id: &str, filename: &str) -> anyhow::Result<PathBuf> {
     let api = build_api()?;
     let path = api.model(model_id.to_string()).get(filename).await?;
@@ -456,8 +425,6 @@ mod tests {
         snapshot_from, tokenizer_dir, Readings, MAX_TOKENIZER_BYTES, MAX_TOKENIZER_FILES,
     };
 
-    /// The error `repo.get` returns when the Hub answers `status` to the
-    /// file's request (hf-hub runs `error_for_status` on the answer).
     fn hub_answer(status: u16) -> ApiError {
         let answer = http::Response::builder()
             .status(status)
@@ -487,8 +454,6 @@ mod tests {
         )))));
     }
 
-    /// An error whose message is its own and whose cause is the next one
-    /// down: the shape of a connect failure's chain, without a network.
     #[derive(Debug)]
     struct Layered(&'static str, Option<Box<Layered>>);
 
@@ -506,11 +471,6 @@ mod tests {
         }
     }
 
-    /// The logged description writes each message of the chain once: hf-hub's
-    /// variant embeds its source's message, `io::Error` embeds the error it
-    /// wraps, and a connect error embeds the OS error, so the causes already
-    /// at the end of the message are not written again while every deeper
-    /// cause is.
     #[test]
     fn the_description_writes_each_cause_once() {
         let status = describe(&hub_answer(503));
@@ -577,7 +537,6 @@ mod tests {
         assert!(!is_weight_file("config.json"));
     }
 
-    /// A snapshot folder holding these files, all empty.
     fn snapshot(files: &[&str]) -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("a temporary folder");
         for file in files {
@@ -605,8 +564,6 @@ mod tests {
         );
     }
 
-    /// A load with remote code reads the snapshot root of such a repository,
-    /// as before; the folder rule is the reading of a load without it.
     #[test]
     fn a_load_with_remote_code_reads_the_snapshot_root_of_a_subfolder_repository() {
         let listed = [
@@ -662,21 +619,16 @@ mod tests {
         );
     }
 
-    /// The requests a stub Hub on the loopback address answered: size
-    /// requests (a range of one byte) and every other file request.
     struct StubHub {
         endpoint: String,
         size_requests: Arc<AtomicUsize>,
         file_requests: Arc<AtomicUsize>,
     }
 
-    /// A Hub that lists `files` for any repository, announces `announced`
-    /// bytes for every file and answers 404 to any other file request.
     fn stub_hub(files: &[String], announced: u64) -> StubHub {
         stub_hub_failing(files, announced, None)
     }
 
-    /// [`stub_hub`], answering 503 to the size request of `failing`.
     fn stub_hub_failing(files: &[String], announced: u64, failing: Option<&str>) -> StubHub {
         use std::io::Write;
 
@@ -742,7 +694,6 @@ mod tests {
         String::from_utf8_lossy(&head).into_owned()
     }
 
-    /// The snapshot of a repository of the stub, its cache in a fresh folder.
     async fn snapshot_of(
         hub: &StubHub,
         cache: &tempfile::TempDir,
@@ -799,8 +750,6 @@ mod tests {
         assert_eq!(hub.file_requests.load(ordering), 0);
     }
 
-    /// A config file whose size request fails for a cause other than its
-    /// absence fails the snapshot before any fetch.
     #[tokio::test]
     async fn a_config_file_whose_size_request_fails_refuses_the_snapshot_before_any_fetch() {
         let files = ["tokenizer.json".to_string()];
@@ -838,9 +787,6 @@ mod tests {
         assert_eq!(hub.file_requests.load(ordering), 0);
     }
 
-    /// A copy of the tokenizer in each checkpoint folder of a repository
-    /// whose root holds the tokenizer is read by no load: the snapshot
-    /// counts and fetches the files of the root alone.
     #[tokio::test]
     async fn a_repository_with_tokenizer_copies_in_its_subfolders_loads_from_its_root() {
         let names = [
