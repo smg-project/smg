@@ -483,10 +483,20 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn picked(&self, part: Part, left: i64) {
+        self.add_booking(part, left);
+        self.judge_booking(part, left);
+    }
+
+    #[inline(always)]
+    pub(super) fn add_booking(&self, part: Part, left: i64) {
         self.load.on.add(part, left);
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn judge_booking(&self, part: Part, left: i64) {
         if self.unobservable {
             self.judged_unobservable(part, left);
         } else {

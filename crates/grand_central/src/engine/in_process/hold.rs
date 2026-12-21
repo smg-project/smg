@@ -31,7 +31,7 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::{BookingKey, Key},
+                booked::{BookingKey, Key, RestoredBooking},
                 put_out::Carried,
                 Admitted, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
@@ -1557,11 +1557,13 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
 /// that document lives or its table still holds the booking.
 ///
 /// [`Bookings::books_again`]: crate::engine::framework::admission::booked::Bookings::books_again
-pub(super) fn decode_stands_again(own: Loaded<'_, '_>, (generation, key): BookingKey) {
-    own.booked_under(generation, |on| on.books_again(key));
-    if generation == own.document.spec.generation() {
-        own.wake_owed(own.document);
-    }
+pub(super) fn decode_stands_again(
+    own: Loaded<'_, '_>,
+    (generation, key): BookingKey,
+) -> Option<RestoredBooking> {
+    let mut restored = None;
+    own.booked_under(generation, |on| restored = on.books_again(key));
+    restored
 }
 
 #[cold]

@@ -10,11 +10,9 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target, PREFILL_GONE, PROFILE_OVERRIDE},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
-        framework::admission::booked::BookingKey,
         in_process::{
-            encode::EncodeLists, hold, lists::LentList, single, InProcess, LendsLists, WorkerLists,
+            encode::EncodeLists, lists::LentList, single, InProcess, LendsLists, WorkerLists,
         },
-        lease_events,
         records::worker_id,
     },
     tracking::DecisionGuard,
@@ -53,6 +51,7 @@ impl InProcess {
             WorkerLists::None | WorkerLists::Single(_) => (None, None),
         };
         let mut taken = None;
+        let mut wake = false;
         let now = Instant::now();
         let decide = |door: &Self, _, lease: &HeldDecision<'_>| {
             let (first, sent) = (lease.target, prefill);
@@ -63,10 +62,12 @@ impl InProcess {
                 }
             }
             let held = (lease, counted);
+            let document = door.in_force();
             let answer = match named {
-                None => door.decode_decided(&door.in_force(), &made, held, now),
+                None => door.decode_decided(&document, &made, held, now),
                 Some(named) => door.decode_named(named, request, &made, held, now),
             }?;
+            wake = answer.lease.is_some() && lease.lease.generation != document.tells_in_line();
             door.decode_listed(&answer);
             Ok(answer)
         };
@@ -86,14 +87,9 @@ impl InProcess {
             taken = worker.filter(sends).cloned();
             taken.is_some()
         };
-        let stands_again = |held: &HeldDecision<'_>| {
-            if let Some(key) = lease_events::booked(held.decision, held.lease) {
-                engine.decode_stands_again((held.lease.generation, key));
-            }
-            engine.listings.decode_stands_again(held.lease.id.0);
-        };
+        let stands_again = |unsent: &HeldDecision<'_>| engine.decode_stands_again(unsent);
         let first = held.decision().trace().lifted;
-        let placed = held.decode_placed_under(now, decide, walk, stands_again);
+        let placed = held.decode_placed_under(decide, walk, stands_again);
         // If the route rule panicked during the decision, let the walk reject every decode
         // and the guard recover before propagating the panic.
         if let Some(panic) = made.panicked.take() {
@@ -101,22 +97,15 @@ impl InProcess {
         }
         match placed.map_err(Unplaced::Refused)? {
             None => {
+                if wake {
+                    engine.wake_owed(&engine.in_force());
+                }
                 let decode = taken.ok_or(Unplaced::NoWorkers)?;
                 request.note_decode(first, held.decision().trace().lifted);
                 Ok((decode, made.key()))
             }
             Some(unplaced) => Err(picked(&unplaced).err().unwrap_or(Unplaced::NoWorkers)),
         }
-    }
-
-    /// Restore the booking in the pair's own document.
-    #[cold]
-    #[inline(never)]
-    fn decode_stands_again(&self, key: BookingKey) {
-        // A thread's kept document can trail the cell between an apply's two stores, and the
-        // pair's booking may stand in the newer one.
-        let document = self.document.load_full();
-        hold::decode_stands_again(self.under(&document), key);
     }
 
     /// Reading the records may build them, so stay inside the engine's catch.

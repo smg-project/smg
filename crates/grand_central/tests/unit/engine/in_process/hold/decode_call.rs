@@ -19,6 +19,7 @@ use crate::{
             DECODES, FIRST,
         },
         in_process::task::tests::{monitor, settle, spawned},
+        records::worker_id,
     },
     tracking::rank_credit::tests::ended::{clear_live_read_step, on_live_read_step},
 };
@@ -280,20 +281,33 @@ async fn a_decode_call_that_takes_no_decode_wakes_a_ticket_filed_under_a_late_ma
     let sides = Arc::new(Sides {
         published: [
             PublishedList::new(side("prefill", WorkerType::Prefill, 1)),
-            PublishedList::new(side("decode", WorkerType::Decode, 1)),
+            PublishedList::new(side("decode", WorkerType::Decode, 2)),
         ],
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+        classes: PartnerClasses::number(2, [&[0_u32, 1][..]]),
     });
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let tried_d1 = [d1];
+    let tried_d0 = [d0];
+    let on_d0 = || PlaceRequest {
+        tried: &tried_d1,
+        ..sides.request(true)
+    };
+    let on_d1 = || PlaceRequest {
+        tried: &tried_d0,
+        ..sides.request(true)
+    };
 
-    let mut pair_a = engine
-        .place(&sides.request(true))
-        .expect("pair_a fits")
-        .kept();
+    let mut pair_a = engine.place(&on_d0()).expect("pair_a fits").kept();
     pair_a.sent(Side::Prefill);
     pair_a.sent(Side::Decode);
+    pair_a.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
 
-    let mut pair_b = engine.place(&sides.request(true)).expect("pair_b fits");
+    let mut pair_b = engine.place(&on_d0()).expect("pair_b fits");
     pair_b.sent(Side::Prefill);
+
+    let pair_c = engine.place(&on_d1()).expect("pair_c fits");
+    let pair_d = engine.place(&on_d1()).expect("pair_d fits");
 
     let decode_on = {
         let doc = engine.in_force();
@@ -301,11 +315,13 @@ async fn a_decode_call_that_takes_no_decode_wakes_a_ticket_filed_under_a_late_ma
         worker_on_reader(admitted, 1)
     };
     let walk_rejected = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU8::new(0));
     let phase = Arc::new(AtomicU8::new(0));
     let queued: Arc<parking_lot::Mutex<Option<Ticket>>> = Arc::new(parking_lot::Mutex::new(None));
 
     let pair_a_slot = RefCell::new(Some(pair_a));
     let walk_rejected_hook = Arc::clone(&walk_rejected);
+    let reads_hook = Arc::clone(&reads);
     let phase_hook = Arc::clone(&phase);
     let queued_hook = Arc::clone(&queued);
     let sides_hook = Arc::clone(&sides);
@@ -315,8 +331,11 @@ async fn a_decode_call_that_takes_no_decode_wakes_a_ticket_filed_under_a_late_ma
         if current == 0
             && point == 1
             && walk_rejected_hook.load(Ordering::SeqCst)
-            && decode_on() == 3
+            && decode_on() == 5
         {
+            if reads_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                return;
+            }
             phase_hook.store(1, Ordering::SeqCst);
             if let Some(pair_a) = pair_a_slot.borrow_mut().as_mut() {
                 pair_a.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
@@ -335,6 +354,7 @@ async fn a_decode_call_that_takes_no_decode_wakes_a_ticket_filed_under_a_late_ma
         false
     };
     let unsendable = PlaceRequest {
+        tried: &tried_d0,
         admits: Some(&admits),
         ..sides.request(true)
     };
@@ -359,7 +379,7 @@ async fn a_decode_call_that_takes_no_decode_wakes_a_ticket_filed_under_a_late_ma
             ..sides.request(true)
         })
         .expect("granted turn places");
-    drop((placed, pair_b));
+    drop((placed, pair_b, pair_c, pair_d));
 }
 
 #[tokio::test]
@@ -391,25 +411,38 @@ async fn a_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_
     let sides = Arc::new(Sides {
         published: [
             PublishedList::new(side("prefill", WorkerType::Prefill, 1)),
-            PublishedList::new(side("decode", WorkerType::Decode, 1)),
+            PublishedList::new(side("decode", WorkerType::Decode, 2)),
         ],
-        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+        classes: PartnerClasses::number(2, [&[0_u32, 1][..]]),
     });
+    let d0 = worker_id(sides.published[1].workers()[0].as_ref());
+    let d1 = worker_id(sides.published[1].workers()[1].as_ref());
+    let tried_d1 = [d1];
+    let tried_d0 = [d0];
 
-    let (pair_a, mut pair_b) = std::thread::scope(|scope| {
+    let (pair_a, mut pair_b, pair_c, pair_d) = std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 assert_eq!(engine.in_force().spec.generation(), 3);
-                let mut pair_a = engine
-                    .place(&sides.request(true))
-                    .expect("pair_a fits")
-                    .kept();
+                let on_d0 = || PlaceRequest {
+                    tried: &tried_d1,
+                    ..sides.request(true)
+                };
+                let on_d1 = || PlaceRequest {
+                    tried: &tried_d0,
+                    ..sides.request(true)
+                };
+                let mut pair_a = engine.place(&on_d0()).expect("pair_a fits").kept();
                 pair_a.sent(Side::Prefill);
                 pair_a.sent(Side::Decode);
+                pair_a.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
 
-                let mut pair_b = engine.place(&sides.request(true)).expect("pair_b fits");
+                let mut pair_b = engine.place(&on_d0()).expect("pair_b fits");
                 pair_b.sent(Side::Prefill);
-                (pair_a, pair_b)
+
+                let pair_c = engine.place(&on_d1()).expect("pair_c fits");
+                let pair_d = engine.place(&on_d1()).expect("pair_d fits");
+                (pair_a, pair_b, pair_c, pair_d)
             })
             .join()
             .expect("gen 3 placement thread")
@@ -436,7 +469,7 @@ async fn a_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_
         if current == 0
             && point == 1
             && walk_rejected_hook.load(Ordering::SeqCst)
-            && decode_on() == 2
+            && decode_on() == 4
         {
             phase_hook.store(1, Ordering::SeqCst);
             if let Some(pair_a) = pair_a_slot.borrow_mut().as_mut() {
@@ -462,6 +495,7 @@ async fn a_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_
         false
     };
     let unsendable = PlaceRequest {
+        tried: &tried_d0,
         admits: Some(&admits),
         ..sides.request(true)
     };
@@ -489,5 +523,262 @@ async fn a_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_
             ..sides.request(true)
         })
         .expect("granted turn places");
-    drop((placed, pair_b));
+    drop((placed, pair_b, pair_c, pair_d));
+}
+
+fn single_pair_sides() -> Sides {
+    Sides {
+        published: [
+            PublishedList::new(side("prefill", WorkerType::Prefill, 1)),
+            PublishedList::new(side("decode", WorkerType::Decode, 1)),
+        ],
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    }
+}
+
+fn later_with_limit(decodes: u32) -> PolicySpec {
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = holding(presets, 1, load_limits(decodes), 8);
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document
+}
+
+#[tokio::test]
+async fn a_rejected_decode_retry_does_not_wake_a_waiting_ticket_past_the_decode_limit() {
+    let engine = hosted(&later_with_limit(1));
+    let sides = single_pair_sides();
+    let refuses = Cell::new(false);
+    let admits = |_: &dyn Worker| !refuses.get();
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..sides.request(true)
+    };
+
+    let mut first = engine.place(&request).expect("first pair fits");
+    first.sent(Side::Prefill);
+    let Err(Unplaced::Held(ticket)) = engine.place(&request) else {
+        panic!("decode worker is at its one-request limit");
+    };
+    let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST | DECODES);
+    assert!(!turned(), "second pair waits while first holds decode");
+
+    refuses.set(true);
+    assert_eq!(first.decode_again(&request), Err(Unplaced::NoWorkers));
+    refuses.set(false);
+    assert!(first.decode_chosen(), "pair keeps its standing decode");
+    assert!(
+        !turned(),
+        "rejected decode retry must not wake waiting ticket while standing booking remains"
+    );
+    let mut turn = pin!(engine.turn(ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Pending);
+    assert_eq!(held(engine).1, 1, "standing decode booking remains");
+    let still_held = engine.place(&PlaceRequest {
+        ticket: Some(ticket),
+        ..sides.request(true)
+    });
+    assert!(
+        matches!(still_held, Err(Unplaced::Held(again)) if again.id == ticket.id),
+        "waiting ticket must stay held past rollback"
+    );
+
+    drop(first);
+    assert!(turned(), "dropping the first pair wakes the waiting ticket");
+    let second = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("woken ticket places once capacity is truly free");
+    drop(second);
+    assert_eq!(kept_records(engine), 0);
+}
+
+#[test]
+fn a_rejected_decode_retry_picking_another_worker_does_not_wake_a_waiting_ticket() {
+    let engine = hosted(&later_with_limit(1));
+    let sides = Sides::two();
+    let first = engine.place(&sides.request(true)).expect("first pair");
+    let first_is_zero = stood(engine).0[1][0] == 1.0;
+    let second_idx = usize::from(first_is_zero);
+    let mut second = engine.place(&sides.request(true)).expect("second pair");
+    second.sent(Side::Prefill);
+    assert_eq!(stood(engine).0[1], [1.0, 1.0], "both decodes full");
+
+    let Err(Unplaced::Held(ticket)) = engine.place(&sides.request(true)) else {
+        panic!("both decodes are at their one-request limit");
+    };
+    let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST | DECODES);
+    assert!(!turned(), "third pair waits while both decodes are full");
+
+    let chosen = worker_id(sides.published[1].workers()[second_idx].as_ref());
+    let tried = [chosen];
+    let rejects = |_: &dyn Worker| false;
+    let unsendable = PlaceRequest {
+        tried: &tried,
+        admits: Some(&rejects),
+        ..sides.request(true)
+    };
+    assert_eq!(second.decode_again(&unsendable), Err(Unplaced::NoWorkers));
+    assert!(second.decode_chosen());
+    assert!(
+        !turned(),
+        "rejected decode retry onto another worker must not wake waiting ticket"
+    );
+    assert_eq!(held(engine).1, 2, "both pairs keep their bookings");
+
+    drop(second);
+    assert!(turned(), "dropping second pair opens room for the waiter");
+    let third = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("woken ticket places");
+    drop((first, third));
+    assert_eq!(kept_records(engine), 0);
+}
+
+#[test]
+fn a_rejected_kept_decode_retry_does_not_wake_a_waiting_ticket() {
+    let mut document = later_with_limit(1);
+    document.view.headers = vec!["x-talk".to_owned()];
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
+    let engine = hosted(&document);
+    let sides = single_pair_sides();
+    let talks = [("x-talk", "talk-1")];
+    let refuses = Cell::new(false);
+    let admits = |_: &dyn Worker| !refuses.get();
+    let request = PlaceRequest {
+        headers: &talks,
+        admits: Some(&admits),
+        ..sides.request(true)
+    };
+
+    let mut seed = engine.place(&request).expect("seed pair fits");
+    seed.sent(Side::Prefill);
+    assert_eq!(seed.decode_again(&request), Ok(()));
+    seed.sent(Side::Decode);
+    drop(seed);
+
+    let mut first = engine.place(&request).expect("pinned pair fits");
+    first.sent(Side::Prefill);
+    let Err(Unplaced::Held(ticket)) = engine.place(&request) else {
+        panic!("decode worker is at its one-request limit");
+    };
+    let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST | DECODES);
+    assert!(!turned());
+
+    refuses.set(true);
+    assert_eq!(first.decode_again(&request), Err(Unplaced::NoWorkers));
+    refuses.set(false);
+    assert!(first.decode_chosen());
+    assert!(
+        !turned(),
+        "rejected kept decode retry must not wake waiting ticket"
+    );
+    assert_eq!(held(engine).1, 1);
+
+    drop(first);
+    assert!(turned());
+    let second = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..request
+        })
+        .expect("woken ticket places");
+    drop(second);
+    assert_eq!(kept_records(engine), 0);
+}
+
+#[test]
+fn a_panicking_decode_retry_walk_does_not_wake_a_waiting_ticket() {
+    let engine = hosted(&later_with_limit(1));
+    let sides = single_pair_sides();
+    let fails = Cell::new(false);
+    let admits = |_: &dyn Worker| -> bool {
+        assert!(!fails.get(), "the route rule failed");
+        true
+    };
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..sides.request(true)
+    };
+
+    let mut first = engine.place(&request).expect("first pair fits");
+    first.sent(Side::Prefill);
+    let Err(Unplaced::Held(ticket)) = engine.place(&request) else {
+        panic!("decode worker is at its one-request limit");
+    };
+    let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST | DECODES);
+    assert!(!turned());
+
+    fails.set(true);
+    let asked = catch_unwind(AssertUnwindSafe(|| first.decode_again(&request).is_ok()));
+    fails.set(false);
+    assert!(asked.is_err(), "walk panic propagates to caller");
+    assert!(first.decode_chosen());
+    assert!(
+        !turned(),
+        "panicking decode retry walk must not wake waiting ticket"
+    );
+    assert_eq!(held(engine).1, 1);
+
+    drop(first);
+    assert!(turned());
+    let second = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..request
+        })
+        .expect("woken ticket places");
+    drop(second);
+    assert_eq!(kept_records(engine), 0);
+}
+
+#[test]
+fn a_rejected_decode_retry_under_preemption_does_not_wake_a_waiting_ticket() {
+    let engine = hosted(&put_out::putting_out(later_with_limit(1)));
+    let sides = single_pair_sides();
+    let refuses = Cell::new(false);
+    let admits = |_: &dyn Worker| !refuses.get();
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..sides.request(true)
+    };
+
+    let (placed, wait) = engine.preemptible(|| engine.place(&request));
+    let mut first = placed.expect("first pair fits");
+    let _wait = wait.expect("first pair is listed as preemptible");
+    first.sent(Side::Prefill);
+    let Err(Unplaced::Held(ticket)) = engine.place(&request) else {
+        panic!("decode worker is at its one-request limit");
+    };
+    let turned = || engine.tickets.turned_for(ticket.id, MODEL, FIRST | DECODES);
+    assert!(!turned());
+
+    refuses.set(true);
+    assert_eq!(first.decode_again(&request), Err(Unplaced::NoWorkers));
+    refuses.set(false);
+    assert!(first.decode_chosen());
+    assert!(
+        !turned(),
+        "rejected decode retry under preemption must not wake waiting ticket"
+    );
+    assert_eq!(held(engine).1, 1);
+
+    drop(first);
+    assert!(turned());
+    let second = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..request
+        })
+        .expect("woken ticket places");
+    drop(second);
+    assert_eq!(kept_records(engine), 0);
 }

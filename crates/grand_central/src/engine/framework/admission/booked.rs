@@ -688,6 +688,14 @@ pub(crate) enum Key {
 /// keeps the booking, and the booking's key in that document's table.
 pub(crate) type BookingKey = (u64, Key);
 
+pub(in crate::engine) struct RestoredBooking(Arc<Since>, Part);
+
+impl RestoredBooking {
+    pub(in crate::engine) fn judge(self) {
+        self.0.judge_booking(self.1, 0);
+    }
+}
+
 /// The pool of a plan's one list, and of a pair's prefills, as a booking
 /// on an admission's load limits names its pools: the pool a single's word or a
 /// prefill's ends a booking on.
@@ -1147,13 +1155,11 @@ impl Bookings {
     /// A decode that stands chosen leaves with its prefill, so the mark of
     /// a side that goes at its own instant is cleared. A pair that no call
     /// asked, or that keeps no record under this engine, books nothing.
-    pub(in crate::engine) fn books_again(&self, key: Key) {
+    pub(in crate::engine) fn books_again(&self, key: Key) -> Option<RestoredBooking> {
         let mut kept = self.of(key).lock();
-        let Some(booking) = kept.booked.get_mut(&key) else {
-            return;
-        };
+        let booking = kept.booked.get_mut(&key)?;
         if !booking.asked {
-            return;
+            return None;
         }
         booking.asked = false;
         booking.to_send = false;
@@ -1162,9 +1168,11 @@ impl Bookings {
             let (member, part) = (booking.on[1].clone(), booking.part);
             drop(kept);
             if let Some(member) = member {
-                member.picked(part, 0);
+                member.add_booking(part, 0);
+                return Some(RestoredBooking(member, part));
             }
         }
+        None
     }
 
     #[cold]

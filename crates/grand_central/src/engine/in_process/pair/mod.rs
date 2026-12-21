@@ -1554,7 +1554,7 @@ fn issue_decode_apart(
     let engine = document.spec.engine();
     let booked = lease_events::booked(first, lease).map(|key| (lease.generation, key));
     let issued = if current {
-        issue_decode_caught(own, Apart(engine), facts, decision, (lease, booked))
+        issue_decode_caught(own, Apart::<true>(engine), facts, decision, (lease, booked))
     } else {
         let stood = document.stood_at(lease.generation);
         issue_decode_caught(own, stood, facts, decision, (lease, booked))
@@ -1570,7 +1570,6 @@ fn issue_decode_apart(
         } else {
             hold::decode_kept(own, first, lease);
         }
-        own.wake_owed(document);
     }
     issued
 }

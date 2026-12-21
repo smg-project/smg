@@ -113,7 +113,7 @@ use crate::{
     stages::pickers::draw_alone_by,
     store::GatewayId,
     tracking::{
-        lease::{EventKind, LeaseId, Membership, Said, Side},
+        lease::{EventKind, LeaseId, Membership, ReleaseReason, Said, Side},
         placement::Followed,
         rank_credit::RankSend,
     },
@@ -1053,13 +1053,56 @@ impl InProcess {
     #[inline(never)]
     fn told_held(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         let sends = document.spec.engine();
-        self.told_of(Apart(sends), sends, held, said);
+        self.told_of(Apart::<true>(sends), sends, held, said);
     }
 
     #[inline(never)]
     fn told_settling(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         self.told_own(document, held, said);
         self.settling(document, held, said, false);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_stands_again(&self, unsent: &HeldDecision<'_>) {
+        // A thread's kept document can trail the cell between an apply's two stores, and the
+        // pair's booking may stand in the newer one.
+        let cell = self.document.load_full();
+        let booking = lease_events::booked(unsent.decision, unsent.lease).and_then(|key| {
+            hold::decode_stands_again(self.under(&cell), (unsent.lease.generation, key))
+        });
+        let said = Said::Released(Some(Side::Decode), ReleaseReason::CommitFailed);
+        let document = self.in_force();
+        let doc = if unsent.lease.generation > document.spec.generation() {
+            &*cell
+        } else {
+            &*document
+        };
+        let same = unsent.lease.generation == doc.spec.generation();
+        let sends = doc.spec.engine();
+        if same {
+            if doc.hears_leases() {
+                self.told_of(Apart::<false>(sends), sends, unsent, said);
+            }
+        } else {
+            self.told_of(doc.stood_at(unsent.lease.generation), sends, unsent, said);
+        }
+        if let Some(booking) = booking {
+            booking.judge();
+        }
+        if same {
+            let admitted = (doc.lists && doc.settles)
+                .then(|| sends.admitted().map(|a| &**a))
+                .flatten();
+            let untrued = doc.lists && self.lease_said(unsent, said, admitted);
+            if doc.settles {
+                self.settling(doc, unsent, said, untrued);
+            }
+        } else {
+            self.lease_said(unsent, said, None);
+        }
+        self.listings.decode_stands_again(unsent.lease.id.0);
+        self.wake_owed(doc);
     }
 
     /// `untrued` ends the charge without a refund; only the second run reconciles it, or the unused
@@ -2554,7 +2597,12 @@ impl<M: LendsLists> Decides<M> for InProcess {
         held: &HeldDecision<'_>,
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
-        self.decode_decided(&self.in_force(), maker, (held, None), now)
+        let document = self.in_force();
+        let outcome = self.decode_decided(&document, maker, (held, None), now)?;
+        if outcome.lease.is_some() && held.lease.generation != document.tells_in_line() {
+            self.wake_owed(&document);
+        }
+        Ok(outcome)
     }
 }
 
