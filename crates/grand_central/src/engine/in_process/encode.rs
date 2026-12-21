@@ -13,7 +13,7 @@ use smg_worker::load::state::LoadSnapshot;
 pub(super) use self::decision::decided;
 use self::decision::{
     asked_of_its_admission, asked_sizing, asks_its_admission, decide, decided_keeping,
-    decided_unfiled, left_to_its_pair, Entry, SizedRoad,
+    decided_unfiled, left_to_its_pair, sized_unleased, Entry, SizedRoad,
 };
 use super::{
     hold::Step,
@@ -190,9 +190,9 @@ impl EncodeLists<'_> {
         // Under `enforce` the step reads as taken from the start.
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
-            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+            |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
                 super::hold::once(&mut taken, || {
-                    let left = super::hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    let left = super::hold::pair_estimate(engine, load_limits, facts, prefills);
                     super::hold::sized_step(engine, load_limits, facts, road, None, now, left)
                 })
             },
@@ -536,8 +536,12 @@ impl EncodeLists<'_> {
                 None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
             let placed = RefCell::new(&mut *placed);
+            let places = overlap::Eligible::from_places(
+                prefill_cx.places.filter(|_| stepped.sizes()),
+                prefill_records,
+            );
             let over_columns = |scratch: &mut Scratch,
-                                prefill_column: &[AffinityFacts],
+                                prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
                                 answer: &mut Decision| {
                 if let Some(answered) = stepped.take(facts, prefill_column, prefill_cx) {
@@ -545,6 +549,7 @@ impl EncodeLists<'_> {
                     *answer = answered;
                     return;
                 }
+                let prefill_column = prefill_column.rows();
                 let pools = PairPools {
                     prefills,
                     decodes,
@@ -622,7 +627,7 @@ impl EncodeLists<'_> {
                     facts,
                     Some(|| listed(prefill, prefill_records)),
                     || listed(decode, decode_records),
-                    &mut buffers.columns,
+                    (&mut buffers.columns, places),
                     &mut buffers.scratch,
                     token_key,
                     // An encode request is hashed at its making.
@@ -639,7 +644,7 @@ impl EncodeLists<'_> {
                 facts,
                 Some(|| listed(prefill, prefill_records)),
                 || listed(decode, decode_records),
-                &mut buffers.columns,
+                (&mut buffers.columns, places),
                 &mut buffers.scratch,
                 token_key,
                 sends,
@@ -742,6 +747,26 @@ impl Loaded<'_, '_> {
             let spec = &self.document.spec;
             let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
             if asks_its_admission(self, lists, &request.facts) {
+                let sized = self.document.sizes_encode;
+                if let Some((limits, road)) = sized
+                    .then(|| sized_unleased(self, lists, (request, &items), loads, now))
+                    .flatten()
+                {
+                    let (any, by) = (self.document.any_shadow, (self, limits, road, now));
+                    let room = sides.filter(|_| any).map(|s| (s, lends));
+                    let d = super::hold::sized_unleased(by, request, (true, asker), |o, r, f| {
+                        let (mut d, step) = (undecided(), StepBy(f));
+                        decide(
+                            o, lists, r, items, loads, placed, now, token_key, sends_to, encoder,
+                            counted, room, None, step, &mut d,
+                        );
+                        d
+                    });
+                    if d.pick().is_none() {
+                        placed.clear();
+                    }
+                    return d;
+                }
                 if let Some(asker) = asker.filter(|_| self.document.settles) {
                     let room = sides
                         .filter(|_| self.document.any_shadow)

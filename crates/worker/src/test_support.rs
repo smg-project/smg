@@ -740,16 +740,18 @@ impl EngineConnector for ScriptedConnector {
     }
 }
 
-/// Test wrapper in three modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
-/// `routing_state`, `published_available` false), [`counting_url_reads`] (delegates `runtime_state`
-/// and counts `url` calls), and [`count_worker_reads`] (delegates and counts `routing_state`,
-/// `published_available`, and `load`).
+/// Test wrapper in five modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
+/// `routing_state`, `published_available` false), [`counting_url_reads`] (counts `url`),
+/// [`count_worker_reads`] (counts `routing_state`, `published_available`, and `load`),
+/// [`counting_overload_reads`] (counts `is_overloaded`), and [`without_overload_setter`].
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
     url_reads: Option<Arc<AtomicUsize>>,
     hide_runtime: bool,
     reads: Option<Arc<AtomicUsize>>,
+    overload_reads: Option<Arc<AtomicUsize>>,
+    noop_overload_setter: bool,
 }
 
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
@@ -758,6 +760,8 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         url_reads: None,
         hide_runtime: true,
         reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
     })
 }
 
@@ -767,6 +771,8 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         url_reads: Some(reads),
         hide_runtime: false,
         reads: None,
+        overload_reads: None,
+        noop_overload_setter: false,
     })
 }
 
@@ -776,6 +782,33 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         url_reads: None,
         hide_runtime: false,
         reads: Some(reads),
+        overload_reads: None,
+        noop_overload_setter: false,
+    })
+}
+
+pub fn counting_overload_reads(
+    worker: Arc<dyn Worker>,
+    reads: Arc<AtomicUsize>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: true,
+        reads: None,
+        overload_reads: Some(reads),
+        noop_overload_setter: false,
+    })
+}
+
+pub fn without_overload_setter(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: false,
+        reads: None,
+        overload_reads: None,
+        noop_overload_setter: true,
     })
 }
 
@@ -813,11 +846,15 @@ impl Worker for UnobservableWorker {
     }
 
     fn is_overloaded(&self) -> bool {
+        if let Some(reads) = &self.overload_reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         self.inner.is_overloaded()
     }
 
     fn set_overloaded(&self, overloaded: bool) -> bool {
-        self.inner.set_overloaded(overloaded)
+        !self.noop_overload_setter && self.inner.set_overloaded(overloaded)
     }
 
     fn stall_reason(&self) -> Option<StallReason> {

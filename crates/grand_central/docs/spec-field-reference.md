@@ -107,7 +107,8 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
+| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 (or `refusal.status`) when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
+| `refusal` | map | See [below](#refusal); multiple explicit blocks in one profile must agree | Status 503 and no header | How a request refused on overload is answered. |
 
 ### `has-room` with a rule
 
@@ -234,7 +235,7 @@ The reader knows no unit of a metric, and takes a token metric under it unchecke
 
 Two names in `metrics` are a load limit's own.
 `sent.uncached_tokens` works for the `single` role in a host's own process and in the standalone service.
-A load limit of the `prefill` or `decode` role takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
+It also works for `prefill` and `decode` in both modes when `pd-pair` and `epd` bindings alone name the admission.
 Every other load limit refuses it.
 
 `sent.in_flight` works for the `single` and `prefill` roles under a host that says `counting_worker_load`.
@@ -314,11 +315,11 @@ The tenant's bucket holds the limit's `burst_s` seconds of each of its amounts.
 
 ### `refusal`
 
-A rate limit and a scheduler each take the block, with the same two keys.
+A rate limit, a scheduler and the filter `has-capacity` each take the block, with the same two keys.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `status` | integer | 400 to 599 | 429 in a rate limit and in a scheduler | The status of the answer to a request that the place refuses. |
+| `status` | integer | 400 to 599 | 429 in a rate limit and in a scheduler; 503 in `has-capacity` | The status of the answer to a request that the place refuses. |
 | `headers` | map of names to texts | At most 64, and 8192 bytes of names and texts; a lowercase header name, written once, outside those below; a text of printable ASCII with no space at either end | `{}` | The headers added to that answer, as written: none is computed from a budget. |
 
 No block names a header that the answer's host writes itself:
@@ -331,8 +332,8 @@ The retry hint of a refusal stays computed, and the code in the answer's body st
 A limit in `count-only` refuses nobody, so its block answers nothing and no other limit's block is held to it.
 
 A host says on its stage registry that it answers by the block: `StageRegistry::answering_refusal_blocks`.
-Under any other host a block in an admission that a binding names is refused.
-The refusal names the block's path: `admissions.<name>.rate_limits[N].refusal`, or `admissions.<name>.scheduler.refusal`.
+Under any other host a block in an admission or profile that a binding reaches is refused.
+The refusal names the block's path: `admissions.<name>.rate_limits[N].refusal`, `admissions.<name>.scheduler.refusal`, or `profiles.<name>.filter[N].has-capacity.refusal`.
 The engine hands such a host the block of the place that refused, beside the refusal: [Admissions](policy-spec.md#admissions) has the rules.
 
 ### The six words of the old layout
@@ -425,7 +426,7 @@ A request may always ask for less.
 | `header.name` | string | Lower case; listed in `view.headers` | Required in `header` | A request header. |
 | `header.values` | list of strings | Unique | `[]`: the header being present is enough | The values that match. |
 | `prompt_tokens` | map of `min` and `max` | 0 to 4294967295 | Unset | The request's prompt size, as a closed range. |
-| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; where the engine estimates it: an SMG gateway, and the standalone controller on a `single` binding | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a prefill. |
+| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; where the engine estimates it: an SMG gateway, and the standalone controller on `single`, `pd-pair` and `epd` bindings | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a prefill. |
 
 ### `bindings[].overload`
 

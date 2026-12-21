@@ -505,7 +505,7 @@ pub(crate) fn stated_rank(spec: &WorkerSpec) -> u16 {
     u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX)
 }
 
-pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
+pub(crate) fn stated_ranks(spec: &WorkerSpec) -> usize {
     match (spec.dp_rank, spec.dp_size) {
         (None, Some(width)) => width.max(1),
         _ => 1,
@@ -588,7 +588,43 @@ impl Reported {
 struct Cut {
     mask: u64,
     places: Box<[u32]>,
+    #[cfg(feature = "in-process")]
+    bits: Box<[u64]>,
     key: u64,
+}
+
+#[cold]
+#[inline(never)]
+fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
+    masks
+        .into_iter()
+        .map(|mask| {
+            let carries = |row: &&Candidate| row.labels & mask == mask;
+            let places: Box<[u32]> = fixed
+                .iter()
+                .filter(carries)
+                .map(|row| row.position)
+                .collect();
+            #[cfg(feature = "in-process")]
+            let bits = {
+                let mut words = vec![0u64; fixed.len().div_ceil(64)];
+                for &r in &places {
+                    if let Some(w) = words.get_mut(r as usize / 64) {
+                        *w |= 1 << (r as usize % 64);
+                    }
+                }
+                words.into()
+            };
+            let key = RoundRobin::set_key(fixed, &places);
+            Cut {
+                mask,
+                places,
+                #[cfg(feature = "in-process")]
+                bits,
+                key,
+            }
+        })
+        .collect()
 }
 
 type Held = Guard<Option<Arc<Reported>>>;
@@ -698,14 +734,12 @@ impl PoolRecords {
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
         let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
-        let carrying = spec.engine().label_masks().into_iter().map(|mask| {
-            let carries = |row: &&Candidate| row.labels & mask == mask;
-            let rows = fixed.iter().filter(carries).map(|row| row.position);
-            let places: Box<[u32]> = rows.collect();
-            let key = RoundRobin::set_key(&fixed, &places);
-            Cut { mask, places, key }
-        });
-        let carrying = carrying.collect();
+        let masks = spec.engine().label_masks();
+        let carrying = if masks.is_empty() {
+            Box::default()
+        } else {
+            cuts_of(&fixed, masks)
+        };
         let number = clock.next_pool();
         let states: Option<Box<[Arc<WorkerRuntime>]>> = workers
             .iter()
@@ -1041,6 +1075,19 @@ impl PoolRecords {
     pub(crate) fn carrying(&self, mask: u64) -> &[u32] {
         let cut = self.carrying.iter().find(|cut| cut.mask == mask);
         cut.map_or(&[], |cut| &cut.places)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn bits_of(&self, places: &[u32]) -> Option<&[u64]> {
+        if places.is_empty() {
+            return Some(&[]);
+        }
+        self.carrying
+            .iter()
+            .find(|cut| {
+                ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
+            })
+            .map(|cut| &*cut.bits)
     }
 
     pub(crate) fn cut_at(&self, at: u8) -> Option<(&[u32], u64)> {
