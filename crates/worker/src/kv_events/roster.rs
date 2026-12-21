@@ -14,6 +14,7 @@ pub(super) struct EngineRoster {
     overflow: FxHashMap<usize, Vec<Arc<dyn Worker>>>,
     unpinned: Vec<Arc<dyn Worker>>,
     all: Vec<Arc<dyn Worker>>,
+    pub(super) gauges: Vec<Option<metrics::Gauge>>,
 }
 
 impl EngineRoster {

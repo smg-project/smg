@@ -431,17 +431,22 @@ impl Rounds {
         avail: &parking_lot::Mutex<()>,
         unavailable: bool,
     ) {
+        let val = f64::from(u8::from(unavailable));
         let _guard = avail.lock();
-        for m in roster.load().all() {
-            match m.runtime_state() {
+        let snap = roster.load();
+        for (i, m) in snap.all().iter().enumerate() {
+            let hit = match m.runtime_state() {
                 Some(s) if s.kv_event_totals().is_some_and(|t| t.events_subscribed) => {
-                    Metrics::set_kv_events_unavailable(m.url(), unavailable);
                     s.set_kv_events_unavailable(unavailable);
+                    true
                 }
-                None if m.url() == worker_url => {
-                    Metrics::set_kv_events_unavailable(worker_url, unavailable);
+                None if m.url() == worker_url => true,
+                _ => false,
+            };
+            if hit {
+                if let Some(Some(g)) = snap.gauges.get(i) {
+                    g.set(val);
                 }
-                _ => {}
             }
         }
     }

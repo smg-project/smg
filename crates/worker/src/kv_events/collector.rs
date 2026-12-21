@@ -529,11 +529,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
                                 && c.worker.upgrade().as_ref().is_some_and(&held)
                         });
                     if keep {
+                        let writer = m.worker.upgrade();
                         let _g = start.avail_lock.lock();
                         roster.store(Arc::new(Self::roster(handles, start, key)));
                         drop(_g);
                         if m.kind == SubscriptionKind::Events {
-                            return Self::leave_one(handles, start, key, url, m);
+                            return Self::leave_one(handles, start, key, url, m, writer);
                         }
                         return Settled::Done;
                     }
@@ -578,6 +579,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         key: &str,
         url: &str,
         left: &Member,
+        writer: Option<Arc<dyn Worker>>,
     ) -> Settled {
         let (done_tx, done_rx) = watch::channel(());
         let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
@@ -592,6 +594,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         #[expect(clippy::disallowed_methods, reason = "off-path member cleanup")]
         tokio::spawn(async move {
             let _done = done_tx;
+            let _writer = writer;
             let bg = target.clone();
             let rm = move || host.remove_member_count(&engine, &bg);
             for _ in 0..Rounds::run_sink_removal(&target, rm).await {
@@ -633,7 +636,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// Who a stream of the slot reaches: its members that the registry holds.
     fn roster(handles: &Slots<Slot>, start: &Start<'_, H>, key: &str) -> EngineRoster {
         let workers = handles.workers(key, &|worker| Self::still_held(start, worker));
-        EngineRoster::from_workers(&workers)
+        let mut roster = EngineRoster::from_workers(&workers);
+        roster.gauges = workers
+            .iter()
+            .map(|w| {
+                handles
+                    .member(key, w.url())
+                    .and_then(|m| m.unavailable.clone())
+            })
+            .collect();
+        roster
     }
 
     /// Start the stream that the slot under `key` wants ([`Slots::wants`])

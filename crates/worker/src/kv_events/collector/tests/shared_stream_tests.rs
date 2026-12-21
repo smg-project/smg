@@ -2153,3 +2153,219 @@ async fn carrier_removal_during_sink_cleanup_preserves_observed_relay_failure() 
     .await;
     collector.stop().await;
 }
+
+#[test]
+fn a_cancelled_non_carrier_removal_retains_worker_through_sink_purge() {
+    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusRecorder};
+
+    use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    struct PurgeHost {
+        gate: parking_lot::Mutex<Option<RemoveGate>>,
+        recorder: Arc<WorkerSeriesRecorder<PrometheusRecorder>>,
+    }
+    impl KvEventHost for PurgeHost {
+        type Sink = NullSink;
+        type Ticket = ();
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<NullSink>> {
+            Some((Arc::new(NullSink), ()))
+        }
+        fn remove_member_count(&self, _: &str, worker_url: &str) -> usize {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            metrics::with_local_recorder(&*self.recorder, || {
+                metrics::gauge!("smg_kv_index_blocks", "worker" => worker_url.to_owned()).set(0.0);
+                metrics::gauge!(
+                    "smg_kv_event_degraded_ranks",
+                    "worker" => worker_url.to_owned()
+                )
+                .set(0.0);
+            });
+            1
+        }
+        fn model_left(&self, _: &str) {}
+    }
+
+    const URL_BASE: &str = "grpc://cancelled-purge-retain:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = Arc::new(WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    ));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&*recorder, || {
+        runtime.block_on(async {
+            let engine = ScriptedEngine::new(Script::Open);
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = sync_mpsc::channel();
+            let host = Arc::new(PurgeHost {
+                gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
+                recorder: Arc::clone(&recorder),
+            });
+            let collector = KvEventCollector::new(host);
+            let rank0 = engine.rank_worker(URL_BASE, 0, 4);
+            let rank1 = engine.rank_worker(URL_BASE, 1, 4);
+            let rank1_url = rank1.url().to_string();
+            let listed = || {
+                let mut rendered = String::new();
+                series.render_into(&mut rendered);
+                rendered
+                    .lines()
+                    .any(|line| line.contains(&format!("worker=\"{rank1_url}\"")))
+            };
+
+            seed_shared_slot(
+                &collector,
+                URL_BASE,
+                &[
+                    (&rank0, SubscriptionKind::Events),
+                    (&rank1, SubscriptionKind::Events),
+                ],
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+                .await
+                .expect("carrier subscribes");
+            assert!(listed(), "departing rank publishes its series");
+
+            let witness = Arc::downgrade(&rank1);
+            Metrics::remove_worker_metrics(&rank1_url, Arc::downgrade(&rank1));
+            drop(rank1);
+            assert!(
+                witness.strong_count() > 0,
+                "roster holds departing rank until leave turn"
+            );
+
+            {
+                let mut removal = std::pin::pin!(collector.on_worker_removed(&rank1_url));
+                tokio::select! {
+                    () = &mut removal => panic!("removal must block while purge is gated"),
+                    res = entered_rx => res.expect("purge reached gate"),
+                }
+            }
+
+            series.run_upkeep();
+            assert!(
+                series.is_retired(&rank1_url),
+                "cleanup task must retain departing worker through sink purge"
+            );
+
+            release_tx.send(()).expect("release purge gate");
+            wait_until("cleanup task finishes and releases worker", || {
+                witness.strong_count() == 0
+            })
+            .await;
+            assert!(
+                !listed(),
+                "sink purge must not recreate retired series for removed rank"
+            );
+            series.run_upkeep();
+            assert!(!series.is_retired(&rank1_url));
+            collector.stop().await;
+        });
+    });
+}
+
+#[test]
+fn a_retired_and_reused_url_is_not_marked_unavailable_by_old_shared_stream() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    const URL_BASE: &str = "grpc://retire-reuse-unavail:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let engine = ScriptedEngine::new(Script::Sequence(vec![
+                Script::Refuse(Status::failed_precondition("relay down")),
+                Script::Open,
+            ]));
+            let collector = new_collector();
+            let reached = Arc::new(Reached::default());
+            collector.set_load_sink(&reached);
+            let registry = Arc::new(WorkerRegistry::new());
+            collector.set_worker_registry(&registry);
+
+            let rank0 = engine.rank_worker(URL_BASE, 0, 4);
+            let rank1 = engine.rank_worker(URL_BASE, 1, 4);
+            let rank1_url = rank1.url().to_string();
+            let rank1_rt = rank1.runtime_state().expect("runtime");
+            registry.register(Arc::clone(&rank0)).expect("register r0");
+            registry.register(Arc::clone(&rank1)).expect("register r1");
+
+            let gauge = || -> Option<f64> {
+                let mut rendered = String::new();
+                series.render_into(&mut rendered);
+                let prefix = format!("smg_kv_events_unavailable{{worker=\"{rank1_url}\"}}");
+                rendered
+                    .lines()
+                    .find(|line| line.starts_with(&prefix))
+                    .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+            };
+
+            seed_shared_slot(
+                &collector,
+                URL_BASE,
+                &[
+                    (&rank0, SubscriptionKind::Events),
+                    (&rank1, SubscriptionKind::Events),
+                ],
+            )
+            .await;
+
+            // Remove and re-register the same URL before the old roster is pruned.
+            registry.remove_by_url(&rank1_url);
+            let successor: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(&rank1_url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Http)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            registry
+                .register(Arc::clone(&successor))
+                .expect("register successor at reused URL");
+
+            wait_until("old stream marked carrier unavailable", || {
+                rank0
+                    .runtime_state()
+                    .and_then(|s| s.kv_event_totals())
+                    .is_some_and(|t| t.unavailable)
+            })
+            .await;
+            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+                .await
+                .expect("carrier entered loads fallback");
+
+            collector.on_worker_added_without_stream(&successor).await;
+            assert_ne!(
+                gauge(),
+                Some(1.0),
+                "old shared stream must not raise reused URL's unavailable gauge"
+            );
+            assert!(
+                gauge().is_none(),
+                "retired member's detached gauge must not create a series for reused URL"
+            );
+            assert!(!rank1_rt
+                .kv_event_totals()
+                .is_some_and(|t| t.events_subscribed || t.unavailable));
+            collector.stop().await;
+        });
+    });
+}
