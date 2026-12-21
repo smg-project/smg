@@ -1959,10 +1959,15 @@ pub(crate) fn lost_pool_after_wait(
                     || a.session.is_some_and(|x| current != Some(x)))
         }),
         WAIT_UNAVAILABLE => true,
-        w => match current {
-            Some(c) => c != w || ask.and_then(|a| a.session).is_some_and(|s| s != w),
-            None => !ask.is_some_and(|a| a.shed_no_endpoints && a.session == Some(w)),
-        },
+        w => {
+            if ask.is_some_and(|a| !a.had && a.shed_no_endpoints && a.session == Some(w)) {
+                return false;
+            }
+            match current {
+                Some(c) => c != w || ask.and_then(|a| a.session).is_some_and(|s| s != w),
+                None => !ask.is_some_and(|a| a.shed_no_endpoints && a.session == Some(w)),
+            }
+        }
     }
 }
 

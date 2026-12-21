@@ -413,7 +413,11 @@ async fn check_initial_busy_relist_and_late(
     placement::controller_answers_within(Duration::from_millis(30), async {
         let mut ctx_late = ctx_for(&app, MODEL_B, epd);
         let mut exec_late = Box::pin(stage.execute(&mut ctx_late));
-        let _req = while_pending(&mut exec_late, ctrl.next_request()).await;
+        assert!(
+            futures::poll!(&mut exec_late).is_pending(),
+            "late ask stays pending until deadline"
+        );
+        let _req = ctrl.next_request().await;
         for url in &urls {
             app.worker_registry.remove_by_url(url);
         }
