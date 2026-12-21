@@ -1,9 +1,7 @@
-//! A worker's running window, the most requests it runs at once, as its
-//! labels name it and as its load records state it.
-
 use std::{
     collections::HashMap,
     num::NonZeroU16,
+    str::FromStr,
     sync::atomic::{AtomicU16, Ordering},
 };
 
@@ -11,30 +9,36 @@ use tokio::sync::watch;
 
 use crate::worker::WorkerLoadResponse;
 
-/// The labels that name a worker's running window, the two spellings engines
-/// use for one count, in the order [`running_window`] prefers them: the order
-/// the servicer's load report reads them in, so the label and `GetLoads` agree.
+/// The order matches the servicer's load report, so the label and `GetLoads` agree.
 pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
 
 /// The running window `labels` name: the first label of [`WINDOW_LABELS`]
 /// that holds a count above zero. Whoever builds a worker's metadata reads
 /// it here once, into `WorkerMetadata::running_window`.
 pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
-    let window = WINDOW_LABELS.iter().find_map(|label| {
+    first_count(labels, &WINDOW_LABELS, Some(worker)).map(saturated)
+}
+
+/// The first count above zero among `family`'s labels; with a `worker` to name, warns of each skip.
+pub(crate) fn first_count<N: FromStr + PartialOrd + From<u8>>(
+    labels: &HashMap<String, String>,
+    family: &[&str],
+    worker: Option<&str>,
+) -> Option<N> {
+    family.iter().find_map(|label| {
         let value = labels.get(*label)?;
-        let window = value.parse::<u64>().ok().filter(|n| *n > 0);
-        if window.is_none() {
+        let window = value.parse::<N>().ok().filter(|n| *n > N::from(0));
+        if let (None, Some(worker)) = (&window, worker) {
             tracing::warn!(
                 %worker,
                 %label,
                 value = %value.chars().take(32).collect::<String>(),
                 bytes = value.len(),
-                "skipped a running-window label with no count"
+                "skipped a window label with no count"
             );
         }
         window
-    })?;
-    Some(saturated(window))
+    })
 }
 
 /// The running window a worker's newest complete load record states. Each
@@ -84,13 +88,16 @@ impl Default for ReportedWindow {
 }
 
 /// The sum of the ranks' windows, when `load` lists every rank and each rank
-/// states one: a zero is a rank whose window is unknown, so no sum is whole.
+/// is current and states one: a zero or excluded rank means no sum is whole.
 fn stated_window(load: &WorkerLoadResponse) -> Option<u16> {
     if !load.lists_every_rank() {
         return None;
     }
     let mut window = 0;
     for rank in &load.loads {
+        if rank.verdict_excluded {
+            return None;
+        }
         window += u64::try_from(rank.max_running_requests)
             .ok()
             .filter(|&n| n > 0)?;
@@ -104,9 +111,8 @@ impl Clone for ReportedWindow {
     }
 }
 
-/// A window wider than the count (an explicit flag above 65535 on a large
-/// engine) saturates: a window that wide is the widest the gate and the
-/// capacity sum can use, not no window at all.
+/// A window wider than a u16 saturates: it is the widest the gate and the capacity sum can use, not
+/// no window at all.
 fn saturated(window: u64) -> u16 {
     u16::try_from(window).unwrap_or(u16::MAX)
 }
@@ -148,6 +154,9 @@ mod tests {
                 "{windows:?} of {ranks} ranks"
             );
         }
+        let mut excluded = record(&[4, 4], 2);
+        excluded.loads[1].verdict_excluded = true;
+        assert_eq!(stated_window(&excluded), None);
     }
 
     #[test]

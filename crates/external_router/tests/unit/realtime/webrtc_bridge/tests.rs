@@ -1,14 +1,19 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::*;
-use crate::test_support::{answering, http_client, RefusedAddress};
+use crate::test_support::{
+    answering, http_client,
+    realtime_frames::{
+        DELTA_FRAME, ERROR_FRAME, PLAIN_ERROR_FRAME, RELAYED_ERROR_FRAME,
+        RELAYED_TRANSCRIPTION_FAILED_FRAME, TRANSCRIPTION_FAILED_FRAME,
+    },
+    RefusedAddress,
+};
 
 const TXN: [u8; 12] = [
     0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
 ];
 
-/// A STUN Binding Success Response carrying `addr` in XOR-MAPPED-ADDRESS,
-/// encoded as RFC 5389 section 15.2 says.
 fn binding_success(addr: SocketAddr) -> Vec<u8> {
     let cookie = 0x2112_A442u32.to_be_bytes();
     let mut attr = vec![0u8, if addr.is_ipv4() { 0x01 } else { 0x02 }];
@@ -64,7 +69,6 @@ async fn an_unspecified_ipv4_bind_takes_the_route_to_the_probe() {
 
 #[tokio::test]
 async fn an_unspecified_ipv6_bind_takes_the_route_to_the_probe() {
-    // Nothing to assert on a host without an IPv6 loopback.
     if std::net::UdpSocket::bind("[::1]:0").is_err() {
         return;
     }
@@ -117,25 +121,16 @@ fn active_call_within_limits_does_not_time_out() {
 
 #[test]
 fn outcome_classification_matches_who_left() {
-    // cancelled → success regardless of anything else.
     assert!(bridge_ended_successfully(true, true, true, true));
-    // client hung up (client not alive) → success.
     assert!(bridge_ended_successfully(false, false, false, true));
-    // upstream died while client connected → worker failure.
     assert!(!bridge_ended_successfully(false, false, true, false));
-    // upstream timed out silently while client connected → worker failure.
     assert!(!bridge_ended_successfully(false, true, true, true));
-    // client-side idle timeout (upstream not flagged), both still alive → success.
     assert!(bridge_ended_successfully(false, false, true, true));
     // client hung up first, even if the upstream had also gone idle → success
     // (a client close must never be recorded as an upstream 502).
     assert!(bridge_ended_successfully(false, true, false, true));
 }
 
-/// A data-channel packet that arrives before the far side's channel is
-/// open waits in the pending queue with its bytes and its binary flag,
-/// in both directions; the queue holds a thousand packets and drops the
-/// next.
 #[tokio::test]
 async fn a_packet_buffered_before_the_far_channel_opens_keeps_its_bytes() {
     use str0m::channel::ChannelConfig;
@@ -186,8 +181,6 @@ async fn a_packet_buffered_before_the_far_channel_opens_keeps_its_bytes() {
     }
 }
 
-/// A datagram the peer state does not accept is not read as activity of
-/// the call, on either side.
 #[tokio::test]
 async fn a_datagram_the_peer_state_does_not_accept_is_no_activity() {
     let now = Instant::now();
@@ -221,9 +214,6 @@ async fn a_datagram_the_peer_state_does_not_accept_is_no_activity() {
     }
 }
 
-/// A datagram the peer state accepts is still activity of the call, on
-/// either side: the first connectivity check of a peer that holds the ICE
-/// credentials of that side.
 #[tokio::test]
 async fn a_datagram_the_peer_state_accepts_is_activity() {
     let now = Instant::now();
@@ -274,9 +264,6 @@ async fn a_datagram_the_peer_state_accepts_is_activity() {
     }
 }
 
-/// An offer nothing answers fails without the request URL in its text,
-/// which the setup's failure line writes. The HTTP client's own error
-/// text ends with the URL, its query kept.
 #[tokio::test]
 async fn an_offer_nothing_answers_goes_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
@@ -293,7 +280,6 @@ async fn an_offer_nothing_answers_goes_without_the_clients_url() {
     assert!(!text.contains(&refused.addr().to_string()), "{text}");
 }
 
-/// A peer with one host candidate on `port` of the loopback address.
 fn a_loopback_peer(port: u16) -> Rtc {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut peer = RtcConfig::new().build(Instant::now());
@@ -301,7 +287,6 @@ fn a_loopback_peer(port: u16) -> Rtc {
     peer
 }
 
-/// An audio offer of a loopback peer on `port`.
 fn an_audio_offer(port: u16) -> SdpOffer {
     let mut offerer = a_loopback_peer(port);
     let mut api = offerer.sdp_api();
@@ -310,15 +295,12 @@ fn an_audio_offer(port: u16) -> SdpOffer {
     offer
 }
 
-/// `sdp` with each `sha-256` fingerprint line renamed `sha-1`.
 fn sha1_alone(sdp: &str) -> String {
     let renamed = sdp.replace("a=fingerprint:sha-256 ", "a=fingerprint:sha-1 ");
     assert!(renamed.contains("a=fingerprint:sha-1 "), "{renamed}");
     renamed
 }
 
-/// An upstream answer that names no sha-256 fingerprint fails the send:
-/// the certificate of the far peer is checked by that digest alone.
 #[tokio::test]
 async fn an_answer_with_no_sha256_fingerprint_fails_the_send() {
     let offer = an_audio_offer(50000);
@@ -342,8 +324,6 @@ async fn an_answer_with_no_sha256_fingerprint_fails_the_send() {
     );
 }
 
-/// A client offer that names no sha-256 fingerprint fails the setup ahead
-/// of any socket or upstream request: the bridge filters both legs itself.
 #[tokio::test]
 async fn a_client_offer_with_no_sha256_fingerprint_fails_the_setup() {
     let offer = sha1_alone(&an_audio_offer(50000).to_sdp_string());
@@ -369,4 +349,265 @@ async fn a_client_offer_with_no_sha256_fingerprint_fails_the_setup() {
         error.to_string(),
         "client SDP offer names no sha-256 fingerprint"
     );
+}
+
+const AUDIO_DELTA_FRAME: &str =
+    r#"{ "type" : "response.output_audio.delta", "event_id": "event_5", "delta": "AAAA" }"#;
+
+const BINARY_AUDIO: &[u8] = &[0x00, 0x7f, 0x80, 0xff];
+
+const INVALID_UTF8: &[u8] = &[0xff, 0xfe, 0x80, 0x81];
+
+struct ClientLink {
+    bridge: WebRtcBridge,
+    client_peer: Rtc,
+    upstream_id: ChannelId,
+    now: Instant,
+    received: Vec<(bool, Vec<u8>)>,
+}
+
+impl ClientLink {
+    async fn new() -> Self {
+        use str0m::channel::ChannelConfig;
+
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let client_socket = UdpSocket::bind(SocketAddr::new(loopback, 0))
+            .await
+            .expect("a loopback socket");
+        let upstream_socket = UdpSocket::bind(SocketAddr::new(loopback, 0))
+            .await
+            .expect("a loopback socket");
+
+        let now = Instant::now();
+        let client_peer_addr = SocketAddr::new(loopback, 50_010);
+        let bridge_client_addr = SocketAddr::new(loopback, 50_011);
+
+        let mut client_peer = RtcConfig::new().set_rtp_mode(true).build(now);
+        client_peer.add_local_candidate(
+            Candidate::host(client_peer_addr, Protocol::Udp).expect("a client candidate"),
+        );
+        let mut sdp_api = client_peer.sdp_api();
+        let _ = sdp_api.add_channel("oai-events".to_string());
+        let (offer, pending) = sdp_api.apply().expect("an SDP offer");
+
+        let mut client_rtc = RtcConfig::new()
+            .set_rtp_mode(true)
+            .set_ice_lite(true)
+            .build(now);
+        client_rtc.add_local_candidate(
+            Candidate::host(bridge_client_addr, Protocol::Udp).expect("a bridge candidate"),
+        );
+        let answer = client_rtc
+            .sdp_api()
+            .accept_offer(offer)
+            .expect("an SDP answer");
+        client_peer
+            .sdp_api()
+            .accept_answer(pending, answer)
+            .expect("answer accepted");
+
+        let mut upstream_rtc = RtcConfig::new().build(now);
+        let upstream_id = upstream_rtc
+            .direct_api()
+            .create_data_channel(ChannelConfig::default());
+
+        let bridge = WebRtcBridge {
+            client_rtc,
+            client_socket,
+            client_candidate_addr: bridge_client_addr,
+            upstream_rtc,
+            upstream_socket,
+            upstream_candidate_addr: SocketAddr::new(loopback, 50_012),
+            client_channel: None,
+            upstream_channel: Some(upstream_id),
+            upstream_channel_ready: false,
+            upstream_audio_mid: None,
+            client_audio_mid: None,
+            pending_to_client: Vec::new(),
+            pending_to_upstream: Vec::new(),
+            call_id: "call".to_string(),
+            cancel_token: CancellationToken::new(),
+        };
+
+        Self {
+            bridge,
+            client_peer,
+            upstream_id,
+            now,
+            received: Vec::new(),
+        }
+    }
+
+    fn send_upstream(&mut self, binary: bool, data: &[u8]) {
+        self.bridge
+            .handle_upstream_event(Event::ChannelData(ChannelData {
+                id: self.upstream_id,
+                binary,
+                data: data.to_vec(),
+            }));
+    }
+
+    fn pump_until(&mut self, done: impl Fn(&Self) -> bool) {
+        for _ in 0..500 {
+            let mut moved = false;
+            let t_peer = loop {
+                match self.client_peer.poll_output().expect("client poll") {
+                    Output::Transmit(t) => {
+                        moved = true;
+                        let recv =
+                            Receive::new(Protocol::Udp, t.source, t.destination, &t.contents)
+                                .expect("valid datagram");
+                        self.bridge
+                            .client_rtc
+                            .handle_input(Input::Receive(self.now, recv))
+                            .expect("bridge accepts datagram");
+                    }
+                    Output::Event(Event::ChannelData(data)) => {
+                        moved = true;
+                        self.received.push((data.binary, data.data));
+                    }
+                    Output::Event(_) => {}
+                    Output::Timeout(t) => break t,
+                }
+            };
+            let t_bridge = loop {
+                match self.bridge.client_rtc.poll_output().expect("bridge poll") {
+                    Output::Transmit(t) => {
+                        moved = true;
+                        let recv =
+                            Receive::new(Protocol::Udp, t.source, t.destination, &t.contents)
+                                .expect("valid datagram");
+                        self.client_peer
+                            .handle_input(Input::Receive(self.now, recv))
+                            .expect("client accepts datagram");
+                    }
+                    Output::Event(event) => {
+                        moved = true;
+                        self.bridge.handle_client_event(event);
+                    }
+                    Output::Timeout(t) => break t,
+                }
+            };
+            if done(self) {
+                return;
+            }
+            if !moved {
+                self.now = self.now.max(t_peer.min(t_bridge));
+                self.client_peer
+                    .handle_input(Input::Timeout(self.now))
+                    .expect("client timeout");
+                self.bridge
+                    .client_rtc
+                    .handle_input(Input::Timeout(self.now))
+                    .expect("bridge timeout");
+            }
+        }
+        assert!(
+            done(self),
+            "client link did not settle: client_channel={:?}, received={}",
+            self.bridge.client_channel,
+            self.received.len()
+        );
+    }
+}
+
+fn upstream_test_cases() -> Vec<(bool, &'static [u8], &'static [u8])> {
+    vec![
+        (
+            false,
+            ERROR_FRAME.as_bytes(),
+            RELAYED_ERROR_FRAME.as_bytes(),
+        ),
+        (
+            false,
+            TRANSCRIPTION_FAILED_FRAME.as_bytes(),
+            RELAYED_TRANSCRIPTION_FAILED_FRAME.as_bytes(),
+        ),
+        (
+            false,
+            PLAIN_ERROR_FRAME.as_bytes(),
+            PLAIN_ERROR_FRAME.as_bytes(),
+        ),
+        (
+            false,
+            AUDIO_DELTA_FRAME.as_bytes(),
+            AUDIO_DELTA_FRAME.as_bytes(),
+        ),
+        (false, DELTA_FRAME.as_bytes(), DELTA_FRAME.as_bytes()),
+        (true, BINARY_AUDIO, BINARY_AUDIO),
+        (true, ERROR_FRAME.as_bytes(), ERROR_FRAME.as_bytes()),
+        (false, INVALID_UTF8, INVALID_UTF8),
+    ]
+}
+
+fn assert_relayed_frames(actual: &[(bool, Vec<u8>)], cases: &[(bool, &[u8], &[u8])]) {
+    assert_eq!(actual.len(), cases.len(), "frame count");
+    for (idx, ((got_bin, got), (exp_bin, _, exp))) in actual.iter().zip(cases).enumerate() {
+        assert_eq!(got_bin, exp_bin, "frame {idx} binary flag");
+        assert_eq!(
+            got.as_slice(),
+            *exp,
+            "frame {idx}: got {:?}, expected {:?}",
+            String::from_utf8_lossy(got),
+            String::from_utf8_lossy(exp),
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_channel_data_scrubs_provider_ids_when_client_channel_is_open() {
+    let mut link = ClientLink::new().await;
+    link.pump_until(|l| l.bridge.client_channel.is_some());
+
+    let cases = upstream_test_cases();
+    for (binary, input, _) in &cases {
+        link.send_upstream(*binary, input);
+    }
+    link.pump_until(|l| l.received.len() == cases.len());
+    assert_relayed_frames(&link.received, &cases);
+}
+
+#[tokio::test]
+async fn upstream_channel_data_scrubs_provider_ids_before_buffering_and_flushes_clean() {
+    let mut link = ClientLink::new().await;
+    assert!(link.bridge.client_channel.is_none());
+
+    let cases = upstream_test_cases();
+    for (binary, input, _) in &cases {
+        link.send_upstream(*binary, input);
+    }
+    assert_relayed_frames(&link.bridge.pending_to_client, &cases);
+
+    link.pump_until(|l| l.received.len() == cases.len());
+    assert!(link.bridge.client_channel.is_some());
+    assert!(link.bridge.pending_to_client.is_empty());
+    assert_relayed_frames(&link.received, &cases);
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn dropped_upstream_error_still_logs_event_type_when_buffer_is_full() {
+    let mut link = ClientLink::new().await;
+    assert!(link.bridge.client_channel.is_none());
+
+    link.bridge.pending_to_client = vec![(true, BINARY_AUDIO.to_vec()); 1000];
+
+    link.send_upstream(false, ERROR_FRAME.as_bytes());
+    assert_eq!(link.bridge.pending_to_client.len(), 1000);
+    logs_assert(|lines: &[&str]| {
+        let error_logged = lines.iter().any(|line| {
+            line.contains("Upstream→Client")
+                && line.contains("call_id=\"call\"")
+                && line.contains("event_type=\"error\"")
+        });
+        if !error_logged {
+            return Err(format!(
+                "missing Upstream→Client error log line in {lines:?}"
+            ));
+        }
+        Ok(())
+    });
+    assert!(logs_contain(
+        "Pending-to-client buffer full, dropping message"
+    ));
 }

@@ -1,8 +1,5 @@
-//! Multimodal processing core: fetch media → preprocess pixels → expand
-//! placeholder tokens → build the lightweight [`MultimodalIntermediate`].
-//!
-//! Protocol adapters first normalize media into a [`MediaPlan`], so this module
-//! has one request-independent processing entry point.
+//! Multimodal processing core: fetch media, preprocess pixels, expand placeholder tokens, build the
+//! lightweight [`MultimodalIntermediate`].
 
 use std::{collections::HashMap, mem, sync::Arc, time::Instant};
 
@@ -54,12 +51,9 @@ struct PreparedMultimodalPart {
     encoder_input_key: Option<String>,
 }
 
-/// Optional admission supplied by a worker that budgets live media buffers.
 pub(super) trait PreprocessAdmission: Send {
-    /// Apply the request's byte reservation to the selected connector.
     fn connector(&self, connector: &MediaConnector) -> Arc<MediaConnector>;
 
-    /// Reserve model-planned video buffers on the clip's preprocessing thread.
     fn video_memory(&self) -> Option<VideoMemoryReservation> {
         None
     }
@@ -73,10 +67,6 @@ pub(super) trait PreprocessAdmission: Send {
     ) -> Result<()>;
 }
 
-/// What every step of a plan's processing reads: the components, the model
-/// and its type, the processor spec and the model config the registry
-/// resolved for it with the vision processors the spec built from it, the
-/// tokenizer the cache keys by, and the wire's dtype and transparency policy.
 struct PlanContext<'a> {
     components: &'a MultimodalComponents,
     model_id: &'a str,
@@ -86,21 +76,14 @@ struct PlanContext<'a> {
     model_config: &'a MultimodalModelConfig,
     vision_processors: Arc<VisionProcessors>,
     image_wire_dtype: Option<EncoderDtype>,
-    /// The byte bound the images' pixel tensors must fit before any is
-    /// decoded, when the caller knows they ride inline in the gateway's own
-    /// gRPC message (see [`check_image_wire_cap`]); `None` where they travel
-    /// beside it, and the framing of that hop answers.
+    /// `None` where the tensors travel beside the gateway's gRPC message, and the framing of that
+    /// hop answers.
     image_wire_cap: Option<usize>,
     transparency: TransparencyPolicy,
-    /// The engine's per-item bound in feature tokens, when known (see
-    /// [`super::encoder_budget`]): held to on an image's header size before
-    /// anything is decoded, and on every item's produced count after its
-    /// preprocessing.
+    /// The engine's per-item bound in feature tokens, when known.
     encoder_budget: Option<usize>,
 }
 
-/// The milliseconds each step of a plan's processing took, filled by the
-/// processor as it goes and read by its timing log.
 #[derive(Default)]
 struct Timings {
     config_lookup_ms: f64,
@@ -109,9 +92,8 @@ struct Timings {
     token_expand_ms: f64,
 }
 
-/// Typed wrapper preserving [`TransformError`] through preprocessing context
-/// messages so worker-side error classification can distinguish client-side
-/// media/shape refusals from internal allocator/budget failures.
+/// Preserves [`TransformError`] so worker-side classification can tell client media/shape refusals
+/// from internal allocator/budget failures.
 #[derive(Debug, thiserror::Error)]
 #[error("{stage}: {source}")]
 pub(crate) struct PreprocessingError {
@@ -121,23 +103,16 @@ pub(crate) struct PreprocessingError {
 }
 
 impl PreprocessingError {
-    /// Wrap a [`TransformError`] with the preprocessing stage label while
-    /// preserving the typed source in the error chain.
     pub(crate) fn new(stage: &'static str, source: TransformError) -> Self {
         Self { stage, source }
     }
 }
 
-/// The refusal of an image whose size the processor's own size rule
-/// refuses, found on its header before any decode: the request's own media,
-/// refused as sent on both pipelines (a 400 under the media stage's code;
-/// from a worker, a media fault of the client's).
 #[derive(Debug, thiserror::Error)]
 #[error("Image preprocessing failed: {0}")]
 pub(crate) struct ImageSizeRefused(pub(crate) String);
 
 impl ImageSizeRefused {
-    /// Whether `error` is this refusal, at any depth of its chain.
     pub(crate) fn is(error: &anyhow::Error) -> bool {
         error
             .chain()
@@ -145,17 +120,12 @@ impl ImageSizeRefused {
     }
 }
 
-/// The refusal of a video part by a process that cannot decode video
-/// (`llm_multimodal::missing_video_decoder`): the request's own answer, a
-/// 400 under the media stage's code like a modality the model does not
-/// take, known at start-up and never a server error per request.
 #[derive(Debug)]
 pub(crate) struct VideoDecoderUnavailable {
     pub(crate) why: &'static str,
 }
 
 impl VideoDecoderUnavailable {
-    /// Whether `error` is this refusal, at any depth of its chain.
     pub(crate) fn is(error: &anyhow::Error) -> bool {
         error
             .chain()
@@ -179,15 +149,12 @@ fn elapsed_ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
-/// What the tracker fetched and decoded for the plan, per modality, in the
-/// plan's order.
 struct Fetched {
     images: Vec<Arc<ImageFrame>>,
     videos: Vec<Arc<VideoClip>>,
     audios: Vec<Arc<AudioClip>>,
 }
 
-/// The counts the timing log reports.
 struct MediaCounts {
     images: usize,
     videos: usize,
@@ -196,7 +163,6 @@ struct MediaCounts {
 }
 
 impl Fetched {
-    /// The tracker's media of one modality, in order; `pick` reads the variant.
     fn tracked<T>(
         output: &TrackerOutput,
         modality: Modality,
@@ -243,8 +209,6 @@ impl Fetched {
         }
     }
 
-    /// One batch per modality present, images then videos then audios; a
-    /// plan whose fetch yielded nothing is an error.
     fn batches(self) -> Result<Vec<MediaBatch>> {
         let mut media_batches = Vec::with_capacity(3);
         if !self.images.is_empty() {
@@ -265,13 +229,6 @@ impl Fetched {
     }
 }
 
-/// Process a protocol-independent, ordered media plan.
-///
-/// `encoder_budget` is the engine's per-item bound in feature tokens, when
-/// known (see [`super::encoder_budget`]): an image above it on its header
-/// size alone is refused before any of its batch is decoded or any tensor
-/// built, and any item above it on its produced count is refused once its
-/// features are counted; nothing above it reaches the engine.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn process_multimodal_plan(
     plan: MediaPlan,
@@ -307,7 +264,6 @@ pub(crate) async fn process_multimodal_plan(
     .await
 }
 
-/// Run the same media plan with the worker's optional preallocation checks.
 #[expect(clippy::too_many_arguments)]
 pub(super) async fn process_multimodal_plan_with_admission(
     plan: MediaPlan,
@@ -325,8 +281,6 @@ pub(super) async fn process_multimodal_plan_with_admission(
     encoder_budget: Option<usize>,
     admission: Option<&mut dyn PreprocessAdmission>,
 ) -> Result<MultimodalOutput> {
-    // A video part needs a decoder this process may lack, known at
-    // start-up: refused up front, before any fetch or decode.
     if plan.count(Modality::Video) > 0 {
         if let Some(why) = llm_multimodal::missing_video_decoder() {
             return Err(VideoDecoderUnavailable { why }.into());
@@ -336,7 +290,6 @@ pub(super) async fn process_multimodal_plan_with_admission(
     let total_started = Instant::now();
     let mut timings = Timings::default();
 
-    // Step 1: Resolve the model spec; it decides how media is fetched.
     let config_started = Instant::now();
     let model_config = match model_config {
         Some(config) => config,
@@ -361,14 +314,9 @@ pub(super) async fn process_multimodal_plan_with_admission(
         .model_registry
         .lookup(&metadata)
         .ok_or_else(|| anyhow::anyhow!("Multimodal not supported for model: {model_id}"))?;
-    // A request whose workers all run one engine reads as that engine's
-    // processors read: the configs of its overlay, built once per loaded
-    // model and runtime; the configs as they stand otherwise.
     let overlay = runtime.and_then(|runtime| model_config.for_runtime(spec, runtime));
     let model_config = overlay.as_ref().unwrap_or(&model_config);
     let vision_processors = model_config.vision_processors(spec);
-    // The frames decode under the destination engine's transparency policy,
-    // unless the processor takes the image as decoded and handles alpha itself.
     let transparency = frame_transparency(
         vision_processors.image().ok().map(|processor| &**processor),
         transparency,
@@ -405,7 +353,6 @@ pub(super) async fn process_multimodal_plan_with_admission(
         .collect::<Vec<_>>();
     log_fetched(&media_batches, counts.video_frames);
 
-    // Step 2: Preprocess media.
     let preprocess_started = Instant::now();
     let managed = admission.is_some();
     let video_memory = if let Some(admission) = admission {
@@ -433,17 +380,14 @@ pub(super) async fn process_multimodal_plan_with_admission(
     .await?;
     timings.preprocess_ms = elapsed_ms(preprocess_started);
 
-    // Step 3: Compute prompt replacements and expand tokens.
     let expansion_started = Instant::now();
     let expanded = expand_prompt(&token_ids, &prepared_parts)?;
     timings.token_expand_ms = elapsed_ms(expansion_started);
     let original_tokens = token_ids.len();
     let expanded_tokens = expanded.token_ids.len();
 
-    // Step 4: Build lightweight intermediate (defers tensor serialization to assembly)
     let intermediate = intermediate_of(prepared_parts, expanded.bindings, spec)?;
 
-    // The stages' time as series, from the clock reads the timing log makes.
     let total_ms = elapsed_ms(total_started);
     for (stage, ms) in [
         ("config_lookup", timings.config_lookup_ms),
@@ -478,23 +422,6 @@ pub(super) async fn process_multimodal_plan_with_admission(
     })
 }
 
-/// The spec's view of a clip for this model: its sampling rate and frame
-/// placement, read from the config its video processor is built from (see
-/// [`preprocessor_config_for`]) so the frames the connector picks and the
-/// frames the processor groups answer one config whatever files the
-/// checkpoint ships; the placement under the engine's frame budget. A rate
-/// the request states (`request_fps`) goes ahead of the rate the engine's
-/// start states (`start_fps`), and that ahead of the config's: it is the
-/// default of the plan's clips, and a part's own rate still wins. Outside
-/// the range a part's own rate is held to, the request's rate is read by
-/// [`FrameSampling::UpTo`] alone, whose loader holds a rate to no range, and
-/// is no rate under every other placement. A count of
-/// frames the request states (`request_frames`) lowers the budget in force
-/// (the engine start's `frame_budget`, else the family's own) of
-/// [`FrameSampling::UpTo`] and never raises it: a count at or above that
-/// budget changes nothing. [`FrameSampling::UpToThenRate`] keeps its budget:
-/// a lower one stops the rate from sampling a clip the loader kept whole,
-/// which can give more frames.
 fn video_sampling(
     spec: &dyn ModelProcessorSpec,
     model_config: &MultimodalModelConfig,
@@ -526,13 +453,10 @@ fn video_sampling(
     )
 }
 
-/// Fetch and decode the plan's media through the tracker, under the spec's
-/// video sampling and the frames' transparency policy.
 async fn fetch_media(plan: MediaPlan, ctx: &PlanContext<'_>) -> Result<Fetched> {
     fetch_media_from(plan, ctx, ctx.components.media_connector.clone()).await
 }
 
-/// Fetch using a request-specific connector that shares the base transport.
 async fn fetch_media_from(
     plan: MediaPlan,
     ctx: &PlanContext<'_>,
@@ -546,10 +470,6 @@ async fn fetch_media_from(
         plan.stated_video_fps(),
         plan.request_video_frames(),
     );
-    // The family whose processor resizes its source media reads one selector
-    // of the model's config, once: set, the selected resize contract stands;
-    // unset, the aligned rule under a long-side cap, where the request's own
-    // size words bind its parts.
     let resizes = ctx.spec.resizes_source_images();
     let selected_resize = resizes
         && ctx
@@ -583,7 +503,6 @@ async fn fetch_media_from(
     Ok(Fetched::of(&tracker_output))
 }
 
-/// What was fetched, per batch, in the debug log.
 fn log_fetched(media_batches: &[MediaBatch], video_frame_count: usize) {
     for batch in media_batches {
         match batch {
@@ -611,11 +530,6 @@ fn log_fetched(media_batches: &[MediaBatch], video_frame_count: usize) {
     }
 }
 
-/// Preprocess every batch and pair each with its prompt replacements and
-/// placeholder tokens. Every modality batch is independent until prompt
-/// expansion: all preprocessors are polled concurrently and the batch order
-/// is preserved, so the media/preprocessed zip stays exact for any
-/// model-validated modality combination.
 async fn prepare_parts(
     media_batches: Vec<MediaBatch>,
     ctx: &PlanContext<'_>,
@@ -644,9 +558,6 @@ async fn prepare_parts(
         .collect()
 }
 
-/// One batch's prepared part: its preprocessed inputs checked against its
-/// item count, its prompt replacements, its placeholder tokens and the spec's
-/// layouts for the modality.
 fn prepared_part(
     media: MediaBatch,
     preprocessed: PreprocessedEncoderInputs,
@@ -664,8 +575,6 @@ fn prepared_part(
     );
 
     let media_info = media_item_infos(&media);
-    // The engine never places an item above its encoder budget: refuse one
-    // here, on the count the expansion below uses.
     check_item_feature_budget(
         modality,
         &preprocessed.feature_token_counts,
@@ -696,9 +605,8 @@ fn prepared_part(
         prompt_replacements.len()
     );
 
-    // Two token IDs may differ for the same placeholder:
-    // - search_token_id: what the tokenizer actually emits (e.g. 200090 for "<|image|>")
-    // - placeholder_token_id: what the model config declares (e.g. image_token_id/video_token_id)
+    // The tokenizer's emitted ID (search_token_id) may differ from the model config's declared
+    // placeholder_token_id for the same placeholder.
     let placeholder_token = spec
         .placeholder_token_for(metadata, modality)
         .map_err(|e| anyhow::anyhow!("Failed to get placeholder token: {e}"))?;
@@ -730,8 +638,6 @@ fn prepared_part(
     })
 }
 
-/// The prompt expanded with every part's replacements, and the bindings of
-/// each part's items to the expanded positions.
 fn expand_prompt(
     token_ids: &[u32],
     prepared_parts: &[PreparedMultimodalPart],
@@ -758,8 +664,6 @@ fn expand_prompt(
     Ok(expanded)
 }
 
-/// The lightweight intermediate of the prepared parts and their bindings;
-/// tensor serialization is deferred to assembly.
 fn intermediate_of(
     prepared_parts: Vec<PreparedMultimodalPart>,
     bindings: Vec<Vec<PromptBinding>>,
@@ -789,10 +693,8 @@ fn intermediate_of(
         .with_language_model_reads_grids(spec.language_model_reads_grids()))
 }
 
-/// The media a batch carries to assembly, which reads an audio clip for its
-/// hash alone. A clip the batch alone holds gives back its upload and its
-/// samples here, so they are not held through worker selection; a clip with
-/// another holder stays whole.
+/// Assembly reads an audio clip for its hash alone; a solely held clip drops its bytes and samples
+/// here so they are not held through worker selection.
 fn assembly_media(mut media: MediaBatch) -> MediaBatch {
     if let MediaBatch::Audios(clips) = &mut media {
         for clip in clips.iter_mut().filter_map(Arc::get_mut) {
@@ -803,11 +705,6 @@ fn assembly_media(mut media: MediaBatch) -> MediaBatch {
     media
 }
 
-/// The tokens the expansion writes into the prompt for the request's images:
-/// the image part's replacements summed, each the whole run that stands in
-/// for one image anchor and that the engine counts as prompt tokens; what the
-/// chat usage reports as `prompt_tokens_details.image_tokens`. `None` when no
-/// part is images: the other modalities' placeholders are not image tokens.
 fn image_prompt_tokens<'a>(
     parts: impl IntoIterator<Item = (Modality, &'a [PromptReplacement])>,
 ) -> Option<u32> {
@@ -821,17 +718,6 @@ fn image_prompt_tokens<'a>(
         })
 }
 
-/// Preprocess one modality's batch, using the pixel cache for eligible images.
-/// An image the engine can
-/// never place is refused first, on the size its header gave and the
-/// processor's own size-to-count rule, before any of the batch is decoded
-/// or any tensor built; the counts the preprocessing produces are held to
-/// the same budget in [`prepared_part`]. A batch whose pixel tensors could
-/// not ride in one message to the engine is refused at the same point, on
-/// the same sizes, as the request's own, where the caller knows they ride
-/// inline in the gateway's own message ([`check_image_wire_cap`]). A size
-/// the processor's rule refuses is refused there too, in the preprocessing's
-/// words ([`ImageSizeRefused`]).
 async fn preprocess_modality(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
@@ -860,8 +746,6 @@ async fn preprocess_modality(
     preprocess_batch(media, ctx, video_memory).await
 }
 
-/// Batch misses for processors that support slicing the result into cache
-/// entries. Use the per-image path for other eligible requests.
 async fn cached_images(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
@@ -888,8 +772,6 @@ async fn cached_images(
         return Ok(None);
     }
     let fingerprint = image_cache_fingerprint(ctx)?;
-    // Deduplicate within the request even if the result cannot fit
-    // in the cache. Record every position before scheduling work.
     let mut unique = HashMap::new();
     let mut positions: Vec<Vec<usize>> = Vec::new();
     let tasks = images
@@ -965,9 +847,6 @@ async fn cached_images(
     .map(Some)
 }
 
-/// Identify the model, wire format and image policy in the pixel cache:
-/// hashed by the first request of a loaded config with this model, wire
-/// and policy, read back by every later one.
 fn image_cache_fingerprint(ctx: &PlanContext<'_>) -> Result<u64> {
     ctx.model_config.image_fingerprint(
         ctx.tokenizer_id,
@@ -992,11 +871,6 @@ fn image_cache_fingerprint(ctx: &PlanContext<'_>) -> Result<u64> {
     )
 }
 
-/// `work` on the blocking pool, with the time its task waited in the pool's
-/// queue (the gap between the spawn and the closure's first instruction)
-/// recorded as the `pool_queue` stage of `model_id`: one observation per
-/// task, so a burst that queues behind the pool's threads is seen as waiting,
-/// apart from the work itself.
 async fn on_pool<T: Send + 'static>(
     model_id: &str,
     work: impl FnOnce() -> T + Send + 'static,
@@ -1008,17 +882,8 @@ async fn on_pool<T: Send + 'static>(
     .await
 }
 
-/// `work` on the blocking pool; `record` takes the seconds its task waited
-/// for a pool thread, measured at the closure's first instruction on that
-/// thread. The record happens there and not on the awaiting side, so a task
-/// whose request was dropped while it queued, or whose work panics, still
-/// records its wait: under a burst those are the long tail this stage is
-/// for.
-///
-/// A request dropped while its task still queues withdraws `work`: the
-/// closure and everything it owns are freed at the drop, and the task records
-/// its wait and runs nothing once a thread reaches it. Work a thread already
-/// took runs to its end.
+/// The wait is recorded on the pool thread, not the awaiting side, so dropped or panicking tasks
+/// still record it; a request dropped while queued withdraws `work`.
 async fn on_pool_recording<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     record: impl FnOnce(f64) + Send + 'static,
@@ -1027,17 +892,12 @@ async fn on_pool_recording<T: Send + 'static>(
     withdrawable(work, move || record(queued_at.elapsed().as_secs_f64())).await
 }
 
-/// `work` on the blocking pool with no stage recorded, withdrawn like any
-/// work of [`on_pool_recording`] when its request is dropped while it queues.
 pub(super) async fn on_pool_unrecorded<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> std::result::Result<T, tokio::task::JoinError> {
     withdrawable(work, || {}).await
 }
 
-/// `work` on the blocking pool behind `first`, which a thread runs whether
-/// or not the request still waits; the drop of this future while the task
-/// still queues takes `work` back.
 async fn withdrawable<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     first: impl FnOnce() + Send + 'static,
@@ -1051,7 +911,6 @@ async fn withdrawable<T: Send + 'static>(
         work.map(|work| work())
     })
     .await;
-    // The task has ended: nothing is left to take back, and no lock is taken.
     withdrawn_at_drop.0 = None;
     match done {
         Ok(Some(value)) => Ok(value),
@@ -1062,8 +921,6 @@ async fn withdrawable<T: Send + 'static>(
     }
 }
 
-/// The awaiting side's hold on work queued for the blocking pool: its drop
-/// takes the work out of the cell the task reads.
 struct Withdraw<W>(Option<Arc<Mutex<Option<W>>>>);
 
 impl<W> Drop for Withdraw<W> {
@@ -1075,7 +932,6 @@ impl<W> Drop for Withdraw<W> {
     }
 }
 
-/// What a task cancelled before it ran gives.
 async fn cancelled<T: Send + 'static>() -> std::result::Result<T, tokio::task::JoinError> {
     #[expect(
         clippy::disallowed_methods,
@@ -1086,9 +942,7 @@ async fn cancelled<T: Send + 'static>() -> std::result::Result<T, tokio::task::J
     never_run.await
 }
 
-/// The whole batch preprocessed on the blocking pool: the CPU-intensive
-/// preprocessing must not block the tokio async runtime under concurrent
-/// load. TODO: consider making the thread pool size configurable.
+/// TODO: consider making the thread pool size configurable.
 async fn preprocess_batch(
     media: &MediaBatch,
     ctx: &PlanContext<'_>,
@@ -1114,12 +968,8 @@ async fn preprocess_batch(
         }
         MediaBatch::Videos(videos) => {
             let processor = vision_processors.video()?;
-            // The processor takes one decoded clip at a time; the clips are
-            // joined into one batch afterwards, laid out as if processed together.
 
-            // Clips are independent until the concat below, and each one is
-            // frames' worth of work, so they go wide the way the image batch
-            // does. `collect` keeps request order, which the concat relies on.
+            // `collect` keeps request order, which the concat relies on.
             let parts = videos
                 .par_iter()
                 .map(|video| {
@@ -1143,9 +993,6 @@ async fn preprocess_batch(
     .map_err(|e| anyhow::Error::new(e).context("Preprocessing task panicked"))?
 }
 
-/// One decoded clip through the processor: the frames it holds, else its RGB
-/// buffers by the fast path with the sampling its decoder reported, else the
-/// frames materialized from them.
 fn preprocess_clip(
     processor: &dyn VisionPreProcessor,
     video: &VideoClip,
@@ -1197,8 +1044,6 @@ fn preprocess_clip(
         .map_err(video_preprocessing_error)
 }
 
-/// Convert a video [`TransformError`] into an `anyhow::Error` while preserving
-/// the typed error in the chain for worker-side classification.
 fn video_preprocessing_error(error: TransformError) -> anyhow::Error {
     if matches!(error, TransformError::CpuBudgetExhausted(_)) {
         error.into()
@@ -1207,9 +1052,6 @@ fn video_preprocessing_error(error: TransformError) -> anyhow::Error {
     }
 }
 
-/// What the processor reads about one clip besides its frames: its sampled
-/// frame rate and, when the caller named a `max_long_side_pixel` tier, that
-/// tier, so the processor can size the frames the way the caller asked.
 fn video_clip_options(video: &VideoClip) -> VideoClipOptions {
     VideoClipOptions {
         sample_fps: video.sample_fps(),
@@ -1217,7 +1059,6 @@ fn video_clip_options(video: &VideoClip) -> VideoClipOptions {
     }
 }
 
-/// The config a modality is preprocessed with: video's own when the checkpoint ships one.
 pub(super) fn preprocessor_config_for(
     model_config: &MultimodalModelConfig,
     modality: Modality,
@@ -1231,7 +1072,6 @@ pub(super) fn preprocessor_config_for(
     }
 }
 
-/// One descriptor per media item, in batch order; only decoded clips carry sampling.
 fn media_item_infos(media: &MediaBatch) -> Vec<MediaItemInfo> {
     match media {
         MediaBatch::Videos(videos) => videos
@@ -1280,7 +1120,6 @@ async fn collect_started_images<T>(
     Ok(parts)
 }
 
-/// Pixel-cache lookup and preprocessing for one image.
 async fn preprocess_image_cached(
     cache: Arc<PixelCache>,
     image: Arc<ImageFrame>,
@@ -1306,12 +1145,7 @@ async fn preprocess_image_cached(
         image_wire_dtype,
     )
     .await?;
-    // The entry is the form the request is sent in: the wire bytes when a
-    // dtype was resolved (twice the neutral bytes at the half widths, four
-    // times at float32, against the same budget), so a hit skips the write
-    // pass; the neutral patches otherwise. Shared, the wire is viewed by
-    // the request rather than copied for it, hit or miss. A full-budget
-    // allocation leaves no room for its entry, so it stays owned.
+    // A full-budget allocation leaves no room for its cache entry, so it stays owned.
     preprocessed
         .encoder_input
         .share_wire(cache.max_bytes().saturating_sub(1));
@@ -1320,7 +1154,6 @@ async fn preprocess_image_cached(
     Ok(cached)
 }
 
-/// Shrinks `array`'s storage to its elements: in place in row-major order, by a copy otherwise.
 fn shrink_to_fit<T: Clone + Default>(array: &mut ArrayD<T>) -> Result<()> {
     if !array.is_standard_layout() {
         *array = array.as_standard_layout().into_owned();
@@ -1336,8 +1169,7 @@ fn shrink_to_fit<T: Clone + Default>(array: &mut ArrayD<T>) -> Result<()> {
     Ok(())
 }
 
-/// On the blocking pool, trim vectors and arrays the per-image cache charges by length.
-/// The cache charges shared wire backing by capacity.
+/// The per-image cache charges vectors and arrays by length, and shared wire backing by capacity.
 async fn preprocess_image_batch(
     model_id: &str,
     vision_processors: Arc<VisionProcessors>,
@@ -1346,7 +1178,6 @@ async fn preprocess_image_batch(
 ) -> Result<PreprocessedEncoderInputs> {
     let images = images.to_vec();
     on_pool(model_id, move || -> Result<_> {
-        // Borrowed from the frames' own cells, as the batch path borrows them.
         let decoded: Vec<&image::DynamicImage> = images
             .iter()
             .map(|frame| {
@@ -1397,20 +1228,13 @@ async fn preprocess_image_batch(
     .map_err(|e| anyhow::Error::new(e).context("Preprocessing task panicked"))?
 }
 
-/// Decode a batch and borrow its frames for the vision processor.
 fn preprocess_image_frames(
     images: &[Arc<ImageFrame>],
     vision_processors: &VisionProcessors,
     image_wire_dtype: Option<EncoderDtype>,
 ) -> Result<PreprocessedEncoderInputs> {
-    // Decode every frame first: in parallel on the preprocessing pool,
-    // or one photo after another on this thread where its queue is long.
     ImageFrame::decode_all(images).map_err(llm_multimodal::MultiModalError::Media)?;
     let processor = vision_processors.image()?;
-    // The frames' own pixels, borrowed from the cells `decode_all`
-    // just filled: no processor owns, consumes or mutates its input,
-    // so the batch costs one pointer per image instead of a deep copy
-    // of every decoded image.
     let decoded: Vec<&image::DynamicImage> = images
         .iter()
         .map(|frame| {
@@ -1422,9 +1246,6 @@ fn preprocess_image_frames(
     preprocess_images(processor.as_ref(), &decoded, image_wire_dtype)
 }
 
-/// The images preprocessed: laid out in `wire_dtype` in one pass when the
-/// dtype is known and the processor writes it, through the per-destination
-/// write otherwise. Both arms produce the same bytes on the wire.
 fn preprocess_images(
     processor: &dyn VisionPreProcessor,
     images: &[&image::DynamicImage],
@@ -1453,8 +1274,6 @@ fn expand_tokens_for_modalities(
     token_ids: &[u32],
     expansions: &[ModalityExpansion<'_>],
 ) -> Result<ExpandedMultimodalTokens> {
-    // One anchor a modality, three at most: a scan of this list costs less
-    // than a hash of every prompt token.
     let mut anchors: Vec<(u32, usize)> = Vec::with_capacity(expansions.len());
     for (idx, expansion) in expansions.iter().enumerate() {
         let Some(anchor_id) = expansion.search_token_id else {

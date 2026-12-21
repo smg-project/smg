@@ -1,9 +1,3 @@
-//! The words of a pair's two sides, each under its own lease: a side's
-//! issue, dispatch, end and release, what a guard and a placement say of
-//! them, the entries that issue no lease, a stage that panics at an issue,
-//! what the stages of a later document hear, and what a count of sends
-//! takes of a side's dispatch.
-
 use super::*;
 
 mod call_sizes;
@@ -69,14 +63,6 @@ fn a_decision_that_picks_no_pair_issues_nothing() {
     assert!(pair.words().is_empty());
 }
 
-/// A placement says a pair's words as a guard driven by hand says
-/// them, each side's under its own lease and the index of the target
-/// taken. It writes into each end the worker that served, from that
-/// target, whatever its host wrote there. Its two workers are the
-/// lists' own objects at the target's places. An encode side's send
-/// and end say nothing. A pair told such an end behind its two sends
-/// still owes both sides. A pair whose host said those two alone and
-/// let go is released whole, as a guard dropped unsent.
 #[test]
 fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
     let host: &'static Host = Box::leak(Box::new(Host::of(1, 2)));
@@ -92,8 +78,6 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
         let taken = target_at(&decided.decision, 1);
         (decided, later, now, taken, taken.pair.expect("a pair"))
     };
-    // What the stages heard since the last call: each word with its
-    // side and its lease's index, and the worker each completion names.
     let words = || {
         let heard = std::mem::take(&mut *host.heard.lock());
         let told: Vec<_> = heard.iter().map(|word| (word.0, word.1, word.3)).collect();
@@ -130,7 +114,6 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
     placement.sent(Side::Prefill);
     placement.sent(Side::Decode);
     placement.ended(Side::Encode, outcome(Side::Encode, WorkerId(77)));
-    // Its host names no worker and another side in each outcome.
     placement.ended(Side::Prefill, outcome(Side::Single, WorkerId(0)));
     assert!(placement.owes_events(), "the decode side has not ended");
     placement.ended(Side::Decode, outcome(Side::Single, WorkerId(0)));
@@ -171,8 +154,6 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
     drop(guard);
     assert_eq!(through_placements, words().0);
     let told: Vec<_> = through_placements.iter().map(|word| word.0).collect();
-    // Each word is told of both sides: the pair sent and ended, then
-    // the pair let go.
     let sent_and_ended = ["issued", "dispatched", "completed"].map(|word| [word; 2]);
     let let_go = ["issued", "released"].map(|word| [word; 2]);
     assert_eq!(told, [sent_and_ended.concat(), let_go.concat()].concat());
@@ -183,9 +164,6 @@ fn completed(side: Side, served: u64) -> Said {
     Said::Completed(outcome(side, WorkerId(served)))
 }
 
-/// A pick of one prefill (worker 1) with two decodes (workers 101 and
-/// 102): the first target and an alternate, as the pair entry orders
-/// them.
 fn two_decodes() -> Decision {
     let mut targets = Targets::new();
     for (at, decode) in [(0, 101), (1, 102)] {
@@ -206,18 +184,12 @@ fn two_decodes() -> Decision {
     })
 }
 
-/// One word of a held pair told to the stages, the clock reading 9,900
-/// and every worker still listed.
 fn tell(engine: &Engine, held: &HeldDecision<'_>, word: Said) {
     lease_events::pair(&lease_events::of_host(engine, engine), held, word, |_| {
         9_900
     });
 }
 
-/// Each word of a pair, both sides issued with the prefill, the host
-/// taking the alternate decode. A side's dispatch names the worker it
-/// booked at its issue and the worker it goes to, and its end names
-/// the worker it went to.
 #[test]
 fn each_word_of_a_pair_is_told_under_its_sides_lease() {
     let pair = decided(1);
@@ -259,16 +231,11 @@ fn each_word_of_a_pair_is_told_under_its_sides_lease() {
             ("completed", Side::Decode, 102, 1, session, 7_000, 102),
         ]
     );
-    // A side a pair's lease does not hold is told to nobody.
     tell(engine, &held, completed(Side::Encode, 1));
     tell(engine, &held, dispatched(Side::Single, 0));
     assert!(pair.words().is_empty());
 }
 
-/// Each side's lease states its own side's session verdict. The
-/// prefill's is the pick's. The decode's is the one the pair of the
-/// pick's first target keeps, whatever the prefill's is, and a claim
-/// names that pair's decode.
 #[test]
 fn each_side_of_a_pair_states_its_own_session_verdict() {
     let pair = decided(1);
@@ -291,7 +258,7 @@ fn each_side_of_a_pair_states_its_own_session_verdict() {
         });
         let issued = issue(engine, &keyed(), &decision, LeaseId(9), true);
         let (prefill, _) = issued.expect("a pair's lease");
-        let decode = issue_decode(engine, engine, &keyed(), &decision, &prefill, 9_900);
+        let decode = issue_decode(engine, engine, &keyed(), &decision, (&prefill, None), 9_900);
         let decode = decode.expect("the decode side's lease");
         (prefill.session_verdict, decode.session_verdict)
     };
@@ -343,9 +310,6 @@ fn a_release_ends_the_side_it_names_and_with_none_both() {
     assert_eq!(pair.words(), [prefill]);
 }
 
-/// A decode that stood chosen goes out as its pick's with no call. Its
-/// dispatch is its issue too: the stages hear the issue first, dated at
-/// the dispatch, and both words name the decode it goes to.
 #[test]
 fn a_chosen_decode_sent_with_no_call_is_told_issued_at_its_dispatch() {
     let pair = decided(1);
@@ -378,8 +342,6 @@ fn a_chosen_decode_sent_with_no_call_is_told_issued_at_its_dispatch() {
     );
 }
 
-/// A decode that stands chosen was issued to no stage, so its end with
-/// its prefill tells the prefill's alone.
 #[test]
 fn a_decode_that_stands_chosen_ends_with_its_prefill_and_is_told_to_nobody() {
     let pair = decided(1);
@@ -419,10 +381,6 @@ fn a_decode_that_stands_chosen_ends_with_its_prefill_and_is_told_to_nobody() {
     );
 }
 
-/// The engine decides a pair whole for the guard that asks. A pick is
-/// issued with both sides told, and each side's dispatch and end reach
-/// the stages from what the guard lends. A request held to a wire no
-/// worker of the lists is dialed on is declined under the wires' name.
 #[test]
 fn the_engine_decides_a_pair_whole_and_hears_each_sides_words_from_its_guard() {
     let host = Host::of(1, 1);
@@ -468,8 +426,6 @@ fn the_engine_decides_a_pair_whole_and_hears_each_sides_words_from_its_guard() {
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 0));
 }
 
-/// [`Hears`] as a stage that takes one kind of word alone, the kind it
-/// names.
 #[derive(Debug)]
 struct HearsOnly(Hears, EventKind);
 
@@ -513,8 +469,6 @@ impl Picker for HearsOnly {
     }
 }
 
-/// [`hearing`] with a decode side whose stage takes the words of `kind`
-/// alone.
 fn hearing_only(kind: EventKind) -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
     let heard = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&heard);
@@ -534,13 +488,6 @@ fn hearing_only(kind: EventKind) -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
     (spec.expect("a valid document"), heard)
 }
 
-/// A pair's word reaches the stages wherever the document hears any
-/// word of a lease, whatever the kind of the word its guard says. A decode that
-/// stood chosen is issued by its dispatch, so a stage that takes the
-/// issue alone hears it at a word of another kind. One pair is sent and
-/// ended side by side, its decode with no call, and one is given up
-/// unsent: a document whose one stage takes one kind of word hears that
-/// kind of each side that says it and no other.
 #[test]
 fn a_pairs_word_is_told_wherever_the_document_hears_a_word_of_a_lease() {
     let told_of = |kind: EventKind| {
@@ -595,14 +542,6 @@ fn a_pairs_word_is_told_wherever_the_document_hears_a_word_of_a_lease() {
     assert_eq!(told_of(EventKind::Released), [("released", Side::Prefill)]);
 }
 
-/// The word of a hearer of a lease's words for whether a stage of its
-/// own takes a lease's end ([`Issuing::takes_completed`]), which the rule
-/// of a pair's words asks ahead of an end's word. The engine says yes
-/// under a document whose one stage takes a completion, and so does the
-/// engine whole as a controller names it for a lease of the document's
-/// own generation. Each says no under a document whose stage takes
-/// another kind of word. Under one that hears no word of a lease the
-/// engine says no, and so does what it kept of an earlier generation.
 #[test]
 fn an_engine_says_whether_a_stage_of_its_own_takes_an_end() {
     use crate::engine::framework::Issuing;
@@ -617,8 +556,6 @@ fn an_engine_says_whether_a_stage_of_its_own_takes_an_end() {
         let document = host.engine.in_force();
         let takes = Issuing::takes_completed(document.spec.engine());
         assert_eq!(takes, kind == EventKind::Completed, "{kind:?}");
-        // The engine whole, as a controller names it: every profile
-        // stood, so the list's answer is the walk's.
         #[cfg(feature = "controller")]
         {
             let whole = Issuing::takes_completed(document.spec.engine().stands());
@@ -640,14 +577,6 @@ fn an_engine_says_whether_a_stage_of_its_own_takes_an_end() {
     assert!(!Issuing::takes_completed(document.stood_at(1)));
 }
 
-/// A pair's decision alone ([`decide`]) is the decision its leasing form
-/// makes ([`decided`]): of two engines made alike, the one asked for the
-/// decision alone names, call by call, the pair the other issues a lease
-/// for, and behind a held target the decode the other issues. It takes
-/// no lease id and tells no stage. A request held to a wire no worker
-/// of the lists is dialed on is declined under the wires' name by the
-/// decision alone, and the leasing form answers that decline with no
-/// lease, takes no id for it and tells no stage.
 #[test]
 fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stage() {
     let (alone, leasing) = (Host::of(2, 2), Host::of(2, 2));
@@ -687,8 +616,6 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         assert!(outcome.lease.is_some(), "the leasing form issues its pick");
         assert_eq!(alone.picked(&decision), leasing.picked(&outcome.decision));
     }
-    // A pair whose decode is sent later, and that decode decided again
-    // behind the target each engine's first pick names.
     let mut asked = alone.asks(&classes, true);
     let mut leased = leasing.asks(&classes, true);
     let first = decide(
@@ -765,7 +692,6 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
     assert!(issued.lease.is_some(), "the leasing form issues the decode");
     assert_eq!(alone.picked(&again), leasing.picked(&issued.decision));
     assert_eq!(alone.picked(&again).0, alone.picked(&first).0);
-    // A request held to a wire no worker of the lists is dialed on.
     let mut undialed = alone.asks(&classes, false);
     undialed.0.constraints.wire_modes = WireModes::ZMQ;
     match decide(
@@ -786,8 +712,6 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         ),
         other => panic!("not shed: {other:?}"),
     }
-    // The leasing form answers that request the same decline, first and
-    // behind the held decision, with no lease and no session.
     let mut refused = leasing.asks(&classes, true);
     refused.0.constraints.wire_modes = WireModes::ZMQ;
     for behind in [None, Some((&held, &held))] {
@@ -832,8 +756,6 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         assert!(declined.lease.is_none());
         assert_eq!(declined.decode_session, Session::NONE);
     }
-    // The leasing form took an id a pair and told each side's issue, and
-    // neither for a decline: the decision alone took none and told nobody.
     assert_eq!(
         leasing.engine.leases.0.load(Ordering::Relaxed),
         LeaseId::OWN + 5
@@ -843,10 +765,6 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
     assert!(alone.words().is_empty(), "no stage heard a word");
 }
 
-/// A guard lends its pair's session of the decode phase with the decode
-/// side ([`HeldDecode::session`]), and every word of that side is told
-/// under it: the session the side's issue stated, which is not the
-/// prefill side's.
 #[test]
 fn a_guards_decode_side_is_told_under_the_session_of_its_issue() {
     let host = Host::of(1, 1);
@@ -879,10 +797,6 @@ fn a_guards_decode_side_is_told_under_the_session_of_its_issue() {
     assert!(told(Side::Prefill).iter().all(|word| word.1 == own));
 }
 
-/// A decode sent later stands chosen in its guard. Behind the prefill's
-/// dispatch the engine decides it again over the host's lists of that
-/// call. The side is issued then under the pair's lease, dated at the
-/// call, and its later words bear the first decision's instant.
 #[test]
 fn the_engine_decides_a_chosen_decode_again_for_its_guard() {
     let host = Host::of(1, 2);
@@ -895,7 +809,6 @@ fn the_engine_decides_a_chosen_decode_again_for_its_guard() {
     let chosen = host.picked(guard.decision()).1;
     let at = guard.lease().expect("a lease").lease.issued_micros;
     guard.dispatched(now);
-    // The decode the first pick named stops being ready behind it.
     host.decodes[chosen].set_status(WorkerStatus::NotReady);
     let call = now + Duration::from_millis(1);
     let again = *guard.decide_decode_under(&asks, call).expect("a decision");
@@ -919,11 +832,6 @@ fn the_engine_decides_a_chosen_decode_again_for_its_guard() {
     );
 }
 
-/// The value a room holds ahead of its decision is no decision's: the
-/// check an answer's read makes in a debug build tells it from a shed a
-/// road wrote, the one that no stage named among them. A host's stage may
-/// bear the room's own word: its shed names the profile it ran under, and
-/// is told from the room's first value too.
 #[test]
 fn a_rooms_first_value_is_told_from_a_shed_a_road_wrote() {
     use crate::engine::{decision::NO_STAGE, framework::UNWRITTEN};

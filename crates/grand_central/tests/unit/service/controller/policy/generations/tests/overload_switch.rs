@@ -1,5 +1,3 @@
-//! Controller validation and the effect of each generation's overload switch on worker objects.
-
 use std::{ptr, sync::Arc, time::Duration};
 
 use openai_protocol::model_card::ModelCard;
@@ -34,7 +32,6 @@ use crate::{
     worker_host::{take_remainders_calls, Members, Objects},
 };
 
-/// Apply and dry run must name the first conflicting binding in the same terms as startup.
 #[test]
 fn a_document_whose_bindings_differ_on_the_overload_switch_is_refused_in_its_words() {
     let (store, door) = generations();
@@ -65,7 +62,6 @@ fn a_document_whose_bindings_differ_on_the_overload_switch_is_refused_in_its_wor
     assert_eq!(standing(&store), own, "a dry run applies nothing");
 }
 
-/// Uncached credit uses the first target's overlap on the lease to count only remaining prefill.
 #[test]
 fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers_door() {
     let credited = |credit: bool| {
@@ -110,7 +106,6 @@ fn a_document_that_writes_the_uncached_credit_passes_every_pass_of_a_controllers
     assert!(credits(&store), "a followed generation");
 }
 
-/// Load updates let the engine reassess limits. The controller can hold requests for `enforce`.
 #[test]
 fn a_controllers_door_takes_an_admission_under_count_only_and_under_enforce() {
     let admitting = |mode: &str| {
@@ -164,7 +159,6 @@ fn stating_under(
     (store, holder, door)
 }
 
-/// Omit worker thresholds so the holder's defaults determine them.
 fn register(store: &MemoryStore, holder: &Objects<Members>, url: &str) -> WorkerId {
     let facts = WorkerFacts {
         key: url.to_owned(),
@@ -189,7 +183,6 @@ fn stated(holder: &Objects<Members>, url: &str) -> OverloadThresholds {
     object(holder, url).metadata().overload
 }
 
-/// On replacement, the leader must copy the object's status to the row before apply returns.
 #[test]
 fn an_applied_document_states_its_overload_switch_on_the_holder() {
     let (a, b) = ("http://a:8000", "http://b:8000");
@@ -229,7 +222,6 @@ fn an_applied_document_states_its_overload_switch_on_the_holder() {
     assert_eq!(standing(&store).0, 5);
 }
 
-/// If stock validation lets conflicting switches through, the hook defaults to on in either order.
 #[test]
 fn a_document_past_the_pass_whose_bindings_differ_keeps_the_starts_default() {
     let a = "http://a:8000";
@@ -251,7 +243,6 @@ fn a_document_past_the_pass_whose_bindings_differ_keeps_the_starts_default() {
     assert!(Arc::ptr_eq(&object(&holder, a), &differ), "on stands");
 }
 
-/// Disabling defaults at bind rebuilds workers using them. New workers start without defaults.
 #[test]
 fn a_spec_stores_bind_and_its_writes_state_the_overload_switch_on_the_holder() {
     let (a, b) = ("http://a:8000", "http://b:8000");
@@ -276,7 +267,6 @@ fn a_spec_stores_bind_and_its_writes_state_the_overload_switch_on_the_holder() {
     assert_eq!((stated(&holder, a), stated(&holder, b)), (none, none));
 }
 
-/// When a standby replaces an object, it takes the row's status without writing the row.
 #[test]
 fn a_followed_generation_states_its_overload_switch_on_the_holder() {
     let a = "http://a:8000";
@@ -328,7 +318,6 @@ fn cell_values(cell: &ListCell) -> usize {
     digits.parse().expect("numeric value count")
 }
 
-/// Repeated controller applies with unchanged membership and overload switch republish fresh cells.
 #[test]
 fn controller_applies_republish_worker_lists_with_fresh_cells() {
     let a = "http://a:8000";
@@ -407,9 +396,6 @@ fn register_role(
         .expect("the store takes the registration");
 }
 
-/// Policy-only controller reloads keep already-cut role lists, reach and ring without re-running
-/// `fixed_facts`, skip idle models, and still rotate list cells; overload-switch replacement cuts
-/// anew.
 #[test]
 fn policy_only_controller_reload_does_not_rescan_fixed_facts() {
     let (store, holder, door) = stating();
@@ -443,7 +429,6 @@ fn policy_only_controller_reload_does_not_rescan_fixed_facts() {
     let _ = store.snapshot().front().members_of(global_lent1);
     assert_eq!(holder.unstated(), 3, "global generation saw both strays");
 
-    // Policy-only reload: overload switch unchanged, membership unchanged.
     yaml(&door, switched_by("round-robin", None, None)).expect("policy-only reload");
     let gen2 = holder.registry().model_generation("m").expect("model m");
     let global2 = holder.registry().global_generation();
@@ -484,20 +469,25 @@ fn policy_only_controller_reload_does_not_rescan_fixed_facts() {
     assert_eq!(cell_values(lent2.cell), 1);
     assert_eq!(cell_values(global_lent2.cell), 1);
 
-    // Idle model was never scanned until first asked.
     let _ = holder.lent(&idle2, Role::Single);
     assert_eq!(holder.unstated(), 4, "idle model cut only on first ask");
 
-    // Turning off the overload switch replaces workers in the registry, so the next ask cuts anew.
     yaml(&door, switched_by("random", Some(false), Some(false))).expect("switch off");
+    assert_eq!(
+        holder.unstated(),
+        6,
+        "overload-switch replacement precomputes model generations while leaving fleet lazy"
+    );
     let gen3 = holder.registry().model_generation("m").expect("model m");
     let lent3 = holder.lent(&gen3, Role::Single);
     assert!(!Arc::ptr_eq(lent2.workers, lent3.workers));
-    assert_eq!(holder.unstated(), 5, "overload-switch replacement re-cuts");
+    assert_eq!(
+        holder.unstated(),
+        6,
+        "first lent after switch does not rescan"
+    );
 }
 
-/// Policy-only controller reloads keep PD pair classes and EPD encode columns without re-running
-/// `Objects::remainders`, while `refresh_models` and membership changes derive them anew.
 #[test]
 fn policy_only_controller_reload_reuses_pd_pairs_and_epd_encode_columns() {
     let (store, holder, door) = stating();
@@ -559,7 +549,6 @@ fn policy_only_controller_reload_reuses_pd_pairs_and_epd_encode_columns() {
         assert_eq!(cell_values(after.cell), 1);
     }
 
-    // A pairing mode first derived after one reload is inherited by the next reload too.
     let strict2 = holder.pair_classes(&gen2, Pairing::Strict);
     assert_eq!(
         take_remainders_calls(),
@@ -576,7 +565,6 @@ fn policy_only_controller_reload_reuses_pd_pairs_and_epd_encode_columns() {
     );
     assert!(ptr::eq(strict2, strict3));
 
-    // Card refresh builds via `Generation::of`, dropping the shared cut so pairs/encode re-derive.
     let worker = Arc::clone(&gen3.members()[0]);
     let cards = vec![ModelCard::new("m"), ModelCard::new("other")];
     assert!(holder.registry().refresh_models(&worker, cards));

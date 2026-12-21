@@ -1,10 +1,7 @@
-//! Election transitions when the store answers every write.
-
 use super::*;
 
 #[test]
 fn an_elector_alone_over_its_own_lease_leads_at_its_take() {
-    // An elector with a private lease can rule out an unseen holder.
     let mut alone = Elector::alone("a@host:1", settings()).expect("valid settings");
     let t0 = Instant::now() + AHEAD;
     assert_eq!(
@@ -33,24 +30,20 @@ fn a_candidate_takes_an_absent_lease_at_term_one_and_leads_a_renew_deadline_late
     assert_eq!(record.duration_ms, 3_000);
     assert_eq!(record.acquired_at_micros, record.renewed_at_micros);
     assert!(record.acquired_at_micros > 0);
-    // An unseen holder may still lead for one renew deadline after the take.
     let fence = a.fence();
     assert_eq!(fence.leader_term(t0), None);
     assert_eq!(fence.term(), 1, "the term is on the frames from the take");
-    // Without renewal the deadline coincides with the opening, leaving no window.
     assert_eq!(fence.leader_term(t0 + 2 * S), None, "no renewal landed");
     assert_eq!(
         a.tick(t0 + S).expect("renew"),
         TickOutcome::Renewed { term: 1 }
     );
     assert_eq!(fence.leader_term(t0 + S), None, "inside the renew deadline");
-    // The clock alone can open and close the renewed window.
     assert_eq!(fence.turns_at(t0 + S), Some(t0 + 2 * S));
     assert_eq!(fence.turns_at(t0 + 2 * S), Some(t0 + 3 * S));
     assert_eq!(fence.turns_at(t0 + 3 * S), Some(t0 + 3 * S));
     let past = t0 + 3 * S + Duration::from_micros(1);
     assert_eq!(fence.turns_at(past), None);
-    // The pair by one read is the two reads at one instant.
     for at in [t0 + S, t0 + 2 * S, t0 + 3 * S, past] {
         assert_eq!(
             fence.term_and_turn(at),
@@ -69,7 +62,6 @@ fn a_candidate_takes_an_absent_lease_at_term_one_and_leads_a_renew_deadline_late
         None,
         "past the renew deadline the fence closes by itself"
     );
-    // Renewing within the window extends its end and preserves its opening.
     assert_eq!(
         a.tick(t0 + 3 * S).expect("renew"),
         TickOutcome::Renewed { term: 1 }
@@ -84,9 +76,8 @@ fn a_candidate_takes_an_absent_lease_at_term_one_and_leads_a_renew_deadline_late
 
 #[test]
 fn a_candidate_takes_an_empty_record_and_leads_a_renew_deadline_later() {
-    // An empty `Lease` manifest can replace a live record and reads as released at term zero.
-    // No holder releases at zero because takes start at one and releases never lower the term.
-    // A candidate that never saw a holder treats this like an absent record.
+    // An empty `Lease` manifest reads as released at term zero, which no holder writes: takes start
+    // at one and releases never lower the term.
     let mut lease = MemoryLease::new();
     let empty = LeaseRecord::default();
     assert_eq!(
@@ -117,7 +108,6 @@ fn a_follower_times_the_record_from_its_own_first_sight() {
     let mut b = candidate(&lease, "b@host:2");
     let t0 = Instant::now() + AHEAD;
     a.tick(t0).expect("acquire");
-    // The follower times the record on its own clock, independent of the writer's.
     let t1 = t0 + S / 2;
     assert_eq!(
         b.tick(t1).expect("tick"),
@@ -204,8 +194,6 @@ fn a_renewing_holder_keeps_its_lease_against_a_waiting_candidate() {
 
 #[test]
 fn a_release_inside_the_takes_wait_leaves_the_wait_to_the_next_candidate() {
-    // An unseen holder may still lead. The next candidate times the remaining wait from
-    // its first sight of the release.
     let lease = MemoryLease::new();
     let mut b = candidate(&lease, "b@host:2");
     let mut c = candidate(&lease, "c@host:3");
@@ -261,7 +249,6 @@ fn a_releaser_waits_out_its_own_release_from_the_writes_return() {
 
 #[test]
 fn a_taker_whose_lease_went_waits_for_nothing() {
-    // Loss and release both end the wait attached to this take.
     let mut lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -290,7 +277,6 @@ fn a_released_lease_is_taken_at_once_with_the_next_term() {
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let mut b = candidate(&lease, "b@host:2");
-    // This leader owes no opening wait and names no successor, so its release carries no wait.
     let t0 = Instant::now() + AHEAD;
     a.lead_at(t0);
     assert!(matches!(
@@ -373,7 +359,6 @@ fn a_restart_takes_only_once_the_stalled_earlier_runs_fence_is_closed() {
         earlier.tick(t0 + S).expect("renew"),
         TickOutcome::Renewed { term: 1 }
     );
-    // One quiet renew period could still leave the previous run's fence open.
     let mut again = candidate(&lease, "a@host:1");
     let first_sight = t0 + S + S / 10;
     assert!(matches!(
@@ -435,7 +420,6 @@ fn terms_only_grow_across_takes_and_releases() {
 
 #[test]
 fn a_release_past_the_takes_opening_hands_on_no_wait() {
-    // After one renew deadline from the take's write, an unseen holder can no longer lead.
     let settings = ElectionSettings {
         duration: Duration::from_millis(60),
         renew_period: Duration::from_millis(10),
@@ -446,7 +430,6 @@ fn a_release_past_the_takes_opening_hands_on_no_wait() {
     let take = b.tick(Instant::now()).expect("take");
     assert_eq!(take, TickOutcome::Acquired { term: 1 });
     assert!(b.waits_to_lead());
-    // No step since the take: the clock alone ends the wait.
     thread::sleep(settings.renew_deadline);
     assert!(!b.waits_to_lead(), "the wait ended at its instant");
     assert!(b.release().expect("release"));
@@ -464,7 +447,6 @@ fn a_release_past_the_takes_opening_hands_on_no_wait() {
 
 #[test]
 fn a_holder_told_to_leave_releases_and_takes_nothing_for_the_duration_its_record_said() {
-    // The hold starts at the step-down request and lasts the holder's recorded lease duration.
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -499,7 +481,6 @@ fn a_holder_told_to_leave_releases_and_takes_nothing_for_the_duration_its_record
 
 #[test]
 fn a_replica_whose_hold_ended_over_a_release_that_still_says_a_duration_reads_it_gone() {
-    // Once the local hold expires, the other release's outstanding wait gives `Gone` again.
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -551,7 +532,6 @@ fn a_standby_takes_a_stepped_down_holders_lease_at_its_next_look() {
         TickOutcome::Acquired { term: 2 }
     );
     assert_eq!(b.fence().leader_term(word), Some(2));
-    // Following a new holder does not cancel the previous holder's local hold.
     assert!(matches!(
         a.tick(word + S).expect("follow"),
         TickOutcome::Following { term: 2, .. }
@@ -569,7 +549,6 @@ fn a_standby_takes_a_stepped_down_holders_lease_at_its_next_look() {
 
 #[test]
 fn a_term_told_to_a_holder_goes_into_the_record_it_releases() {
-    // Carrying the higher term into the release forces the next take above it.
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -599,7 +578,6 @@ fn a_term_told_to_a_holder_goes_into_the_record_it_releases() {
 
 #[test]
 fn an_elector_alone_told_a_term_takes_above_it_at_its_next_step() {
-    // Only this elector can take its private lease, so stepping down imposes no hold.
     let mut a = Elector::alone("a@host:1", settings()).expect("settings");
     let t0 = Instant::now() + AHEAD;
     a.lead_at(t0);
@@ -614,7 +592,6 @@ fn an_elector_alone_told_a_term_takes_above_it_at_its_next_step() {
 
 #[test]
 fn a_word_inside_the_takes_wait_hands_the_wait_on_as_a_stop_does() {
-    // Stepping down before opening passes on the remaining wait just as stopping does.
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -625,12 +602,10 @@ fn a_word_inside_the_takes_wait_hands_the_wait_on_as_a_stop_does() {
     assert!(released.is_released());
     assert_eq!(released.duration_ms, 1_000);
     assert!(!a.waits_to_lead());
-    // The local hold applies even when the replica sees its own release.
     assert_eq!(
         a.tick(t0 + S + Duration::from_millis(1)).expect("a step"),
         TickOutcome::Waiting { term: 1 }
     );
-    // `Waiting` reflects the higher term even if `step_down` reports no new release.
     assert!(!a
         .step_down(Some(5), t0 + S + Duration::from_millis(2))
         .expect("a word"));
@@ -646,8 +621,6 @@ fn a_word_inside_the_takes_wait_hands_the_wait_on_as_a_stop_does() {
 
 #[test]
 fn a_higher_term_said_after_the_release_goes_into_the_released_record() {
-    // Each successful raise must update the observed release for the next conditional write.
-    // The next take must clear all three gateways' term floors.
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -687,7 +660,6 @@ fn a_higher_term_said_after_the_release_goes_into_the_released_record() {
 
 #[test]
 fn a_term_said_over_a_release_that_moved_is_counted_and_writes_nothing() {
-    // Once another holder takes the lease, the gateway can report the higher term directly to it.
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -711,9 +683,8 @@ fn a_term_said_over_a_release_that_moved_is_counted_and_writes_nothing() {
 
 #[test]
 fn a_term_said_over_a_record_gone_for_the_run_writes_nothing() {
-    // A restored release below the last held term counts as record loss for this candidate.
-    // Raising its term during the wait could make it look voluntary and allow a second
-    // leader while the holder's fence may still be open.
+    // Raising the term during the wait could make a restored release below the last held term look
+    // voluntary and allow a second leader while the holder's fence may still be open.
     let lease = MemoryLease::new();
     let mut w = candidate(&lease, "w@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -765,7 +736,6 @@ fn a_term_at_or_under_a_holders_own_and_a_word_to_a_candidate_move_no_lease() {
         TickOutcome::Renewed { term: 1 }
     );
     assert_eq!(a.fence().leader_term(t0 + S), Some(1));
-    // A candidate counts the reported term without acquiring a step-down hold.
     assert!(!b.step_down(Some(7), t0 + S).expect("no write"));
     assert!(!b.step_down(None, t0 + S).expect("no write"));
     assert!(a.release().expect("the holder's stop"));
@@ -834,7 +804,6 @@ fn a_take_over_the_largest_term_a_record_can_say_is_the_term_error() {
 
 #[test]
 fn a_step_handed_an_earlier_instant_leaves_the_latest_one_standing() {
-    // An out-of-order step cannot rewind the clock used to check the wait.
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -939,7 +908,6 @@ fn a_term_said_that_leaves_none_to_take_is_refused_before_it_is_counted() {
         a.tick(t0 + S).expect("renew"),
         TickOutcome::Renewed { term: 1 }
     );
-    // The highest term a word may say leaves the last one to take.
     assert!(a
         .step_down(Some(TERM_CEILING - 2), t0 + S)
         .expect("the word"));

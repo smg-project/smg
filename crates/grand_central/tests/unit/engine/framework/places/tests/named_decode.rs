@@ -1,6 +1,3 @@
-//! `Constraints::target_worker` counts only decode places compatible with the chosen prefill,
-//! in decode list order. A miss sheds the pair without trying another prefill.
-
 use super::*;
 use crate::{
     document::spec::OverloadSpec,
@@ -21,7 +18,6 @@ fn pair_engine(shed: bool) -> Engine {
     spec.validate().expect("the presets build")
 }
 
-/// Without a pairing table, classes pair by number.
 fn classed(position: u32, class: u32) -> Candidate {
     Candidate {
         pair_class: class,
@@ -59,7 +55,6 @@ fn decide_pair(
     )
 }
 
-/// Returns the prefill and decode positions in that order.
 fn pair_of(decision: &Decision) -> (u32, u32) {
     let pick = decision.pick().expect("a pick");
     assert_eq!(pick.targets.len(), 1, "a named decode is the one target");
@@ -117,7 +112,6 @@ fn a_number_is_counted_behind_one_prefill_and_no_other() {
     assert!(placed > 0 && missed > 0, "{placed} placed, {missed} shed");
 }
 
-/// Soft filters yield if they would empty the pool. The all-vetoed rule sees only the named row.
 #[test]
 fn the_decode_a_number_reaches_is_the_sides_one_row_in_every_pass() {
     let prefills = [classed(0, 1)];
@@ -179,7 +173,6 @@ fn the_decode_a_number_reaches_is_the_sides_one_row_in_every_pass() {
     assert_eq!(shed_of(&called), (ShedReason::NoEndpoints, TARGET_WORKER));
 }
 
-/// Both pair and later decode calls need decode places for a target number, even with a key.
 #[test]
 fn a_number_beside_no_places_is_declined_at_the_pair_entries() {
     let engine = pair_engine(false);
@@ -238,7 +231,6 @@ fn a_single_requests_decision_reads_no_number() {
     let places = [1, 4, 6];
     for name in PRESETS {
         let decide = |cx: &Constraints<'_>| {
-            // An engine a decision: a rotation is turned by each.
             let engine = stock(name, false);
             let decision = engine.decide(&facts(7), &of(&rows), &rows, cx, &mut Scratch::new());
             named(&decision)

@@ -147,7 +147,6 @@ async fn a_decode_side_restamps_over_a_watch_and_under_one() {
     }
 }
 
-/// Reuse the first park's `closed()` registration across polls and parks with the same waker.
 #[tokio::test]
 #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
 async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_parks() {
@@ -163,7 +162,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
     )
     .await;
     let (client, rx) = sse_channel();
-    // Count polls of the same wait `until_client_gone` uses.
+    // Counts polls of the wait `ClientGone::of` builds; keep the two the same.
     let polls = Arc::new(AtomicUsize::new(0));
     let client_gone = {
         let polls = Arc::clone(&polls);
@@ -246,7 +245,6 @@ async fn a_client_that_left_before_the_first_poll_reads_nothing() {
     assert!(stream.next().await.is_none());
 }
 
-/// Without a report layer, classic streams must skip the token callback through every wrapper.
 #[test]
 fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
     use super::{AheadStream, FanoutStream};
@@ -309,7 +307,6 @@ fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
     }
 }
 
-/// Tracking must still expose the worker and replay the first item to the reader.
 #[tokio::test]
 async fn the_layer_goes_under_the_tracked_layer() {
     use super::{FanoutStream, FirstItem};
@@ -330,8 +327,6 @@ async fn the_layer_goes_under_the_tracked_layer() {
     );
 }
 
-/// Whether decode arrives stamped or the reader stamps it later, reporting stays below both
-/// the stamp and tracking. Without a prompt, even a stamped hit goes unreported.
 #[tokio::test]
 async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     use super::FanoutStream;
@@ -369,8 +364,6 @@ async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     );
 }
 
-/// A bounded wait for decode after prefill may leave the first item in `Tracked`.
-/// Report its failure or clean end once at installation and leave it for the reader.
 #[tokio::test]
 async fn the_layer_meets_a_first_item_the_tracked_layer_read_ahead_of_it() {
     use super::FirstItem;

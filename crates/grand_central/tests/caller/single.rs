@@ -1,6 +1,3 @@
-//! Single requests use one worker list. As in the classic router, concurrent callers
-//! share the round-robin rotation. Retries must preserve the order of first attempts.
-
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
@@ -66,7 +63,6 @@ fn plain_requests_take_each_worker_in_turn() {
     assert_eq!(times.into_values().collect::<Vec<_>>(), [3, 3, 3]);
 }
 
-/// Sequential dispatch applies only to a pair's decode.
 #[test]
 fn a_single_request_of_a_program_in_turn_is_sent_once() {
     let fleet = workers(3);
@@ -110,7 +106,6 @@ fn callers_that_ask_at_once_take_each_idle_worker_once() {
     );
 }
 
-/// Round-robin retries prefer eligible, untried workers on the same wire (see `caller/demand.rs`).
 #[test]
 fn a_retry_names_the_worker_it_tried_and_goes_to_another() {
     let fleet = workers(2);
@@ -201,8 +196,6 @@ fn a_worker_that_cannot_be_sent_to_takes_no_request() {
     );
 }
 
-/// Manual assignment applies to new keys. A known key stays pinned despite a lighter worker,
-/// and the placement must carry the key so the worker counts the send under it.
 #[test]
 fn the_requests_of_one_key_stay_on_its_worker() {
     const KEY: &str = "session-7";
@@ -257,8 +250,7 @@ fn the_requests_of_one_key_stay_on_its_worker() {
 
 pub(crate) type Heard = Arc<Mutex<Vec<String>>>;
 
-/// Equal scores let this stage record events in order without favoring a worker.
-/// A retry has its own lease events. Dispatch must precede the send it describes.
+/// Dispatch must precede the send it describes.
 #[derive(Debug)]
 pub(crate) struct Hears(pub(crate) Heard);
 
@@ -375,8 +367,6 @@ pub(crate) fn taken(heard: &Heard) -> Vec<String> {
     std::mem::take(&mut *heard.lock().expect("no case panicked"))
 }
 
-/// Dropping an unfinished placement releases it before dispatch and cancels it afterward.
-/// A request can finish on another thread. An unanswered send reports the client-facing status.
 #[tokio::test(start_paused = true)]
 async fn the_engine_hears_each_requests_end() {
     let (program, heard, fails, task) = hearing().await;
@@ -430,8 +420,6 @@ async fn the_engine_hears_each_requests_end() {
     task.abort();
 }
 
-/// The registry accepts a bare address, but the removal event uses the worker's full URL.
-/// A leave that finds no worker emits no event.
 #[tokio::test(start_paused = true)]
 async fn a_worker_that_leaves_is_forgotten_under_the_address_it_states() {
     let (program, heard, _fails, task) = hearing().await;
@@ -446,7 +434,6 @@ async fn a_worker_that_leaves_is_forgotten_under_the_address_it_states() {
     task.abort();
 }
 
-/// Joins reach stages through the engine task, never synchronously or after the task ends.
 #[tokio::test(start_paused = true)]
 async fn a_worker_that_joins_later_is_told_by_the_engines_task() {
     let (program, heard, _fails, task) = hearing().await;
@@ -471,8 +458,6 @@ fn reports(workers: usize, short: usize) -> HashMap<String, WorkerLoadResponse> 
         .collect()
 }
 
-/// Under `least_load`, each decision uses the latest snapshot, as in `LeastLoadPolicy::decide`.
-/// The program supplies the monitor channel at startup and no snapshot per request.
 #[tokio::test(start_paused = true)]
 async fn a_request_goes_by_the_newest_load_report() {
     let least_load = PolicySettings::LeastLoad {
@@ -488,7 +473,6 @@ async fn a_request_goes_by_the_newest_load_report() {
         reason = "the case holds the task's handle and ends the task"
     )]
     let task = tokio::spawn(task);
-    // The task's first step takes the channel and keeps its snapshot.
     sleep(Duration::from_millis(1)).await;
     for turn in 0..8 {
         assert_eq!(program.serve(&PLAIN).sent, [url(2)], "turn {turn}");
@@ -502,8 +486,6 @@ async fn a_request_goes_by_the_newest_load_report() {
     task.abort();
 }
 
-/// A placement borrows the current generation's list and matching cell. Work already
-/// under way on a departing worker can still finish.
 #[test]
 fn a_request_is_placed_over_the_generation_that_stands() {
     let fleet = workers(3);

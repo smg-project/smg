@@ -1,15 +1,8 @@
-//! What the loop's reports tell the store of the list a take leads: that
-//! it is unproven where the replica's first take finds no row and proven
-//! where it finds one, that a later take turns nothing, and that its bound
-//! counts once, from the step that first finds the lead open.
-
 use super::*;
 use crate::store::WorkerFacts;
 
-/// One step of the store's clock.
 const MICRO: Duration = Duration::from_micros(1);
 
-/// A candidate alone over its lease, and its take of term 1.
 fn taken() -> (Elector, TickOutcome) {
     let mut taker =
         Elector::alone("a@127.0.0.1:1", unhurried()).expect("the settings are in order");
@@ -18,7 +11,6 @@ fn taken() -> (Elector, TickOutcome) {
     (taker, tick)
 }
 
-/// The report of `taker`'s `tick` over `store`, as the loop makes it.
 fn reported(taker: &Elector, tick: &TickOutcome, store: &MemoryStore) {
     if let TickOutcome::Acquired { term } = tick {
         super::super::taken(store, *term, taker.took_over() != Some(false));
@@ -35,8 +27,6 @@ fn reported(taker: &Elector, tick: &TickOutcome, store: &MemoryStore) {
 
 #[test]
 fn a_first_take_bears_the_list_by_the_rows_it_finds_and_a_later_take_turns_nothing() {
-    // A fresh run: its store holds no row. A candidate alone leads at its
-    // take, so the take's own step dates the bound.
     let (taker, tick) = taken();
     let fresh = MemoryStore::new();
     reported(&taker, &tick, &fresh);
@@ -47,8 +37,6 @@ fn a_first_take_bears_the_list_by_the_rows_it_finds_and_a_later_take_turns_nothi
         !fresh.list_unproven(now + bound),
         "the take's step dated no bound"
     );
-    // The replica's next take, over no row still: a lead given up and
-    // taken again proved nothing, and its opening dates nothing anew.
     reported(&taker, &tick, &fresh);
     assert!(fresh.list_unproven(now));
     assert!(
@@ -56,7 +44,6 @@ fn a_first_take_bears_the_list_by_the_rows_it_finds_and_a_later_take_turns_nothi
         "a later opening moved the bound"
     );
 
-    // A standby's store holds its leader's row at its first take.
     let (taker, tick) = taken();
     let standby = MemoryStore::new();
     standby.upsert(WorkerFacts {
@@ -74,8 +61,6 @@ fn a_first_take_bears_the_list_by_the_rows_it_finds_and_a_later_take_turns_nothi
 
 #[test]
 fn a_list_is_unproven_for_its_whole_bound_from_where_the_lead_opens() {
-    // A take of a lease that holds no record waits to lead: its lead opens
-    // one renew deadline after the take's write.
     let settings = brisk();
     let mut taker = Elector::new(Box::new(MemoryLease::new()), "a@127.0.0.1:1", settings)
         .expect("the settings are in order");
@@ -99,9 +84,6 @@ fn a_list_is_unproven_for_its_whole_bound_from_where_the_lead_opens() {
         &mut leading,
     );
     assert!(taker.waits_to_lead() && !leading);
-    // The loop's steps, a renew period apart, to the first that finds the
-    // fence open: the lead opens there, between the two instants kept.
-    // Until then the word bears no bound: no clock reads it passed.
     let (before, after) = loop {
         assert!(
             store.list_unproven(took + 2 * bound),
@@ -131,8 +113,6 @@ fn a_list_is_unproven_for_its_whole_bound_from_where_the_lead_opens() {
         waited >= settings.renew_deadline,
         "the lead opened {waited:?} behind its take"
     );
-    // No probe runs and no row is written before the lead opens. The list
-    // stays unproven for its whole bound from there, and no longer.
     assert!(
         store.list_unproven(before + bound - MICRO),
         "the lead opened {waited:?} behind its take, and the list reads proven inside {bound:?} \
@@ -146,11 +126,8 @@ fn a_list_is_unproven_for_its_whole_bound_from_where_the_lead_opens() {
 
 #[test]
 fn a_take_that_opens_no_lead_keeps_the_list_unproven_with_no_bound() {
-    // A holder's release is taken at once and waits for nobody. Each step
-    // here began half a second before its report, as over a store that
-    // answers slowly: past the renew deadline and inside the duration. The
-    // fence reads closed at every report, so the replica holds the lease
-    // and leads nobody.
+    // Each step began half a second before its report, past the renew deadline and inside the
+    // duration, so the fence reads closed at every report.
     let settings = brisk();
     let slow = Duration::from_millis(500);
     assert!(settings.renew_deadline < slow && slow < settings.duration);
@@ -197,15 +174,11 @@ fn a_take_that_opens_no_lead_keeps_the_list_unproven_with_no_bound() {
             !leading && taker.fence().leader_term(now).is_none(),
             "step {step} leads"
         );
-        // Nothing can prove the list while nobody leads: the word bears no
-        // bound, and no clock reads it passed.
         assert!(
             store.list_unproven(now + 100 * bound),
             "step {step} left the word a bound"
         );
     }
-    // A renewal that lands under its deadline opens the lead. Its step
-    // dates the word: the bound counts from there.
     let before = Instant::now();
     let tick = taker.tick(before).expect("a renewal");
     assert_eq!(tick, TickOutcome::Renewed { term: 2 });
@@ -342,7 +315,6 @@ fn a_rejected_unsynced_takeover_keeps_the_list_unproven_on_retry() {
         assert_eq!(standby.took_over(), Some(false));
         assert_eq!(store.followed(), Some(5));
 
-        // Step down above the followed term, as run_loop does on a rejected take (releases too).
         let left_at = saw + 3 * settings.renew_period;
         assert!(standby
             .step_down(Some(5), left_at)
@@ -366,7 +338,6 @@ fn a_rejected_unsynced_takeover_keeps_the_list_unproven_on_retry() {
         );
     }
 
-    // Re-establishing sync with another leader after a rejected unsynced take proves the list.
     let lease = MemoryLease::new();
     let mut leader =
         Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", settings).expect("settings");
@@ -423,7 +394,6 @@ fn a_rejected_unsynced_takeover_keeps_the_list_unproven_on_retry() {
     let left_at = saw + 3 * settings.renew_period;
     assert!(standby.step_down(Some(5), left_at).expect("step down"));
 
-    // Another replica takes term 6 and releases; standby syncs with it and takes term 7 synced.
     let mut next_leader =
         Elector::new(Box::new(lease.clone()), "c@127.0.0.1:3", settings).expect("settings");
     let c_took = left_at + settings.duration + settings.renew_period;
@@ -579,7 +549,6 @@ fn an_uncertain_unsynced_takeover_released_below_floor_keeps_the_list_unproven_o
         TickOutcome::Acquired { .. }
     ));
 
-    // Unsynced take lands on the backend but returns Err.
     let attempt_at = saw + 2 * settings.renew_period;
     assert!(standby
         .tick_taking(attempt_at, |term, synced| {
@@ -587,7 +556,6 @@ fn an_uncertain_unsynced_takeover_released_below_floor_keeps_the_list_unproven_o
         })
         .is_err());
 
-    // A floor report arrives before the next tick; next tick releases the landed below-floor take.
     let floor_at = attempt_at + settings.renew_period;
     assert!(!standby.step_down(Some(5), floor_at).expect("floor report"));
     assert_eq!(
@@ -599,7 +567,6 @@ fn an_uncertain_unsynced_takeover_released_below_floor_keeps_the_list_unproven_o
         TickOutcome::Waiting { term: 5 }
     );
 
-    // Retake above the floor over this replica's own release must keep the list unproven.
     let retake_at = floor_at + settings.duration + 3 * settings.renew_period;
     assert_eq!(
         standby

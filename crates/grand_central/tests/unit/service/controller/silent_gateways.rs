@@ -1,7 +1,3 @@
-//! A gateway's session over the controller's own gateway listener, relayed through a socket
-//! that can go silent: it then moves no byte either way and closes nothing, as a host that lost
-//! power or a network that dropped it.
-
 use std::{
     future::{pending, Future},
     net::SocketAddr,
@@ -21,11 +17,9 @@ use crate::service::{
 
 const GATEWAY: &str = "gateway-a";
 
-/// How often the test reads the gateway table.
 const READ_EVERY: Duration = Duration::from_millis(20);
 
-/// Relays each connection to `target` until `silence` turns true. From then it moves no byte,
-/// takes no new connection and closes nothing until the returned set is dropped.
+/// After `silence` turns true it moves no byte and closes nothing until its set is dropped.
 async fn relay(target: SocketAddr, silence: watch::Receiver<bool>) -> (SocketAddr, JoinSet<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let addr = listener.local_addr().expect("its address");
@@ -58,15 +52,12 @@ async fn relay(target: SocketAddr, silence: watch::Receiver<bool>) -> (SocketAdd
     (addr, relay)
 }
 
-/// The gateway's one row in the table at `now`.
 fn row(shared: &Shared) -> Seen {
     let mut seen = shared.gateways.seen(Instant::now());
     assert_eq!(seen.len(), 1, "one gateway");
     seen.remove(0)
 }
 
-/// Serves a controller, links [`GATEWAY`] to its gateway listener through a relay that goes
-/// silent at the send of `true`, and runs `case` on the table with the link open.
 async fn linked<Case>(case: impl FnOnce(Arc<Shared>, watch::Sender<bool>) -> Case)
 where
     Case: Future<Output = ()>,
@@ -120,7 +111,6 @@ async fn the_session_of_a_gateway_gone_silent_ends_within_the_keepalive() {
     .await;
 }
 
-/// A quiet gateway that answers the listener's pings keeps its session past two of them.
 #[tokio::test]
 async fn a_quiet_gateway_that_answers_the_pings_keeps_its_session() {
     linked(|shared, _silence| async move {

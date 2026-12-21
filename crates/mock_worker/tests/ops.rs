@@ -1,5 +1,3 @@
-//! Per-worker concurrency and health through the mock's admin API.
-
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context as _;
@@ -51,7 +49,6 @@ async fn assert_health(http: &Client, base: &str, status: u16, body: &str) -> an
 }
 
 async fn open_stream(http: &Client, base: &str) -> reqwest::Result<Response> {
-    // Messages sends its opening events before the engine produces a token.
     http.post(format!("{base}/v1/messages"))
         .json(&json!({"stream": true, "max_tokens": 1}))
         .timeout(Duration::from_secs(10))
@@ -79,7 +76,6 @@ fn assert_concurrency(report: &Value, current: u64, peak: u64) {
     assert_eq!(report["peak_in_flight"], peak, "{report}");
 }
 
-/// A worker's `calls` with `counted` as named and every other method at zero.
 fn calls(counted: &[(&str, u64)]) -> Value {
     let methods = [
         "get_loads",

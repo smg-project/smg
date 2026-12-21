@@ -11,28 +11,20 @@ use crate::mesh::discovery::MeshDiscoveryConfig;
 /// Slow safety read in case a membership notice is missed.
 const MESH_SAFETY_READ_PERIOD: Duration = Duration::from_secs(30);
 
-/// Who states this gateway's count of gateways to its engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CountSource {
-    /// The controller at the gateway's address, for the specs it pushes.
     Controller,
-    /// The watch of router pods: the Ready pods under its selector.
     Pods,
-    /// The mesh: its live members, one per address.
     Mesh,
-    /// No one: the gateway is one host alone.
     Alone,
 }
 
 impl CountSource {
-    /// Whether the gateway itself counts: by its watch or by its mesh.
     pub(crate) fn is_own(self) -> bool {
         matches!(self, Self::Pods | Self::Mesh)
     }
 }
 
-/// The one source of the count, from whether a controller's address is set,
-/// the watch of router pods the gateway would run, and whether a mesh runs.
 pub(crate) fn count_source(
     controller: bool,
     watch: Option<&MeshDiscoveryConfig>,
@@ -49,7 +41,6 @@ pub(crate) fn count_source(
     }
 }
 
-/// Tells the engine each new count of one source, `by`; none before its first.
 pub(crate) struct GatewayCount {
     by: &'static str,
     tell: Box<dyn Fn(NonZeroU32) + Send>,

@@ -1,6 +1,3 @@
-//! Any standby with a binding nomination can skip the matching release's stated wait.
-//! Other releases still require the usual wait. See `Elector::named_under`.
-
 use super::{
     uncertain_writes::{Failing, Interposed},
     *,
@@ -14,14 +11,12 @@ fn stored(lease: &MemoryLease) -> (String, u64, u64) {
     (record.holder, record.term, record.duration_ms)
 }
 
-/// The leader of term 1 at `t0`: its take's wait is over, so it owes none.
 fn leads(lease: &MemoryLease, t0: Instant) -> Elector {
     let mut a = candidate(lease, "a@host:1");
     a.lead_at(t0);
     a
 }
 
-/// This standby first counts term 1 when it sees the leader holding the lease.
 fn follows(lease: &MemoryLease, identity: &str, t0: Instant) -> Elector {
     let mut standby = candidate(lease, identity);
     let look = standby.tick(t0).expect("follow");
@@ -30,7 +25,6 @@ fn follows(lease: &MemoryLease, identity: &str, t0: Instant) -> Elector {
     standby
 }
 
-/// Request the handover wait before attempting the release, as the election thread does.
 fn names_and_leaves(a: &mut Elector, word: Instant) {
     assert!(a.names_a_successor(), "its take owes nothing");
     assert!(a.step_down(None, word).expect("the release"));
@@ -46,7 +40,6 @@ fn a_named_leave_states_half_a_renew_period_and_the_named_standby_waits_none_of_
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
     assert_eq!(stored(&lease), (String::new(), 1, STATED));
-    // The leader's fence reads closed where its standby's take is written.
     assert_eq!(a.fence().leader_term(word), None);
     assert_eq!(c.tick(word).expect("look"), TickOutcome::Gone { term: 1 });
     named_held(&mut b, 1);
@@ -65,8 +58,6 @@ fn a_named_leave_states_half_a_renew_period_and_the_named_standby_waits_none_of_
 
 #[test]
 fn a_word_handed_behind_the_releases_first_sight_takes_it_at_the_next_step() {
-    // The leader sends the name at stream end after the release attempt. A standby can read
-    // the release first and still bind the later word to the last take it saw held.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut a = leads(&lease, t0);
@@ -84,8 +75,6 @@ fn a_word_handed_behind_the_releases_first_sight_takes_it_at_the_next_step() {
 
 #[test]
 fn a_standby_that_read_anothers_name_takes_the_release_at_its_step_with_no_wait() {
-    // Each stream for the term gets the same name. With the nominee gone, another recipient
-    // first sees the release one renew period after the word.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut a = leads(&lease, t0);
@@ -108,7 +97,6 @@ fn a_standby_that_read_anothers_name_takes_the_release_at_its_step_with_no_wait(
 
 #[test]
 fn two_standbys_that_read_the_name_step_on_one_release_and_one_take_lands() {
-    // Both can skip the wait, but each write is conditional on the record read.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut a = leads(&lease, t0);
@@ -126,7 +114,6 @@ fn two_standbys_that_read_the_name_step_on_one_release_and_one_take_lands() {
     let word = t0 + S / 2;
     names_and_leaves(&mut a, word);
     named_held(&mut c, 1);
-    // Interpose the rival's take between the release read and the conditional write.
     *rival.lock() = Some(LeaseRecord {
         holder: "b@host:2".to_owned(),
         term: 2,
@@ -147,8 +134,6 @@ fn two_standbys_that_read_the_name_step_on_one_release_and_one_take_lands() {
 
 #[test]
 fn a_take_that_still_waits_to_lead_names_no_successor_and_states_no_wait() {
-    // An unseen holder may still lead until this take opens. Releasing early passes on
-    // only the remaining wait, with no extra wait for a successor.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut x = taken_again(&lease, t0);
@@ -164,8 +149,6 @@ fn a_take_that_still_waits_to_lead_names_no_successor_and_states_no_wait() {
 
 #[test]
 fn a_candidate_that_read_no_name_waits_the_stated_wait_and_takes_behind_it() {
-    // Even the nominee waits from first sight of the release if it missed the name, e.g. on a
-    // broken stream or an older build.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut a = leads(&lease, t0);
@@ -204,7 +187,6 @@ fn the_stated_wait_ends_at_the_next_take_and_an_elector_alone_states_none() {
     assert!(a.step_down(None, word + 4 * S).expect("the release"));
     assert_eq!(stored(&lease), (String::new(), 2, 0));
 
-    // A lone elector has no standby to name and would have to wait out its own stated wait.
     let mut alone = Elector::alone("a@host:1", settings()).expect("settings");
     alone.lead_at(t0);
     assert!(alone.names_a_successor(), "its leave names, with no wait");
@@ -213,7 +195,6 @@ fn the_stated_wait_ends_at_the_next_take_and_an_elector_alone_states_none() {
     assert_eq!(said, Some(0));
 }
 
-/// The counter sets how many upcoming writes fail.
 fn leads_over_failing(lease: &MemoryLease, t0: Instant) -> (Elector, Arc<AtomicU32>) {
     let fails = Arc::new(AtomicU32::new(0));
     let backend = Failing {
@@ -236,7 +217,6 @@ fn a_named_leaves_release_that_failed_is_written_again_with_the_stated_wait() {
     a.step_down(None, word).expect_err("the backend is away");
     assert_eq!(stored(&lease).0, "a@host:1", "the record stands held");
     assert_eq!(a.fence().leader_term(word), None, "closed at the word");
-    // The next step is the release again, never a renewal.
     assert_eq!(
         a.tick(word + S).expect("the release again"),
         TickOutcome::Waiting { term: 1 }
@@ -246,8 +226,6 @@ fn a_named_leaves_release_that_failed_is_written_again_with_the_stated_wait() {
 
 #[test]
 fn a_leader_told_a_higher_term_while_it_leaves_releases_under_it_and_its_standby_waits() {
-    // The standby gets the name despite the failed release. Its term 1 nomination cannot
-    // waive the wait on the retry under term 7.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let (mut a, fails) = leads_over_failing(&lease, t0);
@@ -278,8 +256,7 @@ fn a_leader_told_a_higher_term_while_it_leaves_releases_under_it_and_its_standby
     );
 }
 
-/// A fresh candidate takes an absent record as term 1. Sleep to separate the wall-clock
-/// acquisition stamps by at least a microsecond.
+/// Sleep to separate the wall-clock acquisition stamps by at least a microsecond.
 fn taken_again(lease: &MemoryLease, at: Instant) -> Elector {
     thread::sleep(Duration::from_millis(1));
     let mut x = candidate(lease, "x@host:9");
@@ -290,7 +267,6 @@ fn taken_again(lease: &MemoryLease, at: Instant) -> Elector {
 
 #[test]
 fn another_runs_release_under_the_same_term_number_is_waited_out_by_the_named_standby() {
-    // Losing the record lets another run reuse term 1. The nomination covers the original take.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut a = leads(&lease, t0);
@@ -300,7 +276,6 @@ fn another_runs_release_under_the_same_term_number_is_waited_out_by_the_named_st
     named_held(&mut s, 1);
     lease.lose();
     let mut x = taken_again(&lease, word);
-    // Stopping at acquisition leaves the full renew deadline unpaid.
     assert!(x.release().expect("the stop"));
     assert_eq!(stored(&lease), (String::new(), 1, 2_000));
     for wait in [Duration::ZERO, S, 2 * S - Duration::from_micros(1)] {
@@ -344,8 +319,6 @@ fn a_term_seen_held_under_two_takes_binds_no_name() {
 
 #[test]
 fn a_term_counted_from_a_release_ahead_of_the_takes_first_sight_binds_no_name() {
-    // Seeing the release already counted term 1, even though the standby later sees only
-    // one take held under that term.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let released = LeaseRecord {
@@ -389,8 +362,6 @@ fn a_word_under_a_term_the_standby_did_not_see_held_last_binds_nothing() {
 
 #[test]
 fn the_named_standby_waits_for_a_record_gone_as_every_candidate() {
-    // A release below the last held term counts as a lost record. Wait the last held duration,
-    // then one renew deadline after acquisition before leading.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut a = leads(&lease, t0);
@@ -422,8 +393,6 @@ fn the_named_standby_waits_for_a_record_gone_as_every_candidate() {
 
 #[test]
 fn the_named_standby_inside_its_own_hold_waits_its_hold() {
-    // The nomination survives the standby's one-lease hold here. Without the name, a first
-    // look at `word` would leave a quarter second to wait when the hold ends.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut s = candidate(&lease, "b@host:2");
@@ -453,7 +422,6 @@ fn the_named_standby_inside_its_own_hold_waits_its_hold() {
     );
 }
 
-/// The standby last saw the take held at `t0`, half a second before the named leave.
 fn named_at(lease: &MemoryLease, t0: Instant) -> Elector {
     let mut a = leads(lease, t0);
     let mut s = follows(lease, "b@host:2", t0);
@@ -465,7 +433,6 @@ fn named_at(lease: &MemoryLease, t0: Instant) -> Elector {
 
 #[test]
 fn the_named_takes_release_first_seen_past_the_lapse_is_waited_out() {
-    // The nomination still applies exactly one renew deadline after last seeing the take held.
     let t0 = Instant::now() + AHEAD;
     let lapse = t0 + 2 * S;
     let mut s = named_at(&MemoryLease::new(), t0);
@@ -473,7 +440,6 @@ fn the_named_takes_release_first_seen_past_the_lapse_is_waited_out() {
         s.tick(lapse).expect("take"),
         TickOutcome::Acquired { term: 2 }
     );
-    // If first seen after that deadline, the release requires its full wait from that sight.
     let mut s = named_at(&MemoryLease::new(), t0);
     let late = lapse + Duration::from_micros(1);
     for wait in [Duration::ZERO, S / 2 - Duration::from_micros(1)] {
@@ -512,8 +478,6 @@ fn a_word_ends_where_the_named_standby_sees_another_take_held() {
 
 #[test]
 fn the_bound_takes_release_put_back_behind_another_take_held_is_waited_out() {
-    // Seeing another take ends the nomination even if the original release reappears within
-    // one renew deadline of last seeing the original take held.
     let lease = MemoryLease::new();
     let t0 = Instant::now() + AHEAD;
     let mut s = named_at(&lease, t0);
@@ -613,7 +577,6 @@ fn a_nomination_cannot_waive_an_unseen_holders_wait_at_the_same_stamp() {
     );
 }
 
-/// A different holder after record loss means a different take even if term and stamp match.
 #[test]
 fn a_nominee_that_reads_another_holder_under_the_same_term_and_stamp_waits_its_release() {
     let lease = MemoryLease::new();

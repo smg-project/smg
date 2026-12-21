@@ -25,8 +25,6 @@ const C: &str = "http://c:8000";
 /// The instant every request of a case is decided at, in microseconds.
 const NOW: u64 = 10_000_000;
 
-/// A store, the holder of its worker objects with the tables and the
-/// trees it was handed, and the indexes lent of the three.
 struct Bed {
     store: MemoryStore,
     objects: Arc<Objects<Members>>,
@@ -54,7 +52,6 @@ impl Bed {
         }
     }
 
-    /// A row at `key` that serves `model` and asks for cache events, stated to the holder.
     fn row(&self, key: &str, model: &str) -> WorkerId {
         let facts = WorkerFacts {
             key: key.to_owned(),
@@ -72,26 +69,21 @@ impl Bed {
         written.expect("the store takes the write").id()
     }
 
-    /// The row `id` leaves, and the holder is told.
     fn leaves(&self, id: WorkerId) {
         let row = self.objects.read_row(id).expect("the row stands");
         let removed = self.objects.remove(&self.store, id, row.revision);
         assert!(removed.is_some());
     }
 
-    /// One batch that stores a chain of `contents` for the row `id`.
     fn stores(&self, id: WorkerId, contents: &[u64]) {
         let outcome = stored_chain(&self.tables, id, 1, contents);
         assert_eq!(outcome, BatchOutcome::Applied);
     }
 
-    /// The model's index as one table of the engine's is lent it.
     fn index(&self) -> Arc<dyn CacheIndex> {
         self.indexes.index(MODEL).expect("the model's index")
     }
 
-    /// The engine's list of the workers at `A`, `B` and `C`, in that order, under the
-    /// cache-aware preset, with the tables' indexes lent as a controller lends them.
     fn list(&self) -> List {
         let affinity = Affinity::default();
         let (tables, trees) = (Arc::clone(&self.tables), Arc::clone(&self.trees));
@@ -109,7 +101,6 @@ impl Bed {
     }
 }
 
-/// One list of the engine's and what the engine keeps of it.
 struct List {
     affinity: Affinity,
     pool: PoolAffinity,
@@ -119,9 +110,6 @@ struct List {
 }
 
 impl List {
-    /// The holders the engine names a request of `hashes`: each one's place in the list and
-    /// its blocks in the index. Every request is decided at one instant, so the table one
-    /// request read stands for the next by its age.
     fn holders(&self, hashes: &[u64]) -> Vec<(u32, u32)> {
         let mut facts = RequestFacts {
             model: MODEL,
@@ -160,8 +148,6 @@ impl List {
     }
 }
 
-/// The deepest holders of a request of `hashes` among the numbers
-/// `within` names, `cap` at most, as `index` answers a table's lookup.
 fn deepest(index: &dyn CacheIndex, hashes: &[u64], within: u64, cap: usize) -> Vec<(u32, u32)> {
     let mut kept = Vec::new();
     index.deepest_into(hashes, 1, &[within], cap, &mut |_| 0, &mut kept);
@@ -169,9 +155,6 @@ fn deepest(index: &dyn CacheIndex, hashes: &[u64], within: u64, cap: usize) -> V
     kept
 }
 
-/// A worker's stored chain is named under its number, as deep as it holds the request, within
-/// the numbers and cap a table asks; a gateway's index answers by the same lookup
-/// (`kv_index/index_backend.rs`).
 #[test]
 fn a_stored_chain_is_named_under_its_workers_number_within_the_cap() {
     let bed = Bed::new();
@@ -189,16 +172,10 @@ fn a_stored_chain_is_named_under_its_workers_number_within_the_cap() {
     let mut whole = vec![(first, 3), (second, 2)];
     whole.sort_unstable();
     assert_eq!(deepest(&*index, &request, both, 8), whole);
-    // The numbers a table names bound the lookup, and so does its cap.
     assert_eq!(deepest(&*index, &request, 1 << second, 8), [(second, 2)]);
     assert_eq!(deepest(&*index, &request, both, 1), [(first, 3)]);
 }
 
-/// An index that holds no block says so itself, so the engine reads it as none, as with a
-/// gateway's own (`KvEventMonitor::index`); the same lending says its first block once stored.
-/// In an index that holds a block, a row whose lane heard no batch has its number and no
-/// block: the holder's statement makes its place, as a gateway's stream task does
-/// (`event_monitor/index_sink.rs`).
 #[test]
 fn a_row_with_a_place_and_no_batch_has_its_number_and_no_block() {
     let bed = Bed::new();
@@ -215,24 +192,17 @@ fn a_row_with_a_place_and_no_batch_has_its_number_and_no_block() {
     assert_eq!(index.worker_blocks(quiet), 0);
     assert_eq!(bed.tables.cursor(b, 0), None, "no batch ran through it");
     assert_eq!(deepest(&*index, &[1], 1 << quiet, 8), []);
-    // The one holder leaves: the model keeps its index, by the quiet
-    // row's lane, and both lendings say it holds no block.
     bed.leaves(a);
     assert!(!index.holds_a_block(), "its last block left");
     assert!(!empty.holds_a_block());
 }
 
-/// A number freed by a leaving row may go to the next row while an engine's table stands. The
-/// lending's count of numbers handed out again moves at the take and at no removal, so the
-/// engine's next lookup reads the table anew and names the worker that took it, never the one
-/// that left (as `a_number_that_changed_hands_names_its_new_worker` does for a chain index).
 #[test]
 fn a_number_taken_again_names_the_worker_that_took_it() {
     let bed = Bed::new();
     let (a, b) = (bed.row(A, MODEL), bed.row(B, MODEL));
     bed.stores(a, &[1, 2]);
     bed.stores(b, &[9]);
-    // The engine reads its table: nobody holds the request.
     let list = bed.list();
     assert_eq!(list.holders(&[5, 6, 7]), []);
     let older = bed.index();
@@ -246,19 +216,13 @@ fn a_number_taken_again_names_the_worker_that_took_it() {
     let newer = bed.index();
     assert_eq!(newer.worker_number(C), Some(number), "the freed number");
     assert_eq!(newer.worker_number(A), None);
-    // The table that stands gave the number to the list's first worker.
-    // The engine names its third, which holds the number now.
     assert_eq!(list.holders(&[5, 6, 7]), [(2, 3)]);
-    // The older lending reads the new row's blocks under the number it
-    // gave the worker that left, and says a number was handed on.
     assert_eq!(older.worker_blocks(number), 3);
     assert_eq!(deepest(&*older, &[5, 6, 7], 1 << number, 8), [(number, 3)]);
     assert_eq!(older.numbers_reused(), reused + 1);
     assert_eq!(newer.numbers_reused(), reused + 1);
 }
 
-/// A row has a number only in the index its lane writes: none in another model's, for an
-/// address nobody registered, or after it left. A model whose last indexed row left has no index.
 #[test]
 fn a_row_of_another_model_and_a_row_that_left_have_no_number() {
     let bed = Bed::new();
@@ -275,8 +239,6 @@ fn a_row_of_another_model_and_a_row_that_left_have_no_number() {
     assert!(bed.indexes.index(OTHER).is_some());
 }
 
-/// A lent index keeps the worker objects' holder alive no longer than its host does: an engine's
-/// table holds the index, and the holder's registry holds the list that table stands in.
 #[test]
 fn a_lent_index_holds_the_worker_objects_weakly() {
     let bed = Bed::new();
@@ -295,8 +257,6 @@ fn a_lent_index_holds_the_worker_objects_weakly() {
     drop(indexes);
 }
 
-/// The block size is the tables' of record, and none for a model they
-/// hold none of.
 #[test]
 fn the_block_size_is_the_tables_of_record() {
     let bed = Bed::new();
@@ -306,9 +266,6 @@ fn the_block_size_is_the_tables_of_record() {
     assert_eq!(bed.indexes.block_size(OTHER), None);
 }
 
-/// A single request's phase is lent its model's tree of sent prefixes, the same at every ask
-/// and another for another model. A side's phase is lent none (a pair's side reads its column),
-/// and no phase a string tree, as a controller holds no text of a prompt.
 #[test]
 fn a_single_requests_phase_is_lent_the_models_tree_and_a_side_none() {
     let bed = Bed::new();
@@ -327,8 +284,6 @@ fn a_single_requests_phase_is_lent_the_models_tree_and_a_side_none() {
     }
 }
 
-/// A row that leaves is told to the trees by its object's address, in the holder's turn; the
-/// next pass takes it out of every model's tree, and the row that stays keeps its entries.
 #[test]
 fn a_row_that_leaves_is_taken_out_of_the_trees_at_their_next_pass() {
     let bed = Bed::new();

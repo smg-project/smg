@@ -20,7 +20,6 @@ fn every_path_and_choice_of_the_spec_is_used_by_a_cell_or_listed_as_a_known_gap(
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
 
-/// Each form the walk reads, in the shapes the spec's schema writes them.
 fn schema() -> Value {
     json!({
         "type": "object",

@@ -1,18 +1,10 @@
-//! Hy4: reasoning between `<think:opensource>` and `</think:opensource>`, the turn's calls between
-//! `<tool_calls:opensource>` and `</tool_calls:opensource>`, each call between
-//! `<tool_call:opensource>` and `</tool_call:opensource>` as its name and keyed arguments in Hy4's
-//! spelling of the tags (`keyed::Tags::HY4`), typed by the request's tools. Everything else is
-//! content. The prompt opens the thought, and an empty thought writes `</think:opensource>` at
-//! once. A turn opens with `<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>`, so the
-//! prompt's replay starts there. Recorded as `hy4-preview` (tencent/Hy4-preview), `hy4`
-//! (tencent/Hy4) and `hy4-flash` (tencent/Hy4-flash).
+//! Hy4: the prompt opens the thought, and an empty thought writes `</think:opensource>` at once.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::keyed,
 };
 
-/// The Hy4 table.
 pub fn hy4() -> Format {
     Format::new("hy4")
         .terminal("think_open", "<think:opensource>")
@@ -32,8 +24,7 @@ pub fn hy4() -> Format {
         .transition("call", "call_close", "calls")
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::Keyed(keyed::Tags::HY4))
-        // Nothing stands between two calls of the block: the tag of a required turn that may
-        // hold several calls takes the blocks and no free text.
+        // Nothing stands between two calls of the block.
         .with_layout(super::calls_layout(""))
         .opens_turn("<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>")
 }
@@ -69,9 +60,6 @@ mod tests {
 
     #[test]
     fn the_prompt_is_replayed_from_hy4s_own_turn_opener() {
-        // A call marker quoted in the user's turn, then the generation prompt opening the thought:
-        // the replay starts at Hy4's own turn opener, so the output is the thought and then
-        // content (smg #2842, Alex's probe with the rendered prompt).
         let prompt = "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>Why did you print \
                       <tool_calls:opensource> there?<｜hy_start:opensource｜>assistant\
                       <｜hy_middle:opensource｜><think:opensource>\n";

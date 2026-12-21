@@ -1,14 +1,9 @@
-//! The topology of a bed: every program a cell states, by name, on ports of its own.
-
 use anyhow::{anyhow, Result};
 
 use crate::cell::{worker_program, Cell, Joins, Worker};
 
-/// The ports of a controller replica: its gateway, control, replication and
-/// admin listeners.
 const CONTROLLER_PORTS: usize = 4;
 
-/// The leading replica of the controller, on its four listeners' ports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ControllerPlace {
     pub(super) name: String,
@@ -18,14 +13,12 @@ pub(super) struct ControllerPlace {
     pub(super) admin_port: u16,
 }
 
-/// A gateway, on its own port and its metrics page's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GatewayPlace {
     pub(super) name: String,
     pub(super) ports: (u16, u16),
 }
 
-/// A mock worker, on its own port, its admin API's, and (for prefill) its bootstrap port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WorkerPlace {
     pub(super) spec: Worker,
@@ -36,10 +29,8 @@ pub(super) struct WorkerPlace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Topology {
     pub(super) controller: Option<ControllerPlace>,
-    /// The default one first.
     pub(super) gateways: Vec<GatewayPlace>,
     pub(super) workers: Vec<WorkerPlace>,
-    /// The workers that start when the bed is told, not with it.
     pub(super) later: Vec<WorkerPlace>,
 }
 
@@ -54,7 +45,6 @@ impl Topology {
         2 * (cell.gateway_names().len() + cell.workers.len()) + bootstrap + controller
     }
 
-    /// The programs of `cell`, each on its own ports from `numbers`.
     pub(super) fn of(cell: &Cell, numbers: &[u16]) -> Result<Self> {
         cell.programs()?;
         let mut numbers = numbers.iter().copied();

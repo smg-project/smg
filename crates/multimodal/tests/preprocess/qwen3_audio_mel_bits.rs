@@ -1,28 +1,7 @@
-//! Bit-level identity gate for the Qwen3 audio log-mel frontend.
-//!
-//! [`super::audio_mel_parity`] checks the frontend against `transformers.WhisperFeatureExtractor`
-//! on a **1e-3 tolerance**, because `rustfft` and the resampler cannot be bitwise equal to torch
-//! (observed diffs: 2e-5 to 5e-5). It catches drift from the reference, not a bit-level change.
-//!
-//! This file pins an FNV-1a fingerprint of the raw `f32` bits of `encoder_input` for a fixed,
-//! adversarial corpus; the fingerprints were taken from the unmodified frontend, so no later
-//! change was fitted to them. A last-bit change fails here and passes there.
-//!
-//! **The float digest is compared on `x86_64` only:** `rustfft` makes no promise that the last
-//! mantissa bit is the same on every architecture. `shape` and `feature_token_counts` run
-//! everywhere: an off-by-one in either is a wrong answer, not a drift.
-//!
-//! The portable gate is `audio::processors::qwen3_audio::tests`
-//! (`the_batched_frontend_equals_the_frame_by_frame_computation_bit_for_bit`); this file is a
-//! second, stricter signal on one architecture. To regenerate after a deliberate change:
-//!
-//! ```text
-//! SMG_WRITE_QWEN3_MEL_BITS=1 cargo test -p llm-multimodal --test preprocess_tests \
-//!     qwen3_audio_mel_bits -- --nocapture
-//! ```
-//!
-//! and replace `tests/fixtures/golden/qwen3_audio_mel_bits.json` with the printed document.
-//! Regenerating asserts that the numbers were *supposed* to move.
+//! The float digest is compared on x86_64 only, because rustfft does not promise the same last
+//! mantissa bit on every architecture. After a deliberate change, `SMG_WRITE_QWEN3_MEL_BITS=1 cargo
+//! test -p llm-multimodal --test preprocess_tests qwen3_audio_mel_bits -- --nocapture` prints the
+//! new `qwen3_audio_mel_bits.json`.
 
 #![allow(clippy::expect_used, clippy::panic)]
 #![expect(
@@ -57,20 +36,14 @@ struct Case {
     fnv1a_f32: String,
 }
 
-/// One corpus entry: a deterministic waveform, no RNG seeded from the clock.
 struct Signal {
     name: &'static str,
     rate: usize,
     samples: Vec<f32>,
 }
 
-/// The corpus, chosen for the paths a numerical change is most likely to disturb: a tone, noise,
-/// an impulse, amplitudes at both ends of the `f32` range, a signal silent until its tail,
-/// alternating samples at Nyquist, and three length edges (below one FFT window, one hop,
-/// not a hop multiple).
 fn corpus() -> Vec<Signal> {
     const N: usize = 48_000;
-    // xorshift32 with a fixed constant: reproducible on every platform.
     let mut state = 0x243f_6a88_u32;
     let mut noise = move || {
         state ^= state << 13;
@@ -140,25 +113,21 @@ fn corpus() -> Vec<Signal> {
             rate: 16_000,
             samples: vec![0.0; 4_800],
         },
-        // Shorter than n_fft (400): exercises the reflect-pad edge.
         Signal {
             name: "sub_window",
             rate: 16_000,
             samples: (0..300).map(|i| (i as f32 * 0.05).sin() * 0.3).collect(),
         },
-        // Exactly one hop, the minimum the processor accepts.
         Signal {
             name: "single_hop",
             rate: 16_000,
             samples: (0..160).map(|i| (i as f32 * 0.1).cos() * 0.4).collect(),
         },
-        // Not a whole number of hops: the trailing partial frame is dropped.
         Signal {
             name: "ragged_length",
             rate: 16_000,
             samples: (0..1_237).map(|i| (i as f32 * 0.02).sin() * 0.6).collect(),
         },
-        // Resample paths: also gate `bandlimited_resample`, whose change moves the mel bits.
         Signal {
             name: "resample_44100",
             rate: 44_100,
@@ -181,7 +150,6 @@ fn corpus() -> Vec<Signal> {
     ]
 }
 
-/// The processor's output for one signal, through the public batched entry point production uses.
 fn fingerprint(signal: &Signal) -> (Vec<usize>, Vec<usize>, String) {
     let clip = Arc::new(AudioClip::new(
         bytes::Bytes::new(),

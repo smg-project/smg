@@ -18,7 +18,6 @@ fn test_prefix_hash_consistent_routing() {
     let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
     let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
 
-    // Same tokens should always route to same worker
     let tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     let info = SelectWorkerInfo {
         tokens: Some(&tokens),
@@ -29,23 +28,17 @@ fn test_prefix_hash_consistent_routing() {
     let (first_result, _, _) = policy.select_worker_impl(&workers, &info);
     let first_idx = first_result.unwrap();
 
-    // Verify consistency
     for _ in 0..10 {
         let (result, _, _) = policy.select_worker_impl(&workers, &info);
         assert_eq!(result, Some(first_idx));
     }
 }
 
-/// The ring handed to the policy can be of another membership than the
-/// workers a request is placed over. A worker that left is passed over
-/// where the walk meets it, a worker that joined is not on the ring, and
-/// a key that no worker of the ring takes is still placed.
 #[test]
 fn a_ring_of_another_membership_places_over_the_requests_own_workers() {
     let policy = PrefixHashPolicy::with_defaults();
     let earlier = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
     let ring = Arc::new(HashRing::new(earlier.iter().map(|w| w.url())));
-    // Since the ring was filled, w2 left and w4 joined.
     let workers = make_workers(&["http://w1:8000", "http://w3:8000", "http://w4:8000"]);
 
     for seed in 0..64u32 {
@@ -71,8 +64,6 @@ fn a_ring_of_another_membership_places_over_the_requests_own_workers() {
         }
     }
 
-    // A fleet replaced whole: no worker of the ring is among the
-    // request's own, and the key is placed as with no ring.
     let replaced = make_workers(&["http://w5:8000", "http://w6:8000"]);
     let tokens: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8];
     let info = SelectWorkerInfo {
@@ -83,8 +74,6 @@ fn a_ring_of_another_membership_places_over_the_requests_own_workers() {
     assert!(policy.select_worker_impl(&replaced, &info).0.is_some());
 }
 
-/// The ring lookup routes on `is_healthy_and_eligible()`, so the absolute
-/// overload veto must move a key off its ring owner and back on recovery.
 #[test]
 fn overloaded_worker_is_skipped_by_the_ring_lookup() {
     let policy = PrefixHashPolicy::with_defaults();
@@ -120,7 +109,6 @@ fn test_different_prefixes_distribute() {
 
     let mut distribution = std::collections::HashMap::new();
 
-    // Different token sequences should distribute across workers
     for i in 0..100 {
         let tokens: Vec<u32> = vec![i, i + 1, i + 2, i + 3];
         let info = SelectWorkerInfo {
@@ -148,7 +136,6 @@ fn test_shared_prefix_routes_same() {
     let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
     let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
 
-    // Two sequences with same first 5 tokens should route to same worker
     let tokens1: Vec<u32> = vec![1, 2, 3, 4, 5, 100, 200, 300];
     let tokens2: Vec<u32> = vec![1, 2, 3, 4, 5, 999, 888, 777];
 
@@ -175,7 +162,6 @@ fn test_untokenized_request_routes_consistently() {
     let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
     let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
 
-    // Chat and completions requests reach the policy with text only.
     let info = SelectWorkerInfo {
         tokens: None,
         request_text: Some("summarize the quarterly earnings report"),
@@ -282,7 +268,6 @@ fn test_routing_key_hint_overrides_token_and_text_keying() {
     assert!(key_only_result.is_some(), "a key alone must be routable");
     assert_eq!(branch, Branch::RingHit);
 
-    // Same key with entirely different tokens and text keeps the worker.
     for tokens in [vec![1u32, 2, 3], vec![900u32, 901, 902, 903]] {
         let info = SelectWorkerInfo {
             routing_key: Some("session-42"),
@@ -337,7 +322,6 @@ fn test_no_routing_key_falls_back_to_load() {
     let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
     let _busy = WorkerLoadGuard::with_key(workers[0].clone(), None);
 
-    // Empty tokens, empty text
     let tokens: Vec<u32> = vec![];
     let info = SelectWorkerInfo {
         tokens: Some(&tokens),
@@ -350,7 +334,6 @@ fn test_no_routing_key_falls_back_to_load() {
     assert_eq!(result, Some(1), "a keyless request still has to be served");
     assert_eq!(branch, Branch::NoRoutingKey);
 
-    // Neither field set
     let info_empty = SelectWorkerInfo {
         tokens: None,
         hash_ring: Some(ring),
@@ -393,7 +376,6 @@ fn test_load_ok_calculation() {
     assert!(policy.load_ok(30, 100, 4));
     assert!(!policy.load_ok(35, 100, 4));
 
-    // Edge cases
     assert!(policy.load_ok(0, 0, 4)); // No load = OK
     assert!(policy.load_ok(100, 0, 0)); // No workers = OK (shouldn't happen)
 }
@@ -406,8 +388,7 @@ fn test_absolute_margin_absorbs_small_count_noise() {
         ..Default::default()
     });
 
-    // Average 10.25 across 4 workers: the relative margin alone flags 13,
-    // but 13 is within 10 requests of average so it stays acceptable.
+    // Average 10.25: the relative bound (12.8) refuses 13, the absolute one (20.25) takes it.
     assert!(policy.load_ok(13, 40, 4));
     assert!(!policy.load_ok(21, 40, 4));
 }
@@ -420,8 +401,7 @@ fn test_relative_margin_still_binds_at_high_load() {
         ..Default::default()
     });
 
-    // Average 200.25: the relative margin (250.3) now exceeds the absolute
-    // one (210.25), so it is the binding constraint.
+    // Average 200.25: the absolute bound (210.25) refuses 240, the relative one (250.3) takes it.
     assert!(policy.load_ok(240, 800, 4));
     assert!(!policy.load_ok(260, 800, 4));
 }
@@ -446,8 +426,6 @@ fn test_boundary_hashing_selects_deepest_applicable() {
     let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
     let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
 
-    // 70 and 100 tokens sharing the first 64: both key at boundary 64,
-    // so the divergent tails cannot split them.
     let tokens1: Vec<u32> = (0..70).collect();
     let tokens2: Vec<u32> = (0..64).chain(9000..9036).collect();
     let info1 = SelectWorkerInfo {
@@ -467,7 +445,6 @@ fn test_boundary_hashing_selects_deepest_applicable() {
     assert_eq!(branch1, Branch::RingHit);
     assert_eq!((level1, level2), (64, 64));
 
-    // 63 tokens fall short of the deeper boundary and key at 16.
     let tokens3: Vec<u32> = (0..63).collect();
     let info3 = SelectWorkerInfo {
         tokens: Some(&tokens3),
@@ -505,8 +482,6 @@ fn test_below_smallest_boundary_keeps_fixed_depth_keying() {
 
 #[test]
 fn test_short_turn_and_long_followup_co_hash_at_shared_boundary() {
-    // A short first turn and its much longer follow-up share only the
-    // head; no single fixed depth can co-hash both, the boundary does.
     let policy = PrefixHashPolicy::new(PrefixHashConfig {
         cache_boundaries: vec![2048, 32768],
         ..Default::default()
@@ -549,7 +524,6 @@ fn test_overloaded_deep_target_retries_shallower_boundary() {
     let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
     let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
 
-    // Find a stream whose level-32 and level-16 ring targets differ.
     let mut tokens: Vec<u32> = Vec::new();
     let mut deep_idx = usize::MAX;
     let mut shallow_idx = usize::MAX;
@@ -579,7 +553,6 @@ fn test_overloaded_deep_target_retries_shallower_boundary() {
         ..Default::default()
     };
 
-    // Overloaded level-32 target: retry lands on the level-16 target.
     let _deep_busy = [
         WorkerLoadGuard::with_key(workers[deep_idx].clone(), None),
         WorkerLoadGuard::with_key(workers[deep_idx].clone(), None),
@@ -589,7 +562,6 @@ fn test_overloaded_deep_target_retries_shallower_boundary() {
     assert_eq!(branch, Branch::RingHit);
     assert_eq!(level, 16);
 
-    // Both targets overloaded: the load-balance walk takes over.
     let _shallow_busy = [
         WorkerLoadGuard::with_key(workers[shallow_idx].clone(), None),
         WorkerLoadGuard::with_key(workers[shallow_idx].clone(), None),
@@ -627,7 +599,6 @@ fn test_text_boundary_co_hashing() {
     assert_eq!(result1, result2, "shared scaled head must co-hash");
     assert_eq!((level1, level2), (4, 4));
 
-    // Shorter than the scaled boundary: fixed-depth keying.
     let short = SelectWorkerInfo {
         request_text: Some("hi there"),
         hash_ring: Some(ring.clone()),
@@ -638,8 +609,6 @@ fn test_text_boundary_co_hashing() {
     assert_eq!(short_branch, Branch::RingHit);
     assert_eq!(short_level, 0);
 
-    // Scaled boundary landing mid-way through a multibyte run stays on
-    // a character boundary.
     let emoji = SelectWorkerInfo {
         request_text: Some("🌊🌊🌊🌊🌊🌊 tide report"),
         hash_ring: Some(ring),
@@ -653,7 +622,6 @@ fn test_text_boundary_co_hashing() {
 
 #[test]
 fn test_unset_boundaries_key_at_fixed_depth() {
-    // Empty boundaries: the ring key is exactly the fixed-depth hash.
     let policy = PrefixHashPolicy::new(PrefixHashConfig {
         prefix_token_count: 5,
         ..Default::default()
@@ -677,12 +645,6 @@ fn test_unset_boundaries_key_at_fixed_depth() {
     assert_eq!(workers[result.unwrap()].url(), expected_url);
 }
 
-/// Sixteen workers on a ring with boundaries at 64 and 256 tokens and
-/// thirty-two prompts of 70 to 400 tokens: every prompt lands where it
-/// did when a per-request URL map translated the ring's answer and the
-/// ring key was a formatted string, with every worker eligible and with
-/// three of them not ready. The placement is the ring's; neither the
-/// translation nor the key's spelling may move it.
 #[test]
 fn the_recorded_prompt_set_lands_where_the_ring_placed_it() {
     const RECORDED_ALL_ELIGIBLE: [usize; 32] = [
@@ -743,14 +705,6 @@ fn the_recorded_prompt_set_lands_where_the_ring_placed_it() {
     );
 }
 
-/// A head's place on the ring Grand Central is lent is where this
-/// policy's own lookup of the head starts. The policy places a request
-/// whose one head it is, and the walk from the head's lent place asks
-/// that worker first. Token ids short of the depth and cut at it, a
-/// prompt's text and a routing key are each placed by their own bytes.
-/// A ring that holds no worker answers the same place. A routing key's
-/// place as a head is not the place of its own text, which the
-/// consistent-hashing policy asks for.
 #[test]
 fn a_heads_lent_place_is_where_this_policys_lookup_starts() {
     let policy = PrefixHashPolicy::with_defaults();
@@ -759,10 +713,6 @@ fn a_heads_lent_place_is_where_this_policys_lookup_starts() {
     let ring = Arc::new(HashRing::new(workers.iter().map(|w| w.url())));
     let ids: Vec<u32> = (0..300).collect();
     let text = "the leading text of a prompt";
-    // Each request with the one head the policy places it by: a prompt
-    // short of the depth is its own head, a longer one is cut at 256
-    // tokens, a text this short is its own head, and a routing key
-    // leads the prompt it comes with.
     let requests = [
         (Head::Tokens(&ids[..64]), Some(&ids[..64]), None, None),
         (Head::Tokens(&ids[..256]), Some(&ids[..]), None, None),

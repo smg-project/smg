@@ -2,11 +2,8 @@ use openai_protocol::worker::{WorkerInfo, WorkerSpec, WorkerUpdateRequest};
 
 use crate::{transport::Transport, SmgError};
 
-/// Workers API (`/workers`).
-///
-/// Note: worker mutation endpoints (create/update/delete) and list return
-/// `serde_json::Value` because the server response shapes (`{status, worker_id, ...}`)
-/// differ from the protocol types (`WorkerApiResponse`, `WorkerListResponse`).
+/// Mutation endpoints and list return `serde_json::Value` because the server's response shapes
+/// differ from the protocol types.
 pub struct Workers {
     transport: Transport,
 }
@@ -16,8 +13,6 @@ impl Workers {
         Self { transport }
     }
 
-    /// Register a new worker.
-    ///
     /// Returns 202 Accepted with `{status, worker_id, url, location}`.
     pub async fn create(&self, spec: &WorkerSpec) -> Result<serde_json::Value, SmgError> {
         let resp = self.transport.post("/workers", spec).await?;
@@ -25,9 +20,8 @@ impl Workers {
         serde_json::from_str(&body).map_err(SmgError::from)
     }
 
-    /// List all registered workers.
-    ///
-    /// Returns `{workers: [WorkerInfo], total, stats: {prefill_count, decode_count, regular_count}}`.
+    /// Returns `{workers: [WorkerInfo], total, stats: {prefill_count, decode_count,
+    /// regular_count}}`.
     pub async fn list(&self) -> Result<serde_json::Value, SmgError> {
         let resp = self.transport.get("/workers").await?;
         let body = resp.text().await.map_err(SmgError::Connection)?;
@@ -42,8 +36,6 @@ impl Workers {
     }
 
     /// Update a worker's configuration.
-    ///
-    /// Returns 202 Accepted with `{status, worker_id, message}`.
     pub async fn update(
         &self,
         worker_id: &str,
@@ -58,8 +50,6 @@ impl Workers {
     }
 
     /// Remove a worker.
-    ///
-    /// Returns 202 Accepted with `{status, worker_id, message}`.
     pub async fn delete(&self, worker_id: &str) -> Result<serde_json::Value, SmgError> {
         let resp = self
             .transport

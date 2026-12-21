@@ -1,7 +1,3 @@
-//! Rule "admitted work never passes a rate limit in any window": checked once
-//! per cell from the rate-limit counters over the script's span and from every
-//! sliding window of routed answers' monotonic `[sent_at, ended_at]` intervals.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
@@ -13,6 +9,7 @@ use serde_json::Value;
 
 use super::{bound_admissions, counted, CHAT};
 use crate::{
+    bed::HOST,
     cell::{request_id_headers, Cell, Kill, Loaded, SendStep, Step},
     metrics::{self, Sample},
     receipts::{is_acceptable_inbound_id, REQUEST_ID_HEADER},
@@ -96,6 +93,7 @@ struct PolicyRateLimit {
     admission: String,
     index: usize,
     rpm: u64,
+    tenant_rpm: BTreeMap<String, u64>,
     burst_s: u64,
     shared: bool,
     by_kind: bool,
@@ -104,6 +102,10 @@ struct PolicyRateLimit {
 }
 
 impl PolicyRateLimit {
+    fn rpm_of(&self, tenant: &str) -> u64 {
+        self.tenant_rpm.get(tenant).copied().unwrap_or(self.rpm)
+    }
+
     /// Matches `Admission::succeed` and `Limit::succeed` in `crates/grand_central`.
     fn retained_across(&self, next: &Self) -> bool {
         self.admission == next.admission
@@ -115,6 +117,7 @@ impl PolicyRateLimit {
     fn unchanged_across(&self, next: &Self, share: Option<f64>, next_share: Option<f64>) -> bool {
         self.retained_across(next)
             && self.rpm == next.rpm
+            && self.tenant_rpm == next.tenant_rpm
             && self.burst_s == next.burst_s
             && share.is_some()
             && share == next_share
@@ -146,7 +149,6 @@ struct WindowExcess {
     window: Duration,
 }
 
-/// Maximum requests a policy token bucket can admit inside `window_secs`.
 pub(crate) fn max_admitted(rpm: u64, share: f64, burst_s: u64, window_secs: f64) -> u64 {
     let whole = (rpm as f64) * share * LIMIT_SLACK;
     let bucket = if burst_s >= 60 {
@@ -164,9 +166,6 @@ fn max_admitted_gateway(capacity: u64, rate_per_sec: u64, window_secs: f64) -> u
         .floor() as u64
 }
 
-/// Checks policy and gateway request rate limits for a loaded cell, using the
-/// startup spec for standalone request-ID restatement and per-edit intervals
-/// across any accepted `spec` steps.
 pub(crate) fn check_loaded(
     cell: &Loaded,
     seen: &Seen,
@@ -195,8 +194,6 @@ pub(crate) fn check_loaded(
     )
 }
 
-/// Checks policy and gateway request rate limits against the metrics page(s)
-/// and every sliding window of routed answers for a single spec.
 #[cfg(test)]
 pub(crate) fn check(
     cell: &Cell,
@@ -251,7 +248,7 @@ fn check_with_specs(
             return findings;
         }
         let all_steps = 0..cell.script.len();
-        let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
+        let traffic = script_traffic(cell, all_steps.clone(), seen, &tenant_cfg, fill);
         let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
         let routed = |steps| routed_intervals(cell, steps, seen, &tenant_cfg, fill);
         let by_process: Vec<_> = steps_by_process(cell).into_iter().map(routed).collect();
@@ -296,7 +293,7 @@ fn check_with_specs(
     );
     if let Some(gw) = gw_limit {
         let all_steps = 0..cell.script.len();
-        let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
+        let traffic = script_traffic(cell, all_steps.clone(), seen, &tenant_cfg, fill);
         let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
         check_gateway_limits(
             gw,
@@ -447,7 +444,7 @@ fn check_edited_policy_intervals(
             )
         };
         let steps = step_start..step_end;
-        let mut traffic = script_traffic(cell, steps.clone(), tenant_cfg, fill);
+        let mut traffic = script_traffic(cell, steps.clone(), seen, tenant_cfg, fill);
         let (_, mut by_gateway) = routed_intervals(cell, steps, seen, tenant_cfg, fill);
         let tenants = traffic
             .by_gateway_tenants
@@ -614,7 +611,6 @@ fn check_unchanged_run(
     run_end: usize,
     findings: &mut Vec<String>,
 ) {
-    // Check cross-edit counter deltas over every spanning sub-range of the unchanged run.
     for l in run_start..run_end {
         for r in (l + 1)..=run_end {
             let Some(passed) = passed_delta(intervals, limit, l, r) else {
@@ -741,8 +737,8 @@ fn check_pooled_windows(
 
 fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
     /// Matches the four kind amounts of `AdmissionRateLimit::amounts` in
-    /// `crates/grand_central/src/document/spec.rs`: stating any one makes
-    /// `Limit::with_kinds` set the `by_kind` that `Limit::succeed` compares.
+    /// `crates/grand_central/src/document/spec.rs`: stating any one makes `Limit::with_kinds` set
+    /// the `by_kind` that `Limit::succeed` compares.
     const KIND_FIELDS: [&str; 4] = [
         "output_tokens_per_minute",
         "uncached_tokens_per_minute",
@@ -773,10 +769,16 @@ fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
             let by_kind = KIND_FIELDS
                 .iter()
                 .any(|field| limit[field].as_u64().is_some());
+            let own = |(id, entry): (&String, &Value)| {
+                let rpm = entry["requests_per_minute"].as_u64().filter(|&r| r > 0)?;
+                Some((id.clone(), rpm))
+            };
+            let tenants = limit["tenants"].as_object().into_iter().flatten();
             out.push(PolicyRateLimit {
                 admission: name.to_string(),
                 index,
                 rpm,
+                tenant_rpm: tenants.filter_map(own).collect(),
                 burst_s: limit["burst_s"].as_u64().unwrap_or(60),
                 shared,
                 by_kind,
@@ -971,8 +973,6 @@ fn check_policy_limit(
     }
 }
 
-/// The script's steps by who decides under them: first those under no controller, while the
-/// replica stood killed or frozen, then those under each process of the controller in turn.
 fn steps_by_process(cell: &Cell) -> Vec<Vec<usize>> {
     let (leader, mut by, mut under) = (cell.leader(), vec![Vec::new(); 2], 1);
     for (index, step) in cell.script.iter().enumerate() {
@@ -1093,9 +1093,9 @@ fn check_policy_windows(
     prefix: &str,
     findings: &mut Vec<String>,
 ) {
-    let bound = |dt: f64| max_admitted(limit.rpm, deciding_share, limit.burst_s, dt);
+    let bound = |rpm: u64| move |dt: f64| max_admitted(rpm, deciding_share, limit.burst_s, dt);
     if limit.shared {
-        if let Some(excess) = worst_window(&routed.all, bound) {
+        if let Some(excess) = worst_window(&routed.all, bound(limit.rpm)) {
             findings.push(format!(
                 "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests in {:.3} s, \
                  above the window limit of {}",
@@ -1112,7 +1112,7 @@ fn check_policy_windows(
         return;
     }
     for (tenant, intervals) in &routed.by_tenant {
-        if let Some(excess) = worst_window(intervals, bound) {
+        if let Some(excess) = worst_window(intervals, bound(limit.rpm_of(tenant))) {
             findings.push(format!(
                 "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests for tenant \
                  `{tenant}` in {:.3} s, above the window limit of {}",
@@ -1162,7 +1162,9 @@ fn check_passed_bound(
     prefix: &str,
     findings: &mut Vec<String>,
 ) {
-    let per_bucket = max_admitted(limit.rpm, share, limit.burst_s, window.as_secs_f64());
+    // No tenant's bucket holds more than the largest that the limit or one of its entries states.
+    let most = limit.tenant_rpm.values().copied().fold(limit.rpm, u64::max);
+    let per_bucket = max_admitted(most, share, limit.burst_s, window.as_secs_f64());
     let allowed = if limit.shared {
         per_bucket
     } else {
@@ -1249,6 +1251,7 @@ fn rate_limit_metric(page: &[Sample], admission: &str, index: usize, result: &st
 fn script_traffic(
     cell: &Cell,
     steps: Range<usize>,
+    seen: &Seen,
     tenant_cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> ScriptTraffic {
@@ -1264,8 +1267,14 @@ fn script_traffic(
         }
         let via = send.via.as_ref().and_then(Option::as_deref).or(default);
         if send.open && !send.held {
-            if let Some(via) = via {
-                traffic.open_placed.insert(via.to_string());
+            let placed = seen
+                .open_admitted
+                .get(&send.name)
+                .map_or_else(|| send.ends.is_none(), |&n| n > 0);
+            if placed {
+                if let Some(via) = via {
+                    traffic.open_placed.insert(via.to_string());
+                }
             }
         }
         if !counted(send.path.as_deref().unwrap_or(CHAT)) {
@@ -1347,7 +1356,7 @@ fn request_tenant(
     fill: &dyn Fn(&str, u32) -> String,
 ) -> String {
     let Some(header) = cfg.header else {
-        return "ip".to_string();
+        return format!("ip:{HOST}");
     };
     let first_id = cfg.request_id_headers.iter().find_map(|name| {
         effective_header(send, step_index, name, via, number, &cfg.sent_ids, fill)
@@ -1370,8 +1379,8 @@ fn request_tenant(
                 let trimmed = header_value.to_str().ok()?.trim();
                 (!trimmed.is_empty()).then(|| format!("header:{trimmed}"))
             })
-            .unwrap_or_else(|| "ip".to_string()),
-        None => "ip".to_string(),
+            .unwrap_or_else(|| format!("ip:{HOST}")),
+        None => format!("ip:{HOST}"),
     }
 }
 
@@ -1386,8 +1395,6 @@ fn inbound_id_tenant(value: Option<EffectiveHeader>, step_index: usize, number: 
     }
 }
 
-/// Resolves the HTTP/1 header value the gateway observes, including defaults
-/// added by `script::send`, `reqwest` and `hyper`, with HTTP/1 OWS stripped.
 fn effective_header(
     send: &SendStep,
     step_index: usize,
@@ -1453,14 +1460,12 @@ fn spec_restates_request_id(spec: &Value) -> bool {
         .any(|name| spec["sessions"][name]["issue_session_id"].as_bool() == Some(true))
 }
 
-fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+pub(crate) fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut found = None;
     let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
+    while let Some(arg) = iter.next().filter(|a| *a != "--") {
         if arg == flag {
-            if let Some(value) = iter.next() {
-                found = Some(value.as_str());
-            }
+            found = iter.next().map(String::as_str);
         } else if let Some(rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
             found = Some(rest);
         }

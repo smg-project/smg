@@ -1,8 +1,3 @@
-//! The HTTP relay forwards an embeddings or classify request as the client
-//! wrote it: the fields the gateway's types do not model (the engines'
-//! `truncate_prompt_tokens`, `add_special_tokens`, `normalize`, `priority`,
-//! `extra_body`, ...) reach the upstream beside the typed ones, as they do on
-//! the chat and completions routes.
 #![expect(clippy::unwrap_used, reason = "test failures should panic")]
 
 use std::sync::Arc;
@@ -22,7 +17,6 @@ use tower::ServiceExt;
 
 use crate::common;
 
-/// The status and JSON body of `body` posted to `path` through the app.
 async fn post(app: &axum::Router, path: &str, body: &Value) -> (StatusCode, Value) {
     let request = Request::builder()
         .method("POST")
@@ -41,8 +35,6 @@ async fn post(app: &axum::Router, path: &str, body: &Value) -> (StatusCode, Valu
     )
 }
 
-/// The app over one mock worker on `port`, with a recorder of the bodies the
-/// worker receives.
 async fn app_with_recorder(port: u16) -> (AppTestContext, axum::Router, Arc<RequestRecorder>) {
     let recorder = RequestRecorder::new();
     set_request_recorder(port, recorder.clone());
@@ -58,9 +50,6 @@ async fn app_with_recorder(port: u16) -> (AppTestContext, axum::Router, Arc<Requ
     (ctx, app, recorder)
 }
 
-/// An embeddings body reaches the upstream whole: the typed fields and the
-/// ones the type does not model, and nothing for the fields the client left
-/// out.
 #[tokio::test]
 async fn the_relay_forwards_the_embeddings_fields_the_type_does_not_model() {
     let (ctx, app, recorder) = app_with_recorder(18131).await;
@@ -85,7 +74,6 @@ async fn the_relay_forwards_the_embeddings_fields_the_type_does_not_model() {
     ctx.shutdown().await;
 }
 
-/// A classify body reaches the upstream whole the same way.
 #[tokio::test]
 async fn the_relay_forwards_the_classify_fields_the_type_does_not_model() {
     let (ctx, app, recorder) = app_with_recorder(18132).await;

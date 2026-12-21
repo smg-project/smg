@@ -130,7 +130,6 @@ fn extracts_image_media_part() {
     }
 }
 
-/// Extracting a `video_url` content part preserves its URL and parsed `detail` tier.
 #[test]
 fn extracts_video_media_part() {
     let messages = vec![ChatMessage::User {
@@ -215,8 +214,6 @@ fn extracts_inline_audio_as_a_shared_base64_source() {
     }
 }
 
-/// The start of the text the first part of the first message carries:
-/// its url, or its base64 data.
 fn request_text(messages: &[ChatMessage]) -> *const u8 {
     let ChatMessage::User {
         content: MessageContent::Parts(parts),
@@ -298,7 +295,6 @@ fn the_plan_shares_a_messages_base64_image_text() {
     }
 }
 
-/// `parse_detail` accepts `auto`, `default`, `low`, and `high` case-insensitively.
 #[test]
 fn test_parse_detail() {
     assert_eq!(parse_detail("auto"), Some(ImageDetail::Auto));
@@ -310,9 +306,6 @@ fn test_parse_detail() {
     assert_eq!(parse_detail("unknown"), None);
 }
 
-/// A file image makes no media part, as this gateway cannot fetch the
-/// file: the plan holds the other images only, and the message
-/// conversion refuses the file image by name.
 #[test]
 fn media_plan_messages_leaves_a_file_image_out() {
     let messages = vec![InputMessage {
@@ -373,7 +366,6 @@ fn media_plan_messages_counts_images_inside_tool_results() {
     let plan = media_plan_messages(&messages);
     assert_eq!(plan.modalities(), &[Modality::Image]);
     assert_eq!(plan.count(Modality::Image), 2);
-    // Block order: the tool result's image comes before the top-level one.
     let payloads: Vec<&str> = plan
         .parts()
         .iter()
@@ -438,12 +430,6 @@ fn a_media_type_with_a_comma_keeps_the_data_url_form() {
     }
 }
 
-/// A plan that holds a video part carries the rate the request states,
-/// beside its parts and not in them: the parts stay as written, so the
-/// request is routed as it is without the key. A value that is no finite
-/// number above zero is no rate; one outside the range a part's own rate is
-/// held to is the stated rate alone, which no clip carries as its own; and a
-/// plan without a video part reads no key.
 #[test]
 fn a_requests_video_rate_is_carried_beside_the_parts() {
     let plan = |part: Value, media_io_kwargs: Value| {
@@ -463,8 +449,6 @@ fn a_requests_video_rate_is_carried_beside_the_parts() {
     let stated = plan(video(), serde_json::json!({"video": {"fps": 2}}));
     assert_eq!(stated.request_video_fps(), Some(2.0));
     assert!(stated.is_forwardable(), "the rate is no hint of a part");
-    // Both ends of the range are the rate a clip can carry; a finite rate
-    // above zero outside it is the stated rate and rides no clip.
     for (word, rate, in_range) in [
         (serde_json::json!(0.2), 0.2, true),
         (serde_json::json!(5), 5.0, true),
@@ -499,10 +483,6 @@ fn a_requests_video_rate_is_carried_beside_the_parts() {
     );
 }
 
-/// A plan that holds a video part carries the count of frames the request
-/// states, beside its parts and not in them, with or without a rate. A value
-/// that is no whole number from 1 to 65,535 is no count, and a plan without a
-/// video part reads no key.
 #[test]
 fn a_requests_frame_count_is_carried_beside_the_parts() {
     let plan = |part: Value, media_io_kwargs: Value| {
@@ -552,13 +532,6 @@ fn a_requests_frame_count_is_carried_beside_the_parts() {
     );
 }
 
-/// A plan that holds an image or a video part carries the long-side caps the
-/// request states (`mm_processor_kwargs`), beside its parts and not in them:
-/// the request is routed as it is without the key, and a part takes the cap
-/// of its modality only for the gateway's own pipeline. A word of another
-/// type, a word the processor refuses and a modality whose own scope is
-/// stated give no cap, and a plan without an image or a video part reads no
-/// key.
 #[test]
 fn a_requests_size_words_are_carried_beside_the_parts() {
     let plan = |part: Value, mm_processor_kwargs: Value| {
@@ -571,7 +544,6 @@ fn a_requests_size_words_are_carried_beside_the_parts() {
             .unwrap();
         media_plan_chat(&request.messages, &request.other)
     };
-    // The cap the one part of a plan is sized under in the gateway's pipeline.
     let cap = |plan: MediaPlan| match plan.into_parts(true).pop() {
         Some(
             MediaContentPart::ImageUrl {
@@ -620,11 +592,6 @@ fn a_requests_size_words_are_carried_beside_the_parts() {
     );
 }
 
-/// Where the family sizes a part by a long-side cap, an image or video part
-/// that names neither `max_long_side_pixel` nor `detail` takes the cap the
-/// request states for its modality; a part's own `max_long_side_pixel` or
-/// `detail` wins over request-level `mm_processor_kwargs`, and under another
-/// family the parts stay as written.
 #[test]
 fn a_part_without_a_cap_takes_the_requests() {
     let caps = |sized_by_cap: bool| {
@@ -697,14 +664,11 @@ fn a_part_without_a_cap_takes_the_requests() {
     );
 }
 
-/// A template that takes each message as one string and one that takes a
-/// parts list. Neither has a branch for a developer message, so the renderer
-/// hands such a message to them as a system message and merges the system
-/// messages at the front. `<IMG>` is the image placeholder of both.
+/// Neither template has a branch for a developer message, so the renderer hands such a message over
+/// as a system message and merges the system messages at the front.
 const STRING_TEMPLATE: &str = "{% for message in messages %}<|{{ message['role'] }}|>{{ message['content'] }}<|end|>{% endfor %}";
 const PARTS_TEMPLATE: &str = "{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'image' %}<IMG>{% elif part['type'] == 'text' %}{{ part['text'] }}{% endif %}{% endfor %}{% endif %}<|end|>{% endfor %}";
 
-/// The content of a message with the image `name` and a text that names it.
 fn image(name: &str) -> Value {
     serde_json::json!([
         {"type": "image_url", "image_url": {"url": format!("https://example.com/{name}.png")}},
@@ -712,9 +676,6 @@ fn image(name: &str) -> Value {
     ])
 }
 
-/// The images of a chat request by name, as the prompt `template` renders
-/// holds them (the text behind a placeholder names its image) and as the
-/// plan of the request lists them, or the refusal that stands in its place.
 fn images_in_prompt_and_plan(
     template: &str,
     messages: Value,
@@ -760,10 +721,6 @@ fn images_of(
     (in_prompt, in_plan)
 }
 
-/// A template handed one string a message, with no branch for a developer
-/// message: the renderer merges the system messages at the front, their
-/// media written in their texts, so the plan lists those media first. In
-/// request order the first placeholder would take the image of the other.
 #[test]
 fn a_plan_follows_the_system_messages_a_string_template_merges() {
     let rows: [(Value, &[&str]); 2] = [
@@ -790,7 +747,6 @@ fn a_plan_follows_the_system_messages_a_string_template_merges() {
     }
 }
 
-/// An assistant message calling `ids`.
 fn calls(ids: &[&str]) -> Value {
     let calls: Vec<Value> = ids
         .iter()
@@ -799,7 +755,6 @@ fn calls(ids: &[&str]) -> Value {
     serde_json::json!({"role": "assistant", "content": "", "tool_calls": calls})
 }
 
-/// A tool message answering the call `id`.
 fn result(id: &str, content: Value) -> Value {
     serde_json::json!({"role": "tool", "tool_call_id": id, "content": content})
 }
@@ -894,8 +849,6 @@ fn a_plan_follows_the_tool_results_the_deepseek_v41_renderer_writes_in_call_orde
     }
 }
 
-/// A renderer that writes tool results in request order: the plan keeps
-/// that order.
 #[test]
 fn a_plan_keeps_the_request_order_of_tool_results_a_template_does_not_sort() {
     let messages = serde_json::json!([
@@ -911,10 +864,6 @@ fn a_plan_keeps_the_request_order_of_tool_results_a_template_does_not_sort() {
     }
 }
 
-/// A template that takes a parts list gets the texts of the merged system
-/// messages alone: their media reach no prompt. No plan lists such media:
-/// the request is answered with the refusal, which names the role of the
-/// message, also where the image the prompt holds stands ahead of it.
 #[test]
 fn a_media_part_a_parts_template_merges_away_is_refused() {
     let rows: [(Value, &str); 3] = [
@@ -951,9 +900,6 @@ fn a_media_part_a_parts_template_merges_away_is_refused() {
     }
 }
 
-/// Where the renderer merges nothing the plan keeps the request order: no
-/// developer message, a system message at the first place, a developer
-/// message at the first place.
 #[test]
 fn a_plan_keeps_the_request_order_where_nothing_merges() {
     let user_then_system = || {
@@ -986,8 +932,6 @@ fn a_plan_keeps_the_request_order_where_nothing_merges() {
     }
 }
 
-/// The role asked of the tokenizer is the one the message serializes with,
-/// which is the one the renderer reads.
 #[test]
 fn a_role_is_named_as_its_message_serializes() {
     let messages: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
@@ -1009,9 +953,6 @@ fn a_role_is_named_as_its_message_serializes() {
     }
 }
 
-/// The second door carries the words of a request as the first does: a plan
-/// listed as the prompt holds its media sizes each image under the long-side
-/// cap the request states for it.
 #[test]
 fn a_plan_listed_as_rendered_carries_the_requests_size_words() {
     let mut tokenizer =
@@ -1053,9 +994,6 @@ fn a_plan_listed_as_rendered_carries_the_requests_size_words() {
     );
 }
 
-/// A clip a system message holds is a video part of the plan like any other:
-/// through both doors the plan carries the count of frames the request
-/// states for its clips.
 #[test]
 fn a_clip_in_a_system_message_takes_the_requests_frame_count() {
     let mut tokenizer =

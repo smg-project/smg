@@ -21,8 +21,6 @@ use crate::{
 };
 
 impl Checked {
-    /// The request's block hashes, in order from its first block. Its one
-    /// reader is a case of the client's wire.
     #[cfg(feature = "follower")]
     pub(in crate::service) fn block_hashes(&self) -> &[u64] {
         &self.facts.block_hashes
@@ -30,8 +28,6 @@ impl Checked {
 }
 
 impl Decided {
-    /// The frame the wire carries, as a stream builds it that sends at its
-    /// decider's last read: what a case of the deciders reads.
     pub(in crate::service) fn frame(self) -> proto::DecideAnswer {
         match self {
             Self::Decision {
@@ -108,9 +104,6 @@ fn plain_spec_answers_keep_each_wire_field() {
         applied,
         audit: false,
     });
-    // A generation whose document is an audit's says so in the three
-    // places that state a mode: the status, the read call's document and
-    // the event a standby is sent.
     let audited = || Document {
         generation: 8,
         digest,
@@ -223,9 +216,6 @@ use crate::{
     stages::StageRegistry,
 };
 
-/// A need the contract's row has no flag for writes no row: the engine
-/// reads the affinity column of a host's own stage in every phase, and
-/// the column is the controller's to hold.
 #[test]
 fn a_need_with_no_flag_in_the_contract_writes_no_row() {
     #[derive(Debug)]
@@ -256,8 +246,6 @@ fn a_need_with_no_flag_in_the_contract_writes_no_row() {
     let spec: PolicySpec = serde_yaml::from_str(&document).expect("a document");
     let engine = spec.validate_in(&stages, &[]).expect("validates");
     let rows = super::needs_summary(needs_rows(&engine)).models;
-    // The profile's scorer reads the loads: its rows stand, and say
-    // nothing of the column.
     assert_eq!(rows.len(), 4, "{rows:?}");
     let quiet = document
         .replace("    score: [least-load]\n", "")
@@ -271,13 +259,8 @@ fn a_need_with_no_flag_in_the_contract_writes_no_row() {
     );
 }
 
-/// The summary tells each row under its own role and each need under
-/// its own flag: a pair's prefill row and its decode row part, a row of
-/// media alone is told, and a sessions rule's key is a row of its
-/// binding in every phase it covers.
 #[test]
 fn the_summary_tells_each_role_and_each_flag_apart() {
-    /// Keeps every worker and reads what it is built to read.
     #[derive(Debug)]
     struct Reads(&'static str, crate::document::Needs);
 
@@ -311,13 +294,13 @@ fn the_summary_tells_each_role_and_each_flag_apart() {
         .expect("a free name");
     let document = r#"{
           "apiVersion": "smg.policy/v1",
-          "view": { "headers": ["x-session-id"] },
+          "view": { "headers": ["x-session-id"], "routing_key": { "sources": [{ "header": "x-session-id" }] } },
           "profiles": {
             "prefill": { "filter": ["tokens"], "pick": "random" },
             "decode": { "filter": ["media"], "pick": "random" },
             "quiet": { "pick": "random" }
           },
-          "sessions": { "sticky": { "sticky_header": "x-session-id", "ttl_s": 600 } },
+          "sessions": { "sticky": { "ttl_s": 600 } },
           "bindings": [
             { "match": { "model": "pd/*" }, "plan": "pd-pair",
               "profile": { "prefill": "prefill", "decode": "decode" } },
@@ -352,8 +335,6 @@ fn the_summary_tells_each_role_and_each_flag_apart() {
             ..told("pd/*", proto::Role::Decode)
         })
     );
-    // The sessions rule reads its key under the view's headers, in
-    // every phase its binding covers.
     for role in [
         proto::Role::Single,
         proto::Role::Prefill,
@@ -375,7 +356,6 @@ fn key_form(form: Form) -> proto::Identity {
     proto::Identity { form: Some(form) }
 }
 
-/// A frame whose every field holds a value of its own.
 pub(crate) fn full() -> proto::DecideRequest {
     proto::DecideRequest {
         request_id: vec![7, 8, 9],
@@ -429,8 +409,6 @@ pub(crate) fn full() -> proto::DecideRequest {
     }
 }
 
-/// The room of `lists`' three buffers, and how many headers stand in
-/// theirs: what a case reads of a decider's buffers between two frames.
 pub(crate) fn kept(lists: &Lists) -> ([usize; 3], usize) {
     let room = [
         lists.tried.capacity(),
@@ -440,13 +418,8 @@ pub(crate) fn kept(lists: &Lists) -> ([usize; 3], usize) {
     (room, lists.headers.len())
 }
 
-/// Makes `frame`'s request as a controller's maker makes it
-/// ([`FrameRequest`]), on `lists` and with `left` of the frame's
-/// budget, and hands `check` its facts and its constraints. The
-/// request bears the frame's id whole: that is held here, for every
-/// frame a case makes a request of. The document it is made under has
-/// a ring keyed by the prompt: it reads a prompt's hashes of either
-/// kind 256 tokens deep, past the three a case's frame carries.
+/// The `prefix_hash` preset's ring is keyed by the prompt and reads hashes 256 tokens deep, past
+/// the three a case's frame carries.
 pub(crate) fn made<R>(
     frame: &Checked,
     lists: &mut Lists,
@@ -466,15 +439,12 @@ pub(crate) fn made<R>(
     check(&facts, &constraints)
 }
 
-/// The full frame with its facts edited.
 fn with(edit: impl FnOnce(&mut proto::RequestFacts)) -> proto::DecideRequest {
     let mut frame = full();
     edit(frame.facts.as_mut().expect("the full frame has facts"));
     frame
 }
 
-/// The text is said and dropped at the check: the frame a queue holds
-/// keeps none of it, its buffer neither.
 #[test]
 fn a_frame_that_carries_its_prompt_as_text_is_checked_and_says_so() {
     let plain = Checked::new(full()).expect("a frame the record holds");
@@ -485,9 +455,6 @@ fn a_frame_that_carries_its_prompt_as_text_is_checked_and_says_so() {
     assert_eq!(text.facts.prompt_text.capacity(), 0);
 }
 
-/// The two words few frames say are a bit each of one byte: a frame
-/// that says neither reads as none, and each word reads apart from
-/// the other.
 #[test]
 fn a_frame_that_is_asked_again_says_so_beside_its_text() {
     let said = |frame: proto::DecideRequest| {
@@ -505,10 +472,6 @@ fn a_frame_that_is_asked_again_says_so_beside_its_text() {
     assert_eq!(said(texted(b"hello", true)), (true, true, true));
 }
 
-/// A pair's two words of its decode ride the same byte. A frame keeps
-/// its `decode_later` bit, and its `decode_of` id as it came. A frame
-/// that asks a lease's decode side is read at the decode phase, whatever
-/// its facts say, and is no pair's first request: its bit is not read.
 #[test]
 fn a_frame_keeps_its_decode_later_bit_and_its_decode_of_id() {
     use crate::engine::view::Phase;
@@ -529,11 +492,6 @@ fn a_frame_keeps_its_decode_later_bit_and_its_decode_of_id() {
     assert_eq!(said(false, last), (true, false, last, Phase::Decode));
 }
 
-/// The places a frame states on its gateway's ring are kept as they came,
-/// in their order, and none for a frame that states none. The longest
-/// list is 64 places, and a longer one is refused by the field's name.
-/// The frame's own facts state no place and no ring: the maker's caller
-/// lends the ring, and the maker states the places beside it.
 #[test]
 fn a_frame_keeps_the_places_it_states_on_a_ring_inside_their_range() {
     use crate::service::protocol::frame_ranges::MAX_RING_POSITIONS;
@@ -563,12 +521,6 @@ fn a_frame_keeps_the_places_it_states_on_a_ring_inside_their_range() {
     assert_eq!(stated, (false, Vec::new()), "a maker lent no ring");
 }
 
-/// The number a frame's request names its worker by is kept as it came:
-/// none for a frame that states none, the first worker's apart from
-/// none, and the widest number. It is kept whatever the frame's phase:
-/// its decision reads it or does not. It is no word of the byte few
-/// frames say one of: a decider's one test reads a frame that names its
-/// worker as it reads any other.
 #[test]
 fn a_frame_keeps_the_number_its_request_names_its_worker_by() {
     let said = |named: Option<u32>, phase: proto::Phase| {
@@ -585,10 +537,6 @@ fn a_frame_keeps_the_number_its_request_names_its_worker_by() {
     assert_eq!(said(widest, single), (false, widest));
 }
 
-/// The profile a frame's request names is kept whole, as its bytes came,
-/// and is one of the words few frames say: a frame that names none reads
-/// as none. The longest name is 256 bytes, and a longer one is refused by
-/// the field's name.
 #[test]
 fn a_frame_keeps_the_profile_its_request_names_inside_its_range() {
     let naming = |name: &[u8]| {
@@ -611,12 +559,6 @@ fn a_frame_keeps_the_profile_its_request_names_inside_its_range() {
     assert_eq!(refused, Some(Refusal::OutOfRange("named_profile")));
 }
 
-/// The size a frame states of its request's body is kept as it came
-/// (`DecideRequest.body_tokens`): zero for a frame that states none, as
-/// the frame of a host older than the field, and the widest size. It is
-/// kept whatever the frame's phase, and it is no word of the byte few
-/// frames say one of. The count the facts state for the prompt stands
-/// beside it as it came: no size is read for the other.
 #[test]
 fn a_frame_keeps_the_size_its_request_states_of_its_body() {
     let said = |body_tokens: u32, phase: proto::Phase| {
@@ -633,8 +575,6 @@ fn a_frame_keeps_the_size_its_request_states_of_its_body() {
     assert_eq!(said(u32::MAX, single), (false, u32::MAX, 13));
 }
 
-/// A demand as a case's frame states it, each part a value of its own,
-/// and the engine's demand it reads as.
 fn demanded() -> (proto::Demands, Demands) {
     let stated = proto::Demands {
         runtime: 7,
@@ -669,17 +609,6 @@ fn demanded() -> (proto::Demands, Demands) {
     (stated, read)
 }
 
-/// A frame of every kind states its request's hard demands, and the
-/// request its maker makes carries each part to the engine. The kinds
-/// are a single request's frame, a prefill frame, a decode frame, a
-/// decode call, whatever phase its facts state, and a frame that names
-/// its worker. A frame of the encode phase is one too: an encode
-/// request's, with an item or with an empty list of them, one that names
-/// its worker beside its item, and one that states no list.
-///
-/// A frame that states no message, or one with no part, demands
-/// nothing. Each place a request's media by reference may be processed
-/// crosses by its own number.
 #[test]
 fn a_frame_states_its_demands_and_its_request_carries_them() {
     type Edit = fn(&mut proto::DecideRequest);
@@ -759,10 +688,6 @@ fn a_frame_states_its_demands_and_its_request_carries_them() {
     }
 }
 
-/// A part of a demand out of its own range is refused by its name, on
-/// a frame of any phase. One is a way to decide a constraint past the
-/// engine's byte. The other is a place for media by reference the
-/// contract does not name. No demand is refused for its frame's kind.
 #[test]
 fn a_part_of_a_demand_out_of_its_range_is_refused_by_its_name() {
     let (stated, _) = demanded();
@@ -795,8 +720,6 @@ fn a_part_of_a_demand_out_of_its_range_is_refused_by_its_name() {
     }
 }
 
-/// No lease has the id 0: a frame that names it is refused by its
-/// field, as any field out of its range is.
 #[test]
 fn a_decode_of_zero_is_refused_by_its_field() {
     let mut frame = full();
@@ -805,12 +728,6 @@ fn a_decode_of_zero_is_refused_by_its_field() {
     assert_eq!(refused, Some(Refusal::OutOfRange("decode_of")));
 }
 
-/// A frame keeps the ticket its request holds, a word few frames say. No
-/// ticket has the number 0, and a frame that asks a lease's decode side
-/// holds none: each is refused by the field. A frame its stream says is of
-/// a gateway that takes no ticket reads as one that states none. That
-/// word is no rare one: every frame of an older session bears it. So
-/// does a frame that does not say that its host holds requests.
 #[test]
 fn a_frame_keeps_its_ticket_and_one_of_an_older_session_states_none() {
     let stated = |ticket: Option<u64>, of: Option<u64>| {
@@ -843,8 +760,6 @@ fn a_frame_keeps_its_ticket_and_one_of_an_older_session_states_none() {
     assert_eq!(Checked::new(out).err(), out_of_range, "held to its range");
 }
 
-/// The full frame at `phase` with the items of an encode request: `keys`
-/// keys, each a hash of its own.
 fn with_items(phase: proto::Phase, keys: u64) -> proto::DecideRequest {
     let mut frame = with(|facts| facts.phase = phase.into());
     frame.encode = Some(proto::EncodeItems {
@@ -854,15 +769,6 @@ fn with_items(phase: proto::Phase, keys: u64) -> proto::DecideRequest {
     frame
 }
 
-/// An encode request is a frame of the encode phase that carries its
-/// items. It is read at the prefill phase, as its pair's one request,
-/// and says so in the byte of the words few frames say. Its items read
-/// as the engine takes them: each key in the frame's order, the one key
-/// where the frame states one, with a form or with none, and what the
-/// request asks of its decode.
-/// The field's presence marks the request, with a key or with none. A
-/// frame of the encode phase that does not state the field is read at
-/// its own phase and is no encode request.
 #[test]
 fn an_encode_phase_frame_that_carries_items_is_read_at_the_prefill_phase() {
     let bare = with(|facts| facts.phase = proto::Phase::Encode.into());
@@ -893,8 +799,7 @@ fn an_encode_phase_frame_that_carries_items_is_read_at_the_prefill_phase() {
     assert_eq!(items.one, Some(Identity::plain("digest")));
     assert!(items.references && items.decode_images);
 
-    // A one key stated with no form is stated all the same: the items
-    // are taken as one. A frame that states none has none.
+    // A key stated with no form is stated all the same: the items are taken as one.
     let mut formless = with_items(proto::Phase::Encode, 2);
     let stated = formless.encode.as_mut().expect("the case's items");
     stated.one = Some(proto::Identity { form: None });
@@ -917,13 +822,6 @@ fn an_encode_phase_frame_that_carries_items_is_read_at_the_prefill_phase() {
     assert!(items.keys.is_empty() && items.one.is_none());
 }
 
-/// The hash form of a session key is the session's value under the
-/// phase the facts state. An encode request's frame states the encode
-/// phase and is decided at the prefill phase: its key is read back
-/// under the phase it states, so the request made of it holds the key
-/// its host holds, and the pair's session is that key's at the prefill
-/// phase. A value made under the prefill phase reads back as another
-/// key.
 #[test]
 fn a_hash_form_session_key_on_an_encode_frame_is_read_back_under_the_encode_phase() {
     let key = Identity::hashed(0x5e55_10f7);
@@ -952,9 +850,6 @@ fn a_hash_form_session_key_on_an_encode_frame_is_read_back_under_the_encode_phas
     assert_ne!(read(pair).0, key.hash);
 }
 
-/// A key with no form reads as no key, and so do an empty text and a
-/// hash of zero. Each such item keeps its place in the list, so the
-/// answer's encoders stand in the keys' order.
 #[test]
 fn an_item_key_with_no_form_reads_as_no_key_at_its_place() {
     let mut frame = with_items(proto::Phase::Encode, 5);
@@ -969,9 +864,6 @@ fn an_item_key_with_no_form_reads_as_no_key_at_its_place() {
     assert_eq!(keys, read);
 }
 
-/// The field is read on a frame of the encode phase and on no other. A
-/// frame of another phase that carries it is refused by the field, with
-/// a key or with none: no frame with items is decided without them.
 #[test]
 fn a_frame_of_another_phase_that_carries_items_is_refused_by_the_field() {
     for phase in [
@@ -987,9 +879,6 @@ fn a_frame_of_another_phase_that_carries_items_is_refused_by_the_field() {
     }
 }
 
-/// The contract bounds an encode request's keys: a frame of as many as
-/// the bound is read, and a frame of one more is refused whole by the
-/// field. Its list is never cut.
 #[test]
 fn a_frame_of_more_keys_than_the_contract_bounds_is_refused_whole() {
     assert_eq!(MAX_ITEMS, 256, "the bound the contract states");
@@ -1000,11 +889,6 @@ fn a_frame_of_more_keys_than_the_contract_bounds_is_refused_whole() {
     assert_eq!(refused, Some(Refusal::OutOfRange("encode.keys")));
 }
 
-/// A decode asked again names its lease and states no items. A frame
-/// that names a lease is read at the decode phase, whatever phase its
-/// facts state, so one that carries items is a frame of another phase:
-/// refused by the field, its facts of the encode phase or of any other,
-/// with a key or with none.
 #[test]
 fn a_frame_that_names_a_lease_and_carries_items_is_refused_by_the_field() {
     for (phase, keys) in [
@@ -1021,9 +905,6 @@ fn a_frame_that_names_a_lease_and_carries_items_is_refused_by_the_field() {
     }
 }
 
-/// The spec's range for `view.max_block_hashes` ends where the frame's
-/// bound does. A frame of that many hashes and an id of one byte is
-/// read, five bytes under the bound, and one hash more carries it over.
 #[test]
 fn the_specs_highest_cap_of_hashes_is_what_one_frame_carries() {
     let frame = |hashes: u32| proto::DecideRequest {
@@ -1044,8 +925,6 @@ fn the_specs_highest_cap_of_hashes_is_what_one_frame_carries() {
     assert_eq!(prost::Message::encoded_len(&over), MAX_FRAME + 3);
 }
 
-/// The wire's trace carries the veto the all-vetoed rule lifted, and
-/// none for a pick no rule made.
 #[test]
 fn the_wire_carries_the_lifted_veto() {
     let steered = Trace {
@@ -1098,8 +977,6 @@ fn wire_trace() -> proto::Trace {
     }
 }
 
-/// The decision an answer carries: its outcome, its trace and how many
-/// leases ride it.
 fn carried(answer: proto::DecideAnswer) -> (Outcome, Option<proto::Trace>, usize) {
     match answer.answer {
         Some(Answer::Decision(decision)) => (
@@ -1190,10 +1067,6 @@ fn a_pick_is_its_targets_in_order_with_the_trace_and_no_lease() {
     assert_eq!(leases, 0);
 }
 
-/// An encode request's pick carries where its items go beside the
-/// decision, as its decider handed it over: the list leaves in the
-/// frame as it was filled, with the word of the one key. No lease
-/// stands for an encoder. A pick that hands none carries no such field.
 #[test]
 fn an_encode_requests_pick_carries_each_items_encoder_beside_the_decision() {
     let mut targets = Targets::new();
@@ -1234,10 +1107,6 @@ fn an_encode_requests_pick_carries_each_items_encoder_beside_the_decision() {
     assert_eq!(plain.encode, None);
 }
 
-/// A decision that drew counted no survivor, and the wire says so in
-/// the contract's two words: `survivors` stays unset, which is no
-/// count and no zero, and `drew_first` is set. The trace's other facts
-/// leave as a counted trace's do.
 #[test]
 fn a_drawn_decisions_trace_says_drew_first_and_carries_no_count() {
     let mut targets = Targets::new();
@@ -1299,8 +1168,6 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
         );
         assert_eq!((trace, leases), (Some(wire_trace()), 0));
     }
-    // A limit's refusal that no retry helps: its name is written as it is,
-    // and its hint of zero as zero.
     let limited = Decision::Shed(Shed {
         reason: ShedReason::FlowLimit,
         emptied_by: decision::ADMISSION_LIMIT,
@@ -1337,9 +1204,6 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
     assert_eq!((trace, leases), (Some(wire_trace()), 0));
 }
 
-/// A limit's shed crosses with the amount that had no room, each amount
-/// under its own value. A shed that names none writes the field's zero
-/// ([`a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait`]).
 #[test]
 fn a_limits_shed_names_the_amount_with_no_room() {
     for (amount, wire) in [

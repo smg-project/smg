@@ -1,6 +1,3 @@
-//! A document declares signals, and a stage a host registers reads one
-//! beside the rows: by the row's position and the signal's column.
-
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 
 use std::sync::{Arc, Mutex};
@@ -15,10 +12,8 @@ use smg_grand_central::{
     stages::{Lifecycle, StageBuild, StageRegistry},
 };
 
-/// The decisions' instant on the host's clock.
 const NOW: u64 = 10_000_000;
 
-/// What one row read: its worker's id, then the two signals' values.
 type Read = (u64, Option<f64>, Option<f64>);
 
 #[derive(Debug, serde::Deserialize)]
@@ -28,7 +23,6 @@ struct Names {
     second: String,
 }
 
-/// Reads two signals of every row it is asked and records what it read.
 #[derive(Debug)]
 struct ReadsTwo {
     first: SignalColumn,
@@ -68,7 +62,6 @@ impl Scorer for ReadsTwo {
     }
 }
 
-/// The stock stages and `reads-two`, which records into `seen`.
 fn catalog(seen: &Arc<Mutex<Vec<Read>>>) -> StageRegistry {
     let seen = Arc::clone(seen);
     let mut catalog = StageRegistry::builtin();
@@ -85,8 +78,7 @@ fn catalog(seen: &Arc<Mutex<Vec<Read>>>) -> StageRegistry {
     catalog
 }
 
-/// Two signals, and one profile whose scorer reads `pending` first and
-/// `free` second. In name order `free` is column 0 and `pending` column 1.
+/// In name order `free` is column 0 and `pending` column 1.
 const DOCUMENT: &str = "apiVersion: smg.policy/v1
 signals:
   pending: { unit: tokens, max_age_ms: 4000 }
@@ -102,7 +94,6 @@ fn document(text: &str) -> PolicySpec {
     serde_yaml::from_str(text).expect("a well-formed document")
 }
 
-/// `DOCUMENT`'s engine and the record its scorer writes.
 fn engine() -> (Engine, Arc<Mutex<Vec<Read>>>) {
     let seen = Arc::default();
     let engine = document(DOCUMENT)
@@ -126,8 +117,6 @@ fn cell(value: f64, age_micros: u64) -> SignalCell {
     SignalCell::of(value, NOW - age_micros)
 }
 
-/// One decision over `rows` with `cells` on the request's facts; what the
-/// scorer read.
 fn reads(rows: &[Candidate], cells: Option<&SignalCells>) -> Vec<Read> {
     let (engine, seen) = engine();
     let mut facts = RequestFacts::default();
@@ -171,7 +160,6 @@ fn a_document_with_signals_round_trips_in_name_order_and_moves_the_digest() {
         declared.digest().expect("a digest").to_string(),
         bare.digest().expect("a digest").to_string()
     );
-    // The resolved list: a name's place is its column, with its unit.
     let applied = AppliedSpec::validate_in(&declared, &catalog(&Arc::default()), &[])
         .expect("the document validates");
     let listed: Vec<_> = applied
@@ -203,9 +191,6 @@ fn the_signals_section_refuses_each_bad_entry_by_its_path() {
         .map(|n| format!("  s{n}: {{ unit: tokens }}\n"))
         .collect();
     assert_eq!(refusal(&many), "signals lists 65 entries; at most 64");
-    // Visible ASCII alone, so a unit's bytes are its characters and no
-    // space hides at an end: the third is two characters and three bytes,
-    // the fourth holds a tab, the last a space.
     for unit in [
         String::new(),
         "u".repeat(32),
@@ -229,10 +214,6 @@ fn the_signals_section_refuses_each_bad_entry_by_its_path() {
         refusal("  held: { unit: tokens, max_age_ms: 3600000 }\n"),
         "signals.held.max_age_ms = 3600000 is not a whole number from 1 to 3599999"
     );
-    // The longest name, the longest unit, the longest age and the most
-    // signals are taken.
-    // The unit holds both ends of its alphabet: an exclamation mark and a
-    // tilde.
     let longest = format!(
         "  {}: {{ unit: \"!{}~\", max_age_ms: 3599999 }}\n",
         "a".repeat(63),
@@ -275,8 +256,6 @@ fn a_stage_reads_each_rows_value_by_its_position_and_none_past_its_age() {
     // Sampled a microsecond after the decision's instant: a source's
     // clock may run ahead of the host's.
     let ahead = |value| SignalCell::of(value, NOW + 1);
-    // A row's cells in the order of the names: `free`, then `pending`,
-    // whose maximum age is 4 s.
     let cells = [
         cell(10.0, 9_000_000),
         cell(1.0, 4_000_000),
@@ -290,12 +269,9 @@ fn a_stage_reads_each_rows_value_by_its_position_and_none_past_its_age() {
     assert_eq!(
         reads(&rows, Some(&SignalCells::new(cells.to_vec(), 2))),
         [
-            // `free` has no maximum age; `pending` at exactly its own is read.
             (31, Some(1.0), Some(10.0)),
-            // No value, and a value one microsecond too old.
             (32, None, None),
             (33, Some(3.0), Some(30.0)),
-            // A value sampled after the decision's instant is read.
             (34, Some(4.0), Some(40.0)),
         ]
     );
@@ -304,8 +280,6 @@ fn a_stage_reads_each_rows_value_by_its_position_and_none_past_its_age() {
 #[test]
 fn a_cell_of_no_number_reads_as_no_value_whatever_its_instant() {
     let rows = rows(&[31]);
-    // Sampled this instant, and no number: the cell of no value under
-    // another stamp. The largest finite value is a value.
     let cells = [cell(f64::NAN, 0), cell(f64::MAX, 0)];
     assert_eq!(
         reads(&rows, Some(&SignalCells::new(cells.to_vec(), 2))),
@@ -318,7 +292,6 @@ fn a_cell_of_no_number_reads_as_no_value_whatever_its_instant() {
 #[should_panic(expected = "a signal's value is finite: no source states another")]
 fn a_debug_build_refuses_a_value_that_is_not_finite() {
     let rows = rows(&[31]);
-    // A host writes what it computed: an overflow, a division by zero.
     let cells = [cell(f64::INFINITY, 0), cell(1.0, 0)];
     let _ = reads(&rows, Some(&SignalCells::new(cells.to_vec(), 2)));
 }
@@ -341,8 +314,6 @@ fn each_side_of_a_pair_reads_its_own_pools_cells() {
         .validate_in(&catalog(&seen), &[])
         .expect("the document validates");
     let (prefills, decodes) = (rows(&[31]), rows(&[41]));
-    // Position 0 holds another value in each pool, and a third on the
-    // request, which names neither pool's rows.
     let of = |free, pending| [cell(free, 0), cell(pending, 0)];
     let (prefill, decode, request) = (of(1.0, 2.0), of(3.0, 4.0), of(5.0, 6.0));
     let prefill = SignalCells::new(prefill.to_vec(), 2);
@@ -382,7 +353,6 @@ fn each_side_of_a_pair_reads_its_own_pools_cells() {
 fn cells_that_end_before_the_rows_read_no_value_past_their_end() {
     let (engine, seen) = engine();
     let rows = rows(&[31, 32]);
-    // The cells of one row, for two.
     let cells = SignalCells::new(vec![cell(10.0, 0), cell(1.0, 0)], 2);
     let mut facts = RequestFacts::default();
     facts.now_micros = NOW;
@@ -401,8 +371,7 @@ fn cells_that_end_before_the_rows_read_no_value_past_their_end() {
 fn a_column_past_a_rows_cells_reads_no_value() {
     let (engine, seen) = engine();
     let rows = rows(&[31, 32]);
-    // One cell a row under a document of two signals: the second column
-    // of a row would be the next row's first.
+    // With one cell per row under two signals, a row's second column would be the next row's first.
     let cells = SignalCells::new(vec![cell(10.0, 0), cell(20.0, 0)], 1);
     let mut facts = RequestFacts::default();
     facts.now_micros = NOW;
@@ -429,7 +398,6 @@ fn a_profile_declares_the_signal_cells_only_where_a_stage_resolved_a_signal() {
     let (reading, _) = engine();
     assert!(reading.needs().signal_cells);
     assert!(reading.needs_for("m", Phase::Single).signal_cells);
-    // The signals are declared and no stage reads one.
     let unread = DOCUMENT.replace(
         "- reads-two: { first: pending, second: free }",
         "- least-requests",
@@ -439,8 +407,6 @@ fn a_profile_declares_the_signal_cells_only_where_a_stage_resolved_a_signal() {
     assert!(!unread.needs_for("m", Phase::Single).signal_cells);
 }
 
-/// A scorer whose needs say `declares` and whose build resolves `free`
-/// where `resolves` is set.
 #[derive(Debug)]
 struct Mismatched {
     declares: bool,
@@ -505,8 +471,6 @@ fn a_stage_whose_needs_and_build_disagree_on_the_signal_cells_is_refused() {
     );
 }
 
-/// A filter and a picker whose needs say `declares`. Neither is built
-/// under a context, so neither resolves a column.
 #[derive(Debug)]
 struct Declares {
     declares: bool,
@@ -553,14 +517,8 @@ impl Picker for Declares {
     }
 }
 
-/// A stage the catalog builds with no context resolves no signal, so one
-/// that declares the cells would have a host hand cells nothing reads. It
-/// is refused as a stage a factory built is, and the refusal ends with
-/// what its author can do: a scorer bare and under a weight, a filter and
-/// a picker.
 #[test]
 fn a_stage_built_with_no_context_that_declares_the_signal_cells_is_refused() {
-    // Whether the validated engine declares the cells, or the refusal.
     let validated = |catalog: &StageRegistry, text: &str| {
         document(text)
             .validate_in(catalog, &[])
@@ -683,8 +641,6 @@ profiles:
 ";
         document(text).validate_in(&catalog, &[])
     };
-    // A filter that keeps a column and says nothing would be handed no
-    // cells: it is refused where its context is made, as a scorer is.
     assert_eq!(
         validated(false)
             .map(|_| ())
@@ -697,7 +653,6 @@ profiles:
     );
     let engine = validated(true).expect("validates");
     assert!(engine.profiles()[0].needs().signal_cells);
-    // Rows 31 and 32 hold 9 and 3 pending tokens: the second alone stays.
     let rows = rows(&[31, 32]);
     let cells = SignalCells::new(vec![cell(9.0, 0), cell(3.0, 0)], 1);
     let mut facts = RequestFacts::default();
@@ -747,8 +702,6 @@ fn a_signal_declares_how_several_ranks_make_one_value_and_the_sum_is_left_unwrit
             serde_json::from_str(&serde_json::to_string(&written).expect("JSON"))
                 .expect("its own JSON");
         assert_eq!(read, written, "{word}");
-        // The sum written out is the document that leaves it out: one
-        // canonical form and one digest. Any other word moves both.
         let same = written.digest().expect("a digest").to_string()
             == plain.digest().expect("a digest").to_string();
         assert_eq!(same, declared == AcrossRanks::Sum, "{word}");
@@ -762,7 +715,6 @@ fn a_signal_declares_how_several_ranks_make_one_value_and_the_sum_is_left_unwrit
 #[test]
 fn a_host_refills_its_cells_in_place_and_the_next_decision_reads_them() {
     let rows = rows(&[31, 32]);
-    // A row's cells in the order of the names: `free`, then `pending`.
     let first = [cell(10.0, 0), cell(1.0, 0), cell(20.0, 0), cell(2.0, 0)];
     let mut cells = SignalCells::new(first.to_vec(), 2);
     assert_eq!(
@@ -793,8 +745,6 @@ fn the_default_cells_read_no_value() {
     );
 }
 
-/// A picker built under a context is held to its word on the signal cells
-/// as a scorer is: the one maker of a context holds every kind of stage.
 #[test]
 fn a_picker_built_under_a_context_is_held_to_its_word_on_the_cells() {
     let refusal = |declares: bool, resolves: bool| {

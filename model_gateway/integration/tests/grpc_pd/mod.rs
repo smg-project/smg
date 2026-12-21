@@ -1,7 +1,3 @@
-//! Prefill-decode disaggregation integration tests, and the placement read the
-//! prefill-addition and prefill-removal tests share: a completion routed with its
-//! decision record, the prefill worker the bucket policy chose read from it.
-
 use openai_protocol::completion::CompletionRequest;
 use smg::{middleware::TenantRequestMeta, routers::RouterTrait};
 
@@ -18,7 +14,6 @@ mod grpc_pd_prefill_removal_test;
 mod grpc_pd_prefill_silence_test;
 mod grpc_pd_prepared_input_test;
 
-/// A non-streaming completion of `words` prompt words for `model`, eight output tokens.
 #[expect(clippy::unwrap_used, reason = "test helper")]
 fn completion_request(model: &str, words: usize) -> CompletionRequest {
     serde_json::from_value(serde_json::json!({
@@ -30,8 +25,6 @@ fn completion_request(model: &str, words: usize) -> CompletionRequest {
     .unwrap()
 }
 
-/// The prefill worker the bucket policy chose for a completion of `words` prompt
-/// words, read from the decision record the request asks for.
 #[expect(clippy::expect_used, clippy::unwrap_used, reason = "test helper")]
 async fn prefill_worker_for(
     router: &dyn RouterTrait,

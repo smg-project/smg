@@ -1,7 +1,3 @@
-//! Exercise both regular Responses streaming entry points through a real gRPC
-//! worker connection. Responses streams end with a JSON terminal event, rather
-//! than the Chat Completions `[DONE]` sentinel.
-
 use std::{error::Error, sync::Arc, time::Duration};
 
 use axum::{body::to_bytes, http::StatusCode};
@@ -80,7 +76,6 @@ async fn responses_result_with_finishes(
     .await
 }
 
-/// The same case under an `input` of its own: a request may declare tools inside an input item.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -174,10 +169,8 @@ async fn responses_result_for_input(
     context.worker_registry.register(worker).unwrap();
     let router = RouterFactory::create_router(&context).await.unwrap();
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    // Every path persists its final object, the regular MCP stream included
-    // (its final object is read before the terminal event): exercise real
-    // storage on all of them, so a stored status that disagrees with the wire
-    // (a failed tool loop stored as completed) is caught here.
+    // Every path persists its final object, the regular MCP stream included: real storage on all of
+    // them catches a stored status that disagrees with the wire.
     let request = serde_json::from_value(json!({
         "model": MODEL, "input": input, "stream": stream, "store": true,
         "max_output_tokens": 16, "tools": tools, "max_tool_calls": max_tool_calls,
@@ -304,10 +297,6 @@ async fn regular_responses_stream_ends_with_json_terminal_event() {
     responses_events(json!([])).await;
 }
 
-/// An `mcp` tool that binds no server is refused before the model is asked,
-/// in both response modes, by the rule the HTTP router applies: here a label
-/// without a `server_url` that names no configured server, the case the
-/// sentence's last clause is for.
 #[tokio::test]
 async fn an_mcp_tool_that_binds_no_server_is_refused_in_the_shared_words() {
     for stream in [false, true] {
@@ -397,13 +386,6 @@ async fn mcp_user_tool_limit_emits_completed_terminal_response() {
     }
 }
 
-/// A server tool call that fails, streamed through the gateway's own tool
-/// loop: the call closes under `response.mcp_call.failed` and then its
-/// `response.output_item.done` with a `failed` item, and no
-/// `response.mcp_call.completed` is sent. The HTTP router's loop closes a
-/// failed call under the same event
-/// (`a_streamed_mcp_call_that_failed_closes_under_the_failed_event` in the
-/// API tests); the two tests hold the two loops to it.
 #[tokio::test]
 async fn a_failed_mcp_call_closes_under_the_failed_event() {
     let mut mcp = common::mock_mcp_server::MockFailingMCPServer::start("the tool is down")
@@ -420,7 +402,6 @@ async fn a_failed_mcp_call_closes_under_the_failed_event() {
     )
     .await;
     mcp.stop().await;
-    // The call's close: its sub-event, and the status of the item behind it.
     let closes: Vec<(&str, &str)> = events
         .windows(2)
         .filter(|pair| {
@@ -446,10 +427,8 @@ async fn a_failed_mcp_call_closes_under_the_failed_event() {
     );
 }
 
-/// The request's cap reached: the loop runs the permitted call, then gives the
-/// model one final turn on its result with the server tools withheld, so the
-/// response ends with the model's answer and `completed`, no error and no
-/// incomplete reason (the public contract at `max_tool_calls`), in both forms.
+/// The request's cap reached: the loop runs the permitted call, then gives the model one final turn
+/// with server tools withheld, ending `completed` with no error and no incomplete reason.
 #[tokio::test]
 async fn mcp_user_cap_ends_with_the_models_final_turn_in_both_response_modes() {
     for stream in [false, true] {
@@ -521,7 +500,6 @@ async fn mcp_call_safety_limit_emits_failed_terminal_response() {
     );
 }
 
-/// Exercise the same generated MCP batch through both regular Responses paths.
 async fn mcp_cap_response(
     stream: bool,
     cap: Option<u32>,
@@ -561,7 +539,6 @@ async fn mcp_cap_response(
     Ok(response)
 }
 
-/// Check retained MCP results, including which calls from each batch ran.
 fn assert_executed_mcp_queries(response: &Value, expected: &[&str]) {
     assert!(response["output"].is_array(), "{response}");
     let calls: Vec<_> = response["output"]
@@ -624,9 +601,6 @@ async fn mcp_cap_executes_allowed_prefix_of_parallel_batch() {
     }
 }
 
-/// The anchor events of the calls on a Responses stream, each with its
-/// call's ordinal (0 for the first call the stream opens): the call's item
-/// opened, its arguments complete, its result, its item closed.
 fn call_anchor_events(events: &[Value]) -> Vec<(usize, &'static str)> {
     let mut opened: Vec<u64> = Vec::new();
     let mut anchors = Vec::new();
@@ -652,18 +626,13 @@ fn call_anchor_events(events: &[Value]) -> Vec<(usize, &'static str)> {
     anchors
 }
 
-/// The stream of the OpenAI-mode route for a turn in which the upstream asks
-/// for two tools at once (the mock worker's two-call turn), over a mock MCP
-/// server that runs both.
 async fn openai_mode_two_call_events(
     max_tool_calls: Option<u32>,
 ) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
     openai_mode_tool_turn_events("ask for two tools in one turn", max_tool_calls).await
 }
 
-/// The stream of the OpenAI-mode route for a streamed tool turn of the mock
-/// worker, over a mock MCP server that runs its calls. The `instructions`
-/// choose the turn the mock worker streams.
+/// `instructions` choose the mock worker's turn by a trigger text of `mock_worker/responses.rs`.
 async fn openai_mode_tool_turn_events(
     instructions: &str,
     max_tool_calls: Option<u32>,
@@ -671,8 +640,6 @@ async fn openai_mode_tool_turn_events(
     openai_mode_turn_events(instructions, max_tool_calls, None).await
 }
 
-/// [`openai_mode_tool_turn_events`] for a request that may declare a
-/// function of its own, `own_function`, beside its MCP tool.
 async fn openai_mode_turn_events(
     instructions: &str,
     max_tool_calls: Option<u32>,
@@ -746,12 +713,6 @@ async fn openai_mode_turn_events(
     Ok(events)
 }
 
-/// The gateway's two streamed tool loops write a turn of two calls in one
-/// order: each call whole (its item opened, its arguments, its result, its
-/// item closed) before the next call opens. The gRPC route's loop and the
-/// OpenAI-mode route's loop are read here side by side on such a turn, so
-/// neither can move to another order alone. A loop that left the upstream's
-/// turn at its first call would write one call here, not two.
 #[tokio::test]
 async fn both_streamed_tool_loops_write_a_turn_of_two_calls_call_by_call() {
     let mut mcp = common::mock_mcp_server::MockMCPServer::start()
@@ -793,10 +754,6 @@ async fn both_streamed_tool_loops_write_a_turn_of_two_calls_call_by_call() {
     );
 }
 
-/// The same turn of two calls on the OpenAI-mode route against an allowance
-/// of one call. The first call runs. The second, which the loop meets at its
-/// second hand-over of the one upstream stream, is closed as not executed,
-/// and the terminal says why.
 #[tokio::test]
 async fn the_openai_mode_loop_stops_a_turn_of_two_calls_at_an_allowance_of_one() {
     let events = openai_mode_two_call_events(Some(1)).await.unwrap();
@@ -827,13 +784,9 @@ async fn the_openai_mode_loop_stops_a_turn_of_two_calls_at_an_allowance_of_one()
     );
 }
 
-/// An upstream may close a function call without streaming its arguments:
-/// the closing item alone carries them. On the OpenAI-mode route the tool
-/// then runs with those arguments, as it does when they are streamed, and
-/// not with an empty object.
 #[tokio::test]
 async fn a_call_closed_with_no_argument_delta_runs_with_its_closing_items_arguments() {
-    // No trigger text of the mock worker: its default turn, which streams the arguments.
+    // Not a trigger text: the mock's default turn, which streams the arguments.
     let streamed = openai_mode_tool_turn_events("stream the arguments of the call", None)
         .await
         .unwrap();
@@ -862,9 +815,6 @@ async fn a_call_closed_with_no_argument_delta_runs_with_its_closing_items_argume
     );
 }
 
-/// The `mcp_call` items a stream closed, in the order it closed them: the
-/// arguments of each, and whether its output is the mock search's answer to
-/// the query those arguments name.
 fn closed_calls(events: &[Value]) -> Vec<(&str, bool)> {
     events
         .iter()
@@ -887,11 +837,6 @@ fn closed_calls(events: &[Value]) -> Vec<(&str, bool)> {
         .collect()
 }
 
-/// An upstream may interleave the events of two calls: the second call's
-/// item opens and its arguments begin before the first call closes. On the
-/// OpenAI-mode route each call then runs once, at its own closing event and
-/// with its own whole arguments: the first call's closing event does not
-/// run the second with the part of its arguments read so far.
 #[tokio::test]
 async fn two_interleaved_calls_each_run_with_their_own_whole_arguments() {
     let events = openai_mode_tool_turn_events("interleave two calls in one turn", None)
@@ -907,8 +852,6 @@ async fn two_interleaved_calls_each_run_with_their_own_whole_arguments() {
     );
 }
 
-/// The `mcp_call` items a response lists, each as its status and its
-/// arguments.
 fn listed_calls(response: &Value) -> Vec<(&str, &str)> {
     response["output"]
         .as_array()
@@ -924,15 +867,10 @@ fn listed_calls(response: &Value) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// A turn the upstream ends in order while its second call never read a
-/// closing event. That call does not run: the first call's closing event
-/// does not run it with the part of its arguments read so far. Behind the
-/// call that ran it is closed as not executed, the way a cut turn closes
-/// such a call: no item the stream announced stays open, and the final
-/// response lists it so at its place.
+/// A turn the upstream ends in order while its second call never read a closing event does not run
+/// that call; it is closed as not executed.
 #[tokio::test]
 async fn a_call_the_upstream_never_closes_is_closed_as_not_executed() {
-    // The call opens before the first call closes, or behind its hand-over.
     for turn in [
         "never close the second call",
         "open a second call late and leave it open",
@@ -972,9 +910,6 @@ fn unclosed_call_is_closed_as_not_executed(events: &[Value]) {
     );
 }
 
-/// An upstream may close its calls in another order than it opened them.
-/// Each runs at its own closing event, and the final response lists them
-/// by the output index the stream gave each, not in the order they ran.
 #[tokio::test]
 async fn calls_closed_in_reverse_order_are_listed_by_their_output_index() {
     let events = openai_mode_tool_turn_events("close the second call first", None)
@@ -995,11 +930,6 @@ async fn calls_closed_in_reverse_order_are_listed_by_their_output_index() {
     );
 }
 
-/// A streamed turn that calls a function the request declares itself, on a
-/// request that also holds an MCP tool: the call is the client's to run. It
-/// reaches the client as the upstream wrote it, a `function_call` item with
-/// its argument deltas, no `mcp_call` item is written for it, and the one
-/// terminal response lists the call once.
 #[tokio::test]
 async fn a_call_for_a_request_function_is_streamed_to_the_client_as_its_own() {
     let events = openai_mode_turn_events(
@@ -1129,19 +1059,14 @@ async fn mcp_usage_includes_every_model_call_in_both_modes() {
         let response = mcp_cap_response(stream, Some(1), 1, "completed")
             .await
             .unwrap();
-        // Three model requests: one executed call, the call past the cap
-        // (hidden), and the final turn made with the server tools withheld,
-        // whose call is hidden too.
+        // Three model requests: one executed call, the call past the cap (hidden), and the final
+        // turn with server tools withheld, whose call is hidden too.
         assert_eq!(response["usage"]["input_tokens"], 3, "{response}");
         assert_eq!(response["usage"]["output_tokens"], 9, "{response}");
         assert_eq!(response["usage"]["total_tokens"], 12, "{response}");
     }
 }
 
-/// The final turn after the request's cap is scanned for calls as every turn
-/// is, while no server tool is offered: a server call the model repeats on it
-/// is parsed and hidden (not run, not handed to the client as a function),
-/// never left in the message text as the raw call markup, in both forms.
 #[tokio::test]
 async fn mcp_final_turn_hides_a_repeated_server_call_instead_of_leaking_its_markup() {
     for stream in [false, true] {
@@ -1205,8 +1130,6 @@ async fn mcp_unfinished_generation_never_dispatches_tools() {
 
 #[tokio::test]
 async fn mcp_call_without_json_arguments_never_dispatches() {
-    // The parser names the server call, but the output ends before the
-    // call's arguments start.
     for stream in [false, true] {
         let mut mcp = common::mock_mcp_server::MockMCPServer::start()
             .await
@@ -1231,7 +1154,6 @@ async fn mcp_call_without_json_arguments_never_dispatches() {
 
 #[tokio::test]
 async fn mcp_call_without_arguments_runs_with_an_empty_object() {
-    // A whole server call that takes no arguments.
     for stream in [false, true] {
         let mut mcp = common::mock_mcp_server::MockMCPServer::start()
             .await
@@ -1437,9 +1359,6 @@ async fn engine_error_never_dispatches_mcp_calls() {
     }
 }
 
-/// A server call under `require_approval: always` is held, streamed or not: the tool does not
-/// run and its call closes as failed with the approval error. The same holds where the request
-/// declares the server inside an `additional_tools` input item and has no top-level `tools`.
 #[tokio::test]
 async fn a_call_that_waits_for_approval_does_not_run() {
     for (in_input, stream) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1485,9 +1404,6 @@ async fn a_call_that_waits_for_approval_does_not_run() {
     }
 }
 
-/// The object form of `require_approval` holds a call the same way, streamed or not: a tool
-/// its `always` filter names does not run and its call closes as failed with the approval
-/// error; a tool the filter does not name runs as it does with no approval asked.
 #[tokio::test]
 async fn a_call_an_always_filter_names_does_not_run() {
     for (named, stream) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -1533,9 +1449,6 @@ async fn a_call_an_always_filter_names_does_not_run() {
     }
 }
 
-/// Continuing a stored mixed client + MCP turn via `previous_response_id` must
-/// succeed for DeepSeek and OpenAI models in both streaming and non-streaming
-/// modes, rather than rejecting the client's `function_call_output` with 400.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -1694,10 +1607,6 @@ async fn continuing_a_mixed_client_and_mcp_turn_succeeds_for_contract_models() {
     }
 }
 
-/// Continuing the two-iteration MCP-then-client handoff (without intervening
-/// reasoning) via `previous_response_id` must replay the iteration-1 MCP call
-/// and iteration-2 client call in separate assistant turns, so single-call chat
-/// templates keep rendering and dependent calls are not merged.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -1860,10 +1769,6 @@ async fn continuing_an_iterated_mcp_to_client_handoff_keeps_generations_separate
     }
 }
 
-/// When a Responses MCP tool loop resolves a model on turn 1 and that canonical
-/// model is later removed and re-pointed as an alias of another model during
-/// the tool call, turn 2 must fail explicitly instead of following the alias
-/// index and sending turn 1's tokenizer IDs to the replacement model.
 #[tokio::test]
 async fn mcp_tool_loop_fails_explicitly_when_canonical_model_is_repointed() {
     use std::sync::{

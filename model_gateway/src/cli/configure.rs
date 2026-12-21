@@ -1,7 +1,5 @@
-//! Phase 1b to phase 3 of the start-up, on the parsed arguments: the secrets'
-//! sources resolved into the flag fields, the start-up announced, and the
-//! server configuration assembled from the flags (`CliArgs::configure`).
-//! The parent module declares the argument structs that clap builds.
+//! Phase 1b to phase 3 of the start-up: secrets resolved into the flag fields, the start-up
+//! announced, and the server configuration assembled from the flags.
 
 use std::{collections::HashMap, io};
 
@@ -39,6 +37,7 @@ use crate::{
     mesh::discovery::MeshDiscoveryConfig,
     observability::metrics::PrometheusConfig,
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
+    routers::common::placement::NO_PLAN_BOUND_CODE,
     secrets::SecretFiles,
     server::{
         posture::{SecretSource, SecretSources},
@@ -53,14 +52,8 @@ enum OracleConnectSource {
 }
 
 impl CliArgs {
-    /// Phase 1b, resolve: the secrets the environment or a file may give in
-    /// the command line's place, read into the flag fields so the phases
-    /// after this one read flags alone; where each came from is kept for
-    /// the start-up record. One rule for every secret: the command line
-    /// beats the environment, and a value from either together with a file
-    /// is refused rather than ranked. A store URL is read for the selected
-    /// history backend alone, as its flag is. The environment lookup is a
-    /// parameter so a test need not touch the process environment.
+    /// Phase 1b: the command line beats the environment, and a value from either together with a
+    /// file is refused rather than ranked.
     pub(crate) fn resolve_secret_sources(&mut self, env: EnvLookup<'_>) -> ConfigResult<()> {
         let mut sources = SecretSources::default();
         let mut files = SecretFiles::default();
@@ -130,7 +123,6 @@ impl CliArgs {
 }
 
 impl CliArgs {
-    /// Preserve legacy readiness unless a role threshold was explicitly configured.
     fn pd_readiness_config(&self) -> Option<PdReadinessConfig> {
         let configured = self.routing.readiness_prefill_expected_workers.is_some()
             || self.routing.readiness_prefill_min_healthy_workers.is_some()
@@ -158,12 +150,9 @@ impl CliArgs {
         })
     }
 
-    /// Build control plane authentication configuration from CLI args. A
-    /// configuration that asks for authentication but cannot be honoured
-    /// (a malformed key entry, an issuer without an audience or the reverse)
-    /// is an error: silently dropping it would start the control plane open.
+    /// A configuration that asks for authentication but cannot be honoured is an error: silently
+    /// dropping it would start the control plane open.
     pub(crate) fn build_control_plane_auth_config(&self) -> ConfigResult<ControlPlaneAuthConfig> {
-        // Build JWT config if issuer and audience are provided
         let jwt = match (
             &self.integrations.jwt_issuer,
             &self.integrations.jwt_audience,
@@ -200,7 +189,6 @@ impl CliArgs {
             (None, None) => None,
         };
 
-        // Build API keys from CLI args; one malformed entry refuses the start
         let api_keys = self
             .integrations
             .control_plane_api_keys
@@ -216,8 +204,6 @@ impl CliArgs {
     }
 
     fn determine_connection_mode(worker_urls: &[String]) -> ConnectionMode {
-        // First worker URL that declares ipc:// or grpc:// wins; http:// and bare
-        // host:port fall through to the HTTP default. See ConnectionMode::from_url.
         worker_urls
             .iter()
             .find_map(|url| match ConnectionMode::from_url(url) {
@@ -227,8 +213,6 @@ impl CliArgs {
             .unwrap_or(ConnectionMode::Http)
     }
 
-    /// The worker discovery provider selected by either spelling:
-    /// `--service-discovery` is `--discovery-provider kubernetes`.
     fn selected_discovery_provider(&self) -> Option<DiscoveryProvider> {
         if self.discovery.service_discovery {
             Some(DiscoveryProvider::Kubernetes)
@@ -237,9 +221,6 @@ impl CliArgs {
         }
     }
 
-    /// Discovery and controllers can supply gRPC workers even when no startup URL names one.
-    /// Keep native SGLang EPD on its own router and let validation reject a
-    /// provider-only gateway under a controller.
     pub(super) fn igw_mode(&self) -> (bool, Option<&'static str>) {
         if self.routing.enable_igw || self.is_sglang_epd() {
             return (self.routing.enable_igw, None);
@@ -259,10 +240,6 @@ impl CliArgs {
         (true, Some(why))
     }
 
-    /// The `key=value` entries of a discovery label selector as a map. One
-    /// argument may carry several entries separated by whitespace, the form
-    /// a quoted chart value or an operator passes, as the launcher reads it;
-    /// every token has passed `validate_flag_formats`.
     fn parse_label_selector(selector_list: &[String]) -> HashMap<String, String> {
         let tokens: Vec<String> = selector_list
             .iter()
@@ -272,8 +249,7 @@ impl CliArgs {
         Self::parse_selector(&tokens)
     }
 
-    /// The `key=value` entries of a list as a map. Every list this reads has
-    /// passed `validate_flag_formats`, so no entry lacks a `=`.
+    /// Every list this reads has passed `validate_flag_formats`, so no entry lacks a `=`.
     fn parse_selector(selector_list: &[String]) -> HashMap<String, String> {
         let mut map = HashMap::new();
         for item in selector_list {
@@ -286,8 +262,6 @@ impl CliArgs {
         map
     }
 
-    /// The metrics bind host: `--prometheus-host`, or the unspecified address
-    /// of `--host`'s family when it is not given.
     pub(crate) fn metrics_host(&self) -> String {
         self.serving
             .prometheus_host
@@ -307,7 +281,6 @@ impl CliArgs {
         })
     }
 
-    /// Build mesh settings from the integration flags, validating addresses and TLS pairs.
     pub(crate) fn build_mesh_server_config(&self) -> ConfigResult<Option<MeshServerConfig>> {
         if !self.integrations.enable_mesh {
             return Ok(None);
@@ -336,11 +309,8 @@ impl CliArgs {
             })
             .collect::<ConfigResult<Vec<_>>>()?;
 
-        // Port 0 parses fine as a socket address, but it is meaningless as an
-        // advertised one: peers gossip this port and cannot dial an ephemeral
-        // bind. It would also reach router discovery as the fallback mesh port
-        // for Pods whose annotation is missing or invalid, publishing `IP:0`
-        // peers into the cluster state.
+        // Port 0 is meaningless as an advertised mesh port: peers gossip this port and cannot dial
+        // an ephemeral bind.
         if self.integrations.mesh_port == 0 {
             return Err(ConfigError::InvalidValue {
                 field: "mesh_port".to_string(),
@@ -351,8 +321,6 @@ impl CliArgs {
             });
         }
 
-        // The mesh port against the other listeners' is checked in
-        // `server::startup`, for every way the server configuration is built.
         let bind_addr = Self::parse_mesh_socket_addr(
             &self.integrations.mesh_host,
             self.integrations.mesh_port,
@@ -388,9 +356,6 @@ impl CliArgs {
         }))
     }
 
-    /// The mesh mTLS configuration from `--mesh-tls-ca-cert`, `--mesh-tls-cert`
-    /// and `--mesh-tls-key` (all three or none, which the parser enforces);
-    /// each file has to be readable at start-up, not at the first dial.
     fn mesh_mtls_config(&self) -> ConfigResult<Option<MTLSConfig>> {
         let (Some(ca), Some(cert), Some(key)) = (
             &self.integrations.mesh_tls_ca_cert,
@@ -418,9 +383,8 @@ impl CliArgs {
         }))
     }
 
-    /// Select the main routing policy. A policy document replaces the
-    /// routing flags, so the line names no policy beside one: the
-    /// configuration's default stands in, and the document decides.
+    /// A policy document replaces the routing flags, so with no policy named the configuration's
+    /// default stands in and the document decides.
     fn routing_policy(&self) -> PolicyConfig {
         match self.routing.policy.as_deref() {
             Some(policy) => self.parse_policy(policy),
@@ -429,7 +393,6 @@ impl CliArgs {
         }
     }
 
-    /// Build a routing policy with the same per-policy defaults as the CLI flags.
     fn parse_policy(&self, policy_str: &str) -> PolicyConfig {
         match policy_str {
             "random" => PolicyConfig::Random,
@@ -517,7 +480,6 @@ impl CliArgs {
         }
     }
 
-    /// Load the optional storage schema, reporting file and YAML errors as configuration errors.
     fn load_schema_config(&self) -> ConfigResult<Option<SchemaConfig>> {
         match &self.model.schema_config {
             Some(path) => {
@@ -535,7 +497,6 @@ impl CliArgs {
         }
     }
 
-    /// Prefer an explicit Oracle DSN; otherwise require both wallet path and TNS alias.
     fn resolve_oracle_connect_details(&self) -> ConfigResult<OracleConnectSource> {
         if let Some(dsn) = self.integrations.oracle_dsn.clone() {
             return Ok(OracleConnectSource::Dsn { descriptor: dsn });
@@ -561,7 +522,6 @@ impl CliArgs {
         })
     }
 
-    /// Build Oracle storage settings after validating authentication and pool bounds.
     pub(crate) fn build_oracle_config(
         &self,
         schema: Option<SchemaConfig>,
@@ -643,7 +603,6 @@ impl CliArgs {
         Ok(ocf)
     }
 
-    /// Build PostgreSQL storage settings, requiring a URL and valid pool bounds.
     pub(crate) fn build_postgres_config(
         &self,
         schema: Option<SchemaConfig>,
@@ -672,7 +631,6 @@ impl CliArgs {
         Ok(pcf)
     }
 
-    /// Build Redis storage settings, requiring a URL and a nonzero pool size.
     pub(crate) fn build_redis_config(
         &self,
         schema: Option<SchemaConfig>,
@@ -711,23 +669,14 @@ impl CliArgs {
         Ok(rcf)
     }
 
-    /// The flags whose value has a required shape and whose raw form never
-    /// reaches `RouterConfig`, refused by name when the shape is wrong: a
-    /// wrong shape used to be dropped or passed on in silence. The shapes of
-    /// the fields `RouterConfig` carries (the CORS origins, the health-check
-    /// endpoint, the request-id header names, the storage-context header
-    /// names, an empty API key) are checked by `ConfigValidator`, on every
-    /// construction path.
+    /// Only flags whose raw form never reaches `RouterConfig`: a field it carries is checked by
+    /// `ConfigValidator`, which every construction path runs.
     fn validate_flag_formats(&self) -> ConfigResult<()> {
         let invalid = |field: &str, value: &str, reason: &str| ConfigError::InvalidValue {
             field: field.to_string(),
             value: value.to_string(),
             reason: reason.to_string(),
         };
-        // `cors_allowed_origins`, the health-check endpoint, the request-id
-        // header names and an empty API key are checked by the shared
-        // `ConfigValidator`, which every construction path runs (this CLI
-        // through `builder.build()`).
         PrometheusConfig::validate_duration_buckets(&self.serving.prometheus_duration_buckets)?;
         for entry in &self.serving.storage_context_headers {
             if !entry.contains('=') {
@@ -738,8 +687,6 @@ impl CliArgs {
                 ));
             }
         }
-        // A selector entry without `=` or without a key used to be dropped,
-        // and the selector that remained matched more pods than the line said.
         for (field, entries) in [
             ("selector", &self.discovery.selector),
             ("encode_selector", &self.discovery.encode_selector),
@@ -748,9 +695,6 @@ impl CliArgs {
             ("router_selector", &self.discovery.router_selector),
         ] {
             for entry in entries {
-                // One argument may carry several entries separated by
-                // whitespace; each token is one `key=value`, as the launcher
-                // reads it, and the refusal names the token.
                 let mut tokens = entry.split_whitespace().peekable();
                 if tokens.peek().is_none() {
                     return Err(invalid(field, entry, "expected 'key=value'"));
@@ -783,9 +727,6 @@ impl CliArgs {
         Ok(())
     }
 
-    /// The flags that only act with a companion, named when the companion is
-    /// absent: each used to be ignored in silence. One row per warning, in
-    /// the order they are printed: when it applies, and its text.
     pub(crate) fn ignored_companions(
         &self,
         prefill_urls: &[(String, Option<u16>)],
@@ -795,8 +736,6 @@ impl CliArgs {
         const EPD: &str = "without --epd-disaggregation";
         let pd = self.workers.pd_disaggregation || self.workers.epd_disaggregation;
         let epd = self.workers.epd_disaggregation;
-        // The selectors select Kubernetes pods: another provider ignores them
-        // as the absence of any does.
         let provider = self.selected_discovery_provider();
         let kubernetes = provider == Some(DiscoveryProvider::Kubernetes);
         let selectors = match provider {
@@ -805,8 +744,6 @@ impl CliArgs {
                 format!("under --discovery-provider {provider}: it selects Kubernetes pods")
             }
         };
-        // Two worker sources are both honoured, which is worth a line of its
-        // own, naming the source as it was given.
         let source = if self.discovery.service_discovery {
             "--service-discovery".to_string()
         } else {
@@ -861,9 +798,8 @@ impl CliArgs {
                      the listed workers register first and the discovered ones join them"
                 ),
             ),
-            // Under Grand Central the spec built from the flags takes the
-            // file's classes as its tenants' caps, with the scheduler on
-            // or off.
+            // Under Grand Central the spec built from the flags takes the file's classes as its
+            // tenants' caps, with the scheduler on or off.
             (
                 self.serving.priority_scheduler_config.is_some()
                     && !self.serving.priority_scheduler_enabled
@@ -888,8 +824,7 @@ impl CliArgs {
             .collect()
     }
 
-    /// The companion warnings of [`ignored_companions`](Self::ignored_companions), one
-    /// line each on stderr: the logger is not up when the flags are read.
+    /// One line each on stderr: the logger is not up when the flags are read.
     #[expect(clippy::print_stderr, reason = "pre-logger CLI configuration warnings")]
     fn warn_ignored_companions(
         &self,
@@ -901,9 +836,6 @@ impl CliArgs {
         }
     }
 
-    /// A provider backend takes precedence over EPD, then PD, then regular
-    /// routing over `--worker-urls`. IGW adds routers and policy bindings
-    /// without changing the configured mode.
     fn routing_mode(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -944,12 +876,6 @@ impl CliArgs {
         }
     }
 
-    /// The discovery configuration of the selected provider, or none. The
-    /// Kubernetes flags are ignored under another provider, as they always
-    /// were without discovery; the file, Slurm and Consul flags have no other
-    /// use, so giving them without their provider is an error, as is any of
-    /// those providers without what it cannot run without. The interval applies to whichever
-    /// provider is selected.
     fn discovery_config(&self) -> ConfigResult<Option<DiscoveryConfig>> {
         let provider = self.selected_discovery_provider();
         let incompatible = |reason: &str| {
@@ -1034,14 +960,12 @@ impl CliArgs {
         })
     }
 
-    /// Whether any `--consul-*` flag was given.
     fn has_consul_flags(&self) -> bool {
         self.discovery.consul_service.is_some()
             || self.discovery.consul_address.is_some()
             || self.discovery.consul_datacenter.is_some()
     }
 
-    /// Whether any `--slurm-*` flag was given.
     fn has_slurm_flags(&self) -> bool {
         [
             &self.discovery.slurm_job_name,
@@ -1058,9 +982,8 @@ impl CliArgs {
             || self.discovery.slurm_partition.is_some()
     }
 
-    /// Every worker url the mode starts with, in the order the flags list
-    /// them (encode, prefill, decode for the disaggregated modes): the first
-    /// url that declares a wire protocol decides the connection mode.
+    /// In the order the flags list them (encode, prefill, decode for the disaggregated modes): the
+    /// first url that declares a wire protocol decides the connection mode.
     fn startup_worker_urls(mode: &RoutingMode) -> Vec<String> {
         match mode {
             RoutingMode::Regular { worker_urls }
@@ -1090,10 +1013,8 @@ impl CliArgs {
         }
     }
 
-    /// `--backend` normally only steers the routing mode. Over ZMQ it
-    /// additionally pins the startup workers' runtime: the shared EngineCore
-    /// handshake carries no engine identity, so the wire protocol cannot be
-    /// probed and must be declared. HTTP/gRPC keep auto-detection (None).
+    /// Over ZMQ the EngineCore handshake carries no engine identity, so the runtime cannot be
+    /// probed and must be declared; HTTP/gRPC keep auto-detection (None).
     fn startup_worker_runtime_type(&self, connection_mode: ConnectionMode) -> Option<RuntimeType> {
         if connection_mode != ConnectionMode::Zmq {
             return None;
@@ -1106,10 +1027,6 @@ impl CliArgs {
         }
     }
 
-    /// The `--model-alias` entries as a map. clap validated each entry's
-    /// shape; here only the same alias naming two different canonical models
-    /// is refused, which would make the routing outcome depend on argument
-    /// order.
     fn model_aliases(entries: &[String]) -> ConfigResult<HashMap<String, String>> {
         let mut model_aliases: HashMap<String, String> = HashMap::new();
         for entry in entries {
@@ -1133,13 +1050,10 @@ impl CliArgs {
         Ok(model_aliases)
     }
 
-    /// Whether the flags select native SGLang prepared-input EPD routing.
     fn is_sglang_epd(&self) -> bool {
         self.workers.epd_disaggregation && matches!(self.model.backend, Some(Backend::Sglang))
     }
 
-    /// Effective transport connection mode: native SGLang EPD always runs over gRPC,
-    /// while other modes infer transport from their startup worker URLs.
     fn effective_connection_mode(&self, mode: &RoutingMode) -> ConnectionMode {
         if self.is_sglang_epd() {
             ConnectionMode::Grpc
@@ -1148,8 +1062,6 @@ impl CliArgs {
         }
     }
 
-    /// Effective startup worker runtime type: native SGLang EPD pins `RuntimeType::Sglang`,
-    /// while other modes delegate to `startup_worker_runtime_type`.
     fn effective_startup_worker_runtime_type(
         &self,
         connection_mode: ConnectionMode,
@@ -1227,11 +1139,6 @@ impl CliArgs {
             .dp_minimum_tokens_scheduler(self.routing.dp_minimum_tokens_scheduler))
     }
 
-    /// The router configuration of the flags. A refusal is raised in this
-    /// order: the flag shapes, the discovery flags, the schema file, the
-    /// tenant keys, the history store, the model aliases, and last the
-    /// shared validator over the built configuration, which the builder
-    /// runs.
     pub(crate) fn to_router_config(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1423,6 +1330,12 @@ impl CliArgs {
             .grand_central(self.routing.grand_central == "on")
             .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
             .maybe_grand_central_ca_cert_path(self.routing.grand_central_ca_cert_path.as_ref())
+            .maybe_grand_central_client_cert_path(
+                self.routing.grand_central_client_cert_path.as_ref(),
+            )
+            .maybe_grand_central_client_key_path(
+                self.routing.grand_central_client_key_path.as_ref(),
+            )
             .maybe_policy_spec_path(self.routing.policy_spec.as_ref())
             .retries(!self.serving.disable_retries)
             .upstream_http2(self.routing.upstream_http2)
@@ -1457,7 +1370,6 @@ impl CliArgs {
         builder.build()
     }
 
-    /// Combine validated router settings with listener, discovery, and authentication flags.
     pub(crate) fn to_server_config(
         &self,
         router_config: RouterConfig,
@@ -1484,7 +1396,6 @@ impl CliArgs {
             },
         });
 
-        // Build control plane auth config
         let control_plane_auth = {
             let config = self.build_control_plane_auth_config()?;
             if config.is_enabled() {
@@ -1494,7 +1405,6 @@ impl CliArgs {
             }
         };
 
-        // ==================== Mesh Server ====================
         let mesh_server_config = self.build_mesh_server_config()?;
 
         Ok(ServerConfig {
@@ -1517,10 +1427,6 @@ impl CliArgs {
         })
     }
 
-    /// The mode label of the start-up banner. It follows the flags, not the
-    /// built [`RoutingMode`]: IGW first, then the OpenAI and Anthropic
-    /// backends, then the disaggregated modes, then the backend's name
-    /// (`--backend gemini` is labelled `Regular (gemini)`, as it always was).
     fn banner_mode(&self, enable_igw: bool) -> String {
         if enable_igw {
             "IGW (Inference Gateway)".to_string()
@@ -1539,10 +1445,8 @@ impl CliArgs {
         }
     }
 
-    /// Phase 2, announce: the banner and the lines under it, printed before
-    /// the configuration is built so an operator sees what was asked for
-    /// even when it is refused; nothing is changed. The logger is not up
-    /// yet: this is plain stdout.
+    /// Phase 2: runs before the configuration is built, so an operator sees what was asked for even
+    /// when it is refused.
     #[expect(
         clippy::print_stdout,
         reason = "pre-logger startup output: the banner and the flags' summary"
@@ -1570,8 +1474,6 @@ impl CliArgs {
         }
     }
 
-    /// The banner's policy line: the spec where one decides, else the
-    /// policy the line means.
     fn policy_line(&self) -> String {
         match &self.routing.policy_spec {
             Some(path) => format!("Policy: spec {path}"),
@@ -1616,11 +1518,6 @@ impl CliArgs {
         lines
     }
 
-    /// Phase 3, configure: the router configuration, validated once by the
-    /// builder's `build()`, wrapped in the server configuration. Every
-    /// refusal is a [`ConfigError`] naming the flag; nothing has been bound
-    /// or spawned when one is raised. (`startup` validates once more, for a
-    /// library caller that never went through the builder.)
     pub(crate) fn configure(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1630,13 +1527,6 @@ impl CliArgs {
         self.to_server_config(router_config)
     }
 
-    /// The routing part of a command line alone, as a configuration, checked
-    /// by the validator's rules for that part
-    /// ([`RouterConfigBuilder::build_routing`]). It reads the command line
-    /// and no file: no secret, no key and no store address. The priority
-    /// scheduler's file is named here and read where the document is built.
-    /// A start checks the rest of the line, and it alone resolves a Consul
-    /// address and the Consul environment.
     fn routing_config(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1647,38 +1537,6 @@ impl CliArgs {
             .build_routing()
     }
 
-    /// The answer of `--print-policy-spec`: the policy document this command
-    /// line means, as YAML, checked as the gateway checks a document it
-    /// hosts ([`RouterConfig::hosted_policy`]), over the stock stages. The
-    /// document is the one the routing flags mean, which names stock
-    /// stages alone: a supplied document is refused beside the print. A
-    /// host's table holds every stock stage beside the host's own, so it
-    /// answers this document as the stock table does. The routing part of
-    /// the line is read alone ([`Self::routing_config`]). Nothing is bound
-    /// or spawned.
-    ///
-    /// The document holds the caps that a start's document takes of the
-    /// priority scheduler's settings
-    /// (`RouterConfig::policy_document_or_unread`), so the scheduler's
-    /// file is the one file read, once, where the line names it.
-    /// Where those settings cannot be read, a start under the scheduler
-    /// refuses the line, and a start without it warns and runs with no cap.
-    /// The print refuses such a line with the setting by its name: a
-    /// document without the caps is not the one that the line means.
-    /// It refuses a document larger than the reader of `--policy-spec`
-    /// takes too, by its size and that bound: such a print could not be
-    /// read back.
-    ///
-    /// The stock stages are this gateway's own table of them
-    /// (`RouterConfig::stage_table`), which says that a gateway lends its
-    /// ring: the print is the document a gateway's own process runs. A
-    /// standalone controller keeps its own ring and counts it in blocks.
-    /// Its check refuses a prefix ring whose depth holds no whole block of
-    /// the document's size, as under `--block-size 512`. It keys short a
-    /// ring whose depth ends on none, as under `--block-size 100`. A depth
-    /// of whole blocks suits both. Its check refuses the uncached credit
-    /// too (`--balance-uncached-credit`): its store keeps no pick's word of
-    /// what a worker holds.
     pub(crate) fn policy_spec_print(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1689,10 +1547,6 @@ impl CliArgs {
 }
 
 impl PolicySpecPrint {
-    /// The answer for the routing part of a configuration, or for the
-    /// refusal of its assembly. A command line's own routing part is one
-    /// such ([`CliArgs::policy_spec_print`]). A host that reads a command
-    /// line of its own brings its own ([`crate::print_policy_spec`]).
     pub(crate) fn of(routing: ConfigResult<RouterConfig>) -> Self {
         let config = match routing {
             Ok(config) => config,
@@ -1707,10 +1561,8 @@ impl PolicySpecPrint {
             Ok(yaml) => yaml,
             Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
         };
-        // The reader of `--policy-spec` takes a file of so many bytes at the
-        // most. A larger print could not be read back, so it is refused by
-        // its size and that bound: each tenant of the priority scheduler's
-        // file is an entry of the document.
+        // The reader of `--policy-spec` takes at most MAX_DOCUMENT_BYTES, so a larger print could
+        // not be read back and is refused.
         let size = u64::try_from(yaml.len()).unwrap_or(u64::MAX);
         if size > MAX_DOCUMENT_BYTES {
             let entries = document.tenants.len();
@@ -1718,30 +1570,37 @@ impl PolicySpecPrint {
                 "the policy spec that this line means is {size} bytes, and `--policy-spec` reads a file of {MAX_DOCUMENT_BYTES} bytes at the most: it holds {entries} entries under `tenants`"
             ));
         }
-        // A document this gateway's check refuses is still the one the flags
-        // mean: it prints, with the check's word for what it refuses.
-        match config.hosted_policy(&document, &config.stage_table(None)) {
-            Ok(_) => PolicySpecPrint::Document(yaml),
-            Err(refusal) => PolicySpecPrint::DocumentRefused {
+        // A document this gateway's check refuses or that leaves a served family
+        // unbound is still the one the flags mean: print it with the refusal.
+        let stages = config.stage_table(None);
+        if let Err(refusal) = config.hosted_policy(&document, &stages) {
+            return PolicySpecPrint::DocumentRefused {
                 document: yaml,
                 refusal: refusal.to_string(),
-            },
+            };
+        }
+        match config.left_out(&document, &stages) {
+            Ok(left) if left.is_empty() => PolicySpecPrint::Document(yaml),
+            Ok(left) => {
+                let records: Vec<String> = left.iter().map(ToString::to_string).collect();
+                let refusal = format!(
+                    "the policy spec these flags mean binds no plan for the requests that need these plans: {}; a start under `--grand-central on` answers each such request 501 {NO_PLAN_BOUND_CODE}",
+                    records.join("; ")
+                );
+                PolicySpecPrint::DocumentRefused {
+                    document: yaml,
+                    refusal,
+                }
+            }
+            Err(refusal) => PolicySpecPrint::Refused(refusal.to_string()),
         }
     }
 }
 
-/// What `--print-policy-spec` answers with.
 #[derive(Debug, PartialEq)]
 pub(crate) enum PolicySpecPrint {
-    /// The document as YAML. This gateway's check of a document it hosts
-    /// takes it.
     Document(String),
-    /// The document as YAML, and what that check refuses of it, in one
-    /// sentence. The answer is a failure.
     DocumentRefused { document: String, refusal: String },
-    /// No document, and why in one sentence: the configuration's own
-    /// refusal, the priority scheduler's setting that cannot be read, or the
-    /// setting no document says.
     Refused(String),
 }
 
@@ -1754,7 +1613,6 @@ impl PolicySpecPrint {
         Ok(())
     }
 
-    /// The document as YAML, where the command line has one.
     pub(crate) fn document(&self) -> Option<&str> {
         match self {
             Self::Document(document) | Self::DocumentRefused { document, .. } => Some(document),
@@ -1762,7 +1620,6 @@ impl PolicySpecPrint {
         }
     }
 
-    /// Why the answer is a failure, in one sentence.
     pub(crate) fn refusal(&self) -> Option<&str> {
         match self {
             Self::Document(_) => None,

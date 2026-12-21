@@ -13,55 +13,26 @@ use crate::{
     DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
 };
 
-/// How a servicer binds, where its engines dial in, how long their start may
-/// take and how long their silence may: the part of a servicer's
-/// configuration that does not depend on the engine it serves.
+/// The settings of a servicer that do not depend on its engine: where it binds, where its engines
+/// dial in, and how long their start and their silence may last.
 #[derive(Debug, Clone)]
 pub struct ServicerConfig {
-    /// `host:port` for the gRPC listener.
     pub bind_address: String,
-    /// `ipc://<path>` base for same-host data-plane sockets (`<path>-in.sock`
-    /// and `<path>-out.sock`, owned by this process's uid), or
-    /// `tcp://<host>:<port>` for engines spanning hosts (the handshake binds at
-    /// that address and the data plane binds ephemeral ports on `<host>`, so
-    /// `<host>` must be reachable and not a wildcard).
+    /// With `tcp://<host>:<port>` the data plane binds ephemeral ports on `<host>`, so `<host>`
+    /// must be reachable and not a wildcard.
     pub ipc_base_url: String,
-    /// `tcp://host:port` the headless engine dials for the handshake, as the
-    /// launcher hands it to the engine. Must match `ipc_base_url` when
-    /// `ipc_base_url` is `tcp://`. An `ipc://<path>` endpoint is accepted too:
-    /// one per test, so parallel tests never share a probed TCP port.
     pub handshake_address: String,
-    /// Engines that will dial in: the engine's data-parallel size as the
-    /// launcher started it.
+    /// Engines that will dial in: the engine's data-parallel size as the launcher started it.
     pub engine_count: usize,
-    /// Local directory holding the model's tokenizer files, bundled by
-    /// `GetTokenizer`; a servicer that matches string stops itself loads it
-    /// and refuses requests carrying string stops without it.
     pub tokenizer_dir: Option<String>,
-    /// Bound on silence during the engine's startup handshake: a handshake
-    /// message or the lifecycle owner's report that the engine process is
-    /// alive (each servicer's `note_engine_alive`) resets it; see
-    /// [`DEFAULT_ENGINE_STARTUP_TIMEOUT`].
+    /// A handshake message or the lifecycle owner's report that the engine process is alive resets
+    /// this bound.
     pub engine_startup_timeout: Duration,
-    /// Bound on the whole startup handshake however alive the engine is;
-    /// `None` leaves that to the silence bound and the lifecycle owner. See
-    /// [`DEFAULT_ENGINE_STARTUP_CEILING`].
     pub engine_startup_ceiling: Option<Duration>,
-    /// Bound on the connected engine's silence: how long it may hold requests
-    /// in flight, in total since its last output or other sign of progress
-    /// (a KV-event batch its publisher sent, read live by the relay), with
-    /// nothing pending prefill, before the servicer treats it as dead and
-    /// fails them. The prompt tokens pending prefill extend it at
-    /// `engine_prefill_tokens_per_sec`. See [`DEFAULT_ENGINE_SILENCE_TIMEOUT`].
     pub engine_silence_timeout: Duration,
-    /// The prefill rate the silence bound allows the engine: the prompt tokens
-    /// of the in-flight requests without a first output yet extend the bound
-    /// by the time they take at this rate. `0` allows nothing. See
-    /// [`DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC`].
+    /// `0` allows nothing.
     pub engine_prefill_tokens_per_sec: u64,
-    /// `host:port` for the Prometheus `GET /metrics` listener (port 0 binds
-    /// an ephemeral one); `None` exposes no metrics. The listener binds
-    /// beside the gRPC one, before the engine connects, on its own thread.
+    /// Port 0 binds an ephemeral port; `None` exposes no metrics.
     pub metrics_bind_address: Option<String>,
     /// The mark the lifecycle owner's own request ids carry while it holds
     /// readiness for its planned warm-up: with `Some(nonce)` the hold admits
@@ -73,12 +44,8 @@ pub struct ServicerConfig {
 }
 
 impl ServicerConfig {
-    /// A servicer on `bind_address` for one engine that dials
-    /// `handshake_address`, with its data plane under `ipc_base_url`, no
-    /// tokenizer directory, the crate's start-up bounds
-    /// ([`DEFAULT_ENGINE_STARTUP_TIMEOUT`], [`DEFAULT_ENGINE_STARTUP_CEILING`])
-    /// and its silence bound ([`DEFAULT_ENGINE_SILENCE_TIMEOUT`],
-    /// [`DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC`]).
+    /// A servicer on `bind_address` for one engine dialing `handshake_address`, data plane under
+    /// `ipc_base_url`, with the crate's default bounds and no tokenizer, metrics or warm-up mark.
     pub fn new(
         bind_address: impl Into<String>,
         ipc_base_url: impl Into<String>,
@@ -99,7 +66,6 @@ impl ServicerConfig {
         }
     }
 
-    /// The engine-silence bound as the connected engine's client takes it.
     pub(crate) fn silence_bounds(&self) -> SilenceBounds {
         SilenceBounds {
             window: self.engine_silence_timeout,
@@ -107,9 +73,6 @@ impl ServicerConfig {
         }
     }
 
-    /// The checks every servicer runs before it binds: the shape of the
-    /// three endpoints, at least one engine, and positive bounds. The first
-    /// check that fails names its field.
     pub(crate) fn validate(&self) -> Result<(), ServicerError> {
         let invalid = |message: &str| ServicerError::InvalidConfig(message.to_string());
         if self.bind_address.rsplit_once(':').is_none() {

@@ -153,7 +153,7 @@ commands_of() {
             # `controller` is on by name for the crate's test targets that require it.
             # `worker-host` is on for the cases of the crate's worker objects and for the test targets that
             # run the stock binary, which require it.
-            echo "-p kv-index -p smg-mesh -p smg-mm-rdma -p smg-grand-central -p grand-central-example --features smg-grand-central/client,smg-grand-central/controller,smg-grand-central/kubernetes,smg-grand-central/worker-host"
+            echo "-p kv-index -p smg-mesh -p smg-mm-rdma -p smg-grand-central -p grand-central-example --features smg-grand-central/follower,smg-grand-central/controller,smg-grand-central/kubernetes,smg-grand-central/worker-host"
             # The Grand Central crate's library once more, under `discovery`: no package of the shard asks for
             # that feature, so nothing else would run the cases behind it. The line above stays as it
             # is: it runs the case of a build without the feature.
@@ -250,6 +250,9 @@ lint() {
             # The Grand Central crate's `operator` feature is what a host calls in its own process. It
             # builds with no controller behind it, and nothing of it is left unused there.
             (set -x; cargo clippy -p smg-grand-central --no-default-features --features operator --all-targets -- -D warnings)
+            # The Grand Central crate's `follower` feature is what the gateway builds the crate with:
+            # no controller, and every target lints clean under it.
+            (set -x; cargo clippy -p smg-grand-central --no-default-features --features follower --all-targets -- -D warnings)
             (set -x; cargo check --manifest-path bindings/python/Cargo.toml) ;;
         *) echo "ci_rust_tests.sh: unknown lint leg '$1' (all-features, self-hosted, anthropic-only, default-build)" >&2; exit 2 ;;
     esac

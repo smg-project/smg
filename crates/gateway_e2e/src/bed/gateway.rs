@@ -1,6 +1,3 @@
-//! The gateway of a bed: its command, the wait until it serves every
-//! worker, and what its worker list says of a worker's load.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -25,41 +22,29 @@ use crate::{
     files, http,
 };
 
-/// The model-less ring key (`openai_protocol::UNKNOWN_MODEL_ID`), warmed
-/// beside every named model over all registered workers.
+/// Equals `smg_worker::UNKNOWN_MODEL_ID`, the key of the ring the gateway warms over every worker.
 const UNKNOWN_MODEL: &str = "unknown";
 
 /// Environment variables that override `--log-level debug` or inject ANSI
 /// escapes into the gateway's text log file.
 const LOG_OVERRIDES: [&str; 3] = ["RUST_LOG", "FORCE_COLOR", "CLICOLOR_FORCE"];
 
-/// How often the gateway, or the controller above it, reads the workers'
-/// load reports, in milliseconds: a cell waits for a report to be read, so
-/// the read is frequent.
 pub(crate) const LOAD_READ_MS: &str = "100";
 
-/// One gateway of a bed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Gateway {
     pub(super) name: String,
     pub(super) url: String,
-    /// The address of the gateway's metrics page.
     pub(super) metrics: String,
 }
 
-/// What a load report counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Load {
-    /// The requests that run.
     pub running: u64,
-    /// The requests that wait in the worker's own queue.
     pub waiting: u64,
 }
 
 impl Bed {
-    /// Starts the gateways at `places` for `cell`, each with its output in
-    /// `<name>.log` of the run folder, and waits by `deadline` until every one
-    /// serves every worker that has started.
     pub(super) async fn start_gateways(
         &mut self,
         places: &[GatewayPlace],
@@ -74,7 +59,7 @@ impl Bed {
         let urls: Vec<String> = self
             .workers
             .iter()
-            .map(|worker| worker.url.clone())
+            .flat_map(|worker| worker.expected_urls(&cell.gateway.args))
             .collect();
         ensure!(
             !urls.is_empty(),
@@ -104,10 +89,6 @@ impl Bed {
         Ok(())
     }
 
-    /// Waits by `deadline` until the gateway at `url` reads every one of
-    /// `urls` as healthy, answers ready where it `tokenizes` for gRPC workers,
-    /// and (when `ring_log` is given) records a filled hash ring for every
-    /// model's full worker count.
     async fn until_serves(
         &mut self,
         client: &Client,
@@ -133,8 +114,6 @@ impl Bed {
         Ok(())
     }
 
-    /// Waits by `deadline` until `log` records `Filled the hash ring` for
-    /// every `(model_id, workers)` target.
     async fn until_rings_filled(
         &mut self,
         log: &Path,
@@ -176,7 +155,6 @@ impl Bed {
         })
     }
 
-    /// The gateways' names, in the order they started.
     pub fn gateway_names(&self) -> Vec<String> {
         self.gateways
             .iter()
@@ -184,21 +162,16 @@ impl Bed {
             .collect()
     }
 
-    /// The leading controller replica's name, where the bed runs one.
     pub fn controller_name(&self) -> Option<&str> {
         self.controller
             .as_ref()
             .map(|controller| controller.name.as_str())
     }
 
-    /// The address of the gateway `name`, or of the bed's first gateway
-    /// where none is named.
     pub fn gateway(&self, name: Option<&str>) -> Result<&str> {
         Ok(&self.gateway_named(name)?.url)
     }
 
-    /// The address of the metrics page of the gateway or controller `name`,
-    /// or of the bed's first gateway where none is named.
     pub fn metrics_page(&self, name: Option<&str>) -> Result<&str> {
         if let Some(name) = name {
             if let Some(controller) = self
@@ -221,12 +194,6 @@ impl Bed {
         })
     }
 
-    /// The command of the gateway `program` for a cell, on a port and a
-    /// metrics port: the harness's own words, then the cell's. Under the
-    /// bed's controller it follows the controller's workers, and else it
-    /// is given this bed's workers and reads their load itself. The flags
-    /// the harness sets for the cell stand among its own words, ahead of
-    /// the cell's: none of those can take one for a value.
     fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
         let harness: Vec<_> = cell
             .harness_flags()
@@ -294,16 +261,12 @@ impl Bed {
         command
     }
 
-    /// What the gateway last read of a worker's load report, or `None`
-    /// where it has read none yet (of a gRPC worker, none pushed).
     pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
         let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
         Ok(load_of(&list, &worker.url))
     }
 }
 
-/// The worker flags a standalone gateway receives at start: one regular list
-/// or disaggregated prefill and decode lists.
 #[derive(Clone, Copy)]
 enum BedWorkers<'a> {
     Regular(&'a [&'a str]),
@@ -313,11 +276,6 @@ enum BedWorkers<'a> {
     },
 }
 
-/// Emits every gateway flag the bed sets itself, in command order: the flag,
-/// any other CLI word the gateway reads as the same setting, and its values.
-/// Both `Bed::launch` and `owned_flags` read from here so they cannot drift.
-/// The cell's `harness` flags come with no other words: `owned_flags` leaves
-/// them out, and `Cell::check` refuses them, and theirs, from `HarnessFlag`.
 fn each_bed_flag<'a>(
     spec: &'a Path,
     ports: (u16, u16),
@@ -379,8 +337,6 @@ fn each_bed_flag<'a>(
     }
 }
 
-/// Every gateway flag the bed sets itself (standalone or under a controller),
-/// paired with any other CLI word the gateway reads as the same setting.
 pub(crate) fn owned_flags() -> Vec<(&'static str, &'static [&'static str])> {
     let mut flags = Vec::new();
     let sample_pairs = BedWorkers::Pairs {
@@ -408,8 +364,6 @@ pub(crate) fn owned_flags() -> Vec<(&'static str, &'static [&'static str])> {
     flags
 }
 
-/// Whether the gateway's worker list names every one of `urls` as a healthy
-/// worker.
 pub(super) fn all_healthy(list: &str, urls: &[String]) -> bool {
     serde_json::from_str::<Value>(list).is_ok_and(|list| {
         urls.iter().all(|url| {
@@ -418,9 +372,8 @@ pub(super) fn all_healthy(list: &str, urls: &[String]) -> bool {
     })
 }
 
-/// The load the gateway's worker list states for the worker at `url`: the
-/// sum over the ranks of its last report. A gRPC worker's load counts only
-/// from its push, since the gateway's fallback poll states the same load.
+/// A gRPC worker's load counts only from its push, since the gateway's fallback poll states the
+/// same load.
 fn load_of(list: &Value, url: &str) -> Option<Load> {
     let row = rows(list).find(|row| row["url"] == url)?;
     let report = &row["engine_load"];
@@ -441,8 +394,6 @@ fn load_of(list: &Value, url: &str) -> Option<Load> {
     })
 }
 
-/// Whether `args` turns on text debug logging for the gateway, so its log
-/// records each hash-ring fill.
 fn debug_ring_logs(args: &[String]) -> bool {
     let mut level = None;
     let mut iter = args.iter();
@@ -459,8 +410,6 @@ fn debug_ring_logs(args: &[String]) -> bool {
     level == Some("debug")
 }
 
-/// The `(model_id, worker_count)` pairs of `urls` as the gateway's `/workers`
-/// response `list` reports them, plus the model-less ring over every worker.
 fn ring_targets(list: &str, urls: &[String]) -> Vec<(String, usize)> {
     let Ok(list) = serde_json::from_str::<Value>(list) else {
         return Vec::new();
@@ -503,8 +452,8 @@ fn ring_targets(list: &str, urls: &[String]) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
-/// The text log line `KeptRings::warm` writes once it fills a model's hash
-/// ring for `workers` workers (trailing space excludes longer worker counts).
+/// The line `KeptRings::warm` logs once it fills a model's hash ring; the trailing space excludes
+/// longer worker counts.
 fn ring_filled_event(model_id: &str, workers: usize) -> String {
     format!("Filled the hash ring model_id={model_id:?} workers={workers} ")
 }

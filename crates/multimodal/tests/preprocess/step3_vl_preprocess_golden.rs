@@ -1,13 +1,3 @@
-//! Step3-VL image preprocessing pinned to the serving engine's own processor
-//! module for the family (the checkpoints ship no preprocessor config).
-//!
-//! `scripts/generate_step3_vl_preprocess_fingerprints.py` runs that module
-//! over synthetic seeded images (rebuilt here with the same formula),
-//! recording per image the crop count, the newline flags, the token count,
-//! the tensor shapes and FNV-1a fingerprints of the exact float32 bytes of
-//! the global view and of the crops, and of the bfloat16 bits the engine
-//! casts them to. This test reproduces every one of them.
-
 use llm_multimodal::vision::{
     processor::ModelSpecificValue,
     processors::step3_vl::{
@@ -20,8 +10,6 @@ use serde::Deserialize;
 
 use super::{fnv1a, fnv1a_f32, make_seeded_image};
 
-/// SHA-256 of the reference module the fixtures were recorded from; a
-/// regeneration against a different file fails here.
 const REFERENCE_SHA256: &str = "ce0265261a6bffaf40b98911ef5b9babe30d20443af83a4c8ecf251ce6a861fa";
 
 #[derive(Deserialize)]
@@ -55,8 +43,6 @@ struct Source {
 
 const GOLDEN: &str = include_str!("../fixtures/golden/step3_vl_preprocess_fingerprints.json");
 
-/// float32 -> bfloat16 bits with round-to-nearest-even, the conversion
-/// `torch.Tensor.to(torch.bfloat16)` applies to finite values.
 fn bf16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let lsb = (bits >> 16) & 1;
@@ -99,8 +85,6 @@ fn preprocess_matches_the_reference_fingerprints() {
             "{}: shape",
             case.name
         );
-        // The fixture's token count is the reference's prompt layout; the
-        // features behind it are the image tokens inside that layout.
         assert_eq!(
             processor.plan(case.width, case.height).num_tokens(),
             case.num_tokens,

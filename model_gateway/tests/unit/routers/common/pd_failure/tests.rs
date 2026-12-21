@@ -1,7 +1,5 @@
 use super::*;
 
-/// The vocabulary, row by row: the code names the side and the phase,
-/// the words match the code, and no two rows share a code.
 #[test]
 fn every_side_and_phase_has_its_own_code_and_words() {
     let table = [
@@ -49,8 +47,6 @@ fn every_side_and_phase_has_its_own_code_and_words() {
     assert_eq!(codes.len(), 6, "six distinct codes");
 }
 
-/// The answer is the shared envelope under the given status, with the
-/// code in its header and body and the words before the detail.
 #[tokio::test]
 async fn the_answer_is_the_shared_envelope_under_the_failures_own_status() {
     let response = PdSide::Decode.answer(

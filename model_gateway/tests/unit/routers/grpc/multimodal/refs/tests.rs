@@ -113,7 +113,6 @@ type AcceptCase = (
 );
 
 #[test]
-/// Forward references only to gRPC workers advertising a supported processor.
 fn accepts_only_supported_labeled_grpc_workers() {
     let cases: [AcceptCase; 8] = [
         (
@@ -166,13 +165,6 @@ fn accepts_only_supported_labeled_grpc_workers() {
     }
 }
 
-/// An inline clip or image whose data URL header the request got wrong
-/// is refused at the door as the invalid URL it would make, echoed by a
-/// bounded prefix: a media type that is not one type/subtype pair (the
-/// chat door writes `audio/<format>` from `input_audio.format` as sent, so
-/// a MIME type there doubles the header and an empty format breaks it),
-/// or a payload that itself opens with a data URL header. A restricted-name
-/// subtype of any case passes; the payload's symbols stay unread.
 #[test]
 fn an_inline_payload_whose_header_the_request_got_wrong_is_refused_at_the_door() {
     fn clip(media_type: &str, data: &str) -> MediaContentPart {
@@ -201,23 +193,18 @@ fn an_inline_payload_whose_header_the_request_got_wrong_is_refused_at_the_door()
             "{url}"
         );
     };
-    // A MIME type as the format: the header the door would build doubles it.
     refused(
         clip("audio/audio/wav", "UklG"),
         "data:audio/audio/wav;base64,UklG",
     );
-    // An empty format: no subtype; a subtype opening with a separator.
     refused(clip("audio/", "UklG"), "data:audio/;base64,UklG");
     refused(clip("audio/+x", "UklG"), "data:audio/+x;base64,UklG");
-    // No slash (the Messages door copies `source.media_type` as sent), a
-    // parameter, a trailing space: not one type/subtype pair.
     refused(image("jpeg", "AAAA"), "data:jpeg;base64,AAAA");
     refused(
         clip("audio/wav;rate=16000", "UklG"),
         "data:audio/wav;rate=16000;base64,UklG",
     );
     refused(image("image/png ", "AAAA"), "data:image/png ;base64,AAAA");
-    // A data URL sent as the payload (read trimmed): wrapped a second time.
     refused(
         clip("audio/wav", " data:audio/wav;base64,UklG"),
         "data:audio/wav;base64, data:audio/wav;base64,UklG",
@@ -226,7 +213,6 @@ fn an_inline_payload_whose_header_the_request_got_wrong_is_refused_at_the_door()
         image("image/png", "DATA:image/png;base64,AAAA"),
         "data:image/png;base64,DATA:image/png;base64,AAAA",
     );
-    // The echo is bounded.
     let long = "A".repeat(200);
     let Err(MmRefsError::InvalidReference { cause, .. }) =
         check_forwarded_references(&plan(vec![clip("audio/x/y", &long)]))
@@ -238,7 +224,6 @@ fn an_inline_payload_whose_header_the_request_got_wrong_is_refused_at_the_door()
         "invalid media URL: ".len() + URL_ECHO_CHARS + 3
     );
     assert!(cause.ends_with("..."));
-    // Well-formed headers pass whatever the payload's symbols or the subtype's case.
     for part in [
         clip("audio/wav", "UklG"),
         clip("audio/WAV", "UklG"),
@@ -250,12 +235,6 @@ fn an_inline_payload_whose_header_the_request_got_wrong_is_refused_at_the_door()
     }
 }
 
-/// A reference no engine serves is refused at the door, before a worker
-/// is selected, in the media connector's own words under the router-side
-/// pipeline's code for the same media: an empty url, a data URL whose
-/// header names no base64 payload, an empty payload (a URL part's or a
-/// base64 source's); a well-formed reference still forwards untouched, a
-/// data URL with parameters before the marker among them.
 #[test]
 fn a_reference_no_engine_serves_is_refused_at_the_door() {
     let components = components(MmProcessingMode::Worker);
@@ -342,10 +321,6 @@ fn schemes_label_is_parsed_case_insensitively() {
     assert!(schemes.contains("http") && schemes.contains("https") && schemes.contains("data"));
 }
 
-/// A model without a registry spec: worker placement forwards it, auto
-/// forwards it when every worker of the model processes media itself and
-/// refuses it otherwise, router placement refuses it; the refusal names
-/// the router's missing spec, not the model.
 #[test]
 fn a_model_without_a_spec_goes_to_a_capable_worker_or_is_refused() {
     let worker_only = PlaceholderTokens::worker_only();
@@ -390,11 +365,6 @@ fn a_model_without_a_spec_goes_to_a_capable_worker_or_is_refused() {
     }
 }
 
-/// A request that states a sampling rate for its clips
-/// (`media_io_kwargs.video.fps`) is routed as it is without the key: the
-/// rate is no part's own, so a model without a spec, whose clip nothing
-/// but a worker processes, is still forwarded, under worker placement
-/// and under the automatic one.
 #[test]
 fn a_request_that_states_a_video_rate_is_still_forwarded() {
     let request: openai_protocol::chat::ChatCompletionRequest =
@@ -479,11 +449,6 @@ fn auto_forwards_only_for_a_uniform_capable_fleet() {
     );
 }
 
-/// An encode-prefill-decode pool resolves to router-side processing under
-/// `auto`, whatever its workers advertise: references never travel on
-/// that pipeline, so a pool whose workers all accept them would otherwise
-/// resolve to a mode selection refuses, with a 400 naming the mode the
-/// router already runs.
 #[test]
 fn auto_processes_in_the_router_for_an_encode_prefill_decode_pool() {
     let placeholders = expandable_placeholders();
@@ -549,13 +514,6 @@ fn auto_falls_back_for_hints_and_unopted_models() {
     );
 }
 
-/// Under worker-side placement a model with workers and none that
-/// processes media references is refused in preparation, as the fleet
-/// verdict it is: a terminal 503 under the code selection has always
-/// answered the condition with, whose message names the flag and the
-/// fix. One capable worker lifts it (selection picks it); an empty pool
-/// is left to selection; a hinted request the router can serve keeps its
-/// router fallback; a fault of the request keeps its 400.
 #[test]
 fn worker_mode_refuses_a_fleet_that_processes_no_media_references() {
     use crate::routers::common::retry::is_retryable_response;
@@ -599,7 +557,6 @@ fn worker_mode_refuses_a_fleet_that_processes_no_media_references() {
         "the refusal's line names its reason"
     );
 
-    // An engine of another family never processes references either.
     let other_engine = registry_with(vec![worker(
         "grpc://127.0.0.1:9802",
         RuntimeType::TokenSpeed,
@@ -611,10 +568,6 @@ fn worker_mode_refuses_a_fleet_that_processes_no_media_references() {
         Err(MmRefsError::NoCapableWorker { workers: 1, .. })
     ));
 
-    // A pool with an encode worker runs the encode-prefill-decode
-    // pipeline, on which media references never travel whatever the
-    // workers advertise: left to selection, whose refusal is the
-    // request's own 400 and names the fix that applies there.
     let encode: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:9805")
             .model(ModelCard::new(MODEL))
@@ -667,13 +620,6 @@ fn worker_mode_refuses_a_fleet_that_processes_no_media_references() {
     );
 }
 
-/// What readiness names: under worker-side placement, a model with a
-/// worker that reports a vision encoder and no worker that processes
-/// media references. A pool without the label (unknown) or with a
-/// `false` (a text-only engine) is not it, one capable worker takes the
-/// model off the list, a model with an encode worker is never on it (nor
-/// is its registration warned about), and the other placements name
-/// nothing.
 #[test]
 fn models_without_media_processing_names_vision_pools_with_no_capable_worker() {
     fn typed_worker_of(
@@ -704,18 +650,12 @@ fn models_without_media_processing_names_vision_pools_with_no_capable_worker() {
     let text_only = [(SUPPORTS_VISION_LABEL, "false")];
 
     let workers: Vec<Arc<dyn Worker>> = vec![
-        // Two vision workers, neither processes references: held.
         worker_of("vl-b", "grpc://127.0.0.1:9900", &vision),
         worker_of("vl-b", "grpc://127.0.0.1:9901", &vision),
-        // A vision worker without, beside one with: the model is served.
         worker_of("vl-a", "grpc://127.0.0.1:9902", &vision),
         worker_of("vl-a", "grpc://127.0.0.1:9903", &vision_capable),
-        // Text-only and unlabeled pools say nothing about media.
         worker_of("text", "grpc://127.0.0.1:9904", &text_only),
         worker_of("legacy", "grpc://127.0.0.1:9905", &[]),
-        // An encode-prefill-decode pool: references never travel on it,
-        // so its vision sides without a processor are not what readiness
-        // waits on.
         typed_worker_of(
             "vl-epd",
             "grpc://127.0.0.1:9906",
@@ -734,11 +674,6 @@ fn models_without_media_processing_names_vision_pools_with_no_capable_worker() {
         models_without_media_processing(MmProcessingMode::Worker, &workers),
         vec!["vl-b".to_string()]
     );
-    // The registration warning follows the same line: vl-b's worker is
-    // said, the encode-prefill-decode pool's vision side is not, and a
-    // capable worker beside a plain one is not either; the plain one
-    // beside it is said, with the pool serving the media (the line's
-    // consequence reads the pool, `pool_processes_media_refs`).
     let pool_of = |model: &str| {
         workers
             .iter()
@@ -770,7 +705,6 @@ fn models_without_media_processing_names_vision_pools_with_no_capable_worker() {
     }
     assert!(models_without_media_processing(MmProcessingMode::Worker, &[]).is_empty());
 
-    // The predicate behind it, per worker.
     assert!(vision_worker_without_media_processing(workers[0].as_ref()));
     assert!(!vision_worker_without_media_processing(workers[3].as_ref()));
     assert!(!vision_worker_without_media_processing(workers[4].as_ref()));
@@ -780,7 +714,6 @@ fn models_without_media_processing_names_vision_pools_with_no_capable_worker() {
 #[test]
 fn worker_mode_is_strict() {
     let components = components(MmProcessingMode::Worker);
-    // No registered workers: the decision is still Worker; selection enforces.
     let registry = registry_with(vec![]);
     assert_eq!(
         resolve_mm_processing(
@@ -848,8 +781,6 @@ fn worker_mode_preprocesses_hinted_items_itself() {
     let registry = registry_with(vec![capable("grpc://127.0.0.1:9700")]);
     let placeholders = expandable_placeholders();
 
-    // The hints are the router pipeline's knobs: a request carrying one
-    // is preprocessed here, whichever item carries it.
     for (name, hinted) in [
         (
             "image long side",
@@ -879,7 +810,6 @@ fn worker_mode_preprocesses_hinted_items_itself() {
         );
     }
 
-    // Plain items still forward.
     assert_eq!(
         resolve_mm_processing(
             &components,
@@ -892,8 +822,6 @@ fn worker_mode_preprocesses_hinted_items_itself() {
         MmProcessing::Worker
     );
 
-    // The router expands the placeholders itself, so the model's worker
-    // expansion is not consulted for a hinted request.
     let mut unopted = PlaceholderTokens::default();
     unopted.insert(Modality::Image, "<|image|>".to_string());
     assert_eq!(
@@ -908,8 +836,6 @@ fn worker_mode_preprocesses_hinted_items_itself() {
         MmProcessing::Router
     );
 
-    // A part with no reference form is still refused by name, before or
-    // after the hinted one.
     let inline = MediaContentPart::ImageData {
         data: vec![0, 1, 2],
         mime_type: None,
@@ -927,8 +853,6 @@ fn worker_mode_preprocesses_hinted_items_itself() {
         );
     }
 
-    // Without a spec the router cannot apply the hints: the request is
-    // refused for the hint, not for the missing spec.
     let err = resolve_mm_processing(
         &components,
         &registry,
@@ -943,9 +867,6 @@ fn worker_mode_preprocesses_hinted_items_itself() {
         "{err}"
     );
 
-    // vLLM also accepts the router's audio tensors. A hinted request
-    // carrying audio is processed locally so its image hint takes effect;
-    // the same audio without a hint still forwards.
     let audio = MediaContentPart::AudioUrl {
         url: "https://a/x.wav".to_string().into(),
         uuid: None,
@@ -977,8 +898,6 @@ fn worker_mode_preprocesses_hinted_items_itself() {
     );
 }
 
-/// A worker that processes media references and applies both per-item sizing
-/// hints (`mm_item_hints`) and per-item `detail` (`mm_item_detail`).
 fn applies_hints_and_detail(url: &str) -> Arc<dyn Worker> {
     worker(
         url,
@@ -993,9 +912,6 @@ fn applies_hints_and_detail(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A worker that processes media references and applies their per-item
-/// hints: the Rust servicer on the gateway's own pipeline (older than
-/// `mm_item_detail`).
 fn applies_hints(url: &str) -> Arc<dyn Worker> {
     worker(
         url,
@@ -1009,8 +925,6 @@ fn applies_hints(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A worker that processes media references and says it applies no hints,
-/// as the Python servicer's proto default does.
 fn applies_no_hints(url: &str) -> Arc<dyn Worker> {
     worker(
         url,
@@ -1024,8 +938,6 @@ fn applies_no_hints(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// An SGLang worker on the gateway's own pipeline that claims the label: its
-/// wire carries a reference's URL alone, so it never applies hints.
 fn sglang_claiming_hints(url: &str) -> Arc<dyn Worker> {
     worker(
         url,
@@ -1038,7 +950,6 @@ fn sglang_claiming_hints(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// An image and a video, each with its hints.
 fn hinted_plan() -> MediaPlan {
     plan(vec![
         hinted_image("https://a/1.png", 504),
@@ -1046,7 +957,6 @@ fn hinted_plan() -> MediaPlan {
     ])
 }
 
-/// Placeholders the engine's processor expands for images and videos.
 fn image_and_video_placeholders() -> PlaceholderTokens {
     let mut placeholders = expandable_placeholders();
     placeholders.insert(Modality::Video, "<|video_pad|>".to_string());
@@ -1054,9 +964,6 @@ fn image_and_video_placeholders() -> PlaceholderTokens {
     placeholders
 }
 
-/// Only a vLLM worker whose label reads `true` applies hints: one that says
-/// `false`, one without the label, and an SGLang worker whatever it claims
-/// do not.
 #[test]
 fn only_a_vllm_worker_that_advertises_the_label_applies_hints() {
     assert!(worker_applies_hints(
@@ -1075,14 +982,6 @@ fn only_a_vllm_worker_that_advertises_the_label_applies_hints() {
     );
 }
 
-/// Under worker-side placement a hinted request forwards, its hints on the
-/// references and `hints_forwarded` on the placement metric, when every
-/// media-processing worker of the model applies them; a worker that
-/// processes no media takes no part in that verdict. A fleet with one
-/// media-processing worker that does not apply them (the Python servicer, a
-/// servicer older than the label, an SGLang worker), or a plan no worker
-/// that applies them may take, keeps the router's own pipeline, as before
-/// the label.
 #[test]
 fn worker_mode_forwards_hints_to_a_fleet_whose_media_workers_all_apply_them() {
     let components = components(MmProcessingMode::Worker);
@@ -1128,8 +1027,6 @@ fn worker_mode_forwards_hints_to_a_fleet_whose_media_workers_all_apply_them() {
     assert_eq!(refs.items[1].fps, Some(2.0));
     let plain = assemble_media_refs(&plan(vec![image_url("https://a/1.png")])).expect("assembles");
     assert!(!plain.items[0].has_item_hints());
-    // An image sent as a base64 source carries its cap on the data URL the
-    // wire takes.
     let inline = MediaContentPart::ImageBase64 {
         media_type: "image/png".to_string(),
         data: Arc::new("AAAA".to_string()),
@@ -1176,9 +1073,6 @@ fn worker_mode_forwards_hints_to_a_fleet_whose_media_workers_all_apply_them() {
         );
     }
 
-    // Audio beside a hinted image pins the plan off the gateway's own
-    // pipeline, the one that applies the hints: no worker that applies them
-    // may take it, so the router applies them, as before the label.
     let mut with_audio = image_and_video_placeholders();
     with_audio.insert(Modality::Audio, "<|audio_pad|>".to_string());
     with_audio.set_worker_expandable(Modality::Audio, true);
@@ -1202,11 +1096,6 @@ fn worker_mode_forwards_hints_to_a_fleet_whose_media_workers_all_apply_them() {
     );
 }
 
-/// A hinted plan forwards to workers that apply hints, where the router's
-/// pipeline used to sample its clips at the rate the request states
-/// (`media_io_kwargs.video.fps`): that rate rides each clip that states none
-/// of its own, a clip's own rate wins, and an image carries none. A plan
-/// without hints forwards its clips as before, with no rate.
 #[test]
 fn a_hinted_plan_carries_the_requests_video_rate_on_each_clip_without_one() {
     let hinted = plan(vec![
@@ -1221,8 +1110,6 @@ fn a_hinted_plan_carries_the_requests_video_rate_on_each_clip_without_one() {
     assert_eq!(rates, [None, Some(2.0), Some(1.0), Some(2.0)]);
     assert_eq!(refs.items[1].max_long_side_pixel, Some(1008));
 
-    // A rate the request states outside the range a part's own rate is held
-    // to rides no clip: a worker would refuse it as the rate of a part.
     for wide in [0.1, 10.0] {
         let hinted = plan(vec![
             hinted_video("https://a/1.mp4", None, Some(1008)),
@@ -1270,12 +1157,6 @@ fn a_hinted_request_pinned_to_sglang_keeps_the_router_pipeline() {
     assert_eq!(resolve(false), Some(MmProcessing::Worker));
 }
 
-/// A hinted image of a detail-resizing family that sets a non-default `detail`
-/// stays with the router's pipeline when the fleet does not advertise
-/// `mm_item_detail`: under `worker` placement it is preprocessed here
-/// (`detail_fallback`) even when the fleet applies sizing hints
-/// (`mm_item_hints`). `auto`, the default, sets no explicit detail and
-/// forwards.
 #[test]
 fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
     let components = components(MmProcessingMode::Worker);
@@ -1307,11 +1188,6 @@ fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
     }
 }
 
-/// Per-item `detail` (`low`/`high`) on images and videos of a detail-resizing
-/// family forwards to a fleet whose workers all advertise
-/// `mm_item_detail=true`, falls back to the router on an old or mixed fleet
-/// (never silently dropping `detail`, even without other hints), and omits
-/// `auto` from the wire so older workers serve it directly.
 #[test]
 fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops() {
     let worker_components = components(MmProcessingMode::Worker);
@@ -1359,7 +1235,6 @@ fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops()
     ]);
     let inprocess_fleet = registry_with(vec![applies_no_hints("grpc://127.0.0.1:9948")]);
 
-    // Capable fleet: forwards detail-only images/videos and hinted+detailed images.
     for p in [
         detail_only(Some(ImageDetail::Low)),
         detail_only(Some(ImageDetail::High)),
@@ -1383,8 +1258,6 @@ fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops()
         );
     }
 
-    // Old, mixed, or inprocess fleets: never silently drop `detail` under
-    // either `worker` or `auto` placement.
     for (name, fleet) in [
         ("old smg", &old_fleet),
         ("mixed smg", &mixed_fleet),
@@ -1404,7 +1277,6 @@ fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops()
                 );
             }
         }
-        // `auto` detail normalizes to absent on the wire and forwards cleanly.
         assert_eq!(
             resolve_mm_processing(
                 &worker_components,
@@ -1418,7 +1290,6 @@ fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops()
         );
     }
 
-    // Wire assembly emits `"low"`/`"high"` on images and videos and omits `auto`/`None`.
     let assembled = assemble_media_refs(&plan(vec![
         MediaContentPart::ImageUrl {
             url: "https://a/low.png".to_string().into(),
@@ -1454,7 +1325,6 @@ fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops()
     assert_eq!(assembled.items[3].detail.as_deref(), Some("high"));
     assert_eq!(assembled.items[3].fps, Some(2.0));
 
-    // Selection backstop refuses a worker without `mm_item_detail`.
     let low_plan = detail_only(Some(ImageDetail::Low));
     assert_eq!(
         ensure_selection_supports_media_refs(
@@ -1478,13 +1348,6 @@ fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops()
     .expect("worker with mm_item_detail passes backstop");
 }
 
-/// A model with no gateway media spec (`PlaceholderTokens::worker_only()`) on
-/// an `inprocess` fleet that does not advertise `mm_item_detail` must keep
-/// forwarding detail-only image requests instead of refusing them under either
-/// `auto` or `worker` placement: `resolve_mm_processing_for` clears `detail` on
-/// the forwarded plan so `assemble_media_refs` omits `MediaRef.detail` and the
-/// selection backstop admits the `inprocess` worker cleanly. Sizing hints on a
-/// worker-only model still return `HintUnsupported` under `worker` placement.
 #[test]
 fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
     let worker_only = PlaceholderTokens::worker_only();
@@ -1545,9 +1408,6 @@ fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
         .expect("inprocess worker passes selection backstop after detail drop");
     }
 
-    // When a worker-only fleet mixes an `inprocess` worker with an
-    // `mm_item_detail` worker, `detail` must be preserved (never cleared) so
-    // worker selection can steer the request to the capable worker.
     let mixed_fleet = registry_with(vec![
         capable("grpc://127.0.0.1:9962"),
         applies_hints_and_detail("grpc://127.0.0.1:9963"),
@@ -1610,8 +1470,6 @@ fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
         );
     }
 
-    // Sizing hints on a worker-only model cannot be silently dropped and still
-    // fail with `HintUnsupported` under `worker` placement.
     let mut sized_and_detailed = plan(vec![MediaContentPart::ImageUrl {
         url: "https://a/sized.png".to_string().into(),
         detail: Some(ImageDetail::High),
@@ -1631,13 +1489,6 @@ fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
     );
 }
 
-/// On a mixed worker-only PD fleet, `resolve_mm_processing_for` checks the
-/// snapshot's gRPC [`PdPairIndex`] under the live [`PdPairingMode`]: when the
-/// detail-capable prefill and detail-capable decode have incompatible pairing
-/// keys (so selection cannot pair them), `detail` falls back to
-/// `detail_dropped` instead of failing at selection. When they share a
-/// compatible pair (or pairing checks are disabled via `PdPairingMode::Off`),
-/// `detail` is preserved and metered as `detail_steered`.
 #[test]
 fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
     use smg_worker::pd::pairing::PdPairingMode;
@@ -1686,9 +1537,6 @@ fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
         }])
     };
 
-    // Disjoint connectors: detail-capable P1 (NixlConnector) only pairs with
-    // incapable D1 (NixlConnector); incapable P2 (MooncakeConnector) only pairs
-    // with detail-capable D2 (MooncakeConnector).
     let incompatible_pd = registry_with(vec![
         pd_worker(
             "grpc://127.0.0.1:9970",
@@ -1746,8 +1594,6 @@ fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
         );
     }
 
-    // With pairing checks disabled (`PdPairingMode::Off`), same-runtime P1 and
-    // D2 can pair, so `detail` is preserved and steered.
     for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
         let mut p = detail_image_plan();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -1776,8 +1622,6 @@ fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
         );
     }
 
-    // Compatible mixed PD fleet: detail-capable P1 and D2 share NixlConnector
-    // alongside incapable P2 and D1, so Strict pairing preserves `detail`.
     let compatible_pd = registry_with(vec![
         pd_worker(
             "grpc://127.0.0.1:9974",
@@ -1832,9 +1676,6 @@ fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
         );
     }
 
-    // A detail-capable Regular worker registered alongside an incapable PD
-    // fleet must not steer a PD router (`pixels_go_to = WorkerType::Prefill`),
-    // since PD selection cannot pick Regular workers.
     let pd_with_stray_regular = registry_with(vec![
         pd_worker(
             "grpc://127.0.0.1:9978",
@@ -1882,12 +1723,6 @@ fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
     }
 }
 
-/// On a mixed worker-only EPD fleet (`pixels_go_to = WorkerType::Encode`),
-/// `resolve_mm_processing_for` checks that a detail-capable encode worker can
-/// actually hand off to a compatible prefill/decode pair: split EC connectors
-/// fall back to `detail_dropped` instead of failing at selection with
-/// `DetailNotApplied`, while matching EC connectors preserve `detail`
-/// (`detail_steered`).
 #[test]
 fn mixed_worker_only_epd_fleet_checks_ec_compatibility_for_detail() {
     let worker_only = PlaceholderTokens::worker_only();
@@ -1945,8 +1780,6 @@ fn mixed_worker_only_epd_fleet_checks_ec_compatibility_for_detail() {
         }])
     };
 
-    // Split EC connectors: detail-capable encoder A is on ECConnectorA while
-    // the prefill and incapable encoder B share ECConnectorB -> detail_dropped.
     let split_epd = registry_with(vec![
         epd_worker(
             "grpc://127.0.0.1:9981",
@@ -1999,8 +1832,6 @@ fn mixed_worker_only_epd_fleet_checks_ec_compatibility_for_detail() {
         );
     }
 
-    // Matching EC connector: detail-capable encoder A shares ECConnectorB with
-    // the prefill alongside incapable encoder B -> detail_steered.
     let matching_epd = registry_with(vec![
         epd_worker(
             "grpc://127.0.0.1:9985",
@@ -2050,10 +1881,6 @@ fn mixed_worker_only_epd_fleet_checks_ec_compatibility_for_detail() {
         );
     }
 
-    // A detail-capable Push encoder with `supports_vision="false"` cannot serve
-    // images; when another vision-capable encoder on the same EC connector
-    // lacks `mm_item_detail`, both `Auto` and `Worker` fall back to
-    // `detail_dropped` so the vision-capable encoder serves the request.
     let no_vision_detail_encoder: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://127.0.0.1:9989")
             .model(ModelCard::new(MODEL))
@@ -2119,11 +1946,6 @@ fn mixed_worker_only_epd_fleet_checks_ec_compatibility_for_detail() {
         );
     }
 
-    // On a Regular router (`pixels_go_to = WorkerType::Regular`), a registered
-    // Push+detail Encode worker must not trick `Auto`'s uniform check into
-    // keeping `detail` when the Regular worker is `inprocess`: it falls back
-    // to `detail_dropped`, whereas a detail-capable Regular worker keeps
-    // `detail` (`detail_steered`).
     let regular_with_stray_push_encoder = registry_with(vec![
         epd_worker(
             "grpc://127.0.0.1:9993",
@@ -2195,15 +2017,6 @@ fn mixed_worker_only_epd_fleet_checks_ec_compatibility_for_detail() {
     );
 }
 
-/// For families whose spec resizes media by `detail`, a video or image with
-/// non-default `detail` (`low` / `high`) stays on the router pipeline
-/// (`detail_fallback`) for workers lacking `mm_item_detail` in both `auto` and
-/// `worker` modes (whether or not sizing hints like `fps` are present), while
-/// forwarding to vLLM workers advertising `mm_item_detail` or SGLang
-/// `PreparedInput` encode pools that carry `ImageOption.detail`. Models
-/// without a spec (`worker_only`) and non-resizing families clear unsupported
-/// `detail` and keep forwarding to capable workers; mixed encode pools retain
-/// forwarding for requests without `detail`.
 #[test]
 fn non_default_image_and_video_detail_respects_worker_transport_capability() {
     let non_resizing = image_and_video_placeholders();
@@ -2279,9 +2092,6 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
     for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
         let comp = components(mode);
         let epd_comp = epd_components(mode);
-        // Workers without `mm_item_detail`: for a detail-resizing spec,
-        // non-default detail on video (with or without fps) or image must stay
-        // on router.
         for (p, expected) in [
             (
                 video(Some(ImageDetail::High), Some(2.0)),
@@ -2299,9 +2109,6 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
                 "vllm resizing mode={mode:?}"
             );
         }
-        // vLLM workers advertising `mm_item_detail` forward unhinted image and
-        // video detail in both `auto` and `worker` modes (and hinted video
-        // detail in `worker` mode).
         for p in [
             video(Some(ImageDetail::Low), None),
             video(Some(ImageDetail::High), None),
@@ -2326,8 +2133,6 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
                 "vllm detail fleet mode={mode:?} must preserve detail"
             );
         }
-        // SGLang Managed EPD (`PreparedInput`) carries `ImageOption.detail` for
-        // unhinted images and videos in both `auto` and `worker` modes.
         for p in [
             video(Some(ImageDetail::High), None),
             video(Some(ImageDetail::Low), None),
@@ -2339,10 +2144,6 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
                 "sglang epd mode={mode:?}"
             );
         }
-        // Models without a spec (`worker_only`) and non-resizing specs ignore
-        // `detail` on the router and must keep forwarding to capable workers
-        // rather than refusing or falling back, clearing unsupported `detail`
-        // so the wire does not trigger a worker refusal.
         for (label, ph) in [
             ("worker_only", &worker_only),
             ("non_resizing", &non_resizing),
@@ -2364,9 +2165,6 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
         }
     }
 
-    // Mixed encode pools (`PreparedInput` + `Push` with EC transfer) keep
-    // forwarding requests without `detail` under `auto`, while falling back to
-    // the router when a resizing spec requires `detail` on every encoder.
     let auto = components(MmProcessingMode::Auto);
     let auto_epd = epd_components(MmProcessingMode::Auto);
     assert_eq!(
@@ -2394,9 +2192,6 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
         Ok(MmProcessing::Router)
     );
 
-    // Unhinted non-default `detail` fallback emits `reason="detail_fallback"`
-    // under both `worker` and `auto` modes when the fleet would otherwise
-    // forward, while a non-uniform fleet under `auto` preserves `auto_mixed`.
     for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
         let comp = components(mode);
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -2453,17 +2248,6 @@ fn non_default_image_and_video_detail_respects_worker_transport_capability() {
     );
 }
 
-/// On a vLLM EPD router (`pixels_go_to == WorkerType::Encode`), a
-/// pipeline-pinned family (`worker_expandable = false`) whose Push encoders
-/// run `mm_processor=smg` (`mm_item_hints` / `mm_item_detail`) and whose
-/// EC-consumer prefill advertises `mm_processor=inprocess` judges the encode
-/// workers consistently in both `fleet_applies_media_hints` and
-/// `fleet_runs_gateway_pipeline`: unhinted, hinted, and detail requests forward
-/// cleanly (even when the prefill advertises `inprocess` or carries no
-/// `mm_processor` label) instead of failing with `ModelNotOptedIn` or falling
-/// back to the router. When an encoder itself runs `inprocess`, hinted/detail
-/// requests fall back to the router and unhinted requests fall back under
-/// `auto` or return `ModelNotOptedIn` under `worker`.
 #[test]
 fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
     let mut pipeline_pinned_resizing = PlaceholderTokens::default();
@@ -2549,8 +2333,6 @@ fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
         max_long_side_pixel: None,
     }]);
 
-    // Worker mode: SMG encoder forwards unhinted, hinted, and detail-only plans
-    // regardless of whether the prefill runs `inprocess` or has no `mm_processor`.
     let worker_epd = epd_components(MmProcessingMode::Worker);
     let auto_epd = epd_components(MmProcessingMode::Auto);
     for fleet in [
@@ -2597,7 +2379,6 @@ fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
             ),
             Ok(MmProcessing::Worker)
         );
-        // Auto mode: detail-only plan also forwards via auto_pipeline.
         assert_eq!(
             resolve_mm_processing(
                 &auto_epd,
@@ -2609,9 +2390,6 @@ fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
             Ok(MmProcessing::Worker)
         );
     }
-    // When the encoder itself runs `inprocess`, unhinted plans fall back to the
-    // router under `auto` and return ModelNotOptedIn under `worker`, while
-    // hinted and detail plans fall back to router preprocessing.
     assert_eq!(
         resolve_mm_processing(
             &auto_epd,
@@ -2654,11 +2432,6 @@ fn vllm_epd_pipeline_pinned_fleet_judges_encode_workers_consistently() {
     );
 }
 
-/// A hinted image of a family the engine's processor does not expand is
-/// pinned to the gateway's own pipeline, whose forwarding needs every media
-/// worker on it. A fleet whose media workers all say they apply hints, one
-/// of them off that pipeline (a label set by hand), keeps the router's
-/// preprocessing instead of refusing the family.
 #[test]
 fn a_pipeline_pinned_hinted_request_forwards_only_to_a_fleet_on_the_pipeline() {
     let components = components(MmProcessingMode::Worker);
@@ -2697,8 +2470,6 @@ fn a_pipeline_pinned_hinted_request_forwards_only_to_a_fleet_on_the_pipeline() {
     );
 }
 
-/// `auto` keeps every hinted request in the router, a fleet that applies
-/// the hints included: only `worker` placement forwards them.
 #[test]
 fn auto_preprocesses_a_hinted_request_even_for_a_fleet_that_applies_hints() {
     assert_eq!(
@@ -2717,11 +2488,6 @@ fn auto_preprocesses_a_hinted_request_even_for_a_fleet_that_applies_hints() {
     );
 }
 
-/// The hints a plan forwards need every worker the references reach to
-/// apply them: the fleet verdict of preparation has this backstop for a
-/// pool that changed in between. A plain plan asks nothing of the label; on
-/// a pair both sides take the references, on the encode-prefill-decode
-/// pipeline the encode workers the items are assigned to.
 #[test]
 fn selection_check_refuses_hints_on_a_worker_that_applies_none() {
     let plain = plan(vec![image_url("https://a/1.png")]);
@@ -2803,10 +2569,6 @@ fn selection_check_refuses_hints_on_a_worker_that_applies_none() {
     );
 }
 
-/// The scheme refusal's remedy follows the refused scheme: a file URL
-/// names the worker's local-media flag, a data URL (an inline image the
-/// worker's labels leave out) gets the accepted list alone, and the
-/// sentence's head is the same for both.
 #[test]
 fn the_scheme_refusal_names_the_file_remedy_for_a_file_url_alone() {
     let file = MmRefsError::SchemeNotAccepted {
@@ -2831,11 +2593,6 @@ fn the_scheme_refusal_names_the_file_remedy_for_a_file_url_alone() {
     assert!(!data.contains("allowed-local-media-path"));
 }
 
-/// The empty scheme of a bare path or a port-less host written without a
-/// scheme (what the scheme read gives them; a host with a port reads as a
-/// scheme of its own) is refused like any scheme the worker's labels leave
-/// out: the accepted list alone, no local-media remedy, since a scheme-less
-/// string is not a file URL.
 #[test]
 fn the_scheme_refusal_gives_an_empty_scheme_the_accepted_list_alone() {
     assert_eq!(url_scheme("images/a.png"), "");
@@ -2898,10 +2655,6 @@ fn selection_check_requires_every_worker_and_scheme() {
         Err(MmRefsError::WorkerNotCapable)
     );
 
-    // A vLLM decode worker running as a language model only, which processes
-    // no references: a stripped decode side takes the prefill's media
-    // identity, so no reference reaches it and it is not judged. A side that
-    // is not stripped, or a decode worker of another runtime, is.
     let lm_only_decode = |runtime| {
         let decode: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://127.0.0.1:9613")
@@ -2948,8 +2701,6 @@ fn selection_check_requires_every_worker_and_scheme() {
         "only the vLLM dispatch strips the side"
     );
 
-    // Both workers fetch: the accepted schemes are the intersection of what
-    // each advertising worker fetches.
     let file_prefill = worker(
         "grpc://127.0.0.1:9604",
         RuntimeType::Vllm,
@@ -2975,7 +2726,6 @@ fn selection_check_requires_every_worker_and_scheme() {
         })
     );
 
-    // A worker that advertises no schemes leaves the other worker's set in force.
     let silent_decode = worker(
         "grpc://127.0.0.1:9606",
         RuntimeType::Vllm,
@@ -2996,8 +2746,6 @@ fn selection_check_requires_every_worker_and_scheme() {
     );
 }
 
-/// A worker running the gateway's own pipeline, which expands any
-/// spec's anchor itself.
 fn pipeline_worker(url: &str) -> Arc<dyn Worker> {
     worker(
         url,
@@ -3010,18 +2758,12 @@ fn pipeline_worker(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A spec'd model whose image anchor the engine's own processor does not
-/// expand.
 fn unopted_placeholders() -> PlaceholderTokens {
     let mut placeholders = PlaceholderTokens::default();
     placeholders.insert(Modality::Image, "<|media_pad|>".to_string());
     placeholders
 }
 
-/// Only a spec'd model with a modality the engine's processor does not
-/// expand needs the pipeline pin: an opted-in modality and a model
-/// without a spec (whose template renders the engine's own placeholders)
-/// go to any worker that processes references.
 #[test]
 fn only_unopted_modalities_of_a_specd_model_need_the_pipeline() {
     let image = plan(vec![image_url("https://a/1.png")]);
@@ -3041,8 +2783,6 @@ fn only_unopted_modalities_of_a_specd_model_need_the_pipeline() {
         capable("grpc://127.0.0.1:9701").as_ref()
     ));
 
-    // The pin selection reads: the pipeline alone for an unopted anchor,
-    // never the pipeline for audio, either otherwise.
     let audio = plan(vec![MediaContentPart::AudioUrl {
         url: "https://a/x.wav".to_string().into(),
         uuid: None,
@@ -3068,10 +2808,6 @@ fn only_unopted_modalities_of_a_specd_model_need_the_pipeline() {
     );
 }
 
-/// Strict worker mode forwards a model the engine's processor cannot
-/// expand when every media-processing worker of the model runs the
-/// gateway's own pipeline; a fleet mixing in the engine's processors, or
-/// one with no such worker yet, keeps the refusal that names the opt-in.
 #[test]
 fn worker_mode_forwards_unopted_models_to_a_pipeline_fleet() {
     let components = components(MmProcessingMode::Worker);
@@ -3106,8 +2842,6 @@ fn worker_mode_forwards_unopted_models_to_a_pipeline_fleet() {
         MmRefsError::ModelNotOptedIn(Modality::Image)
     );
 
-    // The pipeline takes no audio, so an unopted audio anchor is refused
-    // here, with the opt-in named, rather than forwarded to a refusal.
     let audio = plan(vec![MediaContentPart::AudioUrl {
         url: "https://a/x.wav".to_string().into(),
         uuid: None,
@@ -3120,7 +2854,6 @@ fn worker_mode_forwards_unopted_models_to_a_pipeline_fleet() {
         MmRefsError::ModelNotOptedIn(Modality::Audio)
     );
 
-    // An opted-in model needs no pipeline worker, as before.
     assert_eq!(
         resolve_mm_processing(
             &components,
@@ -3134,9 +2867,6 @@ fn worker_mode_forwards_unopted_models_to_a_pipeline_fleet() {
     );
 }
 
-/// `auto` forwards an unopted model only to a fleet made entirely of
-/// pipeline workers; one worker on the engine's processor sends the
-/// model back to the gateway's own pipeline, as before.
 #[test]
 fn auto_forwards_unopted_models_only_to_a_uniform_pipeline_fleet() {
     let components = components(MmProcessingMode::Auto);
@@ -3163,8 +2893,6 @@ fn auto_forwards_unopted_models_only_to_a_uniform_pipeline_fleet() {
     );
 }
 
-/// Selection pins an unopted model's references to pipeline workers on
-/// every worker, and keeps audio off a pipeline worker, which takes none.
 #[test]
 fn selection_check_pins_unopted_models_to_pipeline_workers_and_audio_off_them() {
     let image = plan(vec![image_url("https://a/1.png")]);
@@ -3254,9 +2982,6 @@ fn assemble_builds_the_data_url_of_a_base64_part() {
     );
 }
 
-/// Hint detection classifies the parts and builds no URL: the data URL of
-/// a base64 part is built once, at assembly, so detection allocates nothing
-/// however large the payloads are.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),

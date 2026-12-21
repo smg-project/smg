@@ -14,6 +14,8 @@ use crate::{
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
+mod concurrent_recovery;
+
 async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     for _ in 0..200 {
         if condition() {
@@ -24,16 +26,12 @@ async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     panic!("timed out waiting until {what}");
 }
 
-/// The cases' worker address: a closed port, so a task loops on
-/// reconnects and answers shutdown with no engine involved.
 const REFUSING_URL: &str = "grpc://127.0.0.1:2";
 
-/// A gRPC worker at [`REFUSING_URL`].
 fn refusing_grpc_worker() -> Arc<dyn Worker> {
     refusing_grpc_worker_at(REFUSING_URL)
 }
 
-/// A gRPC worker at `url`, a closed port.
 fn refusing_grpc_worker_at(url: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -48,15 +46,8 @@ fn refusing_grpc_worker_at(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A worker removed and added again under the same URL while the old
-/// subscription's cleanup is still running: the index hands the URL its
-/// old id until that cleanup has released it, so the re-add must wait
-/// for the removal to finish rather than intern into the old id and
-/// lose its blocks and its id to the cleanup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_same_url_re_add_waits_for_the_old_subscriptions_cleanup() {
-    // The chain index releases a removed worker's id and name, which is
-    // what makes the window observable.
     let monitor = Arc::new(KvEventMonitor::new());
     let worker = refusing_grpc_worker();
     let url = worker.url().to_string();
@@ -71,7 +62,6 @@ async fn a_same_url_re_add_waits_for_the_old_subscriptions_cleanup() {
     })
     .await;
 
-    // Hold every cleanup permit: the old task's cleanup cannot finish.
     let permits = SINK_REMOVAL_PERMITS
         .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
         .await
@@ -113,9 +103,6 @@ async fn a_same_url_re_add_waits_for_the_old_subscriptions_cleanup() {
         "the removal returns once the old subscription has released its id"
     );
     re_add.await.expect("re-add task");
-    // The worker was the model's last, so the removal dropped the model's
-    // index and the re-add created a new one; the new subscription
-    // interned the URL there, after the release, with an id of its own.
     let current = monitor
         .get_indexer(UNKNOWN_MODEL_ID)
         .expect("the re-added worker's model has an index");
@@ -130,12 +117,6 @@ async fn a_same_url_re_add_waits_for_the_old_subscriptions_cleanup() {
     );
 }
 
-/// A caller may drop `on_worker_removed` before the old task has ended:
-/// the registry's removal step runs under a timeout, and a cleanup
-/// waiting on the removal permits can outlast it. The reservation the
-/// removal left must not outlive the task: once the task is gone, the
-/// model's last index is gone with it and an add of the URL goes
-/// through, with nobody awaiting the removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_removal_leaves_no_reservation_behind() {
     let monitor = Arc::new(KvEventMonitor::new());
@@ -152,20 +133,16 @@ async fn a_dropped_removal_leaves_no_reservation_behind() {
     })
     .await;
 
-    // Hold every cleanup permit: the old task's cleanup cannot finish.
     let permits = SINK_REMOVAL_PERMITS
         .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
         .await
         .expect("the removal semaphore is open");
-    // The removal is dropped while it awaits the old task, as a timeout
-    // around it would drop it.
     let removal =
         tokio::time::timeout(Duration::from_millis(200), monitor.on_worker_removed(&url)).await;
     assert!(
         removal.is_err(),
         "the removal was still waiting for the old task's cleanup"
     );
-    // The cleanup is still held: a re-add waits, and nothing has moved.
     let re_add = tokio::time::timeout(
         Duration::from_millis(200),
         monitor.on_worker_added(&worker, SubscriptionKind::Events),
@@ -181,8 +158,6 @@ async fn a_dropped_removal_leaves_no_reservation_behind() {
     );
 
     drop(permits);
-    // Nobody awaits the removal any more: the old task finishes it on
-    // its own, releasing its id and dropping the model's last index.
     wait_until("the old task drops the model's index", || {
         monitor.get_indexer(UNKNOWN_MODEL_ID).is_none()
     })
@@ -207,10 +182,6 @@ async fn a_dropped_removal_leaves_no_reservation_behind() {
     monitor.stop().await;
 }
 
-/// An add can find a reservation whose task is gone and that nobody
-/// lifted. It lifts it before it starts the worker's stream: behind the
-/// model's last events subscription the model's index is dropped and the
-/// add makes a fresh one, and the worker's gauge is lowered.
 #[test]
 fn an_add_behind_a_dead_reservation_builds_the_model_a_fresh_index() {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -244,7 +215,6 @@ fn an_add_behind_a_dead_reservation_builds_the_model_a_fresh_index() {
             let before = monitor
                 .get_indexer(UNKNOWN_MODEL_ID)
                 .expect("the model's index");
-            // Raised as an engine's refusal of the stream raises it.
             Metrics::set_kv_events_unavailable(url, true);
             assert_eq!(gauge(&handle, url), Some(1.0));
             let (stranded, _) = monitor.slot_ids(url).await;
@@ -271,8 +241,6 @@ fn an_add_behind_a_dead_reservation_builds_the_model_a_fresh_index() {
     });
 }
 
-/// The same add while another worker of the model still feeds the index:
-/// the model keeps its index.
 #[tokio::test]
 async fn an_add_behind_a_dead_reservation_keeps_an_index_another_worker_feeds() {
     let monitor = KvEventMonitor::new();
@@ -312,10 +280,6 @@ fn a_new_monitor_holds_no_index() {
     assert!(monitor.indexers.is_empty());
 }
 
-/// The `Events` restart takes the whole removal path: the old task
-/// purges the URL's blocks and, as the model's only events subscription,
-/// drops the model's index; the new subscription builds a fresh one and
-/// interns its worker there.
 #[traced_test]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_registration_of_an_events_worker_rebuilds_the_models_index() {
@@ -366,11 +330,6 @@ async fn an_unknown_model_has_no_index() {
     assert!(monitor.get_indexer("nonexistent").is_none());
 }
 
-/// Grand Central's reads of the monitor. A block that a worker's
-/// event stored in a model's index is what the engine's lookup answers,
-/// under the index's own number of the worker, and the model's block
-/// size is the one the monitor holds. The index the engine is handed is
-/// the monitor's own, not a copy. A model with no index answers none.
 #[test]
 fn the_engine_reads_the_index_an_event_wrote() {
     use kv_index::compute_request_content_hashes;
@@ -422,17 +381,6 @@ fn the_engine_reads_the_index_an_event_wrote() {
     assert_eq!(read.block_size("nonexistent"), None);
 }
 
-/// The engine is lent the model's index whenever the model has one,
-/// and the index says itself that it holds no block: from the
-/// enrolment of the model's first worker to its first event, and again
-/// once the last holder left with its blocks. The engine reads such an
-/// index as none, and its request is then decided by the token tree
-/// the gateway lends. An index lent before the first event says the
-/// event's block. The block size is answered whatever the index holds.
-///
-/// The classic policy reads an index that holds no block as no index
-/// too (`event_index_for`,
-/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn the_engine_is_lent_an_index_that_says_whether_it_holds_a_block() {
     let monitor = KvEventMonitor::new();
@@ -469,21 +417,15 @@ fn the_engine_is_lent_an_index_that_says_whether_it_holds_a_block() {
 fn set_block_size_keeps_the_first_value() {
     let monitor = KvEventMonitor::new();
 
-    // Initially no block_size
     assert!(monitor.block_size("llama").is_none());
 
-    // Set it
     monitor.set_block_size("llama", 32);
     assert_eq!(monitor.block_size("llama"), Some(32));
 
-    // set_block_size doesn't overwrite existing value
     monitor.set_block_size("llama", 64);
     assert_eq!(monitor.block_size("llama"), Some(32));
 }
 
-/// The add of an events worker seeds the model's block size from the
-/// worker's spec, and the size leaves with the model's last events
-/// subscription: the model's next worker seeds or learns its own.
 #[tokio::test]
 async fn the_block_size_comes_with_the_add_and_leaves_with_the_model() {
     let monitor = KvEventMonitor::new();
@@ -525,9 +467,6 @@ async fn stop_forgets_the_block_sizes() {
     assert!(monitor.block_size("llama").is_none());
 }
 
-/// The index-shape gauges come from the index's own counters, by model:
-/// memberships and entries, runs, blocks, arena and slab bytes, moved
-/// hashes and engine conflicts.
 #[test]
 fn index_shape_gauges_follow_the_index() {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -583,7 +522,6 @@ fn index_shape_gauges_follow_the_index() {
             Some(0.0)
         );
         assert!(gauge(&handle, "smg_kv_index_arena_bytes", "chain").is_some_and(|b| b > 0.0));
-        // The arena holds whole chunks: what it holds is at least what it handed out.
         let handed_out = gauge(&handle, "smg_kv_index_arena_bytes", "chain").expect("arena");
         assert!(gauge(&handle, "smg_kv_index_arena_chunk_bytes", "chain")
             .is_some_and(|held| held >= handed_out));
@@ -591,9 +529,6 @@ fn index_shape_gauges_follow_the_index() {
     });
 }
 
-/// A worker's integrity series and its model's index gauges exist from
-/// the subscription's start, at zero: a scrape of a fresh gateway tells
-/// "nothing happened" from "nothing exported".
 #[test]
 fn a_new_subscription_publishes_its_series_at_zero() {
     use metrics_exporter_prometheus::PrometheusBuilder;
@@ -692,6 +627,71 @@ fn a_new_subscription_publishes_its_series_at_zero() {
             }
             monitor.stop().await;
         });
+    });
+}
+
+/// A full index has no row for a worker until one frees. The host says so in
+/// a warning, and counts the refusal under `intern_failed` each time it is
+/// asked: at the worker's add, and at a retry that finds no row.
+#[test]
+fn a_refused_row_warns_that_the_worker_waits_and_counts_each_refusal() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::observability::logging::test_support::every_line;
+
+    const MODEL: &str = "full-model";
+    let logs = every_line();
+    let block_sizes = Arc::new(DashMap::new());
+    let host = IndexHost {
+        indexers: Arc::new(DashMap::new()),
+        sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
+        block_sizes,
+        shared_engines: false,
+    };
+    let worker = refusing_grpc_worker_at("grpc://127.0.0.1:8");
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        drop(host.enroll(&worker, MODEL));
+        let index = host.indexers.get(MODEL).map(|index| Arc::clone(&index));
+        let index = index.expect("the enroll made the model's index");
+        let mut filled = 0;
+        while index
+            .intern_worker(&format!("grpc://filler:{filled}"))
+            .is_ok()
+        {
+            filled += 1;
+        }
+        for _ in 0..2 {
+            let ticket = host.enroll(&worker, MODEL);
+            assert!(matches!(
+                host.open_stream(ticket, &worker, MODEL),
+                KvEventOpen::LoadsOnly
+            ));
+        }
+    });
+
+    let body = handle.render();
+    let counted = body.lines().find(|line| {
+        line.starts_with("smg_kv_event_subscription_failures_total{")
+            && line.contains("reason=\"intern_failed\"")
+            && line.contains(&format!("worker=\"{}\"", worker.url()))
+    });
+    assert!(
+        counted.is_some_and(|line| line.ends_with(" 2")),
+        "each refused open counts once under intern_failed:\n{body}"
+    );
+    logs.assert(|lines: &[&str]| {
+        let waits = lines
+            .iter()
+            .filter(|line| line.contains("until a row frees"))
+            .filter(|line| line.contains("WARN") && line.contains(MODEL));
+        match waits.count() {
+            2 => Ok(()),
+            n => Err(format!(
+                "{n} of the 2 refusals warned that the worker waits for a row"
+            )),
+        }
     });
 }
 

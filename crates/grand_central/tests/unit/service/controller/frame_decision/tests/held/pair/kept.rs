@@ -1,10 +1,3 @@
-//! Here the profile places a new key's decode. Later decodes follow the pin without notifying
-//! the profile. A kept decode issued with the prefill or by a call stays booked until its own
-//! dispatch, completion or release, even if the prefill ends first.
-//! Admission counts the send on dispatch to a picked target. For a still-chosen decode that
-//! dispatch also issues it. An invalid index can mark an issued decode dispatched without a
-//! counted send. Completion and release must check the side's record to spare other sends.
-
 use super::*;
 use crate::{
     document::{Assignment, RulePlaced},
@@ -14,7 +7,6 @@ use crate::{
 
 const KEY: u64 = 7;
 
-/// Negative priorities can wait. The session rule applies only to the decode.
 fn kept_document(generation: u64, capacity: u32) -> AppliedSpec {
     kept_under(generation, pool_load_limits(capacity))
 }
@@ -31,12 +23,12 @@ fn kept_policy(generation: u64) -> PolicySpec {
     let document = r#"{
       "apiVersion": "smg.policy/v1",
       "generation": 1,
-      "view": { "headers": ["x-session-id"] },
+      "view": { "headers": ["x-session-id"], "routing_key": { "sources": [{ "header": "x-session-id" }] } },
       "profiles": {
         "prefills": { "filter": ["healthy"], "pick": "random" },
         "decodes": { "filter": ["healthy"], "pick": "random" }
       },
-      "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
+      "sessions": { "sticky": { "inflight_cap": 65535 } },
       "bindings": [
         { "plan": "pd-pair",
           "profile": { "prefill": "prefills", "decode": "decodes" },
@@ -59,7 +51,6 @@ fn kept_pairs(capacity: u32) -> Bed {
     pair_bed(kept_document(1, capacity))
 }
 
-/// Lease order matches `filed_pair`.
 fn filed_keyed((store, objects): &Bed, (n, later): (u8, bool)) -> (Lease, Option<Lease>) {
     let frame = keyed(pair_frame(n, later), KEY);
     let request = Checked::new(frame).expect("a frame the record holds");
@@ -80,7 +71,6 @@ fn goes(store: &MemoryStore, hand: &Hand, lease: &Lease, side: proto::Side) {
     lifecycle::dispatched(store, hand, &frame, Instant::now()).expect("the frame reads");
 }
 
-/// Establish the decode pin with one send per pool and no outstanding booking.
 fn pinned(bed: &Bed, hand: &Hand) {
     let store = &bed.0;
     let (first, decode) = filed_keyed(bed, (1, false));
@@ -198,7 +188,6 @@ fn a_kept_decode_books_on_past_the_release_of_its_prefill_alone() {
     assert_eq!(booked_on(store), (vec![1.0, 1.0], 0), "its own release");
 }
 
-/// A release without a side ends both parts of the booking, even for an issued kept decode.
 #[test]
 fn a_kept_decode_leaves_with_a_whole_release_and_a_chosen_one_with_its_prefill() {
     let bed = kept_pairs(4);
@@ -229,7 +218,6 @@ fn a_kept_decode_leaves_with_a_whole_release_and_a_chosen_one_with_its_prefill()
     );
 }
 
-/// The file reports a take-back as a release. The decode returns to `Chosen` without a booking.
 #[test]
 fn a_kept_decodes_issue_the_file_takes_back_ends_its_part() {
     let bed = kept_pairs(4);
@@ -260,7 +248,6 @@ fn a_kept_decodes_issue_the_file_takes_back_ends_its_part() {
     );
 }
 
-/// After prefill completion the first expiry pass gives the unsent, issued decode a deadline.
 #[test]
 fn a_kept_decode_that_is_never_sent_leaves_at_its_own_deadline() {
     let bed = kept_pairs(4);
@@ -371,7 +358,6 @@ fn a_kept_decodes_end_behind_its_dispatch_leaves_the_decodes_load_limit() {
     );
 }
 
-/// Matching `SentSettings` let admission share the same pool's send entries across a spec push.
 #[test]
 fn a_kept_decode_in_flight_at_a_stores_push_counts_on_and_ends_behind_it() {
     let bed = kept_pairs(4);
@@ -469,7 +455,6 @@ fn a_kept_decodes_end_behind_a_dispatch_of_no_target_takes_nothing_of_a_send_in_
     );
 }
 
-/// Release must end a counted send because no completion will follow.
 #[test]
 fn a_kept_decode_released_behind_its_dispatch_leaves_the_decodes_load_limit() {
     let bed = kept_pairs(4);
@@ -499,7 +484,6 @@ fn a_kept_decode_released_behind_its_dispatch_leaves_the_decodes_load_limit() {
     assert_eq!(swept(), (vec![0.0, 0.0], 0), "every send of the gateway");
 }
 
-/// The dispatched prefill makes the file report the release even though the decode never went.
 #[test]
 fn a_kept_decodes_release_ahead_of_its_dispatch_takes_nothing_of_a_kept_send_in_flight() {
     let bed = kept_pairs(4);
@@ -556,7 +540,6 @@ fn a_kept_decode_released_behind_a_dispatch_of_no_target_ends_no_send() {
     );
 }
 
-/// If a current `Hello` reports holding nothing, the gateway's dispatched sides are released.
 #[test]
 fn a_kept_decode_leaves_the_decodes_load_limit_at_a_hello_that_holds_nothing() {
     let bed = kept_pairs(4);
@@ -579,7 +562,6 @@ fn a_kept_decode_leaves_the_decodes_load_limit_at_a_hello_that_holds_nothing() {
     assert_eq!(swept(), (vec![0.0, 0.0], 0), "every send of the gateway");
 }
 
-/// Release must use the decode call's stored token count, the same size charged at dispatch.
 #[test]
 fn a_kept_decode_released_behind_its_dispatch_leaves_by_the_tokens_its_call_stated() {
     use super::super::put_out::{granting, session_of};

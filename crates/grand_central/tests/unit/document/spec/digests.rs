@@ -1,6 +1,3 @@
-//! Cases of a spec's digest: what holds it across the form and the line,
-//! and each field that moves it.
-
 use super::*;
 
 #[test]
@@ -21,10 +18,6 @@ fn the_old_and_new_scope_keys_mean_one_limit() {
     assert_ne!(tenant.0, shared.0);
 }
 
-/// The digest names the document, not the file: the form (YAML or JSON,
-/// the order of the keys, a comment) and the `generation` line leave it
-/// as it was, and any other field moves it. Its input is the document's
-/// JSON with the line zeroed, under SHA-256.
 #[test]
 fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() {
     let written = doc(
@@ -52,8 +45,6 @@ fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() 
         .push("not-tried".into());
     assert_ne!(moved.digest(), Ok(digest), "a filter more is in it");
 
-    // The one line a document can write that no canonical form carries:
-    // the validator refuses it, and the digest does not read it.
     let kinded: PolicySpec = serde_yaml::from_str(
         "kind: PolicySpec\napiVersion: smg.policy/v1\nprofiles:\n  p:\n    filter: [healthy]\n    score: [least-load]\n    pick: best\n",
     )
@@ -98,10 +89,6 @@ fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() 
     );
 }
 
-/// The digest's "any", over the type's fields: a change to each field
-/// the schema names moves the digest, the `generation` line alone
-/// excepted. The names are the schema's, so a field added to the type
-/// joins the case, and fails it until a change to it is shown here.
 #[test]
 fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
     let base = PolicySpec::preset("least_load").expect("a preset");

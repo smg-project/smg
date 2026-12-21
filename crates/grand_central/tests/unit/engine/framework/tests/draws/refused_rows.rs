@@ -1,13 +1,7 @@
-//! Refused rows behind a draw: the seed's stream past the draws' values, the
-//! bound two draws share, and the rows a draw asks about.
-
 use super::*;
 
 #[test]
 fn the_pass_behind_a_draw_reads_the_seeds_stream_past_the_draws_values() {
-    // Four rows ready of sixty-four: `random` spends its bound on the
-    // pick, and where all eight draws were refused the whole pass runs
-    // on the stream past those eight values, never from its start.
     let pool = pool_of(64, |i| ![5, 20, 40, 60].contains(&i));
     let (engine, twin) = (preset("random"), preset("random"));
     let mut widened = 0;
@@ -39,9 +33,6 @@ fn the_pass_behind_a_draw_reads_the_seeds_stream_past_the_draws_values() {
 
 #[test]
 fn two_tied_rows_drawn_past_a_refused_one_are_ordered_on_the_stream_past_the_draws() {
-    // Every second row ready and every ready row alike: the two rows
-    // drawn tie, and the stream orders them from where the draws left
-    // it, never from a value a draw already read.
     let pool: Vec<Candidate> = (0..64)
         .map(|i| Candidate {
             health: Health {
@@ -59,8 +50,6 @@ fn two_tied_rows_drawn_past_a_refused_one_are_ordered_on_the_stream_past_the_dra
         if !got.trace().drew_first() {
             continue;
         }
-        // The two draws, replayed: each value of the stream is one row
-        // asked, and the second draw passes over the first's row.
         let mut stream = Draw::new(facts.seed);
         let mut asked = 0u32;
         let mut draw_one = |except: Option<usize>| loop {
@@ -109,8 +98,6 @@ fn the_two_draws_of_one_decision_share_its_bound_of_refused_rows() {
 
     static ASKS: AtomicU32 = AtomicU32::new(0);
     static PASSES: AtomicU32 = AtomicU32::new(0);
-    /// Keeps the fourth row it is asked about and no other; a whole
-    /// pass keeps the pool as it stands and is counted apart.
     #[derive(Debug)]
     struct FourthAsk;
     impl Filter for FourthAsk {
@@ -149,10 +136,8 @@ fn the_two_draws_of_one_decision_share_its_bound_of_refused_rows() {
     );
     let pool = pool_of(64, |_| false);
     let got = drawn(&engine, &request(1), &pool);
-    // Three rows refused, the fourth kept, then the second draw's rows
-    // refused until the DECISION's bound: one ask more than the bound,
-    // not the bound again for the second draw, and the whole pass
-    // decides.
+    // The second draw shares the decision's bound, so the asks are one more than the bound, not the
+    // bound again.
     assert_eq!(ASKS.load(Ordering::Relaxed), DRAW_BOUND + 1);
     assert_eq!(PASSES.load(Ordering::Relaxed), 1);
     assert!(!got.trace().drew_first());
@@ -164,8 +149,6 @@ fn a_draw_asks_about_its_targets_and_its_bound_of_refused_rows_and_no_row_more()
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static ASKS: AtomicU32 = AtomicU32::new(0);
-    /// The health filter's word, with each ask about one row counted;
-    /// a whole pass is the health filter's own and is not counted.
     #[derive(Debug)]
     struct Counted;
     impl Filter for Counted {
@@ -217,8 +200,6 @@ fn a_draw_asks_about_its_targets_and_its_bound_of_refused_rows_and_no_row_more()
                 ASKS.store(0, Ordering::Relaxed);
                 let decision = drawn(&engine, &request(seed), &pool);
                 let asks = ASKS.load(Ordering::Relaxed) as usize;
-                // The first fleet is ready whole: a draw there asks
-                // about the rows it hands out and about no other.
                 let most = if fleet == 0 {
                     assert!(decision.trace().drew_first(), "{name}, seed {seed}");
                     MAX_TARGETS

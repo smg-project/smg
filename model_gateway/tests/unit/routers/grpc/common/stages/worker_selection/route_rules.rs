@@ -21,9 +21,8 @@ fn refusals(page: &str, name: &str) -> u64 {
     )
 }
 
-/// Repeats `ask` until the controller refuses with `expected` under `name` and
-/// no local decision runs. Each `ask` must count its placement's send
-/// ([`count_sent`]) so a late local placement moves the local counter.
+/// Each `ask` must count its placement's send ([`count_sent`]) so a late local placement moves the
+/// local counter.
 pub(super) async fn refused_once<
     T,
     E: std::fmt::Debug + PartialEq,
@@ -154,7 +153,6 @@ async fn a_later_decode_that_lost_the_cache_field_gets_no_lease() {
     let _sent = ahead.sent();
     assert_eq!(served.tell(decode(&[]).as_ref()), row);
 
-    // A decode call keeps the first pick on a miss, so it counts no request refusal.
     let before = decisions(&served.page().await);
     let asking = asking(&stage);
     let ledger = AttemptLedger::default();
@@ -174,8 +172,6 @@ async fn a_later_decode_that_lost_the_cache_field_gets_no_lease() {
 
 #[tokio::test]
 async fn a_later_decode_too_narrow_for_the_request_gets_no_lease() {
-    // A pair's selection states the bounds; an encode selection states
-    // none, and its decode holds the prompt or the prefill's expansion.
     let pair = ContextRequirements::of_demand(6, false, None);
     let encode = ContextRequirements::default();
     for (bounds, tokens, prefill_prompt_tokens) in [
@@ -224,7 +220,6 @@ async fn a_later_decode_too_narrow_for(
     let (workers, ahead) = turn_of(held);
     let chosen = chosen_decode(&workers);
     let _sent = ahead.sent();
-    // The first decode drops out; the only other is too narrow for 6 tokens.
     assert_eq!(served.tell(first(&[]).as_ref()), first_row);
     let narrow = worker("grpc://127.0.0.1:8486", WorkerType::Decode, salt, 4);
     let narrow_row = served.tell(narrow.as_ref());
@@ -455,7 +450,6 @@ async fn a_prefill_can_take_the_image_and_leave_a_stripped_side_to_the_decode() 
     );
     refused_once(&served, &app, "references", &missing, needs_refs).await;
 
-    // A wider text decoder cannot supply the window for a vision decoder.
     let vision = windowed_worker_on(
         "grpc://127.0.0.1:8499",
         MODEL,
@@ -476,9 +470,6 @@ async fn a_prefill_can_take_the_image_and_leave_a_stripped_side_to_the_decode() 
     assert_eq!(turned(&stage, image(None)).await, Ok(false));
 }
 
-/// The cards the gateway holds state no window; the controller's rows do.
-/// A vision decode too narrow for the request leaves the reference request
-/// to a wider decode that takes the prefill's media identity.
 #[tokio::test]
 async fn a_vision_decode_too_narrow_leaves_a_reference_request_to_a_stripped_decode() {
     let spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("a pair");
@@ -551,9 +542,6 @@ async fn a_pair_window_only_the_controller_holds_is_refused_as_too_long() {
     window_refused_only_by_the_controller(served, &app, &stage).await;
 }
 
-/// The workers' cards state no window; the controller's rows state 3 tokens.
-/// Holds the controller on the first ask so a late local placement runs and
-/// counts under `late` before the controller's refusal lands.
 async fn window_refused_only_by_the_controller(
     served: Served,
     app: &AppContext,

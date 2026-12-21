@@ -1,21 +1,13 @@
-//! The vocabulary bound of the token ids a request names: an id that can reach no row of the
-//! engine's embedding table is refused at the gateway, before any worker is spoken to: on
-//! `/generate`'s `input_ids`, `/v1/completions`' prompt of ids, a `logit_bias` map's keys and
-//! `stop_token_ids`.
-
 use std::collections::HashMap;
 
 use llm_tokenizer::traits::Tokenizer;
 
 use crate::routers::common::snapshot::WorkerRegistry;
 
-/// The worker label that carries the engine's embedding-table size: `vocab_size` of the
-/// engine's model info, kept on every worker that reports it.
 const VOCAB_SIZE_LABEL: &str = "vocab_size";
 
-/// The embedding-table size the model's workers report, the smallest among those that report
-/// one (an id valid on a larger table is not on a smaller); `None` when no worker reports it.
-/// Read only after an id the tokenizer does not know, so a valid prompt never pays for it.
+/// The smallest size the workers report (an id valid on a larger table is not on a smaller); `None`
+/// when no worker reports it.
 pub(crate) fn reported_embedding_rows(
     worker_registry: &WorkerRegistry,
     model_id: &str,
@@ -34,16 +26,12 @@ pub(crate) fn reported_embedding_rows(
         .min()
 }
 
-/// Whether the tokenizer knows `id`: by range below its base vocabulary (one comparison, the
-/// common id), by lookup above it (an added token; the special tokens live there). The range
-/// is the tokenizer's own report and a fast path, not a guarantee: a tiktoken encoding leaves
-/// holes below it (ids with neither a rank nor a special token), which only a decode finds.
+/// The range is a fast path, not a guarantee: a tiktoken encoding leaves holes in it, which only a
+/// decode finds.
 fn known_to(tokenizer: &dyn Tokenizer, base_vocab: usize, id: u32) -> bool {
     usize::try_from(id).is_ok_and(|id| id < base_vocab) || tokenizer.id_to_token(id).is_some()
 }
 
-/// An id a request named that is not a token of the model: its position, its value, and the
-/// bound it missed, worded for a refusal.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UnknownTokenId {
     pub(crate) index: usize,
@@ -51,19 +39,8 @@ pub(crate) struct UnknownTokenId {
     pub(crate) bound: String,
 }
 
-/// The first id that can reach no row of the engine's embedding table, with the bound it
-/// missed; `None` when every id is a token of the model.
-///
-/// An id below the tokenizer's base vocabulary is known by range alone; one above it is an
-/// added token (the special tokens live there), resolved by lookup. The common id costs one
-/// comparison. The headless lanes run none of the checks an engine's own HTTP front end
-/// would, so an id past the table must not leave the gateway: on the engine it is an
-/// out-of-range index, not a refused request. The table is padded past the tokenizer's last id on most models and an
-/// engine samples over the padded logits, so an id the tokenizer does not know is judged by
-/// the table size the model's workers report (`embedding_rows`, read once, only then): below
-/// it the id passes, as on the engine. When no worker reports a table the tokenizer's ids are
-/// the bound, the one case where the gateway is stricter than the engine; a tokenizer that
-/// reports no vocabulary either skips the bound rather than refusing every id.
+/// The headless lanes skip the engine front end's checks, so an id past the table must not leave
+/// the gateway. The table is padded, so an unknown id passes below the workers' reported size.
 pub(crate) fn first_unknown_token_id(
     tokenizer: &dyn Tokenizer,
     ids: &[u32],
@@ -72,7 +49,6 @@ pub(crate) fn first_unknown_token_id(
     let base_vocab = tokenizer.vocab_size();
     let known = |id: u32| known_to(tokenizer, base_vocab, id);
     let first_unknown = if base_vocab == 0 {
-        // Without a vocabulary every id would be a lookup: the table alone judges them.
         0
     } else {
         ids.iter().position(|&id| !known(id))?
@@ -98,11 +74,6 @@ pub(crate) fn first_unknown_token_id(
     }
 }
 
-/// Refuses the first id of a prompt that can reach no row of the engine's embedding table
-/// ([`first_unknown_token_id`]), naming its position, its value and the bound it missed.
-/// `field` names the request field in the refusal: `input_ids`, `prompt`, or `prompt[b]` for
-/// one list of a batch. It is written into the refusal alone, so a caller may hand over a
-/// value that builds no text until then.
 pub(crate) fn reject_unknown_token_id(
     tokenizer: &dyn Tokenizer,
     ids: &[u32],
@@ -117,11 +88,7 @@ pub(crate) fn reject_unknown_token_id(
     }
 }
 
-/// Refuses a `logit_bias` key that is no token of the model, judged as a pretokenized
-/// prompt's ids are ([`first_unknown_token_id`]). Request validation proved the keys
-/// non-negative integers; the gateway's engine connections bypass the engines' own front
-/// ends, which check them against the model, so an unchecked id would reach the sampler as
-/// an out-of-range index.
+/// Request validation proved the keys non-negative integers.
 pub(crate) fn validate_logit_bias_token_ids(
     logit_bias: Option<&HashMap<String, f32>>,
     tokenizer: &dyn Tokenizer,
@@ -139,8 +106,6 @@ pub(crate) fn validate_logit_bias_token_ids(
     }
 }
 
-/// Refuses a `stop_token_ids` entry that is no token of the model, judged as a pretokenized
-/// prompt's ids are ([`first_unknown_token_id`]).
 pub(crate) fn validate_stop_token_ids(
     stop_token_ids: Option<&[u32]>,
     tokenizer: &dyn Tokenizer,
@@ -157,14 +122,8 @@ pub(crate) fn validate_stop_token_ids(
     }
 }
 
-/// The ids of a prompt the bound has passed that the tokenizer can decode, copied for the
-/// prompt's text: all of them when the tokenizer knows every id (one comparison per id), else
-/// without the ids known only to the engine's embedding table. Such an id sits in the padding
-/// past the tokenizer's last id and no decoder has text for it: the byte-level and HF decoders
-/// drop it on their own, the tiktoken decoder refuses the whole decode. Filtering here keeps
-/// the text the same on every decoder; the prompt rides with its ids as given. A hole inside
-/// the range (see [`known_to`]) passes here as it passes the bound; its decode is the
-/// decoder's refusal.
+/// Ids known only to the embedding table are dropped: byte-level and HF decoders drop them,
+/// tiktoken refuses the whole decode.
 pub(crate) fn decodable_ids(tokenizer: &dyn Tokenizer, ids: &[u32]) -> Vec<u32> {
     let base_vocab = tokenizer.vocab_size();
     let known = |id: u32| known_to(tokenizer, base_vocab, id);

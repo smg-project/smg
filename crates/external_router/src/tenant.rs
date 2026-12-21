@@ -1,5 +1,3 @@
-//! The tenant identity a request carries into a router.
-
 use std::sync::Arc;
 
 use axum::http::Extensions;
@@ -44,12 +42,8 @@ impl From<Arc<str>> for TenantKey {
     }
 }
 
-/// The tenant a stored response or conversation is scoped to for the caller
-/// `meta` describes: the identity the gateway can vouch for (the tenant of a
-/// data-plane API key, `auth:<tenant>`; a trusted tenant header,
-/// `header:<tenant>`), as its canonical key. A caller known by its address
-/// only (`ip:<address>`), or anonymous, is no tenant: its records are stored
-/// without one and served as before there were tenants.
+/// Only `auth:` and `header:` keys are tenants the gateway can vouch for; an `ip:` or anonymous
+/// caller is no tenant and its records are stored without one.
 #[must_use]
 pub fn storage_tenant(meta: &RouteRequestMeta) -> Option<String> {
     let key = meta.tenant_key().as_str();
@@ -60,10 +54,8 @@ pub fn storage_tenant(meta: &RouteRequestMeta) -> Option<String> {
 pub struct RouteRequestMeta {
     pub tenant_key: TenantKey,
     pub request_charge_id: Uuid,
-    /// The stamps the edge adds (the request id, the acceptance time), shared
-    /// by every copy of a request's meta (the request's, the handler's, the
-    /// pipeline's) and copied on the next write: a clone is a reference
-    /// count, not a copy of the map and of every boxed stamp in it.
+    /// Shared by every copy of a request's meta and copied on the next write, so a clone is a
+    /// reference count.
     extensions: Arc<Extensions>,
 }
 
@@ -96,9 +88,7 @@ impl RouteRequestMeta {
         self
     }
 
-    /// Set or replace an extension on a meta that already exists. A copy of
-    /// the meta made before this write keeps the stamps it had (the map is
-    /// copied for the write when another copy shares it).
+    /// Set or replace an extension on a meta that already exists.
     pub fn insert_extension<T>(&mut self, value: T)
     where
         T: Clone + Send + Sync + 'static,

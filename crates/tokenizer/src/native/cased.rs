@@ -1,26 +1,5 @@
-//! The cased-letter template, the pre-tokenizer of the families whose letter runs are cut by
-//! case, matched by a scanner:
-//!
-//! ```text
-//! [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-//! |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-//! |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
-//! ```
-//!
-//! with whatever classes stand in those places, the clitic group in both letter alternatives or
-//! in neither (the Mistral tekken template has none and takes one digit at a time), whatever
-//! bound the digit rule has, and in front of the seven, or not, an alternative that is a run of
-//! one class (the Kimi template opens with its ideographs, `[\p{Han}]+`, and takes them out of
-//! both letter classes). As the backtracking program the template costs 750 instructions a piece
-//! (the optional lead-in and the two overlapping runs are entered and given back at most
-//! positions); decided alternative by alternative it costs a third of that, with the same pieces.
-//!
-//! `match_at` tries the alternatives in the pattern's order, each as the engine's backtracking
-//! settles it: a greedy optional lead-in is kept only when the rest matches after it, a greedy
-//! run before a required class gives back characters until the class follows, and the first
-//! alternative to reach the end of the pattern wins. The classes are the parser's ([`Roles`]
-//! reads them), so the scanner and the program cannot read a category differently, and the
-//! program stays as the matcher the tests hold the scanner against.
+//! The cased-letter template, the pre-tokenizer of the families whose letter runs are cut by case,
+//! matched by a scanner.
 
 use super::{
     block,
@@ -31,48 +10,29 @@ use super::{
     scan::{Bits, Roles, WordScan},
 };
 
-/// A part of the template that one class fills: its bit in a character's
-/// role bits.
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
 pub(super) enum Role {
-    /// The optional lead-in of the first letter alternative.
     Lead1,
-    /// The upper run of the first letter alternative (`*`).
     Upper1,
-    /// The lower run of the first letter alternative (`+`).
     Lower1,
-    /// The optional lead-in of the second letter alternative.
     Lead2,
-    /// The upper run of the second letter alternative (`+`).
     Upper2,
-    /// The lower run of the second letter alternative (`*`).
     Lower2,
-    /// A digit (`\p{N}`, up to the digit cap at once).
     Digit,
-    /// The optional space before a punctuation run (` ?`).
     PunctPrefix,
-    /// A punctuation run (`[^\s\p{L}\p{N}]+`).
     Punct,
-    /// The run after a punctuation run (`[\r\n/]*`).
     PunctBreak,
-    /// The whitespace before line breaks (`\s*`).
     BreakSpace,
-    /// A run of line breaks (`[\r\n]+`).
     Break,
-    /// Whitespace that leaves its last character to what follows (`\s+`
-    /// before `(?!\S)`).
     TrailSpace,
-    /// What may not follow that whitespace (`\S`).
     NotTrail,
-    /// A whitespace run (`\s+`).
     Space,
     /// The run a template opens with (`[\p{Han}]+`): the last role, which a
     /// template without the run has no class for.
     Run,
 }
 
-/// The roles, in the order of their bits.
 const ROLES: [Role; 16] = [
     Role::Lead1,
     Role::Upper1,
@@ -102,26 +62,15 @@ impl Role {
 #[derive(Debug, Clone)]
 pub(super) struct Scanner {
     roles: Roles,
-    /// The clitic alternatives of the first and the second letter alternative, each the classes
-    /// of its characters in order; empty for a template without the group.
     clitics1: Vec<Vec<usize>>,
     clitics2: Vec<Vec<usize>>,
-    /// Per ASCII code point, whether a clitic alternative may begin with it.
     clitic_start: [bool; 128],
-    /// Whether a clitic alternative may begin beyond ASCII.
     clitic_beyond_ascii: bool,
-    /// The most digits the digit alternative takes at once.
     digit_cap: u32,
-    /// Whether [`block`]'s pass cuts ASCII text as this scanner does
-    /// ([`Self::reads_ascii_as_blocks`]) and the alternatives leave no gap.
     blocks: bool,
-    /// Whether the run behind punctuation takes the slash (`[\r\n/]*`; the
-    /// Kimi template's takes the line breaks alone).
     take_slash: bool,
 }
 
-/// The lead-in, upper and lower classes of a letter alternative with runs
-/// of the given minimums, and its clitic group (empty when it has none).
 fn letters(
     node: &Node,
     upper_min: u32,
@@ -140,8 +89,6 @@ fn letters(
     ))
 }
 
-/// The alternatives of an optional group of literal sequences, each the
-/// classes of its characters in order.
 fn clitic_group(node: &Node) -> Option<Vec<Vec<usize>>> {
     let Node::Repeat {
         node,
@@ -168,23 +115,12 @@ fn clitic_group(node: &Node) -> Option<Vec<Vec<usize>>> {
 }
 
 impl Scanner {
-    /// The scanner of `root`, when it is the template; `None` for every other shape.
-    ///
-    /// A template may open with a run of one class (Kimi's `[\p{Han}]+`), the first alternative:
-    /// a piece that starts at a character of its class is that run, whatever else the character
-    /// is (a Han radical is punctuation and a Han numeral a digit inside a piece that began
-    /// before it, and a run of their own where one begins). Such a template is the scanner's
-    /// when no character of the run's class is one a letter body can begin with (the upper and
-    /// the lower class of the first letter alternative, the upper class of the second). A
-    /// character of the run then reaches a letter alternative as its lead-in alone, a role it
-    /// never plays, since the run is tried first: the role table holds no lead-in bit for it,
-    /// and the scanner reads the run in the digit test, one mask for both. A template whose run
-    /// shares a character with those letter classes keeps the program.
+    /// A template opening with a run is the scanner's only when no character of the run's class can
+    /// begin a letter body; the role table holds no lead-in bit for it.
     pub(super) fn recognize(root: &Node, classes: &[Class]) -> Option<Self> {
         let Node::Alt { alternatives, .. } = root else {
             return None;
         };
-        // An eighth alternative in front is the opening run.
         let (run, alternatives) = match alternatives.as_slice() {
             [run, seven @ ..] if seven.len() == 7 => (Some(repeat(run, 1, u32::MAX)?), seven),
             alternatives => (None, alternatives),
@@ -247,8 +183,6 @@ impl Scanner {
             .collect::<Option<Vec<&Class>>>()?;
         let mut roles = Roles::build(&role_classes);
         if run.is_some() {
-            // See the documentation above: no character of the run may begin a letter body,
-            // and none is a lead-in.
             let bodies = Role::Upper1.bit() | Role::Lower1.bit() | Role::Upper2.bit();
             if roles.some_char_holds_both(Role::Run.bit(), bodies) {
                 return None;
@@ -279,14 +213,12 @@ impl Scanner {
         Some(scanner)
     }
 
-    /// Whether the encoder may read a text of this template by blocks.
     pub(super) fn blocks(&self) -> bool {
         self.blocks
     }
 
-    /// Whether the alternatives leave no gap in any text: every character
-    /// holds a role that starts a piece of one character at least (the
-    /// encoder's block routine keeps no cursor to find a gap by).
+    /// Every character must hold a role that starts a piece: the encoder's block routine keeps no
+    /// cursor to find a gap by.
     fn tiles(&self) -> bool {
         self.roles.every_char_holds(
             Role::Lower1.bit()
@@ -298,11 +230,8 @@ impl Scanner {
         )
     }
 
-    /// Whether [`block`]'s pass cuts ASCII text as this scanner does. The pass computes the
-    /// starts from the plain ASCII sets, so every role must hold exactly its set of them (the
-    /// opening run none); the two letter alternatives must carry one clitic group, whose
-    /// clitics begin with the apostrophe alone and go on in letters; and the digit rule's bound
-    /// must fit a block's shifts.
+    /// The pass computes the starts from the plain ASCII sets, so every role must hold exactly its
+    /// set of them (the opening run none).
     fn reads_ascii_as_blocks(&self, classes: &[Class]) -> bool {
         let ascii = |test: &dyn Fn(u8) -> bool| {
             (0..128u8)
@@ -343,8 +272,6 @@ impl Scanner {
                     ascii(&|code| classes[class].contains(char::from(code))) & !letters == 0
                 })
         });
-        // The two groups are two sets of classes to the parser: the same
-        // group when they hold the same ASCII, place by place.
         let members = |class: usize| ascii(&|code| classes[class].contains(char::from(code)));
         let same_clitics = self.clitics1.len() == self.clitics2.len()
             && self
@@ -368,8 +295,6 @@ impl Scanner {
             && (self.digit_cap < u64::BITS || self.digit_cap == u32::MAX)
     }
 
-    /// [`block::cased_pieces`] from `from`, a piece's start, with this
-    /// scanner's digit bound and clitics.
     #[inline(always)]
     pub(super) fn block_pass<F: FnMut(usize, usize)>(
         &self,
@@ -388,10 +313,6 @@ impl Scanner {
         )
     }
 
-    /// [`Self::for_each_match`] through [`block`]'s pass, for a text
-    /// `Pattern::by_cased_blocks` gives a reader of: the templates' one walk
-    /// (`pattern::each_match_by_blocks`) with this template's pass
-    /// ([`Self::block_pass`]) and its `match_at`.
     #[inline(always)]
     pub(super) fn for_each_match_by_blocks<const WORDS: bool, F: FnMut(usize, usize)>(
         &self,
@@ -414,7 +335,6 @@ impl Scanner {
         self.digit_cap
     }
 
-    /// The role tables; for the tests that pin the templates' scans.
     #[cfg(test)]
     pub(super) fn roles(&self) -> &Roles {
         &self.roles
@@ -425,7 +345,6 @@ impl Scanner {
         self.clitics1.len()
     }
 
-    /// The end of the clitic that follows `end`, if one does, else `end`.
     #[inline(always)]
     fn clitic_end(
         &self,
@@ -452,11 +371,8 @@ impl Scanner {
         }
     }
 
-    /// The body of the first letter alternative at `q`: the greedy upper run, then a lower run
-    /// of at least one character; when no lower character follows the upper run, that run gives
-    /// back to its last character that is also of the lower class (the two classes share Lm, Lo
-    /// and M), and the lower run is that character alone. Then the clitic, when its letters
-    /// follow.
+    /// When no lower character follows the upper run, that run gives back to its last character
+    /// that is also of the lower class (the classes share Lm, Lo and M).
     #[inline(always)]
     fn lower_body<const WORDS: bool>(
         &self,
@@ -479,9 +395,7 @@ impl Scanner {
         last_lower_end.map(|end| self.clitic_end(classes, text, end, clitics))
     }
 
-    /// The body of the second letter alternative at `q`: the upper run of at least one
-    /// character, the lower run after it, then the clitic. Nothing after the upper run can
-    /// fail, so it never gives back.
+    /// Nothing after the upper run can fail, so it never gives back.
     #[inline(always)]
     fn upper_body<const WORDS: bool>(
         &self,
@@ -505,10 +419,8 @@ impl Scanner {
         Some(self.clitic_end(classes, text, end, clitics))
     }
 
-    /// The end of the piece that starts at `pos`, if one does: the first of the template's
-    /// alternatives that matches there, as the engine picks it.
-    /// Compiled into its callers' loops: out of line it was a call per piece, and every value
-    /// the loop keeps across a call is a spill.
+    /// Compiled into its callers' loops: out of line it was a call per piece, and every value the
+    /// loop keeps across a call is a spill.
     #[inline(always)]
     pub(super) fn match_at<const WORDS: bool>(
         &self,
@@ -518,9 +430,8 @@ impl Scanner {
     ) -> Option<usize> {
         let (c, len) = self.roles.at(text, pos)?;
         let after = pos + len;
-        // 1. The first letter alternative: with the lead-in when the body matches after it, else
-        //    at the character itself (a combining mark is a lead-in and a letter-run character
-        //    at once).
+        // A combining mark is a lead-in and a letter-run character at once, so the body is tried at
+        // the character itself as well.
         if c & Role::Lead1.bit() != 0 {
             if let Some(end) = self.lower_body::<WORDS>(
                 classes,
@@ -545,7 +456,6 @@ impl Scanner {
                 return Some(end);
             }
         }
-        // 2. The second letter alternative, the same way.
         if c & Role::Lead2.bit() != 0 {
             if let Some(end) = self.upper_body::<WORDS>(
                 classes,
@@ -568,10 +478,8 @@ impl Scanner {
                 &self.clitics2,
             );
         }
-        // 3. Up to the bound of digits; and, behind the same test, the opening run of a template
-        //    that has one: no letter alternative takes a character of it (see `recognize`), so
-        //    the first alternative is read here and the pieces of every other kind pay no test
-        //    for it.
+        // No letter alternative takes a character of the opening run, so the first alternative is
+        // read here and other pieces pay no test for it.
         if c & (Role::Digit.bit() | Role::Run.bit()) != 0 {
             if c & Role::Run.bit() != 0 {
                 return Some(self.roles.run_end(text, after, Role::Run.bit()));
@@ -589,8 +497,6 @@ impl Scanner {
             }
             return Some(end);
         }
-        // 4. A punctuation run, with the space when punctuation follows it,
-        //    and the break run after it.
         if c & Role::PunctPrefix.bit() != 0 {
             if let Some((d, n)) = self.roles.at(text, after) {
                 if d & Role::Punct.bit() != 0 {
@@ -603,9 +509,8 @@ impl Scanner {
             let end = self.roles.run_end(text, after, Role::Punct.bit());
             return Some(self.roles.run_end(text, end, Role::PunctBreak.bit()));
         }
-        // 5. Whitespace ending in line breaks: the greedy whitespace run
-        //    gives back to the last position where a line break stands,
-        //    inside the run or right after it.
+        // The greedy whitespace run gives back to the last position where a line break stands,
+        // inside the run or right after it.
         let mut end = pos;
         let mut last_break = None;
         loop {
@@ -626,8 +531,7 @@ impl Scanner {
         if let Some(start) = last_break {
             return Some(self.roles.run_end(text, start, Role::Break.bit()));
         }
-        // 6. Whitespace before a non-space: the greedy run gives back its last
-        //    character while a non-space follows it, down to one.
+        // The greedy run gives back its last character while a non-space follows it, down to one.
         if c & Role::TrailSpace.bit() != 0 {
             let mut end = self.roles.run_end_as::<{ WordScan::SPACES }, WORDS>(
                 text,
@@ -646,7 +550,6 @@ impl Scanner {
                 end = shorter;
             }
         }
-        // 7. The whitespace run.
         if c & Role::Space.bit() != 0 {
             return Some(self.roles.run_end_as::<{ WordScan::SPACES }, WORDS>(
                 text,
@@ -657,9 +560,6 @@ impl Scanner {
         None
     }
 
-    /// Calls `f` with each piece of `text` in order (see
-    /// `Pattern::for_each_match`): a position no alternative matches at is
-    /// passed over by one character, as the iterator does.
     #[inline(always)]
     pub(super) fn for_each_match<const WORDS: bool, F: FnMut(usize, usize)>(
         &self,
@@ -667,9 +567,8 @@ impl Scanner {
         text: &str,
         f: &mut F,
     ) {
-        // The closure stays inside the encoder's loop (the compiler's budget
-        // would leave it out of line with the word scans compiled into
-        // `match_at`, and the call per piece would be back).
+        // The closure stays inside the encoder's loop; out of line, the call per piece would be
+        // back.
         each_match(
             text,
             #[inline(always)]

@@ -1,9 +1,5 @@
-//! For a full match on the picked worker, a same-tick repeat preserves eviction order,
-//! even if the sample omits that worker. A repeat one tick later refreshes last use.
-
 use super::*;
 
-/// A write tries to lock the record per sixteen-block slice. The last slice may be shorter.
 #[test]
 fn a_long_prompt_is_recorded_whole() {
     let (affinity, _, _) = hosted(false);
@@ -33,9 +29,11 @@ fn a_request_sent_a_moment_ago_writes_nothing() {
             bed.decide(&request(&asked, 7, last), Some(0));
         }
 
-        // Use the spec's boundaries to sweep the same record. The older end loses one block.
         let keyed = Some(bed.spec.boundaries());
-        let record = bed.affinity.record_of(MODEL, 8, 1, false, keyed);
+        let record = bed
+            .affinity
+            .record_of(MODEL, 8, 1, false, bed.spec.generation(), keyed)
+            .expect("standing record");
         record.predictor.write().sweep(1);
         assert_eq!(
             bed.holders(&asked, last),
@@ -55,7 +53,6 @@ fn a_long_request_is_written_in_slices_of_sixteen() {
     let (affinity, _, _) = hosted(false);
     let previous = Bed::new(affinity, recorded("cache_aware"), 2);
 
-    // Give every block an older tick on a worker outside the next list.
     for &(first, blocks, _) in &cases {
         let asked = prompt(first, blocks);
         previous.decide(&request(&asked, 7, NOW - (1 << 20)), Some(1));
@@ -68,7 +65,6 @@ fn a_long_request_is_written_in_slices_of_sixteen() {
         let cold = bed.decide(&facts, Some(0)).expect("named rows");
         assert!(cold.holders.is_empty(), "cold prompt of {blocks} blocks");
 
-        // Only the ends of writes receive the new tick on existing blocks.
         let mut ends = Vec::new();
         for end in 1..=blocks {
             let prefix = RequestFacts {
@@ -98,7 +94,10 @@ fn a_long_request_is_written_in_slices_of_sixteen() {
 
     // Rewriting any slice end would move it past the marker.
     let keyed = Some(bed.spec.boundaries());
-    let record = bed.affinity.record_of(MODEL, 1, 1, false, keyed);
+    let record = bed
+        .affinity
+        .record_of(MODEL, 1, 1, false, bed.spec.generation(), keyed)
+        .expect("standing record");
     record.predictor.write().sweep(usize::MAX);
     assert_eq!(
         bed.holders(&marker, NOW),
@@ -157,7 +156,6 @@ fn a_text_request_is_recorded_and_absent_hashes_are_not() {
     assert_eq!(bed.holding(&asked, NOW), [(0, 0, 12)]);
 }
 
-/// A shed leaves keys in the buffer here. The other model's unhashed pick must not write them.
 #[test]
 fn a_decision_that_names_no_row_writes_nothing_of_the_one_before() {
     let mut document = PolicySpec::preset("least_load").expect("least-load preset");
@@ -221,7 +219,6 @@ fn a_decision_that_names_no_row_writes_nothing_of_the_one_before() {
     assert!(bed.holders(&asked, NOW).is_empty());
 }
 
-/// A full match on another worker alone cannot make this pick a repeat.
 #[test]
 fn a_fresh_prefix_still_writes_for_a_new_target() {
     use crate::document::spec::{BestParams, PickStage};
@@ -255,7 +252,6 @@ fn a_fresh_prefix_still_writes_for_a_new_target() {
     let mut holders = Vec::new();
     let (blocks, _) = table.read_record(record, &facts, table.reader, &mut keys, &mut holders);
     assert_eq!(blocks, 4);
-    // The record names a block's holders in no order.
     holders.sort_unstable();
     assert_eq!(holders, bed.ids, "both workers hold the fourth block");
 }
@@ -270,7 +266,6 @@ fn a_fresh_target_outside_the_holder_cap_writes_nothing() {
         .get_mut("cache_aware")
         .expect("the preset profile");
     profile.pick = PickStage::Best(BestParams { sample: 1 }).into();
-    // Four blocks per worker and one other block fill the record.
     document.index.entry(MODEL.into()).or_default().max_size = 9 * u64::from(BLOCK);
     let spec =
         AppliedSpec::validate(&keyed_by_block(document.clone())).expect("valid bounded profile");
@@ -310,8 +305,6 @@ fn a_fresh_target_outside_the_holder_cap_writes_nothing() {
     assert_eq!(bed.holders(&newer, NOW), [(0, 0, 1)]);
 }
 
-/// Lowering the bound defers eviction. The last slice runs a sweep with a budget of
-/// `PrefixRecord::SWEEP` steps, one placement per step here.
 #[test]
 fn the_last_slice_sweeps_placements_owed_by_a_lower_bound() {
     let (affinity, _, _) = hosted(false);
@@ -349,7 +342,6 @@ fn the_last_slice_sweeps_placements_owed_by_a_lower_bound() {
     );
 }
 
-/// Sweeping under the old bound must leave the new bound's sweep for the next writer.
 #[test]
 fn a_lower_bound_keeps_its_sweep_past_a_decider_that_holds_the_record() {
     let (affinity, _, _) = hosted(false);
@@ -368,7 +360,6 @@ fn a_lower_bound_keeps_its_sweep_past_a_decider_that_holds_the_record() {
     assert_eq!(held.len(), 100, "the record holds the prompt whole");
     thread::scope(|scope| {
         scope.spawn(|| record.bound_to(1));
-        // Bound the wait so a failed update cannot hang the test.
         for _ in 0..5_000 {
             if record.bound.load(Ordering::Relaxed) != was {
                 break;

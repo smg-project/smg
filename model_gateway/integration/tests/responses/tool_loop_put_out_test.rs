@@ -1,7 +1,3 @@
-//! Use the full app so the handler watches for preemption of non-streamed Responses loops.
-//! Here the bulk loop may be preempted during its first model call. After its first tool runs,
-//! the higher-priority request must wait if the loop still holds the only slot.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -31,10 +27,8 @@ const MODEL: &str = "responses-tool-loop-put-out-model";
 
 const TOOL_CALL: &str = r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"Rust release notes"}}</tool_call>"#;
 
-/// Holding the first token keeps each model call in flight.
 const HELD: Duration = Duration::from_millis(700);
 
-/// The longest a case waits for a state that another task reaches.
 const BOUND: Duration = Duration::from_secs(20);
 
 struct Gateway {
@@ -50,8 +44,6 @@ impl Drop for Gateway {
     }
 }
 
-/// With the sole `sent.requests` slot full, priorities 0 through 200 may preempt a lower queue's
-/// preemptible request. The scripted model calls the hosted tool once before answering.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -147,8 +139,8 @@ fn tool_loop(class: Option<&str>) -> Request<Body> {
     post("/v1/responses", class, &body)
 }
 
-/// A completion skips the chat template. A second loop's first prompt would overwrite the scripted
-/// tokenizer's shared tool-result count during the first loop's model call.
+/// A completion skips the chat template. A second loop's first prompt would clear the scripted
+/// tokenizer's shared final-answer flag during the first loop's model call.
 fn completion() -> Request<Body> {
     let body = json!({ "model": MODEL, "prompt": "What is new in Rust?", "max_tokens": 16 });
     post("/v1/completions", None, &body)

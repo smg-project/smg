@@ -8,8 +8,6 @@ fn icon_of_png_entries(entries: &[image::DynamicImage]) -> Vec<u8> {
     icon_of_declared_png_entries(&declared)
 }
 
-/// An icon file of PNG entries in the order given, each with the declared palette colour count
-/// and bits per pixel.
 fn icon_of_declared_png_entries(entries: &[(&image::DynamicImage, u8, u16)]) -> Vec<u8> {
     let pngs: Vec<Vec<u8>> = entries
         .iter()
@@ -45,7 +43,6 @@ fn gradient(side: u32) -> image::RgbImage {
     })
 }
 
-/// An image of the same side as [`gradient`], every pixel different from it.
 fn inverse_gradient(side: u32) -> image::RgbImage {
     let mut image = gradient(side);
     image
@@ -54,8 +51,6 @@ fn inverse_gradient(side: u32) -> image::RgbImage {
     image
 }
 
-/// An RGB PNG entry decodes to the PNG's pixels, as the serving engine's loader reads it; the
-/// `image` crate's ICO decoder refuses it for not being RGBA. The header read names the same entry.
 #[test]
 fn an_icons_rgb_png_entry_decodes_as_the_png() {
     let largest = gradient(256);
@@ -73,7 +68,6 @@ fn an_icons_rgb_png_entry_decodes_as_the_png() {
     );
 }
 
-/// An RGBA entry, the one form the `image` crate's decoder already took, keeps pixels and alpha.
 #[test]
 fn an_icons_rgba_png_entry_keeps_its_pixels() {
     let rgba = image::RgbaImage::from_fn(32, 32, |x, y| {
@@ -85,8 +79,6 @@ fn an_icons_rgba_png_entry_keeps_its_pixels() {
     assert_eq!(image.to_rgba8().as_raw(), rgba.as_raw());
 }
 
-/// The largest entry is decoded wherever the directory lists it; listed first, its PNG runs on
-/// into the next entry's bytes, which the PNG decoder leaves alone.
 #[test]
 fn the_largest_entry_is_the_one_decoded_wherever_it_is_listed() {
     let largest = gradient(48);
@@ -107,8 +99,8 @@ fn the_largest_entry_is_the_one_decoded_wherever_it_is_listed() {
     }
 }
 
-/// The entry is the serving engine's loader's choice, not the crate's: the largest area, then
-/// the lowest depth (a palette's colour count stands for its bits when no depth is declared),
+/// The entry is the serving engine's loader's choice: the largest area, then the lowest depth (with
+/// none declared, a palette of over one colour counts as the bits it needs, else as the deepest),
 /// then the first listed.
 #[test]
 fn the_entry_is_the_loaders_choice_on_an_icon_that_mixes_depths() {
@@ -117,15 +109,10 @@ fn the_entry_is_the_loaders_choice_on_an_icon_that_mixes_depths() {
     let first = image::DynamicImage::ImageRgb8(gradient(32));
     let second = image::DynamicImage::ImageRgb8(inverse_gradient(32));
     for (entries, expected) in [
-        // The crate takes the 32-bit entry; the loader the larger one.
         (vec![(&small, 0, 32), (&large, 0, 0)], &large),
-        // Equal areas: the lower declared depth, listed second.
         (vec![(&first, 0, 32), (&second, 0, 24)], &second),
-        // Equal areas: sixteen palette colours are four bits, the lowest.
         (vec![(&first, 0, 32), (&second, 16, 0)], &second),
-        // A palette count of one reads as 256 colours, like no depth.
         (vec![(&first, 1, 0), (&second, 0, 32)], &second),
-        // A full tie: the first listed.
         (vec![(&first, 0, 32), (&second, 0, 32)], &first),
     ] {
         let ico = icon_of_declared_png_entries(&entries);
@@ -135,8 +122,6 @@ fn the_entry_is_the_loaders_choice_on_an_icon_that_mixes_depths() {
     }
 }
 
-/// A PNG entry runs from its offset to the end of the file, as both readers take it: a
-/// declared length shorter than the PNG, or past the end of the file, cuts nothing.
 #[test]
 fn a_png_entrys_declared_length_does_not_cut_it() {
     let only = gradient(24);
@@ -152,8 +137,6 @@ fn a_png_entrys_declared_length_does_not_cut_it() {
     }
 }
 
-/// Anything but an icon whose chosen entry is a PNG inside the file is left to the crate's
-/// decoder: another container, a cut directory, an entry past the end, a bitmap entry.
 #[test]
 fn only_a_png_entry_within_the_file_is_taken() {
     assert!(ico_png_entry(&PNG_SIGNATURE).is_none());

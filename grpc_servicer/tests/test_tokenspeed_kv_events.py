@@ -685,6 +685,8 @@ async def test_load_tick_reads_tokenspeed_fresh_snapshots_once_across_all_ranks(
         "grpc": grpc,
         "EngineConfigView": EngineConfigView,
         "dp_rank_count": ts_kv_events.dp_rank_count,
+        "dp_rank_mask": load_record_mod.dp_rank_mask,
+        "stamp_dp_ranks": load_record_mod.stamp_dp_ranks,
         "stream_load_records": load_record_mod.stream_load_records,
         "load_record": ts_loads.load_record,
         "load_record_lookup": getattr(ts_loads, "load_record_lookup", None),
@@ -771,6 +773,8 @@ async def test_load_tick_reads_tokenspeed_fresh_snapshots_once_across_all_ranks(
     for batch in first_tick:
         if "dp_rank_count" in batch.load.DESCRIPTOR.fields_by_name:
             assert batch.load.dp_rank_count == num_ranks
+        if "dp_rank_mask" in batch.load.DESCRIPTOR.fields_by_name:
+            assert batch.load.dp_rank_mask == (1 << num_ranks) - 1
         assert batch.load.max_total_num_tokens == 16384
         assert batch.load.max_running_requests == 32
         expected = servicer._load_record(batch.dp_rank)

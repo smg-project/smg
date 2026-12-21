@@ -419,6 +419,7 @@ class Router:
             If not specified, uses the main policy. Default: None
         prefill_max_inflight_requests_per_worker: Maximum in-flight Prefill requests
             per worker in PD or EPD mode. A non-positive value disables the limit.
+            Refused beside ``policy_spec``, as the two Prefill queue options are.
             Default: -1
         prefill_queue_size: Maximum number of requests waiting for Prefill admission.
             Defaults to 100 when Prefill admission is enabled. Set to 0 to disable

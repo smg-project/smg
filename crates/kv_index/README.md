@@ -33,8 +33,11 @@ worker that holds it) and, per run, a coverage bitset with one bit per worker sl
 partial holders, `(worker, cutoff)` entries for workers that hold a prefix of the run. A worker is
 in the bitset or in the table, never both. A tail eviction lowers a cutoff or turns a full holder
 into a partial one; a prefix join adds a partial entry; a decode that extends a prefix to the end
-of the run promotes the worker back to the bitset. None of those split the run, so a popular
-prompt prefix stays one run however many workers hold different lengths of it.
+of the run promotes the worker back to the bitset. None of those splits the run by itself. Past
+16 partial holders a run is split at their median cutoff (where the arena and the run slab have
+room for the split), and the holders at or past the cut hold the prefix whole. So the table a
+lookup reads stays small, and a prompt head a whole fleet shares becomes a run of its own, whose
+holders are coverage bits.
 
 **Children at any offset.** A chain that diverges from a run becomes a child keyed by the offset
 and the next block hash in the run's child table (an open-addressing table in the arena, so the
@@ -42,9 +45,10 @@ root with tens of thousands of children inserts in constant time). The run itsel
 the divergence. This is what keeps the index's shape stable under the engines' churn: a request's
 decode blocks are private content stored under the prompt's last block, they diverge from the
 prompt chain at the prompt's end, and they die when the engine evicts them; as children they come
-and go without leaving a boundary in the prompt chain. Splits remain for the two cases that need
+and go without leaving a boundary in the prompt chain. Splits remain for the three cases that need
 one: a hole (a worker evicted a block in the middle of a chain it otherwise keeps, so the coverage
-genuinely changes at that position) and a store whose parent sits inside a run (a stale parent).
+genuinely changes at that position), a store whose parent sits inside a run (a stale parent), and
+a run past 16 partial holders (above).
 
 **Holes are exact.** Because coverage is uniform within a run, a worker that evicts a middle block
 stops covering the piece that holds it and nothing else; a lookup stops there for that worker and
@@ -77,10 +81,11 @@ quarter of its words to its class.
 
 **Lanes.** Events of one worker apply in the order the engine sent them, so the unit of
 scheduling is the worker. Each event lane keeps, for the workers it owns, a lane map
-(`src/lane_map.rs`): an open-addressing table from engine hash to (run, offset) with 16-byte slots
-and a tag byte per slot, a keyed home slot, linear probing over the tags, backward-shift deletion
-so steady churn never accumulates tombstones, and the home slots of the next keys prefetched a few
-keys ahead so one event's cache misses overlap. The lane pool (`src/lane_pool.rs`) gives every
+(`src/lane_map.rs`): an open-addressing table from engine hash to (run, offset) storing parallel
+`u64` mixed keys and packed `u32` values (12 bytes per slot in compact mode, widening to `BlockRef`
+at 16 bytes per slot when needed) with no tag array, a keyed home slot, linear probing over the
+keys, backward-shift deletion so steady churn never accumulates tombstones, and the home slots of
+the next keys prefetched a few keys ahead so one event's cache misses overlap. The lane pool (`src/lane_pool.rs`) gives every
 worker a bounded FIFO queue, puts a worker with queued events on exactly one lane's ready list, and
 lets any lane steal a whole ready worker from a lane busy with another one, or from a lane that has
 stopped running once a worker's backlog behind it is `steal_after` deep; `enqueue` never blocks
@@ -97,7 +102,8 @@ node removes every cache line the event lanes of different nodes would otherwise
 
 **Memory.** 16 bytes per distinct block on a chain (its content hash and its engine hash), shared
 by every worker that holds it, plus a run header, the coverage words and a child table per
-branching run, against the 16-byte lane-map slot each lane keeps per held block for removals. The
+branching run, against a 12-byte compact (16-byte wide) lane-map slot each lane keeps per held
+block for removals. The
 index holds exactly what the engines report and shrinks with their removals; nothing in it ages or
 is pruned.
 

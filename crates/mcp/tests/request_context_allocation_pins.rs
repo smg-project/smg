@@ -1,6 +1,3 @@
-//! Creating a per-request MCP context must not allocate empty dynamic server or tool maps on
-//! every tool call. A separate executable declares the counting allocator the pin reads.
-
 #![expect(
     clippy::print_stderr,
     reason = "allocation pin test prints measured counts"
@@ -79,7 +76,6 @@ async fn creating_a_request_context_allocates_nothing_for_empty_dynamic_maps() {
     let tenant = TenantContext::new("tenant-alloc-pin");
     let headers = HashMap::new();
 
-    // Warm any process-wide initialization before measuring.
     let _warm = orchestrator.create_request_context_with_headers(
         request_id.clone(),
         tenant.clone(),

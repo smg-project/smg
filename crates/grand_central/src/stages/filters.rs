@@ -1,14 +1,12 @@
-//! The filters written for no one policy: each keeps a candidate row or
-//! refuses it. None allocates per decision.
-
 use std::{any::Any, sync::Arc};
 
 use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
+        id_set::IdSets,
         masks::AscendingMask,
-        view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
+        view::{Candidate, Constraints, LoadRow, Phase, RequestFacts},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
     stages::cost_terms::{Coefficients, CostTerm},
@@ -25,7 +23,6 @@ impl Filter for Healthy {
         "healthy"
     }
 
-    // Refuses by a row's health bits and its host's mask.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -38,8 +35,6 @@ impl Filter for Healthy {
         c.health.routable_ignoring_overload() && !cx.masks(c.position)
     }
 
-    /// The host's mask is asked about once: a pass under no standing veto
-    /// pays one test for it, and is then the pass over the rows' own bits.
     fn retain(
         &self,
         facts: &RequestFacts<'_>,
@@ -54,10 +49,8 @@ impl Filter for Healthy {
     }
 }
 
-/// The health filter over a row's own bits alone. A filter of its own, so
-/// that the pass under no standing veto is the loop the trait gives a
-/// filter: written out beside the masked pass, the same test compiled to
-/// two instructions a row more past the first refused row.
+/// A filter of its own so the pass under no standing veto is the trait's loop; written beside the
+/// masked pass it compiled to more instructions a row.
 #[derive(Debug)]
 struct OwnBits;
 
@@ -66,7 +59,6 @@ impl Filter for OwnBits {
         "healthy"
     }
 
-    // Refuses by a row's health bits.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -76,9 +68,7 @@ impl Filter for OwnBits {
     }
 }
 
-/// The health filter's pass under a standing veto: the host's mask, then a
-/// row's own bits. Out of line, so the pass under no veto stays the short
-/// one.
+/// Out of line, so the pass under no veto stays the short one.
 #[inline(never)]
 fn retain_masked(candidates: &[Candidate], cx: &Constraints<'_>, kept: &mut Vec<u32>) {
     let mut mask = AscendingMask::new(cx.stalled);
@@ -108,7 +98,6 @@ impl Filter for NotOverloaded {
         "not-overloaded"
     }
 
-    // Refuses by the overload bit of a row's health, unless its host lifts it.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -122,7 +111,8 @@ impl Filter for NotOverloaded {
     }
 }
 
-/// The worker has room under its role limits and a slot in the host window.
+/// The worker has room under its role limits and a slot in the host window, and passes
+/// [`NotOverloaded`].
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct HasCapacity;
@@ -132,7 +122,6 @@ impl Filter for HasCapacity {
         "has-capacity"
     }
 
-    // Refuses by a bit its host supplies.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -146,10 +135,8 @@ impl Filter for HasCapacity {
     }
 }
 
-/// The decode's running window has a room for the request: a free one, or
-/// the room the request holds there already (a host-supplied bit). Soft:
-/// with every candidate full the list stands and the dispatch waits at its
-/// pick's gate, as today.
+/// The decode's running window has a room for the request: a free one, or the room the request
+/// holds there already (a host-supplied bit).
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct HasRoom;
@@ -159,7 +146,6 @@ impl Filter for HasRoom {
         "has-room"
     }
 
-    // Refuses by a bit its host supplies.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -204,11 +190,7 @@ macro_rules! by_names {
 #[derive(Debug)]
 pub(crate) struct HasRoomRule {
     terms: Coefficients,
-    /// The coefficient of the request's size: zero where the rule does not
-    /// name it.
     request_tokens: f64,
-    /// The coefficient of the request's output limit: zero where the rule
-    /// does not name it.
     output_tokens: f64,
     /// The capacity less the headroom.
     bound: f64,
@@ -226,10 +208,8 @@ pub(crate) struct HasRoomRule {
 
 impl HasRoomRule {
     pub(crate) const NAME: &str = "has-room";
-    /// The request's size among the rule's fields. Every request states it.
     pub(crate) const REQUEST_TOKENS: &str = "request.prompt_tokens";
-    /// The request's output limit among the rule's fields: the most tokens
-    /// its answer may hold. A request that states none reads zero.
+    /// A request that states no output limit reads zero.
     pub(crate) const OUTPUT_TOKENS: &str = "request.max_output_tokens";
 
     pub(crate) fn new(
@@ -294,8 +274,6 @@ impl HasRoomRule {
             used += f64::from(facts.in_flight(row)) * self.terms.in_flight;
         }
         if self.loads {
-            // A row with no report, or with one that lacks a named value,
-            // has no room.
             let Some(sum) = load.and_then(|report| {
                 self.terms
                     .add_report::<RESIDENT, WAITING, KV_OR_RUNNING>(used, report, true)
@@ -322,10 +300,8 @@ impl HasRoomRule {
         load: Option<&LoadRow>,
         within: impl FnOnce(f64) -> bool,
     ) -> bool {
-        // One row's word reads the count as it stands, behind the rule's
-        // flag, so the two numbers come back in registers. Mapped straight
-        // into the `Option`, this closure hands the pair back through
-        // memory: 12 instructions more for each row drawn.
+        // Mapped straight into the `Option`, this closure hands the pair back through memory,
+        // costing instructions for each row drawn.
         let sent = || {
             self.sent
                 .as_ref()
@@ -342,15 +318,10 @@ impl HasRoomRule {
         )
     }
 
-    /// [`Filter::keep`] of one row, by the report `load` hands.
     fn keep_with(&self, facts: &RequestFacts<'_>, row: &Candidate, load: Option<&LoadRow>) -> bool {
         by_names!(self, keep_row(facts, row, load, |used| used <= self.bound))
     }
 
-    /// One pass over the kept rows: the profile's sends are read through
-    /// one load of its tally. `within` closes each row's sum
-    /// ([`Self::fits_with`]). The pass is made once for a count to read
-    /// and once for none, so a row tests neither.
     #[inline(always)]
     fn rows<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
         &self,
@@ -387,9 +358,6 @@ impl HasRoomRule {
         }
     }
 
-    /// [`Self::rows`] by the sends `sent` counts of each row, in one loop
-    /// with the test in it: the request's part is worked once. The rows
-    /// that fit are written over the list's front, in the list's order.
     #[inline(always)]
     fn rows_by<const RESIDENT: bool, const WAITING: bool, const KV_OR_RUNNING: bool>(
         &self,
@@ -419,8 +387,6 @@ impl HasRoomRule {
         kept.truncate(held);
     }
 
-    /// [`Filter::retain`], by the report `load` hands of each row: the
-    /// flags are settled once a pass.
     fn retain_with(
         &self,
         facts: &RequestFacts<'_>,
@@ -440,8 +406,6 @@ impl Filter for HasRoomRule {
         Self::NAME
     }
 
-    // Soft: it turns no request away, so a late report can only place a
-    // request elsewhere.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -454,12 +418,7 @@ impl Filter for HasRoomRule {
         true
     }
 
-    // A report ends the sends before it, so the sends need the reports
-    // though no term may read one. A rule that names the request's size
-    // needs it counted, and so does one that prices the sends by their
-    // tokens: a send of text alone is counted by its text's bytes. The
-    // output limit asks nothing of a host: a request states it, or zero
-    // for none.
+    // A report ends the sends before it, so the sends need the reports though no term may read one.
     fn needs(&self) -> Needs {
         Needs {
             loads: self.loads || self.sent.is_some(),
@@ -483,87 +442,11 @@ impl Filter for HasRoomRule {
     }
 }
 
-/// [`HasRoomRule`] under the view's report age limit: a report past the
-/// limit reads as none, by the cutoff the scorers read under.
-#[derive(Debug)]
-struct HasRoomWithin {
-    rule: HasRoomRule,
-    max_age_ms: u64,
-}
-
-impl Filter for HasRoomWithin {
-    fn name(&self) -> &'static str {
-        self.rule.name()
-    }
-
-    fn refuses_by_reports(&self) -> bool {
-        self.rule.refuses_by_reports()
-    }
-
-    fn row_wise(&self) -> bool {
-        self.rule.row_wise()
-    }
-
-    fn soft(&self) -> bool {
-        self.rule.soft()
-    }
-
-    fn needs(&self) -> Needs {
-        self.rule.needs()
-    }
-
-    fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
-        self.rule.keep_with(facts, c, cutoff.load(c))
-    }
-
-    fn retain(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        _: &Constraints<'_>,
-        kept: &mut Vec<u32>,
-    ) {
-        let cutoff = LoadReportCutoff::new(facts.now_micros, self.max_age_ms);
-        self.rule
-            .retain_with(facts, candidates, kept, |row| cutoff.load(row));
-    }
-}
-
-/// The rule as a profile's filter: under the view's report age limit where
-/// the document sets one and a term reads a report, and as it stands
-/// otherwise. So a document with no limit runs no test of an age.
-pub(crate) fn has_room_rule(rule: HasRoomRule, max_age_ms: Option<u64>) -> Box<dyn Filter> {
-    match max_age_ms.filter(|_| rule.loads) {
-        Some(max_age_ms) => Box::new(HasRoomWithin { rule, max_age_ms }),
-        None => Box::new(rule),
-    }
-}
-
-/// [`HasRoomRule`] where the document names a signal: in the rule's sum, as
-/// its capacity, or both. A type of its own, chosen where the stage is
-/// built, so a rule that names no signal runs the pass that reads none.
-///
-/// The signals close the sum, in name order. A row with no fresh value for
-/// one of them has no room. Under a signal's capacity the bound is worked
-/// a row: one less the headroom, times the row's capacity. A row whose
-/// capacity has no fresh value has no room, and neither has one whose
-/// capacity reads zero or less.
-///
-/// The view's report age limit reaches the report's fields, as it does in
-/// [`HasRoomWithin`]. A signal's maximum age reaches that signal alone.
 #[derive(Debug)]
 pub(crate) struct HasRoomSignals {
-    /// The rule's other terms. Under a signal's capacity its bound is one
-    /// less the headroom: the bound of a capacity of one.
     rule: HasRoomRule,
-    /// The signals the rule sums, in name order.
     signals: Box<[SignalTerm]>,
-    /// The capacity's signal, where the rule names one.
     capacity: Option<SignalColumn>,
-    /// The view's report age limit, where the document sets one and a term
-    /// reads a report.
-    max_age_ms: Option<u64>,
 }
 
 impl HasRoomSignals {
@@ -571,18 +454,14 @@ impl HasRoomSignals {
         rule: HasRoomRule,
         signals: Box<[SignalTerm]>,
         capacity: Option<SignalColumn>,
-        max_age_ms: Option<u64>,
     ) -> Self {
         Self {
-            max_age_ms: max_age_ms.filter(|_| rule.loads),
             rule,
             signals,
             capacity,
         }
     }
 
-    /// Whether `used` is within the row's bound. `capacity` reads the
-    /// row's capacity under the signal that holds it.
     #[inline(always)]
     fn within(&self, used: f64, capacity: impl FnOnce(&SignalColumn) -> Option<f64>) -> bool {
         match &self.capacity {
@@ -594,10 +473,6 @@ impl HasRoomSignals {
         }
     }
 
-    /// [`Filter::keep`] of one row, by the report `load` hands: the rule's
-    /// word on the row ([`HasRoomRule::keep_row`]), its sum closed by the
-    /// signals. A drawn row reads each signal through
-    /// [`SignalColumn::read`].
     fn keep_with(&self, facts: &RequestFacts<'_>, row: &Candidate, load: Option<&LoadRow>) -> bool {
         by_names!(
             self.rule,
@@ -613,11 +488,6 @@ impl HasRoomSignals {
         )
     }
 
-    /// [`Filter::retain`], by the report `load` hands of each row: the
-    /// rule's pass over the kept rows ([`HasRoomRule::rows`]), each row's
-    /// sum closed by the signals. The facts' cells and each signal's oldest
-    /// instant still read are taken once a pass, and a row's cells once a
-    /// row.
     fn retain_with(
         &self,
         facts: &RequestFacts<'_>,
@@ -658,8 +528,6 @@ impl Filter for HasRoomSignals {
         self.rule.soft()
     }
 
-    // The cells stand beside the rows of a profile whose stage says it
-    // reads a signal. A signal alone asks for no load report.
     fn needs(&self) -> Needs {
         Needs {
             signal_cells: true,
@@ -668,13 +536,7 @@ impl Filter for HasRoomSignals {
     }
 
     fn keep(&self, facts: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
-        match self.max_age_ms {
-            Some(max_age_ms) => {
-                let cutoff = LoadReportCutoff::new(facts.now_micros, max_age_ms);
-                self.keep_with(facts, c, cutoff.load(c))
-            }
-            None => self.keep_with(facts, c, c.load.as_ref()),
-        }
+        self.keep_with(facts, c, c.load.as_ref())
     }
 
     fn retain(
@@ -684,27 +546,16 @@ impl Filter for HasRoomSignals {
         _: &Constraints<'_>,
         kept: &mut Vec<u32>,
     ) {
-        match self.max_age_ms {
-            Some(max_age_ms) => {
-                let cutoff = LoadReportCutoff::new(facts.now_micros, max_age_ms);
-                self.retain_with(facts, candidates, kept, |row| cutoff.load(row));
-            }
-            None => self.retain_with(facts, candidates, kept, |row| row.load.as_ref()),
-        }
+        self.retain_with(facts, candidates, kept, |row| row.load.as_ref());
     }
 }
 
-/// Not tried by an earlier attempt and not excluded by the host. Soft: the
-/// engines a retry already tried step aside while another remains.
+/// Not tried by an earlier attempt and not excluded by the host.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct NotTried;
 
 impl NotTried {
-    /// Whether the request names no row tried and its host none excluded:
-    /// the filter then keeps every row. The one test behind both
-    /// shortcuts that read it: the filter's own pass and the fold's set
-    /// ([`RowTests::asked`]).
     #[inline(always)]
     fn names_none(facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
         facts.tried.is_empty() && cx.excluded.is_empty()
@@ -716,7 +567,6 @@ impl Filter for NotTried {
         "not-tried"
     }
 
-    // Refuses by the request's own tried list and its host's exclusions.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -747,40 +597,19 @@ impl Filter for NotTried {
     }
 }
 
-/// The filters of this file as one test of a row: the set of them a
-/// profile holds. The engine folds a profile made of these filters alone
-/// into one at its build ([`RowTests::of`]), and a decision that draws first
-/// asks it about each row drawn: one call a row, where the filters' own
-/// `keep`s are a call a filter. A whole pass asks it about every row of
-/// the single plan's pool, in one loop where the filters are a loop each,
-/// and a pair's side about every row of its classes.
-///
-/// The set is the word a row is tested by. Each filter that reads a row's
-/// own bits names the bytes of the row's word ([`row_word`]) it refuses a
-/// row by, so the set asks all of them of a row in one compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RowTests(u64);
 
 impl RowTests {
-    /// Not healthy, the breaker open, stalled or draining: a byte each.
     const HEALTHY: u64 = 0x0101_0101;
     const NOT_OVERLOADED: u64 = 1 << 32;
     const HAS_CAPACITY: u64 = 1 << 48;
     const HAS_ROOM: u64 = 1 << 56;
     /// A bit no row's word holds: this test reads the request's lists.
     const NOT_TRIED: u64 = 1 << 1;
-    /// The bits of a row's word a row is kept by: a filter's other bits
-    /// refuse.
     const KEPT_BY: u64 = 1 | Self::HAS_CAPACITY | Self::HAS_ROOM;
-    /// The tests of the soft filters ([`Filter::soft`]): the room test and
-    /// the test of the request's lists, the workers a retry tried and
-    /// those its host excludes.
     const SOFT: u64 = Self::HAS_ROOM | Self::NOT_TRIED;
 
-    /// `filters` as one set, where each is a filter of this file, known by
-    /// its type. A host's own filter is no test the engine holds, one that
-    /// wraps a filter of this file too: a profile with one folds into
-    /// nothing, and is asked through each filter's `keep`.
     pub(crate) fn of(filters: &[Box<dyn Filter>]) -> Option<Self> {
         let mut tests = 0;
         for filter in filters {
@@ -802,32 +631,20 @@ impl RowTests {
         Some(Self(tests))
     }
 
-    /// The empty set.
     pub(crate) const fn none() -> Self {
         Self(0)
     }
 
-    /// The set with `other`'s tests added.
     pub(crate) const fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
-    /// The set less the tests of its soft filters: what a pass holds a
-    /// row to where every soft filter of the set steps aside.
     pub(crate) const fn hard(self) -> Self {
         Self(self.0 & !Self::SOFT)
     }
 
-    /// The tests a placement pass that asks for one pick holds itself at a
-    /// place of `phase`, so that the pick leaves them to the pass: the
-    /// test of the workers a retry tried at every place, the prefill
-    /// window's at a prefill place and the decode rooms' at a decode
-    /// place. The two windows are bits a host supplies, and such a pass
-    /// is the host: it narrows a side's candidates by them before it asks.
-    /// At an encode place no pass narrows by the workers a retry tried,
-    /// and none has to: a retry's list names the prefill and the decode it
-    /// tried and never an encoder, so that test passes every candidate
-    /// there.
+    /// The tried test is left to the pass at an encode place too, though none narrows by it there:
+    /// a retry's list never names an encoder, so that test passes every row there.
     pub(crate) const fn held_by_a_pass(phase: Phase) -> Self {
         let side = match phase {
             Phase::Prefill => Self::HAS_CAPACITY,
@@ -837,23 +654,38 @@ impl RowTests {
         Self(Self::NOT_TRIED | side)
     }
 
-    /// Whether every test of the set is a test of a row's health bits or
-    /// one of `held`.
     pub(crate) const fn health_or(self, held: Self) -> bool {
         self.0 & !(Self::HEALTHY | Self::NOT_OVERLOADED | held.0) == 0
     }
 
-    /// Whether the set holds the test of the workers a retry tried. A
-    /// profile that does not list that filter keeps those workers, so a
-    /// pass that leaves them itself does not stand for its decision.
-    #[cfg(feature = "in-process")]
     pub(crate) const fn tests_tried(self) -> bool {
         self.0 & Self::NOT_TRIED != 0
     }
 
-    /// The test of a row's health bits the set leaves out, by its filter's
-    /// name. A caller that tests a worker as the worker tests itself for
-    /// routing asks both, so it would add the one left out.
+    pub(crate) const fn without_tried(self) -> Self {
+        Self(self.0 & !Self::NOT_TRIED)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn for_tried(self, tried: Option<IdSets<'_>>) -> Self {
+        if tried.is_some() {
+            self.without_tried()
+        } else {
+            self
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn keeps_with(
+        self,
+        facts: &RequestFacts<'_>,
+        c: &Candidate,
+        cx: &Constraints<'_>,
+        tried: Option<IdSets<'_>>,
+    ) -> bool {
+        self.keeps(facts, c, cx) && tried.is_none_or(|ids| !ids.contains(c.id))
+    }
+
     pub(crate) fn health_test_left_out(self) -> Option<&'static str> {
         if self.0 & Self::HEALTHY == 0 {
             Some(Healthy.name())
@@ -864,11 +696,6 @@ impl RowTests {
         }
     }
 
-    /// The set as one decision asks it: without the overload test where
-    /// the host lifted that veto, and without the tried test where the
-    /// request names no row tried and the host none excluded. A test left
-    /// out keeps every row under these facts, so the set that is left
-    /// keeps the rows the whole set keeps, at fewer tests a row.
     pub(crate) fn asked(self, facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> Self {
         let mut tests = self.0;
         if cx.overload_lifted {
@@ -880,9 +707,6 @@ impl RowTests {
         Self(tests)
     }
 
-    /// Whether a decision under `cx` asks the host's mask about a row
-    /// beside [`RowTests::keeps`]: the health filter is in the set and a
-    /// veto stands.
     pub(crate) fn masked(self, cx: &Constraints<'_>) -> bool {
         self.0 & Self::HEALTHY != 0 && !cx.stalled.is_empty()
     }
@@ -896,12 +720,8 @@ impl RowTests {
         (row_word(c) ^ Self::KEPT_BY) & self.0 == 0
     }
 
-    /// Whether every filter of the set keeps the row, as each one's own
-    /// `keep` answers. The four that read a row's own bits are asked in
-    /// one compare of the row's word with the set, whatever the set holds.
-    /// The health filter answers here for the row's own bits: the
-    /// host's mask, its other half, is the caller's to ask where
-    /// [`RowTests::masked`] says a veto stands.
+    /// The health filter answers here for the row's own bits; the host's mask is the caller's to
+    /// ask where [`RowTests::masked`] says a veto stands.
     #[inline(always)]
     pub(crate) fn keeps(
         self,
@@ -909,7 +729,6 @@ impl RowTests {
         c: &Candidate,
         cx: &Constraints<'_>,
     ) -> bool {
-        // The overload test asks nothing where the host lifted that veto.
         let lifted = if cx.overload_lifted {
             Self::NOT_OVERLOADED
         } else {
@@ -920,9 +739,7 @@ impl RowTests {
     }
 }
 
-/// The bits of a row that four filters of this file read, as one word: a
-/// byte a bit, in the row's own order. The byte between them that none of
-/// the four reads is read with them: the eight are one load.
+/// A byte a bit, in the row's own field order, so the eight bytes are one load.
 #[inline(always)]
 fn row_word(c: &Candidate) -> u64 {
     u64::from(c.health.healthy)

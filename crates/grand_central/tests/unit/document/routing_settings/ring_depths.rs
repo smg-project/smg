@@ -1,10 +1,5 @@
-//! Cases of a prefix ring beside a block size another binding's policy
-//! names: the sizes the ring counts its key in, and the sizes that leave a
-//! family out as they did.
-
 use super::*;
 
-/// A prefix ring of `depth` tokens over `boundaries`.
 pub(super) fn ring(depth: usize, boundaries: &[usize]) -> PolicySettings {
     let mut ring = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
@@ -18,7 +13,6 @@ pub(super) fn ring(depth: usize, boundaries: &[usize]) -> PolicySettings {
     ring
 }
 
-/// The cache-aware policy over blocks of `blocks` and over `boundaries`.
 pub(super) fn sized(blocks: usize, boundaries: &[usize]) -> PolicySettings {
     let mut policy = cache_aware_over(blocks);
     if let PolicySettings::CacheAware {
@@ -30,11 +24,6 @@ pub(super) fn sized(blocks: usize, boundaries: &[usize]) -> PolicySettings {
     policy
 }
 
-/// The ten stock settings a block size off its default left a family out
-/// of. A prefix ring is the main policy beside sides of `cache_aware`,
-/// which names the size, or it is the two sides' beside that main policy:
-/// in a pair of one router over HTTP, whose token count is the single
-/// request, and in the encode mode of many routers over each wire.
 pub(super) fn rings_beside(blocks: usize) -> Vec<RoutingSettings> {
     let ring = || ring(256, &[]);
     let sized = || sized(blocks, &[]);
@@ -77,8 +66,6 @@ pub(super) fn rings_beside(blocks: usize) -> Vec<RoutingSettings> {
     settings
 }
 
-/// The builder's refusal of the document of both families, in its own
-/// words.
 fn two_families_refused(settings: &RoutingSettings) -> String {
     let planned = both_families(settings).expect("a plan of the settings");
     let both = planned.expect("a plan of two families");
@@ -86,8 +73,6 @@ fn two_families_refused(settings: &RoutingSettings) -> String {
     refusal.to_string()
 }
 
-/// The refusal of a ring beside blocks of `blocks`, whole: the ring's own
-/// size and the named one, then the two ways a named size fails.
 fn refused_beside(blocks: usize) -> String {
     format!(
         "block_size = 16 and {blocks}: a prefix ring counts its key in the document's one \
@@ -96,10 +81,6 @@ fn refused_beside(blocks: usize) -> String {
     )
 }
 
-/// A prefix ring counts its key in the size another binding's policy names
-/// where its depth ends on a whole block of that size (256 tokens: blocks of 8,
-/// 32 or 64). The key of a prompt that reaches the depth then ends at the
-/// depth, as in blocks of 16.
 #[test]
 fn a_ring_counts_in_a_named_size_its_depth_ends_on() {
     for blocks in [8, 32, 64] {
@@ -126,11 +107,6 @@ fn a_ring_counts_in_a_named_size_its_depth_ends_on() {
     }
 }
 
-/// A size that would end the ring's key short of its depth (blocks of 48, 96 or
-/// 100 under a depth of 256, and blocks of 512, which the depth holds none of)
-/// leaves the family out, and the refusal says why. The mode's own document
-/// stands; the check takes it where the depth holds a block of the size: a pair
-/// with the ring on one side counts it in the other side's size.
 #[test]
 fn a_size_a_rings_depth_does_not_end_on_leaves_a_family_out_as_it_did() {
     for blocks in [48, 96, 100, 512] {
@@ -151,12 +127,6 @@ fn a_size_a_rings_depth_does_not_end_on_leaves_a_family_out_as_it_did() {
     }
 }
 
-/// The ring's depths are the ones the check reads: its own and each of the
-/// view's boundaries, each one whole block at least and at most the blocks a
-/// request carries. Under a size that holds them all the ring's key ends at its
-/// whole depth (100 tokens beside blocks of 20 are keyed through 100, where
-/// blocks of 16 key them through 96). A size that fails one is refused in the
-/// one sentence. A ring of 8 tokens holds a block of 8 and none of 16.
 #[test]
 fn a_named_size_holds_every_depth_a_gateways_check_reads() {
     let beside = |depth: usize, boundaries: &[usize], blocks: usize| RoutingSettings {
@@ -169,7 +139,6 @@ fn a_named_size_holds_every_depth_a_gateways_check_reads() {
     let rows: [(usize, &[usize], usize, bool); 7] = [
         (100, &[], 20, true),
         (100, &[], 32, false),
-        // A boundary is held as the depth is.
         (256, &[64, 128], 32, true),
         (256, &[64, 100], 32, false),
         // A request carries 4,096 blocks at most.
@@ -195,9 +164,6 @@ fn a_named_size_holds_every_depth_a_gateways_check_reads() {
         }
     }
 
-    // The ring is the pair's, beside a main policy that names blocks of
-    // 8: its pair's own document names that size for it, and each of the
-    // two documents starts.
     let short = RoutingSettings {
         mode: pair_mode(Some(ring(8, &[])), Some(ring(8, &[]))),
         ..config(sized(8, &[]))
@@ -212,9 +178,6 @@ fn a_named_size_holds_every_depth_a_gateways_check_reads() {
     assert_eq!(validated(&both).err(), None);
 }
 
-/// A label's ring is held as a ring of the settings is: beside a size its depth
-/// ends on it counts in that size, and its model's binding stands ahead of the
-/// settings' own. Beside any other size the label is refused by its name.
 #[test]
 fn a_labels_ring_counts_in_a_named_size_its_depth_ends_on() {
     for blocks in [8, 32, 64] {

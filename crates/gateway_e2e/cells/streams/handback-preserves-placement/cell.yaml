@@ -1,0 +1,124 @@
+shows: A held streamed chat handed back when a second model joins keeps its admitted placement and rate-limit charge, streams as an event stream, and leaves the next request refused with 429.
+
+gateway:
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+  - name: other
+    joins: later
+    args: [--model, other-model]
+
+script:
+  # Warm the load limit in another tenant and band so caller's 1-RPM budget
+  # and band 0 counts stay untouched.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk, x-smg-tenant-id: prime }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Hold the worker at its load limit so `behind` enters the streamed path
+  # while model_count() == 1 and waits in the scheduler queue.
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  - mark: start
+  - send:
+      as: behind
+      open: true
+      held: true
+      headers: { x-smg-tenant-id: caller }
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }], stream: true }
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 1
+  # Joining a second model while `behind` is held makes the streamed path
+  # hand the admitted placement back to the typed path once `behind` wakes.
+  - join: other
+  - state_load: { worker: a, load: { num_running_reqs: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+  - until:
+      metric:
+        name: smg_router_request_body_path_total
+        labels: { path: buffered, reason: model_ambiguous }
+        is: 1
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 2
+  - until:
+      metric:
+        name: smg_worker_requests_total
+        labels: { worker: "${a}" }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # One placement for `prime` and one for `behind`: handback did not place twice.
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: default }
+        is: 2
+  # A second request from `caller` finds its 1-RPM budget already spent once.
+  - send:
+      as: second
+      headers: { x-smg-tenant-id: caller }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: second }], stream: true }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+      worker: { a: 1 }
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: second
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 60, max: 60, less_seconds_since: start }
+  - answers:
+      of: second
+      status: 429
+      headers:
+        retry-after: { min: 1 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "0", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "0", result: refused, amount: requests }
+      is: 1

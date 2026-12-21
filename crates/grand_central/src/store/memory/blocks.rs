@@ -1,25 +1,5 @@
-//! The term's counter in blocks: how a lease's id names its file.
-//!
-//! An id is its term over a 32-bit counter (`Leases::mint`), cut into [`BLOCKS`] blocks of 2^20
-//! ids. A file claims one block at a time and mints from it under its own turn; one byte a block
-//! names its file. File bits in every id would spend a term's ids as many times sooner as there
-//! are files, even on one model; 256 files, a host's most, take 1/16 of it.
-//!
-//! - Blocks are claimed in order, one at a time: the byte is written, then the count steps past
-//!   it, so a count that covers a block finds its byte written ([`Blocks::settled`] reads the
-//!   count first). Block 3,072 is the term's mark; the claim past the last block fails: the term
-//!   is spent.
-//! - An id this replica minted, or of a term that led, keeps its file while its lease can be on
-//!   file: a rise starts the blocks again and keeps a term's table until a rise finds no lease of
-//!   that term on file ([`Blocks::rise`], [`Blocks::file_of`]).
-//! - No table leads a term past 31 bits: a gateway's own id names its block's file whatever the
-//!   store's term. Once the store's term is past 31 bits, no block is claimed and every id names
-//!   its file for good.
-//! - An id of the leading term another door filed (a gateway's replay, where a lone controller
-//!   leads its term again) sits in a block no file here claimed and goes by its cleared byte; the
-//!   block's claim would name it another file. With one file nothing can tell; with several, the
-//!   door that files a lease keeps its file fixed: a controller's restore claims the blocks up to
-//!   such an id's (`Blocks::claim_to`).
+//! An id is its term over a 32-bit counter cut into blocks of 2^20 ids; one byte a block names its
+//! file.
 
 use std::{
     cmp,
@@ -34,43 +14,28 @@ use parking_lot::Mutex;
 
 use crate::tracking::lease::LeaseId;
 
-/// The bits of an id's counter that count inside a block: 2^20 ids a block, 4,096 blocks a term.
 const BLOCK_BITS: u32 = 20;
 
 const BLOCK: u32 = 1 << BLOCK_BITS;
 
 const BLOCKS: u32 = 1 << (u32::BITS - BLOCK_BITS);
 
-/// The bit of the blocks' word that says a table is kept: a read of the word tells whether an id
-/// of another term has a table to look for.
 const KEPT: u64 = 1 << (u32::BITS - 1);
 
-/// The block the term's mark opens, at three quarters of the counter: a served leader that hands
-/// over an id of it is told to leave its term.
 #[cfg(any(test, feature = "controller"))]
 const MARK: u16 = 3 << (u32::BITS - BLOCK_BITS - 2);
 
-/// The blocks of the leading term's counter that the files claimed, each block's file, and the
-/// tables of the terms that led and still hold a lease on file.
 #[derive(Debug)]
 pub(super) struct Blocks {
-    /// The leading term over the blocks claimed under it, [`KEPT`] between; written under
-    /// `claims`: a claim counts under no term but the leading.
     claimed: AtomicU64,
-    /// Each block's file under the leading term, written by the block's claim and cleared by a
-    /// rise, in place.
     files: [AtomicU8; BLOCKS as usize],
-    /// The tables kept, the newest first: replaced whole by a rise.
     kept: ArcSwap<Vec<Kept>>,
     /// Held by a claim from its block's byte to the count's step, and by a rise: one claim at a
     /// time, and none beside a rise.
     claims: Mutex<()>,
-    /// Set by a rise under `claims` once the store's term is past 31 bits, never cleared; then no
-    /// block is claimed and no term leads blocks anew.
     past: AtomicBool,
 }
 
-/// The table a term left at the rise past it, kept while a lease of the term is on file.
 #[derive(Clone, Debug)]
 struct Kept {
     term: u64,
@@ -90,14 +55,10 @@ impl Default for Blocks {
 }
 
 impl Blocks {
-    /// The word of `term` with no block claimed and no table kept. A term past 32 bits takes the
-    /// greatest word: no table leads a term past 31 bits, so no claim is made under it.
     fn word(term: u64) -> u64 {
         u64::from(u32::try_from(term).unwrap_or(u32::MAX)) << u32::BITS
     }
 
-    /// The term of `lease`, as the mint lays an id out: the half over its counter. A gateway's own
-    /// id reads a term no controller leads.
     fn term_of(lease: LeaseId) -> u64 {
         lease.0 >> LeaseId::MINTED_UNDER
     }
@@ -106,23 +67,17 @@ impl Blocks {
         (lease.0 as u32 >> BLOCK_BITS) as u16
     }
 
-    /// `named` among `files` files, a block's byte or a block's number: one past them wraps, and
-    /// no count of files stops a read.
     fn among(named: u16, files: usize) -> usize {
         usize::from(named).checked_rem(files).unwrap_or(0)
     }
 
-    /// Claims the next block of `term`'s counter for `file`, under that file's turn: the block's
-    /// number. The byte is written before the count steps past it ([`Self::settled`]). `None`
-    /// where `term` does not lead the blocks, its last block is claimed or the store's term is
-    /// past 31 bits: the file mints no further id under it.
+    /// The byte is written before the count steps past it ([`Self::settled`]).
     pub(super) fn claim(&self, term: u64, file: u8) -> Option<u16> {
         let _one = self.claims.lock();
         if self.past.load(Ordering::Acquire) {
             return None;
         }
         let word = self.claimed.load(Ordering::Acquire);
-        // The blocks claimed before this one are its number.
         let claimed = (word & !KEPT).checked_sub(Self::word(term))?;
         let block = u16::try_from(claimed).ok()?;
         let named = self.files.get(usize::from(block))?;
@@ -131,16 +86,6 @@ impl Blocks {
         Some(block)
     }
 
-    /// Claims each block of `term`'s counter that no file claimed, up to `lease`'s, for the file
-    /// its number names among `files`, and answers the file `lease` then names. Asked where the
-    /// files are several, under a file's turn, of an id another run minted under the term this
-    /// one leads again (`MemoryStore::remember`). Every byte is written before the count steps
-    /// past them all, so the id names its file for good and the files claim past it: this run
-    /// mints no id of those blocks.
-    ///
-    /// `None`, and nothing claimed, for an id of a term other than `term`, where `term` does not
-    /// lead the blocks or the store's term is past 31 bits, and for an id at or past [`MARK`]: the
-    /// next block then opens at the mark at the latest, so a leader still meets its mark.
     #[cfg(any(test, feature = "controller"))]
     pub(super) fn claim_to(&self, term: u64, lease: LeaseId, files: usize) -> Option<usize> {
         let block = Self::block_of(lease);
@@ -164,16 +109,8 @@ impl Blocks {
         Some(Self::among(named.load(Ordering::Acquire).into(), files))
     }
 
-    /// The term rose to `term`, under every file's turn. `on_file` are the ids of the leases on
-    /// file and of those a file remembers past their deadline, which a dispatch can file again
-    /// (`Leases::filed_again`). The blocks start again under `term`; the leaving term's table is
-    /// kept where a lease of that term is on file, and a kept table whose term holds none is
-    /// dropped. The kept tables are stored first, then the word, and the bytes are cleared last:
-    /// a read that meets the rise finds the leaving term's table among the kept
-    /// ([`Self::file_of`]).
-    ///
-    /// A term past 31 bits only sets `past`: the blocks stay as they stand for good, so every
-    /// id's file is settled ([`Self::settled`]).
+    /// The kept tables are stored first, then the word, and the bytes are cleared last: a read that
+    /// meets the rise finds the leaving term's table among the kept.
     pub(super) fn rise(&self, term: u64, on_file: impl Iterator<Item = LeaseId>) {
         let _one = self.claims.lock();
         if term >= 1 << 31 {
@@ -182,8 +119,6 @@ impl Blocks {
         }
         let leaving = self.claimed.load(Ordering::Acquire) >> u32::BITS;
         let before = self.kept.load();
-        // The terms a table can be kept for, and whether a lease on file is of each: one pass
-        // over the leases, no count a term.
         let terms = std::iter::once(leaving).chain(before.iter().map(|table| table.term));
         let mut terms: Vec<(u64, bool)> = terms.map(|term| (term, false)).collect();
         for lease in on_file {
@@ -214,12 +149,8 @@ impl Blocks {
         }
     }
 
-    /// The file `lease` names among `files` of them: an id of the leading term by its block's
-    /// byte in the leading table, an id of a kept term by that term's table, any other id by its
-    /// block modulo the files. Read with no turn, and of one standing: the leading term is read
-    /// again behind the byte, and an id whose term turned between the two reads goes to the kept
-    /// tables, where the rise put its table before it wrote the word. With one file every id
-    /// names it, and nothing is read.
+    /// Read with no turn: the leading term is read again behind the byte, and an id whose term
+    /// turned between the two reads goes to the kept tables.
     pub(super) fn file_of(&self, lease: LeaseId, files: usize) -> usize {
         if files <= 1 {
             return 0;
@@ -240,10 +171,6 @@ impl Blocks {
         self.kept_file(term, block, files)
     }
 
-    /// The file an id of `term` in `block` names while a table is kept: by the table kept for the
-    /// term, the newest kept table read first, and by the block where none is kept for it. Out of
-    /// line, and the last thing [`Self::file_of`] does: the read of the kept tables saves
-    /// registers, and an id of the leading term would pay for them.
     #[inline(never)]
     fn kept_file(&self, term: u64, block: u16, files: usize) -> usize {
         let kept = self.kept.load();
@@ -252,14 +179,8 @@ impl Blocks {
         Self::among(named.map_or(block, |named| u16::from(*named)), files)
     }
 
-    /// The file `lease` names for good among `files`: the one it names for as long as a lease can
-    /// be on file under it; `None` where that is not settled. Asked under a file's turn, which no
-    /// rise passes. Settled: with one file; an id of a term past 31 bits (its block's file); an
-    /// id of a term below the leading one, wherever it reads (no claim or rise rewrites that
-    /// while its lease is on file); an id of the leading term in a claimed block (the count is
-    /// read before the byte, the reverse of a claim's writes). Not settled until the store's term
-    /// is past 31 bits: an id of the leading term in a block no file claimed (the claim names its
-    /// file anew), or of a term that can still lead.
+    /// An id of the leading term in a claimed block is settled: the count is read before the byte,
+    /// the reverse of a claim's writes.
     pub(super) fn settled(&self, lease: LeaseId, files: usize) -> Option<usize> {
         let (term, block) = (Self::term_of(lease), Self::block_of(lease));
         if files <= 1 {
@@ -272,34 +193,26 @@ impl Blocks {
         let settled = match term.cmp(&(word >> u32::BITS)) {
             cmp::Ordering::Less => Some(self.file_of(lease, files)),
             cmp::Ordering::Equal => {
-                // The blocks claimed under the leading term: the word below the kept bit.
                 let claimed = u64::from(block) < word & (KEPT - 1);
                 let named = self.files.get(usize::from(block)).filter(|_| claimed);
                 named.map(|named| Self::among(named.load(Ordering::Acquire).into(), files))
             }
             cmp::Ordering::Greater => None,
         };
-        // Past 31 bits no claim and no rise follows: the file an id reads is its file for good.
         let past = || self.past.load(Ordering::Acquire);
         settled.or_else(|| past().then(|| self.file_of(lease, files)))
     }
 }
 
-/// What one file holds of the counter, under its turn: the block it claimed last, as far as it
-/// minted into it.
 #[derive(Debug, Default)]
 pub(super) struct Minted {
-    /// The term the block was claimed under.
     term: u64,
     next: u32,
-    /// The ids the block still holds: none before the first claim.
     left: u32,
 }
 
 impl Minted {
-    /// The counter of `file`'s next id under `term`: the next of the block it holds, or the first
-    /// of the block it claims where that one is spent or was claimed under an earlier term. Never
-    /// 0: the term's first block starts at 1. `None` where no block is left to claim.
+    /// Never 0: the term's first block starts at 1.
     pub(super) fn mint(&mut self, blocks: &Blocks, term: u64, file: u8) -> Option<u32> {
         if self.term != term || self.left == 0 {
             let block = u32::from(blocks.claim(term, file)?);

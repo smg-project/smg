@@ -28,15 +28,12 @@ fn byte_fallback_tokenizer() -> Arc<dyn crate::TokenizerTrait> {
     Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native))
 }
 
-/// A ByteFallback vocabulary with every byte (`<0x00>`..`<0xFF>` = 2..=257),
-/// one regular token `x` (1) and a special `[EOS]` (258).
 fn byte_fallback_full_tokenizer(
     extra_decoders: Vec<serde_json::Value>,
 ) -> Arc<dyn crate::TokenizerTrait> {
     byte_fallback_full_with(extra_decoders, &[])
 }
 
-/// The full-byte fixture with `extra_tokens` (ids from 259) beside its own.
 fn byte_fallback_full_with(
     extra_decoders: Vec<serde_json::Value>,
     extra_tokens: &[(&str, u32)],
@@ -46,8 +43,6 @@ fn byte_fallback_full_with(
     ))
 }
 
-/// The full-byte fixture as the `tokenizers` crate reads it: with `extra_tokens`, and with the byte
-/// tokens of `special_bytes` among its added tokens, special.
 fn byte_fallback_full_native(
     extra_decoders: Vec<serde_json::Value>,
     extra_tokens: &[(&str, u32)],
@@ -86,7 +81,6 @@ fn byte_fallback_full_native(
     tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap()
 }
 
-/// The byte tokens of `text` in the full-byte fixture.
 fn byte_ids(text: &str) -> Vec<u32> {
     text.bytes().map(|byte| u32::from(byte) + 2).collect()
 }
@@ -94,7 +88,6 @@ fn byte_ids(text: &str) -> Vec<u32> {
 #[test]
 fn byte_fallback_run_streams_each_complete_character() {
     let tokenizer = byte_fallback_full_tokenizer(Vec::new());
-    // Each character streams once its last byte arrives, not at the end of the run or of the input.
     let (deltas, batch, recoveries) = stream_all(
         &tokenizer,
         &byte_ids("日本語"),
@@ -112,9 +105,6 @@ fn byte_fallback_run_streams_each_complete_character() {
     assert_eq!(deltas, vec!["😀", "x", "é"]);
     assert_eq!(deltas.concat(), batch);
     assert_eq!(recoveries, 0);
-    // An incomplete trailing sequence is held and not released at the end of input: nothing sent is
-    // rewritten and no recovery is counted. Batch decoding replaces the whole run, the streamed
-    // character included.
     let mut ids = byte_ids("日");
     ids.extend(byte_ids("本")[..2].iter());
     let (deltas, batch, recoveries) =
@@ -124,8 +114,6 @@ fn byte_fallback_run_streams_each_complete_character() {
     assert_eq!(recoveries, 0);
 }
 
-/// Byte tokens past a gap in the ids are in the byte table: the stream holds back a character its
-/// end cut short instead of rendering its bytes as replacement characters.
 #[test]
 fn byte_fallback_byte_tokens_past_a_gap_in_the_ids_are_known_to_the_stream() {
     let definition = serde_json::json!({
@@ -166,9 +154,6 @@ fn byte_fallback_invalid_byte_keeps_streamed_text_and_counts_the_recovery() {
     let tokenizer = byte_fallback_full_tokenizer(Vec::new());
     let before = crate::decode_activity_stats();
     let own_before = thread_decode_activity_stats();
-    // Run: "日本", an invalid byte, "語", then `x`. Batch decoding gives ten replacement characters;
-    // the stream keeps "日本" (six bytes) and sends the other four once four bytes are pending (a run
-    // that cannot become valid), then "x".
     let mut ids = byte_ids("日本");
     ids.push(0xFF + 2);
     ids.extend(byte_ids("語"));
@@ -178,7 +163,6 @@ fn byte_fallback_invalid_byte_keeps_streamed_text_and_counts_the_recovery() {
     assert_eq!(batch, format!("{}x", "\u{FFFD}".repeat(10)));
     assert_eq!(deltas, vec!["日", "本", "\u{FFFD}".repeat(4).as_str(), "x"]);
     assert_eq!(recoveries, 1);
-    // The same run cut by the end of input instead of a regular token.
     let mut ids = byte_ids("日本");
     ids.push(0xFF + 2);
     ids.extend(byte_ids("語"));
@@ -198,7 +182,6 @@ fn byte_fallback_invalid_byte_keeps_streamed_text_and_counts_the_recovery() {
         byte_run(&after) >= byte_run(&before) + 2,
         "{before:?} -> {after:?}"
     );
-    // This thread's own view of the counters: exactly the two recoveries.
     let own_after = thread_decode_activity_stats();
     assert_eq!(
         byte_run(&own_after),
@@ -209,8 +192,6 @@ fn byte_fallback_invalid_byte_keeps_streamed_text_and_counts_the_recovery() {
 
 #[test]
 fn decoder_rewrite_of_streamed_text_emits_the_remainder_without_failing() {
-    // A `Replace` step after ByteFallback rewrites "regular suffix" to "X" once the second token
-    // arrives. "regular" was already streamed, so the stream sends "X" and reports a recovery.
     let definition = serde_json::json!({
         "version": "1.0", "added_tokens": [],
         "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
@@ -237,8 +218,6 @@ fn decoder_rewrite_of_streamed_text_emits_the_remainder_without_failing() {
     assert_eq!(batch, "X");
     assert_eq!(deltas, vec!["regular", "X"]);
     assert_eq!(recoveries, 1);
-    // The rewrite shows only at the end of input: "regular" plus an unfinished byte decodes to "Y",
-    // which the end of input sends rather than failing.
     let (deltas, batch, recoveries) = stream_all(
         &tokenizer,
         &[1, 3],
@@ -259,7 +238,6 @@ fn decoder_rewrite_of_streamed_text_emits_the_remainder_without_failing() {
         decoder(&after) >= decoder(&before) + 2,
         "{before:?} -> {after:?}"
     );
-    // This thread's own view of the counters: exactly the two recoveries.
     let own_after = thread_decode_activity_stats();
     assert_eq!(
         decoder(&own_after),
@@ -271,9 +249,6 @@ fn decoder_rewrite_of_streamed_text_emits_the_remainder_without_failing() {
 #[test]
 fn byte_fallback_eager_stop_observation_survives_an_invalid_byte_after_a_character() {
     use crate::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder};
-    // <0xC3> <0xA9> <0xF2> " suffix": "é" is observed, then batch decoding rewrites the run as
-    // three replacement characters. The eager observer keeps "é", continues with "\u{FFFD} suffix",
-    // and never fails.
     let tokenizer = byte_fallback_tokenizer();
     let ids = [5, 6, 3, 4];
     for (stops, expected) in [
@@ -332,9 +307,6 @@ fn byte_fallback_capability_distinguishes_byte_level_and_survives_cache() {
     assert!(!mock::MockTokenizer::new().uses_byte_fallback());
 }
 
-/// Every byte-run fixture of this file at once: the streamed text, the batch
-/// text, and how many steps streamed a remainder because batch decoding would
-/// have rewritten characters already sent (an invalid byte after them).
 fn stream_all(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     ids: &[u32],
@@ -358,11 +330,6 @@ fn stream_all(
     (deltas, batch, decoder.prefix_mismatches())
 }
 
-/// Bytes of text accounted as the engine produced them: a replacement
-/// character stands for one byte of a collapsed run, any other character for
-/// its own UTF-8 bytes. Equal for the streamed and the batch text of one
-/// sequence whatever the stream kept, unless the stream carried a literal
-/// U+FFFD (three bytes, counted as one here) before the run collapsed.
 fn run_bytes(text: &str) -> usize {
     text.chars()
         .map(|c| if c == '\u{FFFD}' { 1 } else { c.len_utf8() })
@@ -372,17 +339,12 @@ fn run_bytes(text: &str) -> usize {
 #[test]
 fn byte_fallback_streaming_matches_batch_until_an_invalid_byte_follows_sent_text() {
     let tokenizer = byte_fallback_tokenizer();
-    // (ids, streamed deltas, recoveries). `t` (<0x74>) is a complete character and streams at once.
-    // A <0xF2> after it makes batch decoding rewrite the run as replacement characters; the stream
-    // never retracts: it keeps `t` and sends the rest of the run as batch would.
     for (ids, expected, recoveries) in [
         (vec![2, 3, 4], vec!["t", "\u{FFFD} suffix"], 1),
         (vec![1, 2, 3, 4], vec!["regular", "t", "\u{FFFD} suffix"], 1),
         (vec![2, 2, 4], vec!["t", "t", " suffix"], 0),
         (vec![5, 6, 4], vec!["é", " suffix"], 0),
         (vec![2, 7, 3, 4], vec!["t", "\u{FFFD} suffix"], 1),
-        // A skipped special token before an open byte run: the run's own
-        // replacement character is kept when the regular token closes it.
         (vec![7, 3, 1], vec!["\u{FFFD}regular"], 0),
     ] {
         let (deltas, batch, seen) =
@@ -400,12 +362,6 @@ fn byte_fallback_streaming_matches_batch_until_an_invalid_byte_follows_sent_text
 
 #[test]
 fn byte_fallback_remainder_after_a_literal_replacement_character_counts_its_bytes() {
-    // "\u{FFFD}A" as byte tokens (a literal replacement character is a valid three-byte sequence),
-    // then invalid bytes, then a regular token. Batch decoding gives one replacement character per
-    // byte; the stream keeps "\u{FFFD}A" and sends one for every byte it has not covered. The
-    // literal counts as three bytes, not one: the tail is as long as the run of invalid bytes,
-    // whatever its length, on either path (up to three bytes via the remainder path, four or more
-    // via the lost-run path).
     let tokenizer = byte_fallback_full_tokenizer(vec![]);
     for invalid in [1, 3, 4, 8] {
         let mut ids = byte_ids("\u{FFFD}A");
@@ -422,7 +378,6 @@ fn byte_fallback_remainder_after_a_literal_replacement_character_counts_its_byte
         );
         assert_eq!(recoveries, 1, "{invalid} invalid bytes");
     }
-    // The same run cut by the end of input: the end-of-input path aligns the same way.
     let mut ids = byte_ids("\u{FFFD}A");
     ids.extend(vec![0xFF + 2; 3]);
     let (deltas, batch, recoveries) =
@@ -449,11 +404,6 @@ fn byte_fallback_eof_preserves_text_and_stops() {
         } else {
             native
         };
-        // Unfinished run at the end of input: batch decoding renders all of it as replacement
-        // characters. The stream keeps a `t` already sent, releases a stray byte (an F2 followed by
-        // another F2) as its replacement character, and releases nothing for a character the end
-        // cut (a lone F2 or C3, the start of one the model never finished). Nothing sent is
-        // rewritten (no recovery).
         for (ids, expected, batch_text, recoveries) in [
             (vec![2], "t", "t", 0),
             (vec![2, 3], "t", "\u{FFFD}\u{FFFD}", 0),
@@ -478,7 +428,6 @@ fn byte_fallback_eof_preserves_text_and_stops() {
             decoder.finish().unwrap();
             assert_eq!(decoder.finish().unwrap(), SequenceDecoderOutput::Held);
         }
-        // A string stop inside a complete character stops at once.
         let mut decoder = StopSequenceDecoder::new(
             tokenizer.clone(),
             StopSequenceConfig::default().with_stop_sequence("t"),
@@ -490,7 +439,6 @@ fn byte_fallback_eof_preserves_text_and_stops() {
         );
         assert!(decoder.is_stopped());
         assert_eq!(decoder.finish().unwrap(), SequenceDecoderOutput::Held);
-        // A string stop that needs the next byte waits for it, then matches.
         let mut decoder = StopSequenceDecoder::new(
             tokenizer.clone(),
             StopSequenceConfig::default().with_stop_sequence("t suffix"),
@@ -532,8 +480,6 @@ fn byte_fallback_seeded_sequence_does_not_reemit_prompt() {
     assert_eq!(sequence.append_token(6).unwrap(), "é");
     assert_eq!(sequence.finish().unwrap(), "");
 
-    // An incomplete prefill does not consume generated bytes that complete a valid character; it
-    // streams as soon as it is complete.
     let tokenizer = byte_fallback_tokenizer();
     let mut sequence = crate::Sequence::with_tokens_and_options(tokenizer.clone(), vec![5], true);
     assert_eq!(sequence.append_token(6).unwrap(), "é");
@@ -560,7 +506,6 @@ fn byte_fallback_completed_seed_bytes_do_not_reemit_or_change_prefix() {
             let mut unchanged =
                 crate::Sequence::with_tokens_and_options(tokenizer.clone(), seed.clone(), true);
             assert_eq!(unchanged.finish().unwrap(), "");
-            // A generated F2 the end cuts: nothing is released for it.
             for (next, streamed, finished) in [(2, "t", ""), (3, "", "")] {
                 let mut sequence =
                     crate::Sequence::with_tokens_and_options(tokenizer.clone(), seed.clone(), true);
@@ -580,11 +525,6 @@ fn byte_fallback_completed_seed_bytes_do_not_reemit_or_change_prefix() {
     }
 }
 
-/// How many bytes at the end of `ids`, in `byte_fallback_tokenizer` (byte
-/// tokens 2 = 74, 3 = F2, 5 = C3, 6 = A9; a skipped `[EOS]` renders nothing,
-/// every other token closes a byte run), are a character the end cut: a
-/// trailing sequence of the last run that is the start of a character and
-/// nothing more, judged from the bytes independently of the decoder.
 fn trailing_cut(ids: &[u32], skip_special: bool) -> usize {
     let byte = |id: u32| match id {
         2 => Some(0x74),
@@ -628,9 +568,6 @@ fn byte_fallback_short_combinations_match_batch_decode() {
                         skip_special,
                     );
                     let text = deltas.concat();
-                    // The stream releases nothing for a character the end cut; batch decoding
-                    // renders one replacement character per byte of the run it ends. All else
-                    // agrees byte for byte.
                     let cut = trailing_cut(&ids, skip_special);
                     assert_eq!(
                         run_bytes(&text) + cut,
@@ -640,9 +577,6 @@ fn byte_fallback_short_combinations_match_batch_decode() {
                     if recoveries == 0 && cut == 0 {
                         assert_eq!(text, batch, "{ids:?} skip_special={skip_special}");
                     } else {
-                        // Batch decoding rewrote characters already streamed (one replacement
-                        // character per byte) or rendered the cut character: the stream kept what
-                        // it sent and released the rest as batch ends it.
                         assert_ne!(text, batch, "{ids:?} skip_special={skip_special}");
                         assert!(
                             batch.contains('\u{FFFD}'),
@@ -670,9 +604,6 @@ fn byte_fallback_token_stop_preserves_pending_text() {
             decoder.process_token(2).unwrap(),
             SequenceDecoderOutput::Text("t".to_string())
         );
-        // A stop token ends the stream: an unfinished character before it (F2, the start of one the
-        // model never finished) releases nothing, as at a limit; a visible stop's own text still
-        // follows.
         assert_eq!(
             decoder.process_token(3).unwrap(),
             SequenceDecoderOutput::Held
@@ -705,8 +636,6 @@ fn byte_fallback_token_stop_preserves_pending_text() {
     );
 }
 
-/// Every token through a stop decoder with no stops: the text of each step
-/// (`None` where it held), the end-of-input text, the recovery count.
 fn streamed_steps(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     ids: &[u32],
@@ -733,10 +662,6 @@ fn streamed_steps(
 #[test]
 fn byte_fallback_invalid_run_streams_one_replacement_per_byte_as_it_comes() {
     let tokenizer = byte_fallback_full_tokenizer(vec![]);
-    // "日本", an invalid byte, "語", a regular token: with four bytes pending the run cannot become
-    // valid, so their replacement characters stream at once and each further byte's as it comes,
-    // not at the regular token. The final text is the same (日本, four replacement characters, x) and
-    // one recovery counts.
     let mut ids = byte_ids("日本");
     ids.push(0xFF + 2);
     ids.extend(byte_ids("語"));
@@ -761,9 +686,6 @@ fn byte_fallback_invalid_run_streams_one_replacement_per_byte_as_it_comes() {
     );
     assert_eq!(released, "");
     assert_eq!(recoveries, 1);
-    // An incomplete sequence before the invalid byte belongs to the lost run: its bytes stream as
-    // replacement characters with the invalid one and the byte after it (four pending), then one
-    // per byte.
     let mut ids = byte_ids("日");
     ids.extend(byte_ids("本")[..2].iter());
     ids.push(0xFF + 2);
@@ -774,7 +696,6 @@ fn byte_fallback_invalid_run_streams_one_replacement_per_byte_as_it_comes() {
     assert_eq!(steps[7..], [Some(r.clone()), Some(r.clone())]);
     assert_eq!(released, "");
     assert_eq!(recoveries, 1);
-    // Runs without an invalid byte stream each character as it closes.
     let (steps, released, recoveries) = streamed_steps(&tokenizer, &byte_ids("日本語"));
     let texts: Vec<_> = steps.into_iter().flatten().collect();
     assert_eq!(texts, vec!["日", "本", "語"]);
@@ -784,9 +705,7 @@ fn byte_fallback_invalid_run_streams_one_replacement_per_byte_as_it_comes() {
 
 #[test]
 fn raw_decode_step_over_an_invalid_run_is_bounded_and_does_not_count() {
-    // The raw step (what the gateway replays for token accounting) gets the same bound as the
-    // client path over an invalid run, and the recovery counters do not move for it. The
-    // process-wide counters are shared with other tests of this binary, so the check reads this
+    // The process-wide counters are shared with other tests of this binary, so the check reads this
     // thread's own.
     let tokenizer = byte_fallback_full_tokenizer(vec![]);
     let text: String = "日本語".chars().cycle().take(700).collect();
@@ -821,9 +740,6 @@ fn raw_decode_step_over_an_invalid_run_is_bounded_and_does_not_count() {
 
 #[test]
 fn byte_fallback_literal_replacement_characters_are_not_a_lost_run() {
-    // A literal U+FFFD (`EF BF BD`) is a valid character whose decode ends in the replacement
-    // character, so the step holds it. The bytes after it are not a lost run: the stream equals the
-    // batch decode and counts nothing.
     let tokenizer = byte_fallback_full_tokenizer(vec![]);
     for text in ["\u{FFFD}é", "\u{FFFD}\u{FFFD}", "\u{FFFD}😀", "é\u{FFFD}日"] {
         let mut ids = byte_ids(text);
@@ -834,8 +750,6 @@ fn byte_fallback_literal_replacement_characters_are_not_a_lost_run() {
         assert_eq!(deltas.concat(), batch, "{text:?}");
         assert_eq!(recoveries, 0, "{text:?}");
     }
-    // An invalid byte after a literal U+FFFD: the run is lost from that byte on; nothing streamed
-    // before it is rewritten.
     let mut ids = byte_ids("\u{FFFD}");
     ids.push(0xFF + 2);
     ids.extend(byte_ids("é"));
@@ -849,8 +763,6 @@ fn byte_fallback_literal_replacement_characters_are_not_a_lost_run() {
 
 #[test]
 fn byte_fallback_invalid_run_keeps_the_decode_window_bounded() {
-    // 2,000 byte tokens with an invalid byte at position 9: the held window stays at a handful of
-    // tokens, so decoder work per token is bounded (not proportional to the position in the run).
     use crate::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder};
     let tokenizer = byte_fallback_full_tokenizer(vec![]);
     let text: String = "日本語".chars().cycle().take(700).collect();
@@ -870,8 +782,6 @@ fn byte_fallback_invalid_run_keeps_the_decode_window_bounded() {
     if let SequenceDecoderOutput::Text(delta) = decoder.finish().unwrap() {
         chars += delta.chars().count();
     }
-    // 日本語 (three characters) streamed before the invalid byte, then one replacement character per
-    // remaining byte, then x.
     assert_eq!(chars, 3 + (2_000 - 9) + 1);
     assert!(
         max_window > 0 && max_window <= 16,
@@ -879,9 +789,6 @@ fn byte_fallback_invalid_run_keeps_the_decode_window_bounded() {
     );
 }
 
-/// One stream through the client stop decoder with special tokens skipped:
-/// its whole text, the steps that gave text, the recoveries it counted and
-/// the longest window it held.
 fn client_stream_skipping_specials(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     ids: &[u32],
@@ -910,10 +817,6 @@ fn client_stream_skipping_specials(
 
 #[test]
 fn skipped_special_among_bytes_does_not_hide_a_lost_run() {
-    // A word, then stray bytes with a skipped special token among them: one behind the first byte,
-    // or one behind every eighth. The token renders nothing and does not split the run, so the run
-    // is lost at its fourth pending byte as it is without the token: the bytes stream their
-    // replacement characters and the window stays a handful of ids.
     use crate::huggingface::rendered_ids;
     const RUN: usize = 4_096;
     let tokenizer = byte_fallback_full_tokenizer(vec![]);
@@ -943,7 +846,6 @@ fn skipped_special_among_bytes_does_not_hide_a_lost_run() {
             "{name}: the renders read {rendered} ids for {} tokens",
             ids.len()
         );
-        // The word, the fourth pending byte, then every byte behind it.
         if name == "one special" {
             assert_eq!(steps_with_text, 2 + (RUN - 3), "{name}");
         }
@@ -952,9 +854,6 @@ fn skipped_special_among_bytes_does_not_hide_a_lost_run() {
 
 #[test]
 fn skipped_specials_among_bytes_leave_the_text_and_the_recoveries() {
-    // Streams drawn from a word, a special token and bytes (the two of é, a stray continuation, an
-    // invalid byte, a lead byte of three): with special tokens skipped, the client stream gives the
-    // whole text and counts the recoveries of the same stream without its special tokens.
     let tokenizer = byte_fallback_full_tokenizer(vec![]);
     let drawn_ids = [1u32, 258, 258, 258, 197, 171, 130, 257, 232];
     let mut state = 0x9E37_79B9u32;
@@ -969,7 +868,6 @@ fn skipped_specials_among_bytes_leave_the_text_and_the_recoveries() {
         let mut ids: Vec<u32> = (0..1 + round % 48)
             .map(|_| drawn_ids[(draw() >> 8) as usize % drawn_ids.len()])
             .collect();
-        // The word ends every stream, so no byte is left held for its end.
         ids.push(1);
         let plain: Vec<u32> = ids.iter().copied().filter(|&id| id != 258).collect();
         let (text, _, mismatches, _) = client_stream_skipping_specials(&tokenizer, &ids);
@@ -982,15 +880,10 @@ fn skipped_specials_among_bytes_leave_the_text_and_the_recoveries() {
     assert!(compared > 50_000, "{compared} tokens compared");
 }
 
-/// A file with a bare ByteFallback decoder (no piece table) that marks one
-/// byte token special: the word `x` (1), every byte (`<0x00>`..`<0xFF>` =
-/// 2..=257) and `<0x81>` among the added tokens.
 fn bare_byte_fallback_marking_a_byte_special() -> Arc<dyn crate::TokenizerTrait> {
     bare_byte_fallback(true)
 }
 
-/// The bare ByteFallback file with `<0x81>` among its added tokens, special
-/// or not.
 fn bare_byte_fallback(byte_is_special: bool) -> Arc<dyn crate::TokenizerTrait> {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
@@ -1013,10 +906,6 @@ fn bare_byte_fallback(byte_is_special: bool) -> Arc<dyn crate::TokenizerTrait> {
 
 #[test]
 fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
-    // The file marks one byte token (`<0x81>`) special: with special tokens skipped the stream
-    // drops that id from the pending bytes, so the window of a lost run drops it too. Kept there,
-    // it would stand where a byte of the run belongs and give more replacement characters than the
-    // full decode.
     let tokenizer = bare_byte_fallback_marking_a_byte_special();
     let (word, stray, marked) = (1u32, 0x80 + 2, 0x81 + 2);
     let heads = [
@@ -1044,9 +933,6 @@ fn skipped_byte_token_leaves_the_window_of_a_lost_run() {
     assert!(differing.is_empty(), "{differing:#?}");
 }
 
-/// A byte token marked special behind a run already told lost: skipped, it leaves no id in the
-/// window; kept, it is one more run byte. Either way the stream equals the full decode, whatever
-/// follows.
 #[test]
 fn marked_byte_token_behind_a_lost_run_streams_as_the_decode_reads_it() {
     use crate::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder};
@@ -1069,7 +955,6 @@ fn marked_byte_token_behind_a_lost_run_streams_as_the_decode_reads_it() {
         text
     };
     let (word, stray, marked) = (1u32, 0x80 + 2, 0x81 + 2);
-    // The word and four stray bytes, a run the stream tells lost.
     let lost = [word, stray, stray, stray, stray];
     let middles = [vec![marked], vec![marked; 8], vec![stray, marked, marked]];
     let tails = [
@@ -1104,10 +989,6 @@ fn marked_byte_token_behind_a_lost_run_streams_as_the_decode_reads_it() {
 
 #[test]
 fn raw_decode_step_recovers_but_does_not_count() {
-    // <0xC3> <0xA9> <0xF2> " suffix" through the raw steps (what the gateway replays for token
-    // accounting): the rewritten prefix is recovered and the recovery counters do not move. The
-    // process-wide counters are shared with other tests of this binary, so the check reads this
-    // thread's own.
     let tokenizer = byte_fallback_tokenizer();
     let before = thread_decode_activity_stats();
     for eager in [false, true] {
@@ -1192,8 +1073,6 @@ fn test_decode_stream_basic() {
     let initial_tokens = vec![1, 2];
     let mut stream = tokenizer.decode_stream(&initial_tokens, false);
 
-    // Step with token 3 ("test"): the output is the suffix of decode([1, 2, 3]) beyond decode([1,
-    // 2]) = "Hello world", i.e. " test".
     let result = stream.step(3).unwrap();
     assert_eq!(result, Some(" test".to_string()));
 
@@ -1208,11 +1087,9 @@ fn test_decode_stream_multiple_steps() {
     let initial_tokens = vec![1];
     let mut stream = tokenizer.decode_stream(&initial_tokens, false);
 
-    // Step with token 2 ("world"): decode([1, 2]) beyond decode([1]) = "Hello" gives " world".
     let result = stream.step(2).unwrap();
     assert_eq!(result, Some(" world".to_string()));
 
-    // Step with token 3 ("test"): decode([2, 3]) beyond decode([2]) = "world" gives " test".
     let result = stream.step(3).unwrap();
     assert_eq!(result, Some(" test".to_string()));
 
@@ -1233,7 +1110,6 @@ fn test_decode_stream_flush() {
     let step2 = stream.step(3).unwrap();
     assert_eq!(step2, Some(" test".to_string()));
 
-    // All tokens are consumed (read_offset == all_token_ids.len()), so flush returns None.
     let flushed = stream.flush().unwrap();
     assert_eq!(flushed, None);
 }
@@ -1288,8 +1164,6 @@ fn test_thread_safety() {
     }
 }
 
-/// Regression: `DecodeStream` must not panic when `prefix_text.len()` falls mid-codepoint in
-/// `new_text` (byte-fallback merges partial bytes into a multi-byte character as context arrives).
 #[test]
 fn test_decode_stream_multibyte_char_boundary() {
     use anyhow::Result;
@@ -1299,11 +1173,6 @@ fn test_decode_stream_multibyte_char_boundary() {
         traits::{Decoder, Encoder, Encoding, SpecialTokens, Tokenizer as TokenizerTrait},
     };
 
-    /// Mock simulating byte-fallback context sensitivity:
-    /// - decode([1, 2]) = "abc" (3 bytes, an incomplete byte rendered as ASCII);
-    /// - decode([1, 2, 3]) = "ab🎉" (6 bytes, merged into a 4-byte emoji).
-    ///
-    /// `prefix_text.len()` = 3 lands inside the emoji (bytes 2..6 in `new_text`).
     struct MultiByteTokenizer {
         special_tokens: SpecialTokens,
     }
@@ -1355,13 +1224,10 @@ fn test_decode_stream_multibyte_char_boundary() {
     let prompt_tokens = vec![1, 2];
     let mut stream = DecodeStream::new(tokenizer, &prompt_tokens, false);
 
-    // Without the char-boundary fix this panics: "byte index 3 is not a char boundary; it is inside
-    // '🎉' (bytes 2..6)".
     let result = stream.step(3).unwrap();
     assert_eq!(result, Some("\u{1F389}".to_string()));
 }
 
-/// The deltas of a stream through the public `Sequence` API, then its finish: what a client reads.
 fn sequence_deltas(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     ids: &[u32],
@@ -1380,7 +1246,6 @@ fn sequence_deltas(
     (deltas, sequence.finish().unwrap())
 }
 
-/// What the stop decoder appends into one buffer: every token, then the finish.
 fn decoded_whole(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     ids: &[u32],
@@ -1399,8 +1264,6 @@ fn decoded_whole(
     text
 }
 
-/// Every case read four ways: the full decode, `Sequence`'s deltas and finish, and the stop decoder
-/// as deltas, a batch and one buffer, each against the case's full or streamed text.
 fn assert_decodes(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     cases: &[(&[u32], bool, &str, &str)],
@@ -1433,13 +1296,8 @@ fn assert_decodes(
     }
 }
 
-/// A byte-fallback stream that ends with a byte run in its window releases what is text and nothing
-/// for a character the end cut, in `Sequence`, the stop decoder and the non-streaming path alike.
 #[test]
 fn byte_fallback_stream_end_releases_held_text_but_not_a_cut_character() {
-    // Released as text: a literal replacement character, a character complete before the cut bytes,
-    // a stray byte as the full decode's replacement character. The full decode renders a run the
-    // cut leaves invalid as one replacement character per byte.
     let tokenizer = byte_fallback_full_tokenizer(Vec::new());
     let emoji = byte_ids("\u{1F600}");
     let mut x_then_half = vec![1];
@@ -1449,7 +1307,6 @@ fn byte_fallback_stream_end_releases_held_text_but_not_a_cut_character() {
     let mut e_then_lead = byte_ids("\u{E9}");
     e_then_lead.push(emoji[0]);
     let lead_then_special = vec![emoji[0], 258];
-    // (ids, the full decode, what the stream reads); special tokens skipped.
     let cases: [(Vec<u32>, String, &str); 7] = [
         (byte_ids("\u{FFFD}"), "\u{FFFD}".into(), "\u{FFFD}"),
         (emoji.clone(), "\u{1F600}".into(), "\u{1F600}"),
@@ -1466,8 +1323,6 @@ fn byte_fallback_stream_end_releases_held_text_but_not_a_cut_character() {
     assert_decodes(&tokenizer, &cases);
 }
 
-/// A byte behind a lost run stays on it through a skipped special token: one more replacement
-/// character, as without the token and in the full decode; never a cut character, a lead byte too.
 #[test]
 fn byte_fallback_lost_run_goes_on_behind_a_skipped_special_token() {
     use crate::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder};
@@ -1486,8 +1341,6 @@ fn byte_fallback_lost_run_goes_on_behind_a_skipped_special_token() {
         }
         text
     };
-    // The word, three lead bytes and an invalid byte (the run is lost at its
-    // fourth byte), then a lead byte, of two or of three, as the last token.
     let (word, lead_of_three, invalid, special) = (1, 0xE6 + 2, 0xFF + 2, 258);
     for last in [0xC3 + 2, lead_of_three] {
         let plain = [
@@ -1507,15 +1360,11 @@ fn byte_fallback_lost_run_goes_on_behind_a_skipped_special_token() {
     }
 }
 
-/// A seed that ends in a lost run is context the stream keeps: bytes behind a skipped special token
-/// stream as they do without it, per step and at the end, a last-token lead byte included.
 #[test]
 fn byte_fallback_seeded_lost_run_goes_on_behind_a_skipped_special_token() {
     let tokenizer = byte_fallback_full_tokenizer(Vec::new());
     let (word, lead_of_three, invalid, special) = (1, 0xE6 + 2, 0xFF + 2, 258);
     let lost = [lead_of_three, lead_of_three, lead_of_three, invalid];
-    // The text of each generated byte, the end of the stream last, and what
-    // the special tokens rendered.
     let steps = |seed: &[u32], generated: &[u32]| {
         let mut sequence =
             crate::Sequence::with_tokens_and_options(tokenizer.clone(), seed.to_vec(), true);
@@ -1551,8 +1400,6 @@ fn byte_fallback_seeded_lost_run_goes_on_behind_a_skipped_special_token() {
     assert!(differing.is_empty(), "{differing:#?}");
 }
 
-/// Bytes behind a lost run and a skipped special token each stream their replacement character at
-/// once; the window stays the lost run instead of growing.
 #[test]
 fn byte_fallback_lost_run_stays_a_small_window_behind_a_skipped_special_token() {
     use crate::{
@@ -1560,8 +1407,6 @@ fn byte_fallback_lost_run_stays_a_small_window_behind_a_skipped_special_token() 
     };
     let tokenizer = byte_fallback_full_tokenizer(Vec::new());
     let (word, invalid, special) = (1u32, 0xFF + 2, 258);
-    // A lost run, then 1,024 two-byte characters: bytes of the same run, one
-    // replacement character each in the full decode.
     let read = |with_special: bool| {
         let mut ids = vec![word, invalid, invalid, invalid, invalid];
         if with_special {
@@ -1601,13 +1446,10 @@ fn byte_fallback_lost_run_stays_a_small_window_behind_a_skipped_special_token() 
     );
 }
 
-/// A byte behind a lost run is asked the skip test only in a file that marks a byte token special;
-/// in every other file the bytes of a lost run go on without it.
 #[test]
 fn byte_fallback_lost_run_asks_the_skip_test_of_a_byte_only_where_one_is_marked_special() {
     use crate::{huggingface::skip_tests, StopSequenceConfig, StopSequenceDecoder};
     let (word, stray) = (1u32, 0x80 + 2);
-    // The skip tests of 64 bytes behind a run the stream already told lost.
     let asked = |tokenizer: Arc<dyn crate::TokenizerTrait>| {
         let mut decoder = StopSequenceDecoder::new(tokenizer, StopSequenceConfig::default(), true);
         for id in [word, stray, stray, stray, stray, stray] {
@@ -1631,8 +1473,6 @@ fn byte_fallback_lost_run_asks_the_skip_test_of_a_byte_only_where_one_is_marked_
     );
 }
 
-/// A byte-level stream keeps complete held text and invalid bytes but drops a character the end cut
-/// short; a literal replacement character stays text in `Sequence` and the stop decoder alike.
 #[test]
 fn byte_level_stream_end_drops_a_cut_character() {
     use crate::byte_level::tests::{byte_level_tokenizer, byte_token, SPECIAL};
@@ -1641,16 +1481,11 @@ fn byte_level_stream_end_drops_a_cut_character() {
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(hf.clone()));
     let id = |token: &str| hf.token_to_id(token).expect(token);
     let (hello, world) = (id("hello"), id("Ġworld"));
-    // A lone continuation byte (A9); a lone lead byte (C3); a space and the
-    // lead byte of a three-byte character (20 E0); the first two bytes of a
-    // four-byte emoji (F0 9F) and its third and fourth (98 80); the three
-    // bytes of a literal U+FFFD as one token.
     let (continuation, lead, space_lead) = (id("©"), id("Ã"), id("Ġà"));
     let (emoji_half, emoji_third, emoji_last) =
         (id("ðŁ"), id(&byte_token(0x98)), id(&byte_token(0x80)));
     let literal = id("ï¿½");
     let special = id(SPECIAL);
-    // (ids, skip special tokens, the full decode, what the stream reads)
     let cases: [(&[u32], bool, &str, &str); 12] = [
         (&[literal], false, "\u{FFFD}", "\u{FFFD}"),
         (
@@ -1688,8 +1523,6 @@ fn byte_level_stream_end_drops_a_cut_character() {
             "hello\u{FFFD}",
         ),
         (&[lead, special], true, "\u{FFFD}", ""),
-        // A run the model itself closes (a special token after the two
-        // bytes) is no cut: its step renders it as the full decode does.
         (
             &[hello, emoji_half, special],
             false,
@@ -1698,8 +1531,6 @@ fn byte_level_stream_end_drops_a_cut_character() {
         ),
     ];
     assert_decodes(&tokenizer, &cases);
-    // The steps hold what the reference holds; the end drops only a cut
-    // character and keeps complete or invalid text before it.
     let (deltas, finish) = sequence_deltas(&tokenizer, &[hello, world, continuation], false);
     assert_eq!(deltas, ["hello", " world", ""]);
     assert_eq!(finish, "\u{FFFD}");
@@ -1709,8 +1540,6 @@ fn byte_level_stream_end_drops_a_cut_character() {
     let (deltas, finish) = sequence_deltas(&tokenizer, &[hello, emoji_half, emoji_third], false);
     assert_eq!(deltas, ["hello", "", ""]);
     assert_eq!(finish, "");
-    // A special token the stream skips after a held byte releases nothing at
-    // its step; the end keeps a stray byte but drops a cut one.
     let (deltas, finish) = sequence_deltas(&tokenizer, &[continuation, special], true);
     assert_eq!(deltas, ["", ""]);
     assert_eq!(finish, "\u{FFFD}");
@@ -1719,8 +1548,6 @@ fn byte_level_stream_end_drops_a_cut_character() {
     assert_eq!(finish, "");
 }
 
-/// A decoder sequence with a byte-level member streams via the generic window (no per-id table),
-/// which holds bytes too: the end drops a cut character, keeps complete text and invalid bytes.
 #[test]
 fn byte_level_in_a_sequence_decoder_drops_an_incomplete_tail() {
     use tokenizers::{
@@ -1783,8 +1610,6 @@ fn byte_level_in_a_sequence_decoder_drops_an_incomplete_tail() {
     );
 }
 
-/// The two request paths end the same public token stream alike: a configured stop uses
-/// `StopSequenceDecoder`, no stop uses `DecodeStream::flush`.
 #[test]
 fn decode_stream_and_stop_decoder_drop_the_same_incomplete_tail() {
     use crate::byte_level::tests::byte_level_tokenizer;
@@ -1826,8 +1651,6 @@ fn decode_stream_and_stop_decoder_drop_the_same_incomplete_tail() {
     }
 }
 
-/// A byte-level seed is prompt text: nothing generated, nothing released at the end, even
-/// mid-character. A generated token completing it streams it; the end releases what it left held.
 #[test]
 fn byte_level_seeded_sequence_does_not_reemit_prompt() {
     use crate::byte_level::tests::byte_level_tokenizer;
@@ -1848,25 +1671,19 @@ fn byte_level_seeded_sequence_does_not_reemit_prompt() {
             assert_eq!(unchanged.finish().unwrap(), "", "seed {seed:?} skip={skip}");
         }
     }
-    // The seed's lead byte and a generated continuation byte make one character.
     let mut sequence = crate::Sequence::with_tokens_and_options(tokenizer.clone(), vec![c3], false);
     assert_eq!(sequence.append_token(a9).unwrap(), "é");
     assert_eq!(sequence.finish().unwrap(), "");
-    // A generated stray byte left held: the end releases its replacement
-    // character, as the full decode renders it.
     let mut sequence =
         crate::Sequence::with_tokens_and_options(tokenizer.clone(), vec![hello], false);
     assert_eq!(sequence.append_token(hello).unwrap(), "hello");
     assert_eq!(sequence.append_token(a9).unwrap(), "");
     assert_eq!(sequence.finish().unwrap(), "\u{FFFD}");
-    // A generated lead byte the end cuts is dropped.
     let mut sequence = crate::Sequence::with_tokens_and_options(tokenizer, vec![hello], false);
     assert_eq!(sequence.append_token(c3).unwrap(), "");
     assert_eq!(sequence.finish().unwrap(), "");
 }
 
-/// Random id lists through `Sequence` and its finish: the stream is the lossy decode through its
-/// last complete character, an incomplete trailing character dropped.
 #[test]
 fn byte_level_random_id_streams_drop_an_incomplete_tail() {
     use crate::byte_level::tests::{byte_level_tokenizer, bytes_of};
@@ -1888,8 +1705,6 @@ fn byte_level_random_id_streams_drop_an_incomplete_tail() {
             .collect();
         for skip in [false, true] {
             let full = tokenizer.decode(&ids, skip).unwrap();
-            // Judged from the bytes, independently of the decoder: the stream ends inside a
-            // character when its last invalid chunk is the start of one and nothing more.
             let bytes = bytes_of(&hf, &ids, skip);
             let cut = bytes.utf8_chunks().last().is_some_and(|chunk| {
                 std::str::from_utf8(chunk.invalid()).is_err_and(|error| error.error_len().is_none())
@@ -1921,8 +1736,6 @@ fn byte_level_random_id_streams_drop_an_incomplete_tail() {
     assert!(ended_cut > 0, "no round ended inside a character");
 }
 
-/// A literal replacement character as a token, with neither a byte-level nor a byte-fallback
-/// decoder, streams through the generic step, which holds it back; the end releases it too.
 #[test]
 fn generic_stream_end_releases_a_held_replacement_character() {
     let definition = serde_json::json!({
@@ -1960,8 +1773,6 @@ fn generic_stream_end_releases_a_held_replacement_character() {
     }
 }
 
-/// `max_token_id` counts added tokens `vocab_size` leaves out: the largest placeholder past the
-/// model's last id, else that last id (sparse vocabularies too); the default reads `vocab_size`.
 #[test]
 fn max_token_id_counts_the_added_tokens() {
     let with_added = |added_tokens: serde_json::Value| {
@@ -1990,7 +1801,6 @@ fn max_token_id_counts_the_added_tokens() {
     let plain = with_added(serde_json::json!([]));
     assert_eq!(crate::TokenizerTrait::max_token_id(&plain), Some(3));
 
-    // A sparse vocabulary: two entries, the placeholder at 1500.
     let definition = serde_json::json!({
         "version": "1.0", "added_tokens": [],
         "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
@@ -2011,8 +1821,6 @@ fn max_token_id_counts_the_added_tokens() {
     );
 }
 
-/// A word vocabulary under `decoder`, with `specials` as its special tokens:
-/// the vocabulary as `tokenizers` reads it, and the crate's wrapper of it.
 fn special_run_vocabulary(
     vocab: serde_json::Value,
     decoder: serde_json::Value,
@@ -2039,9 +1847,6 @@ fn special_run_vocabulary(
     (native, wrapped)
 }
 
-/// Words a `Fuse` decoder joins as they are (`x` = 1, `y` = 4), a token of
-/// U+FFFD (2) and two special tokens (3, 5): no table reads it, so its
-/// windows go through the `tokenizers` decode.
 fn fused_words() -> (tokenizers::Tokenizer, Arc<dyn crate::TokenizerTrait>) {
     special_run_vocabulary(
         serde_json::json!({
@@ -2052,10 +1857,6 @@ fn fused_words() -> (tokenizers::Tokenizer, Arc<dyn crate::TokenizerTrait>) {
     )
 }
 
-/// WordPiece, where a token's text depends on its place in the window (the
-/// first has no space in front): two words (1, 3), a continuation (2), a
-/// continuation of no text (7), a token of U+FFFD (6) and two special
-/// tokens (4, 5).
 fn word_pieces() -> (tokenizers::Tokenizer, Arc<dyn crate::TokenizerTrait>) {
     special_run_vocabulary(
         serde_json::json!({
@@ -2067,8 +1868,6 @@ fn word_pieces() -> (tokenizers::Tokenizer, Arc<dyn crate::TokenizerTrait>) {
     )
 }
 
-/// The vocabulary of [`word_pieces`] with one more unused token on id 70,000: the token-text table
-/// is built for it.
 fn word_pieces_with_an_id_at_70_000() -> Arc<dyn crate::TokenizerTrait> {
     let (native, wrapped) = special_run_vocabulary(
         serde_json::json!({
@@ -2082,11 +1881,6 @@ fn word_pieces_with_an_id_at_70_000() -> Arc<dyn crate::TokenizerTrait> {
     wrapped
 }
 
-/// Asserts the streaming road `Sequence` installed (`actual_direct` vs `expect_direct`) and the
-/// render-count bound. Direct-stream fixtures (`sequence_decoder` or `ByteFallbackStream`) must
-/// install a direct stream and read zero window ids when `expect_zero_renders` (plain,
-/// skipped-special and unknown-id runs; U+FFFD runs on byte-fallback keep the linear bound), and
-/// stay within it through `ForwardingTokenizer::window_only`, which `replay_boundaries` uses.
 #[expect(
     clippy::too_many_arguments,
     reason = "test helper for run render budgets"
@@ -2167,9 +1961,6 @@ fn assert_run_render_budget(
 
 #[test]
 fn skipped_special_run_costs_each_token_no_render() {
-    // 4,096 special tokens the stream skips, behind one token of text and as the first tokens of a
-    // stream: the window step takes each without a render, so the ids the renders read stay a
-    // handful a token.
     use crate::{
         huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
@@ -2232,18 +2023,12 @@ fn skipped_special_run_costs_each_token_no_render() {
 
 #[test]
 fn skipped_specials_leave_every_step_as_it_was() {
-    // Streams mostly of special tokens, with text, bytes, a token of no text and U+FFFD between:
-    // with special tokens skipped and kept, each stop decoder gives at every token and at the end
-    // what it gives when its window step renders for every token, counts the same recoveries, and,
-    // where no byte run is in play, gives the client what the `tokenizers` stream gives.
     use crate::{
         huggingface::render_every_token, token_text::tests::ForwardingTokenizer,
         SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
     let (fused, fused_wrapped) = fused_words();
     let (pieces, pieces_wrapped) = word_pieces();
-    // The same decoders over ids with a gap; the `Fuse` one with an added
-    // token the model does not hold (`[NEW]`, 4): kept, it renders its text.
     let (gapped, gapped_wrapped) = special_run_vocabulary(
         serde_json::json!({"[UNK]": 0, "x": 1, "[EOS]": 3, "far": 20}),
         serde_json::json!({"type": "Fuse"}),
@@ -2256,9 +2041,6 @@ fn skipped_specials_leave_every_step_as_it_was() {
         serde_json::json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
         &[(4, "[SEP]")],
     );
-    // A vocabulary's special tokens and ids it has no token for (a gap in
-    // its ids, an id beyond its last), then its other ids; the byte fallback
-    // one: x, a space byte, the bytes of é and 日, a stray continuation, 0xFF.
     let vocabularies = [
         (
             "fuse",
@@ -2404,10 +2186,6 @@ fn skipped_specials_leave_every_step_as_it_was() {
 
 #[test]
 fn unknown_id_run_costs_each_token_no_render() {
-    // 4,096 ids the vocabulary has no token for (a gap in its ids, an id beyond its last), behind
-    // one token of text and as the first tokens of a stream, special tokens skipped and kept: every
-    // decode drops such an id, so the window step takes each without a render and the ids the
-    // renders read stay a handful a token.
     use crate::{
         huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
@@ -2422,9 +2200,6 @@ fn unknown_id_run_costs_each_token_no_render() {
         serde_json::json!({"type": "WordPiece", "prefix": "##", "cleanup": false}),
         &[(4, "[SEP]")],
     );
-    // Each vocabulary with its token of text (1), a gap in its ids and an
-    // id beyond its last; the one with no gap (the model is not asked
-    // there) with two ids beyond its last.
     let vocabularies = [
         ("fuse", fuse.1, 12u32, 1_000u32, false),
         ("fuse, no gap", fused_words().1, 6, 1_000, false),
@@ -2494,17 +2269,10 @@ fn unknown_id_run_costs_each_token_no_render() {
 
 #[test]
 fn id_without_a_token_asks_the_model_and_a_token_asks_it_once() {
-    // 256 ids the vocabulary has no token for between two tokens of text, special tokens skipped
-    // and kept. Each vocabulary is built in memory, so the load read no largest id and nothing
-    // copies the vocabulary to learn one: the model's own lookup answers for an id (no text for an
-    // id without a token), and a set remembers the ids it answered for with a token. So every such
-    // id asks the model, and a token met before asks it nothing. The stream's text is the decode's
-    // on each.
     use crate::{
         huggingface::model_lookups, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
     const RUN: usize = 256;
-    // `[EOS]` (3) and `[NEW]` (4) follow the model's three tokens.
     let (outside_native, outside) = special_run_vocabulary(
         serde_json::json!({"[UNK]": 0, "x": 1, "y": 2}),
         serde_json::json!({"type": "Fuse"}),
@@ -2515,22 +2283,16 @@ fn id_without_a_token_asks_the_model_and_a_token_asks_it_once() {
         tokenizers::Model::id_to_token(outside_native.get_model(), 3),
         None
     );
-    // The same two added tokens behind a model whose ids leave 2 out.
     let (_, gapped) = special_run_vocabulary(
         serde_json::json!({"[UNK]": 0, "x": 1, "far": 20}),
         serde_json::json!({"type": "Fuse"}),
         &[(3, "[EOS]"), (4, "[NEW]")],
     );
-    // The same behind a model whose largest id lies far past the count of
-    // its tokens, where the set of a tokenizer built in memory ends.
     let (_, sparse) = special_run_vocabulary(
         serde_json::json!({"[UNK]": 0, "x": 1, "far": 5_000}),
         serde_json::json!({"type": "Fuse"}),
         &[(3, "[EOS]"), (4, "[NEW]")],
     );
-    // Two texts on one id (1) hide the gap at 2: four texts fill the count
-    // up to the largest id (3), a token of the model. Built in memory, the
-    // model itself answers for the hidden id: no token.
     let (hidden_native, hidden) = special_run_vocabulary(
         serde_json::json!({"[UNK]": 0, "x": 1, "twin": 1, "far": 3}),
         serde_json::json!({"type": "Fuse"}),
@@ -2543,10 +2305,6 @@ fn id_without_a_token_asks_the_model_and_a_token_asks_it_once() {
         tokenizers::Model::id_to_token(hidden_model, 3).as_deref(),
         Some("far")
     );
-    // Each vocabulary with an id it has no token for (the first past its
-    // last where it has no gap, else a gap) and the id that ends the stream:
-    // the largest id where it is a token of the model, whose text comes at
-    // its own step.
     let vocabularies = [
         ("added tokens outside the model", outside, 5u32, 1u32),
         ("added tokens inside the model", fused_words().1, 6, 1),
@@ -2583,17 +2341,12 @@ fn id_without_a_token_asks_the_model_and_a_token_asks_it_once() {
                 let case = format!("{name} id={unknown} skip={skip}");
                 let whole = tokenizer.decode(&ids, skip).unwrap();
                 assert_eq!(emitted, whole, "{case}");
-                // The id that ends the stream is a token: its text comes at
-                // its own step. The end of the stream would give a held id
-                // its text back, so the joined text alone does not tell.
                 let before_last = tokenizer.decode(&ids[..ids.len() - 1], skip).unwrap();
                 assert_eq!(last_step, whole[before_last.len()..], "{case}: the last id");
                 assert!(
                     asked >= RUN as u64,
                     "{case}: the model was asked {asked} times"
                 );
-                // Both tokens of the stream were met: a second stream of
-                // them asks the model nothing.
                 let before = model_lookups();
                 let mut again = StopSequenceDecoder::new(
                     tokenizer.clone(),
@@ -2615,17 +2368,10 @@ fn id_without_a_token_asks_the_model_and_a_token_asks_it_once() {
 
 #[test]
 fn lost_run_is_told_through_an_id_without_a_token() {
-    // A byte run that cannot become valid any more, with an id the vocabulary has no token for
-    // among its pending bytes (a gap in the ids, an id beyond the last): every decode drops such an
-    // id, so the pending bytes are read without it and the run is told lost as it is without the
-    // id. Each later byte then streams its replacement character at once, also where the stream
-    // ends in bytes that start a character.
     use crate::{
         huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
     const RUN: usize = 512;
-    // The same vocabulary under a bare `ByteFallback` decoder: no table
-    // reads it, so the check asks the added vocabulary and the model.
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     vocab.insert("x".into(), serde_json::json!(1));
@@ -2690,11 +2436,6 @@ fn lost_run_is_told_through_an_id_without_a_token() {
 
 #[test]
 fn replacement_token_run_costs_each_token_no_render() {
-    // 4,096 tokens whose own text is U+FFFD behind one token of text (in a byte fallback vocabulary
-    // also where one byte token is special): the step holds each as a possibly incomplete character
-    // (the rule of the `tokenizers` stream), so the run's text comes out with the token that ends
-    // it. The window step takes each without a render, so the ids the renders read stay a handful a
-    // token.
     use crate::{
         huggingface::rendered_ids, SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
@@ -2784,9 +2525,6 @@ fn direct_stream_token_ids_and_text_retain_seed_across_append_and_finish_for_bot
     let bf: Arc<dyn TokenizerTrait> =
         Arc::new(HuggingFaceTokenizer::from_tokenizer(synthetic(true)));
 
-    // Both an existing incremental family (WordPiece) and direct byte-fallback
-    // follow the same `Sequence::token_ids()` / `Sequence::text()` contract:
-    // retained seed only across `append_token*` and `finish()`, cleared by `clear()`.
     for (name, tok, seed_id, next_id, expected_seed_text, expected_delta) in [
         ("wordpiece", wp, 1u32, 3u32, "hello", " world"),
         ("byte_fallback", bf, 4u32, 5u32, "hello", " world"),
@@ -2815,18 +2553,11 @@ fn direct_stream_token_ids_and_text_retain_seed_across_append_and_finish_for_bot
 
 #[test]
 fn replacement_tokens_leave_every_step_as_it_was() {
-    // Streams made mostly of U+FFFD tokens, with text, bytes, special tokens and a token of no text
-    // between: with special tokens skipped and kept, each stop decoder gives at every token and at
-    // the end what it gives when its window step renders for every token, counts the same
-    // recoveries, and, where no byte run is in play, gives the client what the `tokenizers` stream
-    // gives.
     use crate::{
         huggingface::render_every_token, token_text::tests::ForwardingTokenizer,
         SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
     };
     let (pieces, pieces_wrapped) = word_pieces();
-    // A vocabulary's U+FFFD token, then its other ids; the byte fallback
-    // one: x, the bytes of é and of U+FFFD, a stray continuation, [EOS].
     let vocabularies = [
         (
             "wordpiece",
@@ -2881,8 +2612,6 @@ fn replacement_tokens_leave_every_step_as_it_was() {
                             StopSequenceDecoder::new(tok, config, skip)
                         }
                     };
-                    // Force `full` through the window path so `render_every_token(true)`
-                    // renders every token even when `short` takes `TokenTextStream`.
                     let (mut short, mut full) = (
                         build(tokenizer.clone()),
                         build(ForwardingTokenizer::window_only(tokenizer.clone())),
@@ -2934,11 +2663,6 @@ fn replacement_tokens_leave_every_step_as_it_was() {
     assert!(compared > 100_000, "{compared} steps compared");
 }
 
-/// A sentencepiece-style file whose chain (`Replace`, `ByteFallback`, `Fuse`, `Strip`) builds the
-/// piece table, with byte tokens marked special in the added vocabulary: `<0x41>` on the model's
-/// own id (3) and `<0x7A>` past the model's ids (9), beside an ordinary special `[EOS]` (10). The
-/// model: `▁a` (1), `b` (2), the bytes of `é` (`<0xC3>` 4, `<0xA9>` 5) and of `日` (`<0xE6>` 6,
-/// `<0x97>` 7, `<0xA5>` 8).
 fn byte_fallback_marking_bytes_special() -> tokenizers::Tokenizer {
     let special = |id: u32, content: &str| {
         serde_json::json!({
@@ -2962,14 +2686,8 @@ fn byte_fallback_marking_bytes_special() -> tokenizers::Tokenizer {
     tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap()
 }
 
-/// A byte token marked special in the added vocabulary, on a model piece's id or past the model's
-/// ids, decodes as `tokenizers` reads it: whole decode, incremental decoder and `DecodeStream`.
 #[test]
 fn a_byte_token_marked_special_decodes_as_the_library_reads_it() {
-    // Through the piece table. Cases: alone, between two pieces of text, and inside a run of byte
-    // tokens that spell one character (the decode drops a skipped special token before it fuses the
-    // bytes, so the bytes on its two sides meet), with special tokens kept and skipped. An ordinary
-    // special token inside such a run is read the same way.
     use crate::{
         byte_fallback::PieceTable, stream::DecodeStream, SequenceDecoderOutput, StopSequenceConfig,
         StopSequenceDecoder,
@@ -3032,8 +2750,6 @@ fn a_byte_token_marked_special_decodes_as_the_library_reads_it() {
     assert!(differing.is_empty(), "{differing:#?}");
 }
 
-/// Each step's text of the stop-sequence decoder and of `DecodeStream`, and
-/// the text each gives in all, for `ids` streamed from the start.
 fn steps_of_both_streams(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     ids: &[u32],
@@ -3067,15 +2783,8 @@ fn steps_of_both_streams(
     [stop, streamed]
 }
 
-/// Ordinary bytes after skipped special ones (`x`, `<0xE6>` twice, `<0xA9>`): through the piece
-/// table each step equals the `tokenizers` stream's step, and, skipped, the whole text its decode.
 #[test]
 fn ordinary_bytes_after_skipped_special_bytes_stream_as_the_library_reads_them() {
-    // `<0xE6>` is special in this file. Skipped, the two render nothing and the lone continuation
-    // byte is one U+FFFD. Kept, the three bytes are bytes: each step is the `tokenizers` stream's,
-    // and the end is what both decoders give on the same file with no byte token special (they
-    // leave the trailing `E6 A9` out as a character cut short, where the decode reads the whole run
-    // as lost).
     use crate::byte_fallback::PieceTable;
     let native = byte_fallback_full_native(vec![], &[], &[0xE6]);
     assert!(PieceTable::build(&native).is_some(), "the piece table");
@@ -3110,11 +2819,8 @@ fn ordinary_bytes_after_skipped_special_bytes_stream_as_the_library_reads_them()
     }
 }
 
-/// A special token whose normalized spelling (`<up>`, lowercasing normalizer) the added vocabulary
-/// does not call special: the `tokenizers` decode keeps it; so do both streaming decoders.
 #[test]
 fn a_normalized_special_token_beside_a_special_byte_streams_as_the_library_reads_it() {
-    // Streamed from the start with special tokens skipped, through the piece table.
     use crate::byte_fallback::PieceTable;
     let mut native = byte_fallback_full_native(vec![], &[], &[0x81]);
     native
@@ -3146,17 +2852,6 @@ fn a_normalized_special_token_beside_a_special_byte_streams_as_the_library_reads
     }
 }
 
-/// Random id sequences of a file that marks byte tokens special (`<0xE6>` on a model id, `<0x81>`)
-/// and has a normalized special `<0xBD>` that decodes as the byte token `<0xbd>`: text, the bytes
-/// of `é`, `日` and U+FFFD, stray and special bytes, a U+FFFD token, `[EOS]` and an id with no
-/// token. Kept and skipped, the whole decode gives the `tokenizers` decode. The stop-sequence
-/// decoder and `DecodeStream` give, step by step, what they give on the same file with no byte
-/// token special: for the same ids when special tokens are kept (a kept special byte is a byte),
-/// and for the ids without the skipped ones when skipped (a skipped special token is dropped before
-/// the bytes on its two sides meet). The streams are held to those of that file, not to the
-/// `tokenizers` decode: at a stream's end they leave out a character cut short, and a run they sent
-/// while it was valid is not taken back when a later byte makes it invalid, on any byte fallback
-/// file.
 fn sweep_special_byte_sequences(sequences: usize) {
     use crate::byte_fallback::PieceTable;
     let mut native = byte_fallback_full_native(vec![], &[("\u{FFFD}", 259)], &[0xE6, 0x81]);
@@ -3220,7 +2915,6 @@ fn sweep_special_byte_sequences(sequences: usize) {
                 .zip(streams)
                 .zip(references)
             {
-                // A skipped id gives an empty step where it stands.
                 let reference = if skip {
                     let mut steps = reference.0.into_iter();
                     let expanded: Vec<String> = ids
@@ -3263,10 +2957,6 @@ fn special_byte_sequences_decode_as_the_library_reads_them_long() {
     sweep_special_byte_sequences(400_000);
 }
 
-/// A lowercasing normalizer, and the byte token of `byte` (`<0xBD>` for
-/// `BD`) added as a normalized special token on the model's id: its decode
-/// spelling, `<0xbd>`, is no special token's, so every decode reads it as
-/// the byte. For a byte with a letter in its hex spelling.
 fn with_normalized_special_byte(native: &mut tokenizers::Tokenizer, byte: u8) {
     native
         .with_normalizer(Some(tokenizers::normalizers::Lowercase))
@@ -3281,13 +2971,8 @@ fn with_normalized_special_byte(native: &mut tokenizers::Tokenizer, byte: u8) {
     assert_eq!(native.id_to_token(id), Some(content.to_lowercase()));
 }
 
-/// `x <0xEF> <0xBF> <0xBD>`, a literal U+FFFD in bytes, with `<0xBD>` a normalized special token
-/// whose decode spelling is the byte token `<0xbd>`: the decode reads its byte, kept and skipped.
 #[test]
 fn a_normalized_special_byte_token_is_a_byte_at_the_stream_end() {
-    // The whole decode gives the `tokenizers` decode; each step and the end of the stop-sequence
-    // decoder and of `DecodeStream` give what they give on the same file with no byte token
-    // special. Held through the piece table and through a chain the table declines.
     use crate::byte_fallback::PieceTable;
     let ids = [1u32, 0xEF + 2, 0xBF + 2, 0xBD + 2];
     // `Fuse` twice: a chain the piece table declines.
@@ -3324,17 +3009,10 @@ fn a_normalized_special_byte_token_is_a_byte_at_the_stream_end() {
     }
 }
 
-/// `x <0xC3>`, a character the stream's end cuts short, with `<0xC3>` a normalized special token
-/// whose decode spelling is the byte token `<0xc3>`: the decode reads its byte, kept and skipped.
 #[test]
 fn a_normalized_special_lead_byte_is_cut_at_the_stream_end() {
-    // The whole decode gives the `tokenizers` decode; each step and the end of the stop-sequence
-    // decoder and of `DecodeStream` give what they give on the same file with no byte token
-    // special, where the end leaves the cut character out. Held through the piece table and through
-    // a chain the table declines.
     use crate::byte_fallback::PieceTable;
     let ids = [1u32, 0xC3 + 2];
-    // `Fuse` twice: a chain the piece table declines.
     for (chain, extra, has_table) in [
         ("piece table", vec![], true),
         ("no table", vec![serde_json::json!({"type": "Fuse"})], false),
@@ -3366,9 +3044,6 @@ fn a_normalized_special_lead_byte_is_cut_at_the_stream_end() {
     }
 }
 
-/// The normalizers of the file sweep: none, `Lowercase`, and a `Replace`
-/// pair that spells `<0xC3>` as the text `ok\u{FFFD}` and `<0xC5>` as the
-/// byte token `<0xc4>`.
 fn sweep_normalizers() -> [(&'static str, Option<serde_json::Value>); 3] {
     let replace = |from: &str, to: &str| serde_json::json!({"type": "Replace", "pattern": {"String": from}, "content": to});
     [
@@ -3383,7 +3058,6 @@ fn sweep_normalizers() -> [(&'static str, Option<serde_json::Value>); 3] {
     ]
 }
 
-/// The chains of the file sweep: one the piece table reads, one it declines.
 fn sweep_chains() -> [(&'static str, Vec<serde_json::Value>, bool); 2] {
     let byte_fallback = serde_json::json!({"type": "ByteFallback"});
     let fuse = serde_json::json!({"type": "Fuse"});
@@ -3397,7 +3071,6 @@ fn sweep_chains() -> [(&'static str, Vec<serde_json::Value>, bool); 2] {
     ]
 }
 
-/// `native` with the decoder chain `decoders`.
 fn with_chain(native: &mut tokenizers::Tokenizer, decoders: Vec<serde_json::Value>) {
     let chain: tokenizers::DecoderWrapper =
         serde_json::from_value(serde_json::json!({"type": "Sequence", "decoders": decoders}))
@@ -3405,11 +3078,6 @@ fn with_chain(native: &mut tokenizers::Tokenizer, decoders: Vec<serde_json::Valu
     native.with_decoder(Some(chain));
 }
 
-/// The full-byte file (with a U+FFFD token, 259) under `normalizer` and the
-/// decoder chain `chain`, whose added tokens are `[EOS]`, `<0xE6>` special
-/// and not normalized, `<0x81>`, `<0xBD>`, `<0xC3>` and `<0xC5>` special and
-/// normalized, `<0xA9>` normalized and not special, and `<UP>` special and
-/// normalized (260).
 fn sweep_file(
     normalizer: Option<serde_json::Value>,
     chain: Vec<serde_json::Value>,
@@ -3438,9 +3106,6 @@ fn sweep_file(
     native
 }
 
-/// The file `native` decodes as: every id under its decode spelling, the
-/// same decoder chain, and special exactly the ids whose decode spelling
-/// the added vocabulary calls special. No normalizer, no normalized token.
 fn plain_file_of(native: &tokenizers::Tokenizer) -> tokenizers::Tokenizer {
     let added = native.get_added_vocabulary();
     let mut vocab = serde_json::Map::new();
@@ -3471,21 +3136,12 @@ fn plain_file_of(native: &tokenizers::Tokenizer) -> tokenizers::Tokenizer {
     plain
 }
 
-/// Whether the decode of `native` drops `id` under `skip_special_tokens`:
-/// its decode spelling is special.
 fn spelled_special(native: &tokenizers::Tokenizer, id: u32) -> bool {
     native
         .id_to_token(id)
         .is_some_and(|spelling| native.get_added_vocabulary().is_special_token(&spelling))
 }
 
-/// Random id sequences over six files: three normalizers (none, `Lowercase`, a `Replace` that
-/// spells one byte token as text ending in U+FFFD and another as a different byte token) on a chain
-/// the piece table reads and on one it declines, each with byte tokens special or not, normalized
-/// or not, and a special `<UP>` whose normalized spelling is not special. For each file and the
-/// plain file it decodes as (`plain_file_of`), kept and skipped: the whole decode gives the
-/// `tokenizers` decode, and each step and the end of the stop-sequence decoder and of
-/// `DecodeStream` give what they give on the plain file, with an empty step at each skipped id.
 fn sweep_spelled_files(sequences_per_file: usize) {
     use crate::byte_fallback::PieceTable;
     let drawn = [
@@ -3580,8 +3236,6 @@ fn files_decode_and_stream_as_the_files_their_spellings_make_long() {
     sweep_spelled_files(60_000);
 }
 
-/// `x` and a normalized special `<0xC3>` that a `Replace` normalizer spells `ok\u{FFFD}` (no byte,
-/// no special token): both streams end `xok\u{FFFD}`, kept and skipped, with and without the table.
 #[test]
 fn a_byte_token_spelled_as_text_streams_as_its_text() {
     let ids = [1u32, 0xC3 + 2];
@@ -3606,13 +3260,8 @@ fn a_byte_token_spelled_as_text_streams_as_its_text() {
     }
 }
 
-/// Normalized special byte tokens spelled as ordinary byte tokens (`<0xbd>`, `<0xa9>`) under
-/// `Lowercase`, special skipped, on a chain the table declines: each step is held to the plain
-/// file.
 #[test]
 fn normalized_special_bytes_stream_as_bytes_without_a_table() {
-    // `x`, four `<0xFF>` and `<0xBD>` stream five U+FFFD as the decode gives them, and `x <0xC3>
-    // <0xA9>` streams `é` at the `<0xA9>` step.
     use crate::byte_fallback::PieceTable;
     let native = sweep_file(
         sweep_normalizers()[1].1.clone(),
@@ -3649,17 +3298,8 @@ fn normalized_special_bytes_stream_as_bytes_without_a_table() {
     }
 }
 
-/// A file read through the loader, which settles added tokens tied on one normalized spelling: it
-/// re-adds a member as not normalized, and its decode spelling stays its normalized one.
 #[test]
 fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
-    // Under a `Replace` normalizer spelling `<0xC3>` as `ok\u{FFFD}`, with added normalized
-    // `<0xC3>` and `ok\u{FFFD}`, the load demotes `<0xC3>`, which still decodes as `ok\u{FFFD}` (so
-    // `x <0xC3>` ends as `xok\u{FFFD}`); under one spelling `@@` as `<0xC3>`, with added normalized
-    // `<0xC3>` and `@@`, it demotes `@@`, which still decodes as the byte `C3`. Through the piece
-    // table, the whole decode gives the `tokenizers` decode, and both streams, kept and skipped,
-    // give step by step what they give on the same tokenizer taken in by `from_tokenizer`, which
-    // settles nothing.
     use crate::{
         byte_fallback::PieceTable,
         sequence::Sequence as Seq,
@@ -3750,10 +3390,9 @@ fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
                 {
                     assert_eq!(stream, reference, "{case} {ids:?} skip={skip} {path}");
                 }
-                // `DecodeStream` reaches the tokenizer through `decode` and
-                // `finish_decode`, which `window_only` forwards unchanged, so
-                // only the stop decoder and an eager `Sequence` are compared
-                // with the window road here.
+                // `DecodeStream` reaches the tokenizer through `decode` and `finish_decode`, which
+                // `window_only` forwards unchanged, so only the stop decoder and an eager
+                // `Sequence` are compared with the window road.
                 let [stop, _] = steps_of_both_streams(&tokenizer, &ids, skip);
                 let [stop_window, _] = steps_of_both_streams(&window, &ids, skip);
                 assert_eq!(
@@ -3777,9 +3416,6 @@ fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
                 );
             }
         }
-        // Seeded parity holding the re-added token: plain seed `[1]` enters
-        // `ByteFallbackStream` directly; seed `[1, id]` ends on `TEXT_ODD`
-        // (`ok\u{FFFD}`) or `BYTE` (`<0xC3>`) so `seeded_plain_tail` declines it.
         for (seed, tail, expect_direct) in [
             (vec![1u32], vec![id, 0xA9 + 2, 1], true),
             (vec![1u32, id], vec![0xA9 + 2, 1], false),
@@ -3809,8 +3445,6 @@ fn tokens_the_load_re_adds_stream_by_their_decode_spelling() {
     }
 }
 
-/// `x` and an added `<0XC3>` that `Lowercase` spells `<0xc3>`, which a `Replace` decoder ahead of
-/// `ByteFallback` turns into `ok\u{FFFD}`: both streams give `xok\u{FFFD}`, kept and skipped.
 #[test]
 fn a_byte_spelling_a_decoder_stage_rewrites_streams_as_its_text() {
     let mut native = byte_fallback_full_native(vec![], &[], &[]);
@@ -3847,12 +3481,8 @@ fn a_byte_spelling_a_decoder_stage_rewrites_streams_as_its_text() {
     }
 }
 
-/// Ordinary normalized added token `N` (spelled `<0x41>`) under `[Replace(<0x41> -> ok),
-/// ByteFallback, Fuse]`, built through `from_tokenizer`: the `N` step of both streams gives `ok`.
 #[test]
 fn a_rewritten_token_after_a_lost_run_streams_as_the_library_reads_it() {
-    // `x`, four `<0xFF>` (a lost run), then `N`, kept and skipped: no replacement character stands
-    // for `N`, and the end is the `tokenizers` decode.
     let mut native = byte_fallback_full_native(vec![], &[], &[]);
     let normalizer: tokenizers::NormalizerWrapper = serde_json::from_value(
         serde_json::json!({"type": "Replace", "pattern": {"String": "N"}, "content": "<0x41>"}),
@@ -3888,9 +3518,6 @@ fn a_rewritten_token_after_a_lost_run_streams_as_the_library_reads_it() {
             .into_iter()
             .zip(steps_of_both_streams(&tokenizer, &ids, skip))
         {
-            // The run's four replacement characters may come at the fourth
-            // byte or with `ok`, as the library's stream gives them; none
-            // stands for `N`.
             let replacements = steps
                 .iter()
                 .flat_map(|step| step.chars())
@@ -3903,13 +3530,8 @@ fn a_rewritten_token_after_a_lost_run_streams_as_the_library_reads_it() {
     }
 }
 
-/// The byte table at load: on a chain with a stage ahead of `ByteFallback` it is the probe by
-/// content alone; on the bare `ByteFallback` chain the entry is read from the token's spelling.
 #[test]
 fn the_byte_table_reads_spellings_only_where_they_reach_byte_fallback() {
-    // Ahead-stage chain: an added `<0XC3>` spelled `<0xc3>` has no entry; an added token whose
-    // content is `<0xC3>` has `C3`. Bare chain, where every token reaches `ByteFallback` as its
-    // spelling: `<0XC3>` has `C3`. Taken in by `from_tokenizer` and by the file loader alike.
     let dir = tempfile::TempDir::new().unwrap();
     let ahead = vec![
         serde_json::json!({"type": "Replace", "pattern": {"String": "<0xc3>"}, "content": "ok\u{FFFD}"}),
@@ -3947,9 +3569,6 @@ fn the_byte_table_reads_spellings_only_where_they_reach_byte_fallback() {
     }
 }
 
-/// On a chain with a stage ahead of `ByteFallback`, special-ness is read from the decode spelling:
-/// `<UP>` spelled `<up>` by `Lowercase` is kept, `[EOS]` dropped; both streams end with the whole
-/// decode.
 #[test]
 fn special_is_read_from_the_spelling_on_a_chain_with_a_stage_ahead() {
     let mut native = byte_fallback_full_native(vec![], &[], &[]);
@@ -3993,12 +3612,8 @@ fn special_is_read_from_the_spelling_on_a_chain_with_a_stage_ahead() {
     }
 }
 
-/// A bare `ByteFallback` file with a normalized `<0XC3>` (`<0xc3>`) on id 1,000,000,000: past the
-/// id limit for an entry by spelling, the far token gets no byte entry; the low entries stay.
 #[test]
 fn a_byte_spelling_past_the_limit_adds_no_entry() {
-    // A model token is added too; the probe by content gives the far token no entry either. `x` and
-    // the byte `E6` end `x` in both streams, kept and skipped: the cut lead byte comes off.
     const FAR: u32 = 1_000_000_000;
     let definition = serde_json::json!({
         "version": "1.0",
@@ -4029,8 +3644,6 @@ fn a_byte_spelling_past_the_limit_adds_no_entry() {
     }
 }
 
-/// A small `ByteLevel` vocabulary with one unused token on id 70,000 gets its byte-level table, and
-/// a sequence seeded with `hello` and byte `C3` gives `é` when `A9` comes, not the seed again.
 #[test]
 fn a_byte_level_vocabulary_with_an_outlying_id_keeps_its_table() {
     use crate::byte_level::ByteLevelTable;
@@ -4055,8 +3668,6 @@ fn a_byte_level_vocabulary_with_an_outlying_id_keeps_its_table() {
     assert_eq!(sequence.finish().unwrap(), "");
 }
 
-/// A `ByteLevel` vocabulary with a 16 MiB token (past the 24-bit inline length limit) keeps its
-/// table via overflow spans: the seeded stream emits `é`, the token matches `tokenizers`.
 #[test]
 fn a_byte_level_vocabulary_with_an_oversized_token_keeps_its_table() {
     use crate::{
@@ -4087,13 +3698,11 @@ fn a_byte_level_vocabulary_with_an_oversized_token_keeps_its_table() {
     assert!(decoded.starts_with("hello") && decoded[5..].bytes().all(|b| b == b'a'));
     assert_eq!(decoded, native_decoded);
 
-    // Seeded stream must not repeat prompt text `hello`.
     let mut sequence =
         crate::Sequence::with_tokens_and_options(Arc::clone(&tokenizer), vec![1, 2], true);
     assert_eq!(sequence.append_token(3).unwrap(), "\u{e9}");
     assert_eq!(sequence.finish().unwrap(), "");
 
-    // Streaming the oversized token itself across `Sequence` and `StopSequenceDecoder`.
     let mut seq2 = crate::Sequence::new_with_options(Arc::clone(&tokenizer), true);
     let mut out = String::new();
     assert!(seq2.append_token_into(4, &mut out).unwrap());
@@ -4107,8 +3716,6 @@ fn a_byte_level_vocabulary_with_an_oversized_token_keeps_its_table() {
     assert_eq!(sout.len(), big_len);
 }
 
-/// A Tiktoken vocabulary with a 16 MiB token keeps its byte-level table via overflow spans: a
-/// seeded sequence emits `é` without repeating `hello`; `token_to_id` and streaming decode keep it.
 #[test]
 fn a_tiktoken_vocabulary_with_an_oversized_token_keeps_its_table() {
     use std::io::Write as _;
@@ -4130,13 +3737,11 @@ fn a_tiktoken_vocabulary_with_an_oversized_token_keeps_its_table() {
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
     assert_eq!(tokenizer.token_to_id(&"a".repeat(big_len)), Some(3));
 
-    // Seeded stream emits only `é`, not `helloé`.
     let mut sequence =
         crate::Sequence::with_tokens_and_options(Arc::clone(&tokenizer), vec![0, 1], true);
     assert_eq!(sequence.append_token(2).unwrap(), "\u{e9}");
     assert_eq!(sequence.finish().unwrap(), "");
 
-    // Streaming and full decode of the 16 MiB token match.
     let decoded = tokenizer.decode(&[0, 3], true).unwrap();
     assert_eq!(decoded.len(), 5 + big_len);
     assert!(decoded.starts_with("hello"));
@@ -4149,14 +3754,8 @@ fn a_tiktoken_vocabulary_with_an_oversized_token_keeps_its_table() {
     assert!(out.bytes().all(|b| b == b'a'));
 }
 
-/// Under `Lowercase` and `[Replace(q -> Q), ByteFallback, Fuse]`, a normalized added `<0xC3>` found
-/// by content (spelled `<0xc3>`) is the byte `C3`; clearing the entry where spelling and content
-/// differ breaks it.
 #[test]
 fn a_byte_token_found_by_content_stays_a_byte_on_a_chain_with_a_stage_ahead() {
-    // A stage ahead of `ByteFallback`, so the byte table is the probe by content. `x <0xC3> <0xA9>`
-    // gives `xé` from the decode and from both streams, and `x <0xC3>` ends `x` in both (the cut
-    // lead byte comes off), kept and skipped.
     let mut native = byte_fallback_full_native(vec![], &[], &[]);
     native
         .with_normalizer(Some(tokenizers::normalizers::Lowercase))
@@ -4194,8 +3793,6 @@ fn a_byte_token_found_by_content_stays_a_byte_on_a_chain_with_a_stage_ahead() {
     }
 }
 
-/// The full-byte vocabulary (`[UNK]`, `x`, byte `b` on `b + 2`) with `extra`
-/// tokens, `added` tokens, a normalizer and a decoder.
 fn spelled_byte_file(
     extra: &[(&str, u32)],
     added: serde_json::Value,
@@ -4223,12 +3820,10 @@ fn spelled_byte_file(
     (native, tokenizer)
 }
 
-/// The id of byte `value` in [`spelled_byte_file`].
 fn spelled_byte(value: u8) -> u32 {
     u32::from(value) + 2
 }
 
-/// The text an unseeded `Sequence` sends for `ids`, its end included.
 fn unseeded_text(tokenizer: &Arc<dyn crate::TokenizerTrait>, ids: &[u32], skip: bool) -> String {
     let mut sequence = crate::Sequence::new_with_options(tokenizer.clone(), skip);
     let mut text: String = ids
@@ -4239,8 +3834,6 @@ fn unseeded_text(tokenizer: &Arc<dyn crate::TokenizerTrait>, ids: &[u32], skip: 
     text
 }
 
-/// The text a `DecodeStream` with `prompt` sends for `ids`, its flush
-/// included.
 fn decode_stream_text(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     prompt: &[u32],
@@ -4256,9 +3849,6 @@ fn decode_stream_text(
     text
 }
 
-/// `[Replace(q -> Q), ByteFallback, Fuse]` with a special `N` that a
-/// `Replace` normalizer spells `<0x82>` (on id 300, plain or special), under
-/// `decoder`.
 fn n_spelled_as_a_byte(
     decoder: serde_json::Value,
     special: bool,
@@ -4278,22 +3868,14 @@ fn replace_q() -> serde_json::Value {
     serde_json::json!({"type": "Replace", "pattern": {"String": "q"}, "content": "Q"})
 }
 
-/// The chain `[Replace(q -> Q), ByteFallback, Fuse]`.
 fn q_byte_fallback_fuse() -> serde_json::Value {
     serde_json::json!({"type": "Sequence", "decoders": [
         replace_q(), {"type": "ByteFallback"}, {"type": "Fuse"}
     ]})
 }
 
-/// On `[Replace(q -> Q), ByteFallback, Fuse]`, an unseeded stream's end reads the spelling that
-/// reaches `ByteFallback`, not the token's content.
 #[test]
 fn an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback() {
-    // A special `<0xC3>` spelled `ok\u{FFFD}` ends `x <0xC3>` as `xok\u{FFFD}` (the table, by
-    // content, cut it as the byte `C3`); `N` spelled `<0x82>`, plain or special, ends `x <0xE2> N`
-    // as `x` (the end cuts that character short; the table saw no byte in `N`). Kept and skipped,
-    // through the stop-sequence decoder and an unseeded `Sequence`. `DecodeStream`'s flush reads by
-    // the table: `x` and `x\u{FFFD}\u{FFFD}`.
     let b = spelled_byte;
     let (native, tokenizer) = spelled_byte_file(
         &[],
@@ -4322,7 +3904,6 @@ fn an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback() {
     }
     for special in [true, false] {
         let (_, plain) = n_spelled_as_a_byte(q_byte_fallback_fuse(), special);
-        // Through the cache too, which forwards `finish_unseeded_decode`.
         let cached: Arc<dyn crate::TokenizerTrait> = Arc::new(crate::cache::CachedTokenizer::new(
             plain.clone(),
             crate::cache::CacheConfig::default(),
@@ -4345,15 +3926,8 @@ fn an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback() {
     }
 }
 
-/// Bounds of the end's reading through the stages ahead: in each case it does not apply and the
-/// stream sends what the table gives (`x <0xE2> N`, `N` spelled `<0x82>`).
 #[test]
 fn an_end_reads_by_the_table_outside_the_safe_set() {
-    // As in `an_unseeded_end_reads_the_spelling_that_reaches_byte_fallback`. Cases: a seeded
-    // sequence; an id with no token after, before or inside the held ids; a run that reaches the
-    // held ids' start with nothing emitted or behind an emitted byte; a stage behind `ByteFallback`
-    // other than `Fuse` and a trailing `Strip(" ", 1, 0)`; a stage ahead other than `Replace` and
-    // `Strip` (`CTC`).
     let b = spelled_byte;
     let gap = 4_000;
     let (_, tokenizer) = n_spelled_as_a_byte(q_byte_fallback_fuse(), true);
@@ -4373,10 +3947,6 @@ fn an_end_reads_by_the_table_outside_the_safe_set() {
                 "{ids:?}"
             );
         }
-        // A run with nothing emitted before it may go on in ids the window
-        // never held, so the table reads it: it sees no byte in `N`, cuts
-        // nothing, and `<0xE2> N` ends as two U+FFFD. The view through the
-        // stages would read E2 82, the start of a character, and cut both.
         assert_eq!(
             unseeded_text(&tokenizer, &[b(0xE2), 300], skip),
             "\u{FFFD}\u{FFFD}"
@@ -4408,13 +3978,8 @@ fn an_end_reads_by_the_table_outside_the_safe_set() {
     );
 }
 
-/// `[Replace(@@ -> <0xC3>), ByteFallback, Fuse]`, where `@@` reaches `ByteFallback` as the byte
-/// `C3`: an unseeded `x @@` ends `x` (the cut lead byte comes off; the table saw no byte in `@@`).
 #[test]
 fn a_byte_spelled_by_a_stage_ahead_is_cut_only_inside_the_safe_set() {
-    // A `DecodeStream` with the prompt `x`, given a literal U+FFFD token and `@@`, flushes
-    // `\u{FFFD}\u{FFFD}`; an unseeded sequence given `<0x41>`, an id with no token and `@@` sends
-    // `A\u{FFFD}`.
     let b = spelled_byte;
     let (_, tokenizer) = spelled_byte_file(
         &[("@@", 400), ("\u{FFFD}", 401)],
@@ -4436,7 +4001,6 @@ fn a_byte_spelled_by_a_stage_ahead_is_cut_only_inside_the_safe_set() {
     );
 }
 
-/// The text a sequence seeded with `seed` generates for `then`, and its end.
 fn seeded_text(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     seed: &[u32],

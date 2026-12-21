@@ -1,31 +1,21 @@
-//! Cases of a host that lends its ring to every request a ring places
-//! ([`StageRegistry::lending_rings`]). Over that host's catalog the settings' planner holds a
-//! prefix ring to no block size: both families are bound beside any size another policy names,
-//! and a label's ring too. Over the stock catalog the planner is not affected.
-
 use super::{
     ring_depths::{ring, rings_beside, sized},
     *,
 };
 
-/// The catalog of a host that lends its ring.
 fn lending() -> StageRegistry {
     StageRegistry::builtin().lending_rings()
 }
 
-/// The check a gateway that lends its ring passes a document through.
 fn validated_lent(document: &PolicySpec) -> Result<AppliedSpec, SpecError> {
     AppliedSpec::validate_in(document, &lending(), &["x-smg-tenant-id"])
 }
 
-/// Whether a ring of the document keeps a depth of `tokens` tokens.
 fn keeps_depth(document: &PolicySpec, tokens: usize) -> bool {
     let text = serde_json::to_string(document).expect("the document's text");
     text.contains(&format!("\"prefix_tokens\":{tokens}"))
 }
 
-/// A depth-256 prefix ring beside `cache_aware` under blocks of 48, 96, 100 and 512: the stock
-/// catalog leaves the single family out; a lending host binds both, keeping 256 tokens.
 #[test]
 fn a_host_that_lends_its_ring_binds_a_ring_beside_any_block_size() {
     let lending = lending();
@@ -36,7 +26,6 @@ fn a_host_that_lends_its_ring_binds_a_ring_beside_any_block_size() {
                 settings.policy.name(),
                 settings.mode
             );
-            // The stock catalog: the mode's own document, single family left out.
             let own = pair_alone(&settings).expect("the mode's own document");
             assert_eq!(settings.policy_document().as_ref(), Ok(&own), "{named}");
             let unsaid = StageRegistry::builtin();
@@ -45,7 +34,6 @@ fn a_host_that_lends_its_ring_binds_a_ring_beside_any_block_size() {
             assert_eq!(left.len(), 1, "{named}");
             assert_eq!(left[0].plans, [PlanName::Single], "{named}");
 
-            // A host that lends its ring: both families, under the size.
             let both = settings.policy_document_in(&lending);
             let both = both.unwrap_or_else(|refusal| panic!("{named}: {refusal}"));
             let size = u32::try_from(blocks).ok();
@@ -64,7 +52,6 @@ fn a_host_that_lends_its_ring_binds_a_ring_beside_any_block_size() {
                 Ok(Vec::new()),
                 "{named}"
             );
-            // With no document supplied, this one is in force.
             assert_eq!(
                 settings.policy_document_in_force_in(&defaults(), &lending),
                 Ok(both.clone()),
@@ -84,8 +71,6 @@ fn a_host_that_lends_its_ring_binds_a_ring_beside_any_block_size() {
     }
 }
 
-/// Many routers outside the encode mode plan three sides first. Beside blocks of 512 the stock
-/// check refuses it and the two-family plan fails the gateway's check; a lending host keeps it.
 #[test]
 fn many_routers_that_lend_their_ring_plan_three_sides_beside_blocks_of_512() {
     let lending = lending();
@@ -121,8 +106,6 @@ fn many_routers_that_lend_their_ring_plan_three_sides_beside_blocks_of_512() {
     }
 }
 
-/// A ring under one block beside `cache_aware` (view held to size 16) is refused by the stock
-/// check; a lending host binds both families, keeps the 8 tokens, and its check takes it.
 #[test]
 fn a_ring_under_one_block_beside_cache_aware_is_bound_where_the_ring_is_lent() {
     let lending = lending();
@@ -182,8 +165,6 @@ fn a_ring_under_one_block_beside_cache_aware_is_bound_where_the_ring_is_lent() {
     }
 }
 
-/// A label's prefix ring beside a size its depth does not end on is refused by the label's name
-/// over the stock catalog; a lending host takes it beside 48, 100 and 512, ahead of the settings'.
 #[test]
 fn a_labels_ring_stands_beside_any_block_size_where_the_ring_is_lent() {
     let lending = lending();

@@ -1,6 +1,5 @@
-//! Request tracking: one placed request from its decision to its end, the
-//! requests in flight on each worker and the dispatches since a worker's last
-//! report.
+//! Request tracking: one placed request from its decision to its end, the requests in flight on
+//! each worker and the dispatches since a worker's last report.
 
 #[cfg(feature = "in-process")]
 mod ahead_guard;

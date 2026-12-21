@@ -1,7 +1,3 @@
-//! The take a standby's frame counts for: a holder's next take, a take of
-//! a lost record, an older build's frame, a failed lease read, equal
-//! stamps, and when a standby takes by what its lag holds.
-
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::{
@@ -12,44 +8,31 @@ use crate::service::elector::{
     ConditionalWriteOutcome, ElectError, LeaseBackend, LeaseRecord, MemoryLease,
 };
 
-/// What a standby's lag holds when the lease's record changes.
 #[derive(Clone, Copy, Debug)]
 enum LagHolds {
-    /// A recent frame of the take the record names.
     ThisHolder,
-    /// A recent frame of the take before it.
     EarlierHolder,
-    /// No frame.
     Never,
-    /// No standby runs: replication is off.
     Off,
 }
 
-/// How the record the standby reads came to change.
 #[derive(Clone, Copy, Debug)]
 enum Change {
     ReleaseNamingMe,
     ReleaseNamingAnother,
     ReleaseNamingNone,
-    /// The holder's release under a higher term it was told.
     ReleaseUnderHigherTerm,
     SilentExpiry,
     CameAndWent,
     RecordLost,
-    /// The holder leaves and takes again while the standby dials it.
     ReconnectToReacquired,
-    /// The record is lost and another holder takes its term again.
     ReusedTerm,
 }
 
-/// Whether the lag's kept frame counts at `at`, for every reader.
 fn counts(lag: &Lag, at: Instant) -> bool {
     lag.read(at).is_some_and(|(_, lapse)| lapse.synced())
 }
 
-/// The same holder takes the lease again: its first take's frame counts
-/// for no reader once the lease records the second, and the second take's
-/// frame counts, come before the read of that take or after it.
 #[test]
 fn a_frame_of_a_holders_last_take_counts_for_no_read_of_its_next() {
     let p = Duration::from_secs(1);
@@ -87,7 +70,6 @@ fn a_frame_of_a_holders_last_take_counts_for_no_read_of_its_next() {
     writer.follow_take(&second, 2);
     writer.applied(at);
     assert!(counts(&lag, at), "the second take's frame");
-    // A frame of a third take, applied before the lease is read at it.
     let third = retake(&mut a, t0 + 2 * p, 3);
     let at = t0 + 2 * p;
     writer.follow_take(&third, 3);
@@ -102,9 +84,6 @@ fn a_frame_of_a_holders_last_take_counts_for_no_read_of_its_next() {
     );
 }
 
-/// A standby that takes a lease whose record is gone: from its take's
-/// write on, its last leader's frame counts for no reader, though its own
-/// fence opens a renew deadline later.
 #[test]
 fn a_take_of_a_lost_record_ends_the_last_leaders_frames_count_at_its_write() {
     let p = Duration::from_secs(1);
@@ -147,7 +126,6 @@ fn an_older_builds_frame_stops_counting_when_its_holder_takes_again() {
     writer.follow_take(&take("a@host:1", 0), 1);
     writer.applied(t0);
     assert!(counts(&lag, t0));
-    // a restarts and takes again under a later stamp; no frame of it came.
     write(&lease, "", 1, stamp);
     write(&lease, "a@host:1", 2, stamp + 1);
     let at = t0 + p;
@@ -201,7 +179,6 @@ fn restoring_an_old_lease_cannot_restore_sync_with_its_holder() {
     assert!(!counts(&lag, at), "a frame under a regressed term");
 }
 
-/// A lease whose reads fail while `fails` is set.
 struct FailsReads {
     lease: MemoryLease,
     fails: Arc<AtomicBool>,
@@ -231,27 +208,21 @@ impl LeaseBackend for FailsReads {
     }
 }
 
-/// What a standby read since it last read a take held.
 #[derive(Clone, Copy, Debug)]
 enum Since {
     Nothing,
     AFailedRead,
-    /// A release that keeps another take's stamp: a take never read held.
     AnotherTakesRelease,
 }
 
-/// The record with no holder the standby reads next.
 #[derive(Clone, Copy, Debug)]
 enum Reads {
-    /// A release that keeps the stamp of the take read held.
     ThatTakesRelease,
     LegacyRelease,
     NoRecord,
-    /// A record emptied in place: no holder, term or stamp, as no release leaves it.
     AnEmptiedRecord,
 }
 
-/// The renew periods from that read to the standby's take, and whether it waited for its sync.
 fn takes_behind(since: Since, reads: Reads) -> (Option<u32>, bool) {
     let p = Duration::from_secs(1);
     let lease = MemoryLease::new();
@@ -314,7 +285,6 @@ fn takes_behind(since: Since, reads: Reads) -> (Option<u32>, bool) {
     (took, b.took_unsynced())
 }
 
-/// A failed read or another take's release: no later record with no holder counts a frame.
 #[test]
 fn a_record_with_no_holder_counts_a_frame_while_nothing_doubts_the_take_read_held() {
     use Reads::*;
@@ -342,7 +312,6 @@ fn a_record_with_no_holder_counts_a_frame_while_nothing_doubts_the_take_read_hel
     assert!(wrong.is_empty(), "(periods, waited): {wrong:#?}");
 }
 
-/// A record written straight to the lease.
 fn write(lease: &MemoryLease, holder: &str, term: u64, stamp: u64) {
     let mut backend = lease.clone();
     let current = backend.read().expect("read");
@@ -357,7 +326,6 @@ fn write(lease: &MemoryLease, holder: &str, term: u64, stamp: u64) {
     backend.write(current.as_ref(), &record).expect("the write");
 }
 
-/// The renew periods b waits after a second acquisition with the same stamp as a's.
 fn takes_after_equal_stamps(
     holder: &str,
     sees_next: bool,
@@ -405,7 +373,6 @@ fn takes_after_equal_stamps(
     panic!("no take in ten periods");
 }
 
-/// Seeing c hold the lease invalidates a's frame even if both chose the same stamp.
 #[test]
 fn a_take_read_held_since_the_frames_take_ends_its_count_for_a_release() {
     assert_eq!(
@@ -430,13 +397,11 @@ fn an_unseen_holders_release_cannot_give_an_old_frame_priority() {
     }
 }
 
-/// The term of the lease's record now, and the take it names.
 pub(super) fn take_of(lease: &MemoryLease) -> (u64, Take) {
     let record = lease.clone().read().expect("read").expect("a record");
     (record.term, take(&record.holder, record.acquired_at_micros))
 }
 
-/// The record's stamps moved an hour ahead.
 fn ahead_an_hour(lease: &MemoryLease) {
     let mut backend = lease.clone();
     let record = backend.read().expect("read").expect("a record");
@@ -449,8 +414,6 @@ fn ahead_an_hour(lease: &MemoryLease) {
     backend.write(Some(&record), &ahead).expect("the write");
 }
 
-/// One cell: the renew periods from the standby's first sight of the
-/// changed record to its take, and whether the take waited for its sync.
 fn takes(held: LagHolds, event: Change) -> (u32, bool) {
     let p = Duration::from_secs(1);
     let lease = MemoryLease::new();
@@ -458,7 +421,6 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
         Elector::new(Box::new(lease.clone()), id, ElectionSettings::default())
             .expect("valid settings")
     };
-    // z leads term 1 and leaves; a leads term 2.
     let t0 = Instant::now() + Duration::from_secs(3_600);
     let mut z = leader("z@host:9");
     z.lead_at(t0);
@@ -469,7 +431,6 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
     ahead_an_hour(&lease);
     let t1 = t0 + 10 * p;
     let mut a = leader("a@host:1");
-    // A holder's release is taken at once, and the take leads at once.
     let took = a.tick(t1).expect("the take");
     assert_eq!(took, TickOutcome::Acquired { term: 2 });
     let first = take_of(&lease);
@@ -481,8 +442,6 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
         TickOutcome::Following { term: 2, .. }
     ));
     let word = t1 + p / 2;
-    // The instant b first sees the record, the take it names and the take
-    // before, and when the standby's frame of either came.
     let (sight, this, before, framed) = match event {
         Change::ReleaseNamingMe | Change::ReleaseNamingAnother => {
             assert!(a.names_a_successor());
@@ -491,7 +450,6 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
                 b.named_successor_under(2, &first.1);
                 (word, first, zs, looked)
             } else {
-                // The election steps one renew period after another's name.
                 b.named_under(2, &first.1);
                 (word + p, first, zs, looked)
             }
@@ -512,7 +470,6 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
         }
         Change::SilentExpiry => (looked, first, zs, looked),
         Change::CameAndWent => {
-            // c takes, leads and leaves between two of b's looks.
             assert!(a.release().expect("the release"));
             let mut c = leader("c@host:3");
             let took = c.tick(word + p).expect("the take");
@@ -522,13 +479,10 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
             (word + 2 * p + p / 10, cs, first, word + p)
         }
         Change::ReconnectToReacquired => {
-            // a leaves and takes again; the standby's stream lands on the
-            // second take, whose frame comes before its release.
             assert!(a.release().expect("the release"));
             let took = a.tick(word + p).expect("the take again");
             assert_eq!(took, TickOutcome::Acquired { term: 3 });
             let second = take_of(&lease);
-            // b reads the second take held before its release.
             let seen = b.tick(word + p + p / 2).expect("a look");
             assert!(matches!(seen, TickOutcome::Following { term: 3, .. }));
             assert!(a.release().expect("the release"));
@@ -539,15 +493,12 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
             (word, first, zs, looked)
         }
         Change::ReusedTerm => {
-            // d never saw term 2: once the record is lost it takes term 2
-            // again under its own stamp, leads and leaves.
             let mut d = leader("d@host:4");
             assert!(!d.step_down(Some(1), t0).expect("no holder is known"));
             lease.lose();
             d.lead_at(word + 2 * p);
             let ds = take_of(&lease);
             assert_eq!(ds.0, first.0, "the term taken again");
-            // b reads d's take held before its release.
             let seen = b.tick(word + 2 * p + p / 20).expect("a look");
             assert!(matches!(seen, TickOutcome::Following { term: 2, .. }));
             assert!(d.release().expect("the release"));
@@ -579,8 +530,6 @@ fn takes(held: LagHolds, event: Change) -> (u32, bool) {
 fn when_a_standby_takes_by_what_its_lag_holds_and_how_the_record_changed() {
     use Change::*;
     use LagHolds::*;
-    // Synced with the take the record names, or replication off: the
-    // usual time. Otherwise two renew periods more, but a named successor.
     let late = [(0, false), (2, true), (2, true), (0, false)];
     let cells = [
         (ReleaseNamingMe, [(0, false); 4]),
@@ -588,7 +537,6 @@ fn when_a_standby_takes_by_what_its_lag_holds_and_how_the_record_changed() {
         (ReleaseNamingNone, late),
         (ReleaseUnderHigherTerm, late),
         (SilentExpiry, [(3, false), (5, true), (5, true), (3, false)]),
-        // c's take was never read held: its release counts for no take.
         (CameAndWent, [(2, true), (2, true), (2, true), (0, false)]),
         (RecordLost, [(3, false), (5, true), (5, true), (3, false)]),
         (ReconnectToReacquired, late),

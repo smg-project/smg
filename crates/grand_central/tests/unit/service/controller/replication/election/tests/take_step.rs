@@ -1,9 +1,6 @@
-//! The step a take hands its term to, ahead of the fence's stamp: the old
-//! leader's late snapshot, a step that unwinds, and a term the store's log
-//! did not start.
-
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+use smg_worker::load::state::LoadSnapshot;
 use tokio::time::timeout;
 
 use super::*;
@@ -15,24 +12,30 @@ use crate::{
         },
         spec::AppliedSpec,
     },
-    engine::DecisionSlot,
+    engine::{
+        decision::Decision,
+        view::{Role, WireModes},
+        DecisionSlot,
+    },
     service::{
         controller::{
+            decision_slots::{tests as slot_tests, Part},
+            frame_decision::{self, filing, FrameBuffers},
             gateways::{tests::lease, Gateways},
+            lifecycle,
             policy::generations::Generations,
             replication::{journaled_at, standby::Follower},
+            wire::Checked,
             workers::worker_objects::WorkerObjects,
         },
         replication::Log,
     },
     store::{GatewayId, Hand, LookOutcome, StoreCheckpoint},
     tracking::lease::{Dispatch, LeaseId, ReleaseReason, Said as LeaseEvent},
+    worker_host::{Members, Objects},
 };
 
-/// A standby whose store followed the start of `term`, and a candidate over
-/// a lease its holder of term 1 released: the take writes term 2, and its
-/// fence opens at once where the log starts that term. The renew deadline
-/// is two minutes, past every case's own time.
+/// The renew deadline is two minutes, past every case's own time.
 fn standby_following(term: u64) -> (Arc<MemoryStore>, Arc<Log>, MemoryLease, Elector) {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     let at = Position { seq: 1, term };
@@ -59,7 +62,6 @@ fn candidate_after_release(term: u64, settings: ElectionSettings) -> (MemoryLeas
     (lease, elector)
 }
 
-/// A leader's cut under `term`, one write past the standby's head.
 fn cut_under(term: u64) -> StoreCheckpoint {
     StoreCheckpoint {
         at: Position { seq: 2, term },
@@ -68,8 +70,6 @@ fn cut_under(term: u64) -> StoreCheckpoint {
     }
 }
 
-/// The policy door of `store` under `elector`'s fence, its start's
-/// document deferred to the first lead.
 fn deferring(store: &Arc<MemoryStore>, elector: &Elector) -> Arc<Generations> {
     let door = Arc::new(Generations::validating(
         Arc::clone(store),
@@ -115,7 +115,8 @@ fn one_step(store: &Arc<MemoryStore>, elector: &mut Elector) -> ElectionObservat
     let (standing, _) = watch::channel(ElectionObservation::default());
     let (stop, words) = mpsc::channel();
     stop.send(Word::Stop).expect("stop after one step");
-    let seen = run_loop(elector, store, &standing, &words);
+    let failed = StepFailures::default();
+    let seen = run_loop(elector, store, &standing, &words, &failed);
     assert_eq!(*standing.borrow(), seen, "each step publishes its read");
     seen
 }
@@ -292,7 +293,6 @@ async fn a_candidate_waits_until_the_snapshot_hands_off_its_last_release() {
         let _slot = DecisionSlot::new(1).enter();
         (issue(&store, 2, now).0, store.at_work())
     };
-    // The snapshot drops both file locks, then waits for room in the second ring.
     let other = Hand::new(GatewayId(2));
     let release = LeaseEvent::Released(None, ReleaseReason::ClientGone);
     for _ in 0..MemoryStore::HANDOVER {
@@ -328,8 +328,6 @@ fn the_old_leaders_snapshot_does_not_replace_the_document_a_take_applied() {
     let (store, log, _lease, mut elector) = standby_following(1);
     let objects = WorkerObjects::new(Arc::clone(&store)).holder();
     let door = deferring(&store, &elector);
-    // The old leader runs another document, under a number above the one
-    // the take applies the standby's own under.
     let leader = Generations::new(Arc::new(MemoryStore::new()), stock());
     for document in [LEAST_LOAD, RANDOM] {
         leader
@@ -363,7 +361,7 @@ fn a_take_whose_step_unwinds_is_released_by_the_election() {
         elector.tick_taking(Instant::now(), |_, _| panic!("the take's step unwinds"))
     }));
     assert!(unwound.is_err());
-    give_up(&mut elector);
+    give_up(&mut elector, &StepFailures::default());
     let record = lease.read().expect("a read").expect("a record");
     assert_eq!((record.is_released(), record.term), (true, 2));
 }
@@ -382,12 +380,370 @@ fn a_take_whose_term_the_log_followed_shows_no_lead_and_applies_no_document() {
     assert_eq!(tick.expect("the take"), TickOutcome::Acquired { term: 2 });
     assert_eq!((fence.term(), fence.leader_term(now)), (2, None));
     assert_eq!(door.generation(), 0, "the start's document was applied");
-    // A renewal of the take leaves the fence closed too.
     let later = now + unhurried().renew_period;
     let tick = elector.tick_taking(later, |_, _| panic!("a renewal is no take"));
     assert_eq!(tick.expect("a renewal"), TickOutcome::Renewed { term: 2 });
     assert_eq!((fence.term(), fence.leader_term(later)), (2, None));
-    // The store follows term 2 still: its leader's cut lands.
     assert_eq!(store.followed(), Some(2));
     assert!(store.restore_from(cut_under(2)));
+}
+
+fn held_admission_row(store: &MemoryStore, row: &str) -> u64 {
+    let mut page = String::new();
+    store.with_snapshot(|world| world.applied().render_series(&mut page));
+    page.lines()
+        .find_map(|line| line.strip_prefix(row))
+        .map_or(0, |count| count.parse().expect("a count"))
+}
+
+fn decide_leased(
+    store: &Arc<MemoryStore>,
+    objects: &Objects<Members>,
+    term: u64,
+    id: u8,
+    ticket: Option<u64>,
+) -> (Decision, Option<LeaseId>) {
+    let mut frame = slot_tests::frame_for("m", id, u64::from(id));
+    frame.facts.as_mut().expect("facts").priority = -100;
+    frame.holds_requests = true;
+    frame.ticket = ticket;
+    let request = Checked::new(frame).expect("valid frame");
+    let call = slot_tests::taken_under(&request, GatewayId(1), term, Instant::now());
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    store.deciding(|world| {
+        let (decision, booked) =
+            frame_decision::decide(store, world, objects, &call, &mut frames, &loads, &own)
+                .expect("the engine decides");
+        let issued = filing::issue(store, world, objects, &call, term, &decision, booked)
+            .expect("the store files the lease");
+        (decision, issued.map(|lease| lease.id))
+    })
+}
+
+fn decide_ticket(
+    store: &Arc<MemoryStore>,
+    objects: &Objects<Members>,
+    term: u64,
+    id: u8,
+    ticket: Option<u64>,
+) -> Decision {
+    decide_leased(store, objects, term, id, ticket).0
+}
+
+fn holding_replica(
+    lease: impl LeaseBackend + 'static,
+    settings: ElectionSettings,
+) -> (Arc<MemoryStore>, Arc<Objects<Members>>, Elector) {
+    let (store, _, _) = journaled_at(&LeasePlace::File(PathBuf::new()), 0, 1);
+    let objects = slot_tests::holder(&store);
+    assert!(lifecycle::tells(&store, &objects));
+    slot_tests::ready(&store, &objects, "w0", "m", Role::Single, WireModes::HTTP);
+    store
+        .apply(slot_tests::holding_requests(1))
+        .expect("apply holding spec");
+    let elector = Elector::new(Box::new(lease), "a@127.0.0.1:1", settings).expect("valid settings");
+    (store, objects, elector)
+}
+
+#[tokio::test]
+async fn stepping_down_drops_held_tickets_immediately_and_blocks_late_term_decisions() {
+    let lease = MemoryLease::new();
+    let (store, objects, elector) = holding_replica(lease, unhurried());
+    let (standing, mut seen) = watch::channel(ElectionObservation::default());
+    let mut running = start(elector, Arc::clone(&store), standing).expect("election starts");
+    timeout(
+        Duration::from_secs(10),
+        seen.wait_for(|step| step.term == 1 && step.holder == "a@127.0.0.1:1"),
+    )
+    .await
+    .expect("leader acquires term 1")
+    .expect("watch open");
+
+    let held_row = r#"smg_policy_admission_held{admission="batch"} "#;
+    assert!(matches!(
+        decide_ticket(&store, &objects, 1, 1, None),
+        Decision::Pick(_)
+    ));
+    for id in [2, 3] {
+        assert!(matches!(
+            decide_ticket(&store, &objects, 1, id, None),
+            Decision::Queue(_)
+        ));
+    }
+    assert_eq!(held_admission_row(&store, held_row), 2);
+
+    running.door().hand_over(1);
+    timeout(
+        Duration::from_secs(10),
+        seen.wait_for(|step| step.holder.is_empty()),
+    )
+    .await
+    .expect("step down clears holder")
+    .expect("watch open");
+
+    assert_eq!(
+        held_admission_row(&store, held_row),
+        0,
+        "StepDown clears held admission tickets before returning"
+    );
+    let late = decide_ticket(&store, &objects, 1, 4, None);
+    assert!(
+        !matches!(late, Decision::Queue(_)) && held_admission_row(&store, held_row) == 0,
+        "late term-1 decision cannot file a ticket after StepDown: {late:?}"
+    );
+
+    running.stop();
+    running.ended().await;
+}
+
+#[tokio::test]
+async fn losing_the_lease_drops_held_tickets_and_failback_preserves_counts() {
+    let mut lease = MemoryLease::new();
+    let (store, objects, elector) = holding_replica(lease.clone(), brisk());
+    let (standing, mut seen) = watch::channel(ElectionObservation::default());
+    let mut running = start(elector, Arc::clone(&store), standing).expect("election starts");
+    timeout(
+        Duration::from_secs(10),
+        seen.wait_for(|step| step.term == 1 && step.holder == "a@127.0.0.1:1"),
+    )
+    .await
+    .expect("leader acquires term 1")
+    .expect("watch open");
+
+    let held_row = r#"smg_policy_admission_held{admission="batch"} "#;
+    let counted_row =
+        r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="held"} "#;
+    assert!(matches!(
+        decide_ticket(&store, &objects, 1, 1, None),
+        Decision::Pick(_)
+    ));
+    let queued = decide_ticket(&store, &objects, 1, 2, None);
+    let ticket = match queued {
+        Decision::Queue(queue) => Some(queue.ticket),
+        _ => None,
+    }
+    .expect("expected queued ticket");
+    assert_eq!(held_admission_row(&store, held_row), 1);
+    assert_eq!(held_admission_row(&store, counted_row), 1);
+
+    let current = lease.read().expect("read lease").expect("active lease");
+    let stolen = LeaseRecord {
+        holder: "b@127.0.0.1:2".to_owned(),
+        term: 2,
+        acquired_at_micros: current.renewed_at_micros + 1,
+        renewed_at_micros: current.renewed_at_micros + 1,
+        duration_ms: 60_000,
+        released_by: None,
+    };
+    assert_eq!(
+        lease.write(Some(&current), &stolen).expect("write lease"),
+        ConditionalWriteOutcome::Done
+    );
+    timeout(
+        Duration::from_secs(10),
+        seen.wait_for(|step| step.term == 2 && step.holder == "b@127.0.0.1:2"),
+    )
+    .await
+    .expect("leader observes lease loss")
+    .expect("watch open");
+
+    assert_eq!(
+        held_admission_row(&store, held_row),
+        0,
+        "lease loss clears held admission tickets"
+    );
+
+    let released = LeaseRecord {
+        holder: String::new(),
+        term: 2,
+        acquired_at_micros: stolen.acquired_at_micros,
+        renewed_at_micros: stolen.renewed_at_micros + 1,
+        duration_ms: 1,
+        released_by: Some(("b@127.0.0.1:2".to_owned(), 2)),
+    };
+    assert_eq!(
+        lease.write(Some(&stolen), &released).expect("release"),
+        ConditionalWriteOutcome::Done
+    );
+    timeout(
+        Duration::from_secs(10),
+        seen.wait_for(|step| step.term == 3 && step.holder == "a@127.0.0.1:1"),
+    )
+    .await
+    .expect("replica retakes lead on failback")
+    .expect("watch open");
+
+    assert!(matches!(
+        decide_ticket(&store, &objects, 3, 2, None),
+        Decision::Pick(_)
+    ));
+    let again = decide_ticket(&store, &objects, 3, 3, Some(ticket));
+    assert!(
+        matches!(&again, Decision::Queue(held) if held.ticket == ticket),
+        "returning ticket keeps its number on failback: {again:?}"
+    );
+    assert_eq!(held_admission_row(&store, held_row), 1);
+    assert_eq!(
+        held_admission_row(&store, counted_row),
+        1,
+        "returning ticket is not double-counted as held"
+    );
+
+    running.stop();
+    running.ended().await;
+}
+
+#[tokio::test]
+async fn transient_renewal_failure_after_fence_expiry_keeps_tickets_and_session_turns() {
+    let lease = Losable::default();
+    let settings = ElectionSettings {
+        duration: Duration::from_millis(600),
+        renew_period: Duration::from_millis(20),
+        renew_deadline: Duration::from_millis(100),
+    };
+    let (store, objects, elector) = holding_replica(lease.clone(), settings);
+    let fence = elector.fence();
+    let (standing, mut seen) = watch::channel(ElectionObservation::default());
+    let mut running = start(elector, Arc::clone(&store), standing).expect("election starts");
+    timeout(
+        Duration::from_secs(10),
+        seen.wait_for(|step| step.term == 1 && step.holder == "a@127.0.0.1:1"),
+    )
+    .await
+    .expect("leader acquires term 1")
+    .expect("watch open");
+    until("fence opens for term 1", || {
+        fence.leader_term(Instant::now()) == Some(1)
+    });
+
+    let held_row = r#"smg_policy_admission_held{admission="batch"} "#;
+    let session_turns = store.with_snapshot(|world| world.front().turned_of(GatewayId(1)));
+    let (picked, lease_id) = decide_leased(&store, &objects, 1, 1, None);
+    assert!(matches!(picked, Decision::Pick(_)));
+    let lease_id = lease_id.expect("pick issues a lease");
+    let queued = decide_ticket(&store, &objects, 1, 2, None);
+    let ticket = match queued {
+        Decision::Queue(queue) => Some(queue.ticket),
+        _ => None,
+    }
+    .expect("expected queued ticket");
+    assert_eq!(held_admission_row(&store, held_row), 1);
+
+    lease.fail_writes(true);
+    until("fence clock-expires during renewal errors", || {
+        fence.leader_term(Instant::now()).is_none()
+    });
+    seen.borrow_and_update();
+    for _ in 0..2 {
+        timeout(Duration::from_secs(10), seen.changed())
+            .await
+            .expect("failed renewal tick after fence expiry")
+            .expect("watch open");
+    }
+
+    assert_eq!(
+        held_admission_row(&store, held_row),
+        1,
+        "transient renewal failure must not drop held tickets while lease is still held"
+    );
+
+    lease.fail_writes(false);
+    timeout(
+        Duration::from_secs(10),
+        seen.wait_for(|step| step.term == 1 && step.holder == "a@127.0.0.1:1"),
+    )
+    .await
+    .expect("same-term renewal reopens term 1")
+    .expect("watch open");
+    until("fence reopens for term 1", || {
+        fence.leader_term(Instant::now()) == Some(1)
+    });
+
+    store.hand(
+        &Hand::new(GatewayId(1)),
+        lease_id,
+        LeaseEvent::Released(None, ReleaseReason::ClientGone),
+    );
+    timeout(Duration::from_secs(1), session_turns.told())
+        .await
+        .expect("queued ticket notifies the live session's original Turned list");
+    assert_eq!(
+        session_turns.take_unless(|| false),
+        Some(vec![ticket]),
+        "queued ticket wakes on the live session's original Turned list"
+    );
+    let current_turns = store.with_snapshot(|world| world.front().turned_of(GatewayId(1)));
+    assert!(
+        Arc::ptr_eq(&session_turns, &current_turns),
+        "same-term recovery keeps the live session's Turned list"
+    );
+
+    running.stop();
+    running.ended().await;
+}
+
+#[tokio::test]
+async fn stepping_down_after_lease_was_stolen_drops_held_tickets_immediately() {
+    let mut lease = MemoryLease::new();
+    let (store, objects, elector) = holding_replica(lease.clone(), unhurried());
+    let (standing, mut seen) = watch::channel(ElectionObservation::default());
+    let mut running = start(elector, Arc::clone(&store), standing).expect("election starts");
+    timeout(
+        Duration::from_secs(10),
+        seen.wait_for(|step| step.term == 1 && step.holder == "a@127.0.0.1:1"),
+    )
+    .await
+    .expect("leader acquires term 1")
+    .expect("watch open");
+
+    let held_row = r#"smg_policy_admission_held{admission="batch"} "#;
+    assert!(matches!(
+        decide_ticket(&store, &objects, 1, 1, None),
+        Decision::Pick(_)
+    ));
+    for id in [2, 3] {
+        assert!(matches!(
+            decide_ticket(&store, &objects, 1, id, None),
+            Decision::Queue(_)
+        ));
+    }
+    assert_eq!(held_admission_row(&store, held_row), 2);
+
+    let current = lease.read().expect("read lease").expect("active lease");
+    let stolen = LeaseRecord {
+        holder: "b@127.0.0.1:2".to_owned(),
+        term: 2,
+        acquired_at_micros: current.renewed_at_micros + 1,
+        renewed_at_micros: current.renewed_at_micros + 1,
+        duration_ms: 60_000,
+        released_by: None,
+    };
+    assert_eq!(
+        lease.write(Some(&current), &stolen).expect("write lease"),
+        ConditionalWriteOutcome::Done
+    );
+
+    running.door().hand_over(1);
+    timeout(
+        Duration::from_secs(10),
+        seen.wait_for(|step| step.holder.is_empty() && step.term == 2),
+    )
+    .await
+    .expect("lost release CAS updates standing")
+    .expect("watch open");
+
+    assert_eq!(
+        held_admission_row(&store, held_row),
+        0,
+        "lost release CAS during StepDown still drops held admission tickets immediately"
+    );
+    let late = decide_ticket(&store, &objects, 1, 4, None);
+    assert!(
+        !matches!(late, Decision::Queue(_)) && held_admission_row(&store, held_row) == 0,
+        "late term-1 decision cannot file a ticket after lost release CAS: {late:?}"
+    );
+
+    running.stop();
+    running.ended().await;
 }

@@ -1,27 +1,5 @@
-//! The encode classes: which encoders hand an encoded item to which prefills. A host derives
-//! them over the lists it lends a decision; a decision that carries encode items reads them as
-//! the class its chosen prefill names and that class's encoders.
-//!
-//! The rule ([`hands_to`]): **a worker states its own end of the encode handoff, and an encoder
-//! hands to the prefills that state the same end.** An end is the worker's runtime, its form
-//! ([`EncodeHandoff`]) and:
-//! - under a push, the connector it states its role on (producer for an encoder, consumer for a
-//!   prefill); no such role or no connector, no end;
-//! - under a prepared input, its [`EncodeOffer::contract`]; no contract, no end;
-//! - under a rendezvous, nothing more: no role and no connector.
-//!
-//! A worker that states no form, or whose runtime is empty (unknown), has no end. Nothing is
-//! read off another fact: neither a runtime's name nor a role says its form. The encoders of
-//! one end are one class, and no item is handed across two classes.
-//! [`PartnerClasses`](super::super::PartnerClasses) leaves which workers pair to the caller;
-//! this rule judges which ends are one.
-//!
-//! Runtimes, connectors and contracts are opaque text compared for equality
-//! ([`pairing`](crate::store::pairing)). The store normalizes connector and contract on write
-//! ([`EncodeOffer::normalized`]), so a blank one states none.
-//!
-//! [`EncodeClasses::derive`] reads only the members it is given, and **a class's number is a
-//! name inside one derivation**: never compare it across two, never keep it.
+//! An encoder hands an encoded item to the prefills that state the same end of the handoff; a
+//! class's number is a name inside one derivation: never compare it across two, never keep it.
 
 use rustc_hash::FxHashMap;
 
@@ -45,9 +23,7 @@ pub struct EncodeMember<'a> {
 }
 
 impl<'a> EncodeMember<'a> {
-    /// A member of `runtime` (empty when unknown) and `offer`; checks nothing. Outside this
-    /// crate this is the way to build one. It takes every field whose absence would change
-    /// an answer; a later field with a true neutral value joins by assignment.
+    /// A member of `runtime` (empty when unknown) and `offer`; checks nothing.
     #[must_use]
     pub const fn of(runtime: &'a str, offer: &'a EncodeOffer) -> Self {
         Self { runtime, offer }
@@ -60,13 +36,10 @@ enum Part {
     Prefill,
 }
 
-/// A worker's end: runtime, form, and the connector (push) or contract (prepared input). No end
-/// holds an empty name, and a rendezvous holds no text: two empty names compare slowly in some
-/// C libraries' vectorized `memcmp`, and a key is compared once a worker.
+/// No end holds an empty name, and a rendezvous holds no text: two empty names compare slowly in
+/// some C libraries' vectorized `memcmp`.
 type End<'a> = (&'a str, EncodeHandoff, Option<&'a str>);
 
-/// The end `member` states as `part`, or `None`: no form, an unknown runtime, under a push no
-/// role of that part on a connector, or under a prepared input no contract.
 fn end<'a>(member: &EncodeMember<'a>, part: Part) -> Option<End<'a>> {
     let runtime = known(member.runtime)?;
     let offer = member.offer;
@@ -96,34 +69,20 @@ pub fn hands_to(encoder: &EncodeMember<'_>, prefill: &EncodeMember<'_>) -> bool 
     }
 }
 
-/// The encode classes of one model's encoders and prefills: each worker's class at its place
-/// in the order given, and each class's encoders. Read a class's number only with the classes
-/// of the derivation that made it (see the module doc).
-///
-/// The default holds no class and no table, and names class `0` at every place.
+/// Read a class's number only with the classes of the derivation that made it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncodeClasses {
-    /// Each encoder's class, in the order given.
     encoders: Box<[u32]>,
-    /// The class each prefill names, in the order given.
     prefills: Box<[u32]>,
-    /// Where class `k`'s list ends in `listed`, at `k - 1`.
     ends: Box<[u32]>,
-    /// The lists one after another: each class's encoders, as places in the
-    /// order given, ascending.
     listed: Box<[u32]>,
-    /// Each class's form, at `k - 1`.
     forms: Box<[EncodeHandoff]>,
 }
 
 impl EncodeClasses {
-    /// Derive the encode classes of one model's `encoders` and `prefills`.
-    ///
-    /// The encoders that state one end are one class, numbered from `1` in the order their
-    /// first encoder is given; an encoder that states no end is class `0` and takes no number.
-    /// A prefill names the class of the end it states, and `0` when it states none or no
-    /// encoder states the same. When no encoder states an end there is no class: the prefills
-    /// are not read and the classes hold no table.
+    /// Encoder classes are numbered from 1 in the order their first encoder is given; class `0`
+    /// means no end, or for a prefill no encoder of its end. With no class the prefills are not
+    /// read.
     pub fn derive<'a>(
         encoders: impl IntoIterator<Item = EncodeMember<'a>>,
         prefills: impl IntoIterator<Item = EncodeMember<'a>>,
@@ -153,8 +112,6 @@ impl EncodeClasses {
                 named.copied().unwrap_or(0)
             })
             .collect();
-        // Counting sort: each class's count, then where each list ends, then each encoder
-        // at its list's next place.
         let mut ends = vec![0u32; forms.len()];
         for &class in &classed {
             if let Some(count) = (class as usize).checked_sub(1) {
@@ -184,27 +141,24 @@ impl EncodeClasses {
         }
     }
 
-    /// Each encoder's class, in the order given: `0` if it states no end. Empty when there
-    /// is no class.
+    /// Each encoder's class, in the order given: `0` if it states no end.
     pub fn encoders(&self) -> &[u32] {
         &self.encoders
     }
 
     /// The class each prefill names, in the order given: `0` if no encoder hands to it.
-    /// Empty when there is no class.
     pub fn prefills(&self) -> &[u32] {
         &self.prefills
     }
 
-    /// The class the prefill at `place` names: `0` when no encoder hands to it, and at every
-    /// place when there is no class.
+    /// The class the prefill at `place` names: `0` where no encoder hands to it, where there is no
+    /// class, and past the prefills.
     pub fn prefill_class(&self, place: usize) -> u32 {
         self.prefills.get(place).copied().unwrap_or(0)
     }
 
-    /// The [`EncoderFacts`] of each of `offers`, the encoders' offers in the order the classes
-    /// were derived in. The class is `0` where the encoder states no end, where there is no
-    /// class, and for an offer past the encoders derived; the rest comes from its offer.
+    /// `offers` must be the encoders' offers in the order the classes were derived in; an offer
+    /// past the encoders derived gets class `0`.
     pub fn encoder_facts<'a, C>(&self, offers: impl IntoIterator<Item = &'a EncodeOffer>) -> C
     where
         C: FromIterator<EncoderFacts>,
@@ -225,8 +179,8 @@ impl EncodeClasses {
         self.ends.len() as u32
     }
 
-    /// The encoders of `class`, as places in the order given, ascending; empty for class `0`
-    /// and for a class past the last.
+    /// The encoders of `class`, as places in the order given, ascending; empty for class `0` and
+    /// for a class past the last.
     pub fn list(&self, class: u32) -> &[u32] {
         let Some(at) = (class as usize).checked_sub(1) else {
             return &[];
@@ -260,17 +214,12 @@ impl EncodeClasses {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EncoderFacts {
-    /// The encoder's encode class; `0` when it states no end. Its host numbers classes from 1
-    /// over the encoders it lends, in the order their first encoder stands.
     pub class: u32,
-    /// The handoff form its registration states, with its role or without.
     pub handoff: EncodeHandoff,
-    /// It processes the references of an item itself.
     pub references: bool,
 }
 
-/// Pushes the index among the admitted (whose places in the pool are `from`) of each masked
-/// row that was admitted. `from` and `mask` both ascend by the pool's index.
+/// `from` and `mask` both ascend by the pool's index.
 #[inline(always)]
 pub(super) fn number(from: &[u32], mask: &[u32], numbered: &mut Vec<u32>) {
     let mut mask = mask.iter().copied().peekable();
@@ -282,39 +231,19 @@ pub(super) fn number(from: &[u32], mask: &[u32], numbered: &mut Vec<u32>) {
     }
 }
 
-/// The encode classes of the encoders one decision reads: the classes with a registered encoder
-/// that takes the request's media, the classes with an open one, and the open encoders by row.
-/// One pass fills it ([`Self::read`]); after that it only answers.
-///
-/// A class number above the count of rows handed is not dropped: numbers up to the count take
-/// one bit each, higher ones a list sorted before the pass ends. No set is wider than the fleet.
 #[derive(Debug, Default)]
 pub(super) struct EncoderClasses {
-    /// The classes with an open encoder that takes the request's media: one bit a class.
     open: ClassBits,
-    /// The classes with a registered encoder that takes it.
     member: ClassBits,
-    /// The open classes whose number the bits do not hold, ascending.
     far_open: Vec<u32>,
-    /// The same of the classes with a registered encoder.
     far_member: Vec<u32>,
-    /// The open encoders that take the request's media, by row, ascending. The pass reads
-    /// an encoder's hard filters once; items are offered from here.
     opened: Vec<u32>,
-    /// The opened encoders at the places the request is held to, by index among the opened:
-    /// scratch for [`Self::hold`] alone.
     reached: Vec<u32>,
 }
 
 impl EncoderClasses {
-    /// Reads `encoders`, whose facts are `facts`. An encoder that states a class and takes the
-    /// request (`takes`) makes its class a member; where its hard filters keep it (`open`), it
-    /// is opened and its class is open. A request held to `places` of the encode pool keeps
-    /// only the opened encoders at them ([`Self::hold`]); membership is still read over every
-    /// encoder, since it says what the model takes and a place what this request may reach.
-    ///
-    /// Returns whether a registered encoder that states a class takes the request, whatever
-    /// its filters and the places say.
+    /// Membership is read over every encoder even under `places`: it says what the model takes,
+    /// and a place only what this request may reach.
     #[inline(always)]
     pub(super) fn read(
         &mut self,
@@ -353,9 +282,7 @@ impl EncoderClasses {
         any_member
     }
 
-    /// [`Self::read`] again for a fleet the overload veto left no encoder open in: `open` is
-    /// asked with that veto lifted. Returns whether an encoder is open now. Cold: a request
-    /// with an encoder open under the veto never comes here.
+    /// `open` is asked with the overload veto lifted; returns whether an encoder is open now.
     #[cold]
     #[inline(never)]
     pub(super) fn read_lifted(
@@ -370,10 +297,6 @@ impl EncoderClasses {
         self.any_open()
     }
 
-    /// Holds the opened encoders to `places`, the encode-pool places the host holds the
-    /// request to: an encoder outside them takes no key and opens no class. Then re-reads the
-    /// open classes from the kept encoders (facts `facts`) into a set `width` wide. Out of
-    /// line: a request held to no place runs none of it.
     #[cold]
     #[inline(never)]
     fn hold(&mut self, facts: &[EncoderFacts], width: usize, places: &[u32]) {
@@ -402,13 +325,11 @@ impl EncoderClasses {
         !self.opened.is_empty()
     }
 
-    /// Whether a registered encoder that takes the request is of `class`.
     #[inline(always)]
     pub(super) fn serves(&self, class: u32) -> bool {
         holds(&self.member, &self.far_member, class)
     }
 
-    /// The open classes, bound once for a pass that asks once a row, so no row reloads the set.
     #[inline(always)]
     pub(super) fn open(&self) -> OpenClasses<'_> {
         OpenClasses {
@@ -429,8 +350,6 @@ impl EncoderClasses {
     }
 }
 
-/// The open classes of one decision, bound for a pass ([`EncoderClasses::open`]): the set's
-/// words and its far list.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OpenClasses<'a> {
     words: &'a [u64],
@@ -438,37 +357,21 @@ pub(super) struct OpenClasses<'a> {
 }
 
 impl OpenClasses<'_> {
-    /// Whether an open encoder is of `class`.
     #[inline(always)]
     pub(super) fn holds(self, class: u32) -> bool {
         holds_in(self.words, self.far, class)
     }
 }
 
-/// The decode classes of the decodes one decision reads: the classes with a registered decode,
-/// and those whose decode takes images. Filled from the decodes' rows under the pair table
-/// ([`Self::fill`]), read by class number ([`Self::holds`], [`Self::holds_vision`]).
-///
-/// Under a table the sets are the table's width, and a number above it is no class of the
-/// table. Under none a class pairs by its number, whatever it is: one bit a number up to the
-/// count of decodes, a list for those above.
 #[derive(Debug, Default)]
 pub(super) struct DecodeClasses {
-    /// The classes with a registered decode: one bit a class.
     registered: ClassBits,
-    /// The classes with a registered decode that takes images.
     vision: ClassBits,
-    /// Under no table, the decode classes whose number the bits do not hold, ascending.
     far: Vec<u32>,
-    /// The same of the decodes that take images.
     far_vision: Vec<u32>,
 }
 
 impl DecodeClasses {
-    /// Fills the index from `decodes`, the decodes a decision reads of a fleet of `fleet`
-    /// decodes, under `table`, and returns it. A decode of no class enters none. A number the
-    /// bits do not hold is kept in the lists under no table, and is no class under one. Both
-    /// lists are sorted before the index is read.
     #[inline(always)]
     pub(super) fn fill(
         &mut self,
@@ -499,34 +402,27 @@ impl DecodeClasses {
         self
     }
 
-    /// Whether a registered decode is of `class`.
     #[inline(always)]
     pub(super) fn holds(&self, class: u32) -> bool {
         holds(&self.registered, &self.far, class)
     }
 
-    /// Whether a registered decode that takes images is of `class`.
     #[inline(always)]
     pub(super) fn holds_vision(&self, class: u32) -> bool {
         holds(&self.vision, &self.far_vision, class)
     }
 }
 
-/// Whether a set holds `class`: by its bit, or by `far`, the ascending list of the numbers the
-/// bits do not hold. The bit's read is inlined into each pass; the list's stays a call.
 #[inline(always)]
 fn holds(classes: &ClassBits, far: &[u32], class: u32) -> bool {
     holds_in(classes.words(), far, class)
 }
 
-/// [`holds`] over a set's words, for a pass that bound them once.
 #[inline(always)]
 fn holds_in(words: &[u64], far: &[u32], class: u32) -> bool {
     ClassBits::has_in(words, class) || (!far.is_empty() && far_holds(far, class))
 }
 
-/// Whether `far` holds `class`. A numbering dense over the rows handed leaves the list empty,
-/// so this stays out of the pass.
 #[cold]
 #[inline(never)]
 fn far_holds(far: &[u32], class: u32) -> bool {

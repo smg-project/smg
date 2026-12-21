@@ -1,7 +1,5 @@
-//! Ruled single requests under row-ordering scorers and turn-taking pickers try the
-//! indexed sticky-pin path (`follow_pin`) before scanning the worker list (`hold_ahead`).
-//! A healthy sticky hit checks `admits` once; every fallback path reaches `hold_ahead`
-//! and the full scan with identical results.
+//! Ruled single requests under row-ordering scorers and turn-taking pickers try the indexed
+//! sticky-pin path (`follow_pin`) before scanning the worker list (`hold_ahead`).
 
 use super::{
     prompt_entry::{stating, Entry},
@@ -18,10 +16,9 @@ fn sticky_spec(profile_json: &str, rule_placed: bool, inflight_cap: u16) -> Poli
     let placed = if rule_placed { "told" } else { "untold" };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{{"headers":["{STICKY_HEADER}"]}},
+        "view":{{"headers":["{STICKY_HEADER}"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
         "profiles":{{"p":{profile_json}}},
         "sessions":{{"sticky":{{
-            "sticky_header":"{STICKY_HEADER}",
             "assignment":"delegate",
             "rule_placed":"{placed}",
             "inflight_cap":{inflight_cap}
@@ -236,11 +233,11 @@ fn sticky_hit_checks_admits_once_for_custom_row_ordering_scorer() {
 fn sticky_hit_checks_admits_once_under_by_request_binding() {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{{"headers":["{STICKY_HEADER}"]}},
+        "view":{{"headers":["{STICKY_HEADER}"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
         "profiles":{{
           "p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}},
           "r":{{"filter":["healthy"],"pick":"random"}}}},
-        "sessions":{{"sticky":{{"sticky_header":"{STICKY_HEADER}","assignment":"delegate","inflight_cap":65535}}}},
+        "sessions":{{"sticky":{{"assignment":"delegate","inflight_cap":65535}}}},
         "bindings":[
           {{"match":{{"model":"{MODEL}","prompt_tokens":{{"min":8}}}},"profile":"p","sessions":"sticky"}},
           {{"match":{{"model":"*"}},"profile":"r","sessions":"sticky"}}
@@ -275,7 +272,6 @@ fn sticky_hit_checks_admits_once_under_by_request_binding() {
 
 #[test]
 fn fallback_paths_reach_full_scan_with_identical_results() {
-    // 1. Miss (unpinned key) under round-robin rotates only the admitted subset.
     {
         let doc = sticky_spec(
             r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#,
@@ -285,7 +281,7 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         let engine = hosted(engine_of(&doc));
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
-        // Seed one unrelated pin so SessionTable is non-empty.
+        // One unrelated pin: with no session pinned, the pin path is skipped.
         let _ = pin_session(engine, &members, "other-sess");
 
         let refused = worker_id(list[0].as_ref());
@@ -302,11 +298,9 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         };
         let placed = engine.place(&req).expect("miss placement").id();
         assert_ne!(placed, refused);
-        // hold_ahead scanned all 4 workers once, then walk checked the chosen worker.
         assert_eq!(asked.borrow().len(), 5, "miss must reach hold_ahead scan");
     }
 
-    // 2. Ineligible pin (pinned worker becomes NotReady) falls back to full scan.
     {
         let doc = sticky_spec(
             r#"{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}"#,
@@ -345,7 +339,6 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         );
     }
 
-    // 3. Capped pin (inflight_cap == 1) falls back to full scan and respects admits.
     {
         let doc = sticky_spec(
             r#"{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}"#,
@@ -385,7 +378,6 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         );
     }
 
-    // 4. Shadow binding falls back to full scan and still records shadow counts.
     {
         let mut doc = sticky_spec(
             r#"{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}"#,
@@ -423,7 +415,6 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         assert!(shadows >= 2, "shadow must run on both requests");
     }
 
-    // 5. Scoped profile falls back to full scan and opens scope.
     {
         let opened = Arc::new(AtomicU32::new(0));
         let opened_ref = Arc::clone(&opened);
@@ -470,7 +461,6 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         );
     }
 
-    // 6. Refusal: admits rejects the pinned worker -> releases pin lease, scans, picks admitted.
     {
         let heard = Heard::default();
         let spy_heard = Arc::clone(&heard);
@@ -488,7 +478,6 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid spec");
         let engine = hosted(InProcess::new(spec));
         let list = pool(4);
-        // Make worker 2 least loaded among non-pinned workers.
         list[1].increment_load();
         list[1].increment_load();
         list[3].increment_load();
@@ -525,7 +514,6 @@ fn fallback_paths_reach_full_scan_with_identical_results() {
         assert_eq!(events[3].1, placed.id());
     }
 
-    // 7. Refusal of ALL workers sheds under admits (`taken_by_none`).
     {
         let doc = sticky_spec(
             r#"{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}"#,
@@ -560,9 +548,13 @@ fn sticky_refusal_matches_narrowed_list_under_cache_aware_spill_gate() {
     let mut doc = PolicySpec::preset("cache_aware").expect("preset");
     doc.generation = 1;
     doc.view.headers.push(STICKY_HEADER.into());
-    let rule: SessionsSpec = serde_json::from_str(&format!(
-        r#"{{"sticky_header":"{STICKY_HEADER}","assignment":"delegate","rule_placed":"told","inflight_cap":65535}}"#
-    ))
+    doc.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some(STICKY_HEADER.into()),
+        ..KeySourceSpec::default()
+    }]));
+    let rule: SessionsSpec = serde_json::from_str(
+        r#"{"assignment":"delegate","rule_placed":"told","inflight_cap":65535}"#,
+    )
     .expect("valid session spec");
     doc.sessions.insert("sticky".into(), rule);
     doc.bindings[0].sessions = Some(serde_json::from_str(r#""sticky""#).expect("session ref"));
@@ -580,7 +572,6 @@ fn sticky_refusal_matches_narrowed_list_under_cache_aware_spill_gate() {
     let pinned = first.id();
     first.sent(Side::Single);
 
-    // Healthy sticky hit with prompt entry checks admits once (inside sends_to) and keeps holder.
     let checks = Cell::new(0usize);
     let allow = |_: &dyn Worker| {
         checks.set(checks.get() + 1);
@@ -592,7 +583,6 @@ fn sticky_refusal_matches_narrowed_list_under_cache_aware_spill_gate() {
     assert_eq!(checks.get(), 1);
     assert_eq!(holders(&tree, &tokens), [pinned]);
 
-    // Refused sticky pin does not store prompt on refused worker and picks an admitted worker.
     let refused = |w: &dyn Worker| worker_id(w) != pinned;
     let tokens2: Vec<u32> = (10_000..11_600).collect();
     let entry2 = Entry::of(&tokens2);
@@ -636,7 +626,6 @@ fn round_robin_sticky_hit_keeps_turn_and_refusal_rotates_admitted_set() {
         "sticky hit must not advance whole-list rotation"
     );
 
-    // Refusing the pinned worker rotates the admitted subset without advancing whole-list turn.
     let refuse_pin = |w: &dyn Worker| worker_id(w) != pinned;
     let ref_req = PlaceRequest {
         headers: &headers,
@@ -656,10 +645,9 @@ fn round_robin_sticky_hit_keeps_turn_and_refusal_rotates_admitted_set() {
 fn refusal_of_primary_pin_reaches_failover_pin_under_original_recovery() {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{{"headers":["{STICKY_HEADER}"]}},
+        "view":{{"headers":["{STICKY_HEADER}"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
         "profiles":{{"p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}}}},
         "sessions":{{"sticky":{{
-            "sticky_header":"{STICKY_HEADER}",
             "assignment":"delegate",
             "recovery":"original",
             "inflight_cap":65535
@@ -676,14 +664,11 @@ fn refusal_of_primary_pin_reaches_failover_pin_under_original_recovery() {
         .position(|w| worker_id(w.as_ref()) == primary)
         .expect("primary idx");
 
-    // Take primary down briefly to establish a failover pin, then restore primary.
     list[primary_idx].set_status(WorkerStatus::NotReady);
     let failover = pin_session(engine, &members, "sess-failover");
     assert_ne!(failover, primary);
     list[primary_idx].set_status(WorkerStatus::Ready);
 
-    // Load failover heavily so scoring alone would pick a third worker; refusal of primary
-    // must still reach the failover pin through the full pass.
     let failover_idx = list
         .iter()
         .position(|w| worker_id(w.as_ref()) == failover)
@@ -721,7 +706,6 @@ fn demands_and_taken_by_none_preserved_with_sticky_sessions() {
     });
     let pinned = pin_session(engine, &members, "sess-demand");
 
-    // All workers meet demand 1 -> sticky hit checks admits once.
     let checks = Cell::new(0usize);
     let all_ok = |_: &dyn Worker| {
         checks.set(checks.get() + 1);
@@ -740,7 +724,6 @@ fn demands_and_taken_by_none_preserved_with_sticky_sessions() {
     assert_eq!(engine.place(&req_met).expect("placed").id(), pinned);
     assert_eq!(checks.get(), 1);
 
-    // No worker meets demand 2 + admits rejects all -> taken_by_none sheds under `wires`.
     let nobody = |_: &dyn Worker| false;
     let req_unmet = PlaceRequest {
         headers: &headers,
@@ -764,9 +747,9 @@ fn demands_and_taken_by_none_preserved_with_sticky_sessions() {
 fn rate_limits_are_charged_once_and_never_bypassed_with_sticky_sessions() {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{{"headers":["{STICKY_HEADER}"]}},
+        "view":{{"headers":["{STICKY_HEADER}"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
         "profiles":{{"p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}}}},
-        "sessions":{{"sticky":{{"sticky_header":"{STICKY_HEADER}","assignment":"delegate","inflight_cap":65535}}}},
+        "sessions":{{"sticky":{{"assignment":"delegate","inflight_cap":65535}}}},
         "admissions":{{"lim":{{"rate_limits":[{{"by":"admission","requests_per_minute":2,"mode":"enforce"}}]}}}},
         "bindings":[{{"match":{{"model":"*"}},"profile":"p","sessions":"sticky","admission":"lim"}}]}}"#
     );
@@ -776,7 +759,6 @@ fn rate_limits_are_charged_once_and_never_bypassed_with_sticky_sessions() {
     let members = PublishedList::new(Arc::clone(&list));
     let headers = [(STICKY_HEADER, "sess-rl")];
 
-    // All-refusing admits must shed under `admits` without spending the rate limit.
     let nobody = |_: &dyn Worker| false;
     let req_none = PlaceRequest {
         headers: &headers,
@@ -791,7 +773,6 @@ fn rate_limits_are_charged_once_and_never_bypassed_with_sticky_sessions() {
         })
     ));
 
-    // Request 1 (miss): spends 1 of 2 and pins the session.
     let allow = |_: &dyn Worker| true;
     let req = PlaceRequest {
         headers: &headers,
@@ -802,11 +783,9 @@ fn rate_limits_are_charged_once_and_never_bypassed_with_sticky_sessions() {
     let pinned = first.id();
     first.sent(Side::Single);
 
-    // Request 2 (sticky hit): spends 2 of 2 and follows the pin.
     let second = engine.place(&req).expect("second allowed");
     assert_eq!(second.id(), pinned);
 
-    // Request 3 (sticky hit, limit exhausted): must shed under rate limit, not bypass it.
     let third = engine.place(&req);
     assert!(
         matches!(
@@ -822,7 +801,6 @@ fn rate_limits_are_charged_once_and_never_bypassed_with_sticky_sessions() {
 
 #[test]
 fn admits_panic_propagates_and_releases_lease_on_sticky_hit() {
-    // 1. Panic in `walk` (profile without prompt holders).
     {
         let heard = Heard::default();
         let spy_heard = Arc::clone(&heard);
@@ -869,14 +847,17 @@ fn admits_panic_propagates_and_releases_lease_on_sticky_hit() {
         );
     }
 
-    // 2. Panic inside `sends_to` (`overlap::decide_behind` on cache_aware with prompt entry).
     {
         let mut doc = PolicySpec::preset("cache_aware").expect("preset");
         doc.generation = 1;
         doc.view.headers.push(MANUAL_SESSION_HEADER.into());
-        let rule: SessionsSpec = serde_json::from_str(&format!(
-            r#"{{"sticky_header":"{MANUAL_SESSION_HEADER}","assignment":"delegate","rule_placed":"told","inflight_cap":65535}}"#
-        ))
+        doc.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some(MANUAL_SESSION_HEADER.into()),
+            ..KeySourceSpec::default()
+        }]));
+        let rule: SessionsSpec = serde_json::from_str(
+            r#"{"assignment":"delegate","rule_placed":"told","inflight_cap":65535}"#,
+        )
         .expect("valid session spec");
         doc.sessions.insert("sticky".into(), rule);
         doc.bindings[0].sessions = Some(serde_json::from_str(r#""sticky""#).expect("session ref"));
@@ -919,9 +900,6 @@ fn refused_pin_preserves_three_held_asks_budget() {
     let members = PublishedList::new(Arc::clone(&list));
     let pinned = pin_session(engine, &members, "sess-budget");
 
-    // Reject the pin always; accept every other worker during `hold_ahead`, then refuse
-    // the first 8 workers (2 full held asks of 4 targets) during `walk` so placement needs
-    // the 3rd held ask.
     let held_seen = RefCell::new(std::collections::HashSet::new());
     let walk_refusals = Cell::new(0usize);
     let rule = |w: &dyn Worker| {
@@ -972,19 +950,19 @@ fn keyless_and_non_session_ruled_requests_skip_extra_making() {
         }
     }
 
-    // 1. Keyless ruled request while another session is pinned builds the request once.
     {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{{"headers":["{STICKY_HEADER}","x-other"]}},
+            "view":{{"headers":["{STICKY_HEADER}","x-other"],"routing_key":{{"sources":[{{"header":"{STICKY_HEADER}"}}]}}}},
             "profiles":{{"p":{{"filter":["healthy","not-tried"],"score":["least-load"],"pick":"best"}}}},
-            "sessions":{{"sticky":{{"sticky_header":"{STICKY_HEADER}","assignment":"delegate","inflight_cap":65535}}}},
+            "sessions":{{"sticky":{{"assignment":"delegate","inflight_cap":65535}}}},
             "bindings":[{{"match":{{"model":"*"}},"profile":"p","sessions":"sticky"}}]}}"#
         );
         let doc: PolicySpec = serde_json::from_str(&text).expect("valid spec");
         let engine = hosted(engine_of(&doc));
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
+        // One unrelated pin: with no session pinned, the pin path is skipped.
         let _ = pin_session(engine, &members, "other-sess");
 
         let headers = CountingHeaders {
@@ -1006,8 +984,6 @@ fn keyless_and_non_session_ruled_requests_skip_extra_making() {
         );
     }
 
-    // 2. Ruled request whose binding has no sessions rule skips extra making even with a live pin
-    //    and a request routing key from view.routing_key.
     {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,

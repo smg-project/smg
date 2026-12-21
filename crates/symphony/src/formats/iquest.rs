@@ -1,15 +1,11 @@
-//! IQuest: reasoning between `<think>` and `</think>`, each call between `<iquest_tool_call>` and
-//! `</iquest_tool_call>` as its name and keyed arguments (`<arg_key>`, `<arg_value>`), typed by
-//! the request's tools, with no newline anywhere. Everything else is content. The prompt opens
-//! the thought, and a turn opens with `<|iquest_assistant|>`, so the prompt's replay starts there.
-//! Recorded as `iquest-q1` (IQuestLab/IQuest-Q1).
+//! IQuest: the prompt opens the thought, and a turn opens with `<|iquest_assistant|>`, so the
+//! prompt's replay starts there.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::keyed,
 };
 
-/// The IQuest table.
 pub fn iquest() -> Format {
     Format::new("iquest")
         .terminal("think_open", "<think>")
@@ -57,9 +53,6 @@ mod tests {
 
     #[test]
     fn the_prompt_is_replayed_from_iquests_own_turn_opener() {
-        // A call marker quoted in the user's turn, then the generation prompt opening the thought:
-        // the replay starts at IQuest's own turn opener, so the output is the thought and then
-        // content (smg #2842, Alex's probe with the rendered prompt).
         let prompt =
             "user: Why did you print <iquest_tool_call> there?\n<|iquest_assistant|><think>\n";
         let output = "The user asks about the tag.</think>It opens a call.";

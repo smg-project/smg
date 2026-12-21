@@ -1,10 +1,3 @@
-//! Side shadows at an encode request's first decision. The classic router runs just one policy
-//! per side, so only the engine supplies shadow counts. Live placements must match the same
-//! spec without shadows, including each key's encoder.
-//!
-//! Shadows run after the pass. Each pass clears its pair state on entry and records the places
-//! when it decides the pair. Neither the live pass nor the next request may use shadow writes.
-
 use std::sync::atomic::AtomicU64;
 
 use super::*;
@@ -38,8 +31,7 @@ pub(super) fn takes(
     }
 }
 
-/// `live` and `next` put prefill first. Each named shadow copies the unfiltered live profile
-/// with its own picker. `edit` runs before validation.
+/// `live` and `next` put prefill first. `edit` runs before validation.
 pub(super) fn shadowing(
     (prefills, decodes, encoders): (usize, usize, usize),
     live: [Rule; 2],
@@ -92,7 +84,6 @@ fn side_kinds(host: &Host) -> [[u64; 4]; 2] {
     kinds
 }
 
-/// Uses the entry that issues the pair's lease and returns encoder places in key order.
 fn asked(
     host: &Host,
     said: (&[EncoderFacts], &[u32]),
@@ -132,8 +123,6 @@ fn an_encode_requests_first_decision_counts_each_named_side() {
     assert_eq!(side_kinds(&host), [[1, 0, 0, 0], [0, 1, 0, 0]]);
 }
 
-/// Only prefill 1 matches an open encoder and only decode 1 takes images. Without the pass's
-/// extra constraints, the first row on each side would be worker 0.
 #[test]
 fn a_sides_shadow_reads_the_rows_the_pass_admitted() {
     let next = [Some(Rule::Place(0)); 2];
@@ -165,7 +154,6 @@ fn a_request_that_lays_no_pass_counts_its_sides_as_a_pairs() {
     assert_eq!(side_kinds(&host), [[1, 0, 0, 0], [0, 1, 0, 0]]);
 }
 
-/// No prefill matches the encoder class, so neither pair profile decides.
 #[test]
 fn a_pass_that_ends_ahead_of_its_pair_asks_no_sides_shadow() {
     let next = [Some(Rule::Place(0)); 2];
@@ -183,8 +171,6 @@ fn a_pass_that_ends_ahead_of_its_pair_asks_no_sides_shadow() {
     assert_eq!(side_kinds(&host), [[0; 4]; 2]);
 }
 
-/// The pair profiles decided, but the pass returned the key's shed. As for a shed pair,
-/// each named side counts a skip without running its shadow stages.
 #[test]
 fn a_keys_refusal_behind_the_pairs_pick_counts_each_side_as_skipped() {
     let nobody = |document: &mut PolicySpec, catalog: &mut StageRegistry| {
@@ -218,7 +204,6 @@ fn a_keys_refusal_behind_the_pairs_pick_counts_each_side_as_skipped() {
     assert_eq!(side_kinds(&plain), [[0; 4]; 2]);
 }
 
-/// Reusing the other request's places would change the first row seen by each shadow.
 #[test]
 fn a_sides_shadow_reads_its_own_requests_places_behind_another_request() {
     let keys = [Identity::plain("item")];
@@ -305,7 +290,6 @@ fn a_shadowed_encode_request_is_placed_as_with_no_shadow() {
     assert_eq!(side_kinds(&plain), [[0; 4]; 2]);
 }
 
-/// A panic counts as an engine fault, leaves that side uncounted and lets the other side run.
 #[test]
 fn a_sides_shadow_that_panics_costs_an_encode_request_nothing() {
     let next = [Some(Rule::Panics), Some(Rule::Place(1))];
@@ -325,7 +309,6 @@ fn a_sides_shadow_that_panics_costs_an_encode_request_nothing() {
     assert_eq!(side_kinds(&host), [[0; 4], [0, 1, 0, 0]]);
 }
 
-/// The caller supplies space for both results and counts them after filing the pick's leases.
 #[test]
 fn the_entry_with_no_lease_asks_its_sides_shadows_where_it_is_lent_room() {
     let next = [Some(Rule::Place(0)), Some(Rule::Place(1))];
@@ -351,7 +334,6 @@ fn the_entry_with_no_lease_asks_its_sides_shadows_where_it_is_lent_room() {
     assert_eq!(side_kinds(&host), [[1, 0, 0, 0], [0, 1, 0, 0]]);
 }
 
-/// Without space for side results, the entry that issues no lease asks neither shadow.
 #[test]
 fn the_lists_own_decision_and_the_entry_with_no_lease_ask_no_sides_shadow() {
     let next = [Some(Rule::Place(0)); 2];
@@ -383,7 +365,6 @@ fn showing() -> (StageRegistry, Arc<Mutex<u32>>) {
     (catalog, opened)
 }
 
-/// A shadow that shows rows to a plugin needs its own scope per request or it counts as skipped.
 #[test]
 fn a_sides_shadow_that_shows_its_rows_is_asked_at_an_encode_requests_first_decision() {
     let (catalog, opened) = showing();
@@ -410,8 +391,7 @@ fn a_sides_shadow_that_shows_its_rows_is_asked_at_an_encode_requests_first_decis
     }
 }
 
-/// Standing vetoes live outside the rows. A veto prevents a shadow that shows rows from opening
-/// a scope on that side. Shadows that expose no rows can still run.
+/// Pins a known limit: lifting it flips this case.
 #[test]
 fn beside_a_veto_a_sides_shadow_that_shows_its_rows_is_skipped() {
     let (catalog, opened) = showing();
@@ -467,8 +447,7 @@ fn paired(host: &Host, asks: &impl LendsLists) -> DecideOutcome {
     decided.expect("a whole decision").0
 }
 
-/// With an empty pair list, a subset hint or a hard demand that empties a side causes a shed
-/// before the encode pass. The pair entry counts skips for the same sheds.
+/// Pins a known limit: lifting it flips this case.
 #[test]
 fn over_a_list_with_no_worker_a_demanding_or_hinted_encode_request_counts_no_side() {
     let next = [Some(Rule::Place(0)); 2];
@@ -479,11 +458,9 @@ fn over_a_list_with_no_worker_a_demanding_or_hinted_encode_request_counts_no_sid
         _ => None,
     };
     let none = EncodeItems::default();
-    // Without either constraint, the encode pass itself sheds and counts both skips.
     let (plain, _) = asked_by(&host, &host.asks(said), none);
     assert!(word(&plain).is_some(), "a shed over no candidate");
     assert_eq!(side_kinds(&host), [[0, 0, 0, 1]; 2], "as a pair's");
-    // No prefill takes images, so a demand of vision leaves that side nobody.
     let vision = Demands {
         vision: true,
         ..Demands::default()

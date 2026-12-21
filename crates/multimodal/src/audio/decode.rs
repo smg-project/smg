@@ -1,7 +1,5 @@
-//! Audio decode helpers shared by model-specific audio preprocessors.
-//!
-//! The default path mirrors SMG video decode: use an in-process decoder first,
-//! then fall back to an external FFmpeg binary for difficult containers/codecs.
+//! Audio decode helpers: an in-process decoder first, then an external FFmpeg binary for difficult
+//! containers or codecs.
 
 use std::{
     io::{Cursor, Write},
@@ -41,15 +39,8 @@ const DEFAULT_AUDIO_MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 static AUDIO_PROCESS_TIMEOUT: OnceLock<Duration> = OnceLock::new();
 static AUDIO_MAX_DECODED_BYTES: OnceLock<usize> = OnceLock::new();
 
-/// The highest sample rate a header is believed: the rate at which one second of mono `f32` fills
-/// the decoded-size cap (`DEFAULT_AUDIO_MAX_DECODED_BYTES` over the sample size, 67 108 864 Hz), so
-/// a longer clip at a higher rate is over the cap anyway. Nothing real is stored within two decades
-/// of it: PCM tops out at 768 kHz, the external decoder renders DSD at 352.8 kHz (DSD64) to 5.6 MHz
-/// (DSD1024), and one flipped bit in a WAV's rate field (8 kHz read as 2 147 491 648 Hz) is 32
-/// times past it. A header above it is a corrupt field, refused before a decoder is built; the cost
-/// of a rate below it is bounded by the cap on the decode and by
-/// `transforms::MAX_RESAMPLE_KERNEL_LEN` on the resample. Both decoders read it here: the
-/// in-process one from the codec parameters and decoded buffers, the external one from its probe.
+/// One second of mono `f32` at this rate fills the default decoded-size cap; a header rate above
+/// it is a corrupt field, refused before a decoder is built.
 const MAX_AUDIO_SAMPLE_RATE_HZ: usize = DEFAULT_AUDIO_MAX_DECODED_BYTES / size_of::<f32>();
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,13 +49,8 @@ pub struct DecodedAudio {
     pub sample_rate: usize,
 }
 
-/// The clip as mono `f32` samples, by the in-process decoder first and the
-/// external one when it fails. The clip's buffer is handed over, never
-/// copied: the in-process decoder's cursor reads it as it is, and the
-/// external decoder's scratch file is written from it. What a decoder says about the clip is the
-/// media's fault ([`MediaConnectorError::AudioDecode`]); this process's own
-/// scratch file, pipe or task, and a decoder it cannot start, are its own
-/// (see [`MediaConnectorError::fault`]).
+/// Decodes the clip to mono `f32` samples in process, falling back to ffmpeg on failure, unless
+/// `SMG_AUDIO_DECODE_BACKEND` names one decoder.
 pub async fn decode_audio_mono_f32(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
     decode_audio_mono_f32_for_backend(bytes, audio_decode_backend_override()).await
 }
@@ -124,9 +110,6 @@ where
         .map_err(audio_decode)
 }
 
-/// What a decoder said about the clip: the media's fault; a clip over the decoded-size cap is the
-/// size refusal, told apart from a decode failure by its code. Storage the allocator refuses to
-/// the decoded samples is this process's own, as its scratch file is.
 fn audio_decode(error: TransformError) -> MediaConnectorError {
     match error {
         TransformError::DecodedTooLarge {
@@ -191,7 +174,6 @@ fn decode_audio_mono_f32_symphonia_only(
         hint.with_extension(ext);
     }
 
-    // The clip's own buffer is the media source; nothing is copied before the first packet.
     let clip_bytes = bytes.len();
     let cursor = Cursor::new(bytes);
     let media_source = MediaSourceStream::new(Box::new(cursor), Default::default());
@@ -218,15 +200,12 @@ fn decode_audio_mono_f32_symphonia_only(
             )
         })?;
     ensure_vorbis_tables_within(audio_params, max_decoded_bytes)?;
-    // The header's rate is held to the bound before a decoder is built; a
-    // container that states none is judged by its first decoded buffer.
     let mut sample_rate = audio_params.sample_rate.map(|rate| rate as usize);
     if let Some(rate) = sample_rate {
         ensure_sample_rate_within_bounds(rate)?;
     }
-    // A decoder sizes its buffer by the largest packet the track states and
-    // builds it before the first packet is read: that buffer is held to the
-    // decoded-size cap before the decoder is built.
+    // A decoder builds its buffer from the largest stated packet before reading the first packet,
+    // so that buffer is held to the decoded-size cap before the decoder is built.
     if let Some(frames) = audio_params.max_frames_per_packet {
         let channels = audio_params
             .channels
@@ -308,7 +287,6 @@ fn decode_audio_mono_f32_symphonia_only(
             )
         })?;
         if channels == 1 {
-            // One channel is the mono clip itself: copied straight into place.
             let start = mono.len();
             mono.resize(start + additional_samples, 0.0);
             audio_buf.copy_to_slice_interleaved(&mut mono[start..]);
@@ -366,10 +344,8 @@ enum DirectWavLayout {
     Float32Stereo,
 }
 
-/// Direct decode for plain `RIFF`/`WAVE` PCM16 (`fmt `=16) and IEEE float32 (`fmt `=16 or 18 with
-/// `cbSize`=0) mono/stereo clips with optional `fact`(4) matching frame count and one exact `data`
-/// chunk ending at `riff_size + 8 == bytes.len()`. Any other format, channel count, chunk, rate 0,
-/// mismatch, partial frame, or trailing data returns `None` for Symphonia.
+/// Returns `None` for any WAV outside the closed list (PCM16 or float32, mono/stereo, optional
+/// `fact`, one exact `data` chunk ending at `riff_size + 8`), so Symphonia decodes it.
 fn try_decode_wav_pcm_mono_f32(
     bytes: &[u8],
     max_decoded_bytes: usize,
@@ -533,17 +509,12 @@ fn try_decode_wav_pcm_mono_f32(
 )]
 fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
     const SCALE: f32 = 1.0 / 32768.0;
-    let (chunks, rem) = data.as_chunks::<16>();
-    for chunk in chunks {
-        let mut buf = [0.0_f32; 8];
-        for (slot, pair) in buf.iter_mut().zip(chunk.as_chunks::<2>().0) {
-            *slot = f32::from(i16::from_le_bytes(*pair)) * SCALE;
-        }
-        out.extend_from_slice(&buf);
-    }
-    for pair in rem.as_chunks::<2>().0 {
-        out.push(f32::from(i16::from_le_bytes(*pair)) * SCALE);
-    }
+    out.extend(
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| f32::from(i16::from_le_bytes(*pair)) * SCALE),
+    );
 }
 
 #[cfg_attr(
@@ -553,21 +524,11 @@ fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
 fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
     // Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
     const STEREO_SCALE: f32 = 1.0 / 65536.0;
-    let (chunks, rem) = data.as_chunks::<32>();
-    for chunk in chunks {
-        let mut buf = [0.0_f32; 8];
-        for (slot, quad) in buf.iter_mut().zip(chunk.as_chunks::<4>().0) {
-            let l = i16::from_le_bytes([quad[0], quad[1]]);
-            let r = i16::from_le_bytes([quad[2], quad[3]]);
-            *slot = (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE;
-        }
-        out.extend_from_slice(&buf);
-    }
-    for quad in rem.as_chunks::<4>().0 {
+    out.extend(data.as_chunks::<4>().0.iter().map(|quad| {
         let l = i16::from_le_bytes([quad[0], quad[1]]);
         let r = i16::from_le_bytes([quad[2], quad[3]]);
-        out.push((i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE);
-    }
+        (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE
+    }));
 }
 
 fn decode_f32_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
@@ -591,10 +552,6 @@ fn decode_f32_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
     }
 }
 
-/// Appends the mean of each frame of `interleaved` to `mono`, in one pass. Two
-/// channels take their halved sum, the value the sum over the count gives
-/// (one half is exact, so both forms round the same quotient); a frame of
-/// more channels divides its sum by the count.
 #[inline(never)]
 fn mix_to_mono(mono: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
     if channels == 2 {
@@ -658,10 +615,6 @@ async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaCon
     finish_decoded_audio(samples, sample_rate).map_err(audio_decode)
 }
 
-/// The mono samples reserved before the first packet: the frame count the track
-/// states, held to what `clip_bytes` carry at the coded width and to
-/// `max_decoded_bytes`. A track that states no coded width or no channel count
-/// (a compressed codec) reserves none and grows as it decodes.
 fn stated_samples_bound(
     stated_frames: Option<u64>,
     params: &AudioCodecParameters,
@@ -719,8 +672,6 @@ pub(super) fn ensure_decoded_byte_limit(
     ensure_audio_byte_limit("decoded", decoded_bytes, max_decoded_bytes)
 }
 
-/// Refuses `bytes` of audio over `max_bytes`, naming the `stage` it
-/// measured (`"decoded"` or `"resampled"`).
 pub(super) fn ensure_audio_byte_limit(
     stage: &'static str,
     bytes: usize,
@@ -737,11 +688,8 @@ pub(super) fn ensure_audio_byte_limit(
     Ok(())
 }
 
-/// Holds to `max_decoded_bytes` the tables a Vorbis decoder builds from the
-/// codebooks of its setup header when it is made, before the first packet is
-/// read, and refuses a codebook of codewords of a length the decoder does not
-/// take.
-/// A header that does not reach its codebooks is left to the decoder.
+/// Holds the Vorbis tables the decoder builds from the setup header, before the first packet, to
+/// `max_decoded_bytes`; a header that does not reach its codebooks is left to the decoder.
 fn ensure_vorbis_tables_within(
     params: &AudioCodecParameters,
     max_decoded_bytes: usize,
@@ -758,11 +706,8 @@ fn ensure_vorbis_tables_within(
     }
 }
 
-/// The bytes of the tables the Vorbis setup header in `extra_data` makes the decoder build,
-/// codebook by codebook, or the length of the first codeword the decoder does not take (see
-/// [`codebook_table_bytes`]). The decoder keeps every table it builds until a codebook does not
-/// read, so the sum stops at the first codebook whose fields do not read. `extra_data` is the
-/// identification header followed by the setup header, or the three headers in Xiph lacing.
+/// The decoder keeps every table it builds until a codebook does not read, so the sum stops at the
+/// first codebook whose fields do not read.
 fn vorbis_table_bytes(extra_data: &[u8]) -> Option<Result<usize, u8>> {
     let setup = if extra_data.first() == Some(&2) {
         let (ident, rest) = xiph_lace(extra_data.get(1..)?)?;
@@ -783,11 +728,8 @@ fn vorbis_table_bytes(extra_data: &[u8]) -> Option<Result<usize, u8>> {
     Some(Ok(bytes))
 }
 
-/// The bytes the decoder builds for the codebook at the front of `bits`: the codeword table of its
-/// used entries and its lookup table, where it carries one; `Err` with the length where a run of
-/// entries stands at a length the decoder does not take (a byte, as it stores a length, outside 1
-/// to 32); or `None` where a field the walk reads (the sync, the bounds, the lengths, the lookup
-/// type) does not read. The walk does not check that the lengths form a code the decoder takes.
+/// `Err` with the length where a run of entries stands at a length the decoder does not take
+/// (outside 1 to 32); `None` where a field the walk reads does not read.
 fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<Result<usize, u8>> {
     if bits.read(24)? != 0x56_4342 {
         return None;
@@ -799,10 +741,8 @@ fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<Result<usize, u8>> {
     if dimensions == 0 || dimensions > 32 || entries > 128 * 1024 {
         return None;
     }
-    // The codewords of each length, as the decoder stores a length (a byte).
     let mut lengths = [0_u32; 256];
     if bits.read(1)? == 1 {
-        // Lengths in order: a length, then runs of entries, one a length.
         let mut length = bits.read(5)? + 1;
         let mut entry = 0;
         while entry < entries {
@@ -833,7 +773,6 @@ fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<Result<usize, u8>> {
         2 => entries * dimensions,
         _ => return None,
     };
-    // The least value and the step, the bits a value and the sequence flag.
     bits.read(32)?;
     bits.read(32)?;
     let value_bits = bits.read(4)? + 1;
@@ -844,17 +783,8 @@ fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<Result<usize, u8>> {
     )))
 }
 
-/// The bytes of the codeword table the decoder builds for a codebook with
-/// `lengths[n]` used entries of `n` bits: blocks of `b` bits (the longest
-/// codeword, held to 4 to 8) of 2^b entries of 8 bytes, one at the root and
-/// one for every distinct prefix of a multiple of `b` bits that a longer
-/// codeword passes through. In the complete code the decoder takes, the
-/// prefixes of `d` bits number the sum of 2^(d - n) over codewords longer
-/// than `d`; a length past 32 is no codeword the decoder takes. The decoder
-/// grows the table block after block on one vector and keeps it as grown, and
-/// a growth at most doubles what the vector holds, so a table past its root
-/// block counts twice its entries; the root block alone is one exact
-/// allocation and counts as it is.
+/// The decoder grows the table on one vector and a growth at most doubles it, so a table past its
+/// root block counts twice its entries.
 fn codeword_table_bytes(lengths: &[u32; 256]) -> usize {
     let Some(longest) = (1..=32).rev().find(|&n| lengths[n] > 0) else {
         return 0;
@@ -873,7 +803,6 @@ fn codeword_table_bytes(lengths: &[u32; 256]) -> usize {
         .saturating_mul(8)
 }
 
-/// One Xiph lacing size from the front of `bytes`, and what follows it.
 fn xiph_lace(bytes: &[u8]) -> Option<(usize, &[u8])> {
     let mut size = 0_usize;
     for (at, &byte) in bytes.iter().enumerate() {
@@ -885,8 +814,6 @@ fn xiph_lace(bytes: &[u8]) -> Option<(usize, &[u8])> {
     None
 }
 
-/// Bits read from the least significant end of each byte first, as a Vorbis
-/// header packs them.
 struct LsbBits<'a> {
     bytes: &'a [u8],
     at: u64,
@@ -929,9 +856,6 @@ fn finish_decoded_audio(
     })
 }
 
-/// The sample rate a header or a probe states, held to the bound: none (0 Hz)
-/// is a clip with no duration, above `MAX_AUDIO_SAMPLE_RATE_HZ` a corrupt
-/// field; either is refused before any sample is decoded or resampled.
 fn ensure_sample_rate_within_bounds(sample_rate: usize) -> Result<(), TransformError> {
     if sample_rate == 0 {
         return Err(TransformError::ShapeError(
@@ -965,9 +889,6 @@ async fn probe_audio_sample_rate(input_path: &Path) -> Result<usize, MediaConnec
     parse_probed_sample_rate(&String::from_utf8_lossy(&output.stdout)).map_err(audio_decode)
 }
 
-/// The sample rate the external probe printed (the stream's, one number on a
-/// line of its own), held to the same bound as a header the in-process
-/// decoder reads: the external decoder never runs for a rate that is refused.
 fn parse_probed_sample_rate(stdout: &str) -> Result<usize, TransformError> {
     let sample_rate = stdout
         .lines()
@@ -987,10 +908,6 @@ async fn write_temp_audio_file_async(
         .map_err(MediaConnectorError::Blocking)?
 }
 
-/// The scratch file the external decoder reads `bytes` from, in `dir`. Its
-/// I/O is this process's own ([`MediaConnectorError::DecodeIo`]): the bytes
-/// have arrived by now, and a directory that is full or not writable is not
-/// the media's fault.
 fn write_temp_audio_file(
     dir: &Path,
     bytes: &[u8],
@@ -1007,15 +924,8 @@ fn write_temp_audio_file(
     Ok(input_file)
 }
 
-/// Runs a decoder command to completion under the audio process timeout. A decoder this process
-/// cannot start (not installed, not executable) is this process's fault
-/// ([`MediaConnectorError::DecoderUnavailable`], reported in the operator's terms), and so is the
-/// command's own I/O (a broken pipe: [`MediaConnectorError::DecodeIo`]); only what the decoder says
-/// about the clip, and a decode that runs out of its time, is the media's. Standard output is read
-/// to `stdout_limit`, the caller's bound (a decode its decoded byte limit and a sample past it, a
-/// probe the text bound of the video probes); one byte more ends the run, refused as over the
-/// decoded limit where it passes it and as over the caller's bound otherwise. Of the diagnostics,
-/// what [`read_decoder_text`] keeps is kept.
+/// Standard output is read to `stdout_limit`; one byte more ends the run, refused as over the
+/// decoded limit where it passes it and as over the caller's bound otherwise.
 async fn run_audio_command_output(
     mut command: Command,
     program: &'static str,
@@ -1073,10 +983,6 @@ async fn run_audio_command_output(
     }
 }
 
-/// [`run_audio_command_output`] for a command whose exit status is the
-/// decoder's verdict on the clip: a failure is the media's
-/// ([`MediaConnectorError::AudioDecode`]) and reads
-/// [`external_decode_failed`]; the decoder's stderr goes to a debug line.
 async fn run_audio_command_checked(
     command: Command,
     program: &'static str,
@@ -1232,7 +1138,6 @@ mod tests {
         assert!((decoded.samples[2] + 0.5).abs() < 1e-4);
     }
 
-    /// A 32-bit float WAV (format 3) of interleaved `samples`.
     fn wav_f32(sample_rate: u32, channels: u16, samples: &[f32]) -> Vec<u8> {
         let block_align = channels * 4;
         let data_bytes = samples.len() as u32 * 4;
@@ -1324,7 +1229,6 @@ mod tests {
         let mut pcm = AudioCodecParameters::new();
         pcm.with_bits_per_coded_sample(16)
             .with_channels(Channels::Discrete(2));
-        // 4,000 bytes of 16-bit stereo carry 1,000 frames.
         assert_eq!(
             stated_samples_bound(Some(1_000_000), &pcm, 4_000, usize::MAX),
             1_000
@@ -1373,8 +1277,6 @@ mod tests {
             ),
             "{error}"
         );
-        // The size refusal keeps its code through the decoder's mapping, on the symphonia path
-        // here and on the ffmpeg path, which maps its own check the same way.
         let refused = audio_decode(error);
         assert_eq!(refused.code(), MediaErrorCode::TooLarge);
         assert_eq!(
@@ -1383,8 +1285,6 @@ mod tests {
         );
     }
 
-    /// A CAF clip of one channel of 16-bit PCM holding one sample, whose
-    /// description states `frames_per_packet` frames a packet.
     fn caf_i16_mono(frames_per_packet: u32, sample: i16) -> Vec<u8> {
         let mut caf = b"caff".to_vec();
         caf.extend_from_slice(&1_u16.to_be_bytes());
@@ -1393,23 +1293,18 @@ mod tests {
         caf.extend_from_slice(&32_i64.to_be_bytes());
         caf.extend_from_slice(&16_000.0_f64.to_be_bytes());
         caf.extend_from_slice(b"lpcm");
-        // Integer samples, big endian; two bytes a packet.
         caf.extend_from_slice(&0_u32.to_be_bytes());
         caf.extend_from_slice(&2_u32.to_be_bytes());
         caf.extend_from_slice(&frames_per_packet.to_be_bytes());
-        // One channel of 16 bits.
         caf.extend_from_slice(&1_u32.to_be_bytes());
         caf.extend_from_slice(&16_u32.to_be_bytes());
         caf.extend_from_slice(b"data");
         caf.extend_from_slice(&6_i64.to_be_bytes());
-        // No edits, then the sample.
         caf.extend_from_slice(&0_u32.to_be_bytes());
         caf.extend_from_slice(&sample.to_be_bytes());
         caf
     }
 
-    /// A packet the track states past the decoded-size cap is the size refusal before the decoder
-    /// is built; the same clip stating a packet the cap holds decodes its one sample.
     #[test]
     fn a_stated_packet_past_the_decoded_cap_is_refused_before_the_decoder_is_built() {
         let cap = 256 * size_of::<f32>();
@@ -1470,10 +1365,6 @@ mod tests {
         assert!(error.to_string().contains("Symphonia timed out"));
     }
 
-    /// A corrupt rate field (8 kHz with one bit flipped reads 2 147 491 648 Hz) or a rate just past
-    /// the bound is refused from the probed parameters before a decoder is built, as the clip's
-    /// fault; real rates (PCM to 768 kHz, DSD as the external decoder renders it) and the bound
-    /// itself decode.
     #[test]
     fn a_header_rate_above_the_bound_is_refused_before_the_clip_is_decoded() {
         assert_eq!(MAX_AUDIO_SAMPLE_RATE_HZ, 67_108_864);
@@ -1501,7 +1392,6 @@ mod tests {
         }
     }
 
-    /// A header that claims 0 Hz is refused the same way, before the clip is decoded.
     #[test]
     fn a_header_rate_of_zero_is_refused_before_the_clip_is_decoded() {
         let error = decode_audio_mono_f32_symphonia(Bytes::from(wav_i16(0, 1, &[0; 480])))
@@ -1512,8 +1402,6 @@ mod tests {
         );
     }
 
-    /// A channel count the format cannot carry (none, or more than the container has positions for)
-    /// is refused at the probe, before any sample is decoded.
     #[test]
     fn a_channel_count_the_format_cannot_carry_is_refused_at_the_probe() {
         for channels in [0_u16, 1_000] {
@@ -1528,8 +1416,6 @@ mod tests {
         }
     }
 
-    /// The external probe's rate is held to the same bound (0, above it, or no whole number is
-    /// refused), so the external decoder never runs for a header the in-process one refuses.
     #[test]
     fn a_probed_rate_is_held_to_the_same_bound() {
         assert_eq!(parse_probed_sample_rate("16000\n").unwrap(), 16_000);
@@ -1563,8 +1449,6 @@ mod tests {
         assert_eq!(audio_temp_suffix(b"\0\0\0\x18ftypM4A "), ".m4a");
     }
 
-    /// A decoder this process cannot start (missing, or there but not runnable) is this process's
-    /// fault, not the media's, whatever the clip; the operator's words stay on the error.
     #[tokio::test]
     async fn a_decoder_that_cannot_start_is_our_fault() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1605,9 +1489,6 @@ mod tests {
         );
     }
 
-    /// A stand-in for a decoder that fails, built here: it writes
-    /// `stderr_bytes` bytes of diagnostics and exits 1. No media and no
-    /// decoder take part.
     #[cfg(unix)]
     fn failing_decoder(stderr_bytes: usize) -> Command {
         let script = format!("head -c {stderr_bytes} /dev/zero >&2; exit 1");
@@ -1616,8 +1497,6 @@ mod tests {
         command
     }
 
-    /// What a failed decoder writes is kept to the bound the video commands
-    /// hold, and the client reads one sentence, none of that text.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_decoder_text_is_bounded_and_not_answered() {
@@ -1643,8 +1522,6 @@ mod tests {
         assert_eq!(error.fault(), MediaFault::Client);
     }
 
-    /// A probe answers a short text: one that writes past the video probes' text bound is refused
-    /// as over that bound, not by a decode's size error, and its read ends there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_probe_past_the_text_bound_is_refused_as_a_probe() {
@@ -1663,8 +1540,6 @@ mod tests {
         );
     }
 
-    /// In a missing or unwritable directory the scratch file's error is this process's fault,
-    /// whatever bytes the request sent; in a writable one the same bytes are written as they are.
     #[test]
     fn a_scratch_file_that_cannot_be_written_is_our_fault() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1680,8 +1555,6 @@ mod tests {
         assert_eq!(error.fault(), MediaFault::Internal);
     }
 
-    /// Bytes no decoder can read are the request's fault, whether the external decoder ran and said
-    /// so or could not start; the in-process verdict stands when the fallback judged nothing.
     #[tokio::test]
     async fn a_clip_no_decoder_can_read_is_the_requests() {
         let error = decode_audio_mono_f32(Bytes::from_static(b"not audio at all"))
@@ -1701,8 +1574,6 @@ mod tests {
         }
     }
 
-    /// Bits packed from the least significant end of each byte, as a Vorbis
-    /// header packs them.
     #[derive(Default)]
     struct LsbWriter {
         bytes: Vec<u8>,
@@ -1722,10 +1593,6 @@ mod tests {
         }
     }
 
-    /// Vorbis extra data: the identification header, then a setup header of
-    /// `codebooks` of 512 entries of 16 dimensions, each with the lookup type
-    /// given, its lengths in order (one run) and one-bit values (512 entries
-    /// of 16 dimensions take one value). The setup ends with the codebooks.
     fn vorbis_extra_data(lookups: &[u32]) -> Vec<u8> {
         vorbis_setup(lookups.len() as u32, |bits| {
             for &lookup in lookups {
@@ -1747,13 +1614,10 @@ mod tests {
         })
     }
 
-    /// The bytes the walk counts beside its lookup table for a codebook of [`vorbis_extra_data`]: a
-    /// codeword table of one block of 2^4 entries. Its 512 one-bit lengths form no code the decoder
-    /// takes, so the decoder builds no codeword table for it; the walk does not check the code.
+    /// The walk does not check the code, so it counts a root block of 2^4 entries though the
+    /// decoder builds no codeword table for these lengths.
     const PER_CODEBOOK: usize = 16 * 8;
 
-    /// Vorbis extra data: the identification header, then a setup header of
-    /// `count` codebooks that `codebooks` writes. The setup ends with them.
     fn vorbis_setup(count: u32, codebooks: impl FnOnce(&mut LsbWriter)) -> Vec<u8> {
         let mut data = b"\x01vorbis".to_vec();
         data.extend_from_slice(&0_u32.to_le_bytes());
@@ -1769,9 +1633,6 @@ mod tests {
         data
     }
 
-    /// The lookup tables a Vorbis setup header unpacks when its decoder is made are held to the
-    /// decoded-size cap first, in both forms of the extra data: two tables pass a cap that holds
-    /// one and fit a cap that holds both; a codebook with no table adds nothing.
     #[test]
     fn the_lookup_tables_of_a_vorbis_setup_are_held_to_the_decoded_cap() {
         let one_table = 512 * 16 * size_of::<f32>();
@@ -1801,11 +1662,6 @@ mod tests {
         }
     }
 
-    /// The walk keeps the sum of the tables ahead of a codebook it does not read: two tables ahead
-    /// of a codebook of a lookup type the decoder refuses pass a cap that holds one. A setup cut
-    /// inside its first codebook holds no table; a header cut ahead of its codebooks is left to the
-    /// decoder. The fixture's lengths form no code the decoder takes, so the decoder itself stops
-    /// at the first codebook, holding its lookup table alone.
     #[test]
     fn the_tables_ahead_of_a_vorbis_codebook_that_does_not_read_are_held() {
         let one_table = 512 * 16 * size_of::<f32>();
@@ -1827,10 +1683,6 @@ mod tests {
         assert_eq!(vorbis_table_bytes(&cut[..37]), None);
     }
 
-    /// The codeword table counts as the decoder keeps it: one codebook with no lookup table whose
-    /// 512 codewords take 9 bits builds a root block and a block for each 8-bit prefix, 2^8 entries
-    /// each, grown on one vector that may hold twice those entries, and passes a cap that holds the
-    /// entries alone.
     #[test]
     fn the_codeword_table_of_a_vorbis_codebook_is_held_to_the_decoded_cap() {
         let setup = vorbis_setup(1, |bits| {
@@ -1861,12 +1713,6 @@ mod tests {
         );
     }
 
-    /// A codebook whose lengths in order leave 1 to 32 bits, as the decoder
-    /// stores a length (a byte), is refused before the decoder is built,
-    /// whatever the cap. After a first length of 32, runs of no entries up to
-    /// a run of two leave two codewords of 33 bits, or of 0 bits where the
-    /// length wraps to 256; where it wraps to 257, two codewords of 1 bit are a
-    /// code the decoder takes, and the codebook passes.
     #[test]
     fn a_vorbis_codebook_of_codewords_past_32_bits_is_refused() {
         let check = |last: u32| {
@@ -1898,8 +1744,6 @@ mod tests {
         check(257).unwrap_or_else(|error| panic!("a length that wraps to 1 bit: {error}"));
     }
 
-    /// One Ogg page: the header type `flags` (2 opens a stream, 4 ends it),
-    /// stream 1, granule 0, `packets` laced in order, and its CRC.
     fn ogg_page(flags: u8, sequence: u32, packets: &[&[u8]]) -> Vec<u8> {
         use symphonia::core::{checksum::Crc32, io::Monitor};
 
@@ -1923,9 +1767,6 @@ mod tests {
         page
     }
 
-    /// On the decode path an Ogg clip of the three headers and one audio packet is refused for its
-    /// two Vorbis tables under a cap that holds one, before its decoder is built, and passes that
-    /// check under a cap of two.
     #[test]
     fn an_ogg_vorbis_clip_is_held_to_the_decoded_cap_before_its_decoder_is_built() {
         let one_table = 512 * 16 * size_of::<f32>();
@@ -2008,8 +1849,6 @@ mod tests {
         assert_eq!(ab, bb, "{tag}: sample bits");
     }
 
-    /// Closed-list PCM16 and IEEE float32 WAV forms decode directly with Symphonia's exact bits,
-    /// covering edge lengths, `i16::MIN/MAX`, NaN payloads, `inf + -inf`, `-0.0`, and `fact(4)`.
     #[test]
     fn direct_wav_closed_list_matches_symphonia_bit_for_bit() {
         let (cap, to) = (DEFAULT_AUDIO_MAX_DECODED_BYTES, Duration::from_secs(5));
@@ -2082,8 +1921,6 @@ mod tests {
         }
     }
 
-    /// Every container, format, channel count, chunk, or size outside the closed list declines
-    /// (`None`) and produces Symphonia's exact result on fallback.
     #[test]
     fn direct_wav_declines_outside_closed_list_and_falls_back() {
         let (cap, to, d8) = (
@@ -2099,7 +1936,6 @@ mod tests {
         };
         let mut sr0 = patch(24, &0_u32.to_le_bytes());
         sr0[28..32].copy_from_slice(&0_u32.to_le_bytes());
-        // Mismatched block_align with consistent byte_rate = sr * block_align.
         let mut bad_ba_consistent_br = patch(32, &4_u16.to_le_bytes());
         bad_ba_consistent_br[28..32].copy_from_slice(&(16_000_u32 * 4).to_le_bytes());
         let mut trail = base.clone();
@@ -2151,6 +1987,10 @@ mod tests {
                 "partial",
                 make_wav((1, 1, 16_000, 16), &[], &[], &[0; 5], &[]),
             ),
+            (
+                "stereo_half",
+                make_wav((1, 2, 16_000, 16), &[], &[], &[0; 6], &[]),
+            ),
             ("trail", trail),
             ("data_ff", patch(40, &u32::MAX.to_le_bytes())),
             ("data_big", patch(40, &100_u32.to_le_bytes())),
@@ -2174,7 +2014,6 @@ mod tests {
         }
     }
 
-    /// Direct WAV road enforces rate cap, decoded-byte cap before allocating, and deadline.
     #[test]
     fn direct_wav_enforces_limits_and_deadline_before_allocating() {
         let (cap, to) = (DEFAULT_AUDIO_MAX_DECODED_BYTES, Duration::from_secs(5));
@@ -2236,7 +2075,6 @@ mod tests {
         assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 0);
         assert!(de.to_string().contains("timed out"), "{de}");
 
-        // Direct-road twin: reserves exact capacity once for a 3,000-frame clip.
         let clip_3000 = make_wav((1, 1, 16_000, 16), &[], &[], &[0; 3_000 * 2], &[]);
         DIRECT_WAV_RESERVATIONS.with(|c| c.set(0));
         let decoded = try_decode_wav_pcm_mono_f32(&clip_3000, cap, Instant::now(), to)
@@ -2247,7 +2085,6 @@ mod tests {
         assert_eq!(decoded.samples.capacity(), 3_000);
     }
 
-    /// Direct WAV `max_decoded_bytes` matches Symphonia's 1,152-frame packet accounting.
     #[test]
     fn direct_wav_tight_caps_match_symphonia_exactly() {
         let to = Duration::from_secs(5);
@@ -2280,7 +2117,6 @@ mod tests {
                 (a, b) => panic!("{name}: direct={a:?} vs sym={b:?}"),
             }
         }
-        // Simultaneous limit order: rate > upfront packet cap > deadline > running byte cap.
         for (sr, ch, frames, cap, to_lim) in [
             (
                 MAX_AUDIO_SAMPLE_RATE_HZ as u32 + 1,
@@ -2327,8 +2163,6 @@ mod tests {
         }
     }
 
-    /// Direct WAV deadline fires before the loop, in the first/middle/last packet, and after
-    /// final-packet conversion before return, matching Symphonia's timeout error kind.
     #[test]
     fn direct_wav_deadline_fires_at_every_stage_including_final_packet() {
         struct ResetExpire;
@@ -2348,8 +2182,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(sym_ref, TransformError::ShapeError(ref m) if m.contains("timed out")));
 
-        // 1-packet (100f -> checks 1..=3) and 3-packet (3,000f -> checks 1..=5: pre-loop,
-        // first packet, between packets, last packet, and after final conversion before return).
         for (frames, total_checks) in [(100_usize, 3_usize), (3_000_usize, 5_usize)] {
             let wav = make_wav((1, 1, 16_000, 16), &[], &[], &vec![0_u8; frames * 2], &[]);
             for expire_at in 1..=total_checks {
@@ -2372,8 +2204,6 @@ mod tests {
         }
     }
 
-    /// Direct WAV shortcut runs only in `auto` mode; explicit `symphonia`, `ffmpeg`, and unknown
-    /// `SMG_AUDIO_DECODE_BACKEND` values follow their documented routing.
     #[tokio::test]
     async fn direct_wav_runs_only_in_auto_backend() {
         assert_eq!(parse_audio_decode_backend(""), None);
@@ -2452,5 +2282,165 @@ mod tests {
         assert_eq!(DIRECT_WAV_WATCH_HITS.load(Ordering::SeqCst), 1);
 
         DIRECT_WAV_WATCH_RATE.store(0, Ordering::SeqCst);
+    }
+
+    /// 2,000 generated PCM16 WAV clips (mono/stereo, 0..=600 frames + multi-chunk edges, extremes)
+    /// match Symphonia bit-for-bit with exact capacity.
+    #[test]
+    fn direct_wav_pcm16_extend_matches_symphonia_across_2000_clips_and_edges() {
+        let max_bytes = 64 * 1024 * 1024;
+        let timeout = Duration::from_secs(30);
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_i16 = || -> i16 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 16) as i16
+        };
+
+        let edge_lens: &[usize] = &[
+            0,
+            1,
+            7,
+            8,
+            9,
+            15,
+            16,
+            17,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            255,
+            256,
+            257,
+            511,
+            512,
+            513,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET - 1,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET + 1,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET * 2 - 1,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET * 2,
+            SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET * 2 + 1,
+            4097,
+        ];
+
+        let assert_slice_bits = |a: &[f32], b: &[f32], tag: &str| {
+            let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+            let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(ab, bb, "{tag}: sample bits");
+        };
+
+        let mut clips_checked = 0_usize;
+        let mut multi_chunk_hits = 0_usize;
+        for channels in [1_u16, 2] {
+            let mut lens: Vec<usize> = (0..=600).collect();
+            lens.extend_from_slice(edge_lens);
+            while lens.len() < 1000 {
+                let n = (next_i16().unsigned_abs() as usize) % 2500 + 1;
+                lens.push(n);
+            }
+            for (idx, &frames) in lens.iter().take(1000).enumerate() {
+                let tag = format!("ch={channels} idx={idx} frames={frames}");
+                let count = frames * usize::from(channels);
+                let mut pcm = Vec::with_capacity(count);
+                for k in 0..count {
+                    let s = match idx % 5 {
+                        0 => 0_i16,
+                        1 => i16::MAX,
+                        2 => i16::MIN,
+                        3 => {
+                            if k % 2 == 0 {
+                                i16::MIN
+                            } else {
+                                i16::MAX
+                            }
+                        }
+                        _ => next_i16(),
+                    };
+                    pcm.push(s);
+                }
+                let wav = wav_i16(16_000, channels, &pcm);
+                let got = try_decode_wav_pcm_mono_f32(&wav, max_bytes, Instant::now(), timeout);
+                if frames == 0 {
+                    assert!(got.is_none(), "{tag}: empty WAV declines direct path");
+                    assert!(
+                        decode_audio_mono_f32_symphonia_only(
+                            Bytes::from(wav),
+                            max_bytes,
+                            Instant::now(),
+                            timeout,
+                        )
+                        .is_err(),
+                        "{tag}: empty WAV must refuse"
+                    );
+                    clips_checked += 1;
+                    continue;
+                }
+                let decoded = got
+                    .unwrap_or_else(|| panic!("{tag}: direct WAV path must take plain PCM16"))
+                    .unwrap_or_else(|e| panic!("{tag}: non-empty PCM16 WAV decodes: {e}"));
+                assert_eq!(decoded.sample_rate, 16_000, "{tag}");
+                assert_eq!(decoded.samples.len(), frames, "{tag}");
+                assert_eq!(
+                    decoded.samples.capacity(),
+                    frames,
+                    "{tag}: direct decode must preserve exact try_reserve_exact capacity"
+                );
+                if frames > SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET {
+                    multi_chunk_hits += 1;
+                }
+                let sym = decode_audio_mono_f32_symphonia_only(
+                    Bytes::from(wav),
+                    max_bytes,
+                    Instant::now(),
+                    timeout,
+                )
+                .unwrap_or_else(|e| panic!("{tag}: symphonia parity: {e}"));
+                assert_bits_eq(&decoded, &sym, &tag);
+                clips_checked += 1;
+            }
+        }
+        assert_eq!(clips_checked, 2000);
+        assert!(
+            multi_chunk_hits >= 10,
+            "test must cover multi-chunk clips + tails, got {multi_chunk_hits}"
+        );
+
+        // Piecewise frame-aligned chunks and trailing incomplete bytes match one-shot helper output.
+        let mono_raw: Vec<u8> = (0..1200_i16)
+            .flat_map(|i| (i.wrapping_mul(29)).to_le_bytes())
+            .collect();
+        let mut mono_all = Vec::with_capacity(1200);
+        decode_pcm16_mono_chunk(&mono_raw, &mut mono_all);
+        let mut mono_pieces = Vec::with_capacity(1200);
+        for piece in mono_raw.chunks(34) {
+            decode_pcm16_mono_chunk(piece, &mut mono_pieces);
+        }
+        assert_slice_bits(&mono_pieces, &mono_all, "mono pieces");
+        let mut mono_odd = mono_raw.clone();
+        mono_odd.push(0x7f);
+        let mut mono_odd_out = Vec::with_capacity(1200);
+        decode_pcm16_mono_chunk(&mono_odd, &mut mono_odd_out);
+        assert_slice_bits(&mono_odd_out, &mono_all, "mono odd trailing byte");
+
+        let stereo_raw: Vec<u8> = (0..2400_i16)
+            .flat_map(|i| (i.wrapping_mul(37)).to_le_bytes())
+            .collect();
+        let mut stereo_all = Vec::with_capacity(1200);
+        decode_pcm16_stereo_chunk(&stereo_raw, &mut stereo_all);
+        let mut stereo_pieces = Vec::with_capacity(1200);
+        for piece in stereo_raw.chunks(68) {
+            decode_pcm16_stereo_chunk(piece, &mut stereo_pieces);
+        }
+        assert_slice_bits(&stereo_pieces, &stereo_all, "stereo pieces");
+        let mut stereo_half = stereo_raw.clone();
+        stereo_half.extend_from_slice(&[0x12, 0x34]);
+        let mut stereo_half_out = Vec::with_capacity(1200);
+        decode_pcm16_stereo_chunk(&stereo_half, &mut stereo_half_out);
+        assert_slice_bits(&stereo_half_out, &stereo_all, "stereo half frame");
     }
 }

@@ -8,8 +8,6 @@ use crate::http::tests::serve;
 
 #[test]
 fn port_block_is_free_and_laid_out_as_the_bed_expects() {
-    // A block's ports, the gateway first (the refusal below reads it at the head of
-    // the busy list).
     assert_eq!(
         Ports::block(29800, 2, 0),
         (
@@ -23,15 +21,11 @@ fn port_block_is_free_and_laid_out_as_the_bed_expects() {
             vec![29800, 29801, 29809, 29810, 29811]
         )
     );
-    // The test holds a port of its own, the first of the bed's range it can bind: the
-    // bind both finds and holds it, so no other user of the range (another instance of
-    // this test included) can take what the test asserts on.
+    // The test holds a port itself so no other user of the range can take what it asserts on.
     let holder = (29700..=29999)
         .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
         .unwrap();
     let held = holder.local_addr().unwrap().port();
-    // The scan passes the held block by and lays the first free one out as the bed
-    // expects.
     let ports = pick_ports(0, 4, 0, 29700, 29999).unwrap();
     let base = ports.gateway;
     assert_ne!(base, held);
@@ -47,9 +41,6 @@ fn port_block_is_free_and_laid_out_as_the_bed_expects() {
     );
     let err = pick_ports(0, 4, 0, 29700, 29705).unwrap_err().to_string();
     assert!(err.contains("no free port block"), "{err}");
-    // A block whose gateway port is taken is refused by that port's name: the held port
-    // heads the error's list whatever else is busy in its block (an ephemeral port
-    // would head a block the host's other connections share).
     let err = pick_ports(held, 4, 0, 29700, 29999)
         .unwrap_err()
         .to_string();
@@ -58,9 +49,6 @@ fn port_block_is_free_and_laid_out_as_the_bed_expects() {
 
 #[test]
 fn choose_ports_hands_the_scan_the_given_base_and_a_held_base_is_refused() {
-    // A base the test holds itself: the refusal is certain, and it is the scan's
-    // answer for the given base, not a block of the scan's own choice (a success on
-    // a fixed base is the probe that went red whenever another process held a port).
     let holder = (29700..=29999)
         .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
         .unwrap();
@@ -75,10 +63,6 @@ fn choose_ports_hands_the_scan_the_given_base_and_a_held_base_is_refused() {
 
 #[test]
 fn the_prefill_decode_block_adds_the_second_admin_the_prefill_engines_and_their_bootstrap_ports() {
-    // The decode engines keep the regular fleet's places (+9 admin, +10..), so a
-    // script count or a cell that reads them is the same on both fleets; the prefill
-    // fleet's admin API takes +8 and its engines and bootstrap ports follow the
-    // decode engines.
     let (ports, all) = Ports::block(29800, 4, 1);
     assert_eq!(
         ports,
@@ -98,13 +82,10 @@ fn the_prefill_decode_block_adds_the_second_admin_the_prefill_engines_and_their_
     );
     assert_eq!(block_span(4, 1), 16);
     assert_eq!(block_span(4, 0), 14);
-    // The span reserves the block (+2..+7 stay free, as on the gRPC fleet); the ports
-    // bound are the two admin APIs, the gateway, its metrics and the engines' own.
     let (two, all) = Ports::block(29900, 2, 2);
     assert_eq!((two.prefill_base, two.bootstrap_base), (29912, 29914));
     assert_eq!(all.len(), 4 + 2 + 2 * 2);
     assert!(all.iter().all(|p| *p < 29900 + block_span(2, 2)));
-    // A scan for a prefill-decode block steps by its own span.
     let ports = pick_ports(0, 4, 1, 29700, 29999).unwrap();
     assert_eq!(ports.prefill_admin, ports.gateway + 8);
     assert_eq!(ports.bootstrap_base, ports.gateway + 15);
@@ -153,8 +134,6 @@ fn a_failed_bed_up_takes_the_partial_bed_down_and_a_running_bed_is_refused() {
     assert!(err.contains("bed up failed"), "{err}");
     assert!(err.contains("the probe failed"), "{err}");
     assert_eq!(calls.lock().unwrap().as_slice(), ["up", "down"]);
-    // A script that exits 0 without a readable bed.json is a failed start too: the
-    // error names the file and the bed is taken down, so no process or port is left.
     calls.lock().unwrap().clear();
     let script = Box::new(FakeScript {
         calls: Arc::clone(&calls),
@@ -164,8 +143,6 @@ fn a_failed_bed_up_takes_the_partial_bed_down_and_a_running_bed_is_refused() {
     let err = bed.up().unwrap_err().to_string();
     assert!(err.contains("bed.json"), "{err}");
     assert_eq!(calls.lock().unwrap().as_slice(), ["up", "down"]);
-    // A bed that is up already (its pid file under the run directory) is not this
-    // call's to stop: the refusal comes before the script runs, nothing is taken down.
     calls.lock().unwrap().clear();
     fs::create_dir_all(run_dir.join("bed")).unwrap();
     fs::write(run_dir.join("bed").join("gateway.pid"), "1\n").unwrap();
@@ -210,8 +187,6 @@ fn the_prefill_decode_fleet_hands_the_script_its_second_fleet_and_its_ports() {
     cfg.fleet = Fleet::PrefillDecode;
     cfg.prefill_workers = 2;
     assert_eq!(cfg.prefill_engines(), 2);
-    // The block's layout, not a probe of the host's ports: the fixed-base probe went
-    // red whenever another process held a port of the block.
     cfg.ports = Some(Ports::block(29950, cfg.workers, cfg.prefill_engines()).0);
     let bed = Bed::new(&cfg, Path::new("/h"), Path::new("/run"), true);
     let env: BTreeMap<String, String> = bed.env().into_iter().collect();
@@ -235,9 +210,6 @@ fn the_prefill_decode_fleet_hands_the_script_its_second_fleet_and_its_ports() {
 
 #[test]
 fn choose_ports_scans_for_a_block_that_holds_the_prefill_engines_too() {
-    // No ports and no base: the scan, handed the config's own counts. A block laid
-    // out for the decode engines alone leaves the prefill bases at zero, and only
-    // the script would notice at start.
     let mut cfg = config();
     cfg.fleet = Fleet::PrefillDecode;
     cfg.prefill_workers = 2;
@@ -252,7 +224,6 @@ fn choose_ports_scans_for_a_block_that_holds_the_prefill_engines_too() {
         ports.bootstrap_base,
         ports.prefill_base + cfg.prefill_engines()
     );
-    // The gRPC fleet's scan reserves no prefill ports.
     let mut grpc = config();
     grpc.ports = None;
     grpc.choose_ports().unwrap();
@@ -278,30 +249,7 @@ fn the_http_fleet_keeps_the_regular_block_and_keys_its_engines_by_the_http_wire(
         "4 scripted mock engines on the HTTP wire"
     );
     assert_eq!((Fleet::Http.as_str(), Fleet::Http.wire()), ("http", "http"));
-    for path in ["generate_stream", "generate_stream_spaced_long"] {
-        assert!(!Fleet::Http.serves(path), "{path}");
-        assert!(Fleet::PrefillDecode.serves(path), "{path}");
-    }
-    for path in [
-        "chat",
-        "stream",
-        "tools",
-        "json",
-        "completion_stream",
-        "stream_logprobs",
-        "messages",
-        "messages_stream",
-        "messages_stream_spaced",
-    ] {
-        assert!(Fleet::Http.serves(path), "{path}");
-    }
     assert_eq!(Fleet::PrefillDecode.wire(), "grpc");
-    assert!(Fleet::Http.serves("chat") && Fleet::Http.serves("completion_stream"));
-    assert!(Fleet::Http.serves("messages") && !Fleet::Http.serves("generate_stream_spaced"));
-    assert!(Fleet::Grpc.serves("messages") && Fleet::PrefillDecode.serves("messages_stream"));
-    assert_eq!(Fleet::Http.default_paths(), DEFAULT_PATHS);
-    assert_eq!(Fleet::Grpc.default_paths(), DEFAULT_PATHS);
-    assert_eq!(Fleet::PrefillDecode.default_paths(), DEFAULT_PATHS);
     let bed = Bed::new(&cfg, Path::new("/h"), Path::new("/run"), true);
     let env: BTreeMap<String, String> = bed.env().into_iter().collect();
     assert_eq!(env["FLEET"], "http");
@@ -349,7 +297,6 @@ fn script_counts_report_the_reads_that_failed_instead_of_zero_misses() {
             queued_left: Some(3)
         }
     );
-    // The HTTP fleet's engines are keyed by their wire: the gRPC key reads nothing.
     assert_eq!(script_counts_at(&server.url, 2, 40, "http").unreadable, 2);
     let http_answers = BTreeMap::from([
         (

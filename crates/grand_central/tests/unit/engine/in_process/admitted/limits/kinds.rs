@@ -1,7 +1,3 @@
-//! Here the initial charge treats the whole body as uncached. On success the lease's
-//! prompt, cached and output counts correct the budgets. Refusals identify the kind with
-//! insufficient room, and metrics report usage by kind.
-
 use super::*;
 use crate::{
     engine::{decision::LimitAmount, Refusal},
@@ -25,7 +21,6 @@ fn sized(members: &PublishedList, body_tokens: u32) -> PlaceRequest<'_> {
     }
 }
 
-/// `Refusal::Limit` carries no amount. Read it from [`PlaceRequest::refusal_amount_kept`].
 #[track_caller]
 fn lacking(engine: &'static InProcess, request: &PlaceRequest<'_>) -> Option<LimitAmount> {
     let kept = Cell::new(None);
@@ -65,7 +60,6 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds() {
     drop(first);
     let placed = engine.place(&sized(&members, 60));
     let mut second = placed.expect("the cached part came back");
-    // Output debt blocks even a one-token body.
     second.sent(Side::Single);
     second.ended(Side::Single, good(60, 0, 100));
     drop(second);
@@ -98,7 +92,6 @@ fn a_limit_by_kind_charges_corrects_and_names_its_kinds() {
     }
     assert!(!page.contains(r#"amount="requests""#), "{page}");
     assert!(!page.contains(r#"amount="tokens""#), "{page}");
-    // Three limit families, one for sheds, two for hosts, one for the session table and two for the spec.
     let shed = r#"smg_policy_sheds_total{reason="flow-limit",name="admission-limit"} 2"#;
     assert_eq!(
         page.lines().filter(|line| *line == shed).count(),
@@ -123,7 +116,6 @@ fn an_input_budget_refuses_what_its_parts_pass_and_its_end_moves_it_by_the_promp
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let mut first = engine.place(&sized(&members, 60)).expect("room");
-    // Forty input tokens are left: sixty lack twenty, a fifth of a minute.
     let over = sized(&members, 60);
     assert_eq!(lacking(engine, &over), Some(LimitAmount::InputTokens));
     let refusal = engine
@@ -133,7 +125,6 @@ fn an_input_budget_refuses_what_its_parts_pass_and_its_end_moves_it_by_the_promp
         .refusal();
     let retry_after = std::num::NonZeroU16::new(12);
     assert_eq!(refusal, Some(Refusal::Limit { retry_after }));
-    // The input budget recovers 20 tokens. It includes cached input and excludes the answer.
     first.sent(Side::Single);
     first.ended(Side::Single, good(40, 30, 500));
     drop(first);
@@ -158,7 +149,6 @@ fn an_input_budget_refuses_what_its_parts_pass_and_its_end_moves_it_by_the_promp
     assert!(!page.contains(r#"amount="tokens""#), "{page}");
 }
 
-/// Reporting a cached count alone does not enable per-kind accounting.
 #[test]
 fn a_limit_with_no_kind_tells_no_tokens_by_kind() {
     let limits = json!([{ "by": "admission", "tokens_per_minute": 1000, "mode": "enforce" }]);
@@ -175,6 +165,5 @@ fn a_limit_with_no_kind_tells_no_tokens_by_kind() {
         !page.contains("smg_policy_admission_rate_limit_tokens_total"),
         "{page}"
     );
-    // The limit's two, then the hosts' two, the session table counter and the spec's two.
     assert_eq!(page.matches("# TYPE ").count(), 7, "{page}");
 }

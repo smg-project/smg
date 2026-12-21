@@ -26,7 +26,6 @@ use crate::{
     },
 };
 
-/// A ready gateway, its engine, and the probe state; the registry is held here.
 struct Gateway {
     state: Arc<ProbeState>,
     engine: &'static InProcess,
@@ -58,7 +57,6 @@ fn under_a_controller() -> RouterConfig {
     }
 }
 
-/// One admission with one rate limit, its `share` written as `share` or left out.
 fn sharing(config: &RouterConfig, number: u64, share: Option<&str>) -> AppliedSpec {
     let document = sharing_document(number, share);
     let server = ServerConfig::minimal(config.clone());
@@ -67,7 +65,6 @@ fn sharing(config: &RouterConfig, number: u64, share: Option<&str>) -> AppliedSp
     spec.expect("the gateway's table takes the spec")
 }
 
-/// The document of [`sharing`], unchecked.
 fn sharing_document(number: u64, share: Option<&str>) -> PolicySpec {
     let share = share.map_or_else(String::new, |share| format!(r#""share":{share},"#));
     let text = format!(
@@ -128,7 +125,6 @@ async fn a_gateway_under_a_share_of_auto_is_not_ready_before_a_first_count() {
     assert_eq!(answer(&numbered.state).await.0, StatusCode::OK);
 }
 
-/// Under a controller, with no router selector, and alone, no count is promised.
 #[tokio::test]
 async fn a_gateway_that_is_told_no_count_waits_for_none() {
     for config in [under_a_controller(), discovering(&[]), regular_config()] {
@@ -195,7 +191,6 @@ fn a_gateway_with_a_mesh_or_a_selecting_watch_promises_its_engine_a_count() {
     }
 }
 
-/// The count of gateways as a scrape of `engine` shows it.
 fn hosts_shown(engine: &InProcess) -> String {
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -205,7 +200,6 @@ fn hosts_shown(engine: &InProcess) -> String {
     shown.unwrap_or_default().to_owned()
 }
 
-/// A mesh of these members, each `Alive`, by name and address.
 fn mesh_of(members: &[(&str, &str)]) -> smg_mesh::ClusterState {
     let member = |&(name, address): &(&str, &str)| NodeState {
         name: name.to_owned(),
@@ -257,8 +251,6 @@ async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
     assert_eq!(hosts_shown(engine), "smg_policy_hosts 1");
 }
 
-/// Only the source the start chose counts: here no watch is named, so
-/// nothing tells the engine a count.
 #[tokio::test(start_paused = true)]
 async fn a_start_whose_count_is_not_the_meshs_runs_no_mesh_count() {
     let mut config = discovering(&[]);
@@ -291,7 +283,6 @@ async fn a_start_whose_count_is_not_the_meshs_runs_no_mesh_count() {
     }
 }
 
-/// The router settings' watch is read only for an engine promised a count.
 #[traced_test]
 #[tokio::test]
 async fn a_start_under_classic_reads_no_router_watch_from_the_router_settings() {
@@ -316,7 +307,6 @@ async fn a_start_under_classic_reads_no_router_watch_from_the_router_settings() 
     assert!(logs_contain("Skipping router discovery"));
 }
 
-/// Ends early where client settings can be inferred (a runner inside a cluster).
 #[traced_test]
 #[tokio::test]
 async fn the_router_settings_watch_takes_no_state_of_a_callers_mesh() {

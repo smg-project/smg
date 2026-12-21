@@ -1,16 +1,14 @@
 use std::{
     fs,
+    pin::Pin,
     sync::atomic::{AtomicU16, Ordering},
 };
 
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 
 use super::*;
 
-/// The fingerprint is hashed once per tokenizer, model, wire dtype and
-/// transparency policy: the same combination reads the first value back
-/// without hashing again, a change in any of the four hashes afresh, and
-/// the earlier entries keep answering.
 #[test]
 fn image_fingerprint_is_hashed_once_per_request_shape() {
     let config = MultimodalModelConfig::new(
@@ -49,10 +47,6 @@ fn image_fingerprint_is_hashed_once_per_request_shape() {
     assert_eq!(hashes.get(), 5);
 }
 
-/// On SGLang pools only a family whose processor reads the inclusive crop
-/// window selector takes configs of its own: another family's request looks
-/// nothing up and builds nothing, while the reader's first request builds
-/// the one overlay a later request shares, and vLLM pools take none.
 #[test]
 fn only_a_family_that_reads_the_window_selector_builds_an_overlay() {
     use llm_multimodal::ModelMetadata;
@@ -213,9 +207,6 @@ async fn registry_get_or_load_reads_from_local_dir_and_caches() {
 
 #[tokio::test]
 async fn registry_get_or_load_falls_back_when_preprocessor_config_missing() {
-    // Mirrors the bundle-preload behavior in try_load_multimodal_config:
-    // a local dir without preprocessor_config.json must still load and
-    // cache an entry using PreProcessorConfig::default().
     let tmp = TempDir::new().unwrap();
     fs::write(tmp.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
     let source = tmp.path().to_string_lossy().into_owned();
@@ -229,10 +220,8 @@ async fn registry_get_or_load_falls_back_when_preprocessor_config_missing() {
     assert!(reg.get("tok-uuid-nopp").is_some());
 }
 
-/// A Hub that answers `status` to every file request, so a checkpoint's
-/// processor-config fetches fail or are refused without a network: the
-/// Hub client asks for a file its cache lacks with one GET and reads the
-/// status before anything else. Shared with the pipeline's tests.
+/// The Hub client asks for a file its cache lacks with one GET and reads the status before anything
+/// else.
 pub(crate) async fn hub_answering(status: Arc<AtomicU16>) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -269,9 +258,6 @@ pub(crate) async fn hub_answering(status: Arc<AtomicU16>) -> String {
     endpoint
 }
 
-/// A local Hub cache under `home` holding `files` of the checkpoint `repo`
-/// at one commit, laid out as the Hub client keeps it (a cached file is
-/// served with no request). Returns the snapshot directory the files sit in.
 fn hub_cache(home: &Path, repo: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     let commit = "0".repeat(40);
     let repo_dir = home
@@ -287,10 +273,6 @@ fn hub_cache(home: &Path, repo: &str, files: &[(&str, &str)]) -> std::path::Path
     snapshot
 }
 
-/// `HF_HOME` and `HF_ENDPOINT` pointed at a test's cache and Hub, and put
-/// back when the test ends, so a failing assertion leaves no other test on
-/// this Hub. The variables are process-wide, so the tests that set them
-/// take turns: the guard holds the turn until the variables are restored.
 pub(crate) struct HubEnv {
     previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
     _turn: tokio::sync::MutexGuard<'static, ()>,
@@ -316,8 +298,7 @@ impl HubEnv {
 
 impl Drop for HubEnv {
     fn drop(&mut self) {
-        // The variables go back before the turn is released (the fields
-        // drop after this body).
+        // The variables go back before the turn is released (the fields drop after this body).
         for (name, value) in self.previous.drain(..) {
             match value {
                 Some(value) => std::env::set_var(name, value),
@@ -327,11 +308,6 @@ impl Drop for HubEnv {
     }
 }
 
-/// A processor config the Hub fails to serve is not guessed: the request
-/// fails and nothing is cached, so the next request reads the file once
-/// it is there, while the Hub's 404 (a checkpoint without the file) keeps
-/// the default, cached as before. No network: the Hub is a loopback
-/// listener and each checkpoint's `config.json` sits in a local Hub cache.
 #[tokio::test]
 async fn registry_get_or_load_does_not_cache_a_default_after_a_failed_fetch() {
     let home = TempDir::new().unwrap();
@@ -360,9 +336,6 @@ async fn registry_get_or_load_does_not_cache_a_default_after_a_failed_fetch() {
         "nothing is cached after a failed fetch"
     );
 
-    // The Hub is back and the checkpoint turns out to ship the file (it is
-    // in the cache now, the other two answer 404): the next request reads
-    // it instead of a guessed default, and keeps it.
     fs::write(
         snapshot.join("preprocessor_config.json"),
         r#"{"size":{"shortest_edge":448}}"#,
@@ -384,7 +357,6 @@ async fn registry_get_or_load_does_not_cache_a_default_after_a_failed_fetch() {
         .unwrap();
     assert!(Arc::ptr_eq(&loaded, &again), "cached once it was read");
 
-    // A checkpoint without the file: the Hub's 404 keeps the default, cached.
     hub_cache(home.path(), "cell/absent", &[("config.json", config_json)]);
     let absent = reg
         .get_or_load("tok-uuid-absent", "cell/absent")
@@ -396,9 +368,6 @@ async fn registry_get_or_load_does_not_cache_a_default_after_a_failed_fetch() {
         "an absent file is cached as the default, as before"
     );
 
-    // config.json itself, on a cold checkpoint: a 503 is the same typed
-    // failure, nothing cached; a 404 is a checkpoint without the file, the
-    // request's error rather than the Hub's.
     status.store(503, Ordering::SeqCst);
     let failed = reg
         .get_or_load("tok-uuid-cold", "cell/cold")
@@ -442,9 +411,6 @@ async fn registry_get_or_load_does_not_cache_a_default_after_a_failed_fetch() {
     );
     assert!(reg.get("tok-uuid-refused").is_none(), "nothing is cached");
 
-    // A processor config of a gated checkpoint whose config.json is a
-    // cache hit, without access: the same plain error, nothing cached,
-    // and no default in place of a file that may exist.
     hub_cache(home.path(), "cell/gated", &[("config.json", config_json)]);
     let gated = reg
         .get_or_load("tok-uuid-gated", "cell/gated")
@@ -462,11 +428,6 @@ async fn registry_get_or_load_does_not_cache_a_default_after_a_failed_fetch() {
     assert!(reg.get("tok-uuid-gated").is_none(), "nothing is cached");
 }
 
-/// A source that names a path and has no `config.json` on this host fails
-/// where it stands, a path that is not here (a worker's host has it) as a
-/// directory that is: the client's sentence leaves the path to the chain
-/// the log writes, and the Hub is not asked. The Hub's address is a
-/// loopback port with no listener, so a lookup would end as a failed fetch.
 #[tokio::test]
 async fn registry_get_or_load_does_not_ask_the_hub_for_a_local_source() {
     let home = TempDir::new().unwrap();
@@ -501,17 +462,9 @@ async fn registry_get_or_load_does_not_ask_the_hub_for_a_local_source() {
     }
 }
 
-/// A Hub that takes the connection and never answers holds a fetch only
-/// for its bound, a processor config's on a warm checkpoint and
-/// `config.json`'s on a cold one: the request fails within it as the typed
-/// error naming the file and the elapsed bound, and nothing is cached. The
-/// clock is paused, so the bound elapses as soon as the runtime idles on
-/// the answer that never comes.
 #[tokio::test(start_paused = true)]
 async fn registry_get_or_load_gives_up_on_a_hub_that_never_answers() {
     let home = TempDir::new().unwrap();
-    // Bound and never accepted: the connection completes into the backlog
-    // and the request waits for an answer that never comes.
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", silent.local_addr().unwrap());
     let _env = HubEnv::set(home.path(), &endpoint).await;
@@ -543,8 +496,6 @@ async fn registry_get_or_load_gives_up_on_a_hub_that_never_answers() {
         "nothing is cached after a fetch that ran out of its bound"
     );
 
-    // A cold checkpoint: `config.json` itself is the first fetch, and the
-    // bound covers it the same way.
     let failed = tokio::time::timeout(
         std::time::Duration::from_secs(300),
         reg.get_or_load("tok-uuid-silent-cold", "cell/silent-cold"),
@@ -623,7 +574,6 @@ fn load_image_preprocessor_config_merges_the_feature_extractor_section() {
         Some("AudioFeatureExtractor")
     );
 
-    // The image config's own keys win over the extractor section's.
     fs::write(
         tmp.path().join("preprocessor_config.json"),
         r#"{"image_processor_type":"LegacyImageProcessor","sampling_rate":16000}"#,
@@ -637,7 +587,6 @@ fn load_image_preprocessor_config_merges_the_feature_extractor_section() {
     assert_eq!(legacy.get_extra::<usize>("sampling_rate"), Some(16_000));
     assert_eq!(legacy.get_extra::<usize>("samples_per_token"), Some(1_920));
 
-    // An extractor section without any image config: defaults plus the section.
     fs::remove_file(tmp.path().join("preprocessor_config.json")).unwrap();
     fs::write(
         tmp.path().join("processor_config.json"),
@@ -649,7 +598,6 @@ fn load_image_preprocessor_config_merges_the_feature_extractor_section() {
     assert_eq!(audio_only.image_processor_type, None);
     assert_eq!(audio_only.get_extra::<usize>("sampling_rate"), Some(24_000));
 
-    // No section: nothing is merged and a missing image config stays missing.
     fs::write(
         tmp.path().join("processor_config.json"),
         r#"{"video_processor":{"image_processor_type":"VideoProcessor"}}"#,
@@ -725,7 +673,6 @@ async fn registry_loads_native_image_preprocessing_policy() {
         native_policy().to_string(),
     )
     .unwrap();
-    // The native file must win over a generic processor policy.
     fs::write(
         tmp.path().join("preprocessor_config.json"),
         r#"{"do_resize":true}"#,
@@ -743,7 +690,6 @@ async fn registry_loads_native_image_preprocessing_policy() {
 async fn registry_loads_released_processor_config_section() {
     use llm_multimodal::vision::processors::Inkling2ImageProcessor;
 
-    // The released checkpoint ships only processor_config.json.
     let tmp = TempDir::new().unwrap();
     fs::write(
         tmp.path().join("config.json"),
@@ -816,10 +762,6 @@ async fn registry_remove_drops_cached_entry() {
 
 #[tokio::test]
 async fn registry_get_or_load_hits_preloaded_entry_without_touching_source() {
-    // Regression test for the IGW bug: preload populates the registry
-    // under the tokenizer UUID; `get_or_load` must return it without
-    // consulting `tokenizer_source` (which in IGW points to an
-    // unreachable worker-only path).
     let reg = MultimodalConfigRegistry::new();
     let cfg = Arc::new(MultimodalModelConfig::new(
         serde_json::json!({"model_type":"phi3_v"}),
@@ -836,8 +778,6 @@ async fn registry_get_or_load_hits_preloaded_entry_without_touching_source() {
     assert!(Arc::ptr_eq(&got, &cfg));
 }
 
-/// The resolved settings, not the environment, decide the placement mode
-/// and the pixel cache the components come up with.
 #[test]
 fn components_take_placement_and_pixel_cache_from_the_settings() {
     use super::super::settings::{Setting, SettingSource};
@@ -863,8 +803,6 @@ fn components_take_placement_and_pixel_cache_from_the_settings() {
     );
 }
 
-/// The shared router connector applies configured budgets to real stalled
-/// image, audio and video downloads, without needing any engine or decoder.
 #[tokio::test]
 async fn components_enforce_media_fetch_timeouts() {
     use std::time::Duration;
@@ -873,8 +811,6 @@ async fn components_enforce_media_fetch_timeouts() {
 
     use crate::config::RouterConfig;
 
-    // Leave connections queued without an HTTP response. The listener lives
-    // until all fetches finish, so connection refusal cannot pass this test.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/media", listener.local_addr().unwrap());
     let settings = MultimodalSettings::resolve_with(
@@ -922,9 +858,6 @@ async fn components_enforce_media_fetch_timeouts() {
     }
 }
 
-/// The shared router connector wires the configured retry settings: disabled by
-/// default (fails on the first 503) and retrying when `mm_fetch_max_retries` is
-/// set.
 #[tokio::test]
 async fn components_enforce_media_fetch_retries() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -960,7 +893,6 @@ async fn components_enforce_media_fetch_retries() {
         (format!("http://{addr}/media.bin"), hits)
     };
 
-    // Default (max_retries = 0) fails after one attempt.
     let (url, hits) = spawn_flaky_server().await;
     let default_settings = MultimodalSettings::resolve_with(
         &RouterConfig {
@@ -985,7 +917,6 @@ async fn components_enforce_media_fetch_retries() {
     assert_eq!(err.fault(), MediaFault::Transient);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // Explicit retry configuration recovers on the second attempt.
     let (url, hits) = spawn_flaky_server().await;
     let retry_settings = MultimodalSettings::resolve_with(
         &RouterConfig {
@@ -1014,9 +945,6 @@ async fn components_enforce_media_fetch_retries() {
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
-/// Under `require` the components come up exactly when the library did:
-/// a host without it is refused with the library and the gauge named, a
-/// host with it starts as before.
 #[test]
 fn a_required_turbojpeg_is_refused_exactly_when_the_library_is_missing() {
     use llm_multimodal::jpeg_turbo::{turbojpeg_available, TurboJpegPolicy};
@@ -1054,9 +982,6 @@ fn components(max_inflight_bytes: Option<usize>) -> Result<MultimodalComponents>
     )
 }
 
-/// A budget too small to admit anything would turn every request carrying
-/// media away. Read as "no limit" it would do the opposite instead, so it
-/// is refused and the operator is told which one to ask for.
 #[test]
 fn a_budget_that_admits_nothing_stops_startup() {
     assert!(components(None).unwrap().inflight.is_none());
@@ -1068,16 +993,11 @@ fn a_budget_that_admits_nothing_stops_startup() {
     assert_eq!(inflight.budget_bytes(), 8192);
 }
 
-/// The canvas keys of a llama4 preprocessor config reach the image processor
-/// a model directory is served with: `max_patches` bounds the canvas and
-/// `resize_to_max_canvas` fills the largest one, as the model's processor
-/// lays them out. The canvas is what the worker receives as `aspect_ratios`.
 #[tokio::test]
 async fn a_llama4_model_dir_lays_out_the_canvas_its_config_sets() {
     use llm_multimodal::{ModelMetadata, ModelSpecificValue};
     use llm_tokenizer::mock::MockTokenizer;
 
-    // preprocessor config, (width, height), canvas (rows, columns)
     let rows = [
         ("{}", (673, 337), [2, 3]),
         (r#"{"max_patches": 4}"#, (673, 337), [2, 2]),
@@ -1120,10 +1040,6 @@ async fn a_llama4_model_dir_lays_out_the_canvas_its_config_sets() {
     }
 }
 
-/// A request that finds the vision processors of its model built reads them
-/// while another reader holds the entry: the read takes the shard for
-/// reading, where the build of a missing entry takes it for writing and
-/// would wait for that reader.
 #[test]
 fn built_vision_processors_are_read_while_another_reader_holds_the_entry() {
     use std::{sync::mpsc, thread, time::Duration};
@@ -1163,4 +1079,422 @@ fn built_vision_processors_are_read_while_another_reader_holds_the_entry() {
             "lookups that ended while another reader held the entry"
         );
     });
+}
+
+#[tokio::test]
+async fn registry_get_or_load_skips_caching_when_evicted_mid_flight() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+    hub_cache(
+        home.path(),
+        "cell/evicted",
+        &[(
+            "config.json",
+            r#"{"model_type":"phi3_v","image_token_index":32044}"#,
+        )],
+    );
+
+    let reg = MultimodalConfigRegistry::new();
+    let (in_flight_tx, in_flight_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let (done_tx, mut done_rx) = oneshot::channel::<()>();
+
+    let server = async move {
+        let mut in_flight_tx = Some(in_flight_tx);
+        let mut release_rx = Some(release_rx);
+        loop {
+            let mut socket = tokio::select! {
+                _ = &mut done_rx => break,
+                accepted = listener.accept() => accepted.unwrap().0,
+            };
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            if let Some(tx) = in_flight_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.take() {
+                let _ = rx.await;
+            }
+            let answer =
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let _ = socket.write_all(answer).await;
+            let _ = socket.shutdown().await;
+        }
+    };
+
+    let loader = async {
+        let result = reg.get_or_load("tok-evicted", "cell/evicted").await;
+        let _ = done_tx.send(());
+        result
+    };
+
+    let evictor = async {
+        in_flight_rx.await.unwrap();
+        assert!(reg.remove("tok-evicted").is_none());
+        release_tx.send(()).unwrap();
+    };
+
+    let ((), loaded, ()) = tokio::join!(server, loader, evictor);
+    let loaded = loaded.expect("in-flight caller still receives the loaded config");
+    assert_eq!(loaded.config["model_type"].as_str(), Some("phi3_v"));
+    assert!(
+        reg.get("tok-evicted").is_none(),
+        "evicted tokenizer must not leave an orphaned entry in MultimodalConfigRegistry"
+    );
+    assert!(reg.entries.is_empty());
+}
+
+fn write_test_model_dir(model_type: &str) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("config.json"),
+        format!(r#"{{"model_type":"{model_type}"}}"#),
+    )
+    .unwrap();
+    tmp
+}
+
+type PausedLoad<'a> = (
+    Pin<Box<dyn Future<Output = Result<Arc<MultimodalModelConfig>>> + 'a>>,
+    oneshot::Sender<Result<std::path::PathBuf>>,
+);
+
+async fn paused_load<'a>(
+    reg: &'a MultimodalConfigRegistry,
+    tokenizer_id: &'a str,
+    source: &'a str,
+) -> PausedLoad<'a> {
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let mut load: Pin<Box<dyn Future<Output = Result<Arc<MultimodalModelConfig>>> + 'a>> = Box::pin(
+        reg.get_or_load_with(tokenizer_id, source, move || async move {
+            let _ = entered_tx.send(());
+            release_rx.await.unwrap()
+        }),
+    );
+    tokio::select! {
+        _ = &mut load => panic!("load for '{tokenizer_id}' must stay paused"),
+        res = entered_rx => res.unwrap(),
+    }
+    (load, release_tx)
+}
+
+#[tokio::test]
+async fn registry_get_or_load_concurrent_loads_share_cached_entry_and_evict_cleanly() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-live", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-live", &source).await;
+
+    release1.send(Ok(dir.path().to_path_buf())).unwrap();
+    let first = load1.await.unwrap();
+    assert!(Arc::ptr_eq(&first, &reg.get("tok-live").unwrap()));
+
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
+    let second = load2.await.unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(reg.entries.len(), 1);
+
+    let removed = reg.remove("tok-live").expect("remove drops cached entry");
+    assert!(Arc::ptr_eq(&removed, &first));
+    assert!(reg.get("tok-live").is_none());
+    assert!(reg.entries.is_empty());
+}
+
+#[tokio::test]
+async fn registry_get_or_load_eviction_skips_caching_for_all_concurrent_loads() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-both", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-both", &source).await;
+
+    assert!(reg.remove("tok-both").is_none());
+    release1.send(Ok(dir.path().to_path_buf())).unwrap();
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
+    assert_eq!(load1.await.unwrap().config["model_type"], "phi3_v");
+    assert_eq!(load2.await.unwrap().config["model_type"], "phi3_v");
+    assert!(reg.get("tok-both").is_none());
+    assert!(reg.entries.is_empty());
+}
+
+#[tokio::test]
+async fn registry_get_or_load_eviction_after_first_commit_prevents_sibling_reinsert() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-half", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-half", &source).await;
+
+    release1.send(Ok(dir.path().to_path_buf())).unwrap();
+    let first = load1.await.unwrap();
+    assert!(Arc::ptr_eq(&reg.remove("tok-half").unwrap(), &first));
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
+    assert_eq!(load2.await.unwrap().config["model_type"], "phi3_v");
+    assert!(reg.get("tok-half").is_none());
+    assert!(reg.entries.is_empty());
+}
+
+#[tokio::test]
+async fn registry_get_or_load_stale_epoch_completion_does_not_disturb_new_epoch() {
+    let phi_dir = write_test_model_dir("phi3_v");
+    let llama_dir = write_test_model_dir("llama");
+    let phi_source = phi_dir.path().to_string_lossy().into_owned();
+    let llama_source = llama_dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-epoch", &phi_source).await;
+    assert!(reg.remove("tok-epoch").is_none());
+    let (load2, release2) = paused_load(&reg, "tok-epoch", &llama_source).await;
+
+    release1.send(Ok(phi_dir.path().to_path_buf())).unwrap();
+    assert_eq!(load1.await.unwrap().config["model_type"], "phi3_v");
+    assert!(reg.get("tok-epoch").is_none());
+
+    release2.send(Ok(llama_dir.path().to_path_buf())).unwrap();
+    let second = load2.await.unwrap();
+    assert_eq!(second.config["model_type"], "llama");
+    assert!(Arc::ptr_eq(&reg.get("tok-epoch").unwrap(), &second));
+    assert!(reg.remove("tok-epoch").is_some());
+    assert!(reg.entries.is_empty());
+}
+
+#[tokio::test]
+async fn registry_get_or_load_stale_epoch_error_does_not_disturb_new_epoch() {
+    let phi_dir = write_test_model_dir("phi3_v");
+    let llama_dir = write_test_model_dir("llama");
+    let phi_source = phi_dir.path().to_string_lossy().into_owned();
+    let llama_source = llama_dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-epoch-err", &phi_source).await;
+    assert!(reg.remove("tok-epoch-err").is_none());
+    let (load2, release2) = paused_load(&reg, "tok-epoch-err", &llama_source).await;
+
+    release1
+        .send(Err(anyhow::anyhow!("stale load failed")))
+        .unwrap();
+    assert!(load1.await.is_err());
+
+    release2.send(Ok(llama_dir.path().to_path_buf())).unwrap();
+    let second = load2.await.unwrap();
+    assert!(Arc::ptr_eq(&reg.get("tok-epoch-err").unwrap(), &second));
+    assert!(reg.remove("tok-epoch-err").is_some());
+    assert!(reg.entries.is_empty());
+}
+
+#[tokio::test]
+async fn registry_get_or_load_late_completion_does_not_overwrite_inserted_config() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, release1) = paused_load(&reg, "tok-insert", &source).await;
+    let preloaded = Arc::new(MultimodalModelConfig::new(
+        serde_json::json!({"model_type": "llama"}),
+        PreProcessorConfig::default(),
+        None,
+    ));
+    reg.insert("tok-insert".to_string(), Arc::clone(&preloaded));
+
+    release1.send(Ok(dir.path().to_path_buf())).unwrap();
+    assert_eq!(load1.await.unwrap().config["model_type"], "phi3_v");
+    assert!(Arc::ptr_eq(&reg.get("tok-insert").unwrap(), &preloaded));
+}
+
+#[tokio::test]
+async fn registry_get_or_load_cleans_up_inflight_entry_on_error() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let err = reg
+        .get_or_load_with("tok-err", &source, || async {
+            Err(anyhow::anyhow!("resolve failed"))
+        })
+        .await;
+    assert!(err.is_err());
+    assert!(reg.entries.is_empty());
+
+    let loaded = reg.get_or_load("tok-err", &source).await.unwrap();
+    assert!(Arc::ptr_eq(&loaded, &reg.get("tok-err").unwrap()));
+    assert!(reg.remove("tok-err").is_some());
+    assert!(reg.entries.is_empty());
+}
+
+#[tokio::test]
+async fn registry_get_or_load_cleans_up_inflight_entry_on_cancellation() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (cancelled, _release) = paused_load(&reg, "tok-cancel", &source).await;
+    assert_eq!(reg.entries.len(), 1);
+    drop(cancelled);
+    assert!(reg.entries.is_empty());
+}
+
+#[tokio::test]
+async fn registry_get_or_load_partial_cancellation_preserves_sibling_load() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, _release1) = paused_load(&reg, "tok-partial", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-partial", &source).await;
+
+    drop(load1);
+    assert_eq!(reg.entries.len(), 1);
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
+    let loaded = load2.await.unwrap();
+    assert!(Arc::ptr_eq(&loaded, &reg.get("tok-partial").unwrap()));
+}
+
+#[tokio::test]
+async fn registry_get_or_load_drop_after_sibling_commit_preserves_cached_entry() {
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let reg = MultimodalConfigRegistry::new();
+
+    let (load1, _release1) = paused_load(&reg, "tok-drop-after-commit", &source).await;
+    let (load2, release2) = paused_load(&reg, "tok-drop-after-commit", &source).await;
+
+    release2.send(Ok(dir.path().to_path_buf())).unwrap();
+    let cached = load2.await.unwrap();
+    assert!(Arc::ptr_eq(
+        &cached,
+        &reg.get("tok-drop-after-commit").unwrap()
+    ));
+
+    drop(load1);
+    assert!(Arc::ptr_eq(
+        &cached,
+        &reg.get("tok-drop-after-commit").unwrap()
+    ));
+    assert_eq!(reg.entries.len(), 1);
+}
+
+#[tokio::test]
+async fn registry_with_tokenizer_registry_skips_caching_when_evicted_before_load() {
+    use axum::http::StatusCode;
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
+
+    use crate::{app_context::testing::live_app_context, endpoints::tokenize::remove_tokenizer};
+
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let app_context = live_app_context();
+
+    let tok: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    app_context
+        .tokenizer_registry
+        .load("tok-pre-evicted", "model-evicted", &source, || {
+            let tok = Arc::clone(&tok);
+            async move { Ok(tok) }
+        })
+        .await
+        .unwrap();
+
+    let response = remove_tokenizer(&app_context, "tok-pre-evicted").await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let loaded = app_context
+        .multimodal_config_registry
+        .get_or_load("tok-pre-evicted", &source)
+        .await
+        .expect("caller still receives the loaded config");
+    assert_eq!(loaded.config["model_type"].as_str(), Some("phi3_v"));
+    assert!(app_context
+        .multimodal_config_registry
+        .get("tok-pre-evicted")
+        .is_none());
+    assert!(app_context.multimodal_config_registry.entries.is_empty());
+
+    app_context
+        .tokenizer_registry
+        .load("tok-live", "model-live", &source, || {
+            let tok = Arc::clone(&tok);
+            async move { Ok(tok) }
+        })
+        .await
+        .unwrap();
+
+    let first = app_context
+        .multimodal_config_registry
+        .get_or_load("tok-live", &source)
+        .await
+        .unwrap();
+    let second = app_context
+        .multimodal_config_registry
+        .get_or_load("tok-live", &source)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(app_context
+        .multimodal_config_registry
+        .get("tok-live")
+        .is_some());
+
+    let response = remove_tokenizer(&app_context, "tok-live").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(app_context
+        .multimodal_config_registry
+        .get("tok-live")
+        .is_none());
+    assert!(app_context.multimodal_config_registry.entries.is_empty());
+}
+
+#[tokio::test]
+async fn registry_with_tokenizer_registry_skips_caching_when_evicted_mid_flight() {
+    use axum::http::StatusCode;
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
+
+    use crate::{app_context::testing::live_app_context, endpoints::tokenize::remove_tokenizer};
+
+    let dir = write_test_model_dir("phi3_v");
+    let source = dir.path().to_string_lossy().into_owned();
+    let app_context = live_app_context();
+
+    let tok: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    app_context
+        .tokenizer_registry
+        .load("tok-mid-evicted", "model-mid-evicted", &source, || {
+            let tok = Arc::clone(&tok);
+            async move { Ok(tok) }
+        })
+        .await
+        .unwrap();
+
+    let (load, release) = paused_load(
+        &app_context.multimodal_config_registry,
+        "tok-mid-evicted",
+        &source,
+    )
+    .await;
+
+    let response = remove_tokenizer(&app_context, "tok-mid-evicted").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(app_context.multimodal_config_registry.entries.is_empty());
+
+    release.send(Ok(dir.path().to_path_buf())).unwrap();
+    let loaded = load
+        .await
+        .expect("in-flight caller still receives the loaded config");
+    assert_eq!(loaded.config["model_type"].as_str(), Some("phi3_v"));
+    assert!(app_context
+        .multimodal_config_registry
+        .get("tok-mid-evicted")
+        .is_none());
+    assert!(app_context.multimodal_config_registry.entries.is_empty());
 }

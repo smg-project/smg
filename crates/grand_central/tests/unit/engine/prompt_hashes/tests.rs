@@ -7,7 +7,6 @@ use crate::{
 };
 
 const BLOCK_SIZE: u32 = 16;
-/// A text of two windows and a tail, at a block of sixteen tokens.
 const RECORDED_TEXT: &str = "A request's text is hashed by windows of its bytes, as deep as \
                                  the generation reads, and a tail shorter than one window gives \
                                  no hash at all.";
@@ -15,7 +14,6 @@ const RECORDED_TOKENS: [u64; 2] = [0xea06_fc71_a5ee_6e88, 0x1fbf_39bd_106b_e0b5]
 const RECORDED_SCOPED_TOKENS: [u64; 2] = [0x3c6f_83b1_c88e_dc76, 0xcbfd_d2b6_595c_c9c6];
 const RECORDED_WINDOWS: [u64; 2] = [0xc67b_5989_9662_3ba3, 0x627b_9253_c3e5_d0f8];
 
-/// The cache-aware preset reads both token blocks and text windows.
 fn document() -> AppliedSpec {
     let document = PolicySpec::preset("cache_aware").expect("the preset");
     AppliedSpec::validate(&document).expect("the preset validates")
@@ -63,7 +61,6 @@ fn a_prompts_hashes_are_the_recorded_ones() {
     assert_eq!((facts.prompt_tokens, facts.prompt_chars), (0, chars));
 }
 
-/// A recorded block size of zero gives no hashes. Only an absent size falls back to the spec.
 #[test]
 fn a_model_with_no_block_size_of_record_is_hashed_by_the_documents() {
     let document = document();
@@ -109,7 +106,6 @@ fn a_tail_shorter_than_a_block_gives_no_hash() {
     assert_eq!(facts.prompt_tokens, BLOCK_SIZE + 1);
 }
 
-/// Like the classic prefix policy, hash a short nonempty prompt in full when depth permits.
 #[test]
 fn a_prompt_under_one_block_states_one_block_of_what_it_has() {
     let tokens = |tokens: &[u32]| hashed(Some(tokens), None, HashSeeds::PLAIN);
@@ -143,7 +139,6 @@ fn a_prompt_under_one_block_states_one_block_of_what_it_has() {
     }
 }
 
-/// Each nonzero token, character or byte count takes precedence independently.
 #[test]
 fn a_prompt_size_the_facts_hold_wins_over_the_hashings_count() {
     let seeds = HashSeeds {
@@ -183,7 +178,6 @@ fn a_prompt_size_the_facts_hold_wins_over_the_hashings_count() {
 /// For text alone, `prompt_size()` uses four bytes per token even without a character scan.
 #[test]
 fn a_text_alone_states_its_length_in_characters_where_a_stage_reads_a_size() {
-    // Text alone supplies bytes under any spec and no token count. With IDs, omit both lengths.
     let sized = document();
     let plain = PolicySpec::preset("round_robin").expect("the preset");
     let plain = AppliedSpec::validate(&plain).expect("the preset validates");
@@ -213,7 +207,6 @@ fn beside_the_block_size(facts: &RequestFacts<'_>) -> (Vec<u64>, HashKind, u64, 
     )
 }
 
-/// When no blocks are read, placement uses `sizes_into`. Block size 0 selects the view's size.
 #[cfg(feature = "in-process")]
 #[test]
 fn sizes_written_with_no_value_made_are_the_ones_the_value_writes() {
@@ -256,7 +249,6 @@ fn sizes_written_with_no_value_made_are_the_ones_the_value_writes() {
                 let value =
                     PromptHashes::under_document(&spec, Some(BLOCK_SIZE), tokens, text, seeds);
                 let mut by_value = holding();
-                // A request with no prompt makes no value.
                 if tokens.is_some() || text.is_some() {
                     value.write_to(&mut by_value);
                 }
@@ -284,7 +276,6 @@ fn sizes_written_with_no_value_made_are_the_ones_the_value_writes() {
     );
 }
 
-/// Even at zero depth, `under_document` records the model's block size for a token prompt.
 #[test]
 fn no_block_is_hashed_past_the_documents_depth() {
     let spec = document();
@@ -353,7 +344,6 @@ fn the_hashing_alone_reads_the_block_size_and_the_depth_it_is_handed() {
     assert_eq!(written(&first).block_hashes, &RECORDED_WINDOWS[..1]);
 }
 
-/// With neither form, keep the partition seed without asking for a block size.
 #[test]
 fn token_ids_win_over_a_text_and_a_prompt_with_neither_has_no_hashes() {
     let document = document();
@@ -419,4 +409,15 @@ fn the_default_depth_hashes_past_256_blocks_up_to_4096() {
     let over: Vec<u32> = (0..4_100 * block as u32).collect();
     let capped = hashed(Some(&over), None, HashSeeds::PLAIN);
     assert_eq!(written(&capped).block_hashes.len(), 4_096);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn keep_held_tokens_round_trips_zero_and_u32_max() {
+    let hashes = PromptHashes::default();
+    assert_eq!(hashes.held_tokens(), None);
+    for tokens in [0, 1, u32::MAX - 1, u32::MAX] {
+        hashes.keep_held_tokens(tokens);
+        assert_eq!(hashes.held_tokens(), Some(tokens));
+    }
 }

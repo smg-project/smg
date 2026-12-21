@@ -8,9 +8,6 @@ fn touch(dir: &Path, name: &str) {
     fs::write(dir.join(name), name).unwrap();
 }
 
-/// The exact names in list order, then the suffix families each sorted;
-/// weights, docs, nested files, lookalikes and directories stay out, as
-/// with the Python builder.
 #[test]
 fn selection_matches_the_python_builder() {
     let dir = tempfile::tempdir().unwrap();
@@ -62,8 +59,6 @@ fn selection_matches_the_python_builder() {
     }
 }
 
-/// Nothing selected (an empty or missing directory) is the Python
-/// builder's `FileNotFoundError`, not an empty archive.
 #[test]
 fn an_empty_or_missing_directory_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -80,8 +75,6 @@ fn an_empty_or_missing_directory_is_an_error() {
     }
 }
 
-/// Full `CHUNK_SIZE` frames with an empty fingerprint, the remainder (or
-/// the only frame) carrying it; an exact multiple adds no empty frame.
 #[test]
 fn chunks_carry_the_fingerprint_on_the_last_frame_only() {
     let bundle = TokenizerBundle {
@@ -107,8 +100,6 @@ fn chunks_carry_the_fingerprint_on_the_last_frame_only() {
     assert_eq!(chunks[0].sha256, "def");
 }
 
-/// The archive is what the Router reads back: Deflate entries named
-/// relative to the directory, contents intact, fingerprint matching.
 #[test]
 fn bundle_is_a_deflate_zip_of_the_selection() {
     let dir = tempfile::tempdir().unwrap();

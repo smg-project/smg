@@ -400,7 +400,6 @@ The last column names the crate's own features that a feature turns on directly.
 | `fs-watch` | The file system's change notices wake the watch of a spec file. It brings the discovery crate's watch on a directory, with no provider. | `operator`, `in-process` |
 | `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
 | `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
-| `client` | `follower` and `controller` together: what it built before `follower` stood. | `follower`, `controller` |
 | `discovery` | A worker discovery provider that the controller runs. See [Worker discovery](service.md#worker-discovery). | `controller` |
 | `kubernetes` | The namespaced Lease backend. | |
 | `test-util` | Support for the crate's tests and benches. | |
@@ -742,8 +741,6 @@ The lists below take the rows in that order.
 - It stands no further than the first load poll that finds the sample 30 seconds old.
   Past that poll the worker has no report.
 
-- Use `view.max_report_age_ms` to age out reports for the affected scorers and KV gates.
-
 - Overload is a separate latched verdict.
 
 **Requests in flight.**
@@ -1003,7 +1000,7 @@ These calls belong to a host's own code, not to a spec.
 
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 
-- The host reads `view.routing_key` for every binding, or the binding's sessions headers where the view names no key.
+- The host reads `view.routing_key` for every binding.
   Sending the header in a `DecideRequest` alone creates no key.
 
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.

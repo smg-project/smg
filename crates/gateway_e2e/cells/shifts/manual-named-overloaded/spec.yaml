@@ -7,6 +7,9 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id, x-setup]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   by-rule:
     filter: [not-overloaded]
@@ -20,7 +23,6 @@ admissions:
         - { limit: 8, metrics: [{ name: load.queued }] }
 sessions:
   sticky:
-    sticky_header: x-session-id
     assignment: min_group
 bindings:
   - match: { model: "*", header: { name: x-setup, values: ["on"] } }

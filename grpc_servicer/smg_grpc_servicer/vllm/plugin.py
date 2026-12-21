@@ -36,6 +36,11 @@ In ``EngineCore`` processes, :func:`register` also wraps
 a cache reset succeeds, pending KV events (including ``AllBlocksCleared``) are
 drained and published immediately instead of waiting for the next scheduler
 step.
+
+In the frontend process, :func:`register` (and ``smg_grpc_servicer.vllm.servicer``
+at import time) wraps ``MPClient._apply_ready_response``
+(:func:`smg_grpc_servicer.vllm.ready_capacity.install_ready_capacity_hook`) so
+each data-parallel rank retains its own profiled ``kv_cache_size_tokens``.
 """
 
 from __future__ import annotations
@@ -43,7 +48,6 @@ from __future__ import annotations
 import argparse
 import functools
 import importlib
-import importlib.abc
 import inspect
 import logging
 import os
@@ -61,11 +65,13 @@ from smg_grpc_servicer.vllm import (
     attach_vllm_logging,
     settle_logging,
 )
+from smg_grpc_servicer.vllm.import_hook import install_post_exec_finder
 from smg_grpc_servicer.vllm.launcher_switch import (
     LAUNCHER_MODULES,
     SUPPORTED_VLLM_RELEASES,
     install_launcher_switch,
 )
+from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
 
 logger = logging.getLogger(__name__)
 
@@ -382,42 +388,6 @@ def _wrap_engine_core_module(module: types.ModuleType) -> bool:
     return True
 
 
-class _EngineCoreLoader(importlib.abc.Loader):
-    def __init__(self, inner: Any) -> None:
-        self.inner = inner
-
-    def create_module(self, spec: Any) -> Any:
-        create = getattr(self.inner, "create_module", None)
-        return create(spec) if create is not None else None
-
-    def exec_module(self, module: types.ModuleType) -> None:
-        self.inner.exec_module(module)
-        _wrap_engine_core_module(module)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.inner, name)
-
-
-class _EngineCoreFinder(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-        if fullname != _ENGINE_CORE_MODULE:
-            return None
-        for finder in list(sys.meta_path):
-            if finder is self or not hasattr(finder, "find_spec"):
-                continue
-            spec = finder.find_spec(fullname, path, target)
-            if spec is not None:
-                loader = spec.loader
-                if (
-                    loader is not None
-                    and not isinstance(loader, _EngineCoreLoader)
-                    and hasattr(loader, "exec_module")
-                ):
-                    spec.loader = _EngineCoreLoader(loader)
-                return spec
-        return None
-
-
 class _PendingEngineCoreModule(types.ModuleType):
     """One-shot wrapper for ``vllm.v1.engine.core`` when registered mid-import."""
 
@@ -435,8 +405,7 @@ def install_kv_flush_hook() -> bool:
     one-shot post-import wrap if it is mid-import, and installs a meta-path
     hook for deferred imports so forked children inherit it without eagerly
     importing engine core on CLI invocations."""
-    if not any(isinstance(finder, _EngineCoreFinder) for finder in sys.meta_path):
-        sys.meta_path.insert(0, _EngineCoreFinder())
+    install_post_exec_finder(_ENGINE_CORE_MODULE, _wrap_engine_core_module)
     module = sys.modules.get(_ENGINE_CORE_MODULE)
     if module is None:
         return False
@@ -450,11 +419,13 @@ def install_kv_flush_hook() -> bool:
 def register() -> None:
     """The ``vllm.general_plugins`` entry point. Idempotent, and loaded in
     every vLLM process: it wraps the parser class's parse step, installs the
-    launcher switch's import hook, and hooks ``EngineCore.reset_prefix_cache``
-    to publish pending KV events."""
+    launcher switch's import hook, hooks ``EngineCore.reset_prefix_cache`` to
+    publish pending KV events, and hooks ``MPClient._apply_ready_response`` to
+    retain per-rank KV capacities."""
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     install_kv_flush_hook()
+    install_ready_capacity_hook()
     if getattr(FlexibleArgumentParser, _FLAG_MARK, False):
         return
     original = FlexibleArgumentParser.parse_known_args

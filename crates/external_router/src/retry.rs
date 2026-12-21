@@ -18,9 +18,8 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
     )
 }
 
-/// Response extension marking a response terminal for the retry layer regardless of status,
-/// for outcomes whose cause cannot clear inside a backoff window (the load-shed 503: its veto
-/// moves at the poll interval, not the retry interval).
+/// Marks a response terminal for the retry layer regardless of status, for causes that cannot clear
+/// inside a backoff window (the load-shed 503).
 #[derive(Debug, Clone, Copy)]
 pub struct NonRetryable;
 
@@ -29,23 +28,11 @@ pub fn mark_non_retryable(response: &mut Response) {
     response.extensions_mut().insert(NonRetryable);
 }
 
-/// The code of the gateway's answer to an upstream call the request timeout cut; the same on
-/// every path, so a client keys on one code whatever the transport.
+/// The same code on every path, so a client keys on one code whatever the transport.
 pub const REQUEST_TIMEOUT_CODE: &str = "call_upstream_timeout";
 
-/// Whether `error` is the request's own timeout on an upstream call: the client's budget
-/// (`--request-timeout-secs`, a worker's `timeout_secs`, a call's own bound) ran out while the
-/// request connected, waited for the head, or read the body.
-///
-/// Not a connect timeout (the worker was never reached; another may be), nor an OS-level timeout
-/// below the client (the worker's connection failing): both are routed around.
-///
-/// A total timeout that expires while connect is still pending reads as the request's own (the
-/// client marks no phase): the budget is per attempt, and a replay could not fit in what is left.
-/// So worker clients and the shared external-provider client keep the connect timeout below the
-/// request timeout (clamped where a configuration would not), and a dark host fails as a connect
-/// timeout. Whole seconds cannot go below one: under a 1 s request timeout the two timers race,
-/// and a dark host may read as the request's own.
+/// Not a connect timeout nor an OS-level timeout below the client; under a 1 s request timeout the
+/// connect and request timers race, and a dark host may read as the request's own.
 pub fn is_request_timeout(error: &reqwest::Error) -> bool {
     if !error.is_timeout() || error.is_connect() {
         return false;
@@ -63,18 +50,15 @@ pub fn is_request_timeout(error: &reqwest::Error) -> bool {
     true
 }
 
-/// A `504` under [`REQUEST_TIMEOUT_CODE`], terminal for the retry layer. The timeout is the
-/// operator's bound on a request, not a transient worker fault: a replay would run the work
-/// again on another worker and hold the client for a second timeout.
+/// A replay would run the work again on another worker and hold the client for a second timeout.
 pub fn request_timeout_response(message: impl Into<String>) -> Response {
     let mut response = gateway_timeout(REQUEST_TIMEOUT_CODE, message);
     mark_non_retryable(&mut response);
     response
 }
 
-/// Whether a response should be retried: a retryable status not marked terminal by the code
-/// that produced it. `should_retry` predicates should call this: `is_retryable_status` cannot
-/// see the marker and would retry a shed.
+/// `should_retry` predicates should call this: `is_retryable_status` cannot see the `NonRetryable`
+/// marker and would retry a shed.
 pub fn is_retryable_response(response: &Response) -> bool {
     response.extensions().get::<NonRetryable>().is_none() && is_retryable_status(response.status())
 }
@@ -83,7 +67,8 @@ pub fn is_retryable_response(response: &Response) -> bool {
 pub struct BackoffCalculator;
 
 impl BackoffCalculator {
-    /// Calculate backoff delay for a given attempt index (0-based).
+    /// The backoff after attempt `attempt` (0-based): exponential, capped at `max_backoff_ms`, then
+    /// jittered.
     pub fn calculate_delay(config: &RetryConfig, attempt: u32) -> Duration {
         let pow = config.backoff_multiplier.powi(attempt as i32);
         let delay_ms = ((config.initial_backoff_ms as f32 * pow) as u64).min(config.max_backoff_ms);
@@ -113,7 +98,8 @@ pub enum RetryError {
 pub struct RetryExecutor;
 
 impl RetryExecutor {
-    /// Executes an async operation with retries and backoff; `operation` gets the attempt index.
+    /// Runs `operation`, given the attempt index, up to `max_retries` times in all (at least once)
+    /// with backoff between tries; `Err` once every try failed.
     pub async fn execute_with_retry<F, Fut, T>(
         config: &RetryConfig,
         mut operation: F,
@@ -139,28 +125,6 @@ impl RetryExecutor {
     }
 
     /// Executes an operation that returns an HTTP `Response`, with retries and backoff.
-    ///
-    /// - `operation(attempt)`: one attempt (0-based); do per-attempt bookkeeping (load tracking,
-    ///   circuit-breaker outcome) inside it.
-    /// - `should_retry(&response, attempt)`: returning false returns the response as is.
-    /// - `on_backoff(delay, next_attempt)`: called before sleeping between attempts.
-    /// - `on_exhausted()`: called when all attempts are used.
-    ///
-    /// Example:
-    /// ```ignore
-    /// let resp = RetryExecutor::execute_response_with_retry(
-    ///     &retry_cfg,
-    ///     |attempt| async move {
-    ///         let worker = select_cb_aware_worker()?;
-    ///         let resp = send_request(worker).await;
-    ///         worker.record_outcome(resp.status().is_success());
-    ///         resp
-    ///     },
-    ///     |res, _| matches!(res.status(), StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS | StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT),
-    ///     |delay, _attempt| { /* record backoff metrics */ },
-    ///     || { /* record retries exhausted */ },
-    /// ).await;
-    /// ```
     pub async fn execute_response_with_retry<Op, Fut, ShouldRetry, OnBackoff, OnExhausted>(
         config: &RetryConfig,
         mut operation: Op,

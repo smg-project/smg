@@ -11,7 +11,6 @@ use crate::{
 };
 
 impl Gateways {
-    /// Reading marks mismatches as reported. Sizes are in tokens per block, spec first.
     fn unlike(&self) -> Vec<(String, u32, u32)> {
         let mut unsaid = self.unlike_block_sizes();
         unsaid.sort();
@@ -105,7 +104,6 @@ fn each_model_of_another_block_size_is_said_by_itself() {
     assert!(gateways.unlike().is_empty(), "each said once");
 }
 
-/// A pass under a spec that reads no blocks forgets which size mismatches it reported.
 #[test]
 fn a_document_that_reads_no_block_says_no_block_size() {
     let (_elector, store, sizes, gateways) = reading(true);
@@ -183,4 +181,22 @@ fn the_leaders_sweep_alone_says_the_block_sizes() {
     stands(&store, "cache_aware", 1, 16);
     stores_by(&sizes, "wide", 32);
     assert!(gateways.unlike().is_empty(), "no tables to read");
+}
+
+#[test]
+fn an_unset_view_block_size_says_no_mismatch() {
+    let (_elector, store, sizes, gateways) = reading(true);
+    let mut document = PolicySpec::preset("cache_aware").expect("the preset");
+    document.generation = 1;
+    document.view.block_size = None;
+    let spec = AppliedSpec::validate(&document).expect("the preset validates");
+    store.apply(spec).expect("first generation");
+    stores_by(&sizes, "wide", 256);
+    assert!(
+        gateways.unlike().is_empty(),
+        "unset view.block_size warns nothing"
+    );
+
+    stands(&store, "cache_aware", 2, 16);
+    assert_eq!(gateways.unlike(), [said("wide", 16, 256)]);
 }

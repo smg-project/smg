@@ -1,33 +1,16 @@
-//! Splits a run of interleaved RGB pixels into three channel runs: the inner step of the patch
-//! layouts that store a patch channel by channel.
-//!
-//! - AArch64: the vector unit's de-interleaving load reads sixteen pixels into three planes.
-//! - x86-64: three byte shuffles per plane gather sixteen pixels.
-//! - Elsewhere: a plain loop.
-//!
-//! Pure copies, so every path writes the same bytes.
-//!
-//! The AArch64 path is the module's only use of `core::arch` vector loads and stores, hence the
-//! local override of the workspace-wide `unsafe_code = "deny"`; every pointer it forms comes from
-//! an exact-size chunk of a slice. The x86-64 path carries no `unsafe`: `multiversion` selects its
-//! AVX2 clone at the first call, and every vector word enters and leaves it through a `bytemuck`
-//! cast of an exact-size byte array.
+//! Splits a run of interleaved RGB pixels into three channel runs, the inner step of the
+//! channel-by-channel patch layouts.
 #![cfg_attr(target_arch = "aarch64", allow(unsafe_code))]
 
 #[cfg(test)]
 use std::cell::Cell;
 
-/// The run splitter for this machine: the vector path where the vector unit was detected, the
-/// scalar one otherwise. Only [`detect`](Self::detect) (and the test-only `scalar`) builds one, so
-/// the vector call rests on a detection of its own, not on a flag a caller passes. Detect once,
-/// then split many runs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RgbSplitter {
     vector: bool,
 }
 
 impl RgbSplitter {
-    /// The splitter for this machine, the detection done once.
     #[must_use]
     pub(crate) fn detect() -> Self {
         #[cfg(target_arch = "aarch64")]
@@ -39,7 +22,6 @@ impl RgbSplitter {
         Self { vector }
     }
 
-    /// The scalar path, for comparing the two.
     #[cfg(test)]
     pub(crate) fn scalar() -> Self {
         Self { vector: false }
@@ -50,7 +32,6 @@ impl RgbSplitter {
         self.vector
     }
 
-    /// `pixels` (`3 * n` bytes, interleaved) into `r`, `g` and `b` (`n` bytes each).
     #[inline]
     pub(crate) fn split(self, pixels: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
         debug_assert_eq!(pixels.len(), r.len() * 3);
@@ -72,10 +53,6 @@ impl RgbSplitter {
         split_scalar(pixels, r, g, b);
     }
 
-    /// Runs of `run` pixels that lie `stride` pixels apart in `pixels` (run `k` starts at pixel
-    /// `k * stride`), into `r`, `g` and `b`, where they lie back to back (`run` bytes each, one
-    /// run per `run` bytes of `r`). Takes the rows of a patch in one call, so the vector path is
-    /// entered once rather than once a row.
     #[inline]
     pub(crate) fn split_rows(
         self,
@@ -101,13 +78,8 @@ impl RgbSplitter {
         });
     }
 
-    /// [`split_rows`](Self::split_rows) for runs of eight to fifteen pixels (the rows of a
-    /// fourteen-pixel patch). On the vector path a run of fourteen with 48 bytes left from its
-    /// row's start is one sixteen-pixel step (two eight-pixel steps only when fewer than 48 bytes
-    /// remain); every other run of eight to fifteen takes its one or two eight-pixel steps in
-    /// place, with no call a row. `pixels` may extend past the last run: pass the rest of the
-    /// frame, not a slice ending at the last pixel. Every other path splits each row as
-    /// `split_rows` does.
+    /// `pixels` may extend past the last run: pass the rest of the frame, not a slice ending at the
+    /// last pixel.
     #[inline]
     pub(crate) fn split_rows_short(
         self,
@@ -142,38 +114,25 @@ impl RgbSplitter {
     }
 }
 
-/// The shortest run [`RgbSplitter::split_rows_short`] takes: one eight-pixel step fits in a row.
-/// Sub-patch rows shorter than this keep a splitter call a row in the image layouts.
+/// The shortest run RgbSplitter::split_rows_short takes: one eight-pixel step fits in a row.
 pub(crate) const SHORT_RUN: usize = 8;
 
-/// The shortest sub-patch row the image layouts send to [`RgbSplitter::split_rows`]: one
-/// sixteen-pixel step. Rows from [`SHORT_RUN`] up to one below this go to `split_rows_short`.
 pub(crate) const WHOLE_RUN: usize = 16;
 
 #[cfg(test)]
 thread_local! {
-    /// Calls of [`RgbSplitter::split_rows_short`] on this thread.
     static SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
-    /// Calls of [`RgbSplitter::split_rows`] on this thread.
     static WHOLE_CALLS: Cell<usize> = const { Cell::new(0) };
-    /// Eight-pixel steps of the vector path on this thread, from whichever split took them.
     static EIGHT_STEPS: Cell<usize> = const { Cell::new(0) };
-    /// Entries of the x86-64 split of one run on this thread, one per [`RgbSplitter::split`] the
-    /// vector path takes: a split of rows that fell back to a call a row shows here.
     static ONE_RUN_ENTRIES: Cell<usize> = const { Cell::new(0) };
 }
 
-/// What the calling thread has split so far, as counts.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SplitCounts {
-    /// Calls of [`RgbSplitter::split_rows`].
     pub(crate) whole: usize,
-    /// Calls of [`RgbSplitter::split_rows_short`].
     pub(crate) short: usize,
-    /// Eight-pixel steps of the vector path.
     pub(crate) eight_steps: usize,
-    /// Entries of the x86-64 split of one run.
     pub(crate) one_run_entries: usize,
 }
 
@@ -187,7 +146,6 @@ pub(crate) fn split_counts() -> SplitCounts {
     }
 }
 
-/// The loop of [`RgbSplitter::split_rows`], each run split by `split`.
 #[inline]
 fn split_rows_with(
     pixels: &[u8],
@@ -228,8 +186,6 @@ fn split_scalar(pixels: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
 mod neon {
     use core::arch::aarch64::{vld3_u8, vld3q_u8, vst1_u8, vst1q_u8};
 
-    /// Sixteen pixels per de-interleaving load, then eight, then the rest
-    /// one by one; every load and store on an exact-size chunk.
     #[target_feature(enable = "neon")]
     pub(super) fn split(pixels: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
         let (wide, rest) = pixels.as_chunks::<48>();
@@ -242,8 +198,7 @@ mod neon {
             .zip(g_wide.iter_mut())
             .zip(b_wide.iter_mut())
         {
-            // SAFETY: `pixels` is 48 bytes (sixteen pixels); `r`, `g`, `b`
-            // are sixteen bytes each.
+            // SAFETY: `pixels` is 48 bytes (sixteen pixels); `r`, `g`, `b` are sixteen bytes each.
             unsafe {
                 let planes = vld3q_u8(pixels.as_ptr());
                 vst1q_u8(r.as_mut_ptr(), planes.0);
@@ -261,8 +216,7 @@ mod neon {
             .zip(g_half.iter_mut())
             .zip(b_half.iter_mut())
         {
-            // SAFETY: `pixels` is 24 bytes (eight pixels); `r`, `g`, `b` are
-            // eight bytes each.
+            // SAFETY: `pixels` is 24 bytes (eight pixels); `r`, `g`, `b` are eight bytes each.
             unsafe {
                 let planes = vld3_u8(pixels.as_ptr());
                 vst1_u8(r.as_mut_ptr(), planes.0);
@@ -274,17 +228,6 @@ mod neon {
     }
 }
 
-/// The x86-64 path: a plane of sixteen pixels is three byte shuffles, one per 16-byte word of the
-/// run, combined with two ors; eight pixels take one word and a half.
-///
-/// `multiversion` compiles each entry with AVX2 and without and selects the clone at the first
-/// call. The clone without AVX2 is the plain loop, reached only through a splitter built without
-/// the detection, which none is. No `unsafe`: the words move through `bytemuck` casts of
-/// exact-size arrays. The detection is the crate's for its other x86-64 paths; the shuffles need
-/// only SSSE3, which every AVX2 core has.
-///
-/// A build with AVX2 on for all of its code runs the plain loop and calls no kernel:
-/// `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(
     target_feature = "avx2",
@@ -298,13 +241,9 @@ pub(crate) mod avx2 {
 
     use multiversion::multiversion;
 
-    /// The body of an entry that `multiversion` compiles with AVX2 and without: `$kernel` in the
-    /// clone with AVX2, `$plain` in the other.
-    ///
-    /// A build with AVX2 on for all of its code (a `target-cpu` that has it) takes `$plain` in both
-    /// clones. `multiversion` does not dispatch there: it runs the clone that carries no
-    /// `target_feature` attribute, where `match_target!` still takes the AVX2 arm and a function
-    /// without the attribute may not call a kernel. `$plain` is compiled with the build's features.
+    /// With AVX2 on for the whole build, `multiversion` runs the clone without `target_feature`,
+    /// where `match_target!` still takes the AVX2 arm but a kernel call would need `unsafe`, so
+    /// both clones take `$plain`.
     macro_rules! kernel_or_plain {
         ($kernel:expr, $plain:expr $(,)?) => {{
             #[cfg(target_feature = "avx2")]
@@ -322,8 +261,6 @@ pub(crate) mod avx2 {
     }
     pub(crate) use kernel_or_plain;
 
-    /// `pixels` (`3 * n` bytes, interleaved) into `r`, `g` and `b` (`n`
-    /// bytes each).
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn split(pixels: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
         #[cfg(test)]
@@ -334,9 +271,6 @@ pub(crate) mod avx2 {
         );
     }
 
-    /// [`split`] for runs `stride` pixels apart, as
-    /// [`RgbSplitter::split_rows`](super::RgbSplitter::split_rows) lays
-    /// them out: one entry for every run.
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn split_rows(
         pixels: &[u8],
@@ -352,9 +286,6 @@ pub(crate) mod avx2 {
         );
     }
 
-    /// The vector path of
-    /// [`RgbSplitter::split_rows_short`](super::RgbSplitter::split_rows_short),
-    /// or the portable split a row where the CPU has no AVX2.
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn split_rows_short(
         pixels: &[u8],
@@ -378,9 +309,8 @@ pub(crate) mod avx2 {
         dst[6..14].copy_from_slice(&src[6..14]);
     }
 
-    /// Cold fallback for a fourteen-pixel row with fewer than 48 bytes left in `pixels`. Out of
-    /// line, so its six eight-pixel masks do not take registers beside the nine sixteen-pixel masks
-    /// of the hot loop in `split_rows_short_avx2`.
+    /// Out of line, so its six eight-pixel masks do not take registers beside the nine
+    /// sixteen-pixel masks of the hot loop.
     #[cold]
     #[inline(never)]
     #[target_feature(enable = "avx2")]
@@ -389,10 +319,6 @@ pub(crate) mod avx2 {
         split8_at(pixels, r, g, b, 6);
     }
 
-    /// Each run of eight to fifteen pixels in place. A run of fourteen (the rows of a 14x14 patch)
-    /// takes one [`deinterleave16`] step when 48 bytes remain from the row's start, writing each
-    /// plane as two overlapping eight-byte stores; only a row with fewer falls back to the cold
-    /// two-step [`split14_tail`]. Every other run keeps its one or two eight-pixel steps.
     #[target_feature(enable = "avx2")]
     fn split_rows_short_avx2(
         pixels: &[u8],
@@ -438,9 +364,6 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// The loop of [`split_rows`] with each run split in this clone. A run of sixteen pixels (the
-    /// rows of a sixteen-pixel patch) is one step in place: no call to [`split_avx2`], no length
-    /// test a row.
     #[target_feature(enable = "avx2")]
     fn split_rows_avx2(
         pixels: &[u8],
@@ -477,9 +400,7 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// The shuffle-mask byte that takes source byte `src` of a run when it
-    /// lies in 16-byte word `word` of the run, and zero (`0x80`) when it does
-    /// not, so the or of one shuffle per word gathers the whole.
+    /// `0x80` makes the shuffle write zero, so the or of one shuffle per word gathers the whole.
     pub(crate) const fn place(src: usize, word: usize) -> u8 {
         if src / 16 == word {
             (src % 16) as u8
@@ -488,12 +409,7 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// The masks that gather one plane of `pixels` pixels from the run's
-    /// `WORDS` words: output byte `i` is source byte `3 i + channel`.
-    /// Sixteen pixels span three words; eight pixels span a word and a half,
-    /// the rest of the plane zero.
     const fn plane_masks<const WORDS: usize>(channel: usize, pixels: usize) -> [[u8; 16]; WORDS] {
-        // The words hold the three channel bytes of every pixel.
         assert!(3 * pixels <= 16 * WORDS);
         let mut masks = [[0x80; 16]; WORDS];
         let mut word = 0;
@@ -514,7 +430,6 @@ pub(crate) mod avx2 {
     const GREEN8: [[u8; 16]; 2] = plane_masks(1, 8);
     const BLUE8: [[u8; 16]; 2] = plane_masks(2, 8);
 
-    /// One plane of sixteen pixels from the run's three words.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn plane16(words: [__m128i; 3], masks: &[[u8; 16]; 3]) -> __m128i {
@@ -527,8 +442,6 @@ pub(crate) mod avx2 {
         )
     }
 
-    /// Sixteen interleaved pixels (48 bytes) as their three planes of
-    /// sixteen bytes.
     #[inline]
     #[target_feature(enable = "avx2")]
     pub(in crate::vision) fn deinterleave16(run: [u8; 48]) -> [[u8; 16]; 3] {
@@ -540,9 +453,6 @@ pub(crate) mod avx2 {
         ]
     }
 
-    /// The inverse: the masks that spread one `plane` over the three output
-    /// words, where output word `k`'s byte `i` is byte `(16 k + i) / 3` of
-    /// plane `(16 k + i) % 3`.
     const fn interleave_masks(plane: usize) -> [[u8; 16]; 3] {
         let mut masks = [[0x80; 16]; 3];
         let mut k = 0;
@@ -563,8 +473,6 @@ pub(crate) mod avx2 {
     const GREEN_OUT: [[u8; 16]; 3] = interleave_masks(1);
     const BLUE_OUT: [[u8; 16]; 3] = interleave_masks(2);
 
-    /// Three planes of sixteen bytes as sixteen interleaved pixels (48
-    /// bytes): the inverse of [`deinterleave16`].
     #[inline]
     #[target_feature(enable = "avx2")]
     pub(crate) fn interleave16(planes: [[u8; 16]; 3]) -> [u8; 48] {
@@ -581,7 +489,6 @@ pub(crate) mod avx2 {
         bytemuck::must_cast([word(0), word(1), word(2)])
     }
 
-    /// One plane of eight pixels from the run's word and a half.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn plane8(words: [__m128i; 2], masks: &[[u8; 16]; 2]) -> [u8; 8] {
@@ -613,10 +520,8 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// Sixteen pixels per step, or eight for a run under sixteen. A tail
-    /// shorter than the step is one more step over the run's last pixels,
-    /// which rewrites the pixels the two steps share with the same bytes.
-    /// Only a run under eight pixels goes one by one.
+    /// A tail shorter than the step is one more step over the run's last pixels, rewriting the
+    /// shared pixels with the same bytes.
     #[target_feature(enable = "avx2")]
     fn split_avx2(pixels: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
         let run = r.len();
@@ -658,8 +563,6 @@ pub(crate) mod avx2 {
 mod tests {
     use super::*;
 
-    /// Every run length from 0 to 40 pixels splits into the pixels' bytes in order, on the vector
-    /// path and the scalar one alike.
     #[test]
     fn every_run_length_splits_into_its_channels() {
         for n in 0..=40 {
@@ -678,8 +581,6 @@ mod tests {
         }
     }
 
-    /// Five runs of every length from 1 to 40 at stride `run` and `run + 13`, the input ending
-    /// where the last run ends: each channel holds the pixels' bytes run by run, on both paths.
     #[test]
     fn rows_a_stride_apart_split_into_runs_back_to_back() {
         let rows = 5;
@@ -706,8 +607,6 @@ mod tests {
         }
     }
 
-    /// `split_rows_short` equals the scalar split at the 14-pixel borders (48-byte edge, row counts
-    /// not a multiple of 14) and for every other run of 8..=15 at tight and wide strides.
     #[test]
     fn short_row_split_14_borders_and_other_short_runs_equal_scalar() {
         let vector = RgbSplitter::detect();
@@ -730,17 +629,14 @@ mod tests {
             after.eight_steps - before.eight_steps
         };
 
-        // 0) Empty output with an empty input exercises the r.is_empty() guard.
         vector.split_rows_short(&[], 14, &mut [], &mut [], &mut [], 14);
         scalar.split_rows_short(&[], 14, &mut [], &mut [], &mut [], 14);
 
-        // 1) One 14x14 patch (no bytes behind the last pixel) and row counts not a multiple of 14.
         for rows in [1usize, 2, 3, 5, 13, 14, 15, 29] {
             for stride in [14usize, 15, 16, 27] {
                 let min_len = 3 * ((rows - 1) * stride + 14);
-                // `extra` bytes follow the last row's 42. 0 and 5 leave 42 and 47 bytes from the
-                // row's start (cold tail); 6, 42, 47 and 48 leave 48 or more (sixteen-pixel
-                // path). Where kernels run, the cold tail's two eight-pixel steps are counted.
+                // 0 and 5 leave 42 and 47 bytes from the row's start (cold tail); 6, 42, 47 and 48
+                // leave 48 or more (sixteen-pixel path).
                 for extra in [0usize, 5, 6, 42, 47, 48] {
                     let pixels: Vec<u8> = (0..min_len + extra)
                         .map(|i| (i.wrapping_mul(41) % 251) as u8)
@@ -755,8 +651,6 @@ mod tests {
             }
         }
 
-        // 2) Every other run length `split_rows_short` serves (8..=15) equals scalar and keeps its
-        //    eight-pixel step counts.
         for run in SHORT_RUN..WHOLE_RUN {
             for rows in [1usize, 5, 14] {
                 for stride in [run, run + 11] {

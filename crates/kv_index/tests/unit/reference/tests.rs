@@ -61,8 +61,7 @@ fn removals_truncate_the_match() {
     assert!(reference.blocks().is_empty());
 }
 
-/// An engine that names one place by two hashes (a twin: the same content under the same
-/// parent) holds the place until the last of them is removed, whichever goes first.
+/// A place named by two hashes (a twin) stays held until both are removed, in either order.
 #[test]
 fn a_place_named_by_two_hashes_stays_until_the_last_is_removed() {
     let query: Vec<ContentHash> = [1, 2].iter().map(|&c| ContentHash(c)).collect();

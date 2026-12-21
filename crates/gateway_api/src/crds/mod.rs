@@ -1,12 +1,5 @@
-//! The Gateway API (`gateway.networking.k8s.io/v1`, release v1.5) and
-//! Gateway API Inference Extension (`inference.networking.k8s.io/v1`,
-//! release v1.5; `endpointPickerRef` is required through GAIE v1.5 and optional
-//! from GAIE v1.6.0 on, where the gateway picks natively when unset) resources
-//! the gateway reads.
-//!
-//! The types carry the fields the gateway acts on; a field they do not name
-//! is ignored when an object is read. Status types round-trip in full so a
-//! status patch writes back what it read.
+//! Gateway API v1.5 and Inference Extension v1.5 resources the gateway reads; unnamed fields are
+//! ignored on read. Status types name every field, so a status patch writes back what it read.
 
 mod backend_tls_policy;
 mod common;

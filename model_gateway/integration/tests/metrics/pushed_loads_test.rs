@@ -1,10 +1,3 @@
-//! A fleet of eight realistic mock gRPC workers reporting loads the way the
-//! vLLM servicer does: with load polling held off,
-//! their loads still reach the gateway through the KV-event streams, as the
-//! `EngineLoad` record on every batch and as `load_only` heartbeats while
-//! the engines are idle, and land in the same `smg_engine_*` gauges a poll
-//! fills.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -19,7 +12,7 @@ use smg::{
     policies::kv_index::event_monitor::KvEventMonitor,
     server::connection_timeouts::ConnectionTimeouts,
 };
-use smg_worker::{identity::basic::Worker, kv_events::SubscriptionKind};
+use smg_worker::{identity::basic::Worker, kv_events::SubscriptionKind, worker::LoadReportSource};
 
 use crate::{
     common::grpc_harness::{grpc_test_context, grpc_worker, serve_mock_worker_with},
@@ -29,8 +22,6 @@ use crate::{
 const MODEL: &str = "mock-model";
 const WORKERS: usize = 8;
 
-/// A realistic mock gRPC worker with prefix caching (so it streams KV events)
-/// and vLLM-like load reports.
 async fn start_realistic_worker() -> u16 {
     serve_mock_worker_with(|port| mock_worker::config::Config {
         host: "127.0.0.1".to_string(),
@@ -48,6 +39,19 @@ async fn start_realistic_worker() -> u16 {
         ..mock_worker::config::Config::default()
     })
     .await
+}
+
+fn has_load_only_batch(body: &str, url: &str) -> bool {
+    let worker = format!("worker=\"{url}\"");
+    body.lines()
+        .filter(|line| {
+            line.starts_with("smg_kv_event_batches_total{")
+                && line.contains(&worker)
+                && line.contains("disposition=\"load_only\"")
+        })
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum::<f64>()
+        >= 1.0
 }
 
 #[tokio::test]
@@ -68,9 +72,8 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
         ports.push(start_realistic_worker().await);
     }
 
-    // Cache-aware routing (the KV-event subscriptions) with the load poll held
-    // off: the monitor's loops are never started, so every load the gateway
-    // learns came through an event stream.
+    // grpc_test_context starts the monitor's event loop, which can poll each worker as it
+    // registers and fill its gauge; the 3600s interval holds off later polls.
     let config = RouterConfig::builder()
         .grpc_connection()
         .cache_aware_policy(0.5, 32, 1.1, 60, 1_000_000)
@@ -109,14 +112,13 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
         urls.push(url);
     }
 
-    // Idle engines publish no KV events; their streams still send the load
-    // record as heartbeats within a second or so of the subscription.
     let client = smg::server::http_client_builder()
         .no_proxy()
         .build()
         .expect("test client");
     let deadline = Instant::now() + Duration::from_secs(15);
     let body = loop {
+        let snapshot = worker_monitor.load_snapshot();
         let body = client
             .get(format!("http://{metrics_addr}/metrics"))
             .send()
@@ -125,34 +127,41 @@ async fn eight_workers_loads_reach_the_gateway_through_the_event_streams() {
             .text()
             .await
             .expect("metrics body");
-        let reported = urls
+        let missing_gauges: Vec<&str> = urls
             .iter()
             .filter(|url| {
-                body.lines().any(|line| {
-                    line.starts_with("smg_engine_running_requests{")
-                        && line.contains(&format!("worker=\"{url}\""))
+                let worker = format!("worker=\"{url}\"");
+                !body.lines().any(|line| {
+                    line.starts_with("smg_engine_running_requests{") && line.contains(&worker)
                 })
             })
-            .count();
-        // The records come as load_only batches (the engines are idle) that
-        // the gateway counts as such, admitting none into the index. A
-        // worker's first load may reach the gateway by its poll before its
-        // stream's heartbeat, so the batch count is waited for as well.
-        let load_only: f64 = body
-            .lines()
-            .filter(|line| {
-                line.starts_with("smg_kv_event_batches_total{")
-                    && line.contains("disposition=\"load_only\"")
+            .map(String::as_str)
+            .collect();
+        // Require a load_only batch and an Events-sourced snapshot per worker so
+        // the registration poll cannot satisfy the check for an unpushed worker.
+        let missing_load_only: Vec<&str> = urls
+            .iter()
+            .filter(|url| !has_load_only_batch(&body, url))
+            .map(String::as_str)
+            .collect();
+        let missing_event_source: Vec<(&str, Option<LoadReportSource>)> = urls
+            .iter()
+            .filter_map(|url| {
+                let source = snapshot.get(url).map(|report| report.source);
+                (source != Some(LoadReportSource::Events)).then_some((url.as_str(), source))
             })
-            .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
-            .sum();
-        if reported == WORKERS && load_only >= WORKERS as f64 {
+            .collect();
+        if missing_gauges.is_empty()
+            && missing_load_only.is_empty()
+            && missing_event_source.is_empty()
+        {
             break body;
         }
         assert!(
             Instant::now() < deadline,
-            "{reported} of {WORKERS} workers reported a load and {load_only} load_only \
-             batches arrived through the event streams:\n{body}"
+            "missing smg_engine_running_requests for {missing_gauges:?}, \
+             load_only batches for {missing_load_only:?}, \
+             Events load source for {missing_event_source:?}:\n{body}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };

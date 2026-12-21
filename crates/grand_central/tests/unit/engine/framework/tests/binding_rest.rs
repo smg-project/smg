@@ -1,7 +1,3 @@
-//! Rows rest when a decision can write them without reading worker objects. The spec and each
-//! binding use the same test on their respective profiles and assignments. A pair skips encode.
-//! Session counts needed anywhere in the spec prevent rest even if all pair bindings qualify.
-
 use super::*;
 use crate::{
     document::{
@@ -14,7 +10,6 @@ use crate::{
 const MINE: &str = "model-a";
 const OTHER: &str = "model-b";
 
-/// These cases match on model alone. Set `encode` to include the encode pass.
 fn at_rest(engine: &Engine, model: &str, encode: bool) -> bool {
     let request = RequestFacts {
         model,
@@ -48,7 +43,6 @@ fn beside(mine: &str, other: &str) -> PolicySpec {
     joined(first, other)
 }
 
-/// `rows_stand` covers the spec. `some_stand` flags exceptions for pairs and encode, in that order.
 fn built(document: &PolicySpec) -> (Engine, (bool, [bool; 2])) {
     let engine = document.validate().expect("validates");
     let words = (engine.rows_stand, engine.some_stand);
@@ -100,7 +94,6 @@ fn a_document_stands_whole_exactly_where_each_of_its_bindings_does() {
     assert_eq!(whole, rest);
 }
 
-/// Only disagreement among pair bindings can force a pair lookup for rest.
 #[test]
 fn a_binding_answers_for_itself_beside_one_that_scores() {
     let (every, words) = built(&beside("round_robin", "random"));
@@ -132,7 +125,6 @@ fn a_binding_answers_for_itself_beside_one_that_scores() {
     assert!(at_rest(&pairs, OTHER, false));
 }
 
-/// A load scorer on either side of the pair prevents rest for both kinds of request.
 #[test]
 fn a_pair_rests_beside_an_encode_side_that_scores() {
     let side = "round_robin";
@@ -163,7 +155,6 @@ fn a_pair_rests_beside_an_encode_side_that_scores() {
     assert!(!at_rest(&engine, MINE, false), "a key's cap");
 }
 
-/// A shadow reads the rows written for the live decision.
 #[test]
 fn a_binding_whose_shadow_scores_does_not_rest() {
     let shadowed = |preset: &str| {
@@ -179,7 +170,6 @@ fn a_binding_whose_shadow_scores_does_not_rest() {
     assert!(!at_rest(&shadowed("least_load"), MINE, false));
 }
 
-/// Canary side profiles must count when deciding whether all pairs can skip the lookup.
 #[test]
 fn a_binding_whose_canary_scores_does_not_rest() {
     let canaried = |preset: &str| {
@@ -209,7 +199,6 @@ fn a_binding_whose_canary_scores_does_not_rest() {
     );
 }
 
-/// Any encode scorer prevents rest for encode requests, even a canary's `bucket`.
 #[test]
 fn a_canarys_encode_profile_that_scores_takes_an_encode_requests_rest() {
     let side = "round_robin";
@@ -274,7 +263,6 @@ fn a_binding_answers_for_its_own_rule() {
     assert_eq!(ruled([(random, none), (by_keys, none)]), [false, false]);
 }
 
-/// A bounded ring reads every survivor's count. Encode has its own load bound for prepared inputs.
 #[test]
 fn a_binding_under_the_ring_with_no_load_bound_rests() {
     let (ringed, words) = built(&beside("consistent_hashing", "least_load"));
@@ -308,7 +296,6 @@ fn a_binding_under_the_ring_with_no_load_bound_rests() {
     assert!(!at_rest(&three, MINE, true), "its encoders too");
 }
 
-/// On a pair, `bucket` alone with the best-score picker reads no worker count.
 #[test]
 fn a_binding_under_bucket_rests() {
     let (bucketed, words) = built(&beside("bucket", "least_load"));
@@ -351,7 +338,6 @@ fn a_binding_under_bucket_rests() {
     assert!(at_rest(&drawn, MINE, true), "an encode side that draws");
 }
 
-/// A host picker can share a name with a stock picker that reads no count.
 #[derive(Debug)]
 struct ByItsRule;
 
@@ -402,7 +388,6 @@ fn a_picker_of_any_name_placed_by_its_rule_holds_its_document_to_a_read() {
     assert!(!under(Box::new(ByItsRule)), "placed by the fewest requests");
 }
 
-/// Prompt bounds can prevent a model alone from identifying the binding.
 #[test]
 fn a_request_under_a_match_rests_by_the_binding_it_takes() {
     use crate::document::spec::Bounds;

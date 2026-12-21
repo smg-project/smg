@@ -1,8 +1,4 @@
-// Protocol definitions and validation for various LLM APIs
-// This module provides a structured approach to handling different API protocols
-
-// The worker's wire types, the model card and the default model identifier
-// live in the worker crate; the paths they had here are kept.
+// These worker-crate types are re-exported to keep the paths they had here.
 #[doc(inline)]
 pub use smg_worker::{model_card, model_type, worker, UNKNOWN_MODEL_ID};
 

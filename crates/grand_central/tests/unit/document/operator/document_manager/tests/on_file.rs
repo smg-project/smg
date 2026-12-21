@@ -1,5 +1,3 @@
-//! Binding looks for the newest valid generation. A storage fault halts that search.
-
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::{collections::BTreeSet, sync::mpsc};
@@ -24,7 +22,6 @@ fn bind_beside(generations: &DocumentManager, dir: &Path) {
         .expect("the store binds");
 }
 
-/// The guard names the standing digest the caller read.
 #[test]
 fn an_enforce_is_refused_where_another_apply_landed_first() {
     let (dir, store, generations) = stored();
@@ -44,7 +41,6 @@ fn an_enforce_is_refused_where_another_apply_landed_first() {
     assert_eq!(standing(&store), (2, Some(digest)));
     assert_eq!(names(dir.path()).len(), 2);
 
-    // Before any generation no digest stands, so a guard names none.
     let (_dir, _store, empty) = stored();
     let guarded = empty.enforce(&read, LEAST_LOAD.into(), Format::Yaml);
     assert!(
@@ -53,7 +49,6 @@ fn an_enforce_is_refused_where_another_apply_landed_first() {
     );
 }
 
-/// With a store, a new spec's nonzero claim must be the next number, even in a dry run.
 #[test]
 fn a_line_is_a_claim_of_the_next_number_under_a_store() {
     let (dir, store, generations) = stored();
@@ -145,7 +140,6 @@ fn a_start_runs_the_newest_generation_on_file_under_its_number() {
     assert_eq!(enforce(&after, RANDOM).map(|(number, _)| number), Ok(4));
 }
 
-/// Matching digests skip the apply at the same number, but binding adopts a higher file number.
 #[test]
 fn a_start_takes_the_files_number_for_a_document_the_store_runs_under_a_lower_one() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -167,7 +161,6 @@ fn a_start_takes_the_files_number_for_a_document_the_store_runs_under_a_lower_on
     assert_eq!(again.apply_counts(), applied(0, 0));
 }
 
-/// The binding lock keeps the dry run's generation and source rule on the same side of a bind.
 #[test]
 fn a_dry_run_reads_on_one_side_of_a_bind() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -193,6 +186,7 @@ fn a_dry_run_reads_on_one_side_of_a_bind() {
         drop(side);
     });
     let dry = answered.recv().expect("an answer").expect("no guard");
+    // Line 5 passes on either side: as a claim before the bind, as the next number after it.
     assert_eq!(dry.would_run.map(|(number, _)| number), Ok(5));
 }
 
@@ -206,7 +200,6 @@ fn a_generation_on_file_runs_under_its_names_number_whatever_its_line() {
     assert_eq!(standing(&store).0, 7);
 }
 
-/// A crash between persistence and publication can leave a complete generation only on disk.
 #[test]
 fn a_generation_persisted_and_never_entered_runs_at_the_next_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -247,7 +240,6 @@ fn bound_logging(dir: &Path) -> (Arc<MemoryStore>, DocumentManager, String) {
     (store, generations, log)
 }
 
-/// Keep files rejected above the restored generation. Count and log each once by number and reason.
 #[test]
 fn a_start_runs_the_newest_generation_that_validates() {
     for refused in [&[5][..], &[5, 6]] {
@@ -280,7 +272,6 @@ fn a_start_runs_the_newest_generation_that_validates() {
     }
 }
 
-/// Startup rejections reserve their numbers even for a dry run, an explicit claim or an audit.
 #[test]
 fn a_write_after_refused_generations_is_numbered_above_them() {
     let dir = on_disk(&[4], &[5, 6]);
@@ -321,7 +312,6 @@ fn a_write_after_refused_generations_is_numbered_above_them() {
     assert_eq!(names(dir.path()), BTreeSet::from(kept));
 }
 
-/// Reads of listed files can return unparsed bytes up to the limit. Larger files get a size error.
 #[test]
 fn a_start_lists_a_refused_generation_this_build_does_not_read() {
     let bound = usize::try_from(MAX_DOCUMENT_BYTES).expect("a small bound");
@@ -380,7 +370,6 @@ fn a_start_lists_a_refused_generation_this_build_does_not_read() {
     }
 }
 
-/// A storage fault on the newest file leaves the rejection count unchanged.
 #[cfg(unix)]
 #[test]
 fn a_newest_generation_whose_file_is_not_read_refuses_the_bind() {
@@ -407,7 +396,6 @@ fn a_newest_generation_whose_file_is_not_read_refuses_the_bind() {
     }
 }
 
-/// Even after skipping newer files, reject an older generation or a new spec at the running number.
 #[test]
 fn after_a_bind_the_standing_generation_is_the_file_it_applied() {
     for runs in [0, 3, 4, 6] {
@@ -453,7 +441,6 @@ fn after_a_bind_the_standing_generation_is_the_file_it_applied() {
     }
 }
 
-/// Reapplying the standing spec without a generation number needs no free number.
 #[test]
 fn a_write_above_a_refused_last_number_is_refused_as_its_dry_run_is() {
     let dir = on_disk(&[4], &[u64::MAX]);
@@ -474,7 +461,6 @@ fn a_write_above_a_refused_last_number_is_refused_as_its_dry_run_is() {
     assert_eq!(names(dir.path()), on_file);
 }
 
-/// The audit itself or a higher rejected file can occupy the last number.
 #[test]
 fn an_audit_again_at_the_last_number_is_no_change() {
     for standing_at_last in [false, true] {
@@ -505,7 +491,6 @@ fn an_audit_again_at_the_last_number_is_no_change() {
     }
 }
 
-/// A listing can omit a file whose timestamp became unreadable without clearing its rejection.
 #[test]
 fn the_refused_count_is_the_starts_until_a_write_runs_above_it() {
     let dir = on_disk(&[4], &[5, 6]);
@@ -522,7 +507,6 @@ fn the_refused_count_is_the_starts_until_a_write_runs_above_it() {
     assert_eq!(generations.refused_above_standing(), 0);
 }
 
-/// Count startup rejections above the running generation even after a direct store apply.
 #[test]
 fn the_refused_count_is_the_refused_generations_above_the_running_one() {
     let rows = [(None, 2), (Some(5), 1), (Some(6), 0), (Some(7), 0)];
@@ -540,7 +524,6 @@ fn the_refused_count_is_the_refused_generations_above_the_running_one() {
     }
 }
 
-/// If a nonempty store has only invalid specs, report the newest refusal and bind no source.
 #[test]
 fn a_store_with_no_generation_that_validates_refuses_the_bind() {
     let dir = on_disk(&[], &[4, 5]);
@@ -568,7 +551,6 @@ fn a_store_with_no_generation_that_validates_refuses_the_bind() {
     assert!(!generations.writable() && !generations.bound());
 }
 
-/// Rolling back to a still-invalid file counts its validation failure again.
 #[test]
 fn a_rollback_to_a_generation_a_start_refused_is_refused_with_its_reason() {
     let dir = on_disk(&[4], &[5]);
@@ -595,7 +577,6 @@ fn start(dir: &Path) -> Result<u64, String> {
     }
 }
 
-/// The store preserves input bytes, including tags a more permissive parser may ignore.
 #[test]
 fn a_newest_generation_with_a_local_tag_on_a_key_refuses_the_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -613,7 +594,6 @@ fn a_newest_generation_with_a_local_tag_on_a_key_refuses_the_start() {
     assert_eq!(start(dir.path()), Err(refused.to_owned()));
 }
 
-/// Before upgrading, write the untagged spec at the next number on the build that ignores the tag.
 #[test]
 fn a_store_with_a_tagged_key_starts_once_the_next_generation_writes_none() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -694,7 +674,6 @@ fn a_document_the_directory_does_not_take_is_not_applied() {
     assert_eq!(generations.apply_counts(), applied(1, 1));
 }
 
-/// This validator takes the number first. Try to remove the rejected file before unlocking.
 #[test]
 fn a_generation_the_entry_refuses_goes_off_file_again() {
     static BEHIND: OnceLock<Arc<MemoryStore>> = OnceLock::new();
@@ -728,7 +707,6 @@ fn a_generation_the_entry_refuses_goes_off_file_again() {
     assert_eq!(generations.apply_counts(), applied(1, 1));
 }
 
-/// Delist even if removal fails. Retry before the next write because startup may run the file.
 #[test]
 fn a_refused_generation_that_stays_on_file_is_told_and_goes_at_the_next_write() {
     let (dir, store, generations) = stored();
@@ -835,7 +813,6 @@ fn a_store_keeps_its_last_generations_on_file() {
     assert_eq!(names(dir.path()).len(), 8);
 }
 
-/// Even if the lock admits two writers, restart must find the winner's complete document.
 #[test]
 fn two_doors_on_one_directory_do_not_both_run_one_number() {
     for round in 0..20 {
@@ -878,7 +855,6 @@ fn two_doors_on_one_directory_do_not_both_run_one_number() {
     }
 }
 
-/// A pipe with no writer fails restoration without blocking. Omit it when listing older files.
 #[cfg(unix)]
 #[test]
 fn a_pipe_under_a_generations_name_holds_no_start() {
@@ -941,7 +917,6 @@ fn a_write_at_the_last_number_is_refused_as_its_dry_run_is() {
     assert_eq!(generations.apply_counts(), applied(1, 2));
 }
 
-/// If the bound `SpecStore` has no entry, rollback returns `NotHeld` without counting a rejection.
 #[test]
 fn a_rollback_to_a_generation_not_on_file_is_not_held() {
     let (_dir, store, generations) = stored();
@@ -972,7 +947,6 @@ fn a_rollback_to_a_generation_not_on_file_is_not_held() {
     assert_eq!(generations.apply_counts(), applied(last, 0));
 }
 
-/// Rollback ignores the stored generation line. A matching digest skips the write after validation.
 #[test]
 fn a_rollback_mints_its_number_and_refuses_a_document_that_does_not_run() {
     let (dir, store, generations) = stored();
@@ -1003,12 +977,6 @@ fn the_standing_document_again_is_no_change_under_a_store() {
     assert_eq!(generations.apply_counts(), applied(1, 0));
 }
 
-/// Before the default hash cap rose from 256 to 4,096, a view with
-/// `max_block_hashes: 256` and all other fields default was omitted from the
-/// canonical JSON. After restoring a persisted `max_block_hashes: 4096`
-/// document on the upgraded build, a stale unnumbered enforce carrying the
-/// pre-upgrade `256` digest must be rejected by the guard rather than
-/// overwriting 4,096 with 256.
 #[test]
 fn a_stale_pre_upgrade_256_digest_does_not_overwrite_a_restored_4096_cap() {
     use sha2::{Digest as _, Sha256};
@@ -1046,4 +1014,45 @@ fn a_stale_pre_upgrade_256_digest_does_not_overwrite_a_restored_4096_cap() {
     assert_eq!(standing(&store), (2, Some(restored_digest)));
     assert_eq!(store.snapshot().spec().max_block_hashes(), 4_096);
     assert_eq!(names(dir.path()).len(), 2);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn binding_a_spec_store_records_retained_digests_in_seen_history() {
+    let (dir, _store, first) = stored();
+    let (_, d1) = enforce(&first, LEAST_LOAD).expect("gen 1");
+    let (_, d2) = enforce(&first, RANDOM).expect("gen 2");
+    drop(first);
+
+    let (_store, restarted) = generations();
+    bind(&restarted, dir.path());
+    assert_eq!(restarted.seen_digests(), vec![d1, d2]);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn seen_digests_caps_at_sixty_four_and_moves_reapplied_digests_to_the_back() {
+    let (_store, generations) = generations();
+    let mut digests = Vec::with_capacity(SEEN_DIGESTS_MAX + 2);
+    for n in 1..=(SEEN_DIGESTS_MAX as u64 + 1) {
+        yaml(&generations, bound_to(n)).expect("valid");
+        digests.push(generations.standing().1.expect("digest"));
+    }
+    let seen = generations.seen_digests();
+    assert_eq!(seen.len(), SEEN_DIGESTS_MAX);
+    assert!(!seen.contains(&digests[0]));
+    assert_eq!(seen[0], digests[1]);
+    assert_eq!(seen.last(), digests.last());
+
+    yaml(&generations, bound_to(2)).expect("reapply gen 2");
+    let reapplied = generations.seen_digests();
+    assert_eq!(reapplied.len(), SEEN_DIGESTS_MAX);
+    assert_eq!(reapplied[0], digests[2]);
+    assert_eq!(reapplied.last(), Some(&digests[1]));
+
+    yaml(&generations, bound_to(SEEN_DIGESTS_MAX as u64 + 2)).expect("gen 66");
+    let evicted = generations.seen_digests();
+    assert_eq!(evicted.len(), SEEN_DIGESTS_MAX);
+    assert!(!evicted.contains(&digests[2]));
+    assert!(evicted.contains(&digests[1]));
 }

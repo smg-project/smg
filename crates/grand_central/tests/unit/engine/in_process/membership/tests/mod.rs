@@ -1,9 +1,5 @@
-//! A whole read reports standing ids so stages can discard request state even for workers
-//! whose entire lifetime the channel dropped. A host may withdraw an id before lookup.
-//! Once the follow sees a host-supplied id, each membership event requires a whole read
-//! at the next upkeep, including the first event to reveal one. A lag recovery read can
-//! satisfy that obligation. Status changes alone do not trigger it.
-//! In `left models` events, the recorder's low bits represent `model-a` and `model-b`, in order.
+//! A whole read reports standing ids so stages can discard request state even for workers whose
+//! entire lifetime the channel dropped.
 
 use std::{
     fmt,
@@ -82,7 +78,6 @@ fn url(at: usize) -> String {
     format!("http://worker-{at}:8000")
 }
 
-/// The address fingerprint is the fallback when the host states no id.
 pub(in crate::engine::in_process) fn id(at: usize) -> WorkerId {
     worker_id(ready_worker(&url(at), MODEL).as_ref())
 }
@@ -95,7 +90,6 @@ pub(in crate::engine::in_process) fn registry(workers: usize) -> Arc<Registry> {
     registry
 }
 
-/// Registers a worker at `url(at)`, which holds none.
 pub(in crate::engine::in_process) fn register(registry: &Registry, at: usize) {
     let registered = registry.register(ready_worker(&url(at), MODEL));
     registered.expect("a free address");
@@ -115,7 +109,6 @@ fn replace(registry: &Registry, at: usize) {
     assert!(registry.replace(&standing, ready_worker(&url(at), MODEL)));
 }
 
-/// Overflow the channel so an idle subscriber loses all earlier events but keeps the newest.
 fn flood(registry: &Registry, at: usize) {
     let mut witness = registry.subscribe_events();
     let standing = object(registry, at);
@@ -132,7 +125,6 @@ fn flood(registry: &Registry, at: usize) {
     assert!(dropped, "the channel dropped its oldest events");
 }
 
-/// `words` in the order of their ids: a whole read tells in no order.
 pub(in crate::engine::in_process) fn in_id_order(mut words: Words) -> Words {
     words.sort_by_key(|&(word, id)| (id.0, word));
     words
@@ -143,7 +135,6 @@ pub(in crate::engine::in_process) fn told(heard: &Heard) -> Words {
     told_and_standing(heard).0
 }
 
-/// Preserves event order and sorts snapshot ids separately.
 fn told_and_standing(heard: &Heard) -> (Words, Vec<WorkerId>) {
     let words = std::mem::take(&mut *heard.lock());
     let words = words.into_iter().map(|(word, id, _)| (word, id));
@@ -161,7 +152,6 @@ fn held(follow: &Follow) -> Vec<WorkerId> {
     sorted(follow.workers.values().map(|held| held.id).collect())
 }
 
-/// Use the engine task's event handling, including lag and closure.
 fn drain(engine: &InProcess, follow: &mut Follow) {
     loop {
         let events = follow.events.as_mut().expect("a subscription");
@@ -205,7 +195,6 @@ pub(in crate::engine::in_process) fn handed(
     Arc::clone(registry) as Arc<dyn Members>
 }
 
-/// Without a registry, upkeep starts no follow.
 fn started(engine: &InProcess) -> Option<Follow> {
     let mut members = None;
     engine.follow_registry(&mut members);
@@ -233,7 +222,6 @@ async fn settle() {
     sleep(Duration::from_millis(1)).await;
 }
 
-/// `panics` affects both subscription and id lookup, but leaves `standing` available.
 struct Stating {
     registry: Arc<Registry>,
     ids: Mutex<FxHashMap<String, WorkerId>>,
@@ -273,7 +261,6 @@ impl Members for Stating {
     }
 }
 
-/// With address-based ids, removal and re-registration at one URL give a leave then a join.
 #[test]
 fn a_registration_and_a_removal_of_the_registry_are_told_to_the_stages() {
     let (unhanded, _) = hearing(false);
@@ -301,7 +288,6 @@ fn a_registration_and_a_removal_of_the_registry_are_told_to_the_stages() {
     assert_eq!(told(&heard), [("left", id(1)), ("joined", id(1))]);
 }
 
-/// The id and model persist here. Classic policies hear removals only in the removal workflow.
 #[test]
 fn a_replaced_object_and_a_status_change_tell_the_stages_nothing() {
     let registry = registry(2);
@@ -324,7 +310,6 @@ fn a_replaced_object_and_a_status_change_tell_the_stages_nothing() {
     assert_eq!(told(&heard), [("left", id(0))]);
 }
 
-/// A stage listing workers by model must unlist the id for each lost model while the id stays.
 #[test]
 fn a_replacement_that_takes_a_model_tells_the_stages_the_model_left() {
     let registry = registry(2);
@@ -355,7 +340,6 @@ fn a_replacement_that_takes_two_models_of_three_tells_both_in_one_word() {
     assert_eq!(words, [("left models", id(0), 0b011)]);
 }
 
-/// The registry id persists. Removal uses the id recorded at join without consulting the host.
 #[test]
 fn a_replacement_that_changes_the_stated_id_is_a_leave_and_a_join() {
     let registry = registry(1);
@@ -382,7 +366,6 @@ fn a_replacement_that_changes_the_stated_id_is_a_leave_and_a_join() {
     assert_eq!(held(&follow), []);
 }
 
-/// The leave clears the old id's state, and the new id never served the old model.
 #[test]
 fn a_replacement_that_changes_the_id_and_the_model_tells_no_model_left() {
     for found in [false, true] {
@@ -421,7 +404,6 @@ fn a_follow_that_fell_behind_reads_the_registry_whole() {
     assert!(!follow.unread, "the lag's read is the read owed");
 }
 
-/// Queued events may predate the whole read that runs before them.
 #[test]
 fn a_removal_heard_behind_a_whole_read_tells_no_leave_of_a_standing_worker() {
     let registry = registry(1);
@@ -477,7 +459,6 @@ fn a_registration_heard_ahead_of_the_removal_it_follows_is_the_ids_next_life() {
     assert_eq!(held(&follow), []);
 }
 
-/// A read or removal can overtake a replacement. Check the old object before asking for an id.
 #[test]
 fn a_replacement_of_an_object_the_follow_does_not_hold_tells_nothing() {
     let registry = registry(0);
@@ -505,7 +486,6 @@ fn a_replacement_of_an_object_the_follow_does_not_hold_tells_nothing() {
     assert_eq!(told(&heard), rekeyed, "the replacement of the object held");
 }
 
-/// Inherited state identifies the same worker even when the follow missed the replacement.
 #[test]
 fn the_removal_of_a_replacement_the_follow_never_heard_is_the_workers_leave() {
     let registry = registry(0);
@@ -635,7 +615,6 @@ fn a_replacement_under_a_stated_id_that_stands_owes_a_whole_read() {
     assert_eq!(told_and_standing(&heard), (vec![], vec![WorkerId(7)]));
 }
 
-/// The initial read established that this host states ids, even if it withdraws them all.
 #[test]
 fn a_replacement_that_changes_the_id_told_to_one_not_stated_owes_a_whole_read() {
     let registry = registry(1);
@@ -656,7 +635,6 @@ fn a_replacement_that_changes_the_id_told_to_one_not_stated_owes_a_whole_read() 
     assert_eq!(told_and_standing(&heard), (vec![], vec![id(0)]));
 }
 
-/// The duty to reread applies across the host, even to workers with no stated id.
 #[test]
 fn a_registration_and_a_removal_under_a_host_that_states_ids_owe_a_whole_read() {
     let registry = registry(1);
@@ -736,7 +714,6 @@ fn a_worker_given_another_id_leaves_the_id_it_shared_standing() {
     assert_eq!(held(&follow), [WorkerId(8)]);
 }
 
-/// A join without a prior leave must discard prefixes from a life the follow may have missed.
 #[test]
 fn a_join_and_a_leave_of_the_follow_forget_the_ids_sent_prefixes() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -759,7 +736,6 @@ fn a_join_and_a_leave_of_the_follow_forget_the_ids_sent_prefixes() {
         let pick = decided.decision.pick().expect("a pick");
         pick.targets.first().expect("a target").position
     };
-    // The fixed list isolates the effect of forgetting a prefix on seeded placement.
     let places = |seeds: u64| -> Vec<u32> {
         (0..16)
             .map(|prompt| sent(prompt, seeds + u64::from(prompt)))
@@ -783,7 +759,6 @@ fn a_join_and_a_leave_of_the_follow_forget_the_ids_sent_prefixes() {
     assert_ne!(places(400), second, "a leave forgets the sent prefixes");
 }
 
-/// A whole read discards prefixes for absent ids even if the follow never reported a leave.
 #[test]
 fn a_whole_read_forgets_the_sent_prefixes_of_an_id_that_stands_no_more() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -881,7 +856,6 @@ fn a_replacement_that_takes_a_model_forgets_the_workers_sent_prefixes() {
         "a worker that left the model keeps no sent prefix of it"
     );
 
-    // The same retention rule applies when only a whole read sees the replacement.
     for at in 0..8 {
         replace(&registry, at);
     }
@@ -897,8 +871,6 @@ fn a_replacement_that_takes_a_model_forgets_the_workers_sent_prefixes() {
         assert_eq!(places(300) == second, kept, "found serving {model}");
     }
 
-    // `None` simulates a panic reading models. A whole read forgets the id's prefixes on
-    // replacement even if the model stays, with no lost model to name to the stages.
     let third = places(350);
     for at in 0..8 {
         let standing = object(&registry, at);
@@ -911,7 +883,6 @@ fn a_replacement_that_takes_a_model_forgets_the_workers_sent_prefixes() {
     assert_ne!(places(450), third, "found with no models kept");
 }
 
-/// The list uses the first worker's matching card id. Its alias alone cannot retain the old record.
 #[tokio::test(start_paused = true)]
 async fn a_record_leaves_once_no_worker_states_its_model() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -967,7 +938,6 @@ async fn a_record_leaves_once_no_worker_states_its_model() {
     task.abort();
 }
 
-/// A standing worker's secondary card keeps its model's record alive after the list is dropped.
 #[tokio::test(start_paused = true)]
 async fn a_record_of_a_model_listed_behind_the_first_stays() {
     const SHARED: &str = "model-s";
@@ -1015,7 +985,6 @@ async fn a_record_of_a_model_listed_behind_the_first_stays() {
     task.abort();
 }
 
-/// For this unheld record, upkeep rechecks one worker until membership or its listing changes.
 #[test]
 fn the_registry_is_asked_once_of_a_listed_model_no_list_holds() {
     struct Counting {
@@ -1101,7 +1070,6 @@ fn the_registry_is_asked_once_of_a_listed_model_no_list_holds() {
     assert_eq!(records(), 0, "no worker that stands lists the model");
 }
 
-/// The task must pick up a registry handed over after startup within one second.
 #[tokio::test(start_paused = true)]
 async fn the_engines_task_tells_the_stages_what_the_registry_says() {
     let (engine, heard) = hearing(false);
@@ -1123,7 +1091,6 @@ async fn the_engines_task_tells_the_stages_what_the_registry_says() {
     task.abort();
 }
 
-/// After a host panic, the next upkeep retries subscription or rereads to recover a lost event.
 #[tokio::test(start_paused = true)]
 async fn a_panic_of_the_hosts_code_does_not_end_the_engines_task() {
     let registry = registry(1);
@@ -1150,7 +1117,6 @@ async fn a_panic_of_the_hosts_code_does_not_end_the_engines_task() {
     assert_eq!(told(&heard), [], "the host's answer panicked");
     assert_eq!(engine.upkeep_faults(), 2);
 
-    // The read owed at the next upkeep panics too, and is owed again.
     sleep(Duration::from_secs(1)).await;
     assert_eq!(engine.upkeep_faults(), 3);
     assert!(!task.is_finished(), "the task goes on");
@@ -1164,8 +1130,6 @@ async fn a_panic_of_the_hosts_code_does_not_end_the_engines_task() {
     task.abort();
 }
 
-/// This host sends no events, so the follow learns changes only through whole reads.
-/// With `shut` set, even new subscriptions arrive closed.
 struct Closing {
     registry: Arc<Registry>,
     sender: Mutex<Option<Sender<WorkerEvent>>>,
@@ -1207,7 +1171,6 @@ impl Members for Closing {
     }
 }
 
-/// Closure preserves membership until the next upkeep resubscribes and reads the registry.
 #[tokio::test(start_paused = true)]
 async fn a_closed_channel_is_taken_again_and_no_standing_worker_is_told_twice() {
     let registry = registry(2);

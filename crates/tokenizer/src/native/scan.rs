@@ -1,48 +1,21 @@
 //! Role bits of a character, for the hand-written pre-tokenizer scanners.
-//!
-//! A scanner decides each alternative of its template by class tests on the character at a
-//! position and by runs of one class. [`Roles`] answers every role's test for a character in one
-//! read:
-//! - ASCII: a table of role bits per byte (a byte beyond ASCII reads as no role there);
-//! - the Basic Multilingual Plane: one entry per code point, built from the classes when the
-//!   scanner is recognized and kept in 64-code-point blocks, blocks with the same bits sharing one
-//!   row, so the table a text touches stays in the first-level cache (a flat table of the plane is
-//!   128 KiB and missed it on every character of a run of ideographs, kana, Cyrillic or Thai;
-//!   measured: a seventh of the encode's instructions on a corpus with such scripts);
-//! - above the plane: the runs of code points the classes read alike, one binary search per
-//!   character (asking the classes is a search per category table per class; measured: two thirds
-//!   of an encode's cycles on a text with one emoji per 134 bytes).
-//!
-//! A block is the characters whose UTF-8 bytes differ in the last one alone: the bytes before it
-//! name the block and its six bits the place in the row, so a character of the plane is read from
-//! its bytes as they stand and no code point is put together. A run of one class is a loop over
-//! bytes with one load per ASCII byte; a character beyond ASCII is read from its bytes in place,
-//! and no validation is repeated (see `char_beyond_ascii`).
 
 use rustc_hash::FxHashMap;
 
 use super::pattern::Class;
 
-/// The role bits of one character: one bit per role of a scanner, up to sixteen.
 pub(super) type Bits = u16;
 
-/// Code points of the plane table.
 const PLANE: u32 = 0x1_0000;
 
-/// Code points per block of the plane table: the characters whose UTF-8
-/// bytes differ in the last one alone.
 const BLOCK: usize = 64;
 
-/// Blocks of the plane table. There are at most as many rows as blocks, so
-/// the start of a row fits sixteen bits whatever the classes are.
 const BLOCKS: usize = PLANE as usize / BLOCK;
 const _: () = assert!(BLOCKS * BLOCK - BLOCK <= u16::MAX as usize);
-// A block is one word of a class's bitmap of the plane (`Roles::build`).
 const _: () = assert!(BLOCK == u64::BITS as usize);
 
-/// The code point of the character beyond ASCII whose lead byte `lead` is at `pos` of `bytes`,
-/// and its length. The text is valid UTF-8 and `pos` a character boundary, so the lead byte
-/// gives the length and the continuation bytes follow; the reads stay checked all the same.
+/// The text is valid UTF-8 and `pos` a character boundary, so the lead byte gives the length; the
+/// reads stay checked all the same.
 #[inline(always)]
 pub(super) fn char_beyond_ascii(bytes: &[u8], pos: usize, lead: u8) -> (u32, usize) {
     let tail = |i: usize| u32::from(bytes.get(pos + i).copied().unwrap_or(0) & 0x3F);
@@ -58,44 +31,23 @@ pub(super) fn char_beyond_ascii(bytes: &[u8], pos: usize, lead: u8) -> (u32, usi
     }
 }
 
-/// Bit 7 of each byte of a word.
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 
-/// The value 1 in each byte of a word.
 const EACH_BYTE: u64 = 0x0101_0101_0101_0101;
 
-/// The word scans: eight bytes of a run tested at once, where the byte loop reads the table,
-/// takes three branches per byte and leaves after a run length the branch predictor cannot learn.
-/// A scan stands for one set of ASCII members: the letters, the lower-case letters, the upper-case
-/// letters or the white space. The caller of [`Roles::run_end_as`] names the scan of the role whose
-/// run it walks; the scan is taken only when the role's ASCII members are that set, which
-/// [`Roles::build`] reads off the byte table once. Any other role (the punctuation class is
-/// everything the other classes are not; a run of line breaks is one or two characters) runs byte
-/// by byte.
 pub(super) struct WordScan;
 
 impl WordScan {
-    /// Every ASCII character of any of the four sets, as a bit per code: a scanner whose runs
-    /// stop at other classes checks those classes against it (see `chain`).
     pub(super) const MEMBERS: u128 = ascii_range(b'A', b'Z')
         | ascii_range(b'a', b'z')
         | ascii_range(b'\t', b'\r')
         | ascii_range(b' ', b' ');
-    /// No word scan: the role's members are no scan's set, so it runs byte by byte under any name.
-    /// A caller may not name it: [`Roles::run_end_as`] refuses it at compile time.
     pub(super) const NONE: u8 = 0;
-    /// `A-Z` and `a-z` (tested as `a-z` with the case bit set).
     pub(super) const LETTERS: u8 = 1;
-    /// `a-z`.
     pub(super) const LOWER: u8 = 2;
-    /// `A-Z`.
     pub(super) const UPPER: u8 = 3;
-    /// `\t`-`\r` and the space.
     pub(super) const SPACES: u8 = 4;
 
-    /// The scan whose set the ASCII members `members` of a role are (bit
-    /// `code` of the word is set for code point `code`); `NONE` for any
-    /// other set.
     fn of(members: u128) -> u8 {
         let letters = ascii_range(b'A', b'Z') | ascii_range(b'a', b'z');
         let spaces = ascii_range(b'\t', b'\r') | ascii_range(b' ', b' ');
@@ -110,25 +62,18 @@ impl WordScan {
         .map_or(Self::NONE, |(scan, _)| scan)
     }
 
-    /// Bit 7 of each byte of `word` that is outside the set of `SCAN`, or
-    /// beyond ASCII. `SCAN` is one of the four scans, checked when the
-    /// function is instantiated.
     #[inline(always)]
     fn outside<const SCAN: u8>(word: u64) -> u64 {
         (Self::inside::<SCAN>(word & !HIGH_BITS) & !word & HIGH_BITS) ^ HIGH_BITS
     }
 
-    /// [`Self::outside`] for a word of an all-ASCII text: no byte has its
-    /// high bit set, so the set's test is the whole of it, three operations
-    /// and one constant fewer per word.
     #[inline(always)]
     fn outside_ascii<const SCAN: u8>(word: u64) -> u64 {
         debug_assert_eq!(word & HIGH_BITS, 0, "a word of an all-ASCII text");
         !Self::inside::<SCAN>(word) & HIGH_BITS
     }
 
-    /// Bit 7 of each byte of `low` (every high bit clear) that is in the set
-    /// of `SCAN`; the other bits of the result are not defined.
+    /// The other bits of the result are not defined.
     #[inline(always)]
     fn inside<const SCAN: u8>(low: u64) -> u64 {
         const {
@@ -144,13 +89,11 @@ impl WordScan {
         } else if SCAN == Self::UPPER {
             between(low, b'A', b'Z')
         } else {
-            // `SPACES`, the one scan left.
             between(low, b'\t', b'\r') | between(low, b' ', b' ')
         }
     }
 }
 
-/// The code points `from..=to` as bits of a word over ASCII.
 const fn ascii_range(from: u8, to: u8) -> u128 {
     let mut set = 0u128;
     let mut code = from;
@@ -161,32 +104,21 @@ const fn ascii_range(from: u8, to: u8) -> u128 {
     set
 }
 
-/// Bit 7 of each byte of `low` (every high bit clear) that is in
-/// `from..=to`: `byte + (0x80 - from)` sets the high bit of the bytes at or
-/// above `from` and `byte + (0x7F - to)` that of the bytes above `to`, no
-/// sum reaching the next byte.
+/// `low` must have every high bit clear, so no sum reaches the next byte.
 #[inline(always)]
 const fn between(low: u64, from: u8, to: u8) -> u64 {
     low.wrapping_add(EACH_BYTE * (0x80 - from as u64))
         & !low.wrapping_add(EACH_BYTE * (0x7F - to as u64))
 }
 
-/// The role tables of one scanner; see the module documentation.
 #[derive(Clone)]
 pub(super) struct Roles {
-    /// Per byte, the role bits of the ASCII character it is; zero beyond
-    /// ASCII, so a run over bytes stops there and reads the character whole.
+    /// Zero beyond ASCII, so a run over bytes stops there and reads the character whole.
     bytes: [Bits; 256],
-    /// Per role, the word scan its ASCII members are the set of
-    /// ([`WordScan`]), `WordScan::NONE` for most.
     scans: [u8; Bits::BITS as usize],
-    /// Per block of the plane, where the row that holds its bits starts in
-    /// `rows`.
     block_rows: [u16; BLOCKS],
-    /// The distinct rows of the plane table, `BLOCK` bits each.
     rows: Box<[Bits]>,
-    /// The role bits above the plane as runs in code point order: the first
-    /// code point of each run and its bits; a run ends where the next starts.
+    /// A run ends where the next starts.
     above: Box<[(u32, Bits)]>,
 }
 
@@ -200,8 +132,6 @@ impl std::fmt::Debug for Roles {
 }
 
 impl Roles {
-    /// The tables of `classes`, one class per role in the order of their
-    /// bits.
     pub(super) fn build(classes: &[&Class]) -> Self {
         debug_assert!(classes.len() <= Bits::BITS as usize);
         let bits_of = |c: char| -> Bits {
@@ -228,9 +158,6 @@ impl Roles {
         let mut block_rows = [0u16; BLOCKS];
         let mut rows: Vec<Bits> = Vec::new();
         let mut seen: FxHashMap<[Bits; BLOCK], u16> = FxHashMap::default();
-        // The row of the block before, when that block was read from the classes' words: a block
-        // with the same words shares it (ideographs, syllables and unassigned stretches are long
-        // runs of such blocks).
         let mut before: Option<u16> = None;
         for (block, row) in block_rows.iter_mut().enumerate() {
             let mut block_bits = [0; BLOCK];
@@ -250,10 +177,6 @@ impl Roles {
                 *row = same;
                 continue;
             } else {
-                // A block is one word of each class's bitmap of the plane, and most blocks hold a
-                // class whole or not at all: those classes are set in one pass at the end, the
-                // others bit by bit of their word. Asking every class about every code point cost
-                // 12 M instructions per scanner at load (counted).
                 let mut whole: Bits = 0;
                 for (slot, class) in classes.iter().enumerate() {
                     let mut members = class.plane_block(block);
@@ -276,11 +199,6 @@ impl Roles {
             });
             before = by_words.then_some(*row);
         }
-        // Above the plane the bits change only where a class's membership can: one run from each
-        // such point to the next, equal neighbours as one, and a run without bits past the last
-        // character. The points come as a few sorted tables, which the stable sort merges; each
-        // class answers for all of them in one walk (point by point is a search per table per
-        // class).
         let limit = u32::from(char::MAX) + 1;
         let mut points = vec![PLANE];
         for class in classes {
@@ -316,12 +234,10 @@ impl Roles {
         }
     }
 
-    /// The ASCII characters holding any of `bits`, as a bit per code.
     pub(super) fn ascii_members(&self, bits: Bits) -> u128 {
         Self::ascii_members_of(&self.bytes, bits)
     }
 
-    /// [`Self::ascii_members`] of the byte table `bytes`.
     fn ascii_members_of(bytes: &[Bits; 256], bits: Bits) -> u128 {
         bytes
             .iter()
@@ -331,9 +247,6 @@ impl Roles {
             .fold(0u128, |members, (code, _)| members | (1 << code))
     }
 
-    /// Whether every character holds one of `bits`. The plane is asked a character at a time
-    /// through [`Self::at`], so the answer does not lean on how the table is laid out; it is asked
-    /// once per pattern.
     pub(super) fn every_char_holds(&self, bits: Bits) -> bool {
         let mut utf8 = [0; 4];
         let in_plane = (0..PLANE).filter_map(char::from_u32).all(|c| {
@@ -347,9 +260,6 @@ impl Roles {
         in_plane && above
     }
 
-    /// Whether some character holds a bit of `one` and a bit of `other`
-    /// at once. Every entry of the tables is the bits of a code point, so
-    /// they are read as they stand; it is asked once per pattern.
     pub(super) fn some_char_holds_both(&self, one: Bits, other: Bits) -> bool {
         let both = |held: Bits| held & one != 0 && held & other != 0;
         self.bytes.iter().any(|&held| both(held))
@@ -357,9 +267,6 @@ impl Roles {
             || self.above.iter().any(|&(_, held)| both(held))
     }
 
-    /// Takes `bits` from every character that holds a bit of `of`: a role
-    /// such a character never plays in its scanner (see `cased`). The word
-    /// scans are named again from the byte table.
     pub(super) fn clear_where(&mut self, of: Bits, bits: Bits) {
         let clear = |held: &mut Bits| {
             if *held & of != 0 {
@@ -374,8 +281,7 @@ impl Roles {
         }
     }
 
-    /// The role bits of the character at `pos`, a character boundary, and
-    /// its length in bytes; `None` at the end of the text.
+    /// `pos` must be a character boundary; `None` at the end of the text.
     #[inline(always)]
     pub(super) fn at(&self, text: &str, pos: usize) -> Option<(Bits, usize)> {
         let bytes = text.as_bytes();
@@ -387,9 +293,6 @@ impl Roles {
         }
     }
 
-    /// The role bits of the character beyond ASCII whose lead byte `lead` is at `pos`, and its
-    /// length. Two or three bytes: a character of the plane, the bytes before its last naming its
-    /// block; four: above the plane. As in `char_beyond_ascii`, the reads stay checked anyway.
     #[inline(always)]
     fn beyond(&self, bytes: &[u8], pos: usize, lead: u8) -> (Bits, usize) {
         let tail = |i: usize| bytes.get(pos + i).copied().unwrap_or(0);
@@ -403,16 +306,12 @@ impl Roles {
         }
     }
 
-    /// The role bits of the character of `block` whose last byte is `last`.
     #[inline(always)]
     fn in_block(&self, block: usize, last: u8) -> Bits {
         let row = usize::from(self.block_rows[block]);
         self.rows[row | usize::from(last & 0x3F)]
     }
 
-    /// The role bits of the character of four bytes whose lead byte `lead`
-    /// stands at `pos`, and its length: one above the plane, which reads
-    /// the bits of its run.
     #[cold]
     #[inline(never)]
     fn above(&self, bytes: &[u8], pos: usize, lead: u8) -> (Bits, usize) {
@@ -421,14 +320,6 @@ impl Roles {
         (next.checked_sub(1).map_or(0, |run| self.above[run].1), len)
     }
 
-    /// [`Self::run_end`] for a role whose run the caller expects to be the word scan `SCAN` (one
-    /// of the four of [`WordScan`], never `NONE`: a compile-time error): eight bytes at a time
-    /// when the role's ASCII members are that set, else byte by byte. The first byte is read as
-    /// the byte loop reads it, so a run that ends at once, or a run of characters beyond ASCII,
-    /// costs what it does there. After an ASCII member, whole words of members pass at once up to
-    /// the first byte outside the set, which ends the run when it is ASCII and is read by
-    /// [`Self::beyond`] when it is not, or the tail under eight bytes. With `WORDS` off (an input
-    /// under the encoder's `WORD_SCAN_MIN_BYTES`) it is [`Self::run_end`] whatever `SCAN` names.
     #[inline(always)]
     pub(super) fn run_end_as<const SCAN: u8, const WORDS: bool>(
         &self,
@@ -449,10 +340,7 @@ impl Roles {
         self.words_end::<SCAN>(text, pos, bit, 0)
     }
 
-    /// [`Self::run_end_as`] for the chain scanner, whose runs also end at a
-    /// character holding one of the `stop` bits (its stage classes): the
-    /// same words, [`Self::run_end_in`] as the byte loop. The caller has read
-    /// that no stop class holds an ASCII member of the set.
+    /// The caller has read that no stop class holds an ASCII member of the set.
     #[inline(always)]
     pub(super) fn run_end_as_in<const SCAN: u8>(
         &self,
@@ -474,9 +362,6 @@ impl Roles {
         self.words_end::<SCAN>(text, pos, bit, stop)
     }
 
-    /// The word scan itself: the first byte through the table, then whole
-    /// words of the set's members, a byte outside the set ending the run when
-    /// it is ASCII; a `stop` bit ends it as the byte loops do.
     #[inline(always)]
     fn words_end<const SCAN: u8>(
         &self,
@@ -506,8 +391,6 @@ impl Roles {
             for word in bytes[pos..].as_chunks::<8>().0 {
                 let outside = WordScan::outside::<SCAN>(u64::from_le_bytes(*word));
                 if outside != 0 {
-                    // The first lane outside the set (inside this word): an
-                    // ASCII byte there is not a member, so the run ends at it.
                     pos += (outside.trailing_zeros() / 8) as usize;
                     if bytes[pos] < 0x80 {
                         return pos;
@@ -519,16 +402,7 @@ impl Roles {
         }
     }
 
-    /// [`Self::run_end_as`] for a text that is all ASCII (the encoder reads that once per unit):
-    /// there is no character beyond ASCII to decode and none for a run to end at, so the word
-    /// test is the whole scan and a run costs the same few operations whatever its length up to a
-    /// word. The letters' run goes straight to the word test: its caller has read the run's first
-    /// letter, and a second mostly follows. Another role's run often ends at once and reads its
-    /// first byte through the table, as the byte loop does, before the word. The first word is
-    /// tested in line and ends nine runs in ten of English prose; a longer run, and the tail
-    /// under eight bytes, go out of line ([`Self::run_end_ascii_rest`]): as a loop in here the
-    /// scan cost every run the loop's setup, as many operations as the test itself (counted). A
-    /// role whose ASCII members are not the set of `SCAN` runs byte by byte.
+    /// The letters' run goes straight to the word test: its caller has read the run's first letter.
     #[inline(always)]
     pub(super) fn run_end_ascii<const SCAN: u8>(
         &self,
@@ -563,9 +437,6 @@ impl Roles {
         self.run_end_ascii_rest::<SCAN>(bytes, pos + 8, bit)
     }
 
-    /// The rest of a lean run ([`Self::run_end_ascii`]) from `pos`: whole
-    /// words while every byte is in the set, then the tail under eight bytes
-    /// byte by byte.
     #[cold]
     #[inline(never)]
     fn run_end_ascii_rest<const SCAN: u8>(&self, bytes: &[u8], mut pos: usize, bit: Bits) -> usize {
@@ -579,8 +450,6 @@ impl Roles {
         self.run_end_bytes(bytes, pos, bit)
     }
 
-    /// [`Self::run_end`] on a text that is all ASCII: a character is its
-    /// byte, and the byte table is the whole test.
     #[inline(always)]
     fn run_end_bytes(&self, bytes: &[u8], mut pos: usize, bit: Bits) -> usize {
         while let Some(&byte) = bytes.get(pos) {
@@ -592,8 +461,6 @@ impl Roles {
         pos
     }
 
-    /// [`Self::at`] by the walk's text: on a text that is all ASCII
-    /// (`ASCII`) a character is its byte, and the byte table is the read.
     #[inline(always)]
     pub(super) fn at_by<const ASCII: bool>(&self, text: &str, pos: usize) -> Option<(Bits, usize)> {
         if ASCII {
@@ -604,8 +471,6 @@ impl Roles {
         }
     }
 
-    /// [`Self::run_end`] by the walk's text: on a text that is all ASCII the
-    /// byte table is the whole test.
     #[inline(always)]
     pub(super) fn run_end_of<const ASCII: bool>(&self, text: &str, pos: usize, bit: Bits) -> usize {
         if ASCII {
@@ -615,8 +480,6 @@ impl Roles {
         }
     }
 
-    /// A run's end by the scans a walk takes: [`Self::run_end_ascii`] when
-    /// its text is all ASCII (`ASCII`), else [`Self::run_end_as`].
     #[inline(always)]
     pub(super) fn run_end_by<const SCAN: u8, const WORDS: bool, const ASCII: bool>(
         &self,
@@ -631,15 +494,12 @@ impl Roles {
         }
     }
 
-    /// The word scan of the role of `bit` (`WordScan::NONE` when it runs byte
-    /// by byte); for the tests that pin the templates' scans.
     #[cfg(test)]
     pub(super) fn scan_of(&self, bit: Bits) -> u8 {
         debug_assert_eq!(bit.count_ones(), 1, "one role's bit");
         self.scans[bit.trailing_zeros() as usize]
     }
 
-    /// The end of the run of characters holding `bit` that starts at `pos`.
     #[inline(always)]
     pub(super) fn run_end(&self, text: &str, mut pos: usize, bit: Bits) -> usize {
         let bytes = text.as_bytes();
@@ -660,12 +520,8 @@ impl Roles {
         pos
     }
 
-    /// [`Self::run_end`] with `stop` bits: a character holding one of them
-    /// ends the run as the end of the text would (the chain scanner's
-    /// stretches end at the next character of a stage class). The stop test
-    /// comes first: with the role's bit tested first the compiler emits one
-    /// instruction more per character (measured on the chain shape's short
-    /// inputs), and this loop is the chain's byte loop for every run.
+    /// The stop test comes first: with the role's bit tested first the compiler emits one
+    /// instruction more per character.
     #[inline(always)]
     pub(super) fn run_end_in(&self, text: &str, mut pos: usize, bit: Bits, stop: Bits) -> usize {
         while let Some((bits, len)) = self.at(text, pos).filter(|(bits, _)| bits & stop == 0) {
@@ -677,9 +533,6 @@ impl Roles {
         pos
     }
 
-    /// The end of the run of characters holding `bit` that starts at `pos`,
-    /// and the end of the last character of that run which also holds
-    /// `marked`, if any.
     #[inline(always)]
     pub(super) fn run_end_marked(
         &self,
@@ -706,12 +559,8 @@ impl Roles {
 mod tests {
     use super::{super::pattern::Pattern, *};
 
-    /// The role bits read through the tables equal those computed from the classes for every
-    /// code point, through every byte length, and the lengths read are the characters'.
     #[test]
     fn the_tables_read_every_code_point_as_the_classes_do() {
-        // Classes of every kind: category, negated set with a category, range set, whitespace,
-        // single character, category with an exclusion.
         let pattern = Pattern::parse(concat!(
             r"\p{L}|[^\r\n\p{L}\p{N}]|[一-龥぀-ゟ゠-ヿ]|\s|\p{N}|'",
             r"|[\p{L}&&[^\p{Lu}]]",
@@ -720,18 +569,14 @@ mod tests {
         let classes: Vec<&Class> = pattern.classes().iter().collect();
         let roles = Roles::build(&classes);
         let mut text = String::new();
-        // Above the plane the table is runs: both ends of every run are read
-        // beside the sample, and every code point of the block at U+10400,
-        // where only the exclusion cuts a run of the last class (capitals
-        // out, small letters in).
         let mut changes = vec![PLANE];
         for class in &classes {
             class.changes_from(PLANE, &mut changes);
         }
         let ends = changes.iter().flat_map(|&code| code - 1..=code);
+        // Only the exclusion cuts a run of the last class in the block at U+10400 (capitals out,
+        // small letters in).
         let cuts = 0x1_0400..=0x1_044F;
-        // The plane whole, where a character's bytes name its block, and a
-        // sample above it.
         let sample = (0..0x11_0000u32).filter(|code| *code < PLANE || code % 7 == 0);
         for code in sample.chain(ends).chain(cuts) {
             let Some(c) = char::from_u32(code) else {
@@ -781,8 +626,6 @@ mod tests {
         );
     }
 
-    /// Letters, lower-case, upper-case and white space have a word scan; digits, the punctuation
-    /// class (everything else) and line breaks have none; each scan reads a word as the table does.
     #[test]
     fn the_word_scans_are_the_roles_byte_tables() {
         let pattern =
@@ -835,17 +678,11 @@ mod tests {
         }
     }
 
-    /// A run ends at the same place through a word scan as byte by byte, for any mix of ASCII
-    /// members, members beyond ASCII, non-members and offset.
     #[test]
     fn runs_end_the_same_through_the_word_scans_and_byte_by_byte() {
         let pattern = Pattern::parse(r"\p{L}|\s|\p{Ll}|[\r\n]").expect("parses");
         let classes: Vec<&Class> = pattern.classes().iter().collect();
         let roles = Roles::build(&classes);
-        // A scan named for a role whose members are another set is the byte loop. The pieces
-        // longer than a word reach each chunk-loop branch hundreds of times (counted from the
-        // byte loop's answer): a whole word of members, a second word after it, the tail under
-        // eight bytes after a word, a member beyond ASCII after a word.
         let pieces = [
             "a",
             "Z",
@@ -911,7 +748,6 @@ mod tests {
                     by_bytes(4),
                     "{text:?} at {pos} lower"
                 );
-                // The line breaks are no scan's set: the byte loop under any name.
                 assert_eq!(
                     roles.run_end_as::<{ WordScan::SPACES }, true>(&text, pos, 8),
                     by_bytes(8),
@@ -925,14 +761,9 @@ mod tests {
         );
     }
 
-    /// The lean scan of an all-ASCII text ends every run where the byte loop does, for every role
-    /// at every offset; a scan named for a role whose members are another set is the byte loop.
     #[test]
     fn the_lean_scan_of_an_ascii_text_ends_runs_as_the_byte_loop_does() {
         let pattern = Pattern::parse(r"\p{L}|\s|\p{Ll}|[\r\n]").expect("parses");
-        // The pieces are ASCII of every kind, so a run that ends at once, one inside a word, one
-        // over two words and one into the tail under eight bytes after a word are each reached
-        // hundreds of times (counted from the byte loop's answer).
         let classes: Vec<&Class> = pattern.classes().iter().collect();
         let roles = Roles::build(&classes);
         let pieces = [
@@ -989,7 +820,6 @@ mod tests {
                     by_bytes(4),
                     "{text:?} at {pos} lower"
                 );
-                // The line breaks are no scan's set: the byte loop under any name.
                 assert_eq!(
                     roles.run_end_ascii::<{ WordScan::SPACES }>(&text, pos, 8),
                     by_bytes(8),

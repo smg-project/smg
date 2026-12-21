@@ -1,19 +1,5 @@
-//! Hy V3: reasoning between `<think>` and `</think>`, the calls of one turn between `<tool_calls>`
-//! and `</tool_calls>`, each call between `<tool_call>` and `</tool_call>` as its name,
-//! `<tool_sep>` and keyed arguments (`<arg_key>`, `<arg_value>`), typed by the request's tools.
-//! Everything else is content. The template puts a newline after the separator, after each
-//! `</arg_key>` and after each `</arg_value>`; the block's own newline comes before each call and
-//! before its close, as K2-Horizon writes its block (`keyed::Tags::HY_V3`).
-//!
-//! The prompt writes the thought's markers by the request's `reasoning_effort`: `<think></think>`
-//! for `no_think` (the template's default), so the output starts in content, and `<think>` alone
-//! for `low` and `high`, so it starts inside the thought (`enable_thinking` moves nothing). A turn
-//! opens with `<｜hy_Assistant｜>`, so the prompt's replay starts there.
-//!
-//! Recorded as `hy-memory-30b-a3b` (tencent/Hy-Memory-30B-A3B, whose config names the HYV3
-//! architecture). Hy4 writes the same grammar with every marker suffixed and no separator after the
-//! name ([`hy4()`](super::hy4())). Notes on this table, and on what it leaves open:
-//! `docs/tables.md`.
+//! The prompt writes `<think></think>` for `reasoning_effort` `no_think` (the default) and
+//! `<think>` alone for `low` and `high`; `enable_thinking` moves nothing.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
@@ -39,8 +25,7 @@ pub fn hy_v3() -> Format {
         .transition("call", "call_close", "calls")
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::Keyed(keyed::Tags::HY_V3))
-        // The block's own newline stands between two calls: the tag of a required turn that may
-        // hold several calls takes the blocks and no free text.
+        // The block's own newline stands between two calls.
         .with_layout(super::calls_layout("\n"))
         .opens_turn("<｜hy_Assistant｜>")
 }
@@ -57,13 +42,10 @@ mod tests {
         },
     };
 
-    /// The prompt tail under `reasoning_effort` `no_think` (the default): thought closed at once.
     const PROMPT: &str = "<｜hy_Assistant｜><think></think>";
 
-    /// The tail under `reasoning_effort` `low` or `high`: the thought is open.
     const THINKING: &str = "<｜hy_Assistant｜><think>";
 
-    /// An output as the template renders a turn: content, then one call (a string and an integer).
     const OUTPUT: &str = concat!(
         "Let me check.<tool_calls>\n<tool_call>get_weather<tool_sep>\n",
         "<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n",
@@ -88,8 +70,6 @@ mod tests {
             .any(|event| matches!(event, Event::ReasoningStart)));
         assert_eq!(reasoning(&events), "");
         assert_eq!(content(&events), "Let me check.");
-        // The block's opener and its newline are wrapping, then the call's opener; the separator
-        // after the name is the call's text, not the name's.
         assert_eq!(
             events[1..4],
             [
@@ -99,8 +79,6 @@ mod tests {
             ]
         );
         assert_eq!(names(&events), ["get_weather"]);
-        // The newlines between the tags are the template's, taken as wrappers, not as values; the
-        // integer is typed by the tool.
         assert_eq!(arguments_of(&events, 0), r#"{"city": "Paris", "days": 3}"#);
         assert!(matches!(
             events.last(),
@@ -150,7 +128,6 @@ mod tests {
 
     #[test]
     fn a_call_without_arguments_is_its_name_and_the_separator() {
-        // As the recorded zero-argument call reads: `<tool_call>NAME<tool_sep>\n</tool_call>`.
         let output = "<tool_calls>\n<tool_call>get_weather<tool_sep>\n</tool_call>\n</tool_calls>";
         let events = run(PROMPT, &[output]);
         assert_eq!(bytes(&events), output);
@@ -163,8 +140,6 @@ mod tests {
 
     #[test]
     fn a_call_marker_in_the_content_is_content() {
-        // The table enters a call from its block alone: the syntax quoted in a code fence
-        // (bellwether's probe) is content, as the reference reads it.
         let output = "The syntax is:\n\n```\n<tool_call>\n{\"name\": \"get_weather\", \
                       \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n```\n\nThat is all.";
         let events = run(PROMPT, &[output]);
@@ -175,8 +150,6 @@ mod tests {
 
     #[test]
     fn the_prompt_is_replayed_from_the_turn_opener() {
-        // A block marker quoted in the user's turn, then the generation prompt with its closed
-        // thought: the replay starts at the last turn opener, so the output is content.
         let prompt =
             "<｜hy_User｜>Why did you print <tool_calls> there?<｜hy_Assistant｜><think></think>";
         let output = "It opens the turn's block of calls.";

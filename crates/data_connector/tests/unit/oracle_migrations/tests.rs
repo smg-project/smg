@@ -21,8 +21,7 @@ fn oracle_v4_up_adds_the_tenant_column_to_responses_and_conversations() {
         "got: {}",
         stmts[2]
     );
-    // An unmapped logical column keeps its spelling, as migration 1's
-    // safety_identifier does: Oracle folds the unquoted name to upper case.
+    // Oracle folds an unquoted name to upper case.
     assert!(
         stmts[0].contains("ALTER TABLE RESPONSES ADD (tenant VARCHAR2(255))"),
         "got: {}",
@@ -34,7 +33,6 @@ fn oracle_v4_up_adds_the_tenant_column_to_responses_and_conversations() {
         stmts[1]
     );
     assert!(stmts.iter().all(|s| s.contains("-1430")), "idempotent");
-    // skip_columns hold logical (lower-case) names.
     schema
         .conversations
         .skip_columns
@@ -44,7 +42,6 @@ fn oracle_v4_up_adds_the_tenant_column_to_responses_and_conversations() {
 
 #[test]
 fn oracle_migrations_are_strictly_increasing() {
-    // Versions must be strictly increasing and unique; a numbering gap is allowed.
     for pair in ORACLE_HISTORY_MIGRATIONS.windows(2) {
         assert!(
             pair[1].version > pair[0].version,
@@ -145,18 +142,8 @@ fn oracle_v3_up_skips_when_output_is_used_by_another_field() {
     }
 }
 
-/// Oracle pre-12.2 rejects unquoted identifiers over 30 chars with
-/// ORA-00972. This test scans every identifier emitted by every migration
-/// and fails loudly if anything crosses the limit, so future contributors
-/// can't accidentally reintroduce the bug.
-///
-/// Note: we deliberately do NOT strip the EXECUTE IMMEDIATE literal
-/// content. Oracle DDL identifiers (table / column / constraint / index
-/// names) live INSIDE those literals, so stripping would make the test
-/// check only outer PL/SQL wrapper keywords (BEGIN, EXCEPTION, SQLCODE,
-/// all ≤11 chars) and silently miss real violations. Doubled-quote
-/// string values like `''completed''` tokenize to short words
-/// (`completed` = 9 chars) that never trip the 30-char limit.
+/// Oracle before 12.2 rejects unquoted identifiers over 30 chars with ORA-00972; the EXECUTE
+/// IMMEDIATE literals are not stripped because the DDL identifiers live inside them.
 #[test]
 fn all_oracle_migration_identifiers_are_within_30_chars() {
     let schema = SchemaConfig::default();
@@ -195,11 +182,6 @@ fn all_oracle_migration_identifiers_are_within_30_chars() {
     );
 }
 
-/// Meta-test: plant a 31-char identifier inside an EXECUTE IMMEDIATE
-/// literal and confirm the guard above catches it. Protects against
-/// anyone accidentally reintroducing literal-stripping (which would make
-/// the guard silently useless because real DDL identifiers live INSIDE
-/// the literal).
 #[test]
 fn identifier_length_guard_catches_planted_violation() {
     fn is_ident_char(c: char) -> bool {

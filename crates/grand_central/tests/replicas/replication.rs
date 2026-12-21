@@ -1,5 +1,3 @@
-//! Replication tests use the generated client and the controller's own server in one process.
-//! Standbys recover on `Replicate`. The operator's `GetSnapshot` carries no log position.
 #![expect(
     clippy::expect_used,
     reason = "the case's helpers run inside the test; a failure there is the test's failure"
@@ -58,9 +56,8 @@ mod replica;
 #[path = "replication_cases/stream.rs"]
 mod stream;
 
-/// Long timings help the leader keep its lease on a busy host. After stepping down
-/// on a shared lease it waits a lease duration before taking again. Check refusals
-/// within that interval.
+/// After stepping down on a shared lease a replica waits a lease duration before taking again;
+/// refusals are checked within that interval.
 fn settings() -> ElectionSettings {
     let mut settings = ElectionSettings::default();
     settings.duration = Duration::from_secs(60);
@@ -81,8 +78,6 @@ struct Leader {
     workers: Arc<Objects<Members>>,
 }
 
-/// Draw from `pair::ports`. A standby may outlive its leader, so when given
-/// its address, check it with `pair::free` while holding the leader's bind.
 async fn bind_drawn(
     ip: IpAddr,
     standby: Option<IpAddr>,
@@ -103,7 +98,6 @@ async fn bind_drawn(
     bound.expect("a free port among the pairs' own")
 }
 
-/// Run the case only after the controller leads.
 async fn with_leader<Run>(place: LeasePlace, case: impl FnOnce(Leader) -> Run)
 where
     Run: Future<Output = ()>,
@@ -160,7 +154,6 @@ where
         case(leader).await;
         stop.send(()).expect("the serve still runs");
     };
-    // Box the join so the controller's serve future doesn't enlarge each case's future.
     let (served, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(120), async {
         tokio::join!(serve, run)
     }))
@@ -169,9 +162,8 @@ where
     served.expect("a clean drain");
 }
 
-/// Seed the shared file once with a release so the test replica can lead at acquisition.
-/// On a missing file the fence waits a renew deadline. Releasing during that wait
-/// passes it on, so the initial holder must lead before releasing.
+/// On a missing file the fence waits a renew deadline and releasing during that wait passes it on,
+/// so the initial holder must lead before releasing.
 fn shared(dir: &tempfile::TempDir) -> LeasePlace {
     let path = dir.path().join("lease");
     if !path.exists() {
@@ -201,10 +193,8 @@ async fn client(addr: SocketAddr) -> GrandCentralClient<Channel> {
     GrandCentralClient::new(channel)
 }
 
-/// Bound the wait for stream termination even on a loaded host.
 const STANDING: Duration = Duration::from_secs(120);
 
-/// The standby every case is: the name its calls state and its hello's id.
 const STANDBY: &str = "replication-1";
 
 fn stated<T>(message: T) -> Request<T> {
@@ -218,7 +208,6 @@ fn stated<T>(message: T) -> Request<T> {
 struct Standby {
     frames: mpsc::Sender<proto::ReplicaFrame>,
     batches: Streaming<proto::ReplicationBatch>,
-    /// The bytes of each part of the last snapshot read.
     parts: Vec<usize>,
 }
 
@@ -268,8 +257,6 @@ impl Standby {
             .expect("a batch, not the stream's end")
     }
 
-    /// Expect events or a resync notice within five frames, skipping heartbeats.
-    /// Snapshot parts require a prior notice. Use `Standby::snapshot` for a full read.
     async fn batch(&mut self) -> proto::ReplicationBatch {
         let mut found = None;
         for _ in 0..5 {
@@ -283,7 +270,6 @@ impl Standby {
         found.expect("a batch within five heartbeats")
     }
 
-    /// Expect a heartbeat within 64 frames. As in `batch`, snapshot parts are unexpected.
     async fn beat(&mut self) -> proto::ReplicationBatch {
         let mut found = None;
         for _ in 0..64 {
@@ -297,9 +283,6 @@ impl Standby {
         found.expect("a heartbeat within 64 batches")
     }
 
-    /// A slow host may delay the leader's lease or log check across many heartbeats.
-    /// Drain pending batches, failing on a batch at or past `STANDING` or the 4,096th
-    /// batch. A clean end returns `None`.
     async fn ended(&mut self) -> Option<Code> {
         let started = Instant::now();
         let mut end = None;
@@ -320,7 +303,6 @@ impl Standby {
         end.expect("the stream's end within two minutes")
     }
 
-    /// Return events through `seq` in order, discarding any later events in the last batch.
     async fn until(&mut self, seq: u64) -> Vec<proto::ReplicationEvent> {
         let mut events = Vec::new();
         let mut next = None;
@@ -343,7 +325,6 @@ impl Standby {
         }
     }
 
-    /// For a position outside the log, expect a resync notice then a snapshot on this stream.
     async fn restored(&mut self) -> Result<proto::Snapshot, Status> {
         let word = self.batch().await;
         assert!(word.resync_required, "the word to re-sync");
@@ -352,8 +333,6 @@ impl Standby {
         self.snapshot().await
     }
 
-    /// All parts must agree on position and epoch. Collect any load rows the parts
-    /// carry. The log continues on this stream from the snapshot position.
     async fn snapshot(&mut self) -> Result<proto::Snapshot, Status> {
         let mut whole = proto::Snapshot::default();
         self.parts.clear();
@@ -405,8 +384,6 @@ fn facts(key: &str, incarnation: u64, max_running: u32) -> WorkerFacts {
     }
 }
 
-/// Write worker facts through the replica's worker objects so the first copy
-/// includes the test's registrations.
 trait Hands {
     fn workers(&self) -> &Arc<Objects<Members>>;
     fn store(&self) -> &Arc<MemoryStore>;
@@ -438,8 +415,6 @@ fn lays(replica: &impl Hands, stated: WorkerFacts) -> WorkerId {
     laid.expect("the store took the registration").id()
 }
 
-/// Simulate a leader's probe through the health adapter so the object and store
-/// receive the outcome. A probe for a departed worker is stale.
 fn probed(replica: &impl Hands, id: WorkerId, passed: bool) -> ProbeAnswer {
     let workers = replica.workers();
     let Some(object) = workers.object(id) else {
@@ -461,7 +436,6 @@ fn writes(leader: &impl Hands, more: u32) -> WorkerId {
     id
 }
 
-/// Use even counts for ready and odd for unready. Each turn must produce a watched write.
 fn turn(leader: &impl Hands, id: WorkerId, count: u32) {
     let moved = probed(leader, id, count.is_multiple_of(2));
     assert!(
@@ -483,13 +457,10 @@ fn cases(events: &[proto::ReplicationEvent]) -> Vec<&'static str> {
         .collect()
 }
 
-/// No log holds sequence 1 under term zero, so this requests restoration.
 async fn snapshot(addr: SocketAddr) -> Result<proto::Snapshot, Status> {
     replicate(addr, place(1, 0)).await?.restored().await
 }
 
-/// Replay follows store rules. Status changes leave the revision intact.
-/// This build's leader sends no load rows in snapshots or log events.
 #[derive(Debug, Default, PartialEq)]
 struct Twin {
     rows: BTreeMap<u64, proto::WorkerRow>,
@@ -617,8 +588,6 @@ fn churn(leader: &impl Hands, stop: &AtomicBool) -> u32 {
                 lays(leader, facts(&name, lives[index], more));
             }
             (Some(row), 3) => {
-                // The object's status can lead the store's. Flip the stored status
-                // from the checkpoint, which excludes rows absent from the store.
                 let cut = workers.checkpoint(store).rows;
                 let told = cut.iter().find(|told| told.id == row.id);
                 let told = told.expect("the store holds the row").status;
@@ -631,7 +600,6 @@ fn churn(leader: &impl Hands, stop: &AtomicBool) -> u32 {
     rounds
 }
 
-/// Wait for writes by sequence. Elapsed time cannot establish writer progress.
 async fn written_past(replica: &impl Hands, seq: u64) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while replica.workers().checkpoint(replica.store()).at.seq <= seq {

@@ -1,7 +1,3 @@
-//! Replaying a compiled table: feeding an output to it cut at given places, the ways to cut an
-//! output, what a client assembles from the events, and the contract the events keep. Shared by
-//! the compile's tests.
-
 #![allow(
     clippy::allow_attributes,
     clippy::unwrap_used,
@@ -27,12 +23,10 @@ use symphony::{
 
 use crate::common::{chunk_lengths, read_jsonl, untag};
 
-/// The public templates and transformers' sessions for them.
 pub fn compiled_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compiled")
 }
 
-/// A template row: its id, the template, and the texts of the tokens the model stops on.
 pub struct Row {
     pub id: String,
     pub spec: Value,
@@ -59,14 +53,12 @@ pub fn rows(dir: &Path) -> Vec<Row> {
         .collect()
 }
 
-/// `row`'s template compiled with its stops: `None` when it is not read.
 pub fn compiled(row: &Row) -> Option<Result<Compiled, Refusals>> {
     let template = read_response_template(&row.spec).ok()?;
     let stops: Vec<&str> = row.stops.iter().map(String::as_str).collect();
     Some(compile(&template, &stops))
 }
 
-/// Compare `seen` with the pinned list `name` (rewritten with `TO_SYMPHONY_WRITE=1`).
 pub fn pinned(name: &str, seen: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -98,7 +90,6 @@ pub fn pinned(name: &str, seen: &str) {
 /// calls, as the comparisons here need, where an engine of its own would draw a fresh one.
 const REPLAY_NONCE: &str = "0123456789abcdef00000000";
 
-/// Feed `pieces` of the output after `prompt` (none when empty), then the end.
 pub fn run(
     format: &Format,
     declared: &Declared,
@@ -140,9 +131,6 @@ pub fn run(
     out.into_owned().drain()
 }
 
-/// The places to cut `text` at, each plan named: whole, a character at a time, steps of three
-/// and seven, once at every place (at most `every_split_up_to` bytes), once around every
-/// occurrence of a marker, and thirty seeded plans of one to eight characters.
 pub fn plans(text: &str, markers: &[&str], every_split_up_to: usize) -> Vec<(String, Vec<usize>)> {
     let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
     let bytes_of = |lengths: Vec<usize>| -> Vec<usize> {
@@ -199,8 +187,6 @@ pub fn plans(text: &str, markers: &[&str], every_split_up_to: usize) -> Vec<(Str
     plans
 }
 
-/// What a client assembles from the events: the content, each reasoning region, dropped and
-/// malformed text by reason, the calls with their arguments, and the finish.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Said {
     pub content: String,
@@ -266,7 +252,6 @@ impl Said {
     }
 }
 
-/// The output bytes `event` accounts for.
 pub fn bytes_of<'a>(event: &'a Event<'_>) -> &'a str {
     match event {
         Event::Content(t) | Event::Reasoning(t) => &t.text,
@@ -278,9 +263,6 @@ pub fn bytes_of<'a>(event: &'a Event<'_>) -> &'a str {
     }
 }
 
-/// Every byte of `text` in exactly one event, in order, `Finish` last; reasoning only inside a
-/// region; a call's arguments a JSON prefix after every fragment, and only between its start and
-/// its end.
 pub fn check_contract(place: &str, text: &str, events: &[Event]) {
     let conserved: String = events.iter().map(bytes_of).collect();
     assert_eq!(conserved, text, "{place}: the bytes of the events");
