@@ -526,8 +526,13 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let (row, oldest) = sampled_row(report, role, sampled_at, report.source.into());
-    (row, clock.micros(oldest))
+    let (mut row, oldest, ov) = sampled_row(report, role, sampled_at, report.source.into());
+    let at = clock.micros(oldest);
+    if let Some(t) = ov {
+        let d = clock.micros(t).saturating_sub(at);
+        row.overlap_window_micros = u32::try_from(d).unwrap_or(u32::MAX);
+    }
+    (row, at)
 }
 
 fn write_signals(

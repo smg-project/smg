@@ -2464,22 +2464,6 @@ impl WorkerLoadResponse {
         self.loads.iter().filter(|rank| !rank.verdict_excluded)
     }
 
-    /// Sample cutoff across current ranks: oldest reported rank, else oldest placeholder, else `fallback`.
-    pub fn effective_sampled_at(&self, fallback: std::time::Instant) -> std::time::Instant {
-        let mut oldest_reported: Option<std::time::Instant> = None;
-        let mut oldest_placeholder: Option<std::time::Instant> = None;
-        for rank in self.current_ranks() {
-            let own = rank.sampled_at.unwrap_or(fallback);
-            let slot = if rank.is_placeholder {
-                &mut oldest_placeholder
-            } else {
-                &mut oldest_reported
-            };
-            *slot = Some(own.min(slot.unwrap_or(own)));
-        }
-        oldest_reported.or(oldest_placeholder).unwrap_or(fallback)
-    }
-
     /// Whether the report lists at least one entry and as many as the ranks it
     /// states: a report short of a rank states no whole-worker sum.
     pub fn lists_every_rank(&self) -> bool {

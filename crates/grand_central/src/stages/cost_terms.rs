@@ -1,4 +1,7 @@
-use crate::{engine::view::LoadRow, tracking::rank_credit::DispatchCounts};
+use crate::{
+    engine::view::{Candidate, LoadRow},
+    tracking::{dispatch_credit::DispatchCreditPass, rank_credit::DispatchCounts},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CostTerm {
@@ -117,25 +120,24 @@ impl Coefficients {
     }
 
     #[inline(always)]
-    pub(crate) fn add_sent_for_row<const WAITING: bool>(
+    pub(crate) fn reconciles_placeholders(&self) -> bool {
+        self.waiting_uncached_tokens > 0.0 && self.sent_tokens > 0.0
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn deduct_overlap(
         &self,
         sum: &mut f64,
-        sent: DispatchCounts,
-        row: Option<&LoadRow>,
+        sent: u64,
+        row: &Candidate,
+        load: Option<&LoadRow>,
+        sends: &DispatchCreditPass<'_>,
     ) {
-        self.add_sent(sum, sent);
-        if WAITING
-            && self.waiting_uncached_tokens > 0.0
-            && self.sent_tokens > 0.0
-            && sent.tokens > 0
-        {
-            if let Some(placeholder) = row
-                .map(|r| r.placeholder_waiting_uncached_tokens)
-                .filter(|&p| p > 0)
-            {
-                let sent_cost = sent.tokens as f64 * self.sent_tokens;
-                let placeholder_cost = f64::from(placeholder) * self.waiting_uncached_tokens;
-                *sum -= sent_cost.min(placeholder_cost);
+        if let Some(r) = load.filter(|_| self.reconciles_placeholders() && sent > 0) {
+            if r.overlap_waiting_tokens() > 0 {
+                let ov = sends.overlap_tokens(row, r).min(sent);
+                let b = f64::from(r.overlap_waiting_tokens()) * self.waiting_uncached_tokens;
+                *sum -= (ov as f64 * self.sent_tokens).min(b);
             }
         }
     }

@@ -35,6 +35,8 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "resident_counted",
                 "queue_complete",
                 "placeholder_waiting_uncached_tokens",
+                "overlap_window_micros",
+                "overlap_kind",
             ],
             wire_only: &[],
             wire: &[

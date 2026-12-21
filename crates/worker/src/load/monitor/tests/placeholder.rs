@@ -120,40 +120,83 @@ async fn load_snapshot_tracks_has_placeholder_waiting_across_lifecycle() {
     monitor.load_state.enqueue_eviction(Arc::clone(&worker));
     monitor.load_state.apply_pending_evictions();
     assert!(!monitor.load_snapshot().has_placeholder_waiting());
+
+    // Ready worker stopped and restarted must not leave stale placeholder_waiting count.
+    worker.set_status(WorkerStatus::Ready);
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &busy_placeholder,
+        now + Duration::from_millis(40),
+    );
+    monitor.flush_pushed();
+    assert!(monitor.load_snapshot().has_placeholder_waiting());
+    monitor.stop().await;
+    assert!(
+        !monitor.load_snapshot().has_placeholder_waiting(),
+        "stop must clear placeholder_waiting on Ready workers"
+    );
+    monitor.apply_pushed_load(&worker, 0, &reported, now + Duration::from_millis(50));
+    monitor.flush_pushed();
+    assert!(!monitor.load_snapshot().has_placeholder_waiting());
 }
 
-#[test]
-fn effective_sampled_at_prefers_oldest_reported_rank_then_oldest_placeholder() {
-    let now = Instant::now() + Duration::from_secs(10);
-    let ago = |ms| now - Duration::from_millis(ms);
+#[tokio::test]
+async fn placeholder_push_derives_sampled_at_from_remaining_reported_ranks() {
+    let (registry, monitor) = build_monitor();
+    let worker = ready_worker("grpc://superseded-ts.invalid:50051", "llama-3");
+    registry.register(Arc::clone(&worker)).expect("register");
 
-    let empty = WorkerLoadResponse::default();
-    assert_eq!(empty.effective_sampled_at(ago(50)), ago(50));
-
-    let mixed_aged = WorkerLoadResponse {
-        dp_rank_count: 2,
-        loads: vec![
-            SchedulerLoadSnapshot {
-                dp_rank: 0,
-                sampled_at: Some(ago(100)),
-                ..Default::default()
-            },
-            SchedulerLoadSnapshot {
-                dp_rank: 1,
-                is_placeholder: true,
-                sampled_at: Some(ago(2_000)),
-                ..Default::default()
-            },
-        ],
+    let t_fresh = Instant::now();
+    let expected_fresh = t_fresh - PUSHED_ONE_WAY_MARGIN;
+    let busy_rank0 = common::EngineLoad {
+        waiting_requests: 2,
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(2),
         ..Default::default()
     };
-    assert_eq!(mixed_aged.effective_sampled_at(now), ago(100));
+    monitor.apply_pushed_load(&worker, 0, &busy_rank0, t_fresh);
 
-    let mut mixed_fresh = mixed_aged.clone();
-    mixed_fresh.loads[1].sampled_at = Some(now);
-    assert_eq!(mixed_fresh.effective_sampled_at(now), ago(100));
+    let aged_rank1 = common::EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(1_000),
+        dp_rank_count: Some(2),
+        age_ms: 31_000,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 1, &aged_rank1, t_fresh + Duration::from_millis(1));
 
-    let mut excluded_reported = mixed_aged;
-    excluded_reported.loads[0].verdict_excluded = true;
-    assert_eq!(excluded_reported.effective_sampled_at(now), ago(2_000));
+    let placeholder_rank1 = common::EngineLoad {
+        waiting_uncached_tokens: Some(500),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(
+        &worker,
+        1,
+        &placeholder_rank1,
+        t_fresh + Duration::from_millis(2),
+    );
+    monitor.flush_pushed();
+
+    let snap = monitor.load_snapshot();
+    let (report, at) = snap.report(worker.url()).expect("mixed report published");
+    assert_eq!(
+        report.sampled_at,
+        Some(expected_fresh),
+        "placeholder push must not preserve superseded rank's 31s-old timestamp"
+    );
+    assert_eq!(at, expected_fresh);
+
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), LoadOutcome::Failed)]);
+    assert!(
+        monitor
+            .load_snapshot()
+            .scored_for(worker.as_ref())
+            .is_some(),
+        "fresh busy rank 0 must remain scored after a failed poll"
+    );
 }

@@ -1,6 +1,7 @@
 #[cfg(feature = "in-process")]
 mod in_process {
     use std::{
+        cell::Cell,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -27,7 +28,7 @@ mod in_process {
             cost_terms::{CostTerm, LoadField},
             filters::HasRoomRule,
             pickers::target_of,
-            scorers::{LeastCost, LeastCostWithDispatches},
+            scorers::{LeastCost, LeastCostSignals, LeastCostWithDispatches, ReadsLoad},
         },
         tracking::{
             dispatch_credit::{DispatchCredit, SentSettings},
@@ -110,9 +111,13 @@ mod in_process {
         let workers = [Arc::clone(&a), Arc::clone(&b)];
         let clock = DecisionClock::new();
         let base = Instant::now() + Duration::from_secs(5);
-        let t_ph = base;
-        let t_send = base + Duration::from_millis(50);
+        let t_send = base;
+        let t_ph = base + Duration::from_millis(20);
         let now = base + Duration::from_millis(100);
+        let delayed = SentSettings {
+            report_delay_ms: Some(100),
+            ..SentSettings::default()
+        };
 
         let snap = |ph_tokens: i32, peer_tokens: i32, ph_at: Instant| {
             LoadSnapshot::from_loads_with_sources_for_test(
@@ -124,13 +129,19 @@ mod in_process {
             )
         };
 
-        // Gateway A holds local credit of 4,000 overlapping the 4,000-token placeholder:
-        // reconciled work is max(4000, 4000) = 4,000 < peer's 5,000 (not 8,000).
-        let gw_a = LeastLoad::new(0.15, 1024, 2000.0);
+        // Gateway A holds retained pre-sample credit of 4,000 overlapping the 4,000-token
+        // placeholder: reconciled work is max(4000, 4000) = 4,000 < peer's 5,000 (not 8,000).
+        let gw_a_credit = Arc::new(DispatchCredit::new(delayed));
+        let gw_a = LeastLoad::of_profile(0.15, 1024, 2000.0, Arc::clone(&gw_a_credit));
         a.increment_load();
         let loads = snap(4_000, 5_000, t_ph);
         let rows = write_rows(&workers, &loads, &clock, now);
-        send(&gw_a, &rows[0], clock.micros(t_send), 4_000);
+        let lease = Lease {
+            issued_micros: clock.micros(t_send),
+            tokens: 4_000,
+            ..Lease::default()
+        };
+        gw_a_credit.dispatched(&lease, &target_of(&rows[0]), Side::Single, 0, || true);
         let mut scores = [0.0f32; 2];
         gw_a.score(&RequestFacts::default(), &rows, &[0, 1], &mut scores);
         assert_eq!(
@@ -163,10 +174,15 @@ mod in_process {
         gw_a.score(&RequestFacts::default(), &rows_over, &[0, 1], &mut scores);
         assert_eq!(scores, [0.0, 1.0], "max(4000, 7000) = 7000 loses to 6000");
 
-        // Fresh placeholder (t_ph > t_send) releases DispatchCredit while in_flight == 1:
+        // Fresh placeholder (t_ph > t_send + delay) releases DispatchCredit while in_flight == 1:
         // unaccounted mean-request floor reconciles against placeholder instead of adding +1024.
-        let fresh_snap = snap(4_000, 4_500, now);
-        let fresh_rows = write_rows(&workers, &fresh_snap, &clock, now);
+        let fresh_snap = snap(4_000, 4_500, now + Duration::from_millis(200));
+        let fresh_rows = write_rows(
+            &workers,
+            &fresh_snap,
+            &clock,
+            now + Duration::from_millis(200),
+        );
         gw_a.score(&RequestFacts::default(), &fresh_rows, &[0, 1], &mut scores);
         assert_eq!(
             scores,
@@ -321,45 +337,107 @@ mod in_process {
         let b = make_grpc_worker(&registry, "grpc://cost-b.invalid:50051");
         let workers = [Arc::clone(&a), Arc::clone(&b)];
         let clock = DecisionClock::new();
-        let t0 = Instant::now() + Duration::from_secs(5);
-        let t_send = t0 + Duration::from_millis(50);
-        let now = t0 + Duration::from_millis(100);
-
-        let loads = LoadSnapshot::from_loads_with_sources_for_test(
-            vec![
-                (a.url().to_owned(), placeholder_load(4_000, t0)),
-                (b.url().to_owned(), reported_load(1, 5_000, now)),
-            ],
-            |url| registry.get_by_url(url),
-        );
-        let rows = write_rows(&workers, &loads, &clock, now);
-        let credit = Arc::new(DispatchCredit::new(SentSettings::default()));
-        let lease = Lease {
-            issued_micros: clock.micros(t_send),
-            tokens: 4_000,
-            ..Lease::default()
+        let t_send = Instant::now() + Duration::from_secs(5);
+        let t0 = t_send + Duration::from_millis(20);
+        let now = t_send + Duration::from_millis(100);
+        let delayed = SentSettings {
+            report_delay_ms: Some(100),
+            ..SentSettings::default()
         };
-        credit.dispatched(&lease, &target_of(&rows[0]), Side::Single, 0, || true);
 
-        let terms = [
-            (CostTerm::Load(LoadField::WaitingUncachedTokens), 1.0),
-            (CostTerm::SentTokens, 1.0),
-        ];
-        let rule = HasRoomRule::new(&terms, 0.0, 0.0, 5_000.0, 0.0, Some(Arc::clone(&credit)));
-        assert!(
-            rule.keep(&RequestFacts::default(), &rows[0], &Default::default()),
-            "reconciled 4000 tokens must fit inside 5000 capacity, not double-count to 8000"
-        );
+        let check = |ph: i32, sent: u32, w_coeff: f64, s_coeff: f64, expected: f64| {
+            let below = (expected - 500.0) as i32;
+            let above = (expected + 500.0) as i32;
+            let snap_for = |peer_cost: i32| {
+                let peer_tokens = (f64::from(peer_cost) / w_coeff).round() as i32;
+                LoadSnapshot::from_loads_with_sources_for_test(
+                    vec![
+                        (a.url().to_owned(), placeholder_load(ph, t0)),
+                        (b.url().to_owned(), reported_load(1, peer_tokens, now)),
+                    ],
+                    |url| registry.get_by_url(url),
+                )
+            };
+            let credit = Arc::new(DispatchCredit::new(delayed));
+            let rows_above = write_rows(&workers, &snap_for(above), &clock, now);
+            let rows_below = write_rows(&workers, &snap_for(below), &clock, now);
+            let lease = Lease {
+                issued_micros: clock.micros(t_send),
+                tokens: sent,
+                ..Lease::default()
+            };
+            credit.dispatched(&lease, &target_of(&rows_above[0]), Side::Single, 0, || true);
 
-        let cost = LeastCost::new(Box::from(terms), CostMargin::default(), None);
-        let scorer = LeastCostWithDispatches::new(cost, credit);
-        let mut scores = [0.0f32; 2];
-        scorer.score(&RequestFacts::default(), &rows, &[0, 1], &mut scores);
-        assert_eq!(
-            scores,
-            [1.0, 0.0],
-            "reconciled 4000 must beat reported 5000 in least-cost"
-        );
+            let terms = [
+                (CostTerm::Load(LoadField::WaitingUncachedTokens), w_coeff),
+                (CostTerm::SentTokens, s_coeff),
+            ];
+            let rule_ok = HasRoomRule::new(
+                &terms,
+                0.0,
+                0.0,
+                expected + 1.0,
+                0.0,
+                Some(Arc::clone(&credit)),
+            );
+            let rule_full = HasRoomRule::new(
+                &terms,
+                0.0,
+                0.0,
+                expected - 1.0,
+                0.0,
+                Some(Arc::clone(&credit)),
+            );
+            assert!(
+                rule_ok.keep(
+                    &RequestFacts::default(),
+                    &rows_above[0],
+                    &Default::default()
+                ),
+                "ph={ph} sent={sent} ({w_coeff},{s_coeff}) expected {expected} fits inside {}",
+                expected + 1.0
+            );
+            assert!(
+                !rule_full.keep(
+                    &RequestFacts::default(),
+                    &rows_above[0],
+                    &Default::default()
+                ),
+                "ph={ph} sent={sent} ({w_coeff},{s_coeff}) expected {expected} exceeds {}",
+                expected - 1.0
+            );
+
+            let mut scores = [0.0f32; 2];
+            let scorer = LeastCostWithDispatches::new(
+                LeastCost::new(Box::from(terms), CostMargin::default(), None),
+                Arc::clone(&credit),
+            );
+            scorer.score(&RequestFacts::default(), &rows_above, &[0, 1], &mut scores);
+            assert_eq!(scores, [1.0, 0.0], "least-cost: {expected} beats {above}");
+            scorer.score(&RequestFacts::default(), &rows_below, &[0, 1], &mut scores);
+            assert_eq!(
+                scores,
+                [0.0, 1.0],
+                "least-cost: {expected} loses to {below}"
+            );
+
+            let sig = LeastCostSignals::new(
+                LeastCost::new(Box::from(terms), CostMargin::default(), None),
+                Some(credit),
+                Box::from([]),
+            );
+            sig.score(&RequestFacts::default(), &rows_above, &[0, 1], &mut scores);
+            assert_eq!(scores, [1.0, 0.0], "signals: {expected} beats {above}");
+            sig.score(&RequestFacts::default(), &rows_below, &[0, 1], &mut scores);
+            assert_eq!(scores, [0.0, 1.0], "signals: {expected} loses to {below}");
+        };
+
+        // Equal, sent > placeholder, sent < placeholder, and unequal coefficients (cost-space min).
+        check(4_000, 4_000, 1.0, 1.0, 4_000.0);
+        check(4_000, 6_000, 1.0, 1.0, 6_000.0);
+        check(4_000, 2_000, 1.0, 1.0, 4_000.0);
+        check(4_000, 6_000, 2.0, 1.0, 8_000.0);
+        check(4_000, 3_000, 1.0, 2.0, 6_000.0);
     }
 
     #[test]
@@ -369,9 +447,9 @@ mod in_process {
         let b = make_grpc_worker(&registry, "grpc://ip-b.invalid:50051");
         let workers = [Arc::clone(&a), Arc::clone(&b)];
         let clock = DecisionClock::new();
-        let t0 = Instant::now() + Duration::from_secs(5);
-        let t_send = t0 + Duration::from_millis(50);
-        let now = t0 + Duration::from_millis(100);
+        let t_send = Instant::now() + Duration::from_secs(5);
+        let t0 = t_send + Duration::from_millis(20);
+        let now = t_send + Duration::from_millis(100);
         let spec = AppliedSpec::validate(&PolicySpec::preset("least_load").expect("preset"))
             .expect("valid");
         let records = PoolRecords::new(&workers, &spec, &clock);
@@ -403,8 +481,17 @@ mod in_process {
         let (rep_rows, _) = records.write(&workers, &rep_live, &mut rows);
         let rep_rows = rep_rows.to_vec();
 
-        let ll = LeastLoad::new(0.15, 1024, 2000.0);
-        send(&ll, &ph_rows[0], clock.micros(t_send), 4_000);
+        let credit = Arc::new(DispatchCredit::new(SentSettings {
+            report_delay_ms: Some(100),
+            ..SentSettings::default()
+        }));
+        let ll = LeastLoad::of_profile(0.15, 1024, 2000.0, Arc::clone(&credit));
+        let lease = Lease {
+            issued_micros: clock.micros(t_send),
+            tokens: 4_000,
+            ..Lease::default()
+        };
+        credit.dispatched(&lease, &target_of(&ph_rows[0]), Side::Single, 0, || true);
 
         let mut scores = [0.0f32; 2];
         let ph_facts = RequestFacts {
@@ -427,6 +514,266 @@ mod in_process {
             scores,
             [0.0, 1.0],
             "reported snapshot sums 4000 + 4000 = 8000 > 5000"
+        );
+    }
+
+    #[test]
+    fn post_sample_dispatches_are_charged_in_full_against_placeholder() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let a = make_grpc_worker(&registry, "grpc://post-a.invalid:50051");
+        let b = make_grpc_worker(&registry, "grpc://post-b.invalid:50051");
+        let workers = [Arc::clone(&a), Arc::clone(&b)];
+        let clock = DecisionClock::new();
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let t1 = t0 + Duration::from_millis(10);
+        let now = t0 + Duration::from_millis(20);
+
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (a.url().to_owned(), placeholder_load(4_000, t0)),
+                (b.url().to_owned(), reported_load(1, 4_500, now)),
+            ],
+            |url| registry.get_by_url(url),
+        );
+        a.increment_load();
+        let rows = write_rows(&workers, &loads, &clock, now);
+        let credit = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let terms = [
+            (CostTerm::Load(LoadField::WaitingUncachedTokens), 1.0),
+            (CostTerm::SentTokens, 1.0),
+        ];
+        let rule = HasRoomRule::new(&terms, 1.0, 0.0, 5_000.0, 0.0, Some(Arc::clone(&credit)));
+        let req = RequestFacts {
+            prompt_tokens: 1_000,
+            ..RequestFacts::default()
+        };
+        assert!(
+            rule.keep(&req, &rows[0], &Default::default()),
+            "first 1000-token prompt fits: 4000 + 1000 <= 5000"
+        );
+        let lease = Lease {
+            issued_micros: clock.micros(t1),
+            tokens: 1_000,
+            ..Lease::default()
+        };
+        credit.dispatched(&lease, &target_of(&rows[0]), Side::Single, 0, || true);
+        assert!(
+            !rule.keep(&req, &rows[0], &Default::default()),
+            "second 1000-token prompt against same snapshot must be refused: 4000 + 1000 + 1000 > 5000"
+        );
+
+        let mut scores = [0.0f32; 2];
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        send(&ll, &rows[0], clock.micros(t1), 1_000);
+        ll.score(&RequestFacts::default(), &rows, &[0, 1], &mut scores);
+        assert_eq!(
+            scores,
+            [0.0, 1.0],
+            "post-sample 1000-token dispatch makes 4000 + 1000 = 5000 lose to 4500 peer"
+        );
+
+        let cost = LeastCost::new(Box::from(terms), CostMargin::default(), None);
+        let scorer = LeastCostWithDispatches::new(cost, Arc::clone(&credit));
+        scorer.score(&RequestFacts::default(), &rows, &[0, 1], &mut scores);
+        assert_eq!(
+            scores,
+            [0.0, 1.0],
+            "least-cost must charge post-sample 1000 tokens in full (5000 > 4500)"
+        );
+
+        let sig_cost = LeastCost::new(Box::from(terms), CostMargin::default(), None);
+        let sig_scorer = LeastCostSignals::new(sig_cost, Some(credit), Box::from([]));
+        sig_scorer.score(&RequestFacts::default(), &rows, &[0, 1], &mut scores);
+        assert_eq!(
+            scores,
+            [0.0, 1.0],
+            "least-cost-signals must charge post-sample 1000 tokens in full (5000 > 4500)"
+        );
+    }
+
+    #[test]
+    fn fresh_idle_reported_sibling_does_not_release_uncovered_send_on_older_placeholder() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let grouped = make_grpc_worker(&registry, "grpc://uncov-a.invalid:50051");
+        let peer = make_grpc_worker(&registry, "grpc://uncov-b.invalid:50051");
+        let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+        let clock = DecisionClock::new();
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let t1 = t0 + Duration::from_millis(50);
+        let t2 = t0 + Duration::from_millis(100);
+
+        let mixed_idle = WorkerLoadResponse {
+            dp_rank_count: 2,
+            dp_rank_count_unverified: true,
+            sampled_at: Some(t2),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    sampled_at: Some(t2),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    is_placeholder: true,
+                    sampled_at: Some(t0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (grouped.url().to_owned(), mixed_idle),
+                (peer.url().to_owned(), reported_load(1, 5_000, t2)),
+            ],
+            |url| registry.get_by_url(url),
+        );
+        grouped.increment_load();
+        let rows = write_rows(&workers, &loads, &clock, t2);
+        let credit = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let lease = Lease {
+            issued_micros: clock.micros(t1),
+            tokens: 8_192,
+            ..Lease::default()
+        };
+        credit.dispatched(&lease, &target_of(&rows[0]), Side::Single, 0, || true);
+        let ll = LeastLoad::of_profile(0.15, 1024, 2000.0, Arc::clone(&credit));
+
+        let mut scores = [0.0f32; 2];
+        ll.score(&RequestFacts::default(), &rows, &[0, 1], &mut scores);
+        assert_eq!(
+            scores,
+            [0.0, 1.0],
+            "uncovered 8192-token send on older placeholder must stay credited and lose to 5000 peer"
+        );
+        assert_eq!(
+            credit
+                .pass(&RequestFacts::default())
+                .counts(&rows[0])
+                .tokens,
+            8_192,
+            "fresh idle sibling must not release send uncovered by older placeholder"
+        );
+    }
+
+    #[test]
+    fn placeholder_branch_applies_depth_fallback_for_reported_depth_only_queue() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let grouped = make_grpc_worker(&registry, "grpc://depth-a.invalid:50051");
+        let peer = make_grpc_worker(&registry, "grpc://depth-b.invalid:50051");
+        let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+        let clock = DecisionClock::new();
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let t1 = t0 + Duration::from_millis(50);
+        let t2 = t0 + Duration::from_millis(100);
+
+        let depth_mixed = WorkerLoadResponse {
+            dp_rank_count: 2,
+            dp_rank_count_unverified: true,
+            sampled_at: Some(t2),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_waiting_reqs: 4,
+                    num_waiting_uncached_tokens: 0,
+                    sampled_at: Some(t2),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    is_placeholder: true,
+                    num_waiting_uncached_tokens: 1_000,
+                    sampled_at: Some(t0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (grouped.url().to_owned(), depth_mixed),
+                (peer.url().to_owned(), reported_load(1, 4_000, t2)),
+            ],
+            |url| registry.get_by_url(url),
+        );
+        for _ in 0..4 {
+            grouped.increment_load();
+        }
+        let rows = write_rows(&workers, &loads, &clock, t2);
+        let ll = LeastLoad::new(0.15, 1024, 2000.0);
+        for _ in 0..4 {
+            send(&ll, &rows[0], clock.micros(t1), 1_024);
+        }
+        let mut scores = [0.0f32; 2];
+        ll.score(&RequestFacts::default(), &rows, &[0, 1], &mut scores);
+        assert_eq!(
+            scores,
+            [0.0, 1.0],
+            "1000 placeholder + 4*1024 depth-only queue = 5096 must lose to 4000 peer"
+        );
+
+        // Also when sends have already been released (sent = 0, queued = 4).
+        let ll_released = LeastLoad::new(0.15, 1024, 2000.0);
+        ll_released.score(&RequestFacts::default(), &rows, &[0, 1], &mut scores);
+        assert_eq!(
+            scores,
+            [0.0, 1.0],
+            "depth-only reported queue with released sends must still price 4*1024 + 1000 = 5096"
+        );
+    }
+
+    #[test]
+    fn least_cost_scorers_read_candidate_load_once_when_reconciling_placeholders() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let a = make_grpc_worker(&registry, "grpc://reads-a.invalid:50051");
+        let b = make_grpc_worker(&registry, "grpc://reads-b.invalid:50051");
+        let workers = [Arc::clone(&a), Arc::clone(&b)];
+        let clock = DecisionClock::new();
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let loads = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (a.url().to_owned(), placeholder_load(4_000, t0)),
+                (b.url().to_owned(), reported_load(1, 5_000, t0)),
+            ],
+            |url| registry.get_by_url(url),
+        );
+        let rows = write_rows(&workers, &loads, &clock, t0);
+        let credit = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let terms = [
+            (CostTerm::Load(LoadField::WaitingUncachedTokens), 1.0),
+            (CostTerm::SentTokens, 1.0),
+        ];
+        let mut scores = [0.0f32; 2];
+
+        let calls = Cell::new(0usize);
+        let scorer = LeastCostWithDispatches::new(
+            LeastCost::new(Box::from(terms), CostMargin::default(), None),
+            Arc::clone(&credit),
+        );
+        scorer.score_with(&RequestFacts::default(), &rows, &[0, 1], &mut scores, |c| {
+            calls.set(calls.get() + 1);
+            c.load.as_ref()
+        });
+        assert_eq!(
+            calls.get(),
+            2,
+            "LeastCostWithDispatches must read each candidate load at most once"
+        );
+
+        calls.set(0);
+        let sig = LeastCostSignals::new(
+            LeastCost::new(Box::from(terms), CostMargin::default(), None),
+            Some(credit),
+            Box::from([]),
+        );
+        sig.score_with(&RequestFacts::default(), &rows, &[0, 1], &mut scores, |c| {
+            calls.set(calls.get() + 1);
+            c.load.as_ref()
+        });
+        assert_eq!(
+            calls.get(),
+            2,
+            "LeastCostSignals must read each candidate load at most once"
         );
     }
 }

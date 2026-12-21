@@ -22,6 +22,8 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "resident_counted",
                 "queue_complete",
                 "placeholder_waiting_uncached_tokens",
+                "overlap_window_micros",
+                "overlap_kind",
             ],
             before: &[],
             beside: &[],

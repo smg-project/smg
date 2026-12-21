@@ -17,7 +17,7 @@ use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 use crate::{
-    engine::{Candidate, RequestFacts, Target},
+    engine::{Candidate, LoadRow, RequestFacts, Target},
     tracking::{
         rank_credit::{
             Credits, DispatchCounts, RankCredit, RankRows, RankTable, SendSize, SentCredit,
@@ -619,6 +619,16 @@ impl DispatchCreditPass<'_> {
             })
     }
 
+    #[inline(always)]
+    pub(crate) fn overlap_tokens(&self, row: &Candidate, r: &LoadRow) -> u64 {
+        self.tally.get(&(row.id, row.dp_rank)).map_or(0, |s| {
+            let at = row.load_sampled_at_micros;
+            let to = at.saturating_add(u64::from(r.overlap_window_micros));
+            let (_, tok, est, _) = s.split_through(self.through(at), to);
+            tok + est
+        })
+    }
+
     /// Past the row's far bound the ended sends may stand under zero: the row then holds fewer
     /// sends than are in flight.
     #[cfg(feature = "in-process")]
@@ -674,6 +684,8 @@ pub(crate) struct UnlimitedPass<'a> {
 pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
 
+    fn reported_split(&self, row: &Candidate, r: &LoadRow) -> (SentCredit, u64, u32);
+
     #[cfg_attr(
         not(all(test, feature = "controller")),
         expect(dead_code, reason = "wired by least-load completion credit")
@@ -716,6 +728,18 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
             .map_or_else(SentCredit::default, |since| {
                 since.sent_through((self.through)(row.load_sampled_at_micros))
             })
+    }
+
+    #[inline(always)]
+    fn reported_split(&self, row: &Candidate, r: &LoadRow) -> (SentCredit, u64, u32) {
+        debug_assert!(row.load.is_some(), "the row holds a report");
+        let Some(s) = self.ranks.get(&(row.id, row.dp_rank)) else {
+            return Default::default();
+        };
+        let at = row.load_sampled_at_micros;
+        let to = at.saturating_add(u64::from(r.overlap_window_micros));
+        let (t, tok, _, uns) = s.split_through((self.through)(at), to);
+        (t, tok, uns)
     }
 
     #[inline(always)]

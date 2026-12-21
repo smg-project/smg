@@ -284,9 +284,14 @@ impl HasRoomRule {
         }
         used += asked;
         if let Some(sent) = sent() {
-            let row_load = (!facts.no_placeholder_waiting).then_some(load).flatten();
-            self.terms
-                .add_sent_for_row::<WAITING>(&mut used, sent, row_load);
+            self.terms.add_sent(&mut used, sent);
+            if WAITING && !facts.no_placeholder_waiting && sent.tokens > 0 {
+                if let Some(c) = &self.sent {
+                    let s = c.pass(facts);
+                    self.terms
+                        .deduct_overlap(&mut used, sent.tokens, row, load, &s);
+                }
+            }
         }
         within(used)
     }

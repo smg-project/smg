@@ -218,6 +218,8 @@ pub fn load_row() -> &'static [&'static str] {
             queued,
             waiting_uncached_tokens,
             placeholder_waiting_uncached_tokens,
+            overlap_window_micros,
+            overlap_kind,
             kv_usage_permille,
             active_kv_permille,
             live_rate,

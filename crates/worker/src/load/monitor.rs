@@ -849,6 +849,21 @@ impl PushedFile {
         }
     }
 
+    fn sync_sampled_at(&mut self, fallback: Instant) {
+        let (mut rep, mut ph) = (None, None);
+        for (row, s) in self.report.loads.iter().zip(&self.samples) {
+            if let Some(at) = (!s.is_excluded()).then_some(row.sampled_at).flatten() {
+                let slot = if row.is_placeholder {
+                    &mut ph
+                } else {
+                    &mut rep
+                };
+                *slot = Some(slot.map_or(at, |prev: Instant| prev.max(at)));
+            }
+        }
+        self.report.sampled_at = rep.or(ph).or(Some(fallback));
+    }
+
     fn matches_verified_report(&self, load: &WorkerLoadResponse) -> bool {
         !self.report.dp_rank_count_unverified
             && load.dp_rank_count == self.report.dp_rank_count
@@ -1397,16 +1412,8 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         file.sync_rank_count();
-        let has_reported = file
-            .report
-            .loads
-            .iter()
-            .zip(&file.samples)
-            .any(|(row, sample)| !row.is_placeholder && !sample.verdict_excluded);
+        file.sync_sampled_at(sampled_at);
         let report = &mut file.report;
-        if !report.loads[at].is_placeholder || !has_reported || report.sampled_at.is_none() {
-            report.sampled_at = Some(sampled_at);
-        }
         report.timestamp.clear();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
         // Keep the receipt and its row under the same lock.

@@ -93,12 +93,14 @@ pub(super) struct Reading {
 impl Reading {
     fn new(load: Arc<WorkerLoadResponse>, sampled_at: Instant, state: SampleState) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
-        let (mut busy, mut placeholder_waiting) = (false, false);
-        for row in load.current_ranks() {
-            busy |= row.num_running_reqs > 0 || row.num_waiting_reqs > 0;
-            placeholder_waiting |= row.is_placeholder && row.num_waiting_uncached_tokens > 0;
-        }
-        let busy = state == SampleState::Live && busy;
+        let busy = state == SampleState::Live
+            && load
+                .current_ranks()
+                .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
+        let placeholder_waiting = load.current_ranks().any(|r| r.is_placeholder)
+            && load.current_ranks().any(|r| {
+                r.num_waiting_uncached_tokens > 0 || (!r.is_placeholder && r.num_waiting_reqs > 0)
+            });
         Self {
             load,
             sampled_at,
@@ -480,7 +482,7 @@ impl LoadSnapshot {
         self.counts.unmeasured == 0 && !self.counts.pages.is_empty()
     }
 
-    /// Whether any scored report carries positive waiting uncached tokens on an unreported placeholder rank.
+    /// Whether any scored report mixes a placeholder rank with waiting queue work.
     #[inline]
     pub fn has_placeholder_waiting(&self) -> bool {
         self.placeholder_waiting > 0
@@ -979,13 +981,12 @@ impl<G: Generation> LoadState<G> {
                             .is_some_and(|s| s.retained_state(Some(now)).is_some())
                         {
                             let was_scored = old.is_scored();
-                            let was_placeholder = old.has_placeholder_waiting();
+                            let was_ph = old.has_placeholder_waiting();
                             let key = snapshot.entries.key(url);
                             if let Some(slot) = snapshot.entries.get_mut(url) {
                                 if slot.sample.as_mut().is_some_and(|s| s.retain(Some(now))) {
-                                    if was_placeholder && !slot.has_placeholder_waiting() {
-                                        snapshot.placeholder_waiting -= 1;
-                                    }
+                                    snapshot.placeholder_waiting -=
+                                        usize::from(was_ph && !slot.has_placeholder_waiting());
                                     if let Some(key) = key {
                                         if was_scored && !slot.is_scored() {
                                             touched.push(Arc::clone(&key));
@@ -997,10 +998,10 @@ impl<G: Generation> LoadState<G> {
                         }
                     } else {
                         let was_scored = old.is_scored();
-                        let was_placeholder = old.has_placeholder_waiting();
                         if let Some(key) = snapshot.entries.key(url) {
                             snapshot.counts.remove(old);
-                            snapshot.placeholder_waiting -= usize::from(was_placeholder);
+                            snapshot.placeholder_waiting -=
+                                usize::from(old.has_placeholder_waiting());
                             snapshot.entries.remove(url);
                             if was_scored {
                                 touched.push(Arc::clone(&key));
@@ -1103,11 +1104,10 @@ impl<G: Generation> LoadState<G> {
                     .is_some_and(|w| self.is_current_incarnation(&w));
                 if current {
                     let was_scored = entry.is_scored();
-                    let was_placeholder = entry.has_placeholder_waiting();
+                    let was_ph = entry.has_placeholder_waiting();
                     if entry.sample.as_mut().is_some_and(|s| s.retain(None)) {
-                        if was_placeholder && !entry.has_placeholder_waiting() {
-                            snapshot.placeholder_waiting -= 1;
-                        }
+                        snapshot.placeholder_waiting -=
+                            usize::from(was_ph && !entry.has_placeholder_waiting());
                         if was_scored && !entry.is_scored() {
                             touched.push(Arc::clone(key));
                         }
@@ -1139,6 +1139,7 @@ impl<G: Generation> LoadState<G> {
             if !snapshot.entries.is_empty() {
                 snapshot.entries = PersistentMap::default();
                 snapshot.counts = DecodeCounts::default();
+                snapshot.placeholder_waiting = 0;
                 changed.record_all();
             }
         });
@@ -2242,14 +2243,28 @@ mod tests {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");
         registry.register(Arc::clone(&worker)).unwrap();
-        state.publish(vec![(Arc::clone(&worker), load(1))]);
+        let placeholder = LoadOutcome::report(Arc::new(WorkerLoadResponse {
+            loads: vec![SchedulerLoadSnapshot {
+                is_placeholder: true,
+                num_waiting_uncached_tokens: 4_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        state.publish(vec![(Arc::clone(&worker), placeholder)]);
+        assert!(state.snapshot().has_placeholder_waiting());
         state.enqueue_eviction(Arc::clone(&worker));
 
         state.clear();
 
         let before = state.publish_count();
         state.apply_pending_evictions();
-        assert!(state.snapshot().is_empty());
+        let snap = state.snapshot();
+        assert!(snap.is_empty());
+        assert!(
+            !snap.has_placeholder_waiting(),
+            "clear must reset placeholder_waiting counter"
+        );
         assert_eq!(state.publish_count(), before);
     }
 

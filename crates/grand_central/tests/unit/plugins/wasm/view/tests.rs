@@ -1,7 +1,7 @@
 use super::{layout::*, *};
 use crate::{
     document::spec::MAX_BLOCK_HASHES,
-    engine::view::{AffinityHolder, AffinityRows, Header, MediaCounts, WorkerId},
+    engine::view::{AffinityHolder, AffinityRows, Header, MediaCounts, OverlapKind, WorkerId},
     plugins::shared::config::HeaderSet,
     tracking::lease::LeaseId,
 };
@@ -27,6 +27,8 @@ fn candidate_row() -> Candidate {
             queued: 9,
             waiting_uncached_tokens: 10,
             placeholder_waiting_uncached_tokens: 0,
+            overlap_window_micros: 0,
+            overlap_kind: OverlapKind::None,
             kv_usage_permille: 11,
             active_kv_permille: 12,
             live_rate: 13,
