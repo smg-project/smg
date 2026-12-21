@@ -293,7 +293,9 @@ async fn a_dispatched_lease_is_ended_by_a_report_on_the_links_next_session() {
 async fn a_link_releases_the_lease_of_a_zero_budget_ask() {
     const GATEWAY: &str = "fleet-late-link";
     let case = async {
-        let (harness, link) = Box::pin(linked_fleet(GATEWAY, 1))
+        let mut harness = Harness::start_sharded(1).await.expect("the harness starts");
+        harness.apply("round_robin").expect("a spec lands");
+        let (harness, link) = Box::pin(linked(harness, GATEWAY, 1))
             .await
             .expect("a ready fleet");
         let before = Instant::now();
@@ -351,7 +353,9 @@ async fn a_controller_that_holds_no_spec_leaves_an_ask_to_its_gateway() {
 async fn a_link_refuses_a_frame_out_of_the_calls_ranges_and_stands() {
     const GATEWAY: &str = "fleet-ranged-link";
     let case = async {
-        let (harness, link) = Box::pin(linked_fleet(GATEWAY, 1))
+        let mut harness = Harness::start_sharded(1).await.expect("the harness starts");
+        harness.apply("round_robin").expect("a spec lands");
+        let (harness, link) = Box::pin(linked(harness, GATEWAY, 1))
             .await
             .expect("a ready fleet");
         let first = linked_pick(&link, ask(b"first"))
