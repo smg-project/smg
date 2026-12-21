@@ -138,7 +138,7 @@ fn a_chained_store_extends_its_parent() {
 }
 
 #[test]
-fn a_store_with_an_unknown_parent_starts_a_new_chain() {
+fn a_store_with_an_unknown_parent_is_counted_and_not_indexed() {
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://new-worker:8000").unwrap();
     let mut wb = WorkerIndexState::default();
@@ -149,7 +149,9 @@ fn a_store_with_an_unknown_parent_starts_a_new_chain() {
         ..Default::default()
     };
     apply_stored(&stored, w1, &indexer, &mut wb);
-    assert_eq!(indexer.current_size(), 1);
+    assert_eq!(indexer.current_size(), 0);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 1);
 }
 
 #[test]
@@ -690,9 +692,8 @@ fn store_a_full_table(indexer: &KvIndex, worker: u32, wb: &mut WorkerIndexState<
     assert_eq!(wb.counters.cap_refused_stores, 0);
 }
 
-/// A store the index declines at a cap counts copies for the blocks the
-/// index took alone: the blocks it left out stand in no index and open no
-/// entry, under a parent the worker holds and on the retry from the root.
+/// A store the index declines at a cap counts copies for placed or held blocks alone,
+/// and a store with a missing parent adds no copies and is not retried.
 #[test]
 fn a_store_the_index_declines_counts_no_copy_of_the_blocks_it_left_out() {
     let indexer = KvIndex::chain();
@@ -707,12 +708,26 @@ fn a_store_the_index_declines_counts_no_copy_of_the_blocks_it_left_out() {
     assert_eq!(wb.counters.cap_refused_blocks, 1);
     assert_eq!(wb.copies.len(), 0);
 
-    let mut orphan = child(CHILDREN + 1);
+    let mut root_over = child(CHILDREN + 1);
+    root_over.blocks.insert(0, block(1, &TOKENS));
+    root_over.parent_block_hash = None;
+    root_over.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&root_over, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 2);
+    assert_eq!(wb.copies.len(), 1);
+    assert_eq!(
+        wb.copies[&SequenceHash::from(1i64)],
+        Copies { device: 1, host: 1 }
+    );
+
+    let mut orphan = child(CHILDREN + 2);
     orphan.blocks.insert(0, block(1, &TOKENS));
     orphan.parent_block_hash = Some(-1);
     orphan.tier = Some(KvCacheTier::Host as i32);
     apply_stored(&orphan, w1, &indexer, &mut wb);
     assert_eq!(wb.counters.cap_refused_blocks, 2);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 2);
     assert_eq!(wb.copies.len(), 1);
     assert_eq!(
         wb.copies[&SequenceHash::from(1i64)],
@@ -737,7 +752,7 @@ fn a_block_the_worker_holds_keeps_the_copy_a_declined_store_announces() {
     let held = block(HELD, &[7, 7, 7, 7]);
     let early = KvBlocksStored {
         blocks: vec![held.clone()],
-        parent_block_hash: Some(child_hash(CHILDREN)),
+        parent_block_hash: None,
         ..Default::default()
     };
     apply_stored(&early, w1, &indexer, &mut wb);
@@ -1549,4 +1564,235 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
             "only the live batch should observe smg_kv_event_lag_seconds"
         );
     });
+}
+
+#[test]
+fn narrow_descendants_of_dropped_parent_are_not_rerooted() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").expect("worker id");
+    let mut wb = WorkerIndexState::default();
+    let second_root = compute_request_content_hashes(&SECOND, 4);
+    let third_root = compute_request_content_hashes(&THIRD, 4);
+
+    apply_stored(&stored_event(10, &TOKENS), w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+
+    let child = KvBlocksStored {
+        parent_block_hash: Some(11),
+        ..stored_event(12, &SECOND)
+    };
+    apply_stored(&child, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(!routable(&indexer, w1, &second_root));
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 1);
+
+    let grandchild = KvBlocksStored {
+        parent_block_hash: Some(12),
+        ..stored_event(13, &THIRD)
+    };
+    apply_stored(&grandchild, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(!routable(&indexer, w1, &third_root));
+    assert_eq!(wb.counters.parentless_stores, 2);
+    assert_eq!(wb.counters.parentless_blocks, 2);
+
+    let sibling = KvBlocksStored {
+        parent_block_hash: Some(10),
+        ..stored_event(14, &THIRD)
+    };
+    apply_stored(&sibling, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    let chained: Vec<u32> = TOKENS.iter().chain(THIRD.iter()).copied().collect();
+    assert_eq!(
+        overlap(&indexer, w1, &compute_request_content_hashes(&chained, 4)),
+        2
+    );
+    assert!(!routable(&indexer, w1, &third_root));
+}
+
+#[test]
+fn parentless_store_on_cold_worker_is_not_rerooted_and_root_chains_work() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer
+        .intern_worker("http://cold:8000")
+        .expect("worker id");
+    let mut wb = WorkerIndexState::default();
+    let second_root = compute_request_content_hashes(&SECOND, 4);
+    let third_root = compute_request_content_hashes(&THIRD, 4);
+
+    let child = KvBlocksStored {
+        parent_block_hash: Some(10),
+        ..stored_event(11, &SECOND)
+    };
+    apply_stored(&child, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
+    assert!(!routable(&indexer, w1, &second_root));
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 1);
+
+    let grandchild = KvBlocksStored {
+        parent_block_hash: Some(11),
+        ..stored_event(12, &THIRD)
+    };
+    apply_stored(&grandchild, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
+    assert!(!routable(&indexer, w1, &third_root));
+    assert_eq!(wb.counters.parentless_stores, 2);
+    assert_eq!(wb.counters.parentless_blocks, 2);
+
+    apply_stored(&stored_event(20, &TOKENS), w1, &indexer, &mut wb);
+    let next = KvBlocksStored {
+        parent_block_hash: Some(20),
+        ..stored_event(21, &SECOND)
+    };
+    apply_stored(&next, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    let full: Vec<u32> = TOKENS.iter().chain(SECOND.iter()).copied().collect();
+    assert_eq!(
+        overlap(&indexer, w1, &compute_request_content_hashes(&full, 4)),
+        2
+    );
+    assert_eq!(wb.counters.parentless_stores, 2);
+}
+
+#[test]
+fn parentless_store_leaves_copies_and_group_view_clean_and_reattaches_later() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer
+        .intern_worker("http://hybrid:8000")
+        .expect("worker id");
+    let mut wb = WorkerIndexState::default();
+    let second_root = compute_request_content_hashes(&SECOND, 4);
+
+    let mut root_main = stored_event(1, &TOKENS);
+    root_main.group_idx = Some(0);
+    root_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    apply_events(
+        &[
+            store_event(root_main),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("hybrid group view");
+    assert!(view.is_complete());
+    assert_eq!(view.named_blocks(), 1);
+
+    let orphan_host = KvBlocksStored {
+        blocks: vec![block(1, &TOKENS), block(2, &SECOND)],
+        parent_block_hash: Some(999),
+        tier: Some(KvCacheTier::Host as i32),
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        ..Default::default()
+    };
+    apply_events(&[store_event(orphan_host)], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(!routable(&indexer, w1, &second_root));
+    assert!(wb.copies.is_empty());
+    assert_eq!(wb.counters.duplicate_copies, 0);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 2);
+    assert!(view.is_complete());
+    assert_eq!(view.named_blocks(), 1);
+
+    let reattached = KvBlocksStored {
+        blocks: vec![block(1, &TOKENS), block(2, &SECOND)],
+        parent_block_hash: None,
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        ..Default::default()
+    };
+    apply_events(&[store_event(reattached)], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    let full: Vec<u32> = TOKENS.iter().chain(SECOND.iter()).copied().collect();
+    assert_eq!(
+        overlap(&indexer, w1, &compute_request_content_hashes(&full, 4)),
+        2
+    );
+    assert!(!routable(&indexer, w1, &second_root));
+
+    apply_events(
+        &[removal_in(0, 1), removal_in(0, 1), removal_in(0, 2)],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(indexer.current_size(), 0);
+    assert!(wb.copies.is_empty());
+}
+
+#[test]
+fn stale_parent_error_from_index_is_not_rerooted_and_adds_no_copy() {
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct StaleHeld;
+
+    impl HeldBlocks for StaleHeld {
+        fn contains_key(&self, hash: SequenceHash) -> bool {
+            hash == SequenceHash::from(1i64)
+        }
+
+        fn len(&self) -> usize {
+            1
+        }
+
+        fn hashes(&self) -> Vec<SequenceHash> {
+            vec![SequenceHash::from(1i64)]
+        }
+    }
+
+    struct StaleIndex {
+        calls: Cell<usize>,
+        groups: GroupViews,
+    }
+
+    impl BlockIndex for StaleIndex {
+        type Held = StaleHeld;
+
+        fn apply_stored(
+            &self,
+            _: u32,
+            _: &[StoredBlock],
+            parent: Option<SequenceHash>,
+            _: &mut StaleHeld,
+        ) -> Result<(), ApplyError> {
+            self.calls.set(self.calls.get() + 1);
+            if parent.is_some() {
+                Err(ApplyError::ParentBlockNotFound)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn apply_removed(&self, _: u32, _: &[SequenceHash], _: &mut StaleHeld) {}
+
+        fn apply_cleared(&self, _: u32, _: &mut StaleHeld) {}
+
+        fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+            self.groups.get_or_create(worker)
+        }
+    }
+
+    let indexer = StaleIndex {
+        calls: Cell::new(0),
+        groups: GroupViews::new(),
+    };
+    let mut wb = WorkerIndexState::<StaleHeld>::default();
+    let stored = KvBlocksStored {
+        blocks: vec![block(1, &TOKENS), block(2, &SECOND)],
+        parent_block_hash: Some(1),
+        tier: Some(KvCacheTier::Host as i32),
+        ..Default::default()
+    };
+    apply_stored(&stored, 0, &indexer, &mut wb);
+    assert_eq!(indexer.calls.get(), 1);
+    assert!(wb.copies.is_empty());
+    assert_eq!(wb.counters.duplicate_copies, 0);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 2);
 }
