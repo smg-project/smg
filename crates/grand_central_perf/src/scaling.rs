@@ -23,6 +23,15 @@ const NAME: &str = "instructions_a_candidate_512_over_64";
 
 pub const BUILTIN_GROWTH: &str = include_str!("../growth.toml");
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CellBound {
+    pub cell: String,
+    pub under: f64,
+    #[serde(default)]
+    pub note: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Allow {
@@ -40,6 +49,8 @@ pub struct Growth {
     pub per_candidate_under: Option<f64>,
     #[serde(default)]
     pub full_pass: Vec<String>,
+    #[serde(default)]
+    pub bound: Vec<CellBound>,
     #[serde(default)]
     pub allow: Vec<Allow>,
 }
@@ -79,10 +90,23 @@ impl Growth {
                 bail!("full_pass: cell {cell:?} stands twice");
             }
         }
+        let mut seen_bound = BTreeSet::new();
+        for entry in &growth.bound {
+            if !is_cell_name(&entry.cell) {
+                bail!("bound: invalid cell name {:?}", entry.cell);
+            }
+            check_bound(&format!("bound {}", entry.cell), Some(entry.under))?;
+            if !seen_bound.insert(entry.cell.as_str()) {
+                bail!("bound: cell {:?} stands twice", entry.cell);
+            }
+        }
         let mut seen_allow: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
         for entry in &growth.allow {
             if !is_cell_name(&entry.cell) {
                 bail!("allow: invalid cell name {:?}", entry.cell);
+            }
+            if seen_bound.contains(entry.cell.as_str()) {
+                bail!("allow {}: cell also stands in `bound`", entry.cell);
             }
             if !is_issue_tag(&entry.issue) {
                 bail!(
@@ -113,7 +137,7 @@ impl Growth {
         if !growth.full_pass.is_empty() && growth.per_candidate_under.is_none() {
             bail!("full_pass needs `per_candidate_under`");
         }
-        if !growth.allow.is_empty() && !growth.is_enabled() {
+        if !growth.allow.is_empty() && growth.flat_under.or(growth.per_candidate_under).is_none() {
             bail!("allow needs `flat_under` or `per_candidate_under`");
         }
         Ok(growth)
@@ -129,8 +153,45 @@ impl Growth {
         Self::parse(&text).map_err(|err| anyhow!("{}: {err:#}", path.display()))
     }
 
+    pub fn load_for_run(path: Option<&Path>, head: &crate::table::Table) -> Result<Self> {
+        path.map_or_else(Self::builtin, |p| {
+            Self::load_checked(p, |c| head.cell(c).is_some())
+        })
+    }
+
+    fn check_bounds(&self, path: &Path, mut has: impl FnMut(&str) -> bool) -> Result<()> {
+        if let Some(entry) = self.bound.iter().find(|e| !has(&e.cell)) {
+            bail!("{}: bound: unknown cell {:?}", path.display(), entry.cell);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_checked(path: &Path, mut has: impl FnMut(&str) -> bool) -> Result<Self> {
+        let growth = Self::load(path)?;
+        growth.check_bounds(path, &mut has)?;
+        if let Some(cell) = growth.full_pass.iter().find(|c| !has(c)) {
+            bail!("{}: full_pass: unknown cell {cell:?}", path.display());
+        }
+        Ok(growth)
+    }
+
+    pub(crate) fn load_for_report(path: &Path, order: &[&str], run: &Results) -> Result<Self> {
+        let table = crate::table::Table::current()?;
+        let has = |c: &str| {
+            let seen = |r: &BTreeMap<String, f64>| r.keys().any(|k| k.split('/').next() == Some(c));
+            table.cell(c).is_some() || order.contains(&c) || run.pr.runs.iter().any(seen)
+        };
+        let growth = Self::load(path)?;
+        growth.check_bounds(path, has)?;
+        Ok(growth)
+    }
+
     pub fn is_enabled(&self) -> bool {
-        self.flat_under.is_some() || self.per_candidate_under.is_some()
+        self.flat_under.is_some() || self.per_candidate_under.is_some() || !self.bound.is_empty()
+    }
+
+    fn bound_for(&self, cell: &str) -> Option<&CellBound> {
+        self.bound.iter().find(|entry| entry.cell == cell)
     }
 
     fn allow_for(&self, cell: &str, metric: &str) -> Option<&Allow> {
@@ -252,7 +313,7 @@ pub fn growth_markdown(rows: &[GrowthRow]) -> String {
         format!("### Growth gate: {state}"),
         String::new(),
         format!(
-            "{large} workers against {small}: flat cells stay at most the flat bound; full-pass cells stay at most the per-candidate bound. A cell fails only where no repeat of the head is within its bound."
+            "{large} workers against {small}: flat cells stay at most their flat bound; full-pass cells stay at most their per-candidate bound (`[[bound]]` replaces the default of its kind). A cell fails only where no repeat of the head is within its bound."
         ),
     ];
     if !rows.is_empty() {
@@ -424,13 +485,14 @@ impl Scaling {
         let mut rows = Vec::new();
         for ratio in &self.ratios {
             let full = growth.full_pass.iter().any(|name| name == &ratio.cell);
+            let custom = growth.bound_for(&ratio.cell).map(|entry| entry.under);
             let (kind, under, scale) = if full {
-                let Some(under) = growth.per_candidate_under else {
+                let Some(under) = custom.or(growth.per_candidate_under) else {
                     continue;
                 };
                 (GrowthKind::PerCandidate, under, 1.0)
             } else {
-                let Some(under) = growth.flat_under else {
+                let Some(under) = custom.or(growth.flat_under) else {
                     continue;
                 };
                 (GrowthKind::Flat, under, factor)

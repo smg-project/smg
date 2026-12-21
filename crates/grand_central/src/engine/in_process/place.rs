@@ -94,7 +94,7 @@ impl<'a> Made<'_, 'a> {
                     .get_or_init(|| shown(spec, request.headers, |_| None)),
                 Some((from, text)) => self.headers.get_or_init(move || {
                     shown(spec, request.headers, move |name| {
-                        (from == name).then_some(text)
+                        super::short_eq::outlined(from, name).then_some(text)
                     })
                 }),
             };
@@ -789,7 +789,7 @@ impl InProcess {
         self.turn_of(ticket.id)
     }
 
-    /// A ticket that is on file no more gives nothing up, so a second call is safe.
+    /// Releases a ticket on file or its restored paid record; a second call is a no-op.
     pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
         #[cfg(feature = "follower")]
         {

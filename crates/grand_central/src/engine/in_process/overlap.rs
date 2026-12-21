@@ -22,6 +22,8 @@ use kv_index::{
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::identity::basic::Worker;
+#[cfg(feature = "follower")]
+use smg_worker::UNKNOWN_MODEL_ID;
 
 use self::list_rows::{ListRows, RowsByAddress, RowsById};
 use crate::{
@@ -33,6 +35,9 @@ use crate::{
         framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::PromptHashes,
+        selection::{
+            state_holders_slow, state_miss_or_slow, state_tree_slow, NamedDepth, TableMeta,
+        },
         view::{
             blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, Cap,
             HashKind, Phase, RequestFacts, Session, TreeMatch, WorkerId,
@@ -279,11 +284,50 @@ pub trait CacheIndexes: Send + Sync {
     }
 }
 
+#[cfg(feature = "follower")]
+pub(crate) type ModelBlockSizes = FxHashMap<Box<str>, u32>;
+
+#[cfg(feature = "follower")]
+#[derive(Debug, Default)]
+pub(crate) struct ToldBlockSizes {
+    sizes: ArcSwapOption<ModelBlockSizes>,
+    present: AtomicBool,
+}
+
+#[cfg(feature = "follower")]
+impl ToldBlockSizes {
+    /// Writers are serialized by the link's state lock: `sizes` and `present` are written one
+    /// after the other. The caller drops the returned map after releasing that lock.
+    pub(crate) fn set(&self, sizes: Option<Arc<ModelBlockSizes>>) -> Option<Arc<ModelBlockSizes>> {
+        let present = sizes.is_some();
+        let previous = self.sizes.swap(sizes);
+        self.present.store(present, Ordering::Release);
+        previous
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, model: &str) -> Option<u32> {
+        if !self.present.load(Ordering::Acquire) {
+            return None;
+        }
+        let key = if model.is_empty() {
+            UNKNOWN_MODEL_ID
+        } else {
+            model
+        };
+        self.sizes.load().as_deref()?.get(key).copied()
+    }
+}
+
 /// What the engine keeps for the affinity stages across decisions: the host's
 /// indexes of cache events, and its own record of sent prefixes per model.
 #[derive(Default)]
 pub struct Affinity {
     indexes: OnceLock<Arc<dyn CacheIndexes>>,
+    #[cfg(feature = "follower")]
+    told: ArcSwapOption<ToldBlockSizes>,
+    #[cfg(feature = "follower")]
+    mode: AtomicU8,
     /// Each model's record, by the id a list's first worker lists the model under. A naming or a
     /// write never locks this map: it reaches the record through its table, or a kept write.
     records: Mutex<FxHashMap<Box<str>, Arc<PrefixRecord>>>,
@@ -307,16 +351,74 @@ impl fmt::Debug for Affinity {
 }
 
 impl Affinity {
+    #[cfg(feature = "follower")]
+    const HAS_TOLD: u8 = 1;
+    #[cfg(feature = "follower")]
+    const ASKS_CONTROLLER: u8 = 2;
+
     /// Set once, at the host's start; a later call is ignored.
     pub fn set_indexes(&self, indexes: Arc<dyn CacheIndexes>) {
         drop(self.indexes.set(indexes));
     }
 
-    /// The size of one cache block of `model` in tokens, as the host's
-    /// indexes know it, which its prompts are hashed by. `None` where they
-    /// know none, and the spec's size is used.
-    pub fn block_size(&self, model: &str) -> Option<u32> {
+    #[cfg(feature = "follower")]
+    pub(crate) fn set_told_block_sizes(&self, told: Arc<ToldBlockSizes>) {
+        self.told.store(Some(told));
+        self.mode.fetch_or(Self::HAS_TOLD, Ordering::Release);
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn set_asks_controller(&self) {
+        self.mode.fetch_or(Self::ASKS_CONTROLLER, Ordering::Release);
+    }
+
+    #[inline]
+    fn local_block_size(&self, model: &str) -> Option<u32> {
         self.indexes.get()?.block_size(model)
+    }
+
+    /// The size of one cache block of `model` in tokens, as a controller told it or the host's
+    /// indexes know it. It reads no `view.block_size`: a linked host hashes by an explicit one
+    /// first. `None` where neither knows one.
+    pub fn block_size(&self, model: &str) -> Option<u32> {
+        #[cfg(feature = "follower")]
+        if self.mode.load(Ordering::Acquire) & Self::HAS_TOLD != 0 {
+            if let Some(size) = self.told.load().as_deref().and_then(|t| t.get(model)) {
+                return Some(size);
+            }
+        }
+        self.local_block_size(model)
+    }
+
+    #[cfg(feature = "follower")]
+    #[inline(always)]
+    pub(super) fn block_size_from(
+        &self,
+        spec: &AppliedSpec,
+        model: &str,
+        told: impl FnOnce() -> Option<u32>,
+    ) -> Option<u32> {
+        spec.view_block_size()
+            .or_else(told)
+            .or_else(|| self.local_block_size(model))
+    }
+
+    #[inline]
+    pub(super) fn block_size_under(&self, spec: &AppliedSpec, model: &str) -> Option<u32> {
+        #[cfg(not(feature = "follower"))]
+        let _ = spec;
+        #[cfg(feature = "follower")]
+        {
+            let mode = self.mode.load(Ordering::Acquire);
+            if mode != 0 {
+                return self.block_size_from(spec, model, || {
+                    (mode & Self::HAS_TOLD != 0)
+                        .then(|| self.told.load().as_deref().and_then(|t| t.get(model)))
+                        .flatten()
+                });
+            }
+        }
+        self.local_block_size(model)
     }
 
     /// How many leaves were notified ([`Self::forget`], [`Self::keep`]):
@@ -776,6 +878,7 @@ struct Table {
     /// The spec's block size, in tokens: what a tree's match is counted by
     /// for a request its host counted with none ([`Self::blocks_of`]).
     block: u32,
+    selection: TableMeta,
     /// Rows by address, for a worker a tree or a placement map names;
     /// empty where the host lends neither.
     by_address: RowsByAddress,
@@ -911,13 +1014,14 @@ impl Table {
             sent_text: None,
             placed: None,
             block: spec.block_size(),
+            selection: TableMeta::default(),
             by_address: RowsByAddress::default(),
             by_id: RowsById::default(),
             warming: Box::default(),
             ruled: WarmUpState::default(),
             first_end: u64::MAX,
         };
-        let estimated = matches!(phase, Phase::Single | Phase::Prefill);
+        let estimated = phase.takes_estimate();
         let estimates = !LATER && estimated && engine.matches_by_estimate();
         let Some(first) = workers.first().filter(|_| reads || estimates) else {
             return table;
@@ -1015,7 +1119,7 @@ impl Table {
         // A table that took a lent map keeps no record. Under a hash index the record is keyed at
         // the view's boundaries and no tree is asked for.
         if let Some(alone) = record.filter(|_| table.placed.is_none()) {
-            let size = affinity.block_size(registered);
+            let size = affinity.block_size_under(spec, registered);
             let size = size.unwrap_or_else(|| spec.block_size()).max(1);
             let behind = named != registered;
             let boundaries: Option<Box<[u32]>> = hash.then(|| spec.boundaries().into());
@@ -1091,11 +1195,20 @@ impl Table {
         table.hashes = table.names_by_hashes();
         // Left to the draw only where a second read has an index to ask.
         table.draw_asks_looked = table.draw_asks && table.lookup && table.index.is_some();
+        let pred_only = table.reader.alone();
+        let index_active = table.holds && !table.tree_alone && !pred_only;
+        let index_only = index_active && (table.decides || table.reader.timed());
+        table.selection = TableMeta::new(
+            engine.profile_affinity_mask(),
+            engine.selection_thresholds(),
+            table.block,
+            (table.record.is_none(), index_active, index_only, pred_only),
+        );
         table
     }
 
     fn is_of(&self, model: &str, phase: Phase) -> bool {
-        self.phase == phase && *self.model == *model
+        self.phase == phase && super::short_eq::eq(&self.model, model)
     }
 
     fn numbered(&self) -> bool {
@@ -1307,7 +1420,7 @@ impl Table {
         );
         drop(guard);
         holders.sort_unstable_by_key(|holder| drawn(seed, holder.row));
-        stand_kept(holders, first, self.cap, facts, kept);
+        let _ = stand_kept(holders, first, self.cap, facts, kept);
     }
 
     // [`Self::name_kept`] repeats this rule rather than call it: a second caller slowed the naming.
@@ -1354,10 +1467,12 @@ impl Table {
             live,
             within,
             waiting,
+            depth,
             ..
         } = buffers;
         holders.clear();
         warming.clear();
+        let (mut max_overlap, mut max_predicted) = (0u32, 0u32);
         let cap = self.cap;
         let mut draw = Draw::new(facts.seed ^ HOLDERS_STREAM);
         let hashed = !facts.block_hashes.is_empty();
@@ -1371,11 +1486,13 @@ impl Table {
         let mut behind = record;
         if self.reader.alone() {
             behind = None;
-            read = record.map(|record| {
-                self.name_recorded(
+            if let Some(record) = record {
+                let (r, pred) = self.name_recorded(
                     record, facts, places, keys, deepest, waiting, holders, &mut draw,
-                )
-            });
+                );
+                max_predicted = pred;
+                read = Some(r);
+            }
         }
         // The record's holders named ahead of the index's.
         let first = holders.len();
@@ -1384,6 +1501,7 @@ impl Table {
         // of its text asks the record alone.
         let tokens = hashed && facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
+        let mut index_complete = false;
         if let Some(index) = index.filter(|_| tokens && room > 0 && self.lookup) {
             index.deepest_into(
                 facts.block_hashes,
@@ -1395,12 +1513,15 @@ impl Table {
             );
             // A number handed on since the table read it holds its new
             // worker's blocks: such a lookup names nobody.
-            if !self.numbered() {
+            if self.numbered() {
+                index_complete = kept.len() < room;
+            } else {
                 kept.clear();
             }
             for &(number, blocks) in kept.iter() {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
                 if row != NONE {
+                    max_overlap = max_overlap.max(blocks);
                     holders.push(AffinityHolder {
                         row,
                         overlap_blocks: blocks,
@@ -1411,9 +1532,11 @@ impl Table {
         }
         if let Some(record) = behind {
             let indexed = holders.len();
-            read = Some(self.name_recorded(
+            let (r, pred) = self.name_recorded(
                 record, facts, places, keys, deepest, waiting, holders, &mut draw,
-            ));
+            );
+            max_predicted = pred;
+            read = Some(r);
             // A timed record can name a worker the index named too: merge
             // them into one holder with both counts.
             if indexed != 0 && indexed != holders.len() && self.reader.timed() {
@@ -1426,6 +1549,11 @@ impl Table {
             one_holder_a_row(holders);
         }
         self.name_warming(facts, places, warming, picked, live);
+        *depth = NamedDepth {
+            overlap: max_overlap,
+            predicted: max_predicted,
+            complete: index_complete,
+        };
         read
     }
 
@@ -1448,6 +1576,7 @@ impl Table {
             kept: read,
             first,
             passing,
+            depth,
             ..
         } = buffers;
         if kept(facts, untested(holders, tested), false) != Some(None) {
@@ -1502,7 +1631,10 @@ impl Table {
                 });
             }
         }
-        stand_kept(holders, first, self.cap, facts, kept);
+        if let Some(deepest) = stand_kept(holders, first, self.cap, facts, kept) {
+            depth.overlap = deepest;
+            depth.predicted = 0;
+        }
     }
 
     fn depths<'a>(
@@ -1684,14 +1816,14 @@ impl Table {
         waiting: &Waiting,
         holders: &mut Vec<AffinityHolder>,
         draw: &mut Draw,
-    ) -> RecordRead {
+    ) -> (RecordRead, u32) {
         // A single decision reads by its table's reader.
         let reader = self.reader;
         let (blocks, read) = self.read_written(record, facts, reader, (keys, deepest), waiting);
         let base = holders.len();
         let room = self.cap.saturating_sub(base);
         if room == 0 {
-            return read;
+            return (read, 0);
         }
         let mut seen = 0usize;
         for &id in deepest.iter() {
@@ -1714,7 +1846,7 @@ impl Table {
                 }
             }
         }
-        read
+        (read, if seen > 0 { blocks } else { 0 })
     }
 
     #[inline(always)]
@@ -1892,7 +2024,7 @@ fn stand_kept(
     cap: usize,
     facts: &RequestFacts<'_>,
     kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
-) {
+) -> Option<u32> {
     let (mut stand, mut from) = (0, 0);
     while stand < cap {
         let rest = holders.get(from..).filter(|rest| !rest.is_empty());
@@ -1906,8 +2038,11 @@ fn stand_kept(
     holders.truncate(stand);
     if holders.is_empty() {
         holders.extend_from_slice(first);
+        None
     } else {
+        let deepest = holders[0].overlap_blocks;
         holders.sort_unstable_by_key(|holder| holder.row);
+        Some(deepest)
     }
 }
 
@@ -2005,24 +2140,26 @@ struct Buffers {
     /// no row.
     column: Column,
     waiting: Waiting,
+    depth: NamedDepth,
 }
 
 impl Buffers {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             holders: Vec::new(),
             warming: Vec::new(),
             kept: Vec::new(),
+            first: Vec::new(),
             keys: Vec::new(),
             deepest: Vec::new(),
             picked: Vec::new(),
             live: Vec::new(),
             within: Vec::new(),
-            first: Vec::new(),
             passing: Vec::new(),
             refused: Vec::new(),
             column: Column::new(),
             waiting: Waiting::new(),
+            depth: NamedDepth::default(),
         }
     }
 }
@@ -2856,7 +2993,7 @@ pub(super) fn decide_by_columns<'a, S>(
 /// ([`told_target`]), as a gateway's sticky map hands a request it places to no policy. `feed` is
 /// handed, not the decision's facts, so a decision that reads none (a pin's answer) copies none.
 /// `facts` give the request's size; `block` is the spec's block size, for a host that counted with
-/// none. The one place a pick's overlap is stated; callers ask it where the own profile reads it.
+/// none. Callers ask it where the own profile reads it. It states no selection class.
 pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFacts<'_>, block: u32) {
     let Some(row) = told_target(decision).map(|target| target.position) else {
         return;
@@ -3217,6 +3354,9 @@ impl Table {
         let facts = whole.as_ref().unwrap_or(facts);
         let read = self.name(facts, places, buffers);
         let full = buffers.holders.len() >= self.cap;
+        if full {
+            buffers.depth.complete = false;
+        }
         let mut decision;
         if A::ASKS && full && self.draw_asks_looked && places.is_none() {
             let named = AffinityRows {
@@ -3235,7 +3375,7 @@ impl Table {
                 let test = kept.test();
                 decision = self.asked_again(tested, facts, places, buffers, test, &mut capped);
             } else {
-                self.state_named(&mut decision, named, facts);
+                self.state_named(&mut decision, buffers, facts);
             }
         } else {
             if full {
@@ -3249,7 +3389,7 @@ impl Table {
                 },
                 false,
             );
-            self.state_named(&mut decision, named, facts);
+            self.state_named(&mut decision, buffers, facts);
         }
         let (Some(read), Some(record)) = (read, self.record.as_ref()) else {
             return decision;
@@ -3301,7 +3441,7 @@ impl Table {
             decision.asks_again().is_none(),
             "a decision that is asked again is made"
         );
-        self.state_named(&mut decision, named, facts);
+        self.state_named(&mut decision, buffers, facts);
         decision
     }
 
@@ -3360,21 +3500,24 @@ impl Table {
         }
     }
 
-    /// States the pick of a decision made over `named` rows ([`state`]),
-    /// where the request's own profile reads affinity: one rule for the
-    /// table's own naming ([`Self::name`]) and a tree's match
-    /// ([`Self::name_sent`]).
-    // Each path decides and states in its own place: returned from a function
-    // that also decided, a decision over the table's own rows cost a copy.
-    fn state_named(
-        &self,
-        decision: &mut Decision,
-        named: AffinityRows<'_>,
-        facts: &RequestFacts<'_>,
-    ) {
-        if self.states {
-            state(decision, Feed::Named(named), facts, self.block);
+    /// States the pick of a decision made over the table's named rows ([`state`]),
+    /// where the request's own profile reads affinity.
+    #[inline]
+    fn state_named(&self, decision: &mut Decision, buffers: &Buffers, facts: &RequestFacts<'_>) {
+        if !self.states {
+            return;
         }
+        if buffers.holders.is_empty() {
+            state_miss_or_slow(decision, facts, &self.selection);
+            return;
+        }
+        state_holders_slow(
+            decision,
+            &buffers.holders,
+            facts,
+            &self.selection,
+            &buffers.depth,
+        );
     }
 
     /// How many of the request's blocks a token tree's match of `tokens`
@@ -3428,10 +3571,13 @@ impl Table {
             };
         let mut decided = None;
         walk(&mut |holders, tree, blocks| {
-            let tree = Some(tree);
             // Kept in the keeper's room where one is lent, else in `decided`.
-            let decision = hand.keep(&mut decided, || decide_over(buffers, holders, tree, blocks));
-            self.state_named(decision, self.named_with(buffers, tree), facts);
+            let decision = hand.keep(&mut decided, || {
+                decide_over(buffers, holders, Some(tree), blocks)
+            });
+            if self.states {
+                state_tree_slow(decision, &buffers.holders, &tree, facts, &self.selection);
+            }
             sent_address(workers, decision, &sends_to)
         });
         if hand.took() {
@@ -3439,7 +3585,7 @@ impl Table {
         }
         decided.unwrap_or_else(|| {
             let mut decision = decide_over(buffers, &[], None, 0);
-            self.state_named(&mut decision, self.named_with(buffers, None), facts);
+            self.state_named(&mut decision, buffers, facts);
             decision
         })
     }
