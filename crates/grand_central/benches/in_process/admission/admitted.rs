@@ -423,7 +423,7 @@ fn scheduler_queues(run: &Run, held: bool) -> (Vec<(i32, String)>, String) {
     };
     let mut queues = Vec::new();
     let mut least = None;
-    let needs = |(band, words): &(i32, String)| *band != 0 || words.contains("can_preempt");
+    let needs = |(band, words): &(i32, String)| *band > 0 || words.contains("can_preempt");
     let lower = run.queues == 0 || own.first().is_some_and(needs);
     for (band, words) in &own {
         let under = least.is_some() || lower;
