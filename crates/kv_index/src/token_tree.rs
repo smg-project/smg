@@ -74,6 +74,7 @@ const LEAF_EVICTING: u32 = 1 << 31;
 #[cfg(test)]
 thread_local! {
     static CHILD_TENANT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PURGE_ANCESTOR_HOPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cold]
@@ -1559,7 +1560,7 @@ impl TokenTree {
         &self,
         node: &NodeRef,
         tenant_id: &Q,
-    ) -> Option<(usize, Option<NodeRef>)>
+    ) -> Option<(usize, AncestorLookup)>
     where
         TenantKey: Borrow<Q>,
     {
@@ -1575,31 +1576,36 @@ impl TokenTree {
         node: &NodeRef,
         tenant_id: &TenantId,
     ) -> (usize, Option<(NodeRef, u64)>) {
-        let (node_tokens, _) = self
+        let node_tokens = self
             .remove_tenant_if_leaf(node, tenant_id.as_ref())
-            .unwrap_or((0, None));
+            .map_or(0, |(tokens, _)| tokens);
         let parent = (node_tokens > 0)
             .then(|| self.cleanup_empty_ancestors_with_parent(node, tenant_id))
             .flatten();
         (node_tokens, parent)
     }
 
+    fn parent_lookup(&self, node: &NodeRef) -> AncestorLookup {
+        match node.parent.read().upgrade() {
+            Some(parent) if Arc::ptr_eq(&parent, &self.root) => AncestorLookup::Root,
+            Some(parent) => AncestorLookup::Found(parent),
+            None if Arc::ptr_eq(node, &self.root) => AncestorLookup::Root,
+            None => AncestorLookup::Detached,
+        }
+    }
+
     fn remove_tenant_tokens<Q: Hash + Eq + ?Sized>(
         &self,
         node: &NodeRef,
         tenant_id: &Q,
-    ) -> (usize, Option<NodeRef>)
+    ) -> (usize, AncestorLookup)
     where
         TenantKey: Borrow<Q>,
     {
         // Ownership removal and length read share one `tokens` read guard, so a concurrent split
         // cannot leave the tenant's prefix counted with no node behind it.
         let tokens = node.tokens.read();
-        let parent_snapshot = node
-            .parent
-            .read()
-            .upgrade()
-            .filter(|p| !Arc::ptr_eq(p, &self.root));
+        let parent_snapshot = self.parent_lookup(node);
         // Eviction skips `self.root`, but keep its bit cleared under the shard lock if passed.
         let removed = if Arc::ptr_eq(node, &self.root) {
             node.tenant_last_access_time
@@ -1799,42 +1805,62 @@ impl TokenTree {
             nodes.clear();
             self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes);
         }
+        let mut min_balance = expected_tokens.max(self.tenant_token_size(tenant_id));
         after_collect(1);
         let mut queued: HashSet<usize, FxBuildHasher> = HashSet::with_hasher(FxBuildHasher);
+        let mut seen_unowned = HashMap::with_hasher(FxBuildHasher);
         let mut pending: VecDeque<NodeRef> = VecDeque::new();
         let mut passes = 1;
+        let mut budget_passes = 1;
         loop {
             queued.clear();
             queued.reserve(nodes.len());
             nodes.retain(|node| queued.insert(Arc::as_ptr(node) as usize));
+            seen_unowned.clear();
             pending.clear();
 
             let mut removed = 0;
+            let mut broken_link = false;
             while let Some((node, from_pending)) = nodes
                 .pop()
                 .map(|n| (n, false))
                 .or_else(|| pending.pop_front().map(|n| (n, true)))
             {
                 queued.remove(&(Arc::as_ptr(&node) as usize));
-                if from_pending && walk_edges(&self.root, &node, true, |_| ()).is_none() {
-                    continue;
-                }
-                let Some((node_tokens, parent_snapshot)) =
-                    self.remove_tenant_if_leaf(&node, tenant_id.as_ref())
-                else {
-                    continue;
-                };
-                after_remove();
+                let (node_tokens, parent_snapshot) =
+                    if from_pending && walk_edges(&self.root, &node, true, |_| ()).is_none() {
+                        (0, self.parent_lookup(&node))
+                    } else {
+                        let Some(removal) = self.remove_tenant_if_leaf(&node, tenant_id.as_ref())
+                        else {
+                            continue;
+                        };
+                        after_remove();
+                        removal
+                    };
                 let detached_parent = if node_tokens > 0 {
                     removed += node_tokens;
                     self.detach_empty_ancestors(&node)
                 } else {
                     None
                 };
-                for mut parent in [parent_snapshot, detached_parent].into_iter().flatten() {
+                for mut next in [
+                    parent_snapshot,
+                    detached_parent.map_or(AncestorLookup::Root, AncestorLookup::Found),
+                ] {
                     loop {
+                        let parent = match next {
+                            AncestorLookup::Found(parent) => parent,
+                            AncestorLookup::Root => break,
+                            AncestorLookup::Detached => {
+                                broken_link = true;
+                                break;
+                            }
+                        };
+                        #[cfg(test)]
+                        PURGE_ANCESTOR_HOPS.with(|n| n.set(n.get() + 1));
                         let ptr = Arc::as_ptr(&parent) as usize;
-                        if queued.contains(&ptr) {
+                        if queued.contains(&ptr) || seen_unowned.contains_key(&ptr) {
                             break;
                         }
                         if parent
@@ -1845,22 +1871,19 @@ impl TokenTree {
                             pending.push_back(parent);
                             break;
                         }
-                        let Some(next) = parent
-                            .parent
-                            .read()
-                            .upgrade()
-                            .filter(|p| !Arc::ptr_eq(p, &self.root))
-                        else {
-                            break;
-                        };
-                        parent = next;
+                        seen_unowned.insert(ptr, Arc::downgrade(&parent));
+                        next = self.parent_lookup(&parent);
                     }
                 }
             }
             self.sub_tenant_tokens(tenant_id, removed);
-            if passes == Self::PURGE_PASSES || self.tenant_token_size(tenant_id) == 0 {
+            let remaining = self.tenant_token_size(tenant_id);
+            let retry_broken = broken_link && remaining < min_balance;
+            min_balance = min_balance.min(remaining);
+            if remaining == 0 || (!retry_broken && budget_passes == Self::PURGE_PASSES) {
                 break;
             }
+            budget_passes += usize::from(!retry_broken);
             passes += 1;
             nodes.clear();
             self.collect_tenant_nodes(&self.root, tenant_id, &mut nodes);

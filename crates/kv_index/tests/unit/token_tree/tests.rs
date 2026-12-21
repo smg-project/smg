@@ -4947,7 +4947,7 @@ fn remove_tenant_all_queues_parent_snapshot_across_concurrent_splits() {
 }
 
 #[test]
-fn remove_tenant_all_stops_draining_when_balance_exhausted_by_delayed_credit() {
+fn remove_tenant_all_waits_for_guarded_credit_on_split_prefix() {
     let full = make_tokens(345_000, 2);
     let tree = TokenTree::new();
 
@@ -5045,7 +5045,7 @@ fn remove_tenant_all_stops_draining_when_balance_exhausted_by_delayed_credit() {
 }
 
 #[test]
-fn remove_tenant_all_skips_parent_of_stripped_node_before_delayed_credit() {
+fn remove_tenant_all_queues_parent_of_stripped_node_and_waits_for_its_credit() {
     let small = make_tokens(350_000, 2);
     let big = make_tokens(351_000, 3);
     let tree = TokenTree::new();
@@ -5260,6 +5260,54 @@ fn remove_tenant_all_full_walk_checks_parent_once_in_linear_time() {
         split_checks <= 2 * split_children + 1,
         "split-parent purge performed {split_checks} child tenant checks for {split_children} split children (expected <= {})",
         2 * split_children + 1
+    );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_deduplicates_unowned_ancestor_hops_in_linear_time() {
+    let tree = TokenTree::new();
+    let depth = 64usize;
+    let split_children = 64usize;
+    let common_prefix = make_tokens(366_000, depth);
+    for d in 1..=depth {
+        tree.insert_tokens(&common_prefix[..d * PAGE_SIZE], "t1");
+    }
+    let mut split_prefixes = Vec::with_capacity(split_children);
+    for i in 0..split_children {
+        let mut seq = common_prefix.clone();
+        seq.extend(make_tokens(370_000 + (i as u32) * 64, 2));
+        tree.insert_tokens(&seq, "t1");
+        split_prefixes.push(seq[..(depth + 1) * PAGE_SIZE].to_vec());
+    }
+
+    PURGE_ANCESTOR_HOPS.with(|n| n.set(0));
+    let removed_leaves = Cell::new(0usize);
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            if pass == 1 {
+                for prefix in &split_prefixes {
+                    tree.insert_tokens(prefix, "t2");
+                }
+            }
+        },
+        || {
+            let count = removed_leaves.get() + 1;
+            removed_leaves.set(count);
+            if count == split_children {
+                tree.evict_tenant(&tenant("t1"), 0);
+            }
+        },
+    );
+    let hops = PURGE_ANCESTOR_HOPS.with(|n| n.get());
+
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert!(
+        hops <= 4 * (split_children + depth),
+        "purge performed {hops} ancestor hops for {split_children} siblings under {depth} unowned ancestors (expected <= {})",
+        4 * (split_children + depth)
     );
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
@@ -5560,4 +5608,137 @@ fn match_and_insert_with_hash_retains_leaf_guard_through_record_hash() {
     let node_ref = Arc::clone(&end);
     drop(end);
     assert_eq!(node_ref.leaf_state.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn remove_tenant_all_retries_collection_after_broken_parent_link() {
+    let full = make_tokens(364_000, 1)[..10].to_vec();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full, "t1");
+
+    let mut passes = 0usize;
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if let Some(&n) = [10usize, 7, 4].get(pass - 1) {
+                tree.insert_tokens(&full[..n - 1], "t2");
+                tree.insert_tokens(&full[..n - 2], "t2");
+                tree.insert_tokens(&full[..n - 3], "t2");
+                tree.evict_tenant(&tenant("t1"), n - 3);
+            }
+        },
+        || {
+            tree.evict_tenant(&tenant("t2"), 0);
+        },
+    );
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "t1 retained tokens after broken parent link across passes (passes={passes})"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    let full10 = make_tokens(365_000, 1)[..10].to_vec();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full10, "t1");
+
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            if let Some(&n) = [10usize, 7, 4].get(pass - 1) {
+                tree.insert_tokens(&full10[..n - 1], "t2");
+                tree.insert_tokens(&full10[..n - 2], "t2");
+                tree.insert_tokens(&full10[..n - 3], "t2");
+                tree.evict_tenant(&tenant("t1"), n - 3);
+                tree.evict_tenant(&tenant("t2"), 0);
+            }
+        },
+        || {},
+    );
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "t1 retained tokens when parent link expired before removal snapshot"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_walks_parent_of_detached_pending_node() {
+    let full = make_tokens(380_000, 1)[..8].to_vec();
+    let other = make_tokens(381_000, 1)[..1].to_vec();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full[..1], "t1");
+    tree.insert_tokens(&full, "t1");
+    tree.insert_tokens(&other, "t1");
+
+    let mut passes = 0usize;
+    let removals = Cell::new(0usize);
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if pass == 1 {
+                tree.insert_tokens(&full[..7], "t2");
+                tree.insert_tokens(&full[..6], "t2");
+                tree.evict_tenant(&tenant("t2"), 0);
+            }
+        },
+        || {
+            let count = removals.get() + 1;
+            removals.set(count);
+            if count == 2 {
+                let remaining = tree.tenant_token_size(&tenant("t1"));
+                tree.evict_tenant(&tenant("t1"), remaining - 1);
+            }
+        },
+    );
+
+    assert_eq!(
+        passes, 1,
+        "detached pending node must still walk its parent in pass 1"
+    );
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+
+    let full2 = make_tokens(382_000, 1)[..9].to_vec();
+    let other2 = make_tokens(383_000, 1)[..1].to_vec();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full2[..1], "t1");
+    tree.insert_tokens(&full2, "t1");
+    tree.insert_tokens(&other2, "t1");
+
+    let mut passes = 0usize;
+    let removals = Cell::new(0usize);
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if pass == 1 {
+                tree.insert_tokens(&full2[..8], "t2");
+                tree.insert_tokens(&full2[..7], "t2");
+                tree.insert_tokens(&full2[..6], "t2");
+                tree.evict_tenant(&tenant("t2"), 0);
+            }
+        },
+        || {
+            let count = removals.get() + 1;
+            removals.set(count);
+            if count == 2 {
+                let remaining = tree.tenant_token_size(&tenant("t1"));
+                tree.evict_tenant(&tenant("t1"), remaining - 2);
+            }
+        },
+    );
+
+    assert_eq!(passes, 2);
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
