@@ -379,6 +379,43 @@ fn a_pair_that_is_filed_no_lease_ends_its_booking_on_both_pools() {
 }
 
 #[test]
+fn a_waiting_ticket_has_its_turn_when_a_pair_filing_rolls_back_on_term_ahead() {
+    let bed = held_pairs((TURNS, TURNS), 1);
+    let (store, objects) = (&bed.0, &bed.1);
+    let _first = filed_pair(&bed, (1, true), 1)
+        .expect("files")
+        .expect("first pair");
+    let request = Checked::new(pair_frame(2, true)).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let (refused, ticket) = store.deciding(|world| {
+        let (decision, booked) =
+            decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+                .expect("the engine decides");
+        assert!(decision.pick().is_some(), "second pair fills both pools");
+        let ticket = ticket_of(&pair_answered(&bed, pair_frame(3, true), false));
+        assert!(
+            super::put_out::turned(store, GATEWAY).is_empty(),
+            "ticket waits while request 2 holds the booking"
+        );
+        let refused = issue_pair(store, world, objects, &taken, 9, &decision, booked);
+        (refused, ticket)
+    });
+    assert!(
+        matches!(refused, Err(LeaseRefused::TermAhead { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(booked_on(store), (vec![1.0, 1.0], 1));
+    assert_eq!(
+        super::put_out::turned(store, GATEWAY),
+        [ticket],
+        "waiting ticket receives its turn when TermAhead rolls back the pair booking"
+    );
+}
+
+#[test]
 fn a_held_pair_takes_a_ticket_under_its_term_on_each_road() {
     let roads = [
         ((TURNS, TURNS), None),
@@ -452,4 +489,215 @@ fn a_stage_that_unwinds_a_pairs_filing_leaves_its_booking_under_the_lease() {
     );
     lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
     assert_eq!(booked_on(store), (vec![0.0, 0.0], 0), "both parts end");
+}
+
+#[test]
+fn a_controller_pair_dispatch_and_decode_issue_convert_in_place_without_closing_the_worker() {
+    let reopen_bed = || {
+        let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets of this build");
+        document.generation = 1;
+        let load_limits = serde_json::json!({
+            "prefill": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+            "decode": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+        });
+        one_each_bed(holding_with(
+            document,
+            load_limits,
+            StageRegistry::builtin(),
+        ))
+    };
+
+    let bed = reopen_bed();
+    let (store, hand, now) = (&bed.0, open(&bed.0, GATEWAY), Instant::now());
+    let (first, _) = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    let _ = filed_pair(&bed, (2, true), 1).expect("files").expect("2/3");
+    lifecycle::dispatched(store, &hand, &sent(&first, proto::Side::Prefill, 0), now)
+        .expect("the frame reads");
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "prefill dispatch converted in place without closing prefill worker: {third:?}"
+    );
+
+    let bed = reopen_bed();
+    let _ = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    let _ = filed_pair(&bed, (2, false), 1)
+        .expect("files")
+        .expect("2/3 with immediate decode issue");
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "issue_pair decode converted in place without closing decode worker: {third:?}"
+    );
+
+    let bed = reopen_bed();
+    let (store, objects, hand, now) = (&bed.0, &bed.1, open(&bed.0, GATEWAY), Instant::now());
+    let (first, _) = filed_pair(&bed, (1, true), 1).expect("files").expect("1/3");
+    let _ = filed_pair(&bed, (2, true), 1).expect("files").expect("2/3");
+    lifecycle::dispatched(store, &hand, &sent(&first, proto::Side::Prefill, 0), now)
+        .expect("prefill dispatched before delayed decode");
+    let call = at_call(1, first.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(store, objects, call, now);
+    assert!(issued.is_some(), "delayed decode issues");
+    let third = pair_answered(&bed, pair_frame(3, true), false);
+    assert!(
+        third.pick().is_some(),
+        "issue_decode converted in place without closing decode worker: {third:?}"
+    );
+}
+
+fn two_decodes_bed() -> &'static Bed {
+    let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets");
+    document.generation = 1;
+    let limits = serde_json::json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ],
+    });
+    Box::leak(Box::new(one_each_bed(holding_with(
+        document,
+        limits,
+        StageRegistry::builtin(),
+    ))))
+}
+
+#[test]
+fn a_ticket_filed_under_a_controllers_unbooked_pair_issue_late_mark_has_its_turn_behind_it() {
+    let bed = two_decodes_bed();
+    let (store, objects) = (&bed.0, &bed.1);
+    let _first = filed_pair(bed, (1, true), 1)
+        .expect("files")
+        .expect("first pair");
+    let ticket = late_mark(bed, 1, move || {
+        match pair_answered(bed, pair_frame(3, true), false) {
+            Decision::Queue(queue) => Some(queue.ticket),
+            _ => None,
+        }
+    });
+    let mut unheld = pair_frame(2, false);
+    unheld.facts.as_mut().expect("facts").priority = 0;
+    let request = Checked::new(unheld).expect("frame");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let pair = store
+        .deciding(|world| {
+            let (decision, booked) =
+                decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+                    .expect("decides");
+            issue_pair(store, world, objects, &taken, 1, &decision, booked)
+        })
+        .expect("files")
+        .expect("unheld pair");
+    assert!(pair.1.is_some(), "decode issued at filing");
+    let ticket = ticket.take().expect("the mark stood: request 3 was held");
+    assert_eq!(
+        super::put_out::turned(store, GATEWAY),
+        [ticket],
+        "the ticket has its turn behind the controller pair filing"
+    );
+}
+
+#[test]
+fn a_ticket_filed_under_a_controllers_unbooked_decode_call_late_mark_has_its_turn_behind_it() {
+    let bed = two_decodes_bed();
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let _first = filed_pair(bed, (1, true), 1)
+        .expect("files")
+        .expect("first pair");
+    let mut unheld = pair_frame(2, true);
+    unheld.facts.as_mut().expect("facts").priority = 0;
+    let request = Checked::new(unheld).expect("frame");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let (prefill, decode) = store
+        .deciding(|world| {
+            let (decision, booked) =
+                decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+                    .expect("decides");
+            issue_pair(store, world, objects, &taken, 1, &decision, booked)
+        })
+        .expect("files")
+        .expect("unheld pair");
+    assert_eq!(decode, None, "decode deferred");
+    let dispatched = sent(&prefill, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &dispatched, now).expect("prefill dispatched");
+
+    let ticket = late_mark(bed, 1, move || {
+        match pair_answered(bed, pair_frame(3, true), false) {
+            Decision::Queue(queue) => Some(queue.ticket),
+            _ => None,
+        }
+    });
+    let call = at_call(2, prefill.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(store, objects, call, now);
+    assert!(issued.is_some(), "decode call issues the decode");
+    let ticket = ticket.take().expect("the mark stood: request 3 was held");
+    assert_eq!(
+        super::put_out::turned(store, GATEWAY),
+        [ticket],
+        "the ticket has its turn behind the controller decode call"
+    );
+}
+
+#[test]
+fn a_ticket_waiting_on_decodes_has_its_turn_when_a_controllers_decode_call_unbooks_its_chosen_decode(
+) {
+    let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("presets");
+    document.generation = 1;
+    let limits = serde_json::json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let bed = pair_bed(holding_with(document, limits, StageRegistry::builtin()));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+    let now = Instant::now();
+    let _first = filed_pair(&bed, (1, true), 1)
+        .expect("files")
+        .expect("first pair");
+    let (second, _) = filed_pair(&bed, (2, true), 1)
+        .expect("files")
+        .expect("second pair");
+    let dispatched = sent(&second, proto::Side::Prefill, 0);
+    lifecycle::dispatched(store, &hand, &dispatched, now).expect("prefill dispatched");
+    let ticket = ticket_of(&pair_answered(&bed, pair_frame(3, true), false));
+    assert!(
+        super::put_out::turned(store, GATEWAY).is_empty(),
+        "ticket waits"
+    );
+
+    let chosen = store
+        .held_pair(GATEWAY, second.id)
+        .expect("held pair")
+        .decode
+        .expect("chosen decode")
+        .0;
+    store.gateway_veto(GATEWAY, chosen, Some(now + Duration::from_secs(60)));
+    let call = at_call(2, second.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(store, objects, call, now);
+    let (decode_lease, _) = issued.expect("decode call issues the other decode");
+    assert_ne!(
+        decode_lease.booked, chosen,
+        "decode call picked the other worker"
+    );
+    assert_eq!(
+        super::put_out::turned(store, GATEWAY),
+        [ticket],
+        "the ticket has its turn behind the controller decode call"
+    );
 }
