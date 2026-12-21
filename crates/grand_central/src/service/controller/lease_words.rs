@@ -110,7 +110,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     });
 }
 
-struct WakeOwed<'a>(&'a StoreSnapshot);
+pub(super) struct WakeOwed<'a>(pub(super) &'a StoreSnapshot);
 
 impl Drop for WakeOwed<'_> {
     fn drop(&mut self) {

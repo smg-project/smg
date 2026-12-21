@@ -142,7 +142,6 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `block_size` | The fallback block size, in tokens. | Above zero. | Unset |
 | `boundaries` | Token positions that prefix keying uses. | Above zero, strictly ascending. | Empty |
 | `max_block_hashes` | How many prefix block hashes a request carries. | 1 to 8190. | 4096 |
-| `max_report_age_ms` | A limit on a load report's age, in milliseconds. | 1 to 3599999. | Unset |
 | `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
 | `runtimes` | The runtime families a stage may tell apart. | Up to 64 unique names. | Empty |
@@ -162,10 +161,15 @@ Some fields have rules of their own:
   Where the engine hashes the text itself, that window is four bytes for each token of the block size.
 
 - **`block_size` under a controller.**
-  Set it to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
-  With another size no block of a prompt matches the controller's index of cache events, for any stage.
+  Omitted, a gateway there hashes by the model's size as its controller told it last, or by 16 tokens.
+  Set, it wins: with another size than the workers' no block of a prompt matches the controller's index of cache events, for any stage.
 
-- **A `block_size` that is not a model's size of record.**
+- **Prefix rings with `block_size` omitted.**
+  Validation checks `prefix_tokens` and `boundaries` against 16.
+  Under a larger told size, a block-keyed ring with smaller `prefix_tokens` and reached boundaries yields zero blocks and scores every worker 0.
+  Setting `block_size` explicitly keeps those keys.
+
+- **A set `block_size` that is not a model's size of record.**
   The controller's leader writes one warning for each such model, with both sizes.
   That size is its workers' widest stored block, or their widest registration before one is stored.
   The check reads the spec whole, not each model's binding.
@@ -202,26 +206,6 @@ An applied spec can read fewer block hashes than `max_block_hashes`:
   A text request is hashed only where a stage reads text windows.
 
 - A host asks `AppliedSpec::block_hashes_read` with the request's kind before it hashes.
-
-### The age of a load report
-
-`max_report_age_ms` limits the age of a load report that these stages count.
-A report exactly at the limit still counts.
-For an older report, each takes its unreported path:
-
-- `least-load`, `resident-work` and `least-cost`
-- `has-room` with a rule
-- the load gates of `prefix-affinity` and `warmup-slice`
-
-Other readers follow their own rules:
-
-- A host-registered stage reads a report under the limit through `build.load_report_reader()`.
-
-- A host-registered stage that reads `row.load` itself sees the report at any age.
-
-- Load limits on `load.` metrics respect `max_report_age_ms`, while a standalone controller's worker thresholds can still reflect older reports.
-
-- Plugins interpret report age themselves.
 
 ## Index
 
@@ -473,10 +457,12 @@ The same holds under `auto` in a host that states no count of hosts.
 So requests that are picked and not yet sent stand on no worker's load, and `would-hold` reads low under a burst.
 [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
-At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its booking until its send, as under `enforce`.
+Under a scheduler, a `share` under 1 or `auto` with a host count keeps each passing request's booking until its send, as under `enforce`.
 An arrival sees earlier picks, but requests that arrive before any pick can pass together.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 The standalone service judges at the whole `share`, whatever the spec states: a controller judges each worker once for every gateway.
+
+An admission with no scheduler keeps no booking at any `share`: its sends count at the send, not at the pick.
 
 With `share` under 1 a gateway keeps to its part of each worker.
 A worker's load then reads what its report holds of others, and the gateway's own sends and picks divided by the share.
@@ -496,6 +482,8 @@ The host may pass one request across all its auto load limits if the required wo
 
 A missing running window leaves that worker unbounded under `load.max_running`.
 The host still waits for the count before passing a second request.
+Without a scheduler, `has-capacity` reads those send-reading roles as overloaded on attempt-0 first decisions once that pass is spent, including `PlaceRequest::asked_again`.
+Retries (`attempt` above zero) and a pair's decode decided again still read each worker's own load.
 The gauge `smg_policy_hosts_wait_seconds` tells how long a spec waited for that count.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
@@ -597,7 +585,7 @@ admissions:                          # at most 16
               multiplier: 1
           headroom_percent: 0        # a whole number, 0 to 99
           reopen_at_percent: 90      # a whole number, 1 to 100
-    scheduler:                       # required when a limit counts sends
+    scheduler:                       # optional; when written, each non-encode role under load_limits needs a sent. metric
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
         min:
@@ -620,7 +608,7 @@ admissions:                          # at most 16
 | Field | What it holds | Default |
 |---|---|---|
 | `load_limits` | Up to six load limits across all roles. | None |
-| `scheduler` | Queues for limits that count sends. | Required exactly when a load limit names a `sent.` metric |
+| `scheduler` | Queues for limits that count sends. | None (optional; requires a `sent.` metric for each non-`encode` role under `load_limits`) |
 | `share` | A host's part of each worker's ceiling and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
@@ -714,7 +702,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - With only reports or signals, leave out `scheduler`.
 
-- A `load.` metric reads the latest record at any age unless you set `view.max_report_age_ms`.
+- A `load.` metric reads the latest record at any age.
   A load limit that reads a signal needs that signal's `max_age_ms`.
 
 - A load limit whose `limit` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
@@ -722,7 +710,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 - An admission states `load_limits`, `rate_limits` or both.
   One that is on with neither is refused.
 
-- A scheduler requires at least one limit with a `sent.` metric, and such a limit requires a scheduler.
+- Load limits may stand without a scheduler.
+  When a scheduler is written, each non-`encode` role under `load_limits` needs a limit with a `sent.` metric.
 
 - Six words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.
@@ -879,7 +868,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 - So a queue that says `can_preempt` beside such a load limit states a `timeout_ms` over its host's report interval and a second.
 
 - A report sampled ahead of that request's send and told behind its end holds the room too, under any load limit.
-  A worker that reports no more holds it until its report grows stale.
+  A worker that reports no more holds it for as long as the load limit counts it.
 
 - A ticket looks once, at its filing.
   A request that gives up and asks again before the room went on can put a second request out.
@@ -950,8 +939,6 @@ The specs below write only the words that they need, and each word left out read
 
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -986,8 +973,6 @@ Here the scheduler also asks to hold requests, so the stock catalog refuses its 
 <!-- refused -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -1335,7 +1320,7 @@ It reads the frame's block hashes in its own index of cache events, over its own
 - It refuses a key by `view.routing_key` where the spec names the block, and by the binding's `sessions` where it does not.
 
 - A block is of the size the frame states, which is its gateway's.
-  Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16.
+  With `view.block_size` unset, a gateway uses the size its controller told last, else 16; an explicit `view.block_size` wins.
   With another size no block matches the controller's index, and the estimate is the whole prompt.
 
 - A gateway that decides a request itself, where no answer comes in time, estimates it by its own index.

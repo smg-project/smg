@@ -2066,6 +2066,7 @@ fn load_changed(last: &common::EngineLoad, current: &common::EngineLoad) -> bool
             != current.engine_silence_ms.map(|ms| ms / 1000)
         || last.prefill_pending_tokens != current.prefill_pending_tokens
         || last.dp_rank_count != current.dp_rank_count
+        || last.dp_rank_mask != current.dp_rank_mask
 }
 
 /// Rate noise is no change; a move of 5 % or 50 tokens per second is, as in the engine servicer's
@@ -2168,6 +2169,8 @@ impl RankLoadSource {
             record.prefill_pending_tokens = Some(pending_u32(&rank.prefill_pending));
         }
         record.dp_rank_count = Some(self.dp_rank_count);
+        record.dp_rank_mask =
+            smg_grpc_client::engine_load::dp_rank_mask(self.dp_rank_count as usize);
         Some(LoadSample {
             record,
             values: fields.values.unwrap_or_else(|| Arc::clone(&self.values)),
@@ -4444,6 +4447,48 @@ mod tests {
         assert!(load_changed(&last, &with(Some(22_000.0))), "5 % more");
         assert!(load_changed(&last, &with(None)), "expired");
         assert!(load_changed(&with(None), &last), "appeared");
+    }
+
+    #[tokio::test]
+    async fn dp_rank_mask_stamps_sample_bounds_and_triggers_load_changed() {
+        let engine = Engine::spawn(engine::EngineParams::default());
+        for (count, expected) in [
+            (0, None),
+            (1, Some(0b1)),
+            (2, Some(0b11)),
+            (63, Some((1_u64 << 63) - 1)),
+            (64, Some(u64::MAX)),
+            (65, None),
+        ] {
+            let mut source = load_source(engine.clone(), 0);
+            source.dp_rank_count = count;
+            for core_only in [false, true] {
+                let sample = source.sample(core_only).expect("sample");
+                assert_eq!(sample.record.dp_rank_count, Some(count));
+                assert_eq!(
+                    sample.record.dp_rank_mask, expected,
+                    "count={count}, core_only={core_only}"
+                );
+            }
+        }
+
+        let first = common::EngineLoad {
+            dp_rank_count: Some(2),
+            dp_rank_mask: Some(0b0011),
+            ..Default::default()
+        };
+        let remapped = common::EngineLoad {
+            dp_rank_mask: Some(0b1100),
+            ..first.clone()
+        };
+        let unmasked = common::EngineLoad {
+            dp_rank_mask: None,
+            ..first.clone()
+        };
+        assert!(!load_changed(&first, &first));
+        assert!(load_changed(&first, &remapped));
+        assert!(load_changed(&first, &unmasked));
+        assert!(load_changed(&unmasked, &first));
     }
 
     #[test]

@@ -37,6 +37,14 @@ pub(crate) struct Verdicts<'a> {
     limits: &'a Arc<LoadLimits>,
     level: usize,
     pools: u8,
+    shut: bool,
+}
+
+impl Verdicts<'_> {
+    pub(crate) const fn shut(mut self, shut: bool) -> Self {
+        self.shut = shut;
+        self
+    }
 }
 
 impl Admitted {
@@ -55,13 +63,18 @@ impl Admitted {
             limits,
             level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
             pools,
+            shut: false,
         }
     }
 
     pub(crate) fn refresh(&self, clock: &DecisionClock, now: Instant) -> bool {
+        let through = self.valid_through.load(Acquire);
+        if through == u64::MAX {
+            return false;
+        }
         let at = clock.micros(now);
         let due = |through| through == 0 || at > through;
-        if due(self.valid_through.load(Acquire)) {
+        if due(through) {
             let mut kept = self.kept.lock();
             if due(self.valid_through.load(Relaxed)) {
                 return self.restated(&mut kept, Update::Refresh, None, clock, now);
@@ -76,15 +89,13 @@ impl Held {
         &mut self,
         key: Key,
         now: u64,
-        age: u64,
         columns: &[SignalColumn],
         changed: bool,
     ) -> (u64, bool) {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return (self.valid_through, false);
         }
-        let reopened = self.restate(key, now, age, true);
-        let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
+        let reopened = self.restate(key, now, true);
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -93,11 +104,7 @@ impl Held {
                     .saturating_add(column.max_age_micros()?),
             )
         });
-        self.valid_through = ends
-            .chain(report)
-            .filter(|&end| end >= now)
-            .min()
-            .unwrap_or(u64::MAX);
+        self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
         (self.valid_through, reopened)
     }
 }
@@ -115,6 +122,9 @@ impl WorkerVerdict for Verdicts<'_> {
         let member = member_among(&self.senders, self.limits, pool, key)?;
         if member.memberships(key) == 0 {
             return None;
+        }
+        if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
+            return Some(true);
         }
         let mut word = member.load.over.load(SeqCst) & !NOT_READY;
         if word & UNREPORTED != 0 {
@@ -776,6 +786,8 @@ impl Since {
                     deferred: false,
                 };
             }
+            #[cfg(test)]
+            super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     load_limits.moved_over(was, next);

@@ -358,7 +358,8 @@ impl Encoders {
             Some(Owed::Counts(send)) => send,
             _ => return None,
         };
-        release(named);
+        named.one = false;
+        let _ = ROOM.try_with(|slot| slot.replace(Some(named)));
         Some(send)
     }
 
@@ -978,6 +979,10 @@ impl Placement<'_> {
         let mut gave_up = None;
         let placed = asked.placed(self, request, &mut gave_up, None).map(|_| ());
         (placed, gave_up)
+    }
+
+    pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
+        self.held.guard()?.dispatch_deadline()
     }
 
     /// A pair's decode still chosen when its prefill's end was said left with that end: its send
