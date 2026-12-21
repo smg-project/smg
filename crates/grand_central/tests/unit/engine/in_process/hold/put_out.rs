@@ -4877,7 +4877,9 @@ fn pd_booking_rollback_during_routine_wake_retries_in_flight_eviction_without_re
 
 #[test]
 fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check() {
-    use crate::engine::in_process::tickets::tests::at_the_file;
+    use crate::engine::{
+        framework::admission::at_the_put_out_look, in_process::tickets::tests::at_the_file,
+    };
 
     let load_limits = json!({
         "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
@@ -4885,7 +4887,7 @@ fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check()
     let document = holding(stock("round_robin"), 1, load_limits, 8);
     let queues = json!([
         { "priority": -1, "size": 8, "timeout_ms": 5000 },
-        { "priority": -5, "size": 8, "timeout_ms": 5000, "can_preempt": true },
+        { "priority": -5, "size": 8, "timeout_ms": 60_000, "can_preempt": true },
         { "priority": -11, "size": 8, "timeout_ms": 5000, "preemptible": "before_first_byte" },
     ]);
     let engine = hosted(&queued(document, queues));
@@ -4920,15 +4922,25 @@ fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check()
     // seek_all, and wake_owed must not replay the same release through woken.
     let woken_calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&woken_calls);
+    let first_looks = Arc::new(AtomicUsize::new(0));
+    let seen_first_look = Arc::clone(&first_looks);
     let after = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
     thread::scope(|s| {
         s.spawn(move || {
             at_the_file(move || {
                 seen.fetch_add(1, Ordering::SeqCst);
             });
+            at_the_put_out_look(move || {
+                seen_first_look.fetch_add(1, Ordering::SeqCst);
+            });
             engine.sweep(after);
         });
     });
+    assert_eq!(
+        first_looks.load(Ordering::SeqCst),
+        1,
+        "live h must look for preemption during sweep when b's booked turn expires"
+    );
     assert_eq!(
         woken_calls.load(Ordering::SeqCst),
         0,
@@ -4943,14 +4955,24 @@ fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check()
     room.owe();
     let pre_calls = Arc::new(AtomicUsize::new(0));
     let seen_pre = Arc::clone(&pre_calls);
+    let second_looks = Arc::new(AtomicUsize::new(0));
+    let seen_second_look = Arc::clone(&second_looks);
     thread::scope(|s| {
         s.spawn(move || {
             at_the_file(move || {
                 seen_pre.fetch_add(1, Ordering::SeqCst);
             });
+            at_the_put_out_look(move || {
+                seen_second_look.fetch_add(1, Ordering::SeqCst);
+            });
             engine.sweep(after + Duration::from_millis(10));
         });
     });
+    assert_eq!(
+        second_looks.load(Ordering::SeqCst),
+        1,
+        "coalesced pre-existing owed wake must forward released=true so parked h looks during sweep"
+    );
     assert_eq!(
         pre_calls.load(Ordering::SeqCst),
         0,
