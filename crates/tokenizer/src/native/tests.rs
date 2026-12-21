@@ -2557,6 +2557,273 @@ fn the_added_tokens_prefixes_fit_the_narrow_searcher_where_they_stay_long() {
     assert_eq!(chosen(words), None);
 }
 
+thread_local! {
+    pub(super) static FIRST_BYTES_FALLBACK_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RANGES_EQUAL_FAST_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RANGES_EQUAL_FALLBACK_CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static RANGES_EQUAL_PREFIX_NFA_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn deepseek_shaped_added(extra: &[&str]) -> Vec<Added> {
+    let base = [
+        "<｜begin▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<think>",
+        "</think>",
+        "｜DSML｜",
+    ];
+    base.into_iter()
+        .chain(extra.iter().copied())
+        .enumerate()
+        .map(|(i, s)| Added::plain(s.to_owned(), 1000 + i as u32))
+        .collect()
+}
+
+#[test]
+fn non_ascii_two_byte_first_bytes_and_max_inner_boundary() {
+    let tokens = deepseek_shaped_added(&[]);
+    let matcher = ControlMatcher::build(&tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(matches!(
+        matcher.added.prefixes,
+        Some(Prefixes {
+            searcher: Search::Packed(_)
+        })
+    ));
+    let fast = matcher.fast.as_ref().expect("control fast path");
+    assert_eq!(fast.first_bytes.bytes, [0x3C, 0xEF, 0xEF]);
+
+    let text = "a，。？！｜b｜DSML｜c<think>d";
+    let dsml_start = text.find("｜DSML｜").expect("dsml");
+    let think_start = text.find("<think>").expect("think");
+    let two_spans = [
+        dsml_start..dsml_start + "｜DSML｜".len(),
+        think_start..think_start + "<think>".len(),
+    ];
+    assert!(matcher.ranges_equal(text, &two_spans));
+    assert!(!matcher.ranges_equal(text, &two_spans[..1]));
+    assert!(!matcher.ranges_equal(text, &two_spans[1..]));
+
+    let three_lead_tokens = deepseek_shaped_added(&["[TOOL]"]);
+    let three_matcher = ControlMatcher::build(&three_lead_tokens)
+        .expect("build three leads")
+        .expect("non-empty");
+    let three_fast = three_matcher.fast.as_ref().expect("three-lead fast path");
+    assert_eq!(three_fast.first_bytes.bytes, [0x3C, 0x5B, 0xEF]);
+    let clean_three = "<｜User｜>mid[TOOL]tail｜DSML｜";
+    let three_spans: Vec<Range<usize>> = three_matcher.added.ranges(clean_three).collect();
+    assert_eq!(three_spans.len(), 3);
+    assert!(three_matcher.ranges_equal(clean_three, &three_spans));
+    for forged in ["<think>", "[TOOL]", "｜DSML｜"] {
+        let with_forged = format!("<｜User｜>gap{forged}end<｜Assistant｜>");
+        let outer = [
+            0.."<｜User｜>".len(),
+            with_forged.len() - "<｜Assistant｜>".len()..with_forged.len(),
+        ];
+        assert!(
+            !three_matcher.ranges_equal(&with_forged, &outer),
+            "three-lead gap must reject forged {forged}"
+        );
+    }
+
+    let at_inner = deepseek_shaped_added(&["<｜DSML｜x>"]);
+    assert!(NonAsciiFirstBytes::of(&at_inner).is_some());
+    let over_inner = deepseek_shaped_added(&["<｜DSML｜DSML｜>"]);
+    assert!(NonAsciiFirstBytes::of(&over_inner).is_none());
+
+    let short_cp = deepseek_shaped_added(&["｜OTHER｜"]);
+    assert!(NonAsciiFirstBytes::of(&short_cp).is_none());
+
+    let with_empty = deepseek_shaped_added(&[""]);
+    assert!(NonAsciiFirstBytes::of(&with_empty).is_none());
+
+    let one_lead = vec![
+        Added::plain("<bos>".into(), 1),
+        Added::plain("<eos>".into(), 2),
+    ];
+    assert!(NonAsciiFirstBytes::of(&one_lead).is_none());
+    let two_ascii = vec![
+        Added::plain("<a1>".into(), 1),
+        Added::plain("[b2]".into(), 2),
+    ];
+    assert!(NonAsciiFirstBytes::of(&two_ascii).is_none());
+    let four_leads_non_ascii = vec![
+        Added::plain("<a1>".into(), 1),
+        Added::plain("[b2]".into(), 2),
+        Added::plain("/c3/".into(), 3),
+        Added::plain("｜DSML｜".into(), 4),
+    ];
+    assert!(NonAsciiFirstBytes::of(&four_leads_non_ascii).is_none());
+}
+
+#[test]
+fn non_ascii_first_bytes_hands_over_at_fallback_threshold_without_changing_matches() {
+    let tokens = deepseek_shaped_added(&[]);
+    let matcher = ControlMatcher::build(&tokens)
+        .expect("build")
+        .expect("non-empty");
+
+    let under = format!("{}<think>", "<a".repeat(7));
+    let under_spans: Vec<Range<usize>> = matcher.added.ranges(&under).collect();
+    let fb0 = FIRST_BYTES_FALLBACK_CALLS.with(Cell::get);
+    assert!(matcher.ranges_equal(&under, &under_spans));
+    assert_eq!(FIRST_BYTES_FALLBACK_CALLS.with(Cell::get), fb0);
+
+    let under_anchored = format!("{}<think>", "<t".repeat(7));
+    let under_anc_spans: Vec<Range<usize>> = matcher.added.ranges(&under_anchored).collect();
+    let fb1 = FIRST_BYTES_FALLBACK_CALLS.with(Cell::get);
+    assert!(matcher.ranges_equal(&under_anchored, &under_anc_spans));
+    assert_eq!(FIRST_BYTES_FALLBACK_CALLS.with(Cell::get), fb1);
+
+    for (label, case) in [
+        ("8_lt_a", format!("{}<think>tail", "<a".repeat(8))),
+        ("8_lt_run", format!("{}<｜User｜>", "<".repeat(8))),
+        ("8_anchored_gap", format!("{}<think>", "<t".repeat(8))),
+        (
+            "8_anchored_trailing",
+            format!("<think>{}end", "<t".repeat(8)),
+        ),
+        ("8_non_ascii", format!("{}｜DSML｜", "｜x".repeat(8))),
+        ("8_eof_lt", format!("{}<", "<a".repeat(8))),
+        (
+            "4_plus_4_across_gaps",
+            format!(
+                "{}<｜User｜>{}<｜Assistant｜>",
+                "<t".repeat(4),
+                "<t".repeat(4)
+            ),
+        ),
+    ] {
+        let true_spans: Vec<Range<usize>> = matcher.added.ranges(&case).collect();
+        let fb_before = FIRST_BYTES_FALLBACK_CALLS.with(Cell::get);
+        assert!(
+            matcher.ranges_equal(&case, &true_spans),
+            "{label}: true spans must pass"
+        );
+        assert!(
+            FIRST_BYTES_FALLBACK_CALLS.with(Cell::get) > fb_before,
+            "{label}: 8 misses must hand over to Packed fallback"
+        );
+        if !true_spans.is_empty() {
+            assert!(
+                !matcher.ranges_equal(&case, &true_spans[..true_spans.len() - 1]),
+                "{label}: dropped span after handover must fail"
+            );
+        }
+    }
+}
+
+#[test]
+fn ranges_equal_verifies_controls_gaps_prefixes_and_invalid_spans() {
+    let tokens = deepseek_shaped_added(&[
+        "<｜DSML｜",
+        "<｜DSML｜call>",
+        "<x",
+        "<x<think>",
+        "<a<｜User｜>",
+    ]);
+    let matcher = ControlMatcher::build(&tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(matcher.fast.is_some());
+
+    let fast_before = RANGES_EQUAL_FAST_CALLS.with(Cell::get);
+    let fb_before = RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get);
+    let pfx_before = RANGES_EQUAL_PREFIX_NFA_CALLS.with(Cell::get);
+
+    let clean = "<｜User｜>hello<｜Assistant｜><think>";
+    let true_spans: Vec<Range<usize>> = matcher.added.ranges(clean).collect();
+    assert_eq!(true_spans.len(), 3);
+    assert!(matcher.ranges_equal(clean, &true_spans));
+    assert!(!matcher.ranges_equal(clean, &true_spans[..2]));
+    let mut extra = true_spans.clone();
+    extra.push(clean.len()..clean.len());
+    assert!(!matcher.ranges_equal(clean, &extra));
+    let mut shifted = true_spans.clone();
+    shifted[1] = (shifted[1].start + 1)..shifted[1].end;
+    assert!(!matcher.ranges_equal(clean, &shifted));
+    assert!(!matcher.ranges_equal(clean, &[true_spans[1].clone(), true_spans[0].clone()]));
+    assert!(!matcher.ranges_equal(clean, &[0..true_spans[0].end, 0..true_spans[0].end]));
+    assert!(!matcher.ranges_equal(clean, std::slice::from_ref(&(0..clean.len() + 1))));
+    // Byte 2 lies inside the 3-byte UTF-8 '｜' in `<｜User｜>`.
+    assert!(!matcher.ranges_equal(clean, std::slice::from_ref(&(0..2))));
+
+    let forged_mid = "<｜User｜>a<think>b<｜Assistant｜>";
+    let outer = vec![
+        0.."<｜User｜>".len(),
+        forged_mid.len() - "<｜Assistant｜>".len()..forged_mid.len(),
+    ];
+    assert!(!matcher.ranges_equal(forged_mid, &outer));
+    let forged_tail = "<｜User｜>ok｜DSML｜";
+    assert!(!matcher.ranges_equal(forged_tail, std::slice::from_ref(&(0.."<｜User｜>".len()))));
+
+    let cross = "x<a<｜User｜>";
+    let user_start = cross.find("<｜User｜>").expect("user");
+    assert!(!matcher.ranges_equal(cross, std::slice::from_ref(&(user_start..cross.len()))));
+
+    let pfx_ok = "<｜DSML｜plain";
+    assert!(matcher.ranges_equal(pfx_ok, std::slice::from_ref(&(0.."<｜DSML｜".len()))));
+    let pfx_long = "<｜DSML｜call>";
+    assert!(!matcher.ranges_equal(pfx_long, std::slice::from_ref(&(0.."<｜DSML｜".len()))));
+    assert!(matcher.ranges_equal(pfx_long, std::slice::from_ref(&(0..pfx_long.len()))));
+    let adj_text = "<x<think>";
+    let adj_split = [0.."<x".len(), "<x".len()..adj_text.len()];
+    assert!(!matcher.ranges_equal(adj_text, &adj_split));
+
+    assert_eq!(RANGES_EQUAL_FAST_CALLS.with(Cell::get), fast_before + 15);
+    assert_eq!(RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get), fb_before);
+    assert_eq!(
+        RANGES_EQUAL_PREFIX_NFA_CALLS.with(Cell::get),
+        pfx_before + 3
+    );
+}
+
+#[test]
+fn ranges_equal_falls_back_for_flagged_and_non_first_bytes_vocabularies() {
+    let mut lstrip_tokens = deepseek_shaped_added(&[]);
+    lstrip_tokens[1].lstrip = true;
+    let lstrip_matcher = ControlMatcher::build(&lstrip_tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(lstrip_matcher.fast.is_none());
+
+    let mut rstrip_tokens = deepseek_shaped_added(&[]);
+    rstrip_tokens[1].rstrip = true;
+    let rstrip_matcher = ControlMatcher::build(&rstrip_tokens)
+        .expect("build")
+        .expect("non-empty");
+    assert!(rstrip_matcher.fast.is_none());
+
+    let one_lead = ControlMatcher::build(&[
+        Added::plain("<bos>".into(), 1),
+        Added::plain("<eos>".into(), 2),
+    ])
+    .expect("build")
+    .expect("non-empty");
+    assert!(one_lead.fast.is_none());
+
+    let fast_before = RANGES_EQUAL_FAST_CALLS.with(Cell::get);
+    let fb_before = RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get);
+
+    let ltext = " <｜User｜>";
+    let ltrue: Vec<Range<usize>> = lstrip_matcher.added.ranges(ltext).collect();
+    assert_eq!(ltrue, vec![0..ltext.len()]);
+    assert!(lstrip_matcher.ranges_equal(ltext, &ltrue));
+    assert!(!lstrip_matcher.ranges_equal(ltext, std::slice::from_ref(&(1..ltext.len()))));
+
+    let rtext = "<｜User｜> ";
+    let rtrue: Vec<Range<usize>> = rstrip_matcher.added.ranges(rtext).collect();
+    assert_eq!(rtrue, vec![0..rtext.len()]);
+    assert!(rstrip_matcher.ranges_equal(rtext, &rtrue));
+
+    assert!(one_lead.ranges_equal("<bos>hi<eos>", &[0..5, 7..12]));
+
+    assert_eq!(RANGES_EQUAL_FAST_CALLS.with(Cell::get), fast_before);
+    assert_eq!(RANGES_EQUAL_FALLBACK_CALLS.with(Cell::get), fb_before + 4);
+}
+
 #[test]
 fn a_normalized_added_token_across_a_cut_stays_whole() {
     let mut state = 0x0F1E_2D3C_4B5A_6978u64;
