@@ -10,6 +10,7 @@ use serde::{
         value::{MapDeserializer, SeqAccessDeserializer},
         DeserializeSeed, SeqAccess, Visitor,
     },
+    ser::SerializeStruct,
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::{Map, Value};
@@ -2507,14 +2508,85 @@ impl<'de> Deserialize<'de> for FunctionCallResponse {
     }
 }
 
+// Distinct const slots give each hot `u32` field a single monomorphized
+// `SerializeStruct::serialize_field` site so LLVM inlines the field write and
+// folds `State::First`/`State::Rest` away without changing serialized output.
+#[repr(transparent)]
+struct InlineU32<const SLOT: u8>(u32);
+
+impl<const SLOT: u8> Serialize for InlineU32<SLOT> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.0)
+    }
+}
+
+// Preserves `serialize_some` for formats that encode `Option` tags explicitly
+// while keeping each optional field's `serialize_field` monomorphization unique.
+#[repr(transparent)]
+struct InlineSome<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for InlineSome<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(&self.0)
+    }
+}
+
+#[repr(transparent)]
+struct InlinePromptDetails<'a>(&'a PromptTokenUsageInfo);
+
+impl Serialize for InlinePromptDetails<'_> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_fields::<3, 4, 5, 6, 7, _>(serializer)
+    }
+}
+
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below to inline hot field writes while preserving
+// Serde `Some`/`skip_field` events, wire JSON, and `JsonSchema` (not `///`).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
     pub prompt_tokens_details: Option<PromptTokenUsageInfo>,
     pub completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+impl Serialize for Usage {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            prompt_tokens_details,
+            completion_tokens_details,
+        } = self;
+        let len = 3
+            + usize::from(prompt_tokens_details.is_some())
+            + usize::from(completion_tokens_details.is_some());
+        let mut s = serializer.serialize_struct("Usage", len)?;
+        s.serialize_field("prompt_tokens", &InlineU32::<0>(*prompt_tokens))?;
+        s.serialize_field("completion_tokens", &InlineU32::<1>(*completion_tokens))?;
+        s.serialize_field("total_tokens", &InlineU32::<2>(*total_tokens))?;
+        if let Some(details) = prompt_tokens_details {
+            s.serialize_field(
+                "prompt_tokens_details",
+                &InlineSome::<22, _>(InlinePromptDetails(details)),
+            )?;
+        } else {
+            s.skip_field("prompt_tokens_details")?;
+        }
+        if let Some(details) = completion_tokens_details {
+            s.serialize_field("completion_tokens_details", &InlineSome::<23, _>(details))?;
+        } else {
+            s.skip_field("completion_tokens_details")?;
+        }
+        s.end()
+    }
 }
 
 impl Usage {
@@ -2632,7 +2704,8 @@ impl Usage {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct CompletionTokensDetails {
     pub reasoning_tokens: Option<u32>,
     pub audio_tokens: Option<u32>,
@@ -2641,9 +2714,55 @@ pub struct CompletionTokensDetails {
     pub text_tokens: Option<u32>,
 }
 
+impl Serialize for CompletionTokensDetails {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            reasoning_tokens,
+            audio_tokens,
+            accepted_prediction_tokens,
+            rejected_prediction_tokens,
+            text_tokens,
+        } = self;
+        let len = usize::from(reasoning_tokens.is_some())
+            + usize::from(audio_tokens.is_some())
+            + usize::from(accepted_prediction_tokens.is_some())
+            + usize::from(rejected_prediction_tokens.is_some())
+            + usize::from(text_tokens.is_some());
+        let mut s = serializer.serialize_struct("CompletionTokensDetails", len)?;
+        if let Some(v) = *reasoning_tokens {
+            s.serialize_field("reasoning_tokens", &InlineSome::<8, _>(v))?;
+        } else {
+            s.skip_field("reasoning_tokens")?;
+        }
+        if let Some(v) = *audio_tokens {
+            s.serialize_field("audio_tokens", &InlineSome::<9, _>(v))?;
+        } else {
+            s.skip_field("audio_tokens")?;
+        }
+        if let Some(v) = *accepted_prediction_tokens {
+            s.serialize_field("accepted_prediction_tokens", &InlineSome::<10, _>(v))?;
+        } else {
+            s.skip_field("accepted_prediction_tokens")?;
+        }
+        if let Some(v) = *rejected_prediction_tokens {
+            s.serialize_field("rejected_prediction_tokens", &InlineSome::<11, _>(v))?;
+        } else {
+            s.skip_field("rejected_prediction_tokens")?;
+        }
+        if let Some(v) = *text_tokens {
+            s.serialize_field("text_tokens", &InlineSome::<12, _>(v))?;
+        } else {
+            s.skip_field("text_tokens")?;
+        }
+        s.end()
+    }
+}
+
 /// Usage information (used by rerank and other endpoints)
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct UsageInfo {
     pub prompt_tokens: u32,
     /// Generated tokens. The public API's embeddings usage has no such key
@@ -2656,8 +2775,40 @@ pub struct UsageInfo {
     pub prompt_tokens_details: Option<PromptTokenUsageInfo>,
 }
 
+impl Serialize for UsageInfo {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            reasoning_tokens,
+            prompt_tokens_details,
+        } = self;
+        let len = 3
+            + usize::from(reasoning_tokens.is_some())
+            + usize::from(prompt_tokens_details.is_some());
+        let mut s = serializer.serialize_struct("UsageInfo", len)?;
+        s.serialize_field("prompt_tokens", &InlineU32::<13>(*prompt_tokens))?;
+        s.serialize_field("completion_tokens", &InlineU32::<14>(*completion_tokens))?;
+        s.serialize_field("total_tokens", &InlineU32::<15>(*total_tokens))?;
+        if let Some(v) = *reasoning_tokens {
+            s.serialize_field("reasoning_tokens", &InlineSome::<16, _>(v))?;
+        } else {
+            s.skip_field("reasoning_tokens")?;
+        }
+        if let Some(details) = prompt_tokens_details {
+            s.serialize_field("prompt_tokens_details", &InlineSome::<24, _>(details))?;
+        } else {
+            s.skip_field("prompt_tokens_details")?;
+        }
+        s.end()
+    }
+}
+
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct PromptTokenUsageInfo {
     /// Prompt tokens read from the cache. The public API defaults the key to
     /// zero, so details an upstream writes without it read as none cached.
@@ -2668,6 +2819,64 @@ pub struct PromptTokenUsageInfo {
     pub text_tokens: Option<u32>,
     pub image_tokens: Option<u32>,
     pub cache_write_tokens: Option<u32>,
+}
+
+impl PromptTokenUsageInfo {
+    #[inline(always)]
+    fn serialize_fields<
+        const CACHED: u8,
+        const AUDIO: u8,
+        const TEXT: u8,
+        const IMAGE: u8,
+        const CACHE_WRITE: u8,
+        S: serde::Serializer,
+    >(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let Self {
+            cached_tokens,
+            audio_tokens,
+            text_tokens,
+            image_tokens,
+            cache_write_tokens,
+        } = self;
+        let len = 1
+            + usize::from(audio_tokens.is_some())
+            + usize::from(text_tokens.is_some())
+            + usize::from(image_tokens.is_some())
+            + usize::from(cache_write_tokens.is_some());
+        let mut s = serializer.serialize_struct("PromptTokenUsageInfo", len)?;
+        s.serialize_field("cached_tokens", &InlineU32::<CACHED>(*cached_tokens))?;
+        if let Some(v) = *audio_tokens {
+            s.serialize_field("audio_tokens", &InlineSome::<AUDIO, _>(v))?;
+        } else {
+            s.skip_field("audio_tokens")?;
+        }
+        if let Some(v) = *text_tokens {
+            s.serialize_field("text_tokens", &InlineSome::<TEXT, _>(v))?;
+        } else {
+            s.skip_field("text_tokens")?;
+        }
+        if let Some(v) = *image_tokens {
+            s.serialize_field("image_tokens", &InlineSome::<IMAGE, _>(v))?;
+        } else {
+            s.skip_field("image_tokens")?;
+        }
+        if let Some(v) = *cache_write_tokens {
+            s.serialize_field("cache_write_tokens", &InlineSome::<CACHE_WRITE, _>(v))?;
+        } else {
+            s.skip_field("cache_write_tokens")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for PromptTokenUsageInfo {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_fields::<17, 18, 19, 20, 21, _>(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
