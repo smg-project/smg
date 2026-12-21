@@ -2590,8 +2590,8 @@ fn simple_input_message(
 }
 
 /// The parts under `field`, each from its buffered value so a refusal names
-/// the part and its field. Inside [`crate::kind_read::direct`], reads through
-/// `ByKind` directly; any refusal retries outside `direct` to format the path.
+/// the part and its field. Inside [`crate::kind_read::enter_direct`], reads through
+/// `ByKind` directly; any refusal retries outside the guard to format the path.
 fn content_parts(field: &str, parts: &[Value]) -> Result<Vec<ResponseContentPart>, String> {
     if crate::kind_read::is_direct() {
         return crate::kind_read::slice(parts).map_err(|error| error.to_string());

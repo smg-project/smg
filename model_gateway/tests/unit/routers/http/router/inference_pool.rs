@@ -921,3 +921,191 @@ async fn scoped_overload_shed_fires_for_typed_and_transcription_despite_free_wor
         WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
     );
 }
+
+#[tokio::test]
+async fn a_scoped_handback_to_another_model_uses_indexed_pool_counts_without_scanning() {
+    use smg_grand_central::document::PolicySpec;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{basic::WorkerMetadata, error::WorkerResult},
+    };
+
+    use crate::{
+        observability::cache_trace,
+        routers::common::placement::hold::{engine_under, limited_spec},
+    };
+
+    #[derive(Debug)]
+    struct CountingMetadataWorker {
+        inner: BasicWorker,
+        metadata_reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Worker for CountingMetadataWorker {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self.inner.as_any()
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> openai_protocol::worker::WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: openai_protocol::worker::WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.metadata_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let (url_a, hits_a) = tagged_upstream("a").await;
+    let (url_b, hits_b) = tagged_upstream("b").await;
+    let w_m = BasicWorkerBuilder::new(&url_a)
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .health_config(no_health_check())
+        .label(INFERENCE_POOL_LABEL, "ml/pool-a")
+        .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
+        .build();
+    let reads_b = Arc::new(AtomicUsize::new(0));
+    let w_other_b = Arc::new(CountingMetadataWorker {
+        inner: BasicWorkerBuilder::new(&url_b)
+            .model(ModelCard::new("other"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(no_health_check())
+            .label(INFERENCE_POOL_LABEL, "ml/pool-b")
+            .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
+            .build(),
+        metadata_reads: Arc::clone(&reads_b),
+    });
+
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![w_m]);
+    router.retry_config.max_retries = 1;
+    router
+        .worker_registry
+        .register_or_replace(w_other_b as Arc<dyn Worker>);
+    let document = PolicySpec::preset("round_robin").expect("preset");
+    let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
+    let document = limited_spec(document, limits);
+    let engine = engine_under(&router.worker_registry, &document);
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+
+    let scope_a = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-a").unwrap(),
+        None,
+    ));
+    let placed = placement::OwnPlacer(router.policy_registry.engine())
+        .select_single(
+            &router.worker_registry,
+            &router.policy_registry,
+            "m",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            placement::Stated::nothing,
+        )
+        .expect("placed on m");
+    let mut req = streamed_request(&[b"{}"]);
+    req.extensions_mut()
+        .insert(meta_with_scope(Arc::clone(&scope_a)));
+    HandedBack::carry_placed(&mut req, "m", placed);
+    let caller = req
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+
+    reads_b.store(0, Ordering::SeqCst);
+    let body: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "other",
+        "messages": [{"role": "user", "content": "hello"}]
+    }))
+    .unwrap();
+    let (answer, decisions) = cache_trace::scope(true, async {
+        let ans = router
+            .route_chat(None, &caller, Arc::new(body), "other")
+            .await;
+        (ans, cache_trace::captured_selections())
+    })
+    .await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&answer),
+        "inference_pool_unavailable"
+    );
+    assert!(decisions.is_empty());
+    assert_eq!(
+        reads_b.load(Ordering::SeqCst),
+        0,
+        "scoped empty check must use indexed pool counts without scanning workers"
+    );
+    assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+}
