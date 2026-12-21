@@ -65,7 +65,9 @@ message KvEventBatch {
 // its stream; the servicer sends one on a trailing refresh, when the record
 // changed without a KV event (an admission served from cache, a completion),
 // coalesced per stream, and as a heartbeat while the engine is idle; the
-// subscriber reads the load and admits nothing.
+// subscriber reads the load and admits nothing. A trailing refresh can arrive
+// between another rank's snapshot chunks or replayed batches, so a `load_only`
+// batch does not mean the stream has caught up.
 message EngineLoad {
   uint32 running_requests = 1;
   uint32 waiting_requests = 2;

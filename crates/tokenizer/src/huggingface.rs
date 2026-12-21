@@ -44,7 +44,7 @@ use crate::{
     },
     chat_template::{
         load_chat_template_from_file, ChatTemplateContentFormat, ChatTemplateParams,
-        ChatTemplateState, ConfigChatTemplates, ThinkingKeyName, ThinkingToggle,
+        ChatTemplateState, ConfigChatTemplates, ThinkingKeyName, ThinkingToggle, WideOwnedMessage,
     },
     decode_activity::note_prefix_mismatch,
     encode_path::{self, EncodePath},
@@ -2814,7 +2814,8 @@ impl HuggingFaceTokenizer {
             .then(|| deepseek_v31::messages_with_tools_block(&messages, params.tools))
             .flatten();
         let messages = with_block.map_or(messages, Cow::Owned);
-        self.chat_template.apply_messages(messages, params)
+        self.chat_template
+            .apply_messages(messages, params, WideOwnedMessage::Lazy)
     }
 
     /// The Jinja renderer of a plain checkpoint and the GLM renderer encode

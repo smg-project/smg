@@ -17,12 +17,22 @@ mod slow_subscriber;
 struct FixedLoads {
     rank: i32,
     record: common::EngineLoad,
+    sampled_at: Instant,
     engine: EngineLink,
 }
 
 impl RankLoads for FixedLoads {
-    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)> {
-        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| (self.record.clone(), true))
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, Sample)> {
+        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| {
+            (
+                self.record.clone(),
+                Some(crate::load_report::ReportedSample {
+                    received_at: self.sampled_at,
+                    age: Duration::ZERO,
+                    measured_at: tokio::time::Instant::now(),
+                }),
+            )
+        })
     }
 
     fn engine_link(&self) -> &EngineLink {
@@ -49,6 +59,7 @@ fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
             prefill_pending_tokens: Some(11),
             ..common::EngineLoad::default()
         },
+        sampled_at: Instant::now(),
         engine: EngineLink::default(),
     });
     assert_eq!(state.engine.output_silence_ms(), None, "a fresh link");
@@ -696,9 +707,9 @@ async fn rank_clock_stamp_gate_enforces_floor_change_and_max_gap() {
         ..Default::default()
     };
     assert_eq!(clock.stamp_gate(t0), StampGate::Always);
-    assert!(clock.changed_since_sent(&r1));
+    assert!(clock.changed_since_sent(&r1, None));
 
-    clock.sent(&r1, t0);
+    clock.sent(&r1, None, t0);
     assert_eq!(clock.stamp_gate(t0), StampGate::Skip);
     assert_eq!(
         clock.stamp_gate(t0 + Duration::from_millis(9)),
@@ -708,9 +719,9 @@ async fn rank_clock_stamp_gate_enforces_floor_change_and_max_gap() {
         clock.stamp_gate(t0 + Duration::from_millis(10)),
         StampGate::IfChanged
     );
-    assert!(!clock.changed_since_sent(&r1));
-    assert!(!clock.changed_since_sent(&r_below_cutoff));
-    assert!(clock.changed_since_sent(&r2));
+    assert!(!clock.changed_since_sent(&r1, None));
+    assert!(!clock.changed_since_sent(&r_below_cutoff, None));
+    assert!(clock.changed_since_sent(&r2, None));
     assert_eq!(
         clock.stamp_gate(t0 + Duration::from_millis(19)),
         StampGate::IfChanged
@@ -743,27 +754,51 @@ async fn rank_clock_stamp_gate_enforces_floor_change_and_max_gap() {
     let backoff = Duration::from_millis(300);
     assert!(!clock.due(
         &r_below_cutoff,
+        None,
         t0 + Duration::from_millis(25),
         interval,
         backoff
     ));
     clock.schedule_trailing_refresh(t0 + Duration::from_millis(10));
-    clock.sent(&r_below_cutoff, t0 + Duration::from_millis(20));
+    clock.sent(&r_below_cutoff, None, t0 + Duration::from_millis(20));
     assert_eq!(clock.trailing_refresh_at(), None);
 
     let t1 = t0 + Duration::from_millis(20);
-    assert!(clock.due(&r_below_cutoff, t1 + interval, interval, backoff));
-    clock.sent(&r_below_cutoff, t1 + interval);
-    assert!(clock.due(&r_below_cutoff, t1 + 2 * interval, interval, backoff));
-    clock.sent(&r_below_cutoff, t1 + 2 * interval);
+    assert!(clock.due(&r_below_cutoff, None, t1 + interval, interval, backoff));
+    clock.sent(&r_below_cutoff, None, t1 + interval);
+    assert!(clock.due(&r_below_cutoff, None, t1 + 2 * interval, interval, backoff));
+    clock.sent(&r_below_cutoff, None, t1 + 2 * interval);
     let t_backed = t1 + 2 * interval;
-    assert!(!clock.due(&r_below_cutoff, t_backed + interval, interval, backoff));
+    assert!(!clock.due(
+        &r_below_cutoff,
+        None,
+        t_backed + interval,
+        interval,
+        backoff
+    ));
     clock.published();
     assert_eq!(
         clock.stamp_gate(t_backed + Duration::from_millis(5)),
         StampGate::Skip
     );
-    assert!(clock.due(&r_below_cutoff, t_backed + interval, interval, backoff));
+    assert!(clock.due(
+        &r_below_cutoff,
+        None,
+        t_backed + interval,
+        interval,
+        backoff
+    ));
+
+    let prefill = common::EngineLoad {
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(1_000.0),
+        estimated_prefill_token_rate: Some(2_000.0),
+        ..Default::default()
+    };
+    let s0 = t0.into_std();
+    clock.sent(&prefill, Some(s0), t_backed + interval);
+    assert!(!clock.changed_since_sent(&prefill, Some(s0)));
+    assert!(clock.changed_since_sent(&prefill, Some(s0 + Duration::from_millis(1))));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1254,6 +1289,173 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
     );
     assert_eq!(snap_sub.sent.get(&Some(0)), Some(&100));
     assert_eq!(snap_sub.sent.get(&Some(1)), Some(&51));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
+    struct AgedPrefillSource {
+        sampled_at: Mutex<Instant>,
+        measured_at: Mutex<tokio::time::Instant>,
+        age_ms: u32,
+    }
+    impl LoadSource for AgedPrefillSource {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: 1,
+                age_ms: self.age_ms,
+                estimated_running_prefill_tokens: Some(1_000.0),
+                estimated_prefill_token_rate: Some(2_000.0),
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            let at = *self
+                .sampled_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let measured_at = *self
+                .measured_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: Some(at),
+                measured_at: Some(measured_at),
+            })
+        }
+    }
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let t0 = tokio::time::Instant::now();
+    let s0 = t0.into_std();
+    let source = Arc::new(AgedPrefillSource {
+        sampled_at: Mutex::new(s0),
+        measured_at: Mutex::new(t0 - Duration::from_millis(7)),
+        age_ms: 25,
+    });
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![
+            RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:1".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "tcp://127.0.0.1:2".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+        ],
+        topic: "kv".to_string(),
+        history_batches: 16,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(1),
+        replay_idle: Duration::from_millis(50),
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_secs(1),
+        heartbeat_backoff: Duration::from_secs(5),
+    });
+    let (tx, rx) = broadcast::channel(16);
+    let mut subscriber = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        rx,
+        generation: 0,
+        sent: BTreeMap::new(),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source: Some(Arc::clone(&source) as Arc<dyn LoadSource>),
+        records_before_first_batch: false,
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_secs(1),
+        heartbeat_backoff: Duration::from_secs(5),
+        clocks: vec![RankClock::new(), RankClock::new()],
+        next_tick: t0 + Duration::from_millis(100),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+    };
+    let send = |rank: i32, seq: u64| {
+        let batch = common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(rank),
+            ..Default::default()
+        };
+        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+    };
+    let set_measured = |at: tokio::time::Instant| {
+        *source
+            .measured_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = at;
+    };
+
+    send(0, 1);
+    let r0_b1 = subscriber.next().await.unwrap().unwrap();
+    assert_eq!(record_of(&r0_b1).age_ms, 32);
+
+    tokio::time::advance(Duration::from_millis(12)).await;
+    set_measured(tokio::time::Instant::now() - Duration::from_millis(7));
+    send(0, 2);
+    let r0_b2 = subscriber.next().await.unwrap().unwrap();
+    assert!(r0_b2.load.is_none());
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    set_measured(tokio::time::Instant::now() - Duration::from_millis(7));
+    *source
+        .sampled_at
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = s0 + Duration::from_millis(1);
+    send(0, 3);
+    let r0_b3 = subscriber.next().await.unwrap().unwrap();
+    assert_eq!(record_of(&r0_b3).age_ms, 32);
+    assert_eq!(subscriber.clocks[0].trailing_refresh_at(), None);
+
+    send(1, 1);
+    let r1_b1 = subscriber.next().await.unwrap().unwrap();
+    assert_eq!(record_of(&r1_b1).age_ms, 32);
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    send(0, 4);
+    let r0_b4 = subscriber.next().await.unwrap().unwrap();
+    assert!(r0_b4.load.is_none());
+    send(1, 2);
+    let r1_b2 = subscriber.next().await.unwrap().unwrap();
+    assert!(r1_b2.load.is_none());
+
+    set_measured(t0 + Duration::from_millis(31));
+    let r0_trailing = subscriber.next().await.unwrap().unwrap();
+    assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(38));
+    assert!(load_only_marker(&r0_trailing));
+    assert_eq!(
+        (r0_trailing.dp_rank, r0_trailing.sequence_number),
+        (Some(0), 4)
+    );
+    assert_eq!(record_of(&r0_trailing).age_ms, 32);
+
+    tokio::time::advance(Duration::from_millis(15)).await;
+    let r1_trailing = subscriber.next().await.unwrap().unwrap();
+    assert!(load_only_marker(&r1_trailing));
+    assert_eq!(
+        (r1_trailing.dp_rank, r1_trailing.sequence_number),
+        (Some(1), 2)
+    );
+    assert_eq!(record_of(&r1_trailing).age_ms, 47);
+
+    set_measured(t0 + Duration::from_millis(1_093));
+    let heartbeat = subscriber.next().await.unwrap().unwrap();
+    assert_eq!(
+        tokio::time::Instant::now(),
+        t0 + Duration::from_millis(1_100)
+    );
+    assert!(load_only_marker(&heartbeat));
+    assert_eq!(record_of(&heartbeat).age_ms, 32);
 }
 
 #[tokio::test]
@@ -5432,4 +5634,290 @@ async fn owned_clear_before_unowned_clear_at_cursor_still_restarts() {
     let second = read(&mut fresh).await;
     assert_eq!(second.sequence_number, 1);
     assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
+}
+
+#[tokio::test]
+async fn queued_due_records_include_queue_wait_in_age_ms() {
+    struct AgedRanks;
+    impl LoadSource for AgedRanks {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(dp_rank?).ok()? + 1,
+                age_ms: 25,
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(AgedRanks));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        (25..75).contains(&first_age),
+        "first due record age should stay near 25ms (got {first_age})"
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    assert!(
+        record_of(&second).age_ms >= 125,
+        "queued due record must include wait under backpressure: {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
+    struct SlowRank0;
+    impl LoadSource for SlowRank0 {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            if rank == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowRank0));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        (10..50).contains(&first_age),
+        "rank 0 due age should stay near 10ms (got {first_age})"
+    );
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let age_ms = record_of(&second).age_ms;
+    assert!(
+        age_ms < 75,
+        "rank 1 due age_ms must not include rank 0's 100ms read delay (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instant() {
+    struct PrefillSource(Mutex<Instant>);
+    impl LoadSource for PrefillSource {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: 1,
+                estimated_running_prefill_tokens: Some(1_000.0),
+                estimated_prefill_token_rate: Some(2_000.0),
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            let at = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: Some(at),
+                measured_at: Some(tokio::time::Instant::now()),
+            })
+        }
+    }
+
+    let source = Arc::new(PrefillSource(Mutex::new(Instant::now())));
+    let lab = rank_lab(
+        1,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ],
+    )
+    .await;
+    lab.relay
+        .set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("single-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(
+        record_of(&first).estimated_running_prefill_tokens,
+        Some(1_000.0)
+    );
+
+    assert!(
+        timeout(Duration::from_millis(100), stream.next())
+            .await
+            .is_err(),
+        "same sample instant must stay deduplicated until heartbeat"
+    );
+
+    *source.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    let refreshed = timeout(Duration::from_millis(300), stream.next())
+        .await
+        .expect("new sample instant with identical positive work must emit on next tick")
+        .expect("stream open")
+        .expect("batch");
+    assert_eq!(
+        record_of(&refreshed).estimated_running_prefill_tokens,
+        Some(1_000.0)
+    );
+}
+
+#[tokio::test]
+async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
+    struct SlowRank1;
+    impl LoadSource for SlowRank1 {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            if rank == 1 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowRank1));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let age_ms = record_of(&first).age_ms;
+    assert!(
+        age_ms >= 110,
+        "rank 0 first due record must include delay after its measurement (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
+    struct SlowBuild;
+    impl LoadSource for SlowBuild {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            let rank = dp_rank?;
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(rank).ok()? + 1,
+                age_ms: if rank == 0 { 10 } else { 25 },
+                ..Default::default()
+            })
+        }
+
+        fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+            let measured_at = tokio::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(80));
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: None,
+                measured_at: Some(measured_at),
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(SlowBuild));
+    lab.relay.start();
+
+    let mut stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    let first_age = record_of(&first).age_ms;
+    assert!(
+        first_age >= 150,
+        "rank 0 due record must include its own and rank 1's 80ms construction delay (got {first_age})"
+    );
+
+    let second = read(&mut stream).await;
+    assert_eq!(second.dp_rank, Some(1));
+    let second_age = record_of(&second).age_ms;
+    assert!(
+        second_age >= 95,
+        "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
+    );
 }
