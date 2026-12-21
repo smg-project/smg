@@ -1181,15 +1181,15 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         if let Some(accounting) = &self.accounting {
             accounting.release(worker_url);
         }
+        self.load_scorer.on_request_complete(worker_url);
         self.selection.on_request_complete(worker_url);
     }
 
-    /// Yes only while the policy books dispatches: its optimistic accounting
-    /// stands (`selection_accounting_ttl_ms > 0`) or the picker of its
-    /// selection policy acts on a request's end. Else `on_request_complete`
-    /// does nothing, and a registry need not walk to it.
+    /// Always yes: the least_load scorer counts its picks until their requests end.
     fn hears_request_complete(&self) -> bool {
-        self.accounting.is_some() || self.selection.hears_request_complete()
+        self.load_scorer.hears_request_complete()
+            || self.accounting.is_some()
+            || self.selection.hears_request_complete()
     }
 
     fn name(&self) -> &'static str {
@@ -1241,6 +1241,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             .accounting
             .as_ref()
             .map_or(0, |accounting| accounting.reconcile(worker_url, in_flight));
+        self.load_scorer.reconcile_in_flight(worker_url, in_flight);
         self.selection.reconcile_in_flight(worker_url, in_flight);
         if released > 0 {
             Metrics::record_policy_inflight_reconciled(self.name(), released);

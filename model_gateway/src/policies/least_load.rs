@@ -45,6 +45,11 @@ struct SincePollDispatch {
     /// entry is one dispatch.
     folded: [u64; 2],
     sealed: bool,
+    /// Picks whose request has not ended. The router counts a request only when it takes the load
+    /// guard, after the pick; until then this is the only record of it.
+    picked: u64,
+    /// Picks above the router's live count that the last load poll kept.
+    kept_by_poll: u64,
 }
 
 impl SincePollDispatch {
@@ -61,6 +66,7 @@ impl SincePollDispatch {
         let tokens = tokens.min(u64::MAX - self.tokens);
         self.tokens += tokens;
         self.requests += 1;
+        self.picked += 1;
         if self.dispatches.len() >= SINCE_POLL_DISPATCHES_KEPT {
             // A sealed fold stays first and takes no more: the entry behind
             // it is the oldest one that folds.
@@ -80,6 +86,16 @@ impl SincePollDispatch {
             }
         }
         self.dispatches.push_back((at, tokens));
+    }
+
+    /// Nothing tells a pick waiting for its guard from one the router dropped, so the first poll to
+    /// find it keeps it and the next drops it.
+    fn reconcile(&mut self, in_flight: u64) {
+        self.kept_by_poll = self
+            .picked
+            .saturating_sub(in_flight)
+            .saturating_sub(self.kept_by_poll);
+        self.picked = in_flight + self.kept_by_poll;
     }
 
     fn release_through(&mut self, sampled_at: Instant) {
@@ -138,7 +154,7 @@ impl SincePollDispatch {
 #[derive(Debug)]
 pub struct LeastLoadPolicy {
     /// `None` until the registry wires it; the fleet is dark until then (join-shortest-queue on the
-    /// live in-flight counts).
+    /// in-flight counts).
     loads: RwLock<Option<LoadReceiver>>,
     /// The key is the gateway's own string (a registered worker's URL), never request input, so the
     /// map hashes with FxHash.
@@ -164,28 +180,30 @@ struct Candidate {
     since_poll_requests: u64,
     sampled_at: Option<Instant>,
     release: bool,
+    picked: u64,
 }
 
 fn credit_read(
     tally: &FxHashMap<String, SincePollDispatch>,
     url: &str,
     sampled_at: Option<Instant>,
-) -> (u64, u64, bool) {
-    tally
-        .get(url)
-        .map_or((0, 0, false), |dispatch| dispatch.credit_after(sampled_at))
+) -> (u64, u64, bool, u64) {
+    tally.get(url).map_or((0, 0, false, 0), |dispatch| {
+        let (tokens, requests, release) = dispatch.credit_after(sampled_at);
+        (tokens, requests, release, dispatch.picked)
+    })
 }
 
 fn credit_released(
     tally: &mut FxHashMap<String, SincePollDispatch>,
     url: &str,
     sampled_at: Option<Instant>,
-) -> (u64, u64, bool) {
-    tally.get_mut(url).map_or((0, 0, false), |dispatch| {
+) -> (u64, u64, bool, u64) {
+    tally.get_mut(url).map_or((0, 0, false, 0), |dispatch| {
         if let Some(sampled_at) = sampled_at {
             dispatch.release_through(sampled_at);
         }
-        (dispatch.tokens, dispatch.requests, false)
+        (dispatch.tokens, dispatch.requests, false, dispatch.picked)
     })
 }
 
@@ -300,6 +318,15 @@ impl LeastLoadPolicy {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn picked_for_test(&self, url: &str) -> u64 {
+        self.tally
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(url)
+            .map_or(0, |dispatch| dispatch.picked)
+    }
+
     fn snapshot(&self) -> Option<Arc<LoadSnapshot>> {
         let feed = self
             .loads
@@ -313,13 +340,14 @@ impl LeastLoadPolicy {
         idx: usize,
         worker: &Arc<dyn Worker>,
         snapshot: Option<&LoadSnapshot>,
-        read_credit: &mut impl FnMut(&str, Option<Instant>) -> (u64, u64, bool),
+        read_credit: &mut impl FnMut(&str, Option<Instant>) -> (u64, u64, bool, u64),
         expected_wait: bool,
     ) -> Candidate {
         let url = worker.url();
         let report = snapshot.and_then(|snapshot| snapshot.report_for_worker(worker));
         let sampled_at = report.map(|(_, sampled_at, _)| sampled_at);
-        let (since_poll_tokens, since_poll_requests, release) = read_credit(url, sampled_at);
+        let (since_poll_tokens, since_poll_requests, release, picked) =
+            read_credit(url, sampled_at);
         Candidate {
             idx,
             // A report without a reading keeps its sample instant: the dispatches made at or before
@@ -331,6 +359,7 @@ impl LeastLoadPolicy {
             since_poll_requests,
             sampled_at,
             release,
+            picked,
         }
     }
 
@@ -401,7 +430,7 @@ impl LeastLoadPolicy {
             .tally
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (tokens, requests, _) =
+        let (tokens, requests, _, _) =
             credit_read(&tally, url, report.map(|(_, sampled_at)| sampled_at));
         (report.is_some(), tokens, requests)
     }
@@ -444,10 +473,17 @@ impl LeastLoadPolicy {
             // report is missing; nor must it be starved.
             None if fleet_has_loads => {
                 let rate = self.drain_rate_for(worker, None, nominal_throughput);
-                peer_baseline + worker.load() as f64 * self.mean_prefill_tokens as f64 / rate
+                peer_baseline
+                    + Self::in_flight(worker, candidate) as f64 * self.mean_prefill_tokens as f64
+                        / rate
             }
-            None => worker.load() as f64,
+            None => Self::in_flight(worker, candidate) as f64,
         }
+    }
+
+    /// A pick whose load guard is taken is in both counts, so the larger is the count.
+    fn in_flight(worker: &Arc<dyn Worker>, candidate: &Candidate) -> u64 {
+        (worker.load() as u64).max(candidate.picked)
     }
 
     /// Decode and regular `gen_throughput` scales with `num_running_reqs`, so dividing work by it
@@ -562,10 +598,19 @@ impl LeastLoadPolicy {
                     + unaccounted as f64 * mean_context
                     + inputs.request_tokens * requests as f64
             }
-            None if inputs.fleet_has_resident => {
-                inputs.peer_baseline + worker.load() as f64 * (mean_prefill + inputs.request_tokens)
+            None => {
+                // The picks stand in for a missing report, not for one without resident tokens.
+                let in_flight = if candidate.report.is_none() {
+                    Self::in_flight(worker, candidate)
+                } else {
+                    worker.load() as u64
+                } as f64;
+                if inputs.fleet_has_resident {
+                    inputs.peer_baseline + in_flight * (mean_prefill + inputs.request_tokens)
+                } else {
+                    in_flight
+                }
             }
-            None => worker.load() as f64,
         }
     }
 
@@ -684,6 +729,7 @@ impl LeastLoadPolicy {
                 Objective::ExpectedWait,
                 credit,
                 &mut scratch.borrow_mut(),
+                false,
             )
         })
     }
@@ -705,6 +751,7 @@ impl LeastLoadPolicy {
                 Objective::ResidentWork { request_tokens },
                 None,
                 &mut scratch.borrow_mut(),
+                false,
             )
         })
     }
@@ -719,11 +766,12 @@ impl LeastLoadPolicy {
         objective: Objective,
         credit: Option<&dyn Fn(usize) -> u64>,
         resolved: &mut Vec<Candidate>,
+        hold_guard: bool,
     ) -> Option<usize> {
         let snapshot = self.snapshot();
         let snapshot = snapshot.as_deref();
 
-        let mut held = (candidates.len() <= HELD_GUARD_CANDIDATES).then(|| {
+        let mut held = (hold_guard || candidates.len() <= HELD_GUARD_CANDIDATES).then(|| {
             self.tally
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -845,9 +893,12 @@ impl LeastLoadPolicy {
                 }
             }
         }
+        let best_picked = best.picked;
         let best = best.idx;
 
         let req_tokens = credit.map_or_else(|| self.request_tokens(info), |credit| credit(best));
+        let dark_split =
+            held.is_none() && resolved.iter().all(|candidate| candidate.report.is_none());
         let mut tally = match held.take() {
             Some(guard) => guard,
             None => self
@@ -855,6 +906,20 @@ impl LeastLoadPolicy {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         };
+        // Decisions that read the same picks at once would all take the same worker, so one whose
+        // worker was taken since decides again under one guard. A count that rose elsewhere leaves
+        // this worker the least picked.
+        if dark_split
+            && tally
+                .get(workers[best].url())
+                .map_or(0, |dispatch| dispatch.picked)
+                > best_picked
+        {
+            drop(tally);
+            return self.decide(
+                workers, candidates, info, policy, objective, credit, resolved, true,
+            );
+        }
         // Read under the guard: the deque's order is the clock's order only when
         // no decision records an earlier instant after a later one landed.
         let dispatched_at = Instant::now();
@@ -899,10 +964,6 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
         self.select_min_expected_wait(workers, &healthy, info, self.name())
     }
 
-    fn hears_request_complete(&self) -> bool {
-        false
-    }
-
     fn name(&self) -> &'static str {
         "least_load"
     }
@@ -923,6 +984,36 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(url);
+    }
+
+    /// The hook names the worker, not the request: the end of a request this policy did not pick
+    /// releases another's pick, until the next load poll sets the count right.
+    fn on_request_complete(&self, worker_url: &str) {
+        if let Some(dispatch) = self
+            .tally
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(worker_url)
+        {
+            dispatch.picked = dispatch.picked.saturating_sub(1);
+        }
+    }
+
+    /// A worker with nothing in flight gets no entry: a poll can outlast the worker's removal, and
+    /// no later poll would clear the entry.
+    fn reconcile_in_flight(&self, worker_url: &str, in_flight: usize) {
+        let mut tally = self
+            .tally
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dispatch = if in_flight > 0 {
+            Some(tally.entry(worker_url.to_string()).or_default())
+        } else {
+            tally.get_mut(worker_url)
+        };
+        if let Some(dispatch) = dispatch {
+            dispatch.reconcile(in_flight as u64);
+        }
     }
 
     fn reset(&self) {
@@ -956,7 +1047,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        policies::test_support::{fed_pair, make_worker},
+        policies::test_support::{fed_pair, make_worker, make_workers},
         routers::{
             common::snapshot::test_support::worker_of, grpc::backend_client::BasicWorkerBuilder,
         },
@@ -1758,7 +1849,9 @@ mod tests {
         let info = SelectWorkerInfo::default();
         let mut hits = vec![0usize; workers.len()];
         for _ in 0..1000 {
-            hits[policy.select_worker(&workers, &info).unwrap()] += 1;
+            let picked = policy.select_worker(&workers, &info).unwrap();
+            hits[picked] += 1;
+            policy.on_request_complete(workers[picked].url());
         }
         let mean = 1000.0 / workers.len() as f64;
         assert!(
@@ -1770,6 +1863,205 @@ mod tests {
             max as f64 <= 3.0 * mean,
             "max {max} over a mean of {mean:.1}: {hits:?}"
         );
+    }
+
+    #[test]
+    fn a_dark_burst_splits_evenly_before_the_router_takes_its_guards() {
+        for seed in 0..30 {
+            let policy = LeastLoadPolicy::new().with_tie_break_seed(seed);
+            let workers = make_workers(&[
+                "http://a:8000",
+                "http://b:8000",
+                "http://c:8000",
+                "http://d:8000",
+            ]);
+            let mut hits = [0usize; 4];
+            for _ in 0..8 {
+                hits[policy
+                    .select_worker(&workers, &SelectWorkerInfo::default())
+                    .unwrap()] += 1;
+            }
+            assert_eq!(hits, [2, 2, 2, 2], "burst {seed}");
+        }
+    }
+
+    #[test]
+    fn a_dark_burst_splits_evenly_under_both_guard_shapes() {
+        for fleet in [HELD_GUARD_CANDIDATES, HELD_GUARD_CANDIDATES + 1] {
+            for seed in 0..30 {
+                let policy = LeastLoadPolicy::new().with_tie_break_seed(seed);
+                let workers: Vec<Arc<dyn Worker>> = (0..fleet)
+                    .map(|i| make_worker(&format!("http://w{i}:8000")))
+                    .collect();
+                let mut hits = vec![0usize; fleet];
+                for _ in 0..fleet * 2 {
+                    hits[policy
+                        .select_worker(&workers, &SelectWorkerInfo::default())
+                        .unwrap()] += 1;
+                }
+                assert_eq!(hits, vec![2; fleet], "{fleet} workers, burst {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_under_the_read_guard_answers_the_picks() {
+        let policy = LeastLoadPolicy::new();
+        let workers = make_workers(&["http://a:8000"]);
+        policy.reconcile_in_flight(workers[0].url(), 2);
+        assert_eq!(policy.resolve_for_test(&workers, &[0])[0].picked, 2);
+    }
+
+    #[test]
+    fn a_dark_decision_whose_worker_is_taken_meanwhile_decides_again_under_one_guard() {
+        let policy = LeastLoadPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..=HELD_GUARD_CANDIDATES)
+            .map(|i| make_worker(&format!("http://w{i}:8000")))
+            .collect();
+        let candidates: Vec<usize> = (0..workers.len()).collect();
+        let first = std::cell::Cell::new(None);
+        let credit = |best: usize| {
+            if first.get().is_none() {
+                first.set(Some(best));
+                assert!(policy.tally.try_write().is_ok(), "no guard while scoring");
+                policy.reconcile_in_flight(workers[best].url(), 1);
+            } else {
+                assert!(policy.tally.try_read().is_err(), "one guard, second pass");
+            }
+            1
+        };
+        let picked = policy.select_min_expected_wait_credited(
+            &workers,
+            &candidates,
+            &SelectWorkerInfo::default(),
+            "test",
+            Some(&credit),
+        );
+        assert_ne!(picked, first.get());
+    }
+
+    /// The router's overload re-check drops a pick before its guard, so no end is ever reported.
+    #[test]
+    fn the_load_poll_releases_a_pick_the_router_never_dispatched() {
+        let policy = LeastLoadPolicy::new().with_tie_break_seed(7);
+        let workers = make_workers(&["http://a:8000", "http://b:8000"]);
+        workers[1].increment_load();
+        let info = SelectWorkerInfo::default();
+        for _ in 0..50 {
+            assert_eq!(policy.select_worker(&workers, &info), Some(0));
+            for _ in 0..2 {
+                policy.reconcile_in_flight(workers[0].url(), workers[0].load());
+            }
+        }
+    }
+
+    #[test]
+    fn a_poll_inside_a_dark_burst_keeps_the_picks_waiting_for_their_guards() {
+        for picks_before_the_poll in 1..8 {
+            for seed in 0..30 {
+                let policy = LeastLoadPolicy::new().with_tie_break_seed(seed);
+                let workers = make_workers(&[
+                    "http://a:8000",
+                    "http://b:8000",
+                    "http://c:8000",
+                    "http://d:8000",
+                ]);
+                let mut hits = [0usize; 4];
+                for pick in 0..8 {
+                    if pick == picks_before_the_poll {
+                        for worker in &workers {
+                            policy.reconcile_in_flight(worker.url(), worker.load());
+                        }
+                    }
+                    hits[policy
+                        .select_worker(&workers, &SelectWorkerInfo::default())
+                        .unwrap()] += 1;
+                }
+                assert_eq!(
+                    hits,
+                    [2, 2, 2, 2],
+                    "poll after {picks_before_the_poll} picks, burst {seed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pick_that_never_gets_a_guard_leaves_at_the_second_poll() {
+        let policy = LeastLoadPolicy::new();
+        let workers = make_workers(&["http://a:8000", "http://b:8000"]);
+        let best = policy
+            .select_worker(&workers, &SelectWorkerInfo::default())
+            .unwrap();
+        for picked in [1, 0, 0] {
+            policy.reconcile_in_flight(workers[best].url(), 0);
+            assert_eq!(policy.resolve_for_test(&workers, &[best])[0].picked, picked);
+        }
+    }
+
+    #[test]
+    fn a_kept_pick_that_gets_its_guard_counts_once() {
+        let policy = LeastLoadPolicy::new();
+        let workers = make_workers(&["http://a:8000", "http://b:8000"]);
+        let best = policy
+            .select_worker(&workers, &SelectWorkerInfo::default())
+            .unwrap();
+        policy.reconcile_in_flight(workers[best].url(), 0);
+        assert_eq!(policy.resolve_for_test(&workers, &[best])[0].picked, 1);
+        workers[best].increment_load();
+        for _ in 0..2 {
+            policy.reconcile_in_flight(workers[best].url(), workers[best].load());
+            assert_eq!(policy.resolve_for_test(&workers, &[best])[0].picked, 1);
+        }
+    }
+
+    /// A sticky key or the single-worker shortcut places a request without this policy.
+    #[test]
+    fn the_load_poll_counts_the_requests_the_policy_never_picked() {
+        for seed in 0..30 {
+            let policy = LeastLoadPolicy::new().with_tie_break_seed(seed);
+            let workers = make_workers(&["http://a:8000", "http://b:8000"]);
+            let info = SelectWorkerInfo::default();
+            policy.select_worker(&workers, &info);
+            policy.select_worker(&workers, &info);
+            for worker in &workers {
+                policy.on_request_complete(worker.url());
+                worker.increment_load();
+                policy.reconcile_in_flight(worker.url(), worker.load());
+            }
+            let first = policy.select_worker(&workers, &info);
+            let second = policy.select_worker(&workers, &info);
+            assert_ne!(first, second, "burst {seed}");
+        }
+    }
+
+    #[test]
+    fn the_load_poll_counts_the_requests_on_a_worker_not_picked_yet() {
+        for seed in 0..30 {
+            let policy = LeastLoadPolicy::new().with_tie_break_seed(seed);
+            let workers = make_workers(&["http://a:8000", "http://b:8000"]);
+            for _ in 0..3 {
+                workers[0].increment_load();
+            }
+            for worker in &workers {
+                policy.reconcile_in_flight(worker.url(), worker.load());
+            }
+            let info = SelectWorkerInfo::default();
+            let mut hits = [0usize; 2];
+            for _ in 0..7 {
+                hits[policy.select_worker(&workers, &info).unwrap()] += 1;
+            }
+            assert_eq!(hits, [2, 5], "burst {seed}");
+        }
+    }
+
+    #[test]
+    fn a_load_poll_that_outlasts_a_removal_leaves_no_entry() {
+        let policy = LeastLoadPolicy::new();
+        policy.reconcile_in_flight("http://a:8000", 1);
+        policy.remove_worker("http://a:8000");
+        policy.reconcile_in_flight("http://a:8000", 0);
+        assert!(policy.tally.read().unwrap().is_empty());
     }
 
     #[test]
@@ -1786,6 +2078,7 @@ mod tests {
         let info = SelectWorkerInfo::default();
         for _ in 0..1000 {
             assert_eq!(policy.select_worker(&workers, &info), Some(77));
+            policy.on_request_complete(workers[77].url());
         }
     }
 
@@ -2823,7 +3116,9 @@ mod tests {
                 workers[chosen].increment_load();
                 picks.push(chosen);
                 if pick % 4 == 3 {
-                    workers[picks[picks.len() - 4]].decrement_load();
+                    let ended = picks[picks.len() - 4];
+                    workers[ended].decrement_load();
+                    policy.on_request_complete(workers[ended].url());
                 }
             }
         }
