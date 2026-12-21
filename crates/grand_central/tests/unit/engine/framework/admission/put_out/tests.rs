@@ -170,6 +170,55 @@ fn a_band_is_listed_under_an_entry_with_the_right_alone() {
 }
 
 #[test]
+fn a_queue_with_a_ceiling_of_its_own_keeps_its_class() {
+    let reach = QueuePreemptible::BeforeFirstByte;
+    let entries = BandEntries::of([
+        BandTerms {
+            limit_percent: 100,
+            ..entry(100, i32::MAX)
+        },
+        BandTerms {
+            limit_percent: 75,
+            ..entry(0, 99)
+        },
+        BandTerms {
+            limit_percent: 50,
+            ..entry(-100, -1)
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, reach),
+        (false, reach),
+    ]);
+    let (ranges, stated) = entries.ranges();
+    assert_eq!(stated, 3);
+    assert_eq!(
+        ranges[..3],
+        [
+            (-100, -1, reach),
+            (0, 99, reach),
+            (100, i32::MAX, QueuePreemptible::Never),
+        ]
+    );
+    let list = List::of(&entries, "model").expect("an entry states the right");
+    let large = Part {
+        tokens: 40,
+        uncached: 0,
+    };
+    let only = list
+        .list(large, 1, -50, Carried::default())
+        .expect("listed");
+    for _ in 0..32 {
+        list.list(PART, 1, 50, Carried::default()).expect("listed");
+    }
+    let out = list
+        .put_out(100, 100, |listed| listed.part.tokens >= 22)
+        .expect("put out");
+    assert!(Arc::ptr_eq(&out, &only), "the band {}", out.band);
+}
+
+#[test]
 fn an_arrival_puts_out_a_band_under_its_own_entry_alone() {
     let list = list();
     let own = list.list(PART, 1, 50, Carried::default()).expect("listed");
