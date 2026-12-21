@@ -1498,7 +1498,15 @@ fn role_of(message: &Value) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
 
     use serde_json::json;
 
@@ -1935,113 +1943,243 @@ mod tests {
         );
     }
 
-    use std::{
-        sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-        thread,
-        time::{Duration, Instant},
-    };
-
     const GATE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn wait_for_arrivals(
-        arrived: &AtomicUsize,
-        failed: &AtomicBool,
-        n: usize,
-        timeout: Duration,
-        label: &str,
-    ) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        while arrived.load(Ordering::SeqCst) < n {
-            if failed.load(Ordering::Acquire) {
-                return Err(anyhow!("{label}: peer already failed"));
-            }
-            if Instant::now() >= deadline {
-                failed.store(true, Ordering::Release);
-                return Err(anyhow!(
-                    "{label}: timed out waiting for {n} threads to arrive"
-                ));
-            }
-            thread::yield_now();
-        }
-        for _ in 0..16 {
-            thread::yield_now();
-        }
-        Ok(())
+    struct RaceGate {
+        ready: AtomicUsize,
+        start: AtomicU8,
+        arrived: AtomicUsize,
+        failed: AtomicBool,
+        deadline: Instant,
+        n_threads: usize,
+        label: String,
     }
 
-    fn wait_start_gate(
-        ready: &AtomicUsize,
-        start: &AtomicU8,
-        failed: &AtomicBool,
-        timeout: Duration,
-        label: &str,
-    ) -> Result<()> {
-        ready.fetch_add(1, Ordering::SeqCst);
-        let deadline = Instant::now() + timeout;
-        loop {
-            match start.load(Ordering::Acquire) {
-                1 => return Ok(()),
-                2 => return Err(anyhow!("{label}: start gate cancelled")),
-                _ => {
-                    if Instant::now() >= deadline {
-                        let _ = start.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
-                        failed.store(true, Ordering::Release);
-                        return Err(anyhow!("{label}: start gate timed out before release"));
+    struct ScopeCancel<'a>(&'a RaceGate);
+    impl Drop for ScopeCancel<'_> {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    struct WorkerGuard<'a>(&'a RaceGate);
+    impl Drop for WorkerGuard<'_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                self.0.cancel();
+            }
+        }
+    }
+
+    impl Drop for RaceGate {
+        fn drop(&mut self) {
+            self.cancel();
+        }
+    }
+
+    impl RaceGate {
+        fn new(n_threads: usize, timeout: Duration, label: impl Into<String>) -> Self {
+            Self {
+                ready: AtomicUsize::new(0),
+                start: AtomicU8::new(0),
+                arrived: AtomicUsize::new(0),
+                failed: AtomicBool::new(false),
+                deadline: Instant::now() + timeout,
+                n_threads,
+                label: label.into(),
+            }
+        }
+
+        fn cancel(&self) {
+            self.failed.store(true, Ordering::Release);
+            match self
+                .start
+                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) | Err(_) => {}
+            }
+        }
+
+        fn wait_start(&self) -> Result<()> {
+            self.ready.fetch_add(1, Ordering::SeqCst);
+            let mut spins = 0u32;
+            loop {
+                if self.failed.load(Ordering::Acquire) {
+                    return Err(anyhow!("{}: peer already failed", self.label));
+                }
+                match self.start.load(Ordering::Acquire) {
+                    1 => return Ok(()),
+                    2 => return Err(anyhow!("{}: start gate cancelled", self.label)),
+                    _ => {
+                        if Instant::now() >= self.deadline {
+                            match self.start.compare_exchange(
+                                0,
+                                2,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Err(1) => return Ok(()),
+                                Ok(_) | Err(_) => {
+                                    self.failed.store(true, Ordering::Release);
+                                    return Err(anyhow!(
+                                        "{}: start gate timed out before release",
+                                        self.label
+                                    ));
+                                }
+                            }
+                        }
+                        spins += 1;
+                        if spins <= 64 {
+                            thread::yield_now();
+                        } else {
+                            thread::sleep(Duration::from_micros(100));
+                        }
                     }
-                    thread::yield_now();
                 }
             }
         }
-    }
 
-    fn release_start_gate(start: &AtomicU8, label: &str) -> Result<()> {
-        start
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| ())
-            .map_err(|prev| anyhow!("{label}: start gate cancelled before release (state={prev})"))
+        fn arrive(&self) {
+            self.arrived.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wait_counter(&self, counter: &AtomicUsize, phase: &str, spin_after: bool) -> Result<()> {
+            let mut spins = 0u32;
+            while counter.load(Ordering::SeqCst) < self.n_threads {
+                if self.failed.load(Ordering::Acquire) {
+                    return Err(anyhow!("{}: peer already failed", self.label));
+                }
+                if Instant::now() >= self.deadline {
+                    self.cancel();
+                    return Err(anyhow!(
+                        "{}: timed out waiting for {} threads ({phase})",
+                        self.label,
+                        self.n_threads
+                    ));
+                }
+                spins += 1;
+                if spin_after || spins <= 64 {
+                    thread::yield_now();
+                } else {
+                    thread::sleep(Duration::from_micros(100));
+                }
+            }
+            if self.failed.load(Ordering::Acquire) {
+                return Err(anyhow!("{}: peer already failed", self.label));
+            }
+            if spin_after {
+                for _ in 0..16 {
+                    thread::yield_now();
+                }
+            }
+            Ok(())
+        }
+
+        fn wait_arrived(&self) -> Result<()> {
+            self.wait_counter(&self.arrived, "arrived", true)
+        }
+
+        fn release(&self) -> Result<()> {
+            if self.failed.load(Ordering::Acquire) {
+                self.cancel();
+                return Err(anyhow!("{}: peer already failed", self.label));
+            }
+            self.start
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .map(|_| ())
+                .map_err(|prev| {
+                    self.failed.store(true, Ordering::Release);
+                    anyhow!(
+                        "{}: start gate cancelled before release (state={prev})",
+                        self.label
+                    )
+                })
+        }
+
+        fn run<T: Send>(&self, work: impl Fn(usize, &Self) -> T + Sync) -> Vec<T> {
+            thread::scope(|scope| {
+                let _cancel = ScopeCancel(self);
+                let mut handles = Vec::with_capacity(self.n_threads);
+                for idx in 0..self.n_threads {
+                    let work = &work;
+                    match thread::Builder::new().spawn_scoped(scope, move || {
+                        let _guard = WorkerGuard(self);
+                        work(idx, self)
+                    }) {
+                        Ok(h) => handles.push(h),
+                        Err(e) => {
+                            self.cancel();
+                            panic!("{}: failed to spawn worker {idx}: {e}", self.label);
+                        }
+                    }
+                }
+                self.wait_counter(&self.ready, "ready", false)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                self.release().unwrap_or_else(|e| panic!("{e}"));
+                handles
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, h)| {
+                        h.join()
+                            .unwrap_or_else(|_| panic!("{}: worker {idx} panicked", self.label))
+                    })
+                    .collect()
+            })
+        }
     }
 
     #[test]
-    fn pending_stub_cache_race_gates_cancel_immediately() {
-        let ready = AtomicUsize::new(0);
-        let start = AtomicU8::new(0);
-        let failed = AtomicBool::new(false);
-        let err = wait_start_gate(
-            &ready,
-            &start,
-            &failed,
-            Duration::from_millis(1),
-            "timeout pin",
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("timed out"));
-        assert_eq!(start.load(Ordering::Acquire), 2);
-        assert!(failed.load(Ordering::Acquire));
+    fn race_gate_cancels_and_preserves_winner() {
+        let g1 = RaceGate::new(2, Duration::ZERO, "g1");
+        let err = g1.wait_start().unwrap_err();
+        assert_eq!(err.to_string(), "g1: start gate timed out before release");
+        assert_eq!(g1.start.load(Ordering::Acquire), 2);
+        assert!(g1.failed.load(Ordering::Acquire));
 
-        let t0 = Instant::now();
-        let peer_err =
-            wait_start_gate(&ready, &start, &failed, GATE_TIMEOUT, "cancelled pin").unwrap_err();
-        assert!(peer_err.to_string().contains("cancelled"));
-        assert!(t0.elapsed() < Duration::from_secs(1));
+        let g2 = RaceGate::new(2, GATE_TIMEOUT, "g2");
+        g2.start.store(2, Ordering::Release);
+        assert_eq!(
+            g2.wait_start().unwrap_err().to_string(),
+            "g2: start gate cancelled"
+        );
+        assert_eq!(
+            g2.release().unwrap_err().to_string(),
+            "g2: start gate cancelled before release (state=2)"
+        );
+        assert_eq!(g2.start.load(Ordering::Acquire), 2);
 
-        let rel_err = release_start_gate(&start, "cancelled pin").unwrap_err();
-        assert!(rel_err.to_string().contains("cancelled"));
-        assert_eq!(start.load(Ordering::Acquire), 2);
+        let g3 = RaceGate::new(2, GATE_TIMEOUT, "g3");
+        g3.failed.store(true, Ordering::Release);
+        assert_eq!(g3.start.load(Ordering::Acquire), 0);
+        assert_eq!(
+            g3.wait_start().unwrap_err().to_string(),
+            "g3: peer already failed"
+        );
+        assert_eq!(
+            g3.wait_arrived().unwrap_err().to_string(),
+            "g3: peer already failed"
+        );
+        g3.arrived.store(2, Ordering::SeqCst);
+        assert_eq!(
+            g3.wait_arrived().unwrap_err().to_string(),
+            "g3: peer already failed"
+        );
+        assert_eq!(
+            g3.release().unwrap_err().to_string(),
+            "g3: peer already failed"
+        );
+        assert_eq!(g3.start.load(Ordering::Acquire), 2);
 
-        let arrived = AtomicUsize::new(0);
-        let t1 = Instant::now();
-        let arr_err =
-            wait_for_arrivals(&arrived, &failed, 64, GATE_TIMEOUT, "arrivals pin").unwrap_err();
-        assert!(arr_err.to_string().contains("peer already failed"));
-        assert!(t1.elapsed() < Duration::from_secs(1));
+        // Release winning `0 -> 1` before an expired deadline must succeed without setting `failed`.
+        let g4 = RaceGate::new(1, Duration::ZERO, "g4");
+        g4.release().unwrap();
+        assert!(g4.wait_start().is_ok());
+        assert!(!g4.failed.load(Ordering::Acquire));
     }
 
     #[test]
     fn pending_stub_cache_guards_content_flags_shape_errors_and_concurrency() {
-        use std::{
-            panic::{catch_unwind, AssertUnwindSafe},
-            sync::{mpsc, Arc},
-        };
+        use std::panic::{catch_unwind, AssertUnwindSafe};
 
         let cache = PendingStubCache::default();
         assert_eq!(
@@ -2234,75 +2372,26 @@ mod tests {
         );
         assert_eq!(pending_stub_encode_calls() - ee, 3);
 
-        let retry_cache = Arc::new(PendingStubCache::default());
-        let retry_ready = Arc::new(AtomicUsize::new(0));
-        let retry_start = Arc::new(AtomicU8::new(0));
-        let retry_failed = Arc::new(AtomicBool::new(false));
-        let retry_arrived = Arc::new(AtomicUsize::new(0));
-        let retry_attempts = Arc::new(AtomicUsize::new(0));
-        let failures = Arc::new(AtomicUsize::new(0));
-        let successes = Arc::new(AtomicUsize::new(0));
-        let retry_results: Vec<_> = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(2);
-            for idx in 0..2 {
-                let retry_cache = Arc::clone(&retry_cache);
-                let retry_ready = Arc::clone(&retry_ready);
-                let retry_start_w = Arc::clone(&retry_start);
-                let retry_failed_w = Arc::clone(&retry_failed);
-                let retry_arrived = Arc::clone(&retry_arrived);
-                let retry_attempts = Arc::clone(&retry_attempts);
-                let failures = Arc::clone(&failures);
-                let successes = Arc::clone(&successes);
-                let response = &response;
-                match thread::Builder::new().spawn_scoped(scope, move || {
-                    wait_start_gate(
-                        &retry_ready,
-                        &retry_start_w,
-                        &retry_failed_w,
-                        GATE_TIMEOUT,
-                        "contended retry",
-                    )?;
-                    retry_arrived.fetch_add(1, Ordering::SeqCst);
-                    retry_cache.get_or_encode(response, |segs| {
-                        assert_eq!(segs, response.as_slice());
-                        if retry_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                            wait_for_arrivals(
-                                &retry_arrived,
-                                &retry_failed_w,
-                                2,
-                                GATE_TIMEOUT,
-                                "contended retry",
-                            )?;
-                            failures.fetch_add(1, Ordering::SeqCst);
-                            Err(anyhow!("transient failure"))
-                        } else {
-                            successes.fetch_add(1, Ordering::SeqCst);
-                            Ok(vec![300, 20, 302])
-                        }
-                    })
-                }) {
-                    Ok(h) => handles.push(h),
-                    Err(e) => {
-                        let _ =
-                            retry_start.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
-                        retry_failed.store(true, Ordering::Release);
-                        panic!("contended retry failed to spawn worker {idx}: {e}");
-                    }
+        let retry_cache = PendingStubCache::default();
+        let retry_attempts = AtomicUsize::new(0);
+        let failures = AtomicUsize::new(0);
+        let successes = AtomicUsize::new(0);
+        let retry_gate = RaceGate::new(2, GATE_TIMEOUT, "contended retry");
+        let retry_results = retry_gate.run(|_, gate| {
+            gate.wait_start()?;
+            gate.arrive();
+            retry_cache.get_or_encode(&response, |segs| {
+                assert_eq!(segs, response.as_slice());
+                if retry_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    gate.wait_arrived()?;
+                    failures.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow!("transient failure"))
+                } else {
+                    successes.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![300, 20, 302])
                 }
-            }
-            wait_for_arrivals(
-                &retry_ready,
-                &retry_failed,
-                2,
-                GATE_TIMEOUT,
-                "contended retry ready",
-            )
-            .unwrap();
-            release_start_gate(&retry_start, "contended retry").unwrap();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
         });
-        assert_eq!(failures.load(Ordering::SeqCst), 1);
-        assert_eq!(successes.load(Ordering::SeqCst), 1);
         let mut saw_err = false;
         let mut saw_ok = false;
         for res in retry_results {
@@ -2322,6 +2411,8 @@ mod tests {
             }
         }
         assert!(saw_err && saw_ok);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+        assert_eq!(successes.load(Ordering::SeqCst), 1);
         let er = pending_stub_encode_calls();
         assert_eq!(
             &*retry_cache
@@ -2334,10 +2425,10 @@ mod tests {
         let panic_cache = PendingStubCache::default();
         let panic_calls = AtomicUsize::new(0);
         let panic_res = catch_unwind(AssertUnwindSafe(|| {
-            let _ = panic_cache.get_or_encode(&think, |_| {
+            panic_cache.get_or_encode(&think, |_| {
                 panic_calls.fetch_add(1, Ordering::SeqCst);
                 panic!("simulated encode panic");
-            });
+            })
         }));
         assert!(panic_res.is_err());
         assert_eq!(panic_calls.load(Ordering::SeqCst), 1);
@@ -2361,122 +2452,108 @@ mod tests {
         assert_eq!(panic_calls.load(Ordering::SeqCst), 2);
 
         // Warm `"response"` must return while cold `"think"` holds `fill_lock`, proving warm hits skip it.
-        let warm_lock_cache = Arc::new(PendingStubCache::default());
+        let warm_lock_cache = PendingStubCache::default();
         assert_eq!(
             &*warm_lock_cache
                 .get_or_encode(&response, |_| Ok(vec![300, 20, 302]))
                 .unwrap(),
             &[300, 20, 302]
         );
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    if tx.send(()).is_err() {}
+                }
+            }
+        }
         let (in_fill_tx, in_fill_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
+        let (reader_ready_tx, reader_ready_rx) = mpsc::channel();
         let (warm_tx, warm_rx) = mpsc::channel();
-        let filler_cache = Arc::clone(&warm_lock_cache);
-        let filler_think = think.clone();
-        let filler = thread::spawn(move || {
-            filler_cache
-                .get_or_encode(&filler_think, |segs| {
-                    assert_eq!(segs, filler_think.as_slice());
-                    in_fill_tx.send(()).unwrap();
-                    release_rx
-                        .recv()
-                        .expect("warm-hit test must release cold think fill");
-                    Ok(vec![300, 10, 302])
-                })
-                .unwrap()
+        thread::scope(|scope| {
+            let mut release_guard = ReleaseOnDrop(Some(release_tx));
+            let cache_ref = &warm_lock_cache;
+            let think_ref = &think;
+            let response_ref = &response;
+            let filler = scope.spawn(move || {
+                cache_ref
+                    .get_or_encode(think_ref, |segs| {
+                        assert_eq!(segs, think_ref.as_slice());
+                        in_fill_tx.send(()).unwrap();
+                        release_rx
+                            .recv()
+                            .expect("warm-hit test must release cold think fill");
+                        Ok(vec![300, 10, 302])
+                    })
+                    .unwrap()
+            });
+            in_fill_rx
+                .recv_timeout(GATE_TIMEOUT)
+                .expect("cold think fill must reach encode");
+            let reader = scope.spawn(move || {
+                reader_ready_tx.send(()).unwrap();
+                let got = cache_ref
+                    .get_or_encode(response_ref, |_| panic!("warm response must not encode"))
+                    .unwrap();
+                warm_tx.send(got.to_vec()).unwrap();
+            });
+            reader_ready_rx
+                .recv_timeout(GATE_TIMEOUT)
+                .expect("warm response reader never started");
+            let warm_res = warm_rx.recv_timeout(GATE_TIMEOUT);
+            let release_res = release_guard
+                .0
+                .take()
+                .expect("release channel present")
+                .send(());
+            let filled = filler.join().expect("cold think filler panicked");
+            reader.join().expect("warm response reader panicked");
+            release_res.expect("cold think fill exited before warm-hit release");
+            assert_eq!(
+                warm_res.expect("warm response hit blocked while cold think held fill_lock"),
+                vec![300, 20, 302]
+            );
+            assert_eq!(&*filled, &[300, 10, 302]);
         });
-        in_fill_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("cold think fill must reach encode");
-        let reader_cache = Arc::clone(&warm_lock_cache);
-        let reader_response = response.clone();
-        let reader = thread::spawn(move || {
-            let got = reader_cache
-                .get_or_encode(&reader_response, |_| {
-                    panic!("warm response must not encode")
-                })
-                .unwrap();
-            let _ = warm_tx.send(got.to_vec());
-        });
-        let warm_res = warm_rx.recv_timeout(Duration::from_secs(2));
-        let release_res = release_tx.send(());
-        let filled = filler.join().unwrap();
-        let _ = reader.join();
-        release_res.expect("cold think fill exited before warm-hit release");
-        assert_eq!(
-            warm_res.expect("warm response hit blocked while cold think held fill_lock"),
-            vec![300, 20, 302]
-        );
-        assert_eq!(&*filled, &[300, 10, 302]);
 
         for (n_threads, segs, want) in [
             (8usize, &think, [300u32, 10, 302]),
             (64usize, &response, [300u32, 20, 302]),
         ] {
-            let shared = Arc::new(PendingStubCache::default());
-            let ready = Arc::new(AtomicUsize::new(0));
-            let start = Arc::new(AtomicU8::new(0));
-            let failed = Arc::new(AtomicBool::new(false));
-            let arrived = Arc::new(AtomicUsize::new(0));
-            let shared_encodes = Arc::new(AtomicUsize::new(0));
-            let label = format!("{n_threads}-thread cold race");
-            thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(n_threads);
-                for idx in 0..n_threads {
-                    let shared = Arc::clone(&shared);
-                    let ready = Arc::clone(&ready);
-                    let start_w = Arc::clone(&start);
-                    let failed_w = Arc::clone(&failed);
-                    let arrived = Arc::clone(&arrived);
-                    let shared_encodes = Arc::clone(&shared_encodes);
-                    let label = &label;
-                    match thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
-                        wait_start_gate(&ready, &start_w, &failed_w, GATE_TIMEOUT, label)?;
-                        arrived.fetch_add(1, Ordering::SeqCst);
-                        let got = shared.get_or_encode(segs, |got_segs| {
-                            assert_eq!(
-                                got_segs,
-                                segs.as_slice(),
-                                "{n_threads}-thread cold race passed wrong slice"
-                            );
-                            shared_encodes.fetch_add(1, Ordering::SeqCst);
-                            wait_for_arrivals(&arrived, &failed_w, n_threads, GATE_TIMEOUT, label)?;
-                            Ok(want.to_vec())
-                        })?;
-                        assert!(
-                            matches!(got, PendingIds::Inline { len: 3, .. }),
-                            "{n_threads}-thread cold race expected Inline"
-                        );
-                        assert_eq!(
-                            &*got, &want,
-                            "{n_threads}-thread cold race returned wrong IDs"
-                        );
-                        Ok(())
-                    }) {
-                        Ok(h) => handles.push(h),
-                        Err(e) => {
-                            let _ =
-                                start.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
-                            failed.store(true, Ordering::Release);
-                            panic!(
-                                "{n_threads}-thread cold race failed to spawn worker {idx}: {e}"
-                            );
-                        }
-                    }
-                }
-                wait_for_arrivals(
-                    &ready,
-                    &failed,
-                    n_threads,
-                    GATE_TIMEOUT,
-                    &format!("{label} ready"),
-                )
-                .unwrap();
-                release_start_gate(&start, &label).unwrap();
-                for h in handles {
-                    h.join().unwrap().unwrap();
-                }
+            let shared = PendingStubCache::default();
+            let shared_encodes = AtomicUsize::new(0);
+            let gate = RaceGate::new(
+                n_threads,
+                GATE_TIMEOUT,
+                format!("{n_threads}-thread cold race"),
+            );
+            let results = gate.run(|_, gate| -> Result<()> {
+                gate.wait_start()?;
+                gate.arrive();
+                let got = shared.get_or_encode(segs, |got_segs| {
+                    assert_eq!(
+                        got_segs,
+                        segs.as_slice(),
+                        "{n_threads}-thread cold race passed wrong slice"
+                    );
+                    shared_encodes.fetch_add(1, Ordering::SeqCst);
+                    gate.wait_arrived()?;
+                    Ok(want.to_vec())
+                })?;
+                assert!(
+                    matches!(got, PendingIds::Inline { len: 3, .. }),
+                    "{n_threads}-thread cold race expected Inline"
+                );
+                assert_eq!(
+                    &*got, &want,
+                    "{n_threads}-thread cold race returned wrong IDs"
+                );
+                Ok(())
             });
+            for (idx, res) in results.into_iter().enumerate() {
+                res.unwrap_or_else(|e| panic!("{n_threads}-thread cold race worker {idx}: {e}"));
+            }
             assert_eq!(
                 shared_encodes.load(Ordering::SeqCst),
                 1,
