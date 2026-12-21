@@ -655,7 +655,7 @@ async fn sixty_second_partition_recovers_via_out_of_range_resync_and_snapshot() 
 /// Rejecting the refresh cursor with `OutOfRange` clears degraded state and retries at
 /// cursor 0 immediately, where a complete snapshot plus live batch finishes recovery.
 #[tokio::test(start_paused = true)]
-async fn sixty_second_partition_partial_snapshot_marks_degraded_until_complete_snapshot() {
+async fn sixty_second_partition_partial_snapshot_stays_degraded_until_out_of_range_resync() {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = Arc::new(recorder.handle());
     let _guard = metrics::set_default_local_recorder(&recorder);

@@ -242,7 +242,11 @@ impl KvEventSink for NotifyingRow {
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
         self.inner.resync(id, rank, reason);
-        let runs_live = self.index.chain_stats().map_or(0, |stats| stats.runs_live);
+        let runs_live = self
+            .index
+            .chain_stats()
+            .expect("chain index stats")
+            .runs_live;
         self.resyncs.lock().push((
             reason,
             self.index.current_size(),
