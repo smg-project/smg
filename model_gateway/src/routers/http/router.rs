@@ -3058,12 +3058,12 @@ pub(crate) async fn send_with_stale_conn_retry_if(
 ) -> Result<reqwest::Response, reqwest::Error> {
     let retry = builder.try_clone();
     match untraced(builder.send()).await {
-        Err(e) if is_pre_response_transport_error(&e) && should_retry() => match retry {
-            Some(retry) => {
+        Err(e) if is_pre_response_transport_error(&e) => match retry {
+            Some(retry) if should_retry() => {
                 Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
                 untraced(retry.send()).await
             }
-            None => Err(e),
+            _ => Err(e),
         },
         other => other,
     }

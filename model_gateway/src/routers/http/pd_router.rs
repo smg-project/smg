@@ -1530,7 +1530,7 @@ impl PDRouter {
     }
 
     fn side_timed_out(
-        ledger: &AttemptLedger,
+        ledger: Option<&AttemptLedger>,
         worker: &dyn Worker,
         role: &'static str,
         what: &str,
@@ -1541,12 +1541,14 @@ impl PDRouter {
             "PD {what} timed out: {}",
             cause(e)
         );
-        Self::record_sequential_side(ledger, worker, role, StatusCode::GATEWAY_TIMEOUT);
+        if let Some(ledger) = ledger {
+            Self::record_sequential_side(ledger, worker, role, StatusCode::GATEWAY_TIMEOUT);
+        }
         request_timeout_response(format!("{what} timed out: {}", cause(e)))
     }
 
     fn side_failed_below_http(
-        ledger: &AttemptLedger,
+        ledger: Option<&AttemptLedger>,
         side: PdSide,
         phase: SidePhase,
         what: &str,
@@ -1562,7 +1564,9 @@ impl PDRouter {
             "PD {what} failed below HTTP: {}",
             cause(e)
         );
-        Self::record_sequential_side(ledger, worker, side.name(), StatusCode::BAD_GATEWAY);
+        if let Some(ledger) = ledger {
+            Self::record_sequential_side(ledger, worker, side.name(), StatusCode::BAD_GATEWAY);
+        }
         side.answer(phase, StatusCode::BAD_GATEWAY, cause(e))
     }
 
@@ -1572,7 +1576,7 @@ impl PDRouter {
         e: &reqwest::Error,
     ) -> Response {
         Self::side_failed_below_http(
-            ledger,
+            Some(ledger),
             PdSide::Prefill,
             SidePhase::Start,
             "Prefill request",
@@ -1587,7 +1591,7 @@ impl PDRouter {
         e: &reqwest::Error,
     ) -> Response {
         Self::side_failed_below_http(
-            ledger,
+            Some(ledger),
             PdSide::Prefill,
             SidePhase::Stream,
             "Prefill response",
@@ -1597,7 +1601,7 @@ impl PDRouter {
     }
 
     fn decode_transport_failed(
-        ledger: &AttemptLedger,
+        ledger: Option<&AttemptLedger>,
         decode: &dyn Worker,
         guard: &WorkerLoadGuard,
         e: &reqwest::Error,
@@ -2211,13 +2215,23 @@ impl PDRouter {
         .await
         {
             Ok(response) => response,
-            Err(_) if stale_on_retry => {
+            Err(e) if stale_on_retry => {
+                warn!(
+                    worker = Endpoint::redacted_str(decode.url()),
+                    "PD decode request failed below HTTP and its worker was replaced; \
+                     not resending: {}",
+                    cause(&e)
+                );
                 RequestEnd::of(&decode_guard)
                     .report(StatusCode::SERVICE_UNAVAILABLE.as_u16(), || false);
                 return deregistered_decode_response(decode.as_ref());
             }
             Err(e) => {
-                return Self::decode_transport_failed(ledger, decode.as_ref(), &decode_guard, &e);
+                let charge = self
+                    .worker_registry
+                    .is_current_handle(&decode)
+                    .then_some(ledger);
+                return Self::decode_transport_failed(charge, decode.as_ref(), &decode_guard, &e);
             }
         };
 
@@ -2311,7 +2325,7 @@ impl PDRouter {
                         Ok(response) => break Err(response),
                         Err(e) => {
                             return Self::decode_transport_failed(
-                                ledger,
+                                Some(ledger),
                                 decode.as_ref(),
                                 &decode_guard,
                                 &e,
@@ -2370,7 +2384,7 @@ impl PDRouter {
                         Ok(response) => response,
                         Err(e) => {
                             return Self::decode_transport_failed(
-                                ledger,
+                                Some(ledger),
                                 decode.as_ref(),
                                 &decode_guard,
                                 &e,
@@ -3881,7 +3895,7 @@ mod tests {
         let ledger = AttemptLedger::default();
 
         let response = PDRouter::side_failed_below_http(
-            &ledger,
+            Some(&ledger),
             PdSide::Prefill,
             SidePhase::Start,
             "prefill request",
@@ -3919,7 +3933,7 @@ mod tests {
         let ledger = AttemptLedger::default();
 
         let response = PDRouter::side_failed_below_http(
-            &ledger,
+            Some(&ledger),
             PdSide::Decode,
             SidePhase::Start,
             "decode request",
@@ -11064,7 +11078,7 @@ mod tests {
         }
     }
 
-    pub(super) async fn served_beside<T>(
+    async fn served_beside<T>(
         served: impl std::future::Future<Output = Response>,
         meanwhile: impl std::future::Future<Output = T>,
     ) -> (Response, T) {

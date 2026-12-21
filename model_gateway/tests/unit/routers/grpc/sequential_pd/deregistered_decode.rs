@@ -2,7 +2,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -17,6 +17,7 @@ use openai_protocol::{
     worker::{HealthCheckConfig, WorkerStatus},
 };
 use serde_json::json;
+use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_grpc_client::{
     common_proto as common,
     vllm_proto::{
@@ -34,11 +35,19 @@ use tonic::{transport::Server, Request as TonicRequest, Response as TonicRespons
 
 use crate::{
     config::types::{PolicyConfig, RetryConfig},
+    middleware::TenantRequestMeta,
     observability::metrics::metrics_labels,
     policies::PolicyRegistry,
     routers::{
-        common::{placement::tests::hearing_pairs_on, snapshot::WorkerRegistry},
-        error::extract_error_code_from_response,
+        common::{
+            placement::{
+                hold::limited_spec,
+                tests::{engine_on, hearing_pairs_on},
+            },
+            rate_limit_cell::RateLimitCell,
+            snapshot::WorkerRegistry,
+        },
+        error::{extract_error_code_from_response, POLICY_RATE_LIMIT_CODE},
         grpc::{
             backend_client::{get_backend_client, BasicWorkerBuilder},
             context::SharedComponents,
@@ -49,6 +58,7 @@ use crate::{
             utils::{self, error_reason_for_response},
         },
     },
+    tenant::TenantKey,
 };
 
 const MODEL: &str = "seq-pd-deregister-model";
@@ -63,7 +73,7 @@ struct HeldVllmStub {
     hits: Arc<AtomicUsize>,
     reached: Arc<Notify>,
     release: Arc<Notify>,
-    hold: bool,
+    hold: Arc<AtomicBool>,
     kv_params_json: Option<String>,
 }
 
@@ -73,7 +83,7 @@ impl HeldVllmStub {
             hits: Arc::new(AtomicUsize::new(0)),
             reached: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
-            hold: true,
+            hold: Arc::new(AtomicBool::new(true)),
             kv_params_json: kv_params_json.map(str::to_owned),
         }
     }
@@ -83,7 +93,7 @@ impl HeldVllmStub {
             hits: Arc::new(AtomicUsize::new(0)),
             reached: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
-            hold: false,
+            hold: Arc::new(AtomicBool::new(false)),
             kv_params_json: None,
         }
     }
@@ -105,7 +115,7 @@ impl VllmEngine for HeldVllmStub {
     ) -> Result<TonicResponse<Self::GenerateStream>, Status> {
         self.hits.fetch_add(1, Ordering::SeqCst);
         self.reached.notify_one();
-        if self.hold {
+        if self.hold.load(Ordering::SeqCst) {
             self.release.notified().await;
         }
         let complete = vllm::GenerateResponse {
@@ -255,13 +265,21 @@ fn strict_policies() -> Arc<PolicyRegistry> {
     )
 }
 
+fn build_pipeline_in_mode(
+    registry: Arc<WorkerRegistry>,
+    policies: Arc<PolicyRegistry>,
+    mode: Mode,
+) -> RequestPipeline {
+    let deps = PipelineDeps::new(registry, policies, None, None, Duration::from_secs(60));
+    RequestPipeline::build(Endpoint::Completion, mode, &deps)
+        .expect("sequential PD completion pipeline")
+}
+
 fn build_pipeline_with(
     registry: Arc<WorkerRegistry>,
     policies: Arc<PolicyRegistry>,
 ) -> RequestPipeline {
-    let deps = PipelineDeps::new(registry, policies, None, None, Duration::from_secs(60));
-    RequestPipeline::build(Endpoint::Completion, Mode::PrefillDecode, &deps)
-        .expect("sequential PD completion pipeline")
+    build_pipeline_in_mode(registry, policies, Mode::PrefillDecode)
 }
 
 fn build_pipeline(registry: Arc<WorkerRegistry>) -> RequestPipeline {
@@ -648,9 +666,168 @@ async fn grpc_sequential_pd_retry_releases_grand_central_booking_before_reselect
         released < retry_issued,
         "Grand Central must hear decode release before retry admission: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn grpc_epd_text_retry_preserves_stated_output_limit() {
+    let prefill_stub = HeldVllmStub::held(Some(r#"{"remote_engine_id":"eng0"}"#));
+    let replaced_stub = HeldVllmStub::immediate();
+    let survivor_stub = HeldVllmStub::immediate();
+    let prefill_port = serve_vllm(prefill_stub.clone()).await;
+    let replaced_port = serve_vllm(replaced_stub.clone()).await;
+    let survivor_port = serve_vllm(survivor_stub.clone()).await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill = grpc_vllm_worker(prefill_port, WorkerType::Prefill, "v1");
+    let d1 = grpc_vllm_worker(replaced_port, WorkerType::Decode, "v1");
+    registry.register(Arc::clone(&prefill));
+    registry.register(Arc::clone(&d1));
+
+    let policies = strict_policies();
+    let heard = hearing_pairs_on(&policies, false);
+    let pipeline =
+        build_pipeline_in_mode(Arc::clone(&registry), policies, Mode::EncodePrefillDecode);
+    let components = build_components(Arc::clone(&registry)).await;
+    let retry = retry_config(2);
+
+    let served = send_completion(&pipeline, &components, &retry);
+    let meanwhile = async {
+        prefill_stub.reached.notified().await;
+        let removed = registry.remove_by_url(d1.url());
+        assert!(removed.is_some());
+        let d2 = grpc_vllm_worker(replaced_port, WorkerType::Decode, "v2");
+        let d3 = grpc_vllm_worker(survivor_port, WorkerType::Decode, "v1");
+        registry.register(Arc::clone(&d2));
+        registry.register(Arc::clone(&d3));
+        prefill_stub.release.notify_one();
+
+        prefill_stub.reached.notified().await;
+        prefill_stub.release.notify_one();
+        (d2, d3)
+    };
+
+    let (response, (d2, d3)) = served_beside(served, meanwhile).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(prefill_stub.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(replaced_stub.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(survivor_stub.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        (prefill.load(), d1.load(), d2.load(), d3.load()),
+        (0, 0, 0, 0)
+    );
+
+    let events = heard.lock().expect("stage heard").clone();
+    let released = events
+        .iter()
+        .position(|e| e == "released Abandoned")
+        .expect("unsent decode booking released");
+    let retry_issued = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| *e == "issued")
+        .nth(2)
+        .map(|(i, _)| i)
+        .expect("retry pair issued");
+    assert!(
+        released < retry_issued,
+        "Grand Central must hear decode release before retry admission: {events:?}"
+    );
     assert_eq!(
         events.iter().filter(|e| *e == "limit 1").count(),
         2,
-        "retry preserves stated output limit: {events:?}"
+        "EPD retry must restore stated output limit from pd_stated: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn grpc_sequential_pd_retry_preserves_stated_body_tokens() {
+    let prefill_stub = HeldVllmStub::held(Some(r#"{"remote_engine_id":"eng0"}"#));
+    let replaced_stub = HeldVllmStub::immediate();
+    let survivor_stub = HeldVllmStub::immediate();
+    let prefill_port = serve_vllm(prefill_stub.clone()).await;
+    let replaced_port = serve_vllm(replaced_stub.clone()).await;
+    let survivor_port = serve_vllm(survivor_stub.clone()).await;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill = grpc_vllm_worker(prefill_port, WorkerType::Prefill, "v1");
+    let d1 = grpc_vllm_worker(replaced_port, WorkerType::Decode, "v1");
+    registry.register(Arc::clone(&prefill));
+    registry.register(Arc::clone(&d1));
+
+    let policies = strict_policies();
+    let mut document = limited_spec(
+        PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets"),
+        json!([{ "by": "admission", "tokens_per_minute": 3, "mode": "enforce" }]),
+    );
+    document.generation = 1;
+    engine_on(
+        &policies,
+        AppliedSpec::validate(&document).expect("valid token-limited pair spec"),
+    );
+
+    let pipeline = build_pipeline_with(Arc::clone(&registry), policies);
+    let components = build_components(Arc::clone(&registry)).await;
+    let retry = retry_config(2);
+    let request: Arc<CompletionRequest> = Arc::new(
+        serde_json::from_value(json!({
+            "model": MODEL,
+            "prompt": "world",
+            "max_tokens": 1,
+            "stream": false,
+        }))
+        .expect("valid completion request"),
+    );
+
+    let served = pipeline.execute_completion(
+        Arc::clone(&request),
+        None,
+        MODEL.to_owned(),
+        Arc::clone(&components),
+        Some(TenantRequestMeta::new(TenantKey::new("test-tenant"))),
+        Some(Arc::new(RateLimitCell::new())),
+        Some(&retry),
+    );
+    let meanwhile = async {
+        prefill_stub.reached.notified().await;
+        let removed = registry.remove_by_url(d1.url());
+        assert!(removed.is_some());
+        let d2 = grpc_vllm_worker(replaced_port, WorkerType::Decode, "v2");
+        let d3 = grpc_vllm_worker(survivor_port, WorkerType::Decode, "v1");
+        registry.register(Arc::clone(&d2));
+        registry.register(Arc::clone(&d3));
+        prefill_stub.release.notify_one();
+
+        prefill_stub.reached.notified().await;
+        prefill_stub.release.notify_one();
+        (d2, d3)
+    };
+
+    let (response, (d2, d3)) = served_beside(served, meanwhile).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(prefill_stub.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(replaced_stub.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(survivor_stub.hits.load(Ordering::SeqCst), 1);
+
+    prefill_stub.hold.store(false, Ordering::SeqCst);
+    let follow_up = pipeline
+        .execute_completion(
+            request,
+            None,
+            MODEL.to_owned(),
+            Arc::clone(&components),
+            Some(TenantRequestMeta::new(TenantKey::new("test-tenant"))),
+            Some(Arc::new(RateLimitCell::new())),
+            Some(&retry_config(1)),
+        )
+        .await;
+    assert_eq!(follow_up.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&follow_up),
+        POLICY_RATE_LIMIT_CODE
+    );
+    assert_eq!(prefill_stub.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        (prefill.load(), d1.load(), d2.load(), d3.load()),
+        (0, 0, 0, 0)
     );
 }

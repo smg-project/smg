@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -8,6 +9,7 @@ use std::{
 
 use axum::http::StatusCode;
 use openai_protocol::worker::{HealthCheckConfig, WorkerStatus};
+use serde_json::json;
 use smg_worker::{
     health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
     identity::basic::{RuntimeType, Worker, WorkerType, NIXL_CONNECTOR},
@@ -16,8 +18,8 @@ use smg_worker::{
 
 use super::{
     tests::{
-        chat_through, create_test_pd_router, healthy_answer, served_beside, spawn_held_stub,
-        spawn_recording_stub, Shape,
+        chat_through, create_test_pd_router, healthy_answer, spawn_held_stub, spawn_recording_stub,
+        Shape,
     },
     *,
 };
@@ -30,6 +32,7 @@ use crate::{
         error::extract_error_code_from_response,
         grpc::{backend_client::BasicWorkerBuilder, utils::error_reason_for_response},
     },
+    tenant::TenantKey,
 };
 
 fn strict_router(max_retries: u32) -> PDRouter {
@@ -67,6 +70,45 @@ fn vllm_worker(url: &str, worker_type: WorkerType, protocol: &str) -> Arc<dyn Wo
         .build();
     worker.set_status(WorkerStatus::Ready);
     Arc::new(worker)
+}
+
+async fn served_beside<T>(
+    served: impl Future<Output = Response>,
+    meanwhile: impl Future<Output = T>,
+) -> (Response, T) {
+    const LIMIT: Duration = Duration::from_secs(10);
+    tokio::pin!(served, meanwhile);
+    let stepped = tokio::time::timeout(LIMIT, async {
+        tokio::select! {
+            biased;
+            stepped = &mut meanwhile => stepped,
+            response = &mut served => {
+                panic!(
+                    "answered {} before the coordination steps ended",
+                    response.status()
+                )
+            }
+        }
+    })
+    .await
+    .expect("coordination steps timed out");
+    let response = tokio::time::timeout(LIMIT, served)
+        .await
+        .expect("request timed out after coordination steps");
+    (response, stepped)
+}
+
+async fn chat_with_content(router: &PDRouter, content: String) -> Response {
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let request = serde_json::from_value(json!({
+        "model": "m",
+        "stream": false,
+        "messages": [{"role": "user", "content": content}],
+    }))
+    .expect("valid chat request");
+    router
+        .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+        .await
 }
 
 #[tokio::test]
@@ -353,6 +395,7 @@ async fn stale_connection_retry_does_not_resend_to_replaced_decode() {
     let decode_url = format!("http://{}", listener.local_addr().expect("addr"));
 
     let router = strict_router(1);
+    let heard = hearing_pairs_on(&router.policy_registry, false);
     let prefill = vllm_worker(&prefill_url, WorkerType::Prefill, "v1");
     let d1 = vllm_worker(&decode_url, WorkerType::Decode, "v1");
     let d2 = vllm_worker(&decode_url, WorkerType::Decode, "v2");
@@ -404,4 +447,180 @@ async fn stale_connection_retry_does_not_resend_to_replaced_decode() {
     assert_eq!(replacement_hits.load(Ordering::SeqCst), 0);
     assert_eq!((prefill.load(), d1.load(), d2.load()), (0, 0, 0));
     assert_eq!(d2.circuit_breaker_state(), CircuitState::Closed);
+    let events = heard.lock().expect("stage heard").clone();
+    assert!(
+        events.iter().any(|e| e == "completed ConnectFailed 503"),
+        "expected decode RequestEnd 503 report: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn stale_connection_retry_resends_when_decode_stays_registered() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    let (prefill_url, prefill_sent) =
+        spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let decode_url = format!("http://{}", listener.local_addr().expect("addr"));
+
+    let router = strict_router(1);
+    let prefill = vllm_worker(&prefill_url, WorkerType::Prefill, "v1");
+    let d1 = vllm_worker(&decode_url, WorkerType::Decode, "v1");
+    router.worker_registry.register(Arc::clone(&prefill));
+    router.worker_registry.register(Arc::clone(&d1));
+
+    let decode_accepts = Arc::new(AtomicUsize::new(0));
+    let accepts = Arc::clone(&decode_accepts);
+    let reply_body = healthy_answer(Shape::Sequential, PdSide::Decode);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "local TCP stub closes the first decode socket and answers on the resend"
+    )]
+    let server = tokio::spawn(async move {
+        if let Ok((mut first, _)) = listener.accept().await {
+            accepts.fetch_add(1, Ordering::SeqCst);
+            read_http_request(&mut first).await;
+            drop(first);
+        }
+        if let Ok((mut second, _)) = listener.accept().await {
+            accepts.fetch_add(1, Ordering::SeqCst);
+            read_http_request(&mut second).await;
+            let len = reply_body.len();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{reply_body}"
+            );
+            let _ = second.write_all(response.as_bytes()).await;
+            let _ = second.shutdown().await;
+        }
+    });
+
+    let response = tokio::time::timeout(Duration::from_secs(10), chat_through(&router, false))
+        .await
+        .expect("request timed out");
+    server.abort();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(prefill_sent.lock().expect("prefill hits").len(), 1);
+    assert_eq!(decode_accepts.load(Ordering::SeqCst), 2);
+    assert_eq!((prefill.load(), d1.load()), (0, 0));
+    assert_eq!(d1.circuit_breaker_state(), CircuitState::Closed);
+}
+
+#[tokio::test]
+async fn stale_connection_retry_reports_502_and_charges_breaker_when_live_decode_drops_both() {
+    use tokio::net::TcpListener;
+
+    let (prefill_url, prefill_sent) =
+        spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let decode_url = format!("http://{}", listener.local_addr().expect("addr"));
+
+    let router = strict_router(1);
+    let heard = hearing_pairs_on(&router.policy_registry, false);
+    let prefill = vllm_worker(&prefill_url, WorkerType::Prefill, "v1");
+    let d1 = vllm_worker(&decode_url, WorkerType::Decode, "v1");
+    router.worker_registry.register(Arc::clone(&prefill));
+    router.worker_registry.register(Arc::clone(&d1));
+
+    let decode_accepts = Arc::new(AtomicUsize::new(0));
+    let accepts = Arc::clone(&decode_accepts);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "local TCP stub closes both decode sockets while the worker stays registered"
+    )]
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                read_http_request(&mut stream).await;
+                drop(stream);
+            }
+        }
+    });
+
+    let response = tokio::time::timeout(Duration::from_secs(10), chat_through(&router, false))
+        .await
+        .expect("request timed out");
+    server.abort();
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        extract_error_code_from_response(&response),
+        "decode_worker_failed_to_start"
+    );
+    assert_eq!(prefill_sent.lock().expect("prefill hits").len(), 1);
+    assert_eq!(decode_accepts.load(Ordering::SeqCst), 2);
+    assert_eq!((prefill.load(), d1.load()), (0, 0));
+    assert_eq!(d1.circuit_breaker_state(), CircuitState::Open);
+    let events = heard.lock().expect("stage heard").clone();
+    assert!(
+        events.iter().any(|e| e == "completed ConnectFailed 502"),
+        "expected decode RequestEnd 502 report: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn uncloneable_body_transport_error_on_replaced_decode_preserves_502_without_charging_breaker(
+) {
+    use tokio::net::TcpListener;
+
+    let (prefill_url, _prefill_sent) =
+        spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let decode_url = format!("http://{}", listener.local_addr().expect("addr"));
+
+    let router = strict_router(1);
+    let heard = hearing_pairs_on(&router.policy_registry, false);
+    let prefill = vllm_worker(&prefill_url, WorkerType::Prefill, "v1");
+    let d1 = vllm_worker(&decode_url, WorkerType::Decode, "v1");
+    let d2 = vllm_worker(&decode_url, WorkerType::Decode, "v2");
+    router.worker_registry.register(Arc::clone(&prefill));
+    router.worker_registry.register(Arc::clone(&d1));
+
+    let registry = Arc::clone(&router.worker_registry);
+    let replacement = Arc::clone(&d2);
+    let replacement_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&replacement_hits);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "local TCP stub replaces the worker and closes the socket on a >= 1 MiB body"
+    )]
+    let server = tokio::spawn(async move {
+        if let Ok((mut first, _)) = listener.accept().await {
+            read_http_request(&mut first).await;
+            registry.register_or_replace(replacement);
+            drop(first);
+        }
+        if let Ok((mut second, _)) = listener.accept().await {
+            hits.fetch_add(1, Ordering::SeqCst);
+            read_http_request(&mut second).await;
+            drop(second);
+        }
+    });
+
+    let large_prompt = "a".repeat(1024 * 1024);
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        chat_with_content(&router, large_prompt),
+    )
+    .await
+    .expect("request timed out");
+    server.abort();
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        extract_error_code_from_response(&response),
+        "decode_worker_failed_to_start"
+    );
+    assert_eq!(replacement_hits.load(Ordering::SeqCst), 0);
+    assert_eq!((prefill.load(), d1.load(), d2.load()), (0, 0, 0));
+    assert_eq!(d2.circuit_breaker_state(), CircuitState::Closed);
+    let events = heard.lock().expect("stage heard").clone();
+    assert!(
+        events.iter().any(|e| e == "completed ConnectFailed 502"),
+        "expected decode RequestEnd 502 report: {events:?}"
+    );
 }
